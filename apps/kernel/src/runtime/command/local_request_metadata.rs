@@ -734,6 +734,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::RequestKernelAccess(_) => "kernel_access.request",
         LocalDaemonRequest::GetKernelAccessStatus(_) => "kernel_access.status",
         LocalDaemonRequest::CoverKernelAccessProcess(_) => "kernel_access.cover",
+        LocalDaemonRequest::CoverKernelAccessJob(_) => "kernel_access.cover_job",
         LocalDaemonRequest::RequestKernelSudo(_) => "kernel_access.sudo_request",
         LocalDaemonRequest::RequestVaultSecret(_) => "kernel_access.vault_secret_request",
         LocalDaemonRequest::GetVaultSecretStatus(_) => "kernel_access.vault_secret_status",

@@ -813,7 +813,7 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), "owner");
     let bound = std::sync::Mutex::new(Some(grant));
     assert!(
-        crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), None, &bound),
         "a job of a live run keeps its grant's deliveries"
     );
 
@@ -824,7 +824,7 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
         .end_agent_provider_run(&room.session_id, &room.agent_id)
         .unwrap();
     assert!(
-        !crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        !crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), None, &bound),
         "a job whose run ended gets no more deliveries on its grant"
     );
     kernel.stop().await;
@@ -1170,6 +1170,7 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(job),
+        None,
         Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
         connection.clone(),
     );
@@ -1278,6 +1279,7 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(job.clone()),
+        None,
         Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
         connection.clone(),
     );
@@ -1347,6 +1349,7 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let without_receipt = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(job),
+        None,
         Arc::new(std::sync::Mutex::new(Some(
             "held-access-without-receipt".into(),
         ))),
@@ -1403,6 +1406,7 @@ async fn shutdown_waits_for_admitted_outside_wait_write_then_drains_promptly() {
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(holder),
+        None,
         Arc::new(std::sync::Mutex::new(Some(grant))),
         connection.clone(),
     );

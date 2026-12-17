@@ -299,6 +299,7 @@ pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::RequestKernelAccess(_)
             | LocalDaemonRequest::GetKernelAccessStatus(_)
             | LocalDaemonRequest::CoverKernelAccessProcess(_)
+            | LocalDaemonRequest::CoverKernelAccessJob(_)
             | LocalDaemonRequest::RevokeKernelAccessGrant(_)
             | LocalDaemonRequest::BeginAppPublisherEnrollment(_)
             | LocalDaemonRequest::CancelAppPublisherEnrollment(_)

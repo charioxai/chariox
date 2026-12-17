@@ -9,11 +9,61 @@ pub(crate) const ACCESS_INTERACTION_SCOPE: &str = "kernel-access";
 pub(crate) const OWNER_SHELL_GRANT_PREFIX: &str = "shell-";
 /// Ids of durable external-agent identities approved for re-attach across restarts and reboots.
 pub(crate) const DURABLE_IDENTITY_PREFIX: &str = "durable-";
-use crate::local::{CoveredProcess, DurableKernelAccessIdentity, KernelAccessGrant};
+use crate::local::{
+    CoveredJob, CoveredJobSummary, CoveredProcess, DurableKernelAccessIdentity, KernelAccessGrant,
+};
 use process::ProcessIdentity;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Constant-time comparison of two 32-byte digests.
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn sha256_token(token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
+}
+
+/// One scheduled job (launchd, cron, systemd timer) covered by a grant or reach identity.
+/// The plaintext credential lives only in `file` (mode 0600); memory and audit hold only `sha256`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CoveredJobRecord {
+    pub(crate) job_id: String,
+    pub(crate) name: String,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) file: PathBuf,
+}
+
+impl CoveredJobRecord {
+    pub(crate) fn matches_digest(&self, digest: &[u8; 32]) -> bool {
+        ct_eq_32(&self.sha256, digest)
+    }
+
+    pub(crate) fn summary(&self) -> CoveredJobSummary {
+        CoveredJobSummary {
+            job_id: self.job_id.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    pub(crate) fn to_wire(&self) -> CoveredJob {
+        CoveredJob {
+            job_id: self.job_id.clone(),
+            name: self.name.clone(),
+            file: self.file.to_string_lossy().into_owned(),
+        }
+    }
+}
 
 /// The clock of a timed grant. A grant that lasts until its holder exits has none.
 #[derive(Clone)]
@@ -46,6 +96,8 @@ pub(crate) struct Grant {
     /// The processes of `covered` the grant took from the holder's tree when it landed. They
     /// do not count against the limit of processes named later, and their exits free nothing.
     pub(crate) adopted: Vec<ProcessIdentity>,
+    /// Scheduled jobs (launchd, cron, systemd timer) covered by this grant.
+    pub(crate) covered_jobs: Vec<CoveredJobRecord>,
     pub(crate) clock: Option<GrantClock>,
 }
 
@@ -70,6 +122,11 @@ impl Grant {
                     start: process.start,
                     executable: process.executable.clone(),
                 })
+                .collect(),
+            covered_jobs: self
+                .covered_jobs
+                .iter()
+                .map(CoveredJobRecord::summary)
                 .collect(),
             ..self.summary.clone()
         }
@@ -161,6 +218,11 @@ pub(crate) struct AccessState {
     pub(crate) durable_identities: BTreeMap<String, DurableIdentityRecord>,
     /// Revoking access fences the current provider identities, even while their runs stay live.
     pub(crate) revoked_reach_runs: HashSet<String>,
+    /// Scheduled jobs covered by an owner's agent's live provider run (`run_id` -> jobs).
+    pub(crate) reach_covered_jobs: BTreeMap<String, Vec<CoveredJobRecord>>,
+    /// Digests of covered scheduled jobs whose grant or run ended, so later runs see `kernel_access_ended`.
+    /// Bounded, no plaintext secrets.
+    pub(crate) ended_jobs: Vec<([u8; 32], Refusal)>,
     /// Admission wakes the idle pump so it can watch the new holder's exit.
     pub(crate) holder_changed: Arc<tokio::sync::Notify>,
     /// Revocation or expiry wakes in-flight gateway forwards so they fail fast instead of hanging.
@@ -200,6 +262,8 @@ pub(crate) struct OwedEnd {
     pub(crate) grant: KernelAccessGrant,
     /// Covered identities whose end has not yet reached the audit stream.
     pub(crate) covered: Vec<ProcessIdentity>,
+    /// Covered scheduled jobs whose file removal / end audit has not yet finished.
+    pub(crate) covered_jobs: Vec<CoveredJobRecord>,
     pub(crate) outcome: String,
     pub(crate) reason: String,
     /// The grant end is in the audit log; its inbox or process ends may remain.
@@ -243,6 +307,23 @@ impl AccessState {
         }
         let excess = self.ended.len().saturating_sub(ENDED_PROCESSES);
         self.ended.drain(..excess);
+        self.remember_ended_jobs(&grant.covered_jobs, refusal);
+    }
+
+    pub(crate) fn remember_ended_jobs(&mut self, jobs: &[CoveredJobRecord], refusal: Refusal) {
+        for job in jobs {
+            self.ended_jobs
+                .retain(|(digest, _)| !ct_eq_32(digest, &job.sha256));
+            self.ended_jobs.push((job.sha256, refusal));
+        }
+        let excess = self.ended_jobs.len().saturating_sub(ENDED_PROCESSES);
+        self.ended_jobs.drain(..excess);
+    }
+
+    pub(crate) fn ended_job_refusal(&self, digest: &[u8; 32]) -> Option<Refusal> {
+        self.ended_jobs
+            .iter()
+            .find_map(|(known, refusal)| ct_eq_32(known, digest).then_some(*refusal))
     }
 
     pub(crate) fn remember_request_outcome(
@@ -309,6 +390,12 @@ pub(crate) enum Refusal {
     CoverOutside,
     /// The grant already covers as many processes by name as it may.
     CoverLimit,
+    /// A scheduled job name was empty, too long, or contained control characters.
+    CoverJobName,
+    /// The grant or agent already covers as many scheduled jobs as it may.
+    CoverJobLimit,
+    /// A covered scheduled job tried to cover another process or scheduled job.
+    CoverFromJob,
     /// A status request named a pid that is neither the caller nor one of its OS ancestors.
     HolderOutside,
     /// A kernel-launched process must belong to one dedicated, owner-owned agent.
@@ -321,7 +408,7 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::HumanOnly,
         Self::NotCovered,
         Self::Ended,
@@ -337,6 +424,9 @@ impl Refusal {
         Self::CoverKernelProcess,
         Self::CoverOutside,
         Self::CoverLimit,
+        Self::CoverJobName,
+        Self::CoverJobLimit,
+        Self::CoverFromJob,
         Self::HolderOutside,
         Self::HolderUnavailable,
         Self::AgentUnavailable,
@@ -359,7 +449,9 @@ impl Refusal {
             Self::CoverIdentityChanged => "kernel_access_cover_identity_changed",
             Self::CoverKernelProcess => "kernel_access_cover_kernel_process",
             Self::CoverOutside => "kernel_access_cover_outside",
-            Self::CoverLimit => "kernel_access_cover_limit",
+            Self::CoverLimit | Self::CoverJobLimit => "kernel_access_cover_limit",
+            Self::CoverJobName => "kernel_access_cover_invalid_job",
+            Self::CoverFromJob => "kernel_access_cover_outside",
             // Same answer as for an uncovered caller: nothing about another process leaks.
             Self::HolderOutside => "kernel_access_not_covered",
             Self::HolderUnavailable => "kernel_access_holder_unavailable",
@@ -371,7 +463,7 @@ impl Refusal {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
-            Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost.",
+            Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost. For a scheduled job (launchd, cron, systemd timer), run `chariox access cover --job <name>` from the approved agent and set CHARIOX_ACCESS_JOB_FILE.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedExpired => "Access expired. Run `chariox access request --no-wait` to continue.",
             Self::EndedHolderExited => "Access ended when its program exited. Run `chariox access request --no-wait` from the current program.",
@@ -385,6 +477,9 @@ impl Refusal {
             Self::CoverKernelProcess => "The kernel and the programs it starts can't be covered.",
             Self::CoverOutside => "Only a process your access already reaches can be covered: the agent you approved, the programs it starts, and processes it covered before.",
             Self::CoverLimit => "Access already covers as many background processes as it may. Stop one first.",
+            Self::CoverJobName => "A scheduled job name must be 1 to 128 visible characters.",
+            Self::CoverJobLimit => "Access already covers as many scheduled jobs as it may.",
+            Self::CoverFromJob => "A covered scheduled job cannot cover another process or job; run `chariox access cover` from the approved agent itself.",
             Self::HolderOutside => "That pid is not this process or one of its OS ancestors: `chariox access status` reports only your own access. Run it without --holder-pid.",
             Self::LocalOnly => "This only works on the kernel that holds its authority: run it on the owner's enrolled kernel directly, not through another kernel.",
             Self::AgentUnavailable => "This process is outside a dedicated agent run of the kernel owner. Run `chariox access request --no-wait` from that agent’s shell.",
@@ -488,12 +583,13 @@ mod tests {
                 // The deadline below is still ahead, as after a suspend.
                 expires_at_ms: Some(crate::session::unix_epoch_ms() - 60_000),
                 covered: Vec::new(),
-
+                covered_jobs: Vec::new(),
                 durable_identity_id: None,
             },
             holder,
             covered: Vec::new(),
             adopted: Vec::new(),
+            covered_jobs: Vec::new(),
             clock: Some(GrantClock::new(30, 5)),
         };
         assert_eq!(grant.ended_reason(Instant::now()), Some("expiry"));

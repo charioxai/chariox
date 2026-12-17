@@ -855,4 +855,7 @@ pub use workspace::*;
 /// `source_scope`, `source_sha256`, `definition_sha256`) as optional `registry_source` on
 /// `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary`, plus optional `version` on
 /// `WorkflowRegistryEntryMetadata`.
+/// Local 1041 (row 819, peer 464): adds `CoverKernelAccessJob` -> `KernelAccessJobCovered` and
+/// `KernelAccessGrant.covered_jobs` so an approved agent can cover a scheduled job it set up
+/// (launchd, cron, systemd timer) with a mode-0600 file bound to its grant or reach identity.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

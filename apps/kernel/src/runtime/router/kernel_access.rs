@@ -412,6 +412,7 @@ impl CommandRouter {
             LocalDaemonRequest::RequestKernelAccess(_)
                 | LocalDaemonRequest::GetKernelAccessStatus(_)
                 | LocalDaemonRequest::CoverKernelAccessProcess(_)
+                | LocalDaemonRequest::CoverKernelAccessJob(_)
         ) {
             return Err(error(format!(
                 "request access through ws+unix://{}; grants cannot be used over TCP or relay",

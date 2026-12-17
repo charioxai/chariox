@@ -26,6 +26,7 @@ pub enum LocalDaemonRequest {
     RequestKernelAccess(RequestKernelAccessRequest),
     GetKernelAccessStatus(GetKernelAccessStatusRequest),
     CoverKernelAccessProcess(CoverKernelAccessProcessRequest),
+    CoverKernelAccessJob(CoverKernelAccessJobRequest),
     RequestKernelSudo(RequestKernelSudoRequest),
     RequestVaultSecret(RequestVaultSecretRequest),
     GetVaultSecretStatus(GetVaultSecretStatusRequest),

@@ -1321,6 +1321,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
                 covered: Vec::new(),
                 summary: crate::local::KernelAccessGrant {
                     covered: Vec::new(),
+                    covered_jobs: Vec::new(),
                     grant_id: "local-owner-grant".into(),
                     owner_user_id: "local".into(),
                     holder_pid: holder.pid,
@@ -1333,6 +1334,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
                 },
                 holder,
                 adopted: Vec::new(),
+                covered_jobs: Vec::new(),
                 clock: None,
             },
         );

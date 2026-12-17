@@ -3,6 +3,11 @@ use super::*;
 use crate::runtime::command::KernelCaller;
 use crate::runtime::kernel_access::{process::ProcessIdentity, Refusal};
 
+/// Local Unix-socket header carrying a covered scheduled job credential.
+/// Accepted only over `ws+unix://` alongside same-UID `SO_PEERCRED`; rejected on TCP.
+pub(super) const ACCESS_JOB_HEADER: &str = "x-chariox-access-job";
+const MAX_ACCESS_JOB_HEADER_BYTES: usize = 256;
+
 pub(super) async fn admit_frame(
     connection: &IncomingConnection<'_>,
     peer: &ProcessIdentity,
@@ -16,12 +21,13 @@ pub(super) async fn admit_frame(
         outgoing_tx,
         close_tx,
         close_requested,
+        access_job_token,
         bound_grant,
         ..
     } = *connection;
 
     let runtime_state = router.runtime_state();
-    // Status reads only the caller's own chain, so every local peer may ask, covered or not.
+    // Status reads only the caller's own chain (or covered job credential), so every local peer may ask.
     if let KernelIncomingFrame::Request {
         request_id,
         request: crate::local::LocalDaemonRequest::GetKernelAccessStatus(request),
@@ -29,7 +35,11 @@ pub(super) async fn admit_frame(
         ..
     } = frame
     {
-        let (response, error) = match runtime_state.kernel_access_status(peer, request.holder_pid) {
+        let (response, error) = match runtime_state.kernel_access_status_with_job(
+            peer,
+            request.holder_pid,
+            access_job_token,
+        ) {
             Ok(status) => (
                 Some(
                     serde_json::to_value(crate::local::LocalDaemonResponse::KernelAccessStatus {
@@ -146,12 +156,17 @@ pub(super) async fn admit_frame(
     {
         let covered = {
             let mut binding = bound_grant.lock().expect("bound grant poisoned");
-            let covered =
-                runtime_state.cover_kernel_access_process(peer, binding.as_deref(), request);
-            if let Ok((grant_id, _)) = &covered {
-                binding.get_or_insert_with(|| grant_id.clone());
+            let from_job_only = is_job_token_only(&runtime_state, peer, access_job_token);
+            if from_job_only {
+                Err(Refusal::CoverFromJob.error())
+            } else {
+                let covered =
+                    runtime_state.cover_kernel_access_process(peer, binding.as_deref(), request);
+                if let Ok((grant_id, _)) = &covered {
+                    binding.get_or_insert_with(|| grant_id.clone());
+                }
+                covered
             }
-            covered
         };
         let (response, error) = match covered {
             Ok((grant_id, process)) => (
@@ -188,8 +203,65 @@ pub(super) async fn admit_frame(
         );
         return Err(());
     }
-    // Row 405: the owner's agent, from its own shell, has the owner's authority here and,
-    // with --kernel, on the owner's other kernels. Only payments and secrets are refused.
+    // Row 819: an OS-covered agent covers a scheduled job (launchd, cron, systemd timer).
+    // A covered scheduled job cannot recursively cover another job.
+    if let KernelIncomingFrame::Request {
+        request_id,
+        request: crate::local::LocalDaemonRequest::CoverKernelAccessJob(request),
+        kernel: None,
+        ..
+    } = frame
+    {
+        let covered = {
+            let mut binding = bound_grant.lock().expect("bound grant poisoned");
+            if is_job_token_only(&runtime_state, peer, access_job_token) {
+                Err(Refusal::CoverFromJob.error())
+            } else {
+                let covered =
+                    runtime_state.cover_kernel_access_job(peer, binding.as_deref(), request);
+                if let Ok((grant_id, _)) = &covered {
+                    binding.get_or_insert_with(|| grant_id.clone());
+                }
+                covered
+            }
+        };
+        let (response, error) = match covered {
+            Ok((grant_id, job)) => (
+                Some(
+                    serde_json::to_value(
+                        crate::local::LocalDaemonResponse::KernelAccessJobCovered { grant_id, job },
+                    )
+                    .unwrap(),
+                ),
+                None,
+            ),
+            Err(e) => (
+                None,
+                Some(match Refusal::exact(&e) {
+                    Some(refusal) => refusal.transport_error_for(peer.pid),
+                    None => map_kernel_error(&e),
+                }),
+            ),
+        };
+        let _ = try_send_outgoing_frame(
+            outgoing_tx,
+            close_tx,
+            close_requested,
+            &runtime.transport_health,
+            KernelOutgoingFrame::Response {
+                kernel: None,
+                request_id: request_id.clone(),
+                response: Box::new(response),
+                error,
+            },
+            None,
+            None,
+        );
+        return Err(());
+    }
+    // Row 405: the owner's agent, from its own shell (or a scheduled job it covered), has
+    // the owner's authority here and, with --kernel, on the owner's other kernels.
+    // Only payments and secrets are refused.
     let reach_prefix = crate::runtime::state::reach::REACH_PREFIX;
     let reach = if bound
         .as_deref()
@@ -198,6 +270,15 @@ pub(super) async fn admit_frame(
         runtime_state
             .reach_for_peer(peer)
             .ok()
+            .or_else(|| {
+                access_job_token.and_then(|token| {
+                    runtime_state
+                        .reach_for_job_token(peer, token)
+                        .ok()
+                        .flatten()
+                        .map(|(caller, _)| caller)
+                })
+            })
             .filter(|reach| bound.as_ref().is_none_or(|id| id == &reach.id))
     } else {
         None
@@ -310,7 +391,29 @@ pub(super) async fn admit_frame(
                 return Err(());
             }
         };
-        let covered = existing_grant.is_some();
+        let job_covered = if existing_grant.is_some() {
+            false
+        } else if let Some(token) = access_job_token {
+            match runtime_state.access_grant_for_job_token(peer, token) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(refusal) => {
+                    deny_frame(
+                        runtime,
+                        outgoing_tx,
+                        close_tx,
+                        close_requested,
+                        frame,
+                        refusal,
+                        peer,
+                    );
+                    return Err(());
+                }
+            }
+        } else {
+            false
+        };
+        let covered = existing_grant.is_some() || job_covered;
         if (bound.is_some() && !covered) || (covered && !request.reattach_only) {
             let refusal = if covered {
                 Refusal::AlreadyGranted
@@ -438,18 +541,40 @@ pub(super) async fn admit_frame(
     let (grant, verdict) = {
         let mut binding = bound_grant.lock().expect("bound grant poisoned");
         let candidates = runtime_state.access_grants_for(peer);
-        let grant = candidates.as_ref().ok().and_then(|candidates| {
-            candidates
-                .iter()
-                .find(|grant| {
-                    binding
-                        .as_ref()
-                        .is_none_or(|id| id == &grant.summary.grant_id)
-                })
-                .cloned()
-        });
+        let mut job_refusal = None;
+        let grant = candidates
+            .as_ref()
+            .ok()
+            .and_then(|candidates| {
+                candidates
+                    .iter()
+                    .find(|grant| {
+                        binding
+                            .as_ref()
+                            .is_none_or(|id| id == &grant.summary.grant_id)
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                let token = access_job_token?;
+                match runtime_state.access_grant_for_job_token(peer, token) {
+                    Ok(Some((grant, _)))
+                        if binding
+                            .as_ref()
+                            .is_none_or(|id| id == &grant.summary.grant_id) =>
+                    {
+                        Some(grant)
+                    }
+                    Ok(_) => None,
+                    Err(refusal) => {
+                        job_refusal = Some(refusal);
+                        None
+                    }
+                }
+            });
         let verdict = match &grant {
             None if candidates.is_err() => Err(Refusal::Unconfirmed),
+            None if job_refusal.is_some() => Err(job_refusal.unwrap()),
             // A socket stays bound to its first grant: once that is gone, so is access.
             None => match runtime_state.access_end_for(peer) {
                 Some(ended) => Err(ended),
@@ -609,9 +734,33 @@ fn deny_frame(
     );
 }
 
+fn is_job_token_only(
+    runtime_state: &crate::runtime::state::KernelRuntimeState,
+    peer: &ProcessIdentity,
+    access_job_token: Option<&str>,
+) -> bool {
+    let Some(token) = access_job_token else {
+        return false;
+    };
+    let os_covered = runtime_state
+        .access_grants_for(peer)
+        .is_ok_and(|grants| !grants.is_empty())
+        || runtime_state.reach_for_peer(peer).is_ok();
+    if os_covered {
+        return false;
+    }
+    runtime_state
+        .access_grant_for_job_token(peer, token)
+        .is_ok_and(|found| found.is_some())
+        || runtime_state
+            .reach_for_job_token(peer, token)
+            .is_ok_and(|found| found.is_some())
+}
+
 pub(super) fn delivery_live(
     runtime: &crate::runtime::state::KernelRuntimeState,
     peer: Option<&crate::runtime::kernel_access::process::ProcessIdentity>,
+    access_job_token: Option<&str>,
     bound: &std::sync::Mutex<Option<String>>,
 ) -> bool {
     peer.is_none_or(|peer| {
@@ -624,9 +773,9 @@ pub(super) fn delivery_live(
                     if id.starts_with("sudo:") {
                         runtime.sudo_peer_live(id, peer)
                     } else if id.starts_with(crate::runtime::state::reach::REACH_PREFIX) {
-                        runtime.reach_peer_live(id, peer)
+                        runtime.reach_peer_live_with_job(id, peer, access_job_token)
                     } else {
-                        runtime.access_grant_live(id, peer)
+                        runtime.access_grant_live_with_job(id, peer, access_job_token)
                     }
                 })
     })
@@ -659,8 +808,12 @@ fn separate_pid_namespace_error() -> KernelTransportError {
 )]
 async fn accept_unix_websocket(
     stream: tokio::net::UnixStream,
-) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>> {
-    tokio::time::timeout(
+) -> Option<(
+    tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    Option<zeroize::Zeroizing<String>>,
+)> {
+    let mut access_job_token = None;
+    let socket = tokio::time::timeout(
         super::WEBSOCKET_HANDSHAKE_TIMEOUT,
         accept_hdr_async(
             stream,
@@ -673,13 +826,42 @@ async fn accept_unix_websocket(
                     *error.status_mut() = StatusCode::FORBIDDEN;
                     return Err(error);
                 }
+                let mut job_headers = request.headers().get_all(ACCESS_JOB_HEADER).iter();
+                if let Some(first) = job_headers.next() {
+                    if job_headers.next().is_some() {
+                        let mut error =
+                            ErrorResponse::new(Some("Duplicate access job header".into()));
+                        *error.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(error);
+                    }
+                    let Ok(raw) = first.to_str() else {
+                        let mut error =
+                            ErrorResponse::new(Some("Invalid access job header".into()));
+                        *error.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(error);
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > MAX_ACCESS_JOB_HEADER_BYTES
+                        || trimmed
+                            .chars()
+                            .any(|ch| ch.is_control() || ch.is_whitespace())
+                    {
+                        let mut error =
+                            ErrorResponse::new(Some("Invalid access job header".into()));
+                        *error.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(error);
+                    }
+                    access_job_token = Some(zeroize::Zeroizing::new(trimmed.to_owned()));
+                }
                 Ok(response)
             },
         ),
     )
     .await
     .ok()
-    .and_then(Result::ok)
+    .and_then(Result::ok)?;
+    Some((socket, access_job_token))
 }
 
 // The refusal path for a peer in a separate Linux PID namespace: only Linux reports one.
@@ -775,7 +957,7 @@ async fn serve_connection_with_peer(
 ) {
     match peer {
         Ok(peer) => {
-            if let Some(socket) = accept_unix_websocket(stream).await {
+            if let Some((socket, access_job_token)) = accept_unix_websocket(stream).await {
                 let _ = serve_kernel_socket(
                     runtime,
                     router,
@@ -783,6 +965,7 @@ async fn serve_connection_with_peer(
                     socket,
                     KernelConnectionClass::Unauthenticated,
                     Some(peer),
+                    access_job_token,
                     None,
                     true,
                 )
@@ -798,7 +981,7 @@ async fn serve_connection_with_peer(
                     "reason": "separate_pid_namespace",
                 }),
             );
-            if let Some(socket) = accept_unix_websocket(stream).await {
+            if let Some((socket, _)) = accept_unix_websocket(stream).await {
                 serve_separate_pid_namespace_socket(socket).await;
             }
         }

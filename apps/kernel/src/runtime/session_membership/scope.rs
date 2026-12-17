@@ -783,6 +783,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::RequestKernelAccess(_)
         | LocalDaemonRequest::GetKernelAccessStatus(_)
         | LocalDaemonRequest::CoverKernelAccessProcess(_)
+        | LocalDaemonRequest::CoverKernelAccessJob(_)
         | LocalDaemonRequest::ListKernelAccessGrants(_)
         | LocalDaemonRequest::RestartKernel(_)
         | LocalDaemonRequest::ListOwnerInteractions(_)

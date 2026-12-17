@@ -755,6 +755,8 @@ export type KernelAccessGrant = {
   expires_at_ms?: number | null
   /** Protocol 641: the background processes the grant covers by name; absent when none. */
   covered?: KernelCoveredProcess[]
+  /** Protocol 1041 (row 819): the scheduled jobs the grant covers by name; absent when none. */
+  covered_jobs?: KernelCoveredJobSummary[]
   /** Protocol 1039: the durable identity backing this grant when durable re-attach is approved. */
   durable_identity_id?: string
 }
@@ -766,7 +768,10 @@ export type DurableKernelAccessIdentity = {
   approved_at_ms: number
 }
 export type KernelCoveredProcess = { pid: number; start: number; executable: string }
+export type KernelCoveredJob = { job_id: string; name: string; file: string }
+export type KernelCoveredJobSummary = { job_id: string; name: string }
 export type KernelAccessCoveredResponse = { KernelAccessCovered: { grant_id: string; process: KernelCoveredProcess } }
+export type KernelAccessJobCoveredResponse = { KernelAccessJobCovered: { grant_id: string; job: KernelCoveredJob } }
 export type KernelAccessGrantedResponse = { KernelAccessGranted: { grant: KernelAccessGrant } }
 /** Protocol 938: one holder identity's access, as the kernel resolves it; never another process's. */
 export type KernelAccessStatus = {
