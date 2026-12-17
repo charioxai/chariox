@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 const TIMED_OUT: &str = "Camera operation timed out.";
 /// A viewfinder picture that takes longer than this is a sensor that does not deliver.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(6);
+/// Sensors that are not offered. On the OnePlus 6 the rear imx519 never delivers a frame through libcamera
+/// 0.4.0's PipeWire node (rc 124 after 20 s, in the plain and the product pipeline), and stopping it with requests
+/// still queued aborts PipeWire (`pipeline_handler.cpp:375 queuedRequests_.empty()`), which takes the phone's call
+/// audio with it. Nothing may start it until its stall is understood.
+const STALL_PRONE_SENSORS: [&str; 1] = ["imx519"];
+/// How long a tool that has to stop gets to close its stream before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 /// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
 const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
@@ -202,7 +209,8 @@ impl LinuxCameraBackend {
             "max-files=1".into(),
         ]);
         let mut cmd = self.command("gst-launch-1.0");
-        cmd.arg("-q").args(&args);
+        // -e: an interrupt ends the stream with EOS, so a stopped capture closes its camera stream cleanly.
+        cmd.arg("-q").arg("-e").args(&args);
         let out = match run_command_bounded(cmd, timeout) {
             Ok(out) => out,
             Err(detail) => {
@@ -456,6 +464,9 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             .and_then(Value::as_str)
             .or_else(|| props.get("device.product.name").and_then(Value::as_str))
             .unwrap_or("camera");
+        if STALL_PRONE_SENSORS.contains(&nick) {
+            continue;
+        }
         let id = props
             .get("api.libcamera.path")
             .and_then(Value::as_str)
@@ -696,6 +707,27 @@ pub(crate) fn drop_stalled(
         .collect()
 }
 
+/// Interrupt the tool and give it a moment to close its camera stream: a capture that is killed outright leaves
+/// PipeWire stopping the camera with requests still queued, which libcamera 0.4.0 asserts on (PipeWire aborts).
+fn stop_gracefully(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: plain `kill(2)` on the pid of our own child, which we have not waited for yet.
+            unsafe { libc::kill(pid, libc::SIGINT) };
+            let until = Instant::now() + STOP_GRACE;
+            while Instant::now() < until {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub(crate) fn run_command_bounded(
     mut cmd: Command,
     timeout: Duration,
@@ -733,9 +765,8 @@ pub(crate) fn run_command_bounded(
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err("Camera operation timed out.".to_string());
+                    stop_gracefully(&mut child);
+                    break Err(TIMED_OUT.to_string());
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }

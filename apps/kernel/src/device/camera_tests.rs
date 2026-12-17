@@ -358,13 +358,15 @@ fn pipewire_parser_recognizes_oneplus6_sensors() {
             }
         }
     ]);
+    // The rear imx519 is not offered: it never delivers a frame and stopping it aborts PipeWire.
     let nodes = parse_pipewire_camera_nodes(&dump, true);
-    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].device.facing, CameraFacing::Back);
+    assert_eq!(nodes[0].device.name, "Back Camera (imx376)");
     assert!(nodes[0].device.has_flash);
-    assert_eq!(nodes[0].device.rotation_degrees, 90);
-    assert_eq!(nodes[2].device.facing, CameraFacing::Front);
-    assert!(!nodes[2].device.has_flash);
+    assert_eq!(nodes[0].device.rotation_degrees, 270);
+    assert_eq!(nodes[1].device.facing, CameraFacing::Front);
+    assert!(!nodes[1].device.has_flash);
 }
 
 #[test]
@@ -409,6 +411,11 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
 // ---- Row 1338: a sensor that stalls, plain failures, flash at capture (OnePlus 6 findings of 12-17) ----
 
 fn oneplus6_pipewire_dump() -> serde_json::Value {
+    phone_pipewire_dump("imx519")
+}
+
+/// The phone's three nodes, the rear main sensor under `rear_main_nick`.
+fn phone_pipewire_dump(rear_main_nick: &str) -> serde_json::Value {
     let node = |id: u32, serial: u32, location: &str, path: &str, nick: &str, rotation: u32| {
         json!({
             "id": id,
@@ -440,7 +447,7 @@ fn oneplus6_pipewire_dump() -> serde_json::Value {
             114,
             "back",
             "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
-            "imx519",
+            rear_main_nick,
             90
         ),
         node(
@@ -464,23 +471,23 @@ fn a_stalled_sensor_leaves_the_list_so_the_other_back_camera_is_the_default() {
     use std::collections::HashMap;
     use std::time::Instant;
 
-    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
-    // Sorted by hardware path, the hanging imx519 is the first back camera and so the default.
+    // A second rear sensor that is not on the excluded list; sorted by hardware path it is the default back camera.
+    let nodes = parse_pipewire_camera_nodes(&phone_pipewire_dump("imx999"), true);
     assert_eq!(
         camera_names(&nodes),
         [
-            "Back Camera 2 (imx519)",
+            "Back Camera 2 (imx999)",
             "Back Camera (imx376)",
             "Front Camera (imx371)"
         ]
     );
-    let imx519 = nodes[0].device.id.clone();
+    let hung = nodes[0].device.id.clone();
     let imx376 = nodes[1].device.id.clone();
     let base = Instant::now();
     let soon = base + Duration::from_secs(1);
 
     let mut stalled = HashMap::new();
-    stalled.insert(imx519.clone(), base);
+    stalled.insert(hung, base);
     let kept = drop_stalled(nodes.clone(), &stalled, soon);
     assert_eq!(
         camera_names(&kept),
@@ -517,11 +524,11 @@ fn a_failed_capture_reaches_the_person_as_one_plain_sentence() {
     };
     let gst = "GstV4l2Src:v4l2src0 (node msm_vfe1_video3): Failed to allocate required memory. \
                gst_v4l2src_decide_allocation(): Buffer pool activation failed. Internal data stream error.";
-    let failed = message(capture_failure("photo", &nodes[2], gst, false));
+    let failed = message(capture_failure("photo", &nodes[1], gst, false));
     assert_eq!(failed, "The camera could not take the picture. Try again.");
     let stalled = message(capture_failure(
         "photo",
-        &nodes[1],
+        &nodes[0],
         "Camera operation timed out.",
         true,
     ));
@@ -529,7 +536,7 @@ fn a_failed_capture_reaches_the_person_as_one_plain_sentence() {
         stalled,
         "The back camera did not respond. Try again, or pick another camera in Settings."
     );
-    let video = message(capture_failure("video", &nodes[2], gst, false));
+    let video = message(capture_failure("video", &nodes[1], gst, false));
     assert_eq!(video, "The camera could not record the video. Try again.");
     for text in [&failed, &stalled, &video] {
         assert!(
@@ -654,9 +661,9 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
 
     // A `pw-dump` that fails after it once worked (a camera was busy) leaves the list as it was.
     let working = backend();
-    assert_eq!(working.discover_cameras().unwrap().len(), 3);
+    assert_eq!(working.discover_cameras().unwrap().len(), 2);
     std::fs::write(&broken, "").unwrap();
-    assert_eq!(working.discover_cameras().unwrap().len(), 3);
+    assert_eq!(working.discover_cameras().unwrap().len(), 2);
 
     // Without a list that worked and with PipeWire running, the person hears the service is busy: the raw v4l2 nodes
     // of a libcamera phone cannot take a picture.
@@ -670,4 +677,48 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
         }
         other => panic!("expected the service-busy refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn the_rear_main_sensor_that_aborts_pipewire_is_not_offered_and_the_other_back_camera_is_the_default(
+) {
+    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    assert_eq!(
+        camera_names(&nodes),
+        ["Back Camera (imx376)", "Front Camera (imx371)"]
+    );
+}
+
+#[test]
+fn a_capture_tool_that_has_to_stop_is_interrupted_and_closes_before_it_is_killed() {
+    use super::camera_linux::run_command_bounded;
+    use std::process::Command;
+    use std::time::Instant;
+
+    let temp = TestTempDir::new("camera-graceful-stop");
+    // Closes its "stream" (writes a marker) when interrupted: a SIGKILL would leave no marker.
+    let marker = temp.path().join("closed");
+    let script = format!(
+        "trap 'echo closed > \"{}\"; exit 0' INT; while :; do sleep 0.05; done",
+        marker.display()
+    );
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &script]);
+    let started = Instant::now();
+    let error = run_command_bounded(cmd, Duration::from_millis(300)).unwrap_err();
+    assert_eq!(error, "Camera operation timed out.");
+    assert!(
+        marker.exists(),
+        "the tool was killed before it could close its stream"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // A tool that ignores the interrupt is still stopped, after the grace.
+    let mut stubborn = Command::new("sh");
+    stubborn.args(["-c", "trap '' INT; while :; do sleep 0.05; done"]);
+    let started = Instant::now();
+    let error = run_command_bounded(stubborn, Duration::from_millis(200)).unwrap_err();
+    assert_eq!(error, "Camera operation timed out.");
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(8));
 }
