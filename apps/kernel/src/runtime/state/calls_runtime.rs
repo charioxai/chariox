@@ -366,7 +366,10 @@ impl KernelRuntimeState {
                             .open_calls()
                             .into_iter()
                             .map(|call| OpenCall {
-                                lines: calls.lines(&call.call_id, 0),
+                                lines: calls
+                                    .conversation(&call.call_id)
+                                    .map(|conversation| conversation.live_lines())
+                                    .unwrap_or_default(),
                                 call,
                             })
                             .collect(),
@@ -696,7 +699,7 @@ impl KernelRuntimeState {
         let now = self.call_agent_now();
         match (now.bound, now.refusal) {
             (Some(bound), None) => {
-                // The Phone Room is its owner's; a live voice on the call is that person's choice and key.
+                // The Phone Room is its owner's; a live voice and call recognition use that person's choices and key.
                 let owner_id = self
                     .owned
                     .session_store

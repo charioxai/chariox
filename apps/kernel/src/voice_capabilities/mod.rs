@@ -57,7 +57,7 @@ impl VoiceProviderDescriptor {
 pub const VOICE_PROVIDERS: &[VoiceProviderDescriptor] = &[
     VoiceProviderDescriptor {
         id: "local-whisper",
-        display_name: "On this kernel (Whisper)",
+        display_name: "On this kernel (speech recognition)",
         capabilities: &[VoiceCapability::Listen],
         local: true,
     },

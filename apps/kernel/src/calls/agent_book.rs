@@ -10,8 +10,8 @@ use crate::local::{
 };
 
 use super::agent_call::{
-    start_voice, AgentConversation, CallVoiceEngine, ConversationEnd, DISCLOSURE_INCOMING,
-    DISCLOSURE_OUTGOING, LOCAL_VOICE_SERVICES,
+    local_voice_services, start_voice, AgentConversation, CallVoiceEngine, ConversationEnd,
+    DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
 };
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::book::{PlaceOutcome, TrackedCall};
@@ -25,7 +25,7 @@ use crate::voice_capabilities::{LiveVoicePick, LiveVoiceSettings};
 /// The agent a call is handed to and what the person asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentBinding {
-    /// The owner of the agent's Room: a live voice uses this person's key.
+    /// The owner of the agent's Room: a live voice and call recognition use this person's choices and key.
     pub owner_id: String,
     pub session_id: String,
     pub agent_id: String,
@@ -87,7 +87,10 @@ impl VoiceAudit {
     fn cascade(fallback: Option<String>) -> Self {
         Self {
             mode: CallVoiceMode::Cascade,
-            services: LOCAL_VOICE_SERVICES.iter().map(|s| s.to_string()).collect(),
+            services: local_voice_services()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             fallback,
         }
     }
@@ -216,8 +219,9 @@ impl CallService {
         conversation: &Arc<AgentConversation>,
         greeting: String,
         engine: CallVoiceEngine,
+        owner_id: &str,
     ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
-        let opened = self.open_parts(tracked).await;
+        let opened = self.open_parts(tracked, owner_id).await;
         let (parts, config) = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -260,6 +264,7 @@ impl CallService {
     async fn open_parts(
         &self,
         tracked: &TrackedCall,
+        owner_id: &str,
     ) -> Result<(super::agent_call::CallVoiceParts, CallAgentConfig), DaemonError> {
         let handle = self
             .lock()
@@ -274,7 +279,8 @@ impl CallService {
                 )
             })?;
         let kit = Arc::clone(&self.voice_kit);
-        let parts = tokio::task::spawn_blocking(move || kit.open(&handle))
+        let owner = owner_id.to_owned();
+        let parts = tokio::task::spawn_blocking(move || kit.open(&handle, &owner))
             .await
             .map_err(|error| refuse("calls_voice_unavailable", error.to_string(), true))??;
         let direction = match tracked.snapshot.direction {
@@ -297,7 +303,7 @@ impl CallService {
     fn live_voice_stopped(&self, call_id: &str, reason: String) {
         if let Some(open) = self.lock().calls.get_mut(call_id) {
             let mut services = open.snapshot.audit.voice_services.clone();
-            services.extend(LOCAL_VOICE_SERVICES.iter().map(|s| s.to_string()));
+            services.extend(local_voice_services().iter().map(|s| s.to_string()));
             VoiceAudit {
                 mode: CallVoiceMode::Cascade,
                 services,
@@ -409,7 +415,13 @@ impl CallService {
             return Err(error);
         }
         let voice = match self
-            .open_voice(&tracked, &conversation, greeting.clone(), engine)
+            .open_voice(
+                &tracked,
+                &conversation,
+                greeting.clone(),
+                engine,
+                &binding.owner_id,
+            )
             .await
         {
             Ok(opened) => opened,
@@ -574,7 +586,7 @@ impl CallService {
             )
             .await;
         match self
-            .open_voice(&tracked, &conversation, greeting, engine)
+            .open_voice(&tracked, &conversation, greeting, engine, &owner_id)
             .await
         {
             Ok(voice) => {

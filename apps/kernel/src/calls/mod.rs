@@ -50,14 +50,13 @@ use serde::{Deserialize, Serialize};
 
 pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
-    normalize_call_pcm_for_whisper, resample_pcm16_linear, run_call_voice_duplex,
-    split_spoken_sentences, BufferCallAudioSink, CallAgentConfig, CallAgentResponder,
-    CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallAudioSink, CallFuture,
-    CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
-    CallTranscriptSpeaker, DuplexCallRunSummary, DuplexConversation, InterruptibleReplyOutcome,
-    LocalWhisperCallTranscriber, OutboundFrameResult, PreparedOutboundReply, ResponderOnly,
-    VecTranscriptObserver, DEFAULT_OFFLINE_FALLBACK_REPLY, DEFAULT_OUTBOUND_FRAME_BYTES,
-    MAX_CALLER_UTTERANCE_BYTES,
+    normalize_call_pcm, resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences,
+    BufferCallAudioSink, CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn,
+    CallAudioDebugConfig, CallAudioSink, CallFuture, CallLoopEvent, CallTranscriber,
+    CallTranscriptEvent, CallTranscriptObserver, CallTranscriptSpeaker, DuplexCallRunSummary,
+    DuplexConversation, InterruptibleReplyOutcome, LocalCallTranscriber, OutboundFrameResult,
+    PreparedOutboundReply, ResponderOnly, VecTranscriptObserver, DEFAULT_OFFLINE_FALLBACK_REPLY,
+    DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
 };
 pub use alsa_bridge::{
     AlsaCallAudioSink, AlsaCallBridge, AlsaCallCapture, AlsaCallConfig, CallAudioCapture,
@@ -209,6 +208,7 @@ impl CallService {
     pub fn new_with_mmcli(
         dir: PathBuf,
         vault: crate::config::UserCredentialVaultConfig,
+        dictation: Arc<crate::dictation::DictationService>,
     ) -> Arc<Self> {
         let state_root = dir
             .parent()
@@ -219,7 +219,7 @@ impl CallService {
             Arc::new(MmcliModemBackend::new()),
             Arc::new(DspCallBridge::new()),
         );
-        service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root));
+        service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root, dictation));
         service.live_voice.vault = Some(vault);
         service.follows_modem_manager = true;
         service.into_arc()

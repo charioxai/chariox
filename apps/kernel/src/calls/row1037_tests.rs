@@ -428,11 +428,10 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
 
     // 1. Warm PersistentPiperEngine: verify multi-sentence synthesis + zero warm crash.
     let piper = Arc::new(PersistentPiperEngine::new());
-    let transcriber = Arc::new(
-        LocalWhisperCallTranscriber::from_dictation_dir(&dictation_dir).with_languages(
-            crate::dictation::languages::RecognitionLanguages::Only(vec!["en".into()]),
-        ),
-    );
+    let transcriber = Arc::new(LocalCallTranscriber::for_phone_call(
+        crate::dictation::DictationService::new(dictation_dir.clone()),
+        "owner",
+    ));
     let responder = Arc::new(StaticResponder {
         reply: Ok(
             "Thank you for counting to ten. I have recorded your message for the owner."

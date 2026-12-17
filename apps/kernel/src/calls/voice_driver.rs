@@ -70,7 +70,7 @@ pub(super) async fn run_call_voice_duplex_owned(
 
     let mut in_flight_tts: Option<JoinHandle<Result<Vec<u8>, DaemonError>>> = None;
     // A second utterance interrupts audio, not the preceding message. Poll
-    // transcription in capture order, one Whisper inference at a time.
+    // transcription in capture order, one recognition at a time.
     let mut turns: VecDeque<CallFuture<'static, String>> = VecDeque::new();
     let mut capture_eof = false;
     let mut pacer = PlaybackPacer::new();
@@ -146,7 +146,12 @@ pub(super) async fn run_call_voice_duplex_owned(
                         }
                         _ => {}
                     }
-                    // Silence while Whisper is working is still the caller's turn.
+                    // A preview of the next turn must never replace a previous turn
+                    // whose final transcript has yet to reach the conversation.
+                    if turns.is_empty() && event == CallLoopEvent::Listening {
+                        session.advance_caller_caption().await;
+                    }
+                    // Silence while recognition is working is still the caller's turn.
                     let event = if !turns.is_empty() && event == CallLoopEvent::Silent {
                         CallLoopEvent::Listening
                     } else {

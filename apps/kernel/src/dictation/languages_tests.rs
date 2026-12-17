@@ -60,26 +60,3 @@ fn the_phone_language_is_the_locales_primary_subtag() {
     assert_eq!(language_of_locale("C.UTF-8"), None);
     assert_eq!(language_of_locale("POSIX"), None);
 }
-
-#[test]
-fn a_call_reads_the_owners_choice_and_otherwise_the_phone_language() {
-    let dir = crate::test_temp_dir::TestTempDir::new("dictation-languages-read");
-    std::fs::write(
-        dir.path().join("settings.json"),
-        r#"{"recognition": {"alice": {"languages": ["es", "en"], "auto_detect": false}}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        read_recognition_languages(dir.path(), Some("alice")),
-        RecognitionLanguages::Only(vec!["es".into(), "en".into()])
-    );
-    assert_eq!(
-        read_recognition_languages(dir.path(), Some("bob")),
-        RecognitionLanguages::Only(vec![phone_language()])
-    );
-    // The phone's call recognizer has no owner: the one person who chose.
-    assert_eq!(
-        read_recognition_languages(dir.path(), None),
-        RecognitionLanguages::Only(vec!["es".into(), "en".into()])
-    );
-}
