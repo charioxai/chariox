@@ -126,6 +126,17 @@
       }
     },
     {
+      "name": "camera_open_view",
+      "description": "Show the viewfinder or the album (saved photos and videos) in the open Camera window",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["view"],
+        "properties": { "view": { "type": "string", "enum": ["viewfinder", "album"] } }
+      }
+    },
+    {
       "name": "camera_read_media",
       "description": "Read a captured file for gallery preview",
       "effect": "read",
