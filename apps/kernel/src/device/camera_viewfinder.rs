@@ -90,7 +90,7 @@ impl ViewfinderStream {
                 let exited = Arc::new(AtomicBool::new(false));
                 let (stop_tx, stop_rx) = mpsc::sync_channel(1);
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-                let owner = spawn_session_owner(
+                let owner = match spawn_session_owner(
                     cmd,
                     dir.clone(),
                     Arc::clone(&last_asked),
@@ -98,7 +98,13 @@ impl ViewfinderStream {
                     self.idle,
                     stop_rx,
                     ready_tx,
-                )?;
+                ) {
+                    Ok(owner) => owner,
+                    Err(failure) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(failure);
+                    }
+                };
                 match ready_rx.recv() {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {

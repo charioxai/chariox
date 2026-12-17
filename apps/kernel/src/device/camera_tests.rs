@@ -1331,3 +1331,44 @@ fn stop_gracefully_is_a_no_op_for_an_already_exited_child() {
     // Must return immediately without signalling the reaped PID.
     stop_gracefully(&mut child);
 }
+
+#[tokio::test]
+async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
+    let temp = TestTempDir::new("camera-preview-closed-reject");
+    let (services, _save_dir) = test_services(&temp);
+
+    // Closed before StartViewfinder: rejected without calling backend.preview_frame.
+    let err = services
+        .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Camera viewfinder closed"),
+        "{err}"
+    );
+
+    services
+        .handle_camera_for_actor(CameraCommand::StartViewfinder { camera_id: None }, "ui")
+        .await
+        .unwrap();
+    let CameraResult::Preview { .. } = services
+        .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+        .await
+        .unwrap()
+    else {
+        panic!("expected Preview while viewfinder open");
+    };
+
+    services
+        .handle_camera_for_actor(CameraCommand::StopViewfinder {}, "ui")
+        .await
+        .unwrap();
+    let err = services
+        .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Camera viewfinder closed"),
+        "{err}"
+    );
+}

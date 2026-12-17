@@ -418,7 +418,6 @@ impl CameraController {
                 {
                     let mut guard = self.lock_inner()?;
                     guard.active.viewfinder_open = false;
-                    guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
                     if guard.in_flight_captures == 0 {
                         guard.active.in_use = false;
                         guard.active.recording = false;
@@ -433,6 +432,10 @@ impl CameraController {
                     }
                 }
                 let _capture_guard = self.capture_lock.lock().await;
+                {
+                    let mut guard = self.lock_inner()?;
+                    guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+                }
                 if disable_torch {
                     let backend = self.backend.clone();
                     let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
@@ -446,8 +449,18 @@ impl CameraController {
                 Ok(CameraResult::State { state })
             }
             CameraCommand::PreviewFrame {} => {
+                let epoch = {
+                    let guard = self.lock_inner()?;
+                    if !guard.active.viewfinder_open {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_viewfinder_closed".into(),
+                            message: "Camera viewfinder closed.".into(),
+                        });
+                    }
+                    guard.viewfinder_epoch
+                };
                 let cameras = self.discover_cameras().await?;
-                let (selected, resolution, zoom_tenths, flash, epoch) = {
+                let (selected, resolution, zoom_tenths, flash) = {
                     let guard = self.lock_inner()?;
                     let selected = resolve_camera(
                         &cameras,
@@ -471,20 +484,17 @@ impl CameraController {
                         .settings
                         .zoom_tenths
                         .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
-                    (
-                        selected,
-                        res,
-                        zoom,
-                        guard.config.settings.flash,
-                        guard.viewfinder_epoch,
-                    )
+                    (selected, res, zoom, guard.config.settings.flash)
                 };
                 let _capture_guard = self.capture_lock.lock().await;
-                if self.lock_inner()?.viewfinder_epoch != epoch {
-                    return Err(DaemonError::MachineRequest {
-                        code: "camera_viewfinder_closed".into(),
-                        message: "Camera viewfinder closed.".into(),
-                    });
+                {
+                    let guard = self.lock_inner()?;
+                    if guard.viewfinder_epoch != epoch || !guard.active.viewfinder_open {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_viewfinder_closed".into(),
+                            message: "Camera viewfinder closed.".into(),
+                        });
+                    }
                 }
                 let backend = self.backend.clone();
                 let cam_clone = selected.clone();
