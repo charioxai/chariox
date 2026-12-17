@@ -225,6 +225,10 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
+        // Row 1370: contained phone-surface room commands (zero context-budget growth).
+        Some(
+            "calls" | "recents" | "contacts" | "notifications" | "inbox" | "settings" | "device",
+        ) => Ok(()),
         Some("kernel")
             if matches!(tokens, [_, verb] if matches!(verb.as_str(), "status" | "list-local" | "list-account"))
                 || matches!(tokens, [_, verb, _] if matches!(verb.as_str(), "unlink" | "undo-unlink")) =>

@@ -21,10 +21,18 @@ pub struct CallRequest {
 }
 
 impl CallRequest {
-    /// The one call op an agent may send (through the owner's gateway, from any of the owner's kernels): a request
-    /// to this phone's call agent. Every other op is the person's.
+    /// Call ops an owner's agent may send (through the owner's gateway, from any of the owner's
+    /// kernels): requesting a call from this phone's call agent, and read-only call status,
+    /// Recents history, and call transcripts (Row 1370). Active call control stays with the person
+    /// or the designated call agent's `chariox.call.*` tools.
     pub fn open_to_agents(&self) -> bool {
-        matches!(self.command, CallCommand::RequestCall { .. })
+        matches!(
+            self.command,
+            CallCommand::RequestCall { .. }
+                | CallCommand::Status
+                | CallCommand::History { .. }
+                | CallCommand::Read { .. }
+        )
     }
 }
 

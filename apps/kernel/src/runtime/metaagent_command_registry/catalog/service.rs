@@ -19,11 +19,11 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths} on this machine, or {all: true} for the whole Trash; sync_create {path, machines:[{machine,path}], name?, ignore_patterns?, machine?}; sync_list {machine?}; sync_status|sync_pause|sync_resume|sync_remove {sync_id, machine?}. Fields of other actions are refused.",
     },
     MetaCommandDoc {
-        name: "notifications", aliases: &[], usage: "notifications <action> ['<json>']",
-        examples: &["notifications list_inbox", r#"notifications snooze '{"card_ids":["c1"],"until_ms":1800000000000}'"#],
-        tags: &["notifications", "inbox", "snooze", "mute", "subscription"], intents: &["read notifications", "snooze or dismiss a notification", "manage notification subscriptions"],
+        name: "notifications", aliases: &["inbox"], usage: "notifications <list|list_inbox|mark_read|mark_unread|dismiss|snooze|mute|unmute|...> [card_id] ['<json>']",
+        examples: &["notifications list", "notifications list_inbox", "notifications mark_read <card_id>", r#"notifications snooze '{"card_ids":["c1"],"until_ms":1800000000000}'"#],
+        tags: &["notifications", "inbox", "cards", "alerts", "unread", "snooze", "mute", "subscription"], intents: &["read pending notifications and inbox cards", "snooze or dismiss a notification", "manage notification subscriptions"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "list_inbox; mark_read|mark_unread|dismiss {card_ids}; snooze {card_ids, until_ms?}; mute|unmute {agent_id} of your own Room; list_subscriptions; set_mode {subscription_id, mode: queue|steer}; pause|resume|test|trace|remove {subscription_id}; set_subscriber {subscription_id, agent_id}. All but mute take machine?.",
+        description: "list / list_inbox; mark_read|mark_unread|dismiss [card_id] or {card_ids}; snooze [card_id] {card_ids?, until_ms?}; mute|unmute {agent_id} or [card_id]; list_subscriptions; set_mode {subscription_id, mode: queue|steer}; pause|resume|test|trace|remove {subscription_id}; set_subscriber {subscription_id, agent_id}. To send a new notification use chariox.notify_person. Takes machine? or kernel?.",
     },
     MetaCommandDoc {
         name: "machines", aliases: &[], usage: "machines <action> ['<json>']",

@@ -78,8 +78,13 @@ pub(super) fn meta_command_success_result(
 
 pub(super) fn redacted_meta_command_for_payload(command: &str) -> String {
     let Ok(tokens) = crate::runtime::metaagent_command_registry::tokenize_command(command) else {
-        return command.to_string();
+        return crate::transport::runtime_tools::phone_surfaces::redact_unparsed_command(command)
+            .unwrap_or_else(|| command.to_string());
     };
+    if let Some(redacted) = crate::transport::runtime_tools::phone_surfaces::redact_command(&tokens)
+    {
+        return redacted;
+    }
     match (
         tokens.first().map(String::as_str),
         tokens.get(1).map(String::as_str),

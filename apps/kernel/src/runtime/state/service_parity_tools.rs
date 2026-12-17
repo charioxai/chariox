@@ -21,9 +21,37 @@ pub(crate) fn service_family(first: &str) -> Option<&'static str> {
     })
 }
 
+/// Phone-surface `notifications` shorthands (`notifications`, `notifications list|status|read`,
+/// positional `<card_id>`, or `kernel` JSON routing) belong to `phone_surfaces::command_request`
+/// (Row 1370), while `service_parity_tools` keeps `list_inbox`, subscription commands, and JSON
+/// `{card_ids}` / `{agent_id}` / `machine` forms (Row 1140).
+fn is_phone_surface_notifications_form(command: &str) -> bool {
+    let (first, rest) = first_word(command);
+    if !first.eq_ignore_ascii_case(NOTIFICATIONS) {
+        return false;
+    }
+    let (action, args) = first_word(rest);
+    if action.is_empty() || matches!(action, "list" | "status" | "read") {
+        return true;
+    }
+    if matches!(action, "mark_read" | "dismiss" | "snooze" | "mute") {
+        let trimmed = args.trim();
+        if !trimmed.is_empty()
+            && ((!trimmed.starts_with('{') && !trimmed.starts_with("'{"))
+                || trimmed.contains("\"kernel\""))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A service command's family and action as command tokens, read from the raw line: its JSON
 /// arguments are free text (an apostrophe in a reply or a file name), so they are not tokenized.
 pub(crate) fn service_command_tokens(command: &str) -> Option<Vec<String>> {
+    if is_phone_surface_notifications_form(command) {
+        return None;
+    }
     let (first, rest) = first_word(command);
     service_family(first)?;
     let (action, _) = first_word(rest);
@@ -42,6 +70,9 @@ pub(crate) fn service_command_tokens(command: &str) -> Option<Vec<String>> {
 pub(crate) fn service_command(
     command: &str,
 ) -> Option<Result<(&'static str, serde_json::Value), DaemonError>> {
+    if is_phone_surface_notifications_form(command) {
+        return None;
+    }
     let (first, rest) = first_word(command);
     let family = service_family(first)?;
     let (action, json) = first_word(rest);

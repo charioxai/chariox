@@ -649,6 +649,10 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
                 message: "routed vault command: `vault uses <add|remove> '<json>'`".to_string(),
             }),
         },
+        // Row 1370: phone-surface room commands validate actions and JSON options in `phone_surfaces::command_request`.
+        "calls" | "recents" | "contacts" | "notifications" | "inbox" | "settings" | "device" => {
+            Some(MetaCommandExecutionPolicy::Routed)
+        }
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)
@@ -873,6 +877,28 @@ fn synonyms_for(term: &str) -> &'static [&'static str] {
         "task" => &["prompt", "delegate", "workflow"],
         "tell" => &["prompt", "delegate"],
         "tool" => &["mcp", "skill", "capability"],
+        "addre" => &["contacts", "contact", "phonebook", "number"],
+        "alert" => &["notifications", "notification", "inbox", "card"],
+        "battery" => &["power", "settings", "setting", "device"],
+        "call" => &["calls", "recents", "recent", "history", "missed"],
+        "contact" => &["contacts", "phonebook", "addre", "number"],
+        "disturb" => &[
+            "dnd",
+            "notifications",
+            "notification",
+            "settings",
+            "setting",
+        ],
+        "history" => &["calls", "recents", "recent", "missed"],
+        "inbox" => &["notifications", "notification", "card"],
+        "missed" => &["calls", "recents", "recent", "history"],
+        "notification" => &["notifications", "inbox", "card"],
+        "number" => &["contacts", "contact", "calls", "recents", "recent"],
+        "people" => &["contacts", "contact", "phonebook"],
+        "phonebook" => &["contacts", "contact", "addre"],
+        "recent" => &["calls", "recents", "history"],
+        "setting" => &["settings", "device", "power", "sound", "display"],
+        "volume" => &["sound", "settings", "setting", "device"],
         "worker" => &["agent"],
         _ => &[],
     }
