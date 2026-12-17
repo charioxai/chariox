@@ -6029,3 +6029,84 @@ test("row 1264: reconcile suppresses audible when Chrome reports both muted and 
   assert.equal(tab.muted, true);
   assert.equal(tab.audible, false, "muted tab must never project audible=true after reconcile");
 }));
+
+test("row 1373: Assistant _bring_to_front opens and navigates in foreground while regular Room agents stay backgrounded", () => using(async ({ host, connection, sent }) => {
+  let active = null;
+  let personSelections = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    const res = await origSend(method, params, session);
+    if (method === "Target.createTarget" && params?.background !== true && res?.targetId) active = res.targetId;
+    if (method === "Target.activateTarget" && params?.targetId) active = params.targetId;
+    return res;
+  };
+  await host.request({ op: "start" });
+  host.tabGroups = {
+    active: async () => active,
+    cachedActive: () => active,
+    personSelection: async () => { personSelections++; },
+    sync: async () => true,
+    close() {},
+    keepalive: async () => {},
+    viewport: () => null,
+  };
+
+  const google = await host.request({ op: "open", url: "https://google.com" });
+  assert.equal(google.active_tab_id, google.tab_id, "person open sets active_tab_id");
+
+  // 1. Regular Room agent open (no _bring_to_front): opens in background, never steals active_tab_id (BTAB-01).
+  sent.length = 0;
+  const roomDocs = await host.request({ op: "open", url: "https://docs.example", focused_agent: true });
+  const roomCreate = sent.find(call => call.method === "Target.createTarget");
+  assert.equal(roomCreate?.params?.background, true, "regular agent open passes background: true");
+  assert.equal(roomDocs.active_tab_id, google.tab_id, "regular agent open leaves person tab in front");
+  assert.ok(host.backgroundHolds.has(host.tabs.get(roomDocs.tab_id).target_id), "regular agent tab holds background lease");
+
+  // 2. Assistant open (_bring_to_front: true): opens in foreground, clears tabGroups guard, updates active_tab_id to Wikipedia.
+  sent.length = 0;
+  const selBeforeOpen = personSelections;
+  const wiki = await host.request({ op: "open", url: "https://wikipedia.org", focused_agent: true, _bring_to_front: true });
+  const wikiCreate = sent.find(call => call.method === "Target.createTarget");
+  assert.notEqual(wikiCreate?.params?.background, true, "Assistant _bring_to_front open must not pass background: true");
+  assert.equal(personSelections, selBeforeOpen + 1, "Assistant _bring_to_front open retires creation-time activation guards");
+  assert.equal(wiki.active_tab_id, wiki.tab_id, "Assistant _bring_to_front open brings Wikipedia to front");
+  assert.equal(host.backgroundHolds.has(host.tabs.get(wiki.tab_id).target_id), false, "foreground Assistant tab does not take a background hold");
+
+  // 3. Person switches back to Google; Assistant navigating its reused/person tab with _bring_to_front activates it again.
+  await host.request({ op: "show_tab", tab_id: google.tab_id, generation: wiki.generation });
+  assert.equal(host.tabState().active_tab_id, google.tab_id);
+
+  sent.length = 0;
+  const selBeforeNav = personSelections;
+  const navWiki = await host.request({
+    op: "navigate",
+    tab_id: wiki.tab_id,
+    generation: wiki.generation,
+    url: "https://en.wikipedia.org/wiki/Mars",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  const wikiTarget = host.tabs.get(wiki.tab_id).target_id;
+  assert.equal(personSelections, selBeforeNav + 1, "Assistant _bring_to_front navigate retires creation-time activation guards");
+  assert.ok(
+    sent.some(call => call.method === "Target.activateTarget" && call.params?.targetId === wikiTarget),
+    "Assistant _bring_to_front navigate activates the target tab in Chromium",
+  );
+  assert.equal(navWiki.active_tab_id, wiki.tab_id, "Assistant _bring_to_front navigate moves active_tab_id to navigated tab");
+
+  // 4. Regular Room agent navigate (no _bring_to_front) never activates or steals active_tab_id.
+  sent.length = 0;
+  const navRoom = await host.request({
+    op: "navigate",
+    tab_id: roomDocs.tab_id,
+    generation: wiki.generation,
+    url: "https://docs.example/page2",
+    focused_agent: true,
+  });
+  assert.equal(
+    sent.some(call => call.method === "Target.activateTarget"),
+    false,
+    "regular agent navigate must not activate its background tab",
+  );
+  assert.equal(navRoom.active_tab_id, wiki.tab_id, "regular agent navigate leaves active_tab_id unchanged");
+}));
