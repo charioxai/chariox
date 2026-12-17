@@ -1,6 +1,7 @@
 import {
   BEFORE_UPDATE,
   DEFAULT_PREPARE_DEADLINE_MS,
+  DICTATION,
   FOOTER_ACTION,
   HANDOFF_ABORT,
   HANDOFF_INPUT,
@@ -88,6 +89,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     ready,
     send,
     sendFooterAction: ({ id, pressed }) => send(pressed !== undefined ? { type: FOOTER_ACTION, id, pressed } : { type: FOOTER_ACTION, id }),
+    sendDictation: payload => send({ type: DICTATION, ...payload }),
     navigate: ({ route, params = {} }) => send({ type: NAVIGATE, route, params }),
     sendExternalFiles: payload => {
       try {

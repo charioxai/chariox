@@ -28,6 +28,7 @@ import { groupMessagesByThread, sortMessageItems } from '../ui/components/messag
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
 import { MailOutboxService } from '../runtime/outbox.mjs';
+import { createComposerController } from '../ui/components/composer.mjs';
 
 describe('HTML iframe sandbox & strict CSP generation', () => {
   it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
@@ -717,5 +718,157 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     assert.equal(state.selectedMessage.starred, false);
     assert.equal(state.selectedThreadMessages[0].unread, true);
     assert.equal(state.selectedThreadMessages[0].starred, false);
+  });
+
+  it('row 1360: Mail compose has a mic button, Listening/Stop/Transcribing UI, inline errors, blurs on phone, and inserts dictated text ready to send', async () => {
+    const html = fs.readFileSync(path.resolve(import.meta.dirname, '../ui/index.html'), 'utf8');
+    assert.match(html, /id="btn-compose-mic"/, 'index.html includes Mail compose mic button');
+    assert.match(html, /id="cmp-dictation-bar"/, 'index.html includes Mail compose dictation status bar');
+    assert.match(html, /id="cmp-dictation-error"/, 'index.html includes Mail compose dictation error container');
+
+    // Minimal DOM stub for composer controller testing
+    const makeEl = (tag = 'div') => {
+      const listeners = new Map();
+      const classes = new Set();
+      const attrs = new Map();
+      let blurred = 0;
+      let focused = 0;
+      const el = {
+        tagName: tag.toUpperCase(),
+        value: '',
+        textContent: '',
+        innerText: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+        disabled: false,
+        checked: false,
+        dataset: {},
+        classList: {
+          add: (...c) => c.forEach((x) => classes.add(x)),
+          remove: (...c) => c.forEach((x) => classes.delete(x)),
+          toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        removeAttribute: (k) => attrs.delete(k),
+        addEventListener: (t, fn) => {
+          if (!listeners.has(t)) listeners.set(t, []);
+          listeners.get(t).push(fn);
+        },
+        click: () => { for (const fn of listeners.get('click') || []) fn({ target: el, preventDefault() {} }); },
+        blur: () => { blurred += 1; },
+        focus: () => { focused += 1; },
+        get _blurred() { return blurred; },
+        get _focused() { return focused; },
+        querySelectorAll: () => [],
+        insertBefore: () => {},
+        replaceChildren: () => {},
+      };
+      return el;
+    };
+
+    const actions = [];
+    let emitDictation = () => {};
+    const plainEl = makeEl('textarea');
+    plainEl.value = 'Hello';
+    plainEl.selectionStart = 5;
+    plainEl.selectionEnd = 5;
+    const htmlEl = makeEl('div');
+    const micBtn = makeEl('button');
+    const barEl = makeEl('div');
+    barEl.classList.add('hidden');
+    const labelEl = makeEl('span');
+    const stopBtn = makeEl('button');
+    const errEl = makeEl('div');
+    errEl.classList.add('hidden');
+    const errTextEl = makeEl('span');
+    const errDismissBtn = makeEl('button');
+
+    const prevWindow = globalThis.window;
+    globalThis.window = { matchMedia: () => ({ matches: true }) };
+    try {
+      const composer = createComposerController({
+        modalEl: makeEl('div'),
+        titleEl: makeEl('h2'),
+        identitySelectEl: makeEl('select'),
+        toWrapEl: makeEl('div'),
+        toInputEl: makeEl('input'),
+        ccWrapEl: makeEl('div'),
+        ccInputEl: makeEl('input'),
+        bccWrapEl: makeEl('div'),
+        bccInputEl: makeEl('input'),
+        subjectInputEl: makeEl('input'),
+        modeToggleBtnEl: makeEl('button'),
+        formatBarEl: makeEl('div'),
+        plainTextareaEl: plainEl,
+        htmlEditorEl: htmlEl,
+        dropzoneEl: makeEl('div'),
+        fileInputEl: makeEl('input'),
+        attachmentsEl: makeEl('div'),
+        readReceiptEl: makeEl('input'),
+        scheduleInputEl: makeEl('input'),
+        autosaveStatusEl: makeEl('span'),
+        correspondentDatalistEl: makeEl('datalist'),
+        saveDraftBtnEl: makeEl('button'),
+        discardBtnEl: makeEl('button'),
+        sendBtnEl: makeEl('button'),
+        closeBtnEl: makeEl('button'),
+        outboxModalEl: makeEl('div'),
+        outboxListEl: makeEl('div'),
+        outboxFlushBtnEl: makeEl('button'),
+        outboxCloseBtnEl: makeEl('button'),
+        micBtnEl: micBtn,
+        dictationBarEl: barEl,
+        dictationLabelEl: labelEl,
+        dictationStopBtnEl: stopBtn,
+        dictationErrorEl: errEl,
+        dictationErrorTextEl: errTextEl,
+        dictationErrorDismissBtnEl: errDismissBtn,
+        dictation: {
+          toggle: () => { actions.push('toggle'); return Promise.resolve({ ok: true }); },
+          stop: () => { actions.push('stop'); return Promise.resolve({ ok: true }); },
+          cancel: () => { actions.push('cancel'); return Promise.resolve({ ok: true }); },
+          onEvent: (fn) => { emitDictation = fn; return () => {}; },
+        },
+        callBackend: async () => ({}),
+        callbacks: {},
+      });
+
+      // Clicking mic on phone blurs textarea and starts dictation
+      micBtn.click();
+      assert.deepEqual(actions, ['toggle']);
+      assert.ok(plainEl._blurred >= 1, 'tapping Mail compose mic on phone blurs the textarea');
+
+      // Listening state shows bar + Stop button
+      emitDictation({ phase: 'listening' });
+      assert.equal(barEl.classList.contains('hidden'), false);
+      assert.equal(barEl.dataset.dictationStatus, 'listening');
+      assert.match(labelEl.textContent, /Listening/);
+      assert.equal(micBtn.getAttribute('aria-pressed'), 'true');
+
+      // Tapping Stop sends stop/toggle and transitions to Transcribing
+      stopBtn.click();
+      assert.equal(actions.at(-1), 'stop');
+      emitDictation({ phase: 'transcribing' });
+      assert.equal(barEl.dataset.dictationStatus, 'transcribing');
+      assert.match(labelEl.textContent, /Transcribing/);
+
+      // Final words insert into plain body ready to send without popping keyboard
+      emitDictation({ phase: 'idle', words: 'from phone' });
+      assert.equal(plainEl.value, 'Hello from phone');
+      assert.equal(barEl.classList.contains('hidden'), true);
+      assert.equal(plainEl._focused, 0, 'inserting words on phone does not focus textarea');
+
+      // Error surfaces cleanly in inline alert and dismisses
+      emitDictation({ phase: 'idle', error: 'No speech was heard. Try the microphone again and speak clearly.' });
+      assert.equal(errEl.classList.contains('hidden'), false);
+      assert.match(errTextEl.textContent, /No speech was heard/i);
+      errDismissBtn.click();
+      assert.equal(errEl.classList.contains('hidden'), true);
+      composer.close();
+    } finally {
+      globalThis.window = prevWindow;
+    }
   });
 });

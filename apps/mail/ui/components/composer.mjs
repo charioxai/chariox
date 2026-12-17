@@ -110,6 +110,14 @@ export function createComposerController({
   outboxListEl,
   outboxFlushBtnEl,
   outboxCloseBtnEl,
+  micBtnEl,
+  dictationBarEl,
+  dictationLabelEl,
+  dictationStopBtnEl,
+  dictationErrorEl,
+  dictationErrorTextEl,
+  dictationErrorDismissBtnEl,
+  dictation,
   callBackend,
   callbacks,
 }) {
@@ -139,8 +147,117 @@ export function createComposerController({
   }
 
   subjectInputEl?.addEventListener('input', markDirty);
-  plainTextareaEl?.addEventListener('input', markDirty);
-  htmlEditorEl?.addEventListener('input', markDirty);
+  plainTextareaEl?.addEventListener('input', () => { clearDictationError(); markDirty(); });
+  htmlEditorEl?.addEventListener('input', () => { clearDictationError(); markDirty(); });
+
+  let dictationPhase = 'idle';
+  let dictationAnchor = null;
+
+  function isCompactPhone() {
+    return Boolean(typeof window !== 'undefined' && window.matchMedia?.('(max-width: 700px)')?.matches);
+  }
+
+  function clearDictationError() {
+    if (dictationErrorTextEl) dictationErrorTextEl.textContent = '';
+    dictationErrorEl?.classList.add('hidden');
+  }
+
+  function showDictationError(message) {
+    if (!message) { clearDictationError(); return; }
+    if (dictationErrorTextEl) dictationErrorTextEl.textContent = message;
+    dictationErrorEl?.classList.remove('hidden');
+  }
+
+  function insertWordsIntoText(existing, anchor, rawWords) {
+    const words = String(rawWords || '').trim();
+    if (!words) return existing;
+    const start = Math.max(0, Math.min(anchor?.start ?? existing.length, existing.length));
+    const end = Math.max(start, Math.min(anchor?.end ?? start, existing.length));
+    const before = existing.slice(0, start);
+    const after = existing.slice(end);
+    const needSpaceBefore = before.length > 0 && !/[\s(\[{“‘"']$/.test(before) && !/^[,.;:!?)\]}]/.test(words);
+    const needSpaceAfter = after.length > 0 && !/^[\s,.;:!?)\]}]/.test(after);
+    return `${before}${needSpaceBefore ? ' ' : ''}${words}${needSpaceAfter ? ' ' : ''}${after}`;
+  }
+
+  function syncDictationUi(phase) {
+    dictationPhase = phase;
+    const listening = phase === 'listening';
+    const transcribing = phase === 'transcribing';
+    const label = listening ? 'Stop microphone' : transcribing ? 'Transcribing' : 'Use microphone';
+    if (micBtnEl) {
+      micBtnEl.dataset.dictationPhase = phase;
+      micBtnEl.setAttribute('aria-label', label);
+      micBtnEl.setAttribute('aria-pressed', String(listening));
+      if (transcribing) micBtnEl.setAttribute('aria-busy', 'true');
+      else micBtnEl.removeAttribute('aria-busy');
+    }
+    if (dictationBarEl) {
+      dictationBarEl.dataset.dictationStatus = phase === 'idle' ? '' : phase;
+      dictationBarEl.classList.toggle('hidden', phase === 'idle');
+    }
+    if (dictationLabelEl) {
+      dictationLabelEl.textContent = listening ? 'Listening…' : transcribing ? 'Transcribing…' : '';
+    }
+    dictationStopBtnEl?.classList.toggle('hidden', !listening);
+  }
+
+  function handleDictationEvent(event) {
+    if (!event || typeof event !== 'object') return;
+    if (event.phase === 'idle' || event.phase === 'listening' || event.phase === 'transcribing') {
+      syncDictationUi(event.phase);
+      if (event.phase === 'listening') clearDictationError();
+    }
+    if (typeof event.words === 'string' && event.words.trim()) {
+      clearDictationError();
+      if (isHtmlMode && htmlEditorEl) {
+        const base = htmlEditorEl.innerText || htmlEditorEl.textContent || '';
+        htmlEditorEl.textContent = insertWordsIntoText(base, dictationAnchor, event.words);
+      } else if (plainTextareaEl) {
+        plainTextareaEl.value = insertWordsIntoText(plainTextareaEl.value, dictationAnchor, event.words);
+      }
+      dictationAnchor = null;
+      markDirty();
+    }
+    if (typeof event.error === 'string' && event.error.trim()) {
+      showDictationError(event.error.trim());
+    } else if (event.error === null) {
+      clearDictationError();
+    }
+  }
+
+  dictation?.onEvent?.(handleDictationEvent);
+
+  dictationErrorDismissBtnEl?.addEventListener('click', clearDictationError);
+  dictationStopBtnEl?.addEventListener('click', () => {
+    void Promise.resolve(dictation?.stop?.()).catch((err) => showDictationError(err?.message || 'Dictation could not stop.'));
+  });
+  micBtnEl?.addEventListener('click', () => {
+    clearDictationError();
+    if (!dictation?.toggle) {
+      showDictationError('Dictation is unavailable in this window.');
+      return;
+    }
+    if (dictationPhase === 'idle') {
+      if (isHtmlMode && htmlEditorEl) {
+        const len = (htmlEditorEl.innerText || htmlEditorEl.textContent || '').length;
+        dictationAnchor = { start: len, end: len };
+      } else if (plainTextareaEl) {
+        dictationAnchor = {
+          start: plainTextareaEl.selectionStart ?? plainTextareaEl.value.length,
+          end: plainTextareaEl.selectionEnd ?? plainTextareaEl.value.length,
+        };
+      }
+    }
+    if (isCompactPhone()) {
+      plainTextareaEl?.blur?.();
+      htmlEditorEl?.blur?.();
+      subjectInputEl?.blur?.();
+    } else if (!isHtmlMode) {
+      plainTextareaEl?.focus?.();
+    }
+    void Promise.resolve(dictation.toggle()).catch((err) => showDictationError(err?.message || 'Dictation could not start.'));
+  });
 
   modeToggleBtnEl?.addEventListener('click', () => {
     isHtmlMode = !isHtmlMode;
@@ -496,6 +613,10 @@ export function createComposerController({
 
   function close() {
     clearTimeout(autosaveTimer);
+    if (dictationPhase !== 'idle') void Promise.resolve(dictation?.cancel?.()).catch(() => {});
+    syncDictationUi('idle');
+    clearDictationError();
+    dictationAnchor = null;
     isOpen = false;
     dirty = false;
     modalEl?.classList.add('hidden');
