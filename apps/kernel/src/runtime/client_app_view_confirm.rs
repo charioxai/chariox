@@ -32,6 +32,11 @@ use crate::session::{
 pub const CONFIRM_CHOICE_ID: &str = "confirm";
 pub const CANCEL_CHOICE_ID: &str = "cancel";
 
+const APP_VIEW_CONFIRMATION_CARD_TYPE: &str = "app_view_confirmation";
+const MAIL_APP_ID: &str = "com.chariox.mail";
+const MAIL_SEND_ACTION: &str = "mail_send";
+const MAIL_TITLE_RECIPIENT_MAX_CHARS: usize = 80;
+
 /// Default timeout for a Desktop App confirmation card (seconds).
 pub const CONFIRMATION_TIMEOUT_SEC: u64 = 300;
 /// Maximum preview rows accepted from a backend `confirmationView` tool.
@@ -373,6 +378,52 @@ fn format_confirmation_input_with_target(
     truncate_utf8_with_note(&redacted, INPUT_MAX_BYTES)
 }
 
+fn is_mail_send_confirmation(frame: &AppConfirmationFrame) -> bool {
+    frame.app_id == MAIL_APP_ID && frame.action_name == MAIL_SEND_ACTION
+}
+
+fn mail_send_card_copy(key: &str, values: &[(&str, &str)]) -> String {
+    let template = crate::session::runtime_card_copy(APP_VIEW_CONFIRMATION_CARD_TYPE, key)
+        .unwrap_or_else(|| {
+            panic!("card {APP_VIEW_CONFIRMATION_CARD_TYPE} has no registered copy `{key}`")
+        });
+    values
+        .iter()
+        .fold(template.to_string(), |text, (name, value)| {
+            text.replace(&format!("{{{name}}}"), value)
+        })
+}
+
+fn mail_send_recipient(preview: Option<&[AppConfirmationPreviewRow]>) -> Option<String> {
+    let raw = preview?
+        .iter()
+        .find(|row| row.label.eq_ignore_ascii_case("to"))?
+        .value
+        .trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("(none)") {
+        return None;
+    }
+    if raw.chars().count() <= MAIL_TITLE_RECIPIENT_MAX_CHARS {
+        return Some(raw.to_owned());
+    }
+    let clipped: String = raw
+        .chars()
+        .take(MAIL_TITLE_RECIPIENT_MAX_CHARS.saturating_sub(1))
+        .collect();
+    Some(format!("{clipped}…"))
+}
+
+fn mail_send_plain_message(preview: Option<&[AppConfirmationPreviewRow]>) -> String {
+    if let Some(rows) = preview.filter(|rows| !rows.is_empty()) {
+        return rows
+            .iter()
+            .map(|row| format!("{}: {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    mail_send_card_copy("mail_send_message", &[])
+}
+
 /// Build the kernel-owned `app-confirm-*` `RuntimeInteraction` card carrying `frame`.
 /// Shared by both `view_agent/confirmation.rs` and `build_desktop_confirmation_card` so there
 /// is a single canonical card construction path.
@@ -382,20 +433,39 @@ pub fn build_confirmation_interaction(
     frame: AppConfirmationFrame,
     timeout_sec: u64,
 ) -> RuntimeInteraction {
-    let action_name = frame.action_name.clone();
-    let app_name = frame.app_name.clone();
-    let publisher_name = frame.publisher_name.clone();
-    let shown = frame.input.clone();
-    RuntimeInteraction::new(
-        interaction_id,
-        agent_id,
-        RuntimeInteractionKind::Choice,
-        RuntimeInteractionLevel::Warning,
-        Some(format!("Confirm {action_name}")),
-        format!(
+    let (title, message, choices) = if is_mail_send_confirmation(&frame) {
+        let title = match mail_send_recipient(frame.preview.as_deref()) {
+            Some(recipient) => {
+                mail_send_card_copy("mail_send_title_to", &[("recipient", &recipient)])
+            }
+            None => mail_send_card_copy("mail_send_title", &[]),
+        };
+        let message = mail_send_plain_message(frame.preview.as_deref());
+        let choices = vec![
+            RuntimeInteractionChoice::new(
+                CONFIRM_CHOICE_ID,
+                mail_send_card_copy("mail_send_send", &[]),
+                CONFIRM_CHOICE_ID,
+                Some(RuntimeInteractionChoiceStyle::Primary),
+            ),
+            RuntimeInteractionChoice::new(
+                CANCEL_CHOICE_ID,
+                mail_send_card_copy("mail_send_cancel", &[]),
+                CANCEL_CHOICE_ID,
+                Some(RuntimeInteractionChoiceStyle::Secondary),
+            ),
+        ];
+        (title, message, choices)
+    } else {
+        let action_name = frame.action_name.clone();
+        let app_name = frame.app_name.clone();
+        let publisher_name = frame.publisher_name.clone();
+        let shown = frame.input.clone();
+        let title = format!("Confirm {action_name}");
+        let message = format!(
             "{app_name} by {publisher_name} asks you to confirm {action_name}.\nInput:\n{shown}"
-        ),
-        vec![
+        );
+        let choices = vec![
             RuntimeInteractionChoice::new(
                 CONFIRM_CHOICE_ID,
                 "Confirm",
@@ -408,7 +478,17 @@ pub fn build_confirmation_interaction(
                 CANCEL_CHOICE_ID,
                 Some(RuntimeInteractionChoiceStyle::Danger),
             ),
-        ],
+        ];
+        (title, message, choices)
+    };
+    RuntimeInteraction::new(
+        interaction_id,
+        agent_id,
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Warning,
+        Some(title),
+        message,
+        choices,
         None,
         Some(timeout_sec),
         Some(CANCEL_CHOICE_ID.into()),
@@ -990,5 +1070,110 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(stale_confirm.code(), "APP_VIEW_STALE");
+    }
+
+    #[test]
+    fn mail_send_card_uses_plain_words_title_and_send_cancel_buttons() {
+        let mut request = sample_request(
+            json!({
+                "rows": [
+                    { "label": "To", "value": "alice@example.com" },
+                    { "label": "Subject", "value": "Q4 update" },
+                    { "label": "Text", "value": "Ready to ship Friday." }
+                ]
+            }),
+            json!({
+                "accountId": "acct-1",
+                "to": ["alice@example.com"],
+                "subject": "Q4 update",
+                "textBody": "Ready to ship Friday.",
+                "messageDigest": "sha256:deadbeef"
+            }),
+        );
+        request.installation_id = "mail".into();
+        request.app_id = "com.chariox.mail".into();
+        request.app_name = "Mail".into();
+        request.publisher_id = "com.chariox".into();
+        request.publisher_name = "Chariox".into();
+        request.action_name = "mail_send".into();
+
+        let card = build_desktop_confirmation_card(&request, None, None).expect("mail card builds");
+        assert_eq!(
+            card.interaction.title(),
+            Some("Send email to alice@example.com?")
+        );
+        assert!(
+            !card.interaction.title().unwrap().contains("mail_send"),
+            "title must not contain raw action jargon"
+        );
+        assert!(card.interaction.message().contains("To: alice@example.com"));
+        assert!(card.interaction.message().contains("Subject: Q4 update"));
+        assert!(card
+            .interaction
+            .message()
+            .contains("Text: Ready to ship Friday."));
+        assert!(
+            !card.interaction.message().contains("Confirm mail_send"),
+            "message must not contain raw Confirm mail_send jargon: {}",
+            card.interaction.message()
+        );
+        assert!(
+            !card.interaction.message().contains("messageDigest")
+                && !card.interaction.message().contains("Input:\n"),
+            "message must not dump raw JSON input: {}",
+            card.interaction.message()
+        );
+        let choices: Vec<_> = card
+            .interaction
+            .choices()
+            .iter()
+            .map(|c| (c.id(), c.label(), c.reply(), c.style()))
+            .collect();
+        assert_eq!(
+            choices,
+            vec![
+                (
+                    CONFIRM_CHOICE_ID,
+                    "Send",
+                    CONFIRM_CHOICE_ID,
+                    Some(RuntimeInteractionChoiceStyle::Primary),
+                ),
+                (
+                    CANCEL_CHOICE_ID,
+                    "Cancel",
+                    CANCEL_CHOICE_ID,
+                    Some(RuntimeInteractionChoiceStyle::Secondary),
+                ),
+            ]
+        );
+        assert_eq!(
+            card.interaction.default_on_timeout(),
+            Some(CANCEL_CHOICE_ID)
+        );
+        let frame = card
+            .interaction
+            .app_confirmation()
+            .expect("app_confirmation frame preserved");
+        assert_eq!(frame.preview.as_ref().map(Vec::len), Some(3));
+        assert!(frame.input.contains("\"messageDigest\""));
+
+        // Without a real recipient row, falls back cleanly to "Send email?".
+        let mut no_to = request.clone();
+        no_to.raw_preview = json!({
+            "rows": [
+                { "label": "To", "value": "(none)" },
+                { "label": "Subject", "value": "Draft check" }
+            ]
+        });
+        let no_to_card = build_desktop_confirmation_card(&no_to, None, None).unwrap();
+        assert_eq!(no_to_card.interaction.title(), Some("Send email?"));
+
+        // Non-Mail apps cannot spoof Mail send-preview copy by naming an action `mail_send`.
+        let mut spoofed = request;
+        spoofed.app_id = "com.other.evil".into();
+        spoofed.app_name = "Other".into();
+        let spoofed_card = build_desktop_confirmation_card(&spoofed, None, None).unwrap();
+        assert_eq!(spoofed_card.interaction.title(), Some("Confirm mail_send"));
+        assert_eq!(spoofed_card.interaction.choices()[0].label(), "Confirm");
     }
 }

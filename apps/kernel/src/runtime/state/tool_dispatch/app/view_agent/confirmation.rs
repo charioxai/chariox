@@ -9,14 +9,11 @@
 use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
-    format_confirmation_input, resolve_confirmation_outcome,
+    build_confirmation_interaction, format_confirmation_input, resolve_confirmation_outcome,
     validate_confirmation_preview_for_installation, ConfirmationAnswer, DesktopConfirmationError,
     CONFIRMATION_TIMEOUT_SEC,
 };
 use crate::runtime::state::runtime_vault_unlock_state::CloseInteractionOnDrop;
-
-const CONFIRM: &str = "confirm";
-const CANCEL: &str = "cancel";
 
 /// The rows a backend answered, within what a card shows: an object with only `rows`, at most
 /// twelve of `{label, value}` plain text with nothing else in them.
@@ -107,46 +104,18 @@ impl KernelRuntimeState {
             full_input,
         );
         // The exact input is formatted here once: the card's frame carries it to every client,
-        // and the message below repeats it for one that reads no frame.
+        // and `build_confirmation_interaction` formats the card's title, message, and choices.
         let frame = AppConfirmationFrame {
             input: format_confirmation_input(input, None, None),
             ..frame
         };
-        let shown = frame.input.clone();
-        let interaction = RuntimeInteraction::new(
-            id.clone(),
-            agent.id(),
-            RuntimeInteractionKind::Choice,
-            RuntimeInteractionLevel::Warning,
-            Some(format!("Confirm {action_name}")),
-            format!(
-                "{} by {} asks you to confirm {action_name}.\nInput:\n{shown}",
-                frame.app_name, frame.publisher_name
-            ),
-            vec![
-                RuntimeInteractionChoice::new(
-                    CONFIRM,
-                    "Confirm",
-                    CONFIRM,
-                    Some(RuntimeInteractionChoiceStyle::Primary),
-                ),
-                RuntimeInteractionChoice::new(
-                    CANCEL,
-                    "Cancel",
-                    CANCEL,
-                    Some(RuntimeInteractionChoiceStyle::Danger),
-                ),
-            ],
-            None,
-            Some(CONFIRMATION_TIMEOUT_SEC),
-            Some(CANCEL.into()),
-        )
-        .with_app_confirmation(frame)
-        .with_native_origin(self.owned.capture_native_interaction_origin(
-            session_id,
-            agent.id(),
-            run_id,
-        ));
+        let interaction =
+            build_confirmation_interaction(id.clone(), agent.id(), frame, CONFIRMATION_TIMEOUT_SEC)
+                .with_native_origin(self.owned.capture_native_interaction_origin(
+                    session_id,
+                    agent.id(),
+                    run_id,
+                ));
         let receiver = self
             .create_runtime_interaction(
                 crate::runtime::state::InteractionSurface::named("app_view_confirmation"),

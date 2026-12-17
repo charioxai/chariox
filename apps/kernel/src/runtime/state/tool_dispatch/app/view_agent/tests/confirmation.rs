@@ -1908,3 +1908,151 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         Err(AppRequestErrorCode::NotFound)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_send_app_view_confirmation_uses_plain_words_keeps_person_only_and_single_card_wait() {
+    use crate::runtime::projection::AgentWaitKind;
+
+    let mut rig = rig();
+    rig.grant().await;
+    let context = backend_context(&rig);
+    let preview = vec![
+        crate::local::AppConfirmationPreviewRow {
+            label: "To".into(),
+            value: "alice@example.com".into(),
+        },
+        crate::local::AppConfirmationPreviewRow {
+            label: "Subject".into(),
+            value: "Friday lunch".into(),
+        },
+        crate::local::AppConfirmationPreviewRow {
+            label: "Text".into(),
+            value: "See you at noon.".into(),
+        },
+    ];
+    let mail_frame = AppConfirmationFrame {
+        installation_id: APP.into(),
+        app_id: "com.chariox.mail".into(),
+        app_name: "Mail".into(),
+        publisher_id: "com.chariox".into(),
+        publisher_name: "Chariox".into(),
+        action_name: "mail_send".into(),
+        input: String::new(),
+        preview: Some(preview.clone()),
+    };
+    let input = json!({
+        "accountId": "acct-1",
+        "to": ["alice@example.com"],
+        "subject": "Friday lunch",
+        "textBody": "See you at noon.",
+        "messageDigest": "sha256:0123456789abcdef"
+    });
+    // Hold an in-flight runtime tool call guard just as `dispatch_authenticated_runtime_tool_call`
+    // does while `chariox.app_view_invoke` blocks inside `ask_person_to_confirm`.
+    let _in_flight_tool = rig.runtime.owned.runtime_tool_call_activity.begin_named(
+        "chariox.app_view_invoke",
+        [rig.run.id().to_owned()],
+        rig.runtime.owned.provider_output_deadlines.clone(),
+    );
+    let ask =
+        rig.runtime
+            .ask_person_to_confirm(rig.run.id(), &rig.agent, &context, mail_frame, &input);
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = pending_confirmation(&rig).await;
+        assert_eq!(card.card_type(), "app_view_confirmation");
+        assert_eq!(card.title(), Some("Send email to alice@example.com?"));
+        assert!(!card.title().unwrap().contains("Confirm mail_send"));
+        assert!(!card.message().contains("Confirm mail_send"));
+        assert!(!card.message().contains("messageDigest"));
+        assert!(!card.message().contains("Input:\n"));
+        assert_eq!(
+            card.choices()
+                .iter()
+                .map(|c| (c.id(), c.label()))
+                .collect::<Vec<_>>(),
+            vec![("confirm", "Send"), ("cancel", "Cancel")]
+        );
+        let frame = card
+            .app_confirmation()
+            .expect("app_confirmation frame attached");
+        assert_eq!(frame.preview.as_ref(), Some(&preview));
+        assert_eq!(serde_json::from_str::<Value>(&frame.input).unwrap(), input);
+        // Full-input inspection (`InspectAppConfirmationInput`) remains backed by the live card.
+        let stored = rig
+            .runtime
+            .app_control()
+            .confirmation_inputs()
+            .get(card.id())
+            .expect("full confirmation input stays inspectable while card is live");
+        assert_eq!(stored.owner, "alice");
+        assert_eq!(stored.session_id, rig.session);
+        assert!(stored.bytes.contains("\"messageDigest\""));
+
+        // Person-only (`UserOnly::AppConfirmation`): neither holder nor owner agent may answer.
+        for answer in [
+            AgentInteractionAnswer::Holder(rig.agent.id()),
+            AgentInteractionAnswer::Owner(rig.agent.id()),
+        ] {
+            let refused = rig.runtime.owned.resolve_runtime_interaction_routed(
+                &rig.session,
+                card.id(),
+                "confirm",
+                None,
+                Some("alice"),
+                false,
+                None,
+                false,
+                false,
+                None,
+                Some(answer),
+            );
+            assert!(
+                refused.is_err(),
+                "an agent must never confirm a person-only mail_send card"
+            );
+        }
+
+        // Kernel emits strictly 1 active interaction and 1 card wait (no split Tool/Card wait).
+        let session = rig.runtime.session_for_state_read(&rig.session).unwrap();
+        assert_eq!(session.active_interactions().len(), 1);
+        let activity = rig
+            .runtime
+            .agent_activity_for_session_with_unread(&session, None);
+        let liveness = &activity
+            .get(rig.agent.id())
+            .expect("agent activity present")
+            .liveness;
+        assert_eq!(
+            liveness.waiting_events.len(),
+            1,
+            "must emit exactly one wait event: {:?}",
+            liveness.waiting_events
+        );
+        assert_eq!(liveness.waiting_events[0].kind, AgentWaitKind::Card);
+        assert_eq!(
+            liveness.waiting_events[0].label,
+            "your answer on 'Send email to alice@example.com?'"
+        );
+        let on = liveness
+            .waiting_on
+            .as_ref()
+            .expect("waiting_on must name the pending card");
+        assert_eq!(
+            on.kind,
+            AgentWaitKind::Card,
+            "blocked tool call waiting on a card must project waiting_on as Card, not Tool: {on:?}"
+        );
+        assert_eq!(on.detail, "'Send email to alice@example.com?'");
+        let line = liveness.wait_line().unwrap_or_default();
+        assert!(
+            !line.starts_with("running "),
+            "wait_line must not prefix a card wait with 'running ': {line}"
+        );
+
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
+            .await
+            .unwrap();
+    });
+    outcome.expect("person clicking Send (confirm) lets mail_send proceed");
+}
