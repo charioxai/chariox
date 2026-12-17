@@ -43,6 +43,14 @@ const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Package downloads: connect and first byte within the Store's 15 s, then the body runs as long as it
+/// keeps moving. A gap of `stall` with no bytes ends it, and so does running past a cap sized by the
+/// signed package length at `min_bytes_per_sec`, so a 13 MB App installs over a slow phone link.
+const STORE_PACKAGE_DOWNLOAD: PackageDownloadLimits = PackageDownloadLimits {
+    first_byte: STORE_HTTP_TIMEOUT,
+    stall: Duration::from_secs(15),
+    min_bytes_per_sec: 64 * 1024,
+};
 const STORE_NOT_CONFIGURED_MESSAGE: &str = "No Store is set up on this machine.";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +110,100 @@ fn http_agent() -> ureq::Agent {
         .timeout(STORE_HTTP_TIMEOUT)
         .redirects(0)
         .build()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PackageDownloadLimits {
+    first_byte: Duration,
+    stall: Duration,
+    min_bytes_per_sec: u64,
+}
+
+impl PackageDownloadLimits {
+    /// The longest a download of `package_bytes` may run in total.
+    fn cap(&self, package_bytes: u64) -> Duration {
+        self.first_byte + Duration::from_secs(package_bytes.div_ceil(self.min_bytes_per_sec.max(1)))
+    }
+}
+
+/// Downloads one package archive of the signed length `package_bytes` under `limits`.
+fn download_package(
+    endpoint: &str,
+    package_bytes: u64,
+    max_bytes: usize,
+    limits: PackageDownloadLimits,
+) -> Result<Vec<u8>, DaemonError> {
+    if package_bytes > max_bytes as u64 {
+        return Err(store_error(
+            "store_payload_too_large",
+            format!("Store App package exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    let started = Instant::now();
+    let cap = limits.cap(package_bytes);
+    // ureq's overall timeout would override the per-read one, so the cap is enforced while reading.
+    let agent = crate::outbound_dial::agent_builder()
+        .timeout_connect(limits.first_byte)
+        .timeout_read(limits.stall.max(limits.first_byte))
+        .redirects(0)
+        .build();
+    let response = match agent.get(endpoint).call() {
+        Ok(res) => res,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(store_error(
+                "store_unavailable",
+                format!("Store package download returned HTTP {code}"),
+            ));
+        }
+        Err(ureq::Error::Transport(err)) => {
+            return Err(store_error(
+                "store_unavailable",
+                format!("failed to download package: {err}"),
+            ));
+        }
+    };
+    if let Some(len) = response
+        .header("content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if len > package_bytes {
+            return Err(store_error(
+                "store_payload_too_large",
+                format!("Store App package is larger than its signed size ({package_bytes} bytes)"),
+            ));
+        }
+    }
+    let mut reader = response.into_reader().take(package_bytes.saturating_add(1));
+    let mut out = Vec::with_capacity(usize::try_from(package_bytes).unwrap_or(0).min(16 << 20));
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut chunk).map_err(|error| {
+            store_error(
+                "store_unavailable",
+                format!("reading Store App package failed: {error}"),
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..read]);
+        if out.len() as u64 > package_bytes {
+            return Err(store_error(
+                "store_payload_too_large",
+                format!("Store App package is larger than its signed size ({package_bytes} bytes)"),
+            ));
+        }
+        if started.elapsed() > cap {
+            return Err(store_error(
+                "store_unavailable",
+                format!(
+                    "Store App package download took longer than {} s; check the connection and try again",
+                    cap.as_secs()
+                ),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn store_error(code: &'static str, message: impl Into<String>) -> DaemonError {
@@ -808,25 +910,15 @@ pub(crate) async fn execute(
 
             let pkg_endpoint = resolve_package_url(&store_url, &entry.package_url)?;
             let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
+            let package_bytes = entry.package_bytes;
             let archive_bytes =
                 tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
-                    let agent = http_agent();
-                    let pkg_res = match agent.get(&pkg_endpoint).call() {
-                        Ok(res) => res,
-                        Err(ureq::Error::Status(code, _)) => {
-                            return Err(store_error(
-                                "store_unavailable",
-                                format!("Store package download returned HTTP {code}"),
-                            ));
-                        }
-                        Err(ureq::Error::Transport(err)) => {
-                            return Err(store_error(
-                                "store_unavailable",
-                                format!("failed to download package: {err}"),
-                            ));
-                        }
-                    };
-                    read_bounded_bytes(pkg_res, max_bytes, "Store App package")
+                    download_package(
+                        &pkg_endpoint,
+                        package_bytes,
+                        max_bytes,
+                        STORE_PACKAGE_DOWNLOAD,
+                    )
                 })
                 .await
                 .map_err(|_| {
@@ -1159,6 +1251,131 @@ pub(crate) async fn dispatch_store_tool(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    /// Serves one package of `len` bytes over loopback HTTP at `bytes_per_sec`, the way a slow phone
+    /// link delivers it. With `stall_after`, it stops sending after that many bytes and holds the
+    /// connection open.
+    fn serve_paced(
+        len: usize,
+        bytes_per_sec: u64,
+        stall_after: Option<usize>,
+        content_length: usize,
+    ) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let started = Instant::now();
+            let chunk = vec![7u8; 16 * 1024];
+            let mut sent = 0usize;
+            while sent < len {
+                if stall_after.is_some_and(|limit| sent >= limit) {
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+                let n = chunk.len().min(len - sent);
+                if stream.write_all(&chunk[..n]).is_err() {
+                    return;
+                }
+                sent += n;
+                let due = Duration::from_secs_f64(sent as f64 / bytes_per_sec as f64);
+                if let Some(wait) = due.checked_sub(started.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        });
+        format!("http://{addr}/v1/packages/com.chariox.univer/1.0.0/pkg.chariox-app")
+    }
+
+    /// Sheets (Univer) is 13,252,608 bytes. Over a 6 Mbit/s phone link it needs about 18 s; the
+    /// Store's former flat 15 s request timeout cut it off ("timed out reading response").
+    #[test]
+    fn a_13_mb_package_downloads_over_a_6_mbit_link() {
+        let len = 13_252_608;
+        let url = serve_paced(len, 6_000_000 / 8, None, len);
+        let started = Instant::now();
+        let bytes = download_package(&url, len as u64, 64 << 20, STORE_PACKAGE_DOWNLOAD)
+            .expect("a steadily moving 13 MB download completes");
+        assert_eq!(bytes.len(), len);
+        assert!(
+            started.elapsed() > STORE_HTTP_TIMEOUT,
+            "the link was really slower than 15 s"
+        );
+    }
+
+    #[test]
+    fn a_stalled_package_download_ends_at_the_stall_limit() {
+        let limits = PackageDownloadLimits {
+            first_byte: Duration::from_secs(2),
+            stall: Duration::from_secs(1),
+            min_bytes_per_sec: 1024,
+        };
+        let len = 1_000_000;
+        let url = serve_paced(len, 10_000_000, Some(200_000), len);
+        let started = Instant::now();
+        let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reading Store App package failed"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_package_download_past_its_size_based_cap_ends() {
+        let limits = PackageDownloadLimits {
+            first_byte: Duration::from_secs(1),
+            stall: Duration::from_secs(5),
+            min_bytes_per_sec: 1_000_000,
+        };
+        let len = 1_000_000;
+        // 250 kB/s moves steadily but would need 4 s; the cap for 1 MB at 1 MB/s is 1 s + 1 s.
+        let url = serve_paced(len, 250_000, None, len);
+        let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        assert!(
+            error.to_string().contains("took longer than 2 s"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_package_larger_than_its_signed_size_is_refused() {
+        let url = serve_paced(300_000, 50_000_000, None, 300_000);
+        let error = download_package(&url, 200_000, 64 << 20, STORE_PACKAGE_DOWNLOAD).unwrap_err();
+        assert!(
+            error.to_string().contains("larger than its signed size"),
+            "{error}"
+        );
+        let error = download_package(
+            "http://127.0.0.1:9/never",
+            70 << 20,
+            64 << 20,
+            STORE_PACKAGE_DOWNLOAD,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds maximum size"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn verify_signed_catalog_accepts_valid_and_rejects_tampered_expired_untrusted() {
