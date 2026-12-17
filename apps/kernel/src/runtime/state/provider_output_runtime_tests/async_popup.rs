@@ -2240,8 +2240,8 @@ done
 }
 
 #[tokio::test]
-async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card() {
-    let f = fixture("row1049-reask-async", true).await;
+async fn row1295_reasking_across_popup_and_blocked_modes_keeps_all_question_cards_open() {
+    let f = fixture("row1295-reask-cross-mode", true).await;
     let first_task = f.begin(&f.prompt_id);
     let first = ask(&f, serde_json::json!({"message": "First async question?"})).await;
     let first_id = first["interaction_id"].as_str().unwrap().to_owned();
@@ -2269,8 +2269,7 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
         .unwrap();
     assert_eq!(f.task(&first_task.task_id).state, ExecutionState::Waiting);
 
-    // Next turn on the same agent asks a new plain question: the earlier-turn question card
-    // must close immediately without spawning an extra wake turn.
+    // Next turn on the same agent asks a second async question: both cards stay open.
     {
         let mut app = f.app.lock().await;
         crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
@@ -2295,23 +2294,13 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
         .iter()
         .map(|card| card.id().to_owned())
         .collect();
-    assert_eq!(
-        active,
-        vec![second_id.clone()],
-        "only the newer question card may stay open"
-    );
-    assert_eq!(f.wake_state(&first_id), "cancelled");
     assert!(
-        f.store()
-            .agent_inbox(&f.room, &f.agent, 0)
-            .unwrap()
-            .iter()
-            .filter(|e| e.source_id == first_id)
-            .all(|e| e.state == "handled"),
-        "superseding an earlier question must not schedule another wake turn"
+        active.contains(&first_id) && active.contains(&second_id),
+        "both async question cards must stay open independently: {active:?}"
     );
+    assert_eq!(f.wake_state(&first_id), "running");
 
-    // Cross-mode: calling chariox.events.blocked in a later turn also closes the prior async card.
+    // Cross-mode: calling chariox.events.blocked in a later turn keeps prior async cards open.
     let token = f
         .runtime
         .owned
@@ -2361,7 +2350,7 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
         &token,
         "chariox.events.blocked",
         &third_task,
-        serde_json::json!({"reason": "Blocked question replaces earlier async question"}),
+        serde_json::json!({"reason": "Blocked question alongside open async cards"}),
     )
     .await
     .unwrap();
@@ -2376,16 +2365,18 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
         .map(|card| card.id().to_owned())
         .collect();
     assert!(
-        !active_after_blocked.contains(&second_id),
-        "events.blocked in a later turn must close the prior async question card: {active_after_blocked:?}"
+        active_after_blocked.contains(&first_id) && active_after_blocked.contains(&second_id),
+        "events.blocked in a later turn must not close prior async question cards: {active_after_blocked:?}"
     );
-    assert_eq!(active_after_blocked.len(), 1, "{active_after_blocked:?}");
-    let blocked_card_id = active_after_blocked[0].clone();
-    assert!(blocked_card_id.starts_with("work-blocked-"));
-    assert_eq!(f.wake_state(&second_id), "cancelled");
+    let blocked_card_id = active_after_blocked
+        .iter()
+        .find(|id| id.starts_with("work-blocked-"))
+        .cloned()
+        .expect("blocked question card is open");
+    assert_eq!(f.wake_state(&second_id), "running");
 
-    // Cross-mode reverse: calling request_popup(wait:false) in a later turn also closes the prior
-    // work-blocked-* question card.
+    // Cross-mode reverse: calling request_popup(wait:false) in a later turn keeps prior
+    // work-blocked-* question card open too.
     let prompt3 = f
         .runtime
         .owned
@@ -2421,7 +2412,7 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
     f.begin(&fourth_prompt);
     let fourth = ask(
         &f,
-        serde_json::json!({"message": "Fourth question replaces blocked card"}),
+        serde_json::json!({"message": "Fourth question alongside open blocked card"}),
     )
     .await;
     let fourth_id = fourth["interaction_id"].as_str().unwrap().to_owned();
@@ -2435,12 +2426,13 @@ async fn row1049_reasking_in_a_later_turn_closes_the_prior_async_question_card()
         .iter()
         .map(|card| card.id().to_owned())
         .collect();
-    assert_eq!(
-        active_after_fourth,
-        vec![fourth_id],
-        "request_popup in a later turn must close the prior work-blocked question card"
-    );
-    assert_eq!(f.task(&third_task.task_id).state, ExecutionState::Cancelled);
+    for id in [&first_id, &second_id, &blocked_card_id, &fourth_id] {
+        assert!(
+            active_after_fourth.contains(id),
+            "card {id} must stay open alongside newer question cards: {active_after_fourth:?}"
+        );
+    }
+    assert_eq!(f.task(&third_task.task_id).state, ExecutionState::Blocked);
 }
 
 #[tokio::test]
@@ -2704,4 +2696,289 @@ async fn row1216_a_question_outlives_a_turn_that_yields_on_another_source() {
 
     // Row 1216: waiting on something else does not withdraw the person's card.
     assert_card_outlived_its_wait(&f, &id).await;
+}
+
+/// Row 1295: concurrent question cards raised by one agent across turns must stay independent and
+/// remain open and answerable, including urgent (`level: "critical"`) question cards answered by
+/// the person's delegated agent (local access grant or forwarded `on_behalf_of` gateway request).
+#[tokio::test]
+async fn row1295_concurrent_question_cards_from_one_agent_stay_independent_and_delegated_agent_can_answer(
+) {
+    let f = fixture("row1295-independent-cards", true).await;
+    let first_task = f.begin(&f.prompt_id);
+    let first = ask(
+        &f,
+        serde_json::json!({
+            "title": "Duplex status",
+            "message": "Did Miguel ring yet?",
+            "level": "critical",
+            "choices": [
+                {"id": "not_yet", "label": "Not yet", "reply": "not_yet"},
+                {"id": "rang", "label": "Rang", "reply": "rang"}
+            ]
+        }),
+    )
+    .await;
+    let first_id = first["interaction_id"].as_str().unwrap().to_owned();
+
+    async fn settle_turn(f: &Fixture) {
+        let prompt = f
+            .runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent)
+            .unwrap()
+            .clone();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let settled = f
+            .runtime
+            .owned
+            .settle_agent_task(&f.room, &f.agent, &prompt, &f.run, false)
+            .unwrap();
+        f.runtime
+            .finish_agent_task_settlement(settled, &prompt)
+            .await
+            .unwrap();
+    }
+    settle_turn(&f).await;
+    assert_eq!(f.task(&first_task.task_id).state, ExecutionState::Waiting);
+
+    // Turn 2 raises a second independent question card.
+    {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+    }
+    let second_prompt = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .id()
+        .to_owned();
+    let second_task = f.begin(&second_prompt);
+    let second = ask(
+        &f,
+        serde_json::json!({
+            "title": "Card-type decision",
+            "message": "Approve app_capacity_pause card type?",
+            "choices": [{"id": "approve", "label": "Approve", "reply": "approve"}]
+        }),
+    )
+    .await;
+    let second_id = second["interaction_id"].as_str().unwrap().to_owned();
+    settle_turn(&f).await;
+    assert_eq!(f.task(&second_task.task_id).state, ExecutionState::Waiting);
+
+    // Turn 3 raises a third independent question card.
+    {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+    }
+    let third_prompt = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent)
+        .unwrap()
+        .id()
+        .to_owned();
+    let _third_task = f.begin(&third_prompt);
+    let third = ask(
+        &f,
+        serde_json::json!({
+            "title": "Drill command",
+            "message": "Start the drill runs now?",
+            "choices": [{"id": "run", "label": "Run", "reply": "run"}]
+        }),
+    )
+    .await;
+    let third_id = third["interaction_id"].as_str().unwrap().to_owned();
+
+    // All three cards must stay open and independent in active_interactions and owner card listing.
+    let active: Vec<String> = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .map(|card| card.id().to_owned())
+        .collect();
+    for id in [&first_id, &second_id, &third_id] {
+        assert!(
+            active.contains(id),
+            "older open question card {id} must not be silently replaced: {active:?}"
+        );
+    }
+    let owner = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let owner_cards = f.runtime.list_owner_interactions(&owner);
+    for id in [&first_id, &second_id, &third_id] {
+        let card = owner_cards
+            .iter()
+            .find(|card| card.interaction_id == *id)
+            .unwrap_or_else(|| panic!("card {id} missing from owner listing: {owner_cards:?}"));
+        assert_eq!(
+            card.person_only, None,
+            "agent question card {id} must be delegated-agent answerable (not person_only)"
+        );
+    }
+
+    // Delegated agent (both via on_behalf_of gateway forward and via local access grant) must be
+    // allowed to answer the older critical question card with "not_yet".
+    let first_answer = crate::local::RespondToInteractionRequest {
+        session_id: f.room.clone(),
+        interaction_id: first_id.clone(),
+        choice_id: "not_yet".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    };
+    let first_request =
+        crate::local::LocalDaemonRequest::RespondToInteraction(first_answer.clone());
+    let on_behalf_of = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-mac".into(),
+        origin_name: Some("Mac".into()),
+        grant_id: "owner-grant-mac".into(),
+        harness: "coordinator".into(),
+    };
+    f.runtime
+        .authorize_on_behalf_of_request(&on_behalf_of, &first_request)
+        .expect("delegated agent on_behalf_of must be allowed to answer critical question card");
+    let grant = f.runtime.insert_access_grant_for_test(&f.room);
+    f.runtime
+        .authorize_external_request(&grant, &first_request)
+        .expect("local access grant holder must be allowed to answer critical question card");
+
+    let answerer = crate::runtime::command::KernelCaller {
+        caller_id: grant.clone(),
+        caller_kind: crate::runtime::command::KernelCallerKind::LocalClient,
+        connection_class: Some(crate::local::KernelConnectionClass::ExternalAgent),
+        user_id: Some(owner.clone()),
+        ..crate::runtime::command::KernelCaller::default()
+    };
+    f.runtime
+        .with_interaction_answerer(&answerer)
+        .answer_terminal_runtime_interaction(
+            &f.room,
+            &first_id,
+            "not_yet",
+            None,
+            Some(&owner),
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::ExternalAgent),
+        )
+        .await
+        .expect("delegated agent answer to first question card succeeds");
+
+    let first_inbox: Vec<_> = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source_id == first_id)
+        .collect();
+    assert!(
+        first_inbox
+            .iter()
+            .any(|e| e.payload["public_answer"]["choice_id"] == "not_yet"),
+        "answer to older card must arrive in the agent's inbox: {first_inbox:?}"
+    );
+
+    // Cards 2 and 3 remain open and independently answerable.
+    for (id, choice) in [(&second_id, "approve"), (&third_id, "run")] {
+        f.runtime
+            .with_interaction_answerer(&answerer)
+            .answer_terminal_runtime_interaction(
+                &f.room,
+                id,
+                choice,
+                None,
+                Some(&owner),
+                None,
+                None,
+                Some(crate::local::KernelConnectionClass::ExternalAgent),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("answering independent card {id} failed: {err}"));
+        let inbox: Vec<_> = f
+            .store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.source_id == *id)
+            .collect();
+        assert!(
+            inbox
+                .iter()
+                .any(|e| e.payload["public_answer"]["choice_id"] == choice),
+            "answer {choice} to card {id} must arrive in inbox: {inbox:?}"
+        );
+    }
+
+    // Security boundary preserved: a Critical Permission card stays strictly person_only.
+    let (perm_tx, _perm_rx) = tokio::sync::oneshot::channel();
+    f.runtime
+        .owned
+        .register_runtime_interaction(
+            crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                crate::session::RuntimeInteraction::new(
+                    "row1295-critical-permission",
+                    &f.agent,
+                    crate::session::RuntimeInteractionKind::Permission,
+                    crate::session::RuntimeInteractionLevel::Critical,
+                    Some("Dangerous tool".into()),
+                    "Confirm irreversible tool call",
+                    vec![crate::session::RuntimeInteractionChoice::new(
+                        "allow", "Allow", "allow", None,
+                    )],
+                    None,
+                    Some(300),
+                    None,
+                ),
+            ),
+            &f.room,
+            perm_tx,
+            None,
+            None,
+            None,
+        )
+        .expect("critical permission registers");
+    let perm_request = crate::local::LocalDaemonRequest::RespondToInteraction(
+        crate::local::RespondToInteractionRequest {
+            session_id: f.room.clone(),
+            interaction_id: "row1295-critical-permission".into(),
+            choice_id: "allow".into(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        },
+    );
+    let perm_err = f
+        .runtime
+        .authorize_on_behalf_of_request(&on_behalf_of, &perm_request)
+        .expect_err("Critical Permission card must remain person_only");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::of(&perm_err),
+        crate::runtime::kernel_access::Refusal::HumanOnly
+    );
 }

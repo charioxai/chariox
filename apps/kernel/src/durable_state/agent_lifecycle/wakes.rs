@@ -262,17 +262,6 @@ impl DurableKernelStateStore {
             .map_err(sql)?;
         payload.map(|payload| decode(&payload)).transpose()
     }
-    /// The turn prompt that armed `id`, if recorded.
-    pub(crate) fn agent_wake_prompt(&self, id: &str) -> Result<Option<String>, DaemonError> {
-        let db = self.lock_connection("agent.lifecycle.wake_prompt")?;
-        db.query_row(
-            "SELECT prompt_id FROM agent_wake_prompts WHERE wake_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)
-    }
     /// The arm receipt belongs to the exact wake, including after it fires.
     pub(crate) fn agent_wake_verification(&self, id: &str) -> Result<Option<u64>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.verification")?;
