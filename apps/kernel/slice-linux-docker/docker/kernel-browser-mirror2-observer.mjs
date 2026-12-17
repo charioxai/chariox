@@ -271,7 +271,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const SHADOW_HOSTS = new Set('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span'.split(' '));
     const SVG_TAGS = new Set('svg g path circle ellipse rect line polyline polygon text tspan textPath use defs symbol clipPath mask marker pattern linearGradient radialGradient stop title desc a image switch view filter feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence style'.split(' '));
     const MATH_TAGS = new Set('math mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mspace mstyle mpadded mphantom menclose semantics annotation merror'.split(' '));
-    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density'.split(' '));
+    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-wheel'.split(' '));
     // Attribute denylist (audit 2026-10-10): every other attribute travels. Names the UA renders or
     // exposes keep values up to 64 KB; any other value up to 1 KB. Credential-like names never travel.
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
@@ -569,7 +569,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
-        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; recordScrollTarget(target); dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
+        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; recordScrollTarget(target); const scrollTarget = target.nodeType === 9 ? (target === document ? document.documentElement : target) : (target.ownerDocument && target.ownerDocument !== document && target === target.ownerDocument.documentElement ? target.ownerDocument : target); dirty.scroll.add(scrollTarget); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
         if (root.nodeType === 9) {
           const bumpRootViewport = () => {
@@ -1140,7 +1140,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (ns === SVG && (tag === 'image' || tag === 'use')) { const key = tag === 'image' ? svgImageKey(node) : spriteKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && formControl(node)) record.form = formRecord(node);
       if (stateful(node)) stateRecord(node, record);
-      if (node.scrollLeft || node.scrollTop) record.scroll = [node.scrollLeft, node.scrollTop];
+      const scrollPos = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop];
+      if (scrollPos[0] || scrollPos[1]) record.scroll = scrollPos;
       spend(64 + JSON.stringify(record.attrs).length);
       remember(record, node);
       if (tag.includes('-') && !node.shadowRoot) { pendingHosts.set(id, node); closedTodo.add(node); }
@@ -1356,9 +1357,27 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       } else {
         for (const doc of new Set([selectedDoc, document, ...roots.values()])) {
           const selected = doc?.nodeType === 9 ? doc.getSelection() : null;
-          if (!selected?.rangeCount || selected.isCollapsed && !selected.anchorNode?.parentElement?.isContentEditable) continue;
-          const anchor = mirrored(selected.anchorNode), focus = mirrored(selected.focusNode);
-          if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: selected.anchorOffset, focus_id: focus, focus_offset: selected.focusOffset }; break; }
+          if (!selected) continue;
+          let anchorNode = selected.anchorNode, anchorOffset = selected.anchorOffset, focusNode = selected.focusNode, focusOffset = selected.focusOffset, collapsed = selected.isCollapsed, hasRange = selected.rangeCount > 0;
+          // In Chromium, a selection or caret inside an open ShadowRoot is retargeted to its host and
+          // reported as collapsed on the light-DOM Selection; recover the real composed endpoints.
+          const shadowRoots = [];
+          for (const root of roots.values()) if (root?.nodeType === 11 && root.ownerDocument === doc && root.host?.isConnected) shadowRoots.push(root);
+          if (shadowRoots.length && typeof selected.getComposedRanges === 'function') {
+            const composed = selected.getComposedRanges({ shadowRoots })[0];
+            if (composed && (!hasRange || collapsed || anchorNode !== composed.startContainer && anchorNode !== composed.endContainer || focusNode !== composed.startContainer && focusNode !== composed.endContainer)) {
+              hasRange = true;
+              collapsed = composed.collapsed;
+              const backward = selected.direction === 'backward';
+              anchorNode = backward ? composed.endContainer : composed.startContainer;
+              anchorOffset = backward ? composed.endOffset : composed.startOffset;
+              focusNode = backward ? composed.startContainer : composed.endContainer;
+              focusOffset = backward ? composed.startOffset : composed.endOffset;
+            }
+          }
+          if (!hasRange || collapsed && !anchorNode?.parentElement?.isContentEditable) continue;
+          const anchor = mirrored(anchorNode), focus = mirrored(focusNode);
+          if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: anchorOffset, focus_id: focus, focus_offset: focusOffset }; break; }
         }
         lastSelection = selection;
       }
@@ -1668,7 +1687,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let active = document.activeElement; while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
       const activeId = active && mirrored(active);
       if (activeId && kindOf.get(activeId) === 'element' && ['input', 'textarea'].includes(active.localName) && !dirty.form.has(active)) formOp(active, activeId, ops);
-      for (const node of dirty.scroll) { const id = node && mirrored(node); if (id && node !== document.documentElement && kindOf.get(id) === 'element') ops.push({ op: 'scroll', id, scroll: [node.scrollLeft, node.scrollTop] }); }
+      for (const node of dirty.scroll) { const id = node && mirrored(node); if (!id || node === document.documentElement) continue; if (node.nodeType === 9 && node !== document && node.defaultView) ops.push({ op: 'scroll', id, scroll: [node.defaultView.scrollX, node.defaultView.scrollY] }); else if (kindOf.get(id) === 'element') { const scroll = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop]; ops.push({ op: 'scroll', id, scroll }); } }
       // CSSOM edits (insertRule/replaceSync, rule.style writes) produce no mutation record: CDP reports
       // them (sheetChanged); the cheap signature (rule count, disabled) still runs every drain.
       for (const [id, entry] of styleNodes) {
@@ -1765,14 +1784,70 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Row 489: a closed root's content can paint outside its host's box (Chromium's PDF body is 0 high, its viewer
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
-      let bounds=box(node),clip=intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]);
+      const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
+      const createsContainingBlock = s => (s.transform && s.transform !== 'none') || (s.filter && s.filter !== 'none') || (s.perspective && s.perspective !== 'none') || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '');
+      const axisAlignedScale = el => {
+        for (let at = el, depth = 0; at && depth < DEPTH; depth++, at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null) ?? at.ownerDocument?.defaultView?.frameElement) {
+          if (at.nodeType !== 1) continue;
+          const s = at.ownerDocument?.defaultView?.getComputedStyle(at);
+          if (!s) continue;
+          if (s.rotate && s.rotate !== 'none') return false;
+          if (s.scale && s.scale !== 'none') {
+            const parts = s.scale.trim().split(/\s+/).map(Number);
+            if (parts.some(n => !Number.isFinite(n) || n <= 0)) return false;
+          }
+          if (s.transform && s.transform !== 'none') {
+            if (typeof DOMMatrixReadOnly === 'undefined') return false;
+            const m = new DOMMatrixReadOnly(s.transform);
+            if (!(m.is2D && m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0)) return false;
+          }
+        }
+        return true;
+      };
+      const clipAncestors = (target, rect) => {
+        if (closedRoots.has(target)) return rect;
+        const doc = target.ownerDocument, view = doc?.defaultView;
+        const pos = view?.getComputedStyle(target).position ?? 'static';
+        if (pos === 'fixed') return rect;
+        let abs = pos === 'absolute';
+        const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
+        for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
+          if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
+          const s = view?.getComputedStyle(at);
+          if (!s) continue;
+          if (abs) {
+            if (s.position === 'static' && !createsContainingBlock(s)) continue;
+            abs = false;
+          }
+          if (s.display !== 'inline') {
+            const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
+            if ((cx || cy) && axisAlignedScale(at)) {
+              const r = at.getBoundingClientRect();
+              const ow = at.offsetWidth, oh = at.offsetHeight;
+              const sx = ow > 0 ? r.width / ow : (moved(at) ? 0 : 1);
+              const sy = oh > 0 ? r.height / oh : (moved(at) ? 0 : 1);
+              if (sx > 0 && sy > 0) {
+                const left = r.x + (at.clientLeft || 0) * sx, top = r.y + (at.clientTop || 0) * sy;
+                const width = at.clientWidth !== undefined ? at.clientWidth * sx : r.width;
+                const height = at.clientHeight !== undefined ? at.clientHeight * sy : r.height;
+                if (cx) rect = intersect(rect, [left, -1e9, width, 2e9]);
+                if (cy) rect = intersect(rect, [-1e9, top, 2e9, height]);
+              }
+            }
+          }
+          if (s.position === 'fixed') break;
+          if (s.position === 'absolute') abs = true;
+        }
+        return rect;
+      };
+      let bounds=box(node),clip=clipAncestors(node,intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]));
       for(let view=node.ownerDocument.defaultView;view !== window;view=view.parent){
         const owner=view.frameElement;if(!owner)throw new Error('mirror2 frame unavailable');
         // The owner's origin maps the child by translation only: a rotated/scaled owner (or ancestor of it) would misplace the crop.
         if(moved(owner))throw new Error('mirror2 region frame transformed');
         const r=owner.getBoundingClientRect(),style=getComputedStyle(owner),x=r.x+owner.clientLeft+(parseFloat(style.paddingLeft)||0),y=r.y+owner.clientTop+(parseFloat(style.paddingTop)||0);
         bounds=[bounds[0]+x,bounds[1]+y,bounds[2],bounds[3]];clip=[clip[0]+x,clip[1]+y,clip[2],clip[3]];
-        clip=intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]);
+        clip=clipAncestors(owner,intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]));
       }
       if(!(clip[2]>0&&clip[3]>0))throw new Error('mirror2 region offscreen');
       const vv=window.visualViewport;
@@ -2018,18 +2093,32 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // ancestor or a same-origin frame owner), which the mirrored DOM applies again: such regions are flagged (the service then needs the
     // element's own pixels, else labelled video).
     const linear = transform => { if (transform === 'none') return false; const m = new DOMMatrixReadOnly(transform); return !(m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1); };
+    const flatAncestor = (node, acrossFrames = false) =>
+      node.assignedSlot ?? node.parentElement ?? node.getRootNode?.()?.host ?? (acrossFrames ? node.ownerDocument?.defaultView?.frameElement : null);
     // A fully transparent or hidden element paints nothing: there is no pixel to capture, and the mirrored element
     // keeps its own opacity/visibility (DuckDuckGo result videos sit at opacity 0 until hovered).
     const invisible = node => {
-      if (node.nodeType !== 1 || getComputedStyle(node).visibility !== 'visible') return true;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) if (at.nodeType === 1 && Number(getComputedStyle(at).opacity) === 0) return true;
+      if (node.nodeType !== 1) return true;
+      const styleOf = el => (el.ownerDocument?.defaultView ?? window).getComputedStyle(el);
+      if (styleOf(node).visibility !== 'visible') return true;
+      for (let at = node, depth = 0, crossedFrame = false; at && depth < DEPTH; depth++) {
+        if (at.nodeType === 1) {
+          const style = styleOf(at), op = style.opacity;
+          if ((op !== '' && op !== undefined && Number(op) === 0) || (crossedFrame && style.visibility !== 'visible') || (at !== node && style.contentVisibility === 'hidden')) return true;
+        }
+        const nextInDoc = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null);
+        if (nextInDoc) { at = nextInDoc; crossedFrame = false; continue; }
+        const frame = at.ownerDocument?.defaultView?.frameElement ?? null;
+        at = frame;
+        crossedFrame = Boolean(frame);
+      }
       return false;
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = getComputedStyle(at), cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
@@ -2043,7 +2132,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const moved = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return true;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = getComputedStyle(at);
         if (linear(style.transform) || style.rotate !== 'none' || style.scale !== 'none') return true;
@@ -2152,9 +2241,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Every ancestor of the cover below the one it shares with the covered region composites it the same way: a half-transparent
       // or filtered wrapper of the cover alone lets the covered region show through.
       const composedOpaque = (cover, below) => {
-        const up = e => e.parentElement ?? (e.parentNode instanceof ShadowRoot ? e.parentNode.host : null), shared = new Set();
-        for (let at = below; at; at = up(at)) shared.add(at);
-        for (let at = up(cover); at && !shared.has(at); at = up(at)) if (!alphaKept(getComputedStyle(at))) return false;
+        const shared = new Set();
+        for (let at = below, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) shared.add(at);
+        for (let at = flatAncestor(cover), depth = 0; at && depth < DEPTH && !shared.has(at); depth++, at = flatAncestor(at)) if (!alphaKept(getComputedStyle(at))) return false;
         return true;
       };
       const opaque = new Map(), isOpaque = (id, node) => {
@@ -2255,8 +2344,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
         let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
-        for (let el = node.assignedSlot ?? node.parentElement ?? node.getRootNode()?.host; !escapedTopLayer && x !== null && y !== null && el && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; el = el.assignedSlot ?? el.parentElement ?? el.getRootNode()?.host) {
+        for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && x !== null && y !== null && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
           const style = getComputedStyle(el);
+          // A display:contents wrapper (e.g. a slot) generates no box: it neither clips nor contains.
+          if (style.display === 'contents') continue;
           const isTopLayer = topLayer(el);
           if (pos === 'fixed') {
             if (!fixedContainingBlock(style)) {
@@ -2438,9 +2529,53 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         a.setSelectionRange(Math.min(...offsets), Math.max(...offsets), offsets[0] > offsets[1] ? 'backward' : 'forward'); return true;
       }
       if (a.nodeType !== 3 || b.nodeType !== 3 || a.ownerDocument !== b.ownerDocument || !Number.isInteger(request.anchor_offset) || !Number.isInteger(request.focus_offset) || request.anchor_offset < 0 || request.anchor_offset > a.length || request.focus_offset < 0 || request.focus_offset > b.length) throw new Error('mirror2 invalid selection');
-      const range = a.ownerDocument.createRange(), pa = a.ownerDocument.createRange(), pb = a.ownerDocument.createRange(); pa.setStart(a, request.anchor_offset); pa.collapse(true); pb.setStart(b, request.focus_offset); pb.collapse(true);
-      if (pa.compareBoundaryPoints(Range.START_TO_START, pb) > 0) { range.setStart(b, request.focus_offset); range.setEnd(a, request.anchor_offset); } else { range.setStart(a, request.anchor_offset); range.setEnd(b, request.focus_offset); }
-      for (const [id, node] of nodes) if (node.ownerDocument === a.ownerDocument && kindOf.get(id) === 'mask' && range.intersectsNode(node)) throw new Error('mirror2 selection intersects protected content');
+      if (a.getRootNode() === b.getRootNode()) {
+        const range = a.ownerDocument.createRange(), pa = a.ownerDocument.createRange(), pb = a.ownerDocument.createRange(); pa.setStart(a, request.anchor_offset); pa.collapse(true); pb.setStart(b, request.focus_offset); pb.collapse(true);
+        if (pa.compareBoundaryPoints(Range.START_TO_START, pb) > 0) { range.setStart(b, request.focus_offset); range.setEnd(a, request.anchor_offset); } else { range.setStart(a, request.anchor_offset); range.setEnd(b, request.focus_offset); }
+        for (const [id, node] of nodes) if (node.ownerDocument === a.ownerDocument && kindOf.get(id) === 'mask' && range.intersectsNode(node)) throw new Error('mirror2 selection intersects protected content');
+      } else {
+        // Cross-shadow selection: Range.compareBoundaryPoints throws WrongDocumentError across root trees;
+        // compare composed flat-tree paths so mask protection still covers every light and shadow node between endpoints.
+        const composedParent = node => node.assignedSlot ?? node.parentNode ?? (node.nodeType === 11 ? node.host : null);
+        const composedContains = (ancestor, target) => {
+          for (let cur = target, depth = 0; cur && depth < 4096; cur = composedParent(cur), depth++) if (cur === ancestor) return true;
+          return false;
+        };
+        const composedPath = node => {
+          const path = [];
+          for (let cur = node, depth = 0; cur && depth < 4096; depth++) {
+            if (cur.assignedSlot) {
+              const assigned = cur.assignedSlot.assignedNodes?.() ?? [];
+              const idx = assigned.indexOf(cur);
+              path.push(idx >= 0 ? idx : 0);
+              cur = cur.assignedSlot;
+            } else if (cur.parentNode) {
+              let idx = 0;
+              for (let sib = cur.parentNode.firstChild; sib && sib !== cur; sib = sib.nextSibling) idx++;
+              path.push(idx);
+              cur = cur.parentNode;
+            } else if (cur.nodeType === 11 && cur.host) {
+              path.push(-1);
+              cur = cur.host;
+            } else break;
+          }
+          path.reverse();
+          return path;
+        };
+        const cmp = (pa, pb) => {
+          const len = Math.min(pa.length, pb.length);
+          for (let i = 0; i < len; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+          return pa.length - pb.length;
+        };
+        const pa = composedPath(a), pb = composedPath(b);
+        const [first, firstPath, second, secondPath] = cmp(pa, pb) > 0 ? [b, pb, a, pa] : [a, pa, b, pb];
+        for (const [id, node] of nodes) {
+          if (node.ownerDocument !== a.ownerDocument || kindOf.get(id) !== 'mask') continue;
+          if (composedContains(node, first) || composedContains(node, second)) throw new Error('mirror2 selection intersects protected content');
+          const pm = composedPath(node);
+          if (cmp(firstPath, pm) <= 0 && cmp(pm, secondPath) <= 0) throw new Error('mirror2 selection intersects protected content');
+        }
+      }
       a.ownerDocument.getSelection().setBaseAndExtent(a, request.anchor_offset, b, request.focus_offset); return true;
     };
     // MP-08/MP-10 local scroll (viewer-owned): the kernel follows the viewer. Y3-R1 (6thsense, tensr): at once, whatever
@@ -2606,7 +2741,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const node = nodes.get(id); if (!node?.isConnected) continue;
         if (!cssKeys.has(key)) all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > 0 && r.left < view.innerWidth) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
       }
       return { near, all };
     };

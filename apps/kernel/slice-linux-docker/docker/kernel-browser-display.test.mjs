@@ -668,8 +668,9 @@ test('row 1218: push-mode region stream re-verifies and recovers after attr/scro
   assert.equal(r2.display_frame.sequence,2);
   assert.equal(lease.isSteady(),true);
   assert.equal(measureCalls,2);
-  // Scroll mutation (movedAt) with stationary box must also re-verify and deliver.
+  // Scroll mutation (root scroll via endDirectLeases) with stationary box must also re-verify and deliver.
   mirrorStream.movedAt=200;
+  regions.endDirectLeases(mirrorStream);
   assert.equal(lease.isSteady(),false);
   serial++;
   const r3=await displayCredit(host,stream,{generation:2,after_sequence:2,push:{congested:false}});

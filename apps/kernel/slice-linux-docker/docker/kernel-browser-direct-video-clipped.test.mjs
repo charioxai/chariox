@@ -464,9 +464,10 @@ test('Row 1127: push-delivery credit after scroll (isSteady()=false) runs publis
     const display = h.host.displays.get(result.subscription_id);
     assert.ok(display);
     // Simulate a page scroll that clips the video half off the top of the viewport:
-    // Mirror2 bumps stream.movedAt so regionLease.isSteady() flips to false.
+    // Mirror2 bumps stream.movedAt and calls regions.endDirectLeases(stream) so regionLease.isSteady() flips to false.
     h.setGeometry({ box: [0, -105, 432, 243], clip: [0, -105, 432, 243] });
     h.stream.movedAt = 999;
+    h.regions.endDirectLeases(h.stream);
     assert.equal(display.regionLease.isSteady(), false, 'scroll must flip isSteady() to false');
 
     // A push credit MUST run publishCurrent() -> validate() -> retire('geometry_size') rather than
