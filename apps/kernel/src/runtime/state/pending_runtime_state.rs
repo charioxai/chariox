@@ -153,7 +153,9 @@ impl PendingInteraction {
         interaction: &crate::session::RuntimeInteraction,
     ) -> Option<&'static str> {
         use crate::session::{RuntimeInteractionChoice, RuntimeInteractionInputKind};
+        let operation = interaction.kernel_operation_id().unwrap_or_default();
         if self.terminal_credential_owner.is_some()
+            || interaction.handoff().is_some()
             || super::is_handoff_interaction_id(interaction.id())
             || interaction
                 .custom_choice()
@@ -168,10 +170,15 @@ impl PendingInteraction {
             Some("it unlocks the Vault")
         } else if super::vault_use::is_vault_payment_decision(interaction.id()) {
             Some("it approves a payment")
-        } else if interaction
-            .choices()
-            .iter()
-            .any(RuntimeInteractionChoice::requires_passkey)
+        } else if interaction.app_confirmation().is_some() {
+            Some("only the person confirms an App action")
+        } else if operation.starts_with("sudo:")
+            || interaction.sudo_request().is_some()
+            || operation.starts_with("access-")
+            || interaction
+                .choices()
+                .iter()
+                .any(RuntimeInteractionChoice::requires_passkey)
             || self
                 .passkey_prompt
                 .as_ref()
@@ -187,6 +194,10 @@ impl PendingInteraction {
             // A provider stall uses Critical for visibility, not human-only custody.
             Some("it is a critical decision")
         } else {
+            // Unlike `decision_holder::user_only` (which keeps decisions from child agents),
+            // an agent acting for the person may answer provider sign-in recovery cards and
+            // ordinary detached user-domain cards (e.g. an App host offer), unless one of
+            // the rules above classifies the interaction itself as person-only.
             None
         }
     }

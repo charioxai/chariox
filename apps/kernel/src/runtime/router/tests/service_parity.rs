@@ -139,6 +139,19 @@ impl ParityFixture {
             .with_connection_class(KernelConnectionClass::Terminal);
         self.router.dispatch(command, request).await
     }
+
+    async fn external_request(
+        &self,
+        grant: &str,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut command =
+            KernelCommand::from_local_request("external-parity", None, None, &request);
+        command.caller.caller_id = grant.into();
+        command.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+        command.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+        self.router.dispatch(command, request).await
+    }
 }
 
 /// An agent finds each command by what it wants to do, and reads its actions in the docs.
@@ -522,6 +535,30 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
     let long = "x".repeat(300);
     let build = f.notify("Build finished", &long).await;
     let deploy = f.notify("Deploy done", "Production is on 1.2").await;
+    let mut passkey_rx = f
+        .router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &f.session_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                "passkey-1247",
+                "operation-passkey-1247",
+                "Approve transfer?",
+                "Requires the passkey",
+                vec![
+                    crate::session::RuntimeInteractionChoice::new("deny", "Cancel", "deny", None),
+                    crate::session::RuntimeInteractionChoice::new(
+                        "allow", "Approve", "allow", None,
+                    )
+                    .requiring_passkey(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     f.router
         .runtime_state
         .create_kernel_operation_interaction(
@@ -556,7 +593,7 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .collect::<Vec<_>>();
     assert_eq!(
         ids,
-        ["ask-1247", deploy.as_str(), build.as_str()],
+        ["ask-1247", "passkey-1247", deploy.as_str(), build.as_str()],
         "{listed}"
     );
     assert_eq!(cards[0]["section"], "needs_you");
@@ -565,19 +602,28 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         cards[0]["actions"],
         serde_json::json!(["Cancel (id deny)", "Approve (id allow)"])
     );
-    assert_eq!(cards[2]["section"], "information");
+    assert_eq!(cards[1]["section"], "needs_you");
     assert_eq!(
-        cards[2]["actions"],
+        cards[1]["actions"],
+        serde_json::json!([
+            "Cancel (the person only: it needs the passkey)",
+            "Approve (the person only: it needs the passkey)"
+        ]),
+        "the listing marks every choice of a person-only decision with its reason"
+    );
+    assert_eq!(cards[3]["section"], "information");
+    assert_eq!(
+        cards[3]["actions"],
         serde_json::json!(["Mark read (id read)", "Dismiss (id dismiss)"])
     );
     assert_eq!(
-        cards[2]["preview"].as_str().unwrap().len(),
+        cards[3]["preview"].as_str().unwrap().len(),
         200,
         "a list row previews the text"
     );
-    let machine = cards[2]["machine"].as_str().unwrap().to_owned();
+    let machine = cards[3]["machine"].as_str().unwrap().to_owned();
     assert!(
-        cards[2]["group"]
+        cards[3]["group"]
             .as_str()
             .unwrap()
             .starts_with(&format!("{machine} › ")),
@@ -589,7 +635,20 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         .inbox_tool(serde_json::json!({ "action": "list_inbox", "machine": machine }))
         .await
         .unwrap();
-    assert_eq!(mine["cards"].as_array().unwrap().len(), 3, "{mine}");
+    assert_eq!(mine["cards"].as_array().unwrap().len(), 4, "{mine}");
+
+    // Acting on a person-only decision is refused with the listing's reason, leaving it open.
+    let refused = f
+        .inbox_tool(
+            serde_json::json!({ "action": "act", "card_ids": ["passkey-1247"], "choice": "allow" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("Only the person can answer this card (it needs the passkey)"),
+        "{refused}"
+    );
+    assert!(passkey_rx.try_recv().is_err());
 
     let unread_notices = f
         .inbox_tool(
@@ -670,12 +729,12 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
     assert!(stale.contains("No card gone"), "{stale}");
     assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), Some(true));
 
-    // Dismiss one, then Clear the rest of its group.
+    // Dismiss one, then Clear the rest of its group: notices clear, needs-you stays open.
     f.inbox_tool(serde_json::json!({ "action": "act", "card_ids": [deploy], "choice": "dismiss" }))
         .await
         .unwrap();
     assert_eq!(notice_is_read(&f.person_inbox().await, &deploy), None);
-    let group = cards[2]["group"].as_str().unwrap();
+    let group = cards[3]["group"].as_str().unwrap();
     let unknown = f
         .inbox_tool(serde_json::json!({ "action": "clear_group", "group": "nowhere" }))
         .await
@@ -691,7 +750,190 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
         serde_json::json!([build])
     );
     assert_eq!(cleared["failed"], serde_json::json!([]));
-    assert!(f.person_inbox().await.is_empty());
+    let remaining = f.person_inbox().await;
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|card| card.card_id.as_str())
+            .collect::<Vec<_>>(),
+        ["passkey-1247"],
+        "clear_group never dismisses a needs-you card"
+    );
+    let only_needs_you = f
+        .inbox_tool(serde_json::json!({ "action": "clear_group", "group": group }))
+        .await
+        .unwrap_err();
+    assert!(
+        only_needs_you.contains("holds only cards that wait for an answer"),
+        "{only_needs_you}"
+    );
+    assert!(passkey_rx.try_recv().is_err());
+}
+
+/// Row 1247: an App's `person_confirmed` card is the person's alone — both `notifications act`
+/// (Room agent) and the outside-agent `chariox inbox act` path (`ListInboxCards` +
+/// `RespondToInteraction`) list it person-only and refuse every choice, leaving only the person
+/// able to confirm it.
+#[tokio::test]
+async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cli() {
+    use crate::local::{
+        AppConfirmationFrame, InboxCardActionRun, InboxCardFilter, ListInboxCardsRequest,
+        RespondToInteractionRequest,
+    };
+
+    let f = fixture("inbox-1247-app-confirm");
+    let interaction = crate::session::RuntimeInteraction::new(
+        "app-confirm-1247",
+        f.agent_id.clone(),
+        crate::session::RuntimeInteractionKind::Choice,
+        crate::session::RuntimeInteractionLevel::Warning,
+        Some("Confirm send_wire".to_string()),
+        "Billing by Chariox asks you to confirm send_wire.".to_string(),
+        vec![
+            crate::session::RuntimeInteractionChoice::new("confirm", "Confirm", "confirm", None),
+            crate::session::RuntimeInteractionChoice::new("cancel", "Cancel", "cancel", None),
+        ],
+        None,
+        Some(300),
+        Some("cancel".into()),
+    )
+    .with_app_confirmation(AppConfirmationFrame {
+        installation_id: "inst-billing".into(),
+        app_id: "com.chariox.billing".into(),
+        app_name: "Billing".into(),
+        publisher_id: "com.chariox".into(),
+        publisher_name: "Chariox".into(),
+        action_name: "send_wire".into(),
+        input: "{\n  \"amount\": 1200\n}".into(),
+        preview: None,
+    });
+    let mut receiver = f
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("app_view_confirmation"),
+            &f.session_id,
+            interaction,
+        )
+        .await
+        .unwrap();
+
+    // 1. Room agent (`notifications list_inbox` and `notifications act`): listed person-only and
+    // refused with the reason for every choice.
+    let listed = f
+        .inbox_tool(serde_json::json!({ "action": "list_inbox" }))
+        .await
+        .unwrap();
+    let card = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["card_id"] == "app-confirm-1247")
+        .unwrap_or_else(|| panic!("app confirmation not listed: {listed}"));
+    assert_eq!(card["section"], "needs_you");
+    assert_eq!(
+        card["actions"],
+        serde_json::json!([
+            "Confirm (the person only: only the person confirms an App action)",
+            "Cancel (the person only: only the person confirms an App action)",
+        ]),
+        "{listed}"
+    );
+    for choice in ["confirm", "cancel"] {
+        let refused = f
+            .inbox_tool(serde_json::json!({
+                "action": "act",
+                "card_ids": ["app-confirm-1247"],
+                "choice": choice,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains(
+                "Only the person can answer this card (only the person confirms an App action)"
+            ),
+            "{choice}: {refused}"
+        );
+    }
+
+    // 2. Outside agent (`chariox inbox act` path): `ListInboxCards` marks every action person-only
+    // so `chariox inbox act` refuses without sending, and a direct `RespondToInteraction` over the
+    // grant is also refused as `kernel_access_human_only`.
+    let grant = f
+        .router
+        .runtime_state
+        .insert_access_grant_for_test(&f.session_id);
+    let listed = f
+        .external_request(
+            &grant,
+            LocalDaemonRequest::ListInboxCards(ListInboxCardsRequest {
+                filter: InboxCardFilter {
+                    card_ids: vec!["app-confirm-1247".into()],
+                    ..InboxCardFilter::default()
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let entries = match listed {
+        LocalDaemonResponse::InboxCards { entries, .. } => entries,
+        other => panic!("expected InboxCards, got {other:?}"),
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actions.len(), 2);
+    for action in &entries[0].actions {
+        assert_eq!(
+            action.run,
+            InboxCardActionRun::PersonOnly {
+                reason: "only the person confirms an App action".into(),
+            },
+            "{}: outside-agent listing must mark App confirmation person-only",
+            action.label
+        );
+    }
+    for choice in ["confirm", "cancel"] {
+        let error = f
+            .external_request(
+                &grant,
+                LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                    session_id: f.session_id.clone(),
+                    interaction_id: "app-confirm-1247".into(),
+                    choice_id: choice.into(),
+                    custom_reply: None,
+                    passkey: None,
+                    passkey_remember_minutes: None,
+                }),
+            )
+            .await
+            .expect_err("external grant must not answer an App confirmation");
+        assert_eq!(
+            crate::runtime::kernel_access::Refusal::exact(&error),
+            Some(crate::runtime::kernel_access::Refusal::HumanOnly),
+            "{choice}: {error}"
+        );
+    }
+
+    assert!(
+        receiver.try_recv().is_err(),
+        "none of the agent attempts may resolve the App confirmation"
+    );
+
+    // 3. Control: the person confirms the card in their terminal, and the waiting call resolves.
+    f.person_request(LocalDaemonRequest::RespondToInteraction(
+        RespondToInteractionRequest {
+            session_id: f.session_id.clone(),
+            interaction_id: "app-confirm-1247".into(),
+            choice_id: "confirm".into(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        },
+    ))
+    .await
+    .unwrap();
+    let resolution = receiver.await.unwrap();
+    assert_eq!(resolution.status, "answered");
+    assert_eq!(resolution.choice_id.as_deref(), Some("confirm"));
 }
 
 #[tokio::test]
