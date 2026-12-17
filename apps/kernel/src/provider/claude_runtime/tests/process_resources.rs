@@ -165,8 +165,11 @@ fn claude_the_memory_controller_killed_ends_its_turn_naming_the_limit() {
             endpoint_mode: AgentEndpointMode::External,
             process_label: "claude:stream-json".into(),
             pty_target: None,
-            pty_program: Some("/bin/sleep".into()),
-            pty_args: vec!["30".into()],
+            // `initialize_claude_runtime` appends `--session-id <uuid>`; `exec /bin/sleep 30`
+            // ignores those extra shell args and keeps one PID for the SIGKILL below instead
+            // of letting GNU/uutils `sleep` exit 1 on an unknown flag.
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec!["-c".into(), "exec /bin/sleep 30".into(), "claude".into()],
             pty_env: Default::default(),
             pty_env_remove: Vec::new(),
             working_directory: None,
