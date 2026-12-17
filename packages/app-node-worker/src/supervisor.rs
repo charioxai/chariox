@@ -58,6 +58,14 @@ impl NodeChild {
         false
     }
 
+    fn set_watchdog_active(&self, active: bool) {
+        self.watchdog.set_active(active);
+    }
+
+    fn oom_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.watchdog.oom_notify()
+    }
+
     fn kill_and_reap(&mut self) {
         self.watchdog.stop();
         // Take ownership of the child handle so a second call or Drop never
@@ -203,6 +211,8 @@ fn spawn_contained_node(
     let node_bin = std::fs::canonicalize(&containment_paths.node_binary)?;
     let mut cmd = Command::new(&node_bin);
     cmd.arg(format!("--max-old-space-size={}", limits.v8_heap_mib))
+        .arg("--optimize-for-size")
+        .arg("--expose-gc")
         .arg("--no-deprecation")
         .arg(harness.path())
         .env_clear()
@@ -246,11 +256,16 @@ fn spawn_contained_node(
 
     #[cfg(target_os = "linux")]
     let cgroup = crate::containment::cgroup::CgroupGuard::attach(pid, limits.memory_bytes);
+    #[cfg(target_os = "linux")]
+    let has_cgroup = cgroup.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let has_cgroup = false;
 
     let watchdog = MemoryWatchdog::start(
         pid,
         limits.memory_bytes,
         Duration::from_millis(limits.watchdog_interval_ms),
+        has_cgroup,
     );
 
     // Release the contained Node child only after cgroup + RSS watchdog are active.
@@ -433,13 +448,22 @@ pub async fn serve(
 
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let oom_notify = child.oom_notify();
+        child.set_watchdog_active(!in_flight.is_empty());
 
         let loss: Option<(Option<String>, &'static str, String)> = loop {
             tokio::select! {
                 biased;
 
-                // Watchdog / deadline / cancel-grace tick.
-                _ = tick.tick() => {
+                // Instantaneous OOM wake even when idle with zero periodic ticks.
+                _ = oom_notify.notified() => {
+                    if child.oom_killed() {
+                        break Some((None, "APP_MEMORY_LIMIT", "Node worker exceeded memory limit".into()));
+                    }
+                }
+
+                // Deadline / cancel-grace tick runs ONLY while calls are in flight.
+                _ = tick.tick(), if !in_flight.is_empty() => {
                     if child.oom_killed() {
                         break Some((None, "APP_MEMORY_LIMIT", "Node worker exceeded memory limit".into()));
                     }
@@ -511,6 +535,7 @@ pub async fn serve(
                                     cancelled: None,
                                     cancel_grace_at: None,
                                 });
+                                child.set_watchdog_active(true);
                                 if child_writer.send(&msg, FRAME_TIMEOUT).await.is_err() {
                                     let code = if child.oom_killed() { "APP_MEMORY_LIMIT" } else { "APP_TRAPPED" };
                                     break Some((Some(id.clone()), code, "Node child channel closed during dispatch".into()));
@@ -565,7 +590,11 @@ pub async fn serve(
                                 }
                             }
                             Message::Response { id, .. } => {
-                                if in_flight.remove(id).is_some()
+                                let removed = in_flight.remove(id).is_some();
+                                if in_flight.is_empty() {
+                                    child.set_watchdog_active(false);
+                                }
+                                if removed
                                     && kernel_writer.send(&msg, FRAME_TIMEOUT).await.is_err()
                                 {
                                     drop(child_reader_guard);
@@ -712,7 +741,8 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let pid = child.id() as libc::pid_t;
-        let watchdog = MemoryWatchdog::start(pid, 512 * 1024 * 1024, Duration::from_millis(50));
+        let watchdog =
+            MemoryWatchdog::start(pid, 512 * 1024 * 1024, Duration::from_millis(50), false);
         let mut guard = NodeChild {
             child: Some(child),
             watchdog,

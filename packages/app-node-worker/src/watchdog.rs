@@ -4,48 +4,103 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
+const IDLE_INTERVAL: Duration = Duration::from_millis(1_000);
+const CGROUP_IDLE_INTERVAL: Duration = Duration::from_millis(2_000);
+
+struct WatchdogWake {
+    state: Mutex<(bool, bool)>, // (stop, active)
+    condvar: Condvar,
+}
+
 pub struct MemoryWatchdog {
-    stop: Arc<AtomicBool>,
+    wake: Arc<WatchdogWake>,
     oom_killed: Arc<AtomicBool>,
+    oom_notify: Arc<tokio::sync::Notify>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MemoryWatchdog {
-    pub fn start(pid: libc::pid_t, limit_bytes: u64, interval: Duration) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+    pub fn start(pid: libc::pid_t, limit_bytes: u64, interval: Duration, has_cgroup: bool) -> Self {
+        let wake = Arc::new(WatchdogWake {
+            state: Mutex::new((false, true)),
+            condvar: Condvar::new(),
+        });
         let oom_killed = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
+        let oom_notify = Arc::new(tokio::sync::Notify::new());
+        let wake_bg = wake.clone();
         let oom_flag = oom_killed.clone();
+        let notify_bg = oom_notify.clone();
+        let idle_interval = if has_cgroup {
+            CGROUP_IDLE_INTERVAL
+        } else {
+            IDLE_INTERVAL
+        }
+        .max(interval);
         let handle = thread::Builder::new()
             .name("chariox-node-rss-watchdog".into())
-            .spawn(move || {
-                while !stop_flag.load(Ordering::Acquire) {
-                    if let Some(bytes) = process_memory_bytes(pid) {
-                        if bytes > limit_bytes {
-                            oom_flag.store(true, Ordering::Release);
-                            if pid > 1 {
-                                unsafe {
-                                    libc::kill(pid, libc::SIGKILL);
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    thread::sleep(interval);
+            .spawn(move || loop {
+                let (stopped, active) = *wake_bg
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if stopped {
+                    break;
                 }
+                if let Some(bytes) = process_memory_bytes(pid) {
+                    if bytes > limit_bytes {
+                        oom_flag.store(true, Ordering::Release);
+                        if pid > 1 {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                        notify_bg.notify_waiters();
+                        break;
+                    }
+                }
+                let sleep_for = if active { interval } else { idle_interval };
+                let guard = wake_bg
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.0 {
+                    break;
+                }
+                let _ = wake_bg.condvar.wait_timeout(guard, sleep_for);
             })
             .ok();
         Self {
-            stop,
+            wake,
             oom_killed,
+            oom_notify,
             thread: handle,
         }
+    }
+
+    /// Switch between tight active polling (`interval`) while a call is in
+    /// flight and low-power idle backoff (`1-2 s`) when no call is running.
+    pub fn set_active(&self, active: bool) {
+        let mut guard = self
+            .wake
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.1 != active {
+            guard.1 = active;
+            if active {
+                self.wake.condvar.notify_all();
+            }
+        }
+    }
+
+    pub fn oom_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.oom_notify.clone()
     }
 
     pub fn triggered(&self) -> bool {
@@ -53,7 +108,15 @@ impl MemoryWatchdog {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        {
+            let mut guard = self
+                .wake
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0 = true;
+            self.wake.condvar.notify_all();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }

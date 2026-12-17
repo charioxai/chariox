@@ -127,9 +127,14 @@ impl KernelRuntimeState {
             tracing::warn!(%error, "MP-08/MP-10/MP-11: dev App binding failed; retrying after the next maintenance pass");
         }
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.app_control()
-            .lifecycle()
-            .schedule_recovery(tokio::runtime::Handle::current());
+        {
+            if crate::runtime::app_memory_pressure::is_under_memory_pressure() {
+                self.evict_idle_app("", "").await;
+            }
+            self.app_control()
+                .lifecycle()
+                .schedule_recovery(tokio::runtime::Handle::current());
+        }
         let now_ms = crate::session::unix_epoch_ms();
         progress.stage(
             "sweep stale terminal attachments",

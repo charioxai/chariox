@@ -36,6 +36,7 @@ pub(crate) mod app_lifecycle;
 pub(crate) mod app_lock;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_log_broker;
+pub(crate) mod app_memory_pressure;
 pub(crate) mod app_oauth;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_on_demand;

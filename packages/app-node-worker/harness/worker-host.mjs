@@ -2209,6 +2209,7 @@ async function handleIncomingRequest(msg) {
     finished: false,
   };
   activeCalls.set(id, callState);
+  cancelIdleGc();
   const timer = setTimeout(() => {
     if (!controller.signal.aborted) {
       controller.abort('DEADLINE_EXCEEDED');
@@ -2290,6 +2291,37 @@ async function handleIncomingRequest(msg) {
     for (const bid of callState.brokerCallIds) {
       cancelBrokerCall(bid, 'FINISHED');
     }
+    if (activeCalls.size === 0) {
+      scheduleIdleGc();
+    }
+  }
+}
+
+const IDLE_GC_DELAY_MS = 15_000;
+let idleGcTimer = null;
+
+function cancelIdleGc() {
+  if (idleGcTimer !== null) {
+    clearTimeout(idleGcTimer);
+    idleGcTimer = null;
+  }
+}
+
+function scheduleIdleGc() {
+  cancelIdleGc();
+  if (typeof globalThis.gc !== 'function') return;
+  idleGcTimer = setTimeout(() => {
+    idleGcTimer = null;
+    if (activeCalls.size === 0 && typeof globalThis.gc === 'function') {
+      try {
+        globalThis.gc();
+      } catch {
+        // Best-effort idle heap compaction.
+      }
+    }
+  }, IDLE_GC_DELAY_MS);
+  if (typeof idleGcTimer.unref === 'function') {
+    idleGcTimer.unref();
   }
 }
 
