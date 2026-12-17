@@ -32,6 +32,11 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
   { name: "agent parent", brief: "Move an agent under another parent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "PARENT|none"], summary: "move an agent of the owner's Room, with its sub-agents, history and context, under another agent of the Room, as the owner's own move in the agent tree; `none` makes it a Room agent. The agent keeps its id and moves from the old parent's tree to the new parent's; the owner's agents still control each other as peers, so this changes the tree, not who may steer it. A cycle and an agent of another Room are refused" },
   { name: "agent resume", brief: "Resume an agent paused by a usage limit or waiting blocked", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or waiting blocked (its row says which, and what it waits for); `agent resume cancel AGENT` instead leaves it paused or cancels its wait" },
+  { name: "agent wait list", brief: "List active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "list the active wait events of AGENT, including each independent wake id that can be stopped alone" },
+  { name: "agent wait cancel", brief: "Stop one independent wait of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "WAKE_ID"], summary: "stop one independent wait (timer, watched process, peer follow) by its cancel_wake_id without cancelling other waits" },
+  { name: "agent wait cancel-all", brief: "Stop all active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "stop every active wait of AGENT without waking it" },
+  { name: "agent sub-agents hide", brief: "Hide all sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "hide every sub-agent below AGENT in kernel state without stopping or deleting them; they stay openable from the side panel" },
+  { name: "agent sub-agents show", brief: "Show hidden sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "bring back hidden sub-agents below AGENT in the parent pane's sub-agents stripe" },
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, SOCKET],
     summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Returns the command exit code" },
   {
@@ -281,7 +286,7 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
 
 // The guide already walks through file transfers and event subscriptions.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
-  return spec.name.startsWith("files ") || spec.name.startsWith("events ")
+  return spec.name.startsWith("files ") || spec.name.startsWith("events ") || spec.name.startsWith("agent wait ") || spec.name.startsWith("agent sub-agents ")
 }
 
 export function usageOf(command: string): string {

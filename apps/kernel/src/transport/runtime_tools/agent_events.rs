@@ -18,7 +18,9 @@ pub(crate) fn canonical_agent_event_tool_name(name: &str) -> Option<&'static str
         "chariox.events.process",
         "chariox.events.terminal",
         "chariox.events.cancel_wake",
+        "chariox.events.cancel_wait",
         "chariox.events.wakes",
+        "chariox.agents.hide_sub_agents",
     ]
     .into_iter()
     .find(|n| name == *n || name == n.replace('.', "_"))
@@ -28,6 +30,7 @@ pub(crate) fn canonical_agent_event_tool_name(name: &str) -> Option<&'static str
 pub(crate) fn missing_agent_event_arguments(name: &str, args: &serde_json::Value) -> Vec<String> {
     let Some(spec) = agent_event_tool_specs()
         .into_iter()
+        .chain(on_demand_agent_event_tool_specs())
         .find(|spec| spec.name == name)
     else {
         return vec![];
@@ -41,6 +44,45 @@ pub(crate) fn missing_agent_event_arguments(name: &str, args: &serde_json::Value
         .map(str::to_owned)
         .collect()
 }
+pub(crate) fn cancel_wait_tool_spec() -> RuntimeToolSpec {
+    RuntimeToolSpec {
+        name: "chariox.events.cancel_wait".to_string(),
+        description: "Stop all active waits of your current or earlier waiting work (or another owned agent in this Room when agent is given), cancelling their armed wakes and sources without waking the agent.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "work_id": {"type": "string"},
+                "origin_prompt_id": {"type": "string"},
+                "agent": {"type": "string", "description": "Optional agent alias, ref, or id in this Room; defaults to yourself."}
+            },
+            "required": ["work_id", "origin_prompt_id"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub(crate) fn hide_sub_agents_tool_spec() -> RuntimeToolSpec {
+    RuntimeToolSpec {
+        name: "chariox.agents.hide_sub_agents".to_string(),
+        description: "Hide or show every sub-agent below you (or another owned agent in this Room) without stopping or deleting them. Hidden sub-agents leave the parent pane's sub-agents stripe across all clients and stay openable from the side panel.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "work_id": {"type": "string"},
+                "origin_prompt_id": {"type": "string"},
+                "agent": {"type": "string", "description": "Optional agent alias, ref, or id in this Room; defaults to yourself."},
+                "hidden": {"type": "boolean", "default": true, "description": "true hides sub-agents; false shows them again."}
+            },
+            "required": ["work_id", "origin_prompt_id"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub(crate) fn on_demand_agent_event_tool_specs() -> Vec<RuntimeToolSpec> {
+    vec![cancel_wait_tool_spec(), hide_sub_agents_tool_spec()]
+}
+
 pub(crate) fn agent_event_tool_specs() -> Vec<RuntimeToolSpec> {
     let common =
         serde_json::json!({"work_id":{"type":"string"},"origin_prompt_id":{"type":"string"}});

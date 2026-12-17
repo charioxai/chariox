@@ -414,6 +414,13 @@ impl CommandRouter {
         &self.lean_loads
     }
 
+    pub(crate) fn retain_sticky_conditional_tools(
+        &self,
+        running: &std::collections::BTreeSet<String>,
+    ) {
+        self.runtime_state.retain_sticky_conditional_tools(running);
+    }
+
     pub(crate) fn runtime_mcp_provider_run(
         &self,
         auth_token: &str,

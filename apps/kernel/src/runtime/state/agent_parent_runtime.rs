@@ -63,6 +63,9 @@ impl KernelRuntimeState {
                     "the moved agent's held messages wait for their next start");
             }
         }
+        if placement.agent.parent_agent_id().is_some() {
+            crate::transport::mcp_server::catalog_changed();
+        }
         Ok(LocalDaemonResponse::AgentParentChanged {
             agent: placement.agent,
         })
