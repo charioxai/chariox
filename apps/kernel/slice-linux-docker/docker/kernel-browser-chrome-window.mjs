@@ -132,8 +132,19 @@ export class ChromeWindows {
     const rows = await this.inventory(display, pid, live);
     this.rows = rows;
     const physical = {x: bounds.left * scale, y: bounds.top * scale, width: bounds.width * scale, height: bounds.height * scale};
-    const tabbed = rows.filter(r => r.visible && !r.override_redirect && r.transient_for === 0 &&
-      r.x === physical.x && r.y === physical.y && r.width === physical.width && r.height === physical.height);
+    // Row 1341: the window manager places the window, so where Chrome believes it is can differ from where X put it
+    // (openbox framed it at 10,10 on the phone while Chrome reported 0,0, and every resize was refused). Chrome's size
+    // (with or without its GTK shadow insets) identifies the window; the position only tells apart two of that size.
+    const sized = rows.filter(r => r.visible && !r.override_redirect && r.transient_for === 0 && (
+      r.width === physical.width && r.height === physical.height ||
+      Array.isArray(r.frame_insets) && r.frame_insets.length === 4 &&
+        r.width - r.frame_insets[0] - r.frame_insets[1] === physical.width &&
+        r.height - r.frame_insets[2] - r.frame_insets[3] === physical.height));
+    const placed = sized.filter(r =>
+      r.x === physical.x && r.y === physical.y ||
+      Array.isArray(r.frame_insets) && r.frame_insets.length === 4 &&
+        r.x + r.frame_insets[0] === physical.x && r.y + r.frame_insets[2] === physical.y);
+    const tabbed = placed.length === 1 ? placed : sized;
     // Exactly one match or no binding: never the "closest" window.
     if (tabbed.length !== 1 || !live()) throw new UserDomainRefusal('stale_reference');
     const row = tabbed[0];

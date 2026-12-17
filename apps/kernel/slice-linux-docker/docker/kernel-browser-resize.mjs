@@ -56,15 +56,23 @@ export async function resizeBrowserPage(host,tab,command,signal){
   }
   throw new ResizeRefusal('window_lease_retired',lastError);
  };
+ const desktopBound=Boolean(host.chromium?.desktop?.binding?.());
+ const hasNativeWindows=desktopBound&&(host.nativeWindowInventoryAvailable?host.nativeWindowInventoryAvailable():true);
  const measure=async()=>{
  current();
- const desktopBound=Boolean(host.chromium?.desktop?.binding?.());
  let page;
- if(desktopBound){
+ if(hasNativeWindows){
   // A native viewport resize can leave the page binding valid but its rectangle stale.
   // Refresh it before combining it with the current CDP window bounds.
   const window=await resolveTabbedWindow();
   page={width:window.page_rect.width/window.scale,height:window.page_rect.height/window.scale};
+ }else if(desktopBound){
+  // Row 1341: a headed owned desktop without the native-display worker (e.g. arm64 builds without
+  // --features native-display) still has Chrome's tab viewport; reading it keeps outer insets exact
+  // even after Chromium clamps narrow phone windows to its minimum outer width.
+  const native=await host.browser.nativeViewport?.(tab.target_id);current();
+  if(!Number.isSafeInteger(native?.width)||!Number.isSafeInteger(native?.height)||native.width<=0||native.height<=0)throw new ResizeRefusal('geometry_unavailable');
+  page={width:native.width,height:native.height};
  }else{
   // Headless Tabs can retain different emulated layouts. Only the shared
   // window's last size (or its launch size) describes its actual content area.
@@ -103,7 +111,6 @@ export async function resizeBrowserPage(host,tab,command,signal){
  await connection.send('Browser.setWindowBounds',{windowId,bounds:outer});current();
  // Every Tab shares the one window: all of them, and Tabs opened later, are laid out at its size.
  const layout=host.windowLayout={width,height};
- const desktopBound=Boolean(host.chromium?.desktop?.binding?.());
  await Promise.all([...host.tabs.values()].map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
  for(const stream of host.displays.values())if(!stream.regionTarget){stream.css_width=width;stream.css_height=height;stream.invalidate(true,'resize');}
  host.stateSignal.notify();
@@ -126,8 +133,8 @@ export async function resizeBrowserPage(host,tab,command,signal){
   throw new ResizeRefusal('window_lease_retired',lastError);
  };
  const hasActiveDisplay=[...(host.displays?.values()??[])].some(stream=>!stream.parked);
- if(hasActiveDisplay){await rebindAfterResize();current();}
- else void Promise.resolve(host.rebindWindows?.()).catch(()=>{});
+ if(hasActiveDisplay&&hasNativeWindows){await rebindAfterResize();current();}
+ else if(hasNativeWindows)void Promise.resolve(host.rebindWindows?.()).catch(()=>{});
  // Row 487: visible pages that asked to follow a resize are admitted on the new window now; delivery waits for it.
  void rebindResizedDisplays(host);
  // A headed Chrome reports the new window and page sizes at once, but routes input by the last frame it drew: until it

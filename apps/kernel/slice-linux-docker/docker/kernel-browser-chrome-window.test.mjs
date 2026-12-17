@@ -1238,3 +1238,37 @@ test('row 871: ChromeWindows resolves 3 watched windows independently and retiri
   assert.equal(retired[0].chrome_window_id, 20);
   } finally { await real.close(); }
 });
+
+// Row 1341: on the phone's owned desktop openbox framed Chrome's window at 10,10 while Chrome reported 0,0
+// (and an unmapped helper window shares its PID), so the exact-position match never bound and every
+// resize was refused: the page stayed 1280x887 and the phone showed it shrunk with grey margins.
+test("row 1341: a window the window manager placed away from Chrome's own position still binds", async t => {
+  const placed = { id: 0x40000b, x: 10, y: 10, width: 1280, height: 887, visible: true, focused: true, override_redirect: false, transient_for: 0, frame_insets: [4, 4, 0, 4] };
+  const helper = { id: 0x400007, x: 0, y: 0, width: 162, height: 64, visible: false, focused: false, override_redirect: false, transient_for: 0 };
+  const sibling = { id: 0x400008, x: 0, y: 0, width: 200, height: 100, visible: true, focused: false, override_redirect: false, transient_for: 0 };
+  const { host, windows } = fake({ rows: [sibling, placed, helper], bounds: { left: 0, top: 0, width: 1280, height: 887, windowState: "normal" }, viewport: { width: 1272, height: 796 } });
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    Object.assign(host.chromium, { display: real, scale: 1 });
+    const bound = (await windows.resolve()).tabbed;
+    assert.equal(bound.xid, 0x40000b);
+    assert.deepEqual({ ...bound.bounds }, { x: 10, y: 10, width: 1280, height: 887 }, "the binding keeps where X placed the window");
+    assert.deepEqual({ ...bound.page_rect }, { left: 4, top: 87, width: 1272, height: 796 });
+  } finally { await real.close(); }
+});
+
+test("row 1341: Chrome's size binds one window; its position only tells apart two of that size, never picks a closest", async t => {
+  const at = (id, x, y) => ({ id, x, y, width: 1280, height: 887, visible: true, focused: false, override_redirect: false, transient_for: 0 });
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    const bounds = { left: 0, top: 0, width: 1280, height: 887, windowState: "normal" };
+    const tie = fake({ rows: [at(0x500001, 40, 40), at(0x500002, 0, 0)], bounds, viewport: { width: 1280, height: 800 } });
+    Object.assign(tie.host.chromium, { display: real, scale: 1 });
+    assert.equal((await tie.windows.resolve()).tabbed.xid, 0x500002, "the one at Chrome's position");
+    const none = fake({ rows: [at(0x500001, 40, 40), at(0x500003, 80, 80)], bounds, viewport: { width: 1280, height: 800 } });
+    Object.assign(none.host.chromium, { display: real, scale: 1 });
+    await assert.rejects(none.windows.resolve(), error => error.code === "user_domain_stale_reference", "two of Chrome's size, neither at its position: no binding");
+  } finally { await real.close(); }
+});
