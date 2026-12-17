@@ -170,6 +170,30 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if let Some(parsed) =
+            crate::transport::runtime_tools::phone_surfaces::command_request(&tokens)
+        {
+            let result = match parsed {
+                Ok(request_args) => match self
+                    .dispatch_owner_kernel_request(provider_run.id(), request_args)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => meta_command_failure_result(&args.command, error),
+                },
+                Err(error) => meta_command_failure_result(&args.command, error),
+            };
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         let request = match self
             .meta_command_request(&session, &metaagent, &tokens)
             .await

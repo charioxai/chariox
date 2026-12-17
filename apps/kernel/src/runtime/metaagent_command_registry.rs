@@ -420,6 +420,10 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
                 message: "routed slice commands: `slice list`, `slice show`, `slice start`, `slice stop`, `slice save-state`, `slice status`, `slice backup`, and `slice backup restore`; create slices with `agent spawn <alias> --slice new`".to_string(),
             }),
         },
+        // Row 1370: phone-surface room commands validate actions and JSON options in `phone_surfaces::command_request`.
+        "calls" | "recents" | "contacts" | "notifications" | "inbox" | "settings" | "device" => {
+            Some(MetaCommandExecutionPolicy::Routed)
+        }
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)
@@ -644,6 +648,22 @@ fn synonyms_for(term: &str) -> &'static [&'static str] {
         "task" => &["prompt", "delegate", "workflow"],
         "tell" => &["prompt", "delegate"],
         "tool" => &["mcp", "skill", "capability"],
+        "address" => &["contacts", "phonebook", "number"],
+        "alert" => &["notifications", "inbox", "card"],
+        "battery" => &["power", "settings", "device"],
+        "call" => &["calls", "recents", "history", "missed"],
+        "contact" => &["contacts", "phonebook", "address", "number"],
+        "disturb" => &["dnd", "notifications", "settings"],
+        "history" => &["calls", "recents", "missed"],
+        "inbox" => &["notifications", "cards"],
+        "missed" => &["calls", "recents", "history"],
+        "notification" => &["notifications", "inbox", "cards"],
+        "number" => &["contacts", "calls", "recents"],
+        "people" => &["contacts", "phonebook"],
+        "phonebook" => &["contacts", "address"],
+        "recent" => &["calls", "recents", "history"],
+        "setting" => &["settings", "device", "power", "sound", "display"],
+        "volume" => &["sound", "settings", "device"],
         "worker" => &["agent"],
         _ => &[],
     }
