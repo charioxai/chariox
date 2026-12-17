@@ -1,0 +1,107 @@
+#!/usr/bin/python3 -I
+"""Own the OnePlus 6 VoiceMMode1 pair for q6voiced.service. No PCM samples are read or written."""
+import ctypes
+import os
+from pathlib import Path
+import socket
+import sys
+
+CONTROL = Path("/run/chariox-voice-stream/reopen")
+MM = "org.freedesktop.ModemManager1"
+ROOT = "/org/freedesktop/ModemManager1"
+CALL = MM + ".Call"
+# MMCallState: dialing, ringing out, active or held. Never open for an unanswered ring.
+LIVE = {1, 2, 4, 5}
+
+
+class VoiceStream:
+    def __init__(self, alsa):
+        self.alsa = alsa
+        self.handles = []
+        self.lines = set()
+
+    def close(self):
+        failed = False
+        while self.handles:
+            failed |= self.alsa.snd_pcm_close(self.handles.pop()) < 0
+        if failed:
+            print("Voice stream close failed", file=sys.stderr)
+        return not failed
+
+    def prepare(self):
+        # The Q6 driver binds the current mixer ports at startup of the second direction.
+        # Prepare both like q6voiced. The DSP moves the sound without a userspace transfer.
+        for direction in (0, 1):
+            handle = ctypes.c_void_p()
+            if self.alsa.snd_pcm_open(ctypes.byref(handle), b"hw:0,6", direction, 1) < 0:
+                break
+            self.handles.append(handle)
+            # S16_LE, interleaved, mono, 8 kHz, no resampling.
+            if self.alsa.snd_pcm_set_params(handle, 2, 3, 1, 8000, 0, 100000) < 0:
+                break
+            if self.alsa.snd_pcm_prepare(handle) < 0:
+                break
+        else:
+            return True
+        self.close()
+        print("Voice stream preparation failed", file=sys.stderr)
+        return False
+
+    def update(self, lines):
+        self.lines = lines
+        if not lines:
+            self.close()
+        elif not self.handles:
+            self.prepare()
+
+    def reopen(self, connection):
+        ready = bool(self.lines) and self.close() and self.prepare()
+        connection.sendall(b"1" if ready else b"0")
+
+
+def main():
+    from gi.repository import Gio, GLib
+
+    voice = VoiceStream(ctypes.CDLL("libasound.so.2"))
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def state_changed(_bus, _name, path, _interface, _member, params):
+        state = params.unpack()[1]
+        voice.update(voice.lines | {path} if state in LIVE else voice.lines - {path})
+
+    def deleted(_bus, _name, _path, _interface, _member, params):
+        voice.update(voice.lines - {params.unpack()[0]})
+
+    def owner_changed(_bus, _name, _path, _interface, _member, _params):
+        voice.update(set())
+
+    bus.signal_subscribe(MM, CALL, "StateChanged", None, None, 0, state_changed)
+    bus.signal_subscribe(MM, MM + ".Modem.Voice", "CallDeleted", None, None, 0, deleted)
+    bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                         "/org/freedesktop/DBus", MM, 0, owner_changed)
+
+    def incoming(_fd, _condition):
+        try:
+            client, _ = server.accept()
+            with client:
+                client.settimeout(0.5)
+                voice.reopen(client)
+        except OSError as error:
+            print(f"Voice stream acknowledgement failed: {error}", file=sys.stderr)
+        return True
+
+    with socket.socket(socket.AF_UNIX) as server:
+        CONTROL.unlink(missing_ok=True)
+        server.bind(str(CONTROL))
+        CONTROL.chmod(0o660)
+        server.listen(1)
+        server.setblocking(False)
+        GLib.io_add_watch(server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, incoming)
+        try:
+            GLib.MainLoop().run()
+        finally:
+            voice.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -158,6 +158,7 @@ const PATCHED_CARD: &[(&str, &str)] = &[
 
 struct Phone {
     dir: TestTempDir,
+    socket: Option<std::path::PathBuf>,
 }
 
 impl Phone {
@@ -180,7 +181,7 @@ impl Phone {
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Self { dir }
+        Self { dir, socket: None }
     }
 
     fn bin(&self, name: &str) -> String {
@@ -196,11 +197,10 @@ impl Phone {
 
     fn service(&self) -> (Arc<CallService>, Arc<MockModemBackend>) {
         let backend = Arc::new(MockModemBackend::new());
-        let bridge = Arc::new(DspCallBridge::with_binaries(
-            self.bin("amixer"),
-            self.bin("busctl"),
-            self.bin("pactl"),
-        ));
+        let mut bridge =
+            DspCallBridge::with_binaries(self.bin("amixer"), self.bin("busctl"), self.bin("pactl"));
+        bridge.voice_socket = self.socket.clone();
+        let bridge = Arc::new(bridge);
         let state = self.dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
         (
@@ -644,4 +644,76 @@ async fn speaker_switch_requires_a_real_capture_source_and_stable_profile() {
         assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
         service.hangup(&id, person()).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn speaker_switch_reopens_after_routing_and_recovers_on_earpiece() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    let mut phone = Phone::new("q6", PATCHED_CARD, "b true\n");
+    // A deeply nested test root can exceed the Unix socket path limit.
+    #[cfg(target_os = "linux")]
+    let directory = std::fs::File::open(phone.dir.path()).unwrap();
+    #[cfg(target_os = "linux")]
+    let path = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}/reopen",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ));
+    #[cfg(not(target_os = "linux"))]
+    let path = phone.dir.path().join("reopen");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    phone.socket = Some(path);
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let profile = phone.dir.path().join("card.profile");
+    let owner = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        // Fail once in each direction. An unsuccessful transition to speaker
+        // must reacquire earpiece, as must a transient failure on the way back.
+        for reply in [b"0", b"1", b"1", b"0", b"1"] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut client = loop {
+                match listener.accept() {
+                    Ok((client, _)) => break client,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "missing voice reopen");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("voice socket: {error}"),
+                }
+            };
+            requests.push(std::fs::read_to_string(&profile).unwrap().trim().to_owned());
+            client.write_all(reply).unwrap();
+        }
+        requests
+    });
+    let _ = service.set_audio_route(&id, true, false).await.unwrap();
+    let error = service.set_audio_route(&id, true, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "call_audio_route_refused");
+    assert!(!service.open_call(&id).unwrap().audio.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert!(
+        service
+            .set_audio_route(&id, true, true)
+            .await
+            .unwrap()
+            .audio
+            .speaker
+    );
+    assert!(
+        !service
+            .set_audio_route(&id, true, false)
+            .await
+            .unwrap()
+            .audio
+            .speaker
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    let speaker = "Voice Call (Mic, Speaker)";
+    let ear = "Voice Call (Earpiece, Mic)";
+    assert_eq!(owner.join().unwrap(), [speaker, ear, speaker, ear, ear]);
+    service.hangup(&id, person()).await.unwrap();
 }

@@ -76,6 +76,7 @@ pub struct DspCallBridge {
     mixer: AlsaMixer,
     call_audio: CallAudioDaemon,
     speaker_profile: SpeakerProfileSwitcher,
+    pub(super) voice_socket: Option<std::path::PathBuf>,
     active: Mutex<Option<ActiveCallAudio>>,
 }
 
@@ -99,6 +100,7 @@ impl DspCallBridge {
             mixer: AlsaMixer::new(amixer, CALL_SOUND_CARD),
             call_audio: CallAudioDaemon::new(busctl),
             speaker_profile: SpeakerProfileSwitcher::new(pactl),
+            voice_socket: Some("/run/chariox-voice-stream/reopen".into()),
             active: Mutex::new(None),
         }
     }
@@ -169,6 +171,31 @@ impl DspCallBridge {
             ));
         }
         Ok(())
+    }
+
+    // VoiceMMode1 reads the mixer ports when its second PCM opens. A new
+    // PipeWire profile alone leaves the active DSP on the old ports.
+    fn reopen_voice(&self) -> Result<(), DaemonError> {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let Some(socket) = &self.voice_socket else {
+            return Ok(());
+        };
+        let mut reply = [0];
+        let result = UnixStream::connect(socket).and_then(|mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            stream.read_exact(&mut reply)
+        });
+        if result.is_ok() && reply == *b"1" {
+            return Ok(());
+        }
+        Err(super::refuse(
+            "calls_audio_stream_failed",
+            "The phone could not open both voice paths. Try the earpiece again.",
+            true,
+        ))
     }
 
     /// Puts back every saved control, then reads the mixer again: the call's end must leave it as it found it.
@@ -409,6 +436,7 @@ impl CallAudioBridge for DspCallBridge {
         let previous = current.route;
         let mut daemon_muted = current.daemon_muted;
         let mut speaker_changed = false;
+        let mut reopening = false;
         let result = (|| {
             // Cut the uplink before waiting on the shell. Check it again after any port change.
             if muted && !previous.muted {
@@ -449,9 +477,22 @@ impl CallAudioBridge for DspCallBridge {
                 }
                 self.speaker_profile.verify_speaker(&route, speaker)?;
             }
-            self.set_microphone(current, muted)
+            self.set_microphone(current, muted)?;
+            if speaker_changed {
+                reopening = true;
+                self.reopen_voice()?;
+            }
+            Ok(())
         })();
         if let Err(error) = result {
+            // A failed return to the earpiece must never bring the loudspeaker
+            // back on. The earpiece and the requested mute have already settled.
+            if reopening && !speaker {
+                self.reopen_voice()?;
+                current.route = CallAudioRoute { muted, speaker };
+                current.daemon_muted = daemon_muted;
+                return Ok(());
+            }
             // A refused change must not leave the speaker switched or the microphone open.
             let mut restored = true;
             if speaker_changed {
@@ -469,6 +510,9 @@ impl CallAudioBridge for DspCallBridge {
                 restored &= self.call_audio.mute_mic(current.daemon_muted).is_ok();
             }
             restored &= self.set_microphone(current, previous.muted).is_ok();
+            if reopening && restored {
+                restored = self.reopen_voice().is_ok();
+            }
             if !restored {
                 return Err(super::refuse(
                     "calls_audio_not_restored",

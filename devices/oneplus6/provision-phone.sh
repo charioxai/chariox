@@ -116,6 +116,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
+         audio/chariox-voice-stream audio/chariox-voice-stream.conf \
          network/nm-connectivity.sh network/nm-connectivity.conf; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
@@ -209,6 +210,21 @@ fi
 # OnePlus 6 UCM VoiceCall fix: enables RX INT0_1 INTERP (RX INT0_1 MIX1) so WCD934x RX0 reaches EAR PA,
 # and defines Speaker (QUAT_MI2S_RX / MAX98927 amp) in Voice Call mode.
 if [[ $model == "OnePlus 6" ]]; then
+  # One owner for VoiceMMode1. Keep the distribution unit so removing
+  # this override and restarting q6voiced restores its original executable.
+  voice_bin=/usr/local/libexec/chariox/chariox-voice-stream
+  voice_override=/etc/systemd/system/q6voiced.service.d/chariox.conf
+  voice_tmp=$(mktemp -d)
+  TMP_ROOT+=("$voice_tmp")
+  sed "s/@KIOSK_USER@/$U/g" "$here/audio/chariox-voice-stream.conf" > "$voice_tmp/override"
+  if ! cmp -s "$here/audio/chariox-voice-stream" "$voice_bin" || [[ ! -x $voice_bin ]] ||
+     ! cmp -s "$voice_tmp/override" "$voice_override"; then
+    act "install voice stream owner" install -D -m 0755 "$here/audio/chariox-voice-stream" "$voice_bin"
+    act "install q6voiced override" install -D -m 0644 "$voice_tmp/override" "$voice_override"
+    act "reload system units" systemctl daemon-reload
+    act "restart voice stream owner" systemctl restart q6voiced.service
+  fi
+  act "enable voice stream owner" systemctl enable --now q6voiced.service
   ucm_dst=/usr/share/alsa/ucm2/OnePlus/enchilada/VoiceCall.conf
   if [[ -f $ucm_dst ]] && cmp -s "$here/ucm2/OnePlus/enchilada/VoiceCall.conf" "$ucm_dst"; then
     ok "OnePlus 6 VoiceCall.conf up to date"
