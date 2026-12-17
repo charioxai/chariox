@@ -25,9 +25,10 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const STALL_PRONE_SENSORS: [&str; 1] = ["imx519"];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
-/// Pictures a `libcamerasrc` stream has to deliver before the last one is worth keeping: auto exposure starts from
-/// dark on every start, and the phone's pictures 1-4 were pure black.
-const LIBCAMERA_SETTLE_FRAMES: u32 = 40;
+/// Pictures a `libcamerasrc` stream has to pass before ending (`identity eos-after` stops on the Nth buffer,
+/// keeping N - 1). Auto exposure starts from dark on every start; measured on the OnePlus 6 front sensor (12-17):
+/// 4 pictures were pure black, 8 matched 40 (mean within 0.5 %), so 12 keeps a safe margin.
+pub(crate) const LIBCAMERA_SETTLE_FRAMES: u32 = 12;
 /// How long the camera list is reused. Every `pw-dump` start makes libcamera configure the camera streams, so asking
 /// for the list on every viewfinder picture kept the cameras busy and raced the stream that was running.
 const NODE_LIST_TTL: Duration = Duration::from_secs(30);
@@ -401,10 +402,8 @@ impl CameraBackend for LinuxCameraBackend {
         _flash: CameraFlashMode,
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
-        let preview_res = CameraResolution {
-            width: resolution.width.clamp(320, 640),
-            height: resolution.height.clamp(240, 480),
-        };
+        let preview_res =
+            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
             std::process::id(),
@@ -431,6 +430,7 @@ impl CameraBackend for LinuxCameraBackend {
         output_path: &Path,
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
+        let out_res = oriented_resolution(node.device.rotation_degrees, resolution);
         let pulse_flash =
             camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Auto);
         if pulse_flash {
@@ -438,7 +438,7 @@ impl CameraBackend for LinuxCameraBackend {
         }
         let result = self.run_gstreamer_photo(
             &node,
-            resolution,
+            out_res,
             zoom_tenths,
             output_path,
             self.capture_timeout,
@@ -450,8 +450,8 @@ impl CameraBackend for LinuxCameraBackend {
         Ok(CaptureOutput {
             bytes,
             mime_type: "image/jpeg".into(),
-            width: resolution.width,
-            height: resolution.height,
+            width: out_res.width,
+            height: out_res.height,
             duration_ms: None,
         })
     }
@@ -466,18 +466,14 @@ impl CameraBackend for LinuxCameraBackend {
         output_path: &Path,
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
+        let out_res = oriented_resolution(node.device.rotation_degrees, resolution);
         let torch =
             camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Torch);
         if torch {
             let _ = self.set_torch(true);
         }
-        let result = self.run_gstreamer_video(
-            &node,
-            resolution,
-            zoom_tenths,
-            duration_seconds,
-            output_path,
-        );
+        let result =
+            self.run_gstreamer_video(&node, out_res, zoom_tenths, duration_seconds, output_path);
         if torch && flash != CameraFlashMode::Torch {
             let _ = self.set_torch(false);
         }
@@ -485,8 +481,8 @@ impl CameraBackend for LinuxCameraBackend {
         Ok(CaptureOutput {
             bytes,
             mime_type: "video/mp4".into(),
-            width: resolution.width,
-            height: resolution.height,
+            width: out_res.width,
+            height: out_res.height,
             duration_ms: Some(u64::from(duration_seconds) * 1000),
         })
     }
@@ -700,31 +696,80 @@ fn build_source_args(
     })
 }
 
+/// Aspect-preserving preview size within 640x480 with even dimensions, so a 16:9 selection previews as 640x360
+/// instead of cropping to 4:3.
+fn preview_resolution(resolution: CameraResolution) -> CameraResolution {
+    let width = resolution.width.max(1);
+    let height = resolution.height.max(1);
+    if width <= 640 && height <= 480 {
+        return CameraResolution {
+            width: width.max(320),
+            height: height.max(240),
+        };
+    }
+    let scale = (640.0 / f64::from(width)).min(480.0 / f64::from(height));
+    let scaled_w = (((f64::from(width) * scale).round() as u32) & !1).max(2);
+    let scaled_h = (((f64::from(height) * scale).round() as u32) & !1).max(2);
+    CameraResolution {
+        width: scaled_w,
+        height: scaled_h,
+    }
+}
+
+/// Swap width and height for a sensor mounted at 90 or 270 degrees so the output stays portrait after `videoflip`
+/// instead of being stretched sideways into a landscape box.
+fn oriented_resolution(rotation_degrees: u16, resolution: CameraResolution) -> CameraResolution {
+    if rotation_degrees % 180 == 90 {
+        CameraResolution {
+            width: resolution.height,
+            height: resolution.width,
+        }
+    } else {
+        resolution
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
 fn build_transform_args(
     rotation_degrees: u16,
-    resolution: CameraResolution,
+    output_resolution: CameraResolution,
     zoom_tenths: u16,
 ) -> Vec<String> {
-    let mut args = vec!["!".into(), "videoconvert".into()];
-    if let Some(method) = match rotation_degrees % 360 {
-        90 => Some("clockwise"),
-        180 => Some("rotate-180"),
-        270 => Some("counterclockwise"),
-        _ => None,
-    } {
-        args.extend(["!".into(), "videoflip".into(), format!("method={method}")]);
-    }
+    // Crop and scale in the sensor's native orientation first, then rotate the small output frame:
+    // rotating a 4096x2160 frame before scaling adds ~600 ms per capture on the OnePlus 6.
+    let scale_res = oriented_resolution(rotation_degrees, output_resolution);
+    let aspect_gcd = gcd_u32(scale_res.width.max(1), scale_res.height.max(1));
+    let aspect_w = scale_res.width.max(1) / aspect_gcd;
+    let aspect_h = scale_res.height.max(1) / aspect_gcd;
+    // Lanczos (`method=3`) averages out libcamera 0.4.0's 2-pixel Bayer checker pattern (default bilinear turns it
+    // into moire stripes; measured on imx371: neighbour-diff 0.47 preview / 1.72 photo vs 29.06 for 4-tap).
+    let mut args = vec![
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+        "aspectratiocrop".into(),
+        format!("aspect-ratio={aspect_w}/{aspect_h}"),
+    ];
     if zoom_tenths > 10 {
         let zoom = f64::from(zoom_tenths) / 10.0;
-        let crop_x = ((f64::from(resolution.width) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
-        let crop_y = ((f64::from(resolution.height) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
+        let crop_x = ((f64::from(scale_res.width) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
+        let crop_y = ((f64::from(scale_res.height) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
         args.extend([
             "!".into(),
             "videoscale".into(),
+            "method=3".into(),
             "!".into(),
             format!(
                 "video/x-raw,width={},height={}",
-                resolution.width, resolution.height
+                scale_res.width, scale_res.height
             ),
             "!".into(),
             "videocrop".into(),
@@ -737,12 +782,21 @@ fn build_transform_args(
     args.extend([
         "!".into(),
         "videoscale".into(),
+        "method=3".into(),
         "!".into(),
         format!(
             "video/x-raw,width={},height={}",
-            resolution.width, resolution.height
+            scale_res.width, scale_res.height
         ),
     ]);
+    if let Some(method) = match rotation_degrees % 360 {
+        90 => Some("clockwise"),
+        180 => Some("rotate-180"),
+        270 => Some("counterclockwise"),
+        _ => None,
+    } {
+        args.extend(["!".into(), "videoflip".into(), format!("method={method}")]);
+    }
     args
 }
 

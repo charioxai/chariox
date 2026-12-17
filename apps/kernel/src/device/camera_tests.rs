@@ -871,9 +871,9 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
                 "{args}"
             );
             // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and the
-            // first pictures are black: the stream ends after 40 pictures with `identity eos-after`.
+            // first pictures are black: the stream ends after 12 pictures with `identity eos-after`.
             assert!(!args.contains("num-buffers"), "{args}");
-            assert!(args.contains("identity eos-after=40"), "{args}");
+            assert!(args.contains("identity eos-after=12"), "{args}");
         }
     }
 }
@@ -961,5 +961,95 @@ fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
     assert!(
         !args.contains("libcamerasrc") && !args.contains("fakesink"),
         "{args}"
+    );
+}
+
+#[test]
+fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-portrait-lanczos");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args_file = temp.path().join("args.txt");
+    let capture = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &capture,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+    let cameras = backend.discover_cameras().unwrap();
+    let back = cameras
+        .iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let front = cameras
+        .iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
+        .unwrap();
+
+    // Default 1280x720 on a 270-deg portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    let preview = backend
+        .preview_frame(
+            back,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    assert_eq!((preview.width, preview.height), (360, 640));
+    let preview_args = std::fs::read_to_string(&args_file).unwrap();
+    let crop_pos = preview_args
+        .find("aspectratiocrop aspect-ratio=16/9")
+        .expect(&preview_args);
+    let scale_pos = preview_args
+        .find("videoscale method=3 ! video/x-raw,width=640,height=360")
+        .expect(&preview_args);
+    let flip_pos = preview_args
+        .find("videoflip method=counterclockwise")
+        .expect(&preview_args);
+    assert!(
+        crop_pos < scale_pos && scale_pos < flip_pos,
+        "{preview_args}"
+    );
+
+    let photo = backend
+        .capture_photo(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("front-photo.jpg"),
+        )
+        .unwrap();
+    assert_eq!((photo.width, photo.height), (720, 1280));
+    let photo_args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
+        "{photo_args}"
     );
 }
