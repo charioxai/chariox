@@ -309,6 +309,10 @@ mod tests {
             "claude"
         );
         assert_eq!(normalized_slice_provider("claude-p").unwrap(), "claude");
+        assert_eq!(
+            normalized_slice_provider("antigravity").unwrap(),
+            "antigravity"
+        );
         assert_eq!(normalized_slice_provider("github").unwrap(), "github");
     }
 
