@@ -1027,3 +1027,124 @@ async fn stop_at_receipt_tells_every_end() {
         "the caller is told once of each answer its call never returned"
     );
 }
+
+fn run_large_stack_paused_async_test<Fut>(name: &str, test: fn() -> Fut)
+where
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime should build")
+                .block_on(test());
+        })
+        .expect("test thread should spawn")
+        .join()
+        .expect("test thread should not panic");
+}
+
+#[test]
+fn agents_run_returns_registration_id_before_claude_headless_mcp_background_cutoff() {
+    run_large_stack_paused_async_test(
+        "agents-run-claude-headless-cutoff",
+        returns_registration_id_before_120s_cutoff,
+    );
+}
+
+/// Row 1329: in `claude-headless` mode the Claude CLI moves an MCP tool call running past 120 s
+/// into a background task, so the agent never receives a `registration_id` to yield on. The
+/// default `chariox.agents.run` wait must hand over still-running workers before 120 s while
+/// still returning fast workers' answers in place.
+async fn returns_registration_id_before_120s_cutoff() {
+    let world = world("agents-run-claude-headless-cutoff").await;
+    let caller = world.ids["a"].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+
+    tokio::time::pause();
+    let call = world.router.dispatch_authenticated_runtime_tool_call(
+        &world.tokens["a"],
+        AGENTS_RUN,
+        serde_json::json!({
+            "workers": [
+                {"name": "fast", "brief": "answer now"},
+                {"name": "slow", "brief": "take your time"},
+            ],
+            "origin_prompt_id": prompt,
+        }),
+    );
+    let drive = async {
+        let workers = started_workers(&world, &["fast", "slow"]).await;
+        world
+            .router
+            .runtime_state
+            .end_agent_turn_for_test(&world.room, &workers[0].1, "fast answer")
+            .await
+            .unwrap();
+    };
+    // Claude CLI backgrounds an MCP call after 120 s; leave headroom below that wall.
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(110), async {
+        tokio::join!(call, drive)
+    })
+    .await
+    .expect(
+        "chariox.agents.run must return running workers' registration_id before Claude CLI's 120 s backgrounding cutoff",
+    );
+    let result = result.unwrap();
+    let workers = result.payload["workers"].as_array().unwrap();
+    assert_eq!(workers[0]["status"], "done", "{:?}", result.payload);
+    assert_eq!(workers[0]["answer"], "fast answer");
+    assert_eq!(workers[1]["status"], "running", "{:?}", result.payload);
+    let registration = workers[1]["registration_id"]
+        .as_str()
+        .expect("running worker must return a registration_id to yield on");
+    assert!(
+        result.payload["next_action"]
+            .as_str()
+            .is_some_and(|text| text.contains(registration)),
+        "{:?}",
+        result.payload
+    );
+
+    let spec = crate::transport::runtime_tools::agent_run_tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == AGENTS_RUN)
+        .expect("chariox.agents.run spec");
+    assert!(
+        crate::transport::runtime_tools::AGENTS_RUN_MAX_WAIT <= std::time::Duration::from_secs(100),
+        "wait budget must stay well under Claude CLI's 120 s cutoff"
+    );
+    assert!(
+        spec.description.contains(&format!(
+            "After {} seconds",
+            crate::transport::runtime_tools::AGENTS_RUN_MAX_WAIT.as_secs()
+        )),
+        "tool description must match AGENTS_RUN_MAX_WAIT: {}",
+        spec.description
+    );
+
+    let slow = workers[1]["agent"].as_str().unwrap().to_string();
+    world
+        .router
+        .runtime_state
+        .end_agent_turn_for_test(&world.room, &slow, "slow answer")
+        .await
+        .unwrap();
+    let app = world.app.lock().await;
+    let inbox = app
+        .durable_state_store()
+        .agent_inbox(&world.room, &caller, 0)
+        .unwrap();
+    let finished = inbox
+        .iter()
+        .filter(|event| event.kind == "child_finished")
+        .collect::<Vec<_>>();
+    assert_eq!(finished.len(), 1, "{inbox:?}");
+    assert!(
+        format!("{:?}", finished[0]).contains("slow answer"),
+        "{finished:?}"
+    );
+}

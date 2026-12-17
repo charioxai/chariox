@@ -179,7 +179,7 @@ impl KernelRuntimeState {
             remote_context,
             crate::transport::runtime_tools::AGENTS_RUN_TOOL,
             arguments,
-            crate::room_terminal::MAX_WAIT + AGENTS_RUN_FORWARD_MARGIN,
+            crate::transport::runtime_tools::AGENTS_RUN_MAX_WAIT + AGENTS_RUN_FORWARD_MARGIN,
         )
         .await
         .map(Some)
