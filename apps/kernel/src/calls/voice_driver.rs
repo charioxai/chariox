@@ -4,12 +4,13 @@ use super::agent_loop::{
     FrameAction, OutboundFrameResult,
 };
 use super::alsa_bridge::CallAudioCapture;
+use super::playback_pacer::PlaybackPacer;
 use crate::dictation::streaming::VAD_FRAME_BYTES;
 use crate::error::DaemonError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -72,6 +73,7 @@ pub(super) async fn run_call_voice_duplex_owned(
     // transcription in capture order, one Whisper inference at a time.
     let mut turns: VecDeque<CallFuture<'static, String>> = VecDeque::new();
     let mut capture_eof = false;
+    let mut pacer = PlaybackPacer::new();
 
     let run_result: Result<(), DaemonError> = async {
         if let Some(greeting) = initial_greeting.as_deref() {
@@ -81,7 +83,7 @@ pub(super) async fn run_call_voice_duplex_owned(
         }
 
         let mut playback_tick = tokio::time::interval(OUTBOUND_TICK_INTERVAL);
-        playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -133,6 +135,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                             break;
                         }
                         CallLoopEvent::BargeInInterrupted => {
+                            pacer.reset_burst();
                             if let Some(tts) = in_flight_tts.take() {
                                 tts.abort();
                             }
@@ -148,11 +151,24 @@ pub(super) async fn run_call_voice_duplex_owned(
                     conversation.on_event(&event, session.is_agent_speaking());
                 }
                 _ = playback_tick.tick() => {
-                    if !has_outbound { continue; }
-                    if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                        session.step_outbound_frame()?
-                    {
-                        summary.outbound_bytes_written += bytes_written;
+                    if !has_outbound {
+                        pacer.reset_burst();
+                        continue;
+                    }
+                    let due = pacer.frames_due(Instant::now());
+                    for _ in 0..due {
+                        if !session.has_outbound_pcm() {
+                            break;
+                        }
+                        if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                            session.step_outbound_frame()?
+                        {
+                            summary.outbound_bytes_written += bytes_written;
+                            pacer.record_frame_written();
+                        }
+                    }
+                    if !session.has_outbound_pcm() {
+                        pacer.reset_burst();
                     }
                     session.update_speaking(has_tts);
                 }
@@ -202,6 +218,12 @@ pub(super) async fn run_call_voice_duplex_owned(
     })
     .await;
 
+    pacer.log_call_summary(
+        session.call_id(),
+        "cascade",
+        session.sink_underrun_count(),
+        0,
+    );
     summary.barge_in_count = session.barge_in_count();
     run_result?;
     Ok(summary)

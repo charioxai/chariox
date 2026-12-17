@@ -6,17 +6,20 @@
 //! - capture of what the caller says (`hw:0,5`, MultiMedia6 <- `VOICE_RECORD_RX`);
 //! - interruptible playback mixed into what the caller hears (`hw:0,3`, MultiMedia4 -> `VOICE_PLAYBACK_TX`).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use super::agent_loop::CallAudioSink;
 use super::bridge::BridgeHandle;
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 
-/// Default ALSA playback buffer duration (60 ms) so barge-in halts uplink speech well under 200 ms.
-pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 60_000;
+/// Default ALSA playback buffer duration (100 ms): holds the 60 ms pre-fill lead with
+/// headroom while barge-in still halts uplink speech well under 150 ms via `stop_playback`.
+pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 100_000;
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,15 +244,17 @@ impl Drop for AlsaCallCapture {
 struct ActivePlayback {
     child: Child,
     stdin: ChildStdin,
+    stderr_reader: Option<JoinHandle<()>>,
 }
 
 /// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
 ///
 /// Calling [`CallAudioSink::stop_playback`] immediately kills and reaps the active `aplay` child
-/// so caller barge-in halts uplink speech within the 60 ms ALSA buffer window.
+/// so caller barge-in halts uplink speech within the 100 ms ALSA buffer window.
 pub struct AlsaCallAudioSink {
     config: AlsaCallConfig,
     playback: Mutex<Option<ActivePlayback>>,
+    underruns: Arc<AtomicU64>,
 }
 
 impl AlsaCallAudioSink {
@@ -257,6 +262,7 @@ impl AlsaCallAudioSink {
         Self {
             config,
             playback: Mutex::new(None),
+            underruns: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -279,12 +285,11 @@ impl AlsaCallAudioSink {
             .arg(self.config.sample_rate_hz.to_string())
             .arg("-c")
             .arg(self.config.channels.to_string())
-            .arg("-q")
             .arg(format!("--buffer-time={}", self.config.playback_buffer_us))
             .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             super::refuse(
                 "calls_audio_playback_failed",
@@ -303,7 +308,27 @@ impl AlsaCallAudioSink {
                 true,
             ));
         };
-        Ok(ActivePlayback { child, stdin })
+        let stderr_reader = child.stderr.take().and_then(|stderr| {
+            let underruns = Arc::clone(&self.underruns);
+            std::thread::Builder::new()
+                .name("call-aplay-stderr".to_string())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line.to_ascii_lowercase().contains("underrun") {
+                            underruns.fetch_add(1, Ordering::Relaxed);
+                        }
+                        line.clear();
+                    }
+                })
+                .ok()
+        });
+        Ok(ActivePlayback {
+            child,
+            stdin,
+            stderr_reader,
+        })
     }
 }
 
@@ -325,6 +350,9 @@ impl CallAudioSink for AlsaCallAudioSink {
             if let Some(mut active) = guard.take() {
                 drop(active.stdin);
                 terminate_and_reap(&mut active.child);
+                if let Some(reader) = active.stderr_reader.take() {
+                    let _ = reader.join();
+                }
             }
             return Err(super::refuse(
                 "calls_audio_playback_failed",
@@ -340,8 +368,15 @@ impl CallAudioSink for AlsaCallAudioSink {
         if let Some(mut active) = guard.take() {
             drop(active.stdin);
             terminate_and_reap(&mut active.child);
+            if let Some(reader) = active.stderr_reader.take() {
+                let _ = reader.join();
+            }
         }
         Ok(())
+    }
+
+    fn underrun_count(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
     }
 }
 
