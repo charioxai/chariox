@@ -150,3 +150,90 @@ test('Row 1131: passkey request surfaces a cancel-only Browser card, refuses acc
     f.permissions.clear();
   }
 });
+
+test('row 1346: microphone and camera getUserMedia stay denied at CDP init and page shim', async () => {
+  const vm = await import('node:vm');
+  const { installPagePermissionShim } = await import('./browser-page-permission-shim.mjs');
+  const f = fixture();
+  try {
+    await f.permissions.initialize(f.owner.connection);
+    for (const name of ['microphone', 'camera', 'display-capture']) {
+      assert.ok(
+        f.calls.some(c => c.method === 'Browser.setPermission' && c.params?.permission?.name === name && c.params?.setting === 'denied'),
+        `initialize must deny ${name}`,
+      );
+    }
+
+    let bindingCalls = 0;
+    let nativeGetUserMediaCalls = 0;
+    class MediaDevices {
+      getUserMedia() { nativeGetUserMediaCalls++; return Promise.resolve('leaked-stream'); }
+      getDisplayMedia() { nativeGetUserMediaCalls++; return Promise.resolve('leaked-display'); }
+    }
+    class Navigator {
+      getUserMedia(_c, ok) { nativeGetUserMediaCalls++; ok?.('leaked-legacy'); }
+      webkitGetUserMedia(_c, ok) { nativeGetUserMediaCalls++; ok?.('leaked-webkit'); }
+    }
+    class PermissionStatus extends EventTarget {
+      get state() { return 'granted'; }
+    }
+    class Permissions {
+      query() { return Promise.resolve(new PermissionStatus()); }
+    }
+    const sandbox = {
+      DOMException,
+      Event,
+      Promise,
+      WeakMap,
+      WeakRef,
+      Map,
+      Set,
+      Symbol,
+      Proxy,
+      Reflect,
+      Object,
+      Function,
+      JSON,
+      String,
+      setTimeout,
+      clearTimeout,
+      queueMicrotask,
+      MediaDevices,
+      Navigator,
+      Permissions,
+      PermissionStatus,
+      mediaDevices: new MediaDevices(),
+      navigator: new Navigator(),
+      permissions: new Permissions(),
+      __testPermBinding: () => { bindingCalls++; },
+    };
+    sandbox.globalThis = sandbox;
+    const context = vm.createContext(sandbox);
+    vm.runInContext(`(${installPagePermissionShim})('__testPermBinding', 'test.permSlot')`, context);
+
+    await assert.rejects(
+      () => vm.runInContext('mediaDevices.getUserMedia({ audio: true })', context),
+      err => err?.name === 'NotAllowedError' && /unavailable/i.test(err?.message ?? ''),
+    );
+    await assert.rejects(
+      () => vm.runInContext('mediaDevices.getUserMedia({ audio: true, video: true })', context),
+      err => err?.name === 'NotAllowedError' && /unavailable/i.test(err?.message ?? ''),
+    );
+    const legacyErr = await vm.runInContext(
+      'new Promise(resolve => navigator.getUserMedia({ audio: true }, () => resolve("allowed"), err => resolve(err.name)))',
+      context,
+    );
+    assert.equal(legacyErr, 'NotAllowedError');
+    const webkitErr = await vm.runInContext(
+      'new Promise(resolve => navigator.webkitGetUserMedia({ audio: true }, () => resolve("allowed"), err => resolve(err.name)))',
+      context,
+    );
+    assert.equal(webkitErr, 'NotAllowedError');
+    const micState = await vm.runInContext('permissions.query({ name: "microphone" }).then(s => s.state)', context);
+    assert.equal(micState, 'denied');
+    const camState = await vm.runInContext('permissions.query({ name: "camera" }).then(s => s.state)', context);
+    assert.equal(camState, 'denied');
+    assert.equal(nativeGetUserMediaCalls, 0, 'native getUserMedia must never be invoked');
+    assert.equal(bindingCalls, 0, 'blocked microphone/camera must never raise a permission dialog');
+  } finally { f.permissions.clear(); }
+});

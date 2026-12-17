@@ -5,7 +5,8 @@ export const permissionBinding = '__charioxPagePermission';
 // A registered symbol, so the page has no named global to find.
 const responseSlot = 'chariox.pagePermissionResponse';
 const allowed = new Set(['geolocation', 'notifications', 'clipboard-read']);
-const blocked = new Set(['camera', 'microphone', 'display-capture']);
+export const BLOCKED_BROWSER_PERMISSIONS = new Set(['camera', 'microphone', 'display-capture']);
+const blocked = BLOCKED_BROWSER_PERMISSIONS;
 const invalid = (message = 'Browser permission request is no longer pending; read the current browser state.') =>
   Object.assign(new Error(message), {code:'browser_dialog_invalid'});
 
@@ -30,6 +31,13 @@ export class BrowserPagePermissions {
       // passkey dialog can open even outside the page shim (macOS Touch ID / Linux modal).
       connection.send('WebAuthn.enable', {enableUI:false}, sessionId).catch(() => {}),
     ]);
+  }
+  // Row 1346: OOPIF iframe sessions do not share pagePermissions binding dispatch; install only the
+  // blocked-media wrappers so getUserMedia stays denied without stalling geolocation/clipboard/notifications.
+  async installBlockedMediaOnly(connection, sessionId) {
+    await connection.send('Page.addScriptToEvaluateOnNewDocument', {
+      source:`(${installPagePermissionShim})(null,${JSON.stringify(responseSlot)})`, runImmediately:true,
+    }, sessionId);
   }
   observe(message) {
     const {method, params = {}, sessionId} = message ?? {};
