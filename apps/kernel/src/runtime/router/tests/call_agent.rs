@@ -13,6 +13,8 @@ use crate::local::{
 };
 use crate::session::RuntimeInteraction;
 
+mod startup;
+
 struct Rig {
     harness: LocalRouterTestHarness,
     session_id: String,
