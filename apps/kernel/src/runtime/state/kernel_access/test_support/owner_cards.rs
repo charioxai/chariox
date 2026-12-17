@@ -32,6 +32,16 @@ impl KernelRuntimeState {
                 choices("approve", "Acquire"),
             )
             .with_related_agent_id("access-sub-agent".into()),
+            // Row 1162: a helper's ended time limit is neither a payment nor a secret.
+            card(
+                "agent-deadline-ended-access-sub-agent-1000",
+                "Time limit ended",
+                vec![
+                    RuntimeInteractionChoice::new("dismiss", "Dismiss", "dismiss", None),
+                    RuntimeInteractionChoice::new("extend", "Extend", "extend", None),
+                ],
+            )
+            .with_related_agent_id("access-sub-agent".into()),
             RuntimeInteraction::for_kernel_operation(
                 "app-install-card",
                 "install:card",
