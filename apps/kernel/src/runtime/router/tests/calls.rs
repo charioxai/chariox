@@ -962,9 +962,29 @@ fn row_1289_ringing_card_decline_failure_reraises_card_with_guidance_instead_of_
         )
         .unwrap();
 
-    wait_until(&harness, "call ended and card closed", || {
-        open_calls(&harness).is_empty() && ringing_cards(&harness, "phone").is_empty()
-    });
+    wait_until(
+        &harness,
+        "call ended, card closed, and history published",
+        || {
+            if !open_calls(&harness).is_empty() || !ringing_cards(&harness, "phone").is_empty() {
+                return false;
+            }
+            matches!(
+                call(
+                    &harness,
+                    "phone",
+                    CallCommand::History {
+                        before_ms: None,
+                        limit: 10,
+                    },
+                ),
+                CallResult::History { calls }
+                    if calls.len() == 1
+                        && calls[0].call_id == call_id
+                        && matches!(calls[0].state, CallState::Ended { .. })
+            )
+        },
+    );
     assert_eq!(
         modem.get_call("0", &incoming.id).unwrap().state,
         crate::calls::ModemCallState::Terminated

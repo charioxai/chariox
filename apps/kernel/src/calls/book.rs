@@ -546,6 +546,13 @@ impl CallService {
                 Ok(Some(call)) if call.state == ModemCallState::Terminated => {
                     return Err(refuse("call_not_found", "The call already ended.", false));
                 }
+                Ok(Some(call)) if !call.is_declinable_incoming() => {
+                    return Err(refuse(
+                        "call_not_ringing",
+                        "This call is no longer ringing; hang it up instead.",
+                        false,
+                    ));
+                }
                 Err(error) if super::is_call_already_gone_error(&error) => {
                     return Err(refuse("call_not_found", "The call already ended.", false));
                 }
@@ -583,6 +590,13 @@ impl CallService {
                         Ok(Some(call)) if call.state == ModemCallState::Terminated => {
                             return Ok(());
                         }
+                        Ok(Some(call)) if !call.is_declinable_incoming() => {
+                            return Err(refuse(
+                                "call_not_ringing",
+                                "This call is no longer ringing; hang it up instead.",
+                                false,
+                            ));
+                        }
                         Ok(Some(call)) => {
                             last_state = Some(call.state);
                         }
@@ -610,6 +624,13 @@ impl CallService {
                         .await
                     {
                         if call.state != ModemCallState::Terminated {
+                            if !call.is_declinable_incoming() {
+                                return Err(refuse(
+                                    "call_not_ringing",
+                                    "This call is no longer ringing; hang it up instead.",
+                                    false,
+                                ));
+                            }
                             last_state = Some(call.state);
                         }
                     }
@@ -637,6 +658,13 @@ impl CallService {
             {
                 Ok(None) => return Ok(()),
                 Ok(Some(call)) if call.state == ModemCallState::Terminated => return Ok(()),
+                Ok(Some(call)) if !call.is_declinable_incoming() => {
+                    return Err(refuse(
+                        "call_not_ringing",
+                        "This call is no longer ringing; hang it up instead.",
+                        false,
+                    ));
+                }
                 Ok(Some(call)) => {
                     last_state = Some(call.state);
                 }

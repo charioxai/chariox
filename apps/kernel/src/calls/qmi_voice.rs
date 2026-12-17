@@ -11,11 +11,12 @@
 //! - CS voice when another line is held or ringing: `QMI_VOICE_MANAGE_CALLS` (`0x0031`) with
 //!   `SUPS_TYPE_RELEASE_SPECIFIED_CALL` (`0x09`) + TLV `0x10` (`call_id`) + TLV `0x11`
 //!   `VOICE_REJECT_CAUSE_USER_BUSY` (`0x01`, u32 LE) so the other line is never dropped.
-//! - VoIP/VoLTE (`call_type == 0x09`) or fallback if `VOICE_MANAGE_CALLS` is rejected by firmware:
-//!   `QMI_VOICE_END_CALL` (`0x0021`) with TLV `0x01` (`call_id`) + TLV `0x10`
-//!   `VOICE_REJECT_CAUSE_USER_BUSY` (`0x01`, u32 LE).
+//! - VoIP/VoLTE (`CALL_TYPE_VOICE_IP_V02 == 0x02`, `VT == 0x03`, `EMERGENCY_IP == 0x0B`) or
+//!   fallback if `VOICE_MANAGE_CALLS` is rejected by firmware: `QMI_VOICE_END_CALL` (`0x0021`)
+//!   with TLV `0x01` (`call_id`) + TLV `0x10` `VOICE_REJECT_CAUSE_USER_BUSY` (`0x01`, u32 LE).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::policy::normalize_phone_number;
@@ -25,8 +26,12 @@ pub const QMI_VOICE_MSG_END_CALL: u16 = 0x0021;
 pub const QMI_VOICE_MSG_GET_ALL_CALL_INFO: u16 = 0x002F;
 pub const QMI_VOICE_MSG_MANAGE_CALLS: u16 = 0x0031;
 
-/// `CALL_TYPE_VOICE_IP_V02` from Qualcomm `voice_service_v02.h`.
-pub const QMI_VOICE_CALL_TYPE_VOIP: u8 = 0x09;
+/// `call_type_enum_v02` IP/IMS values from Qualcomm `voice_service_common_v02.h` and `libqmi`
+/// `qmi-enums-voice.h` (`0x00` = CS VOICE, `0x02` = VOICE_IP, `0x03` = VT, `0x09` = EMERGENCY,
+/// `0x0B` = EMERGENCY_IP).
+pub const QMI_VOICE_CALL_TYPE_VOIP: u8 = 0x02;
+pub const QMI_VOICE_CALL_TYPE_VT: u8 = 0x03;
+pub const QMI_VOICE_CALL_TYPE_EMERGENCY_IP: u8 = 0x0B;
 
 /// `QmiVoiceSupplementaryServiceType` values from `voice_service_v02.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +139,10 @@ pub struct QmiVoiceCallInfo {
 
 impl QmiVoiceCallInfo {
     pub fn is_voip(&self) -> bool {
-        self.call_type == QMI_VOICE_CALL_TYPE_VOIP
+        matches!(
+            self.call_type,
+            QMI_VOICE_CALL_TYPE_VOIP | QMI_VOICE_CALL_TYPE_VT | QMI_VOICE_CALL_TYPE_EMERGENCY_IP
+        )
     }
 }
 
@@ -153,6 +161,156 @@ pub enum QmiTransportError {
     Protocol(String),
 }
 
+/// Interruptible cancellation token shared between the async decline deadline and the blocking
+/// QRTR worker thread.
+///
+/// On Linux, `net/qrtr/af_qrtr.c` waits in `wait_event_interruptible_locked_irq` during
+/// `qrtr_tx_wait` (ignoring `SO_SNDTIMEO` and `MSG_DONTWAIT`). When `cancel()` runs, it sends a
+/// dedicated real-time signal (`SIGRTMAX - 1`, installed without `SA_RESTART`) to the in-flight
+/// worker thread via `pthread_kill`, waking `qrtr_tx_wait` with `-ERESTARTSYS` so `qrtr_node_enqueue`
+/// frees the packet (`kfree_skb`) instead of transmitting a stale reject after timeout.
+pub struct QmiCancelToken {
+    cancelled: AtomicBool,
+    notify: (Mutex<bool>, Condvar),
+    #[cfg(target_os = "linux")]
+    in_flight_tid: Mutex<Option<libc::pthread_t>>,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn qrtr_interrupt_noop(_sig: libc::c_int) {}
+
+#[cfg(target_os = "linux")]
+fn qrtr_interrupt_signal() -> libc::c_int {
+    // Dedicated real-time signal clear of SIGUSR1/SIGUSR2 (hot reload) and glibc's internal
+    // SIGRTMIN..SIGRTMIN+2 timers/cancellation signals.
+    let sig = libc::SIGRTMAX() - 1;
+    if sig >= libc::SIGRTMIN() {
+        sig
+    } else {
+        libc::SIGRTMAX()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_qrtr_interrupt_handler() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = qrtr_interrupt_noop as *const () as usize;
+        // Critically omit SA_RESTART so interrupted `sendto()` returns EINTR immediately.
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        let _ = libc::sigaction(qrtr_interrupt_signal(), &sa, std::ptr::null_mut());
+    });
+}
+
+impl Default for QmiCancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QmiCancelToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: (Mutex::new(false), Condvar::new()),
+            #[cfg(target_os = "linux")]
+            in_flight_tid: Mutex::new(None),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Sleeps up to `timeout`, returning early with `true` as soon as `cancel()` is invoked.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        let (lock, cv) = &self.notify;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |cancelled| !*cancelled)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
+    /// Marks the token cancelled, wakes condvar waiters, and on Linux interrupts any thread
+    /// currently blocked inside `run_interruptible_syscall`.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        {
+            let (lock, cv) = &self.notify;
+            let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            cv.notify_all();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ensure_qrtr_interrupt_handler();
+            let sig = qrtr_interrupt_signal();
+            // Hold `in_flight_tid` across `pthread_kill` so the worker cannot exit or have its
+            // thread ID recycled concurrently; re-nudge briefly in case the worker was just
+            // entering the syscall.
+            for _ in 0..25 {
+                let signalled = {
+                    let guard = self.in_flight_tid.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(tid) = *guard {
+                        unsafe {
+                            let _ = libc::pthread_kill(tid, sig);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !signalled {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// Runs a blocking Linux syscall under an interruptible boundary so `cancel()` wakes
+    /// `wait_event_interruptible_locked_irq` with `EINTR` (dropping any queued QRTR skb without
+    /// transmitting it).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn run_interruptible_syscall<F>(&self, f: F) -> Result<libc::ssize_t, std::io::Error>
+    where
+        F: FnOnce() -> libc::ssize_t,
+    {
+        ensure_qrtr_interrupt_handler();
+        struct ClearGuard<'a>(&'a Mutex<Option<libc::pthread_t>>);
+        impl Drop for ClearGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
+        }
+
+        {
+            let mut guard = self.in_flight_tid.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_cancelled() {
+                return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+            }
+            *guard = Some(unsafe { libc::pthread_self() });
+        }
+        let _clear = ClearGuard(&self.in_flight_tid);
+        let rc = f();
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    }
+}
+
 /// Raw QMI VOICE discovery + pinned endpoint exchange (real Linux QRTR socket in production, mock
 /// in tests).
 pub trait QmiVoiceTransport: Send + Sync {
@@ -160,6 +318,7 @@ pub trait QmiVoiceTransport: Send + Sync {
     fn discover_endpoints(
         &self,
         deadline: Instant,
+        cancel: &QmiCancelToken,
     ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError>;
 
     /// Exchanges one QMI VOICE request/response with a specific pinned endpoint.
@@ -168,13 +327,12 @@ pub trait QmiVoiceTransport: Send + Sync {
         endpoint: QmiVoiceEndpoint,
         request: &[u8],
         timeout: Duration,
+        cancel: &QmiCancelToken,
     ) -> Result<Vec<u8>, QmiTransportError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QmiRejectOutcome {
-    /// Modem is not a Qualcomm QRTR/QMI voice modem (no QRTR or zero VOICE servers).
-    NotQmiModem,
     /// The target incoming call was already gone or in `END` state on the baseband.
     AlreadyGone,
     /// The target call is no longer ringing (e.g. answered elsewhere -> `Conversation`).
@@ -192,9 +350,9 @@ pub enum QmiRejectOutcome {
         qmi_call_id: u8,
         state: QmiVoiceCallState,
     },
-    /// QMI VOICE is present on this modem, but discovery/pinning, call query, reject command,
-    /// or verification failed/timed out. Callers must NOT fall back to `mmcli --hangup` or accept
-    /// synthetic ModemManager termination.
+    /// Discovery/pinning, call query, reject command, or verification failed/timed out on a known
+    /// QRTR modem. Callers must NOT fall back to `mmcli --hangup` or accept synthetic ModemManager
+    /// termination.
     QmiError { reason: String },
 }
 
@@ -315,19 +473,29 @@ fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiResponse<'_>, QmiTranspo
     })
 }
 
-fn check_qmi_result(resp: &ParsedQmiResponse<'_>) -> Result<(), u16> {
+enum QmiResultError {
+    MissingOrMalformed(&'static str),
+    ServiceError(u16),
+}
+
+/// Validates mandatory QMI result TLV `0x02` (`qmi_response_type_v01`, 4 bytes).
+fn check_qmi_result(resp: &ParsedQmiResponse<'_>) -> Result<(), QmiResultError> {
     let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x02) else {
-        return Ok(());
+        return Err(QmiResultError::MissingOrMalformed(
+            "QMI response missing mandatory result TLV 0x02",
+        ));
     };
-    if val.len() < 4 {
-        return Err(0xFFFF);
+    if val.len() != 4 {
+        return Err(QmiResultError::MissingOrMalformed(
+            "QMI result TLV 0x02 has invalid length",
+        ));
     }
     let result = u16::from_le_bytes([val[0], val[1]]);
     let error = u16::from_le_bytes([val[2], val[3]]);
     if result == 0 {
         Ok(())
     } else {
-        Err(error)
+        Err(QmiResultError::ServiceError(error))
     }
 }
 
@@ -342,61 +510,87 @@ pub fn parse_get_all_call_info_response(
             resp.msg_id, resp.txn_id
         )));
     }
-    if let Err(code) = check_qmi_result(&resp) {
-        return Err(QmiTransportError::Protocol(format!(
-            "QMI_VOICE_GET_ALL_CALL_INFO failed (qmi_err=0x{code:04x})"
-        )));
+    match check_qmi_result(&resp) {
+        Ok(()) => {}
+        Err(QmiResultError::MissingOrMalformed(msg)) => {
+            return Err(QmiTransportError::Protocol(msg.into()));
+        }
+        Err(QmiResultError::ServiceError(code)) => {
+            return Err(QmiTransportError::Protocol(format!(
+                "QMI_VOICE_GET_ALL_CALL_INFO failed (qmi_err=0x{code:04x})"
+            )));
+        }
     }
 
     let mut calls = Vec::new();
     if let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x10) {
-        if !val.is_empty() {
-            let count = val[0] as usize;
-            let mut offset = 1;
-            for _ in 0..count {
-                if offset + 7 > val.len() {
-                    break;
-                }
-                let id = val[offset];
-                let state = QmiVoiceCallState::from_raw(val[offset + 1]);
-                let call_type = val[offset + 2];
-                let direction = QmiVoiceDirection::from_raw(val[offset + 3]);
-                calls.push(QmiVoiceCallInfo {
-                    id,
-                    state,
-                    call_type,
-                    direction,
-                    number: None,
-                });
-                offset += 7;
-            }
+        if val.is_empty() {
+            return Err(QmiTransportError::Protocol(
+                "QMI call_info TLV 0x10 is empty".into(),
+            ));
+        }
+        let count = val[0] as usize;
+        let expected_len = 1 + count * 7;
+        if val.len() != expected_len {
+            return Err(QmiTransportError::Protocol(format!(
+                "QMI call_info TLV 0x10 length mismatch (count={count}, len={}, expected={expected_len})",
+                val.len()
+            )));
+        }
+        let mut offset = 1;
+        for _ in 0..count {
+            let id = val[offset];
+            let state = QmiVoiceCallState::from_raw(val[offset + 1]);
+            let call_type = val[offset + 2];
+            let direction = QmiVoiceDirection::from_raw(val[offset + 3]);
+            calls.push(QmiVoiceCallInfo {
+                id,
+                state,
+                call_type,
+                direction,
+                number: None,
+            });
+            offset += 7;
         }
     }
 
     if let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x11) {
-        if !val.is_empty() {
-            let count = val[0] as usize;
-            let mut offset = 1;
-            for _ in 0..count {
-                if offset + 3 > val.len() {
-                    break;
-                }
-                let id = val[offset];
-                let num_len = val[offset + 2] as usize;
-                offset += 3;
-                if offset + num_len > val.len() {
-                    break;
-                }
-                let number = String::from_utf8_lossy(&val[offset..offset + num_len])
-                    .trim()
-                    .to_string();
-                offset += num_len;
-                if !number.is_empty() {
-                    if let Some(entry) = calls.iter_mut().find(|call| call.id == id) {
-                        entry.number = Some(number);
-                    }
+        if val.is_empty() {
+            return Err(QmiTransportError::Protocol(
+                "QMI remote_party_number TLV 0x11 is empty".into(),
+            ));
+        }
+        let count = val[0] as usize;
+        let mut offset = 1;
+        for _ in 0..count {
+            if offset + 3 > val.len() {
+                return Err(QmiTransportError::Protocol(
+                    "QMI remote_party_number TLV 0x11 entry header truncated".into(),
+                ));
+            }
+            let id = val[offset];
+            let num_len = val[offset + 2] as usize;
+            offset += 3;
+            if offset + num_len > val.len() {
+                return Err(QmiTransportError::Protocol(
+                    "QMI remote_party_number TLV 0x11 number truncated".into(),
+                ));
+            }
+            let number = String::from_utf8_lossy(&val[offset..offset + num_len])
+                .trim()
+                .to_string();
+            offset += num_len;
+            if !number.is_empty() {
+                if let Some(entry) = calls.iter_mut().find(|call| call.id == id) {
+                    entry.number = Some(number);
                 }
             }
+        }
+        if offset != val.len() {
+            return Err(QmiTransportError::Protocol(format!(
+                "QMI remote_party_number TLV 0x11 has trailing bytes (parsed={offset}, len={})",
+                val.len()
+            )));
         }
     }
 
@@ -410,6 +604,21 @@ pub(super) fn numbers_match(a: &str, b: &str) -> bool {
     match (normalize_phone_number(a), normalize_phone_number(b)) {
         (Ok(na), Ok(nb)) => na == nb,
         _ => false,
+    }
+}
+
+/// Checks whether `call` still matches the requested target caller identity (both known-number and
+/// withheld/anonymous targets: an anonymous target must remain anonymous and never match a reused
+/// call ID that now belongs to a numbered caller).
+fn call_matches_target_identity(call: &QmiVoiceCallInfo, expected_number: Option<&str>) -> bool {
+    let call_num = call
+        .number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match expected_number {
+        Some(expected) => call_num.is_some_and(|n| numbers_match(n, expected)),
+        None => call_num.is_none(),
     }
 }
 
@@ -431,38 +640,13 @@ fn select_incoming_call<'a>(
     if incoming.is_empty() {
         return IncomingMatch::AlreadyGone;
     }
-    let target = target_number.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(target) = target {
-        let matched: Vec<&QmiVoiceCallInfo> = incoming
-            .iter()
-            .copied()
-            .filter(|call| {
-                call.number
-                    .as_deref()
-                    .is_some_and(|n| numbers_match(n, target))
-            })
-            .collect();
-        return match matched.as_slice() {
-            [only] => IncomingMatch::Matched(only),
-            // Never substitute a different numbered (or anonymous) incoming call when the
-            // requested target number is known and no longer ringing on the baseband.
-            [] => IncomingMatch::AlreadyGone,
-            _ => IncomingMatch::Ambiguous,
-        };
-    }
-    // Anonymous / withheld target: only match an anonymous incoming call, never a numbered one.
-    let anonymous: Vec<&QmiVoiceCallInfo> = incoming
+    let expected = target_number.map(str::trim).filter(|s| !s.is_empty());
+    let matched: Vec<&QmiVoiceCallInfo> = incoming
         .iter()
         .copied()
-        .filter(|call| {
-            call.number
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-        })
+        .filter(|call| call_matches_target_identity(call, expected))
         .collect();
-    match anonymous.as_slice() {
+    match matched.as_slice() {
         [only] => IncomingMatch::Matched(only),
         [] => IncomingMatch::AlreadyGone,
         _ => IncomingMatch::Ambiguous,
@@ -500,6 +684,7 @@ fn send_reject_command(
     qmi_call_id: u8,
     command: QmiRejectCommand,
     timeout: Duration,
+    cancel: &QmiCancelToken,
 ) -> Result<(), (Option<u16>, String)> {
     let (expected_msg_id, req) = match command {
         QmiRejectCommand::ManageCalls {
@@ -521,7 +706,7 @@ fn send_reject_command(
     };
 
     let resp = transport
-        .exchange_on(endpoint, &req, timeout)
+        .exchange_on(endpoint, &req, timeout, cancel)
         .map_err(|error| (None, format!("QMI reject transport error: {error:?}")))?;
     let parsed = parse_qmi_response(&resp)
         .map_err(|error| (None, format!("unexpected QMI reject response: {error:?}")))?;
@@ -534,28 +719,32 @@ fn send_reject_command(
             ),
         ));
     }
-    if let Err(code) = check_qmi_result(&parsed) {
-        return Err((
+    match check_qmi_result(&parsed) {
+        Ok(()) => Ok(()),
+        Err(QmiResultError::MissingOrMalformed(msg)) => Err((None, msg.into())),
+        Err(QmiResultError::ServiceError(code)) => Err((
             Some(code),
             format!("QMI reject command {command:?} failed (qmi_err=0x{code:04x})"),
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Sends a network-level incoming-call rejection over a single pinned QRTR `QMI_SERVICE_VOICE`
-/// endpoint and verifies on the baseband (`VOICE_GET_ALL_CALL_INFO` `0x002F`) that the target call
-/// stopped ringing, strictly respecting `deadline` and `cancel`.
+/// endpoint (`pinned_qrtr_node`) and verifies on the baseband (`VOICE_GET_ALL_CALL_INFO` `0x002F`)
+/// that the target call stopped ringing, strictly respecting `deadline` and `cancel`.
+///
+/// Only called for modems with a proven `qrtr<N>` port binding; every discovery, query, protocol,
+/// or command error fails closed (`QmiError`) rather than falling back to `mmcli --hangup`.
 pub fn reject_incoming_via_qmi(
     transport: &dyn QmiVoiceTransport,
-    preferred_qrtr_node: Option<u32>,
+    pinned_qrtr_node: u32,
     target_number: Option<&str>,
     deadline: Instant,
     retry_delays: &[Duration],
-    cancel: &AtomicBool,
+    cancel: &QmiCancelToken,
 ) -> QmiRejectOutcome {
     let remaining = || deadline.saturating_duration_since(Instant::now());
-    let cancelled_or_expired = || cancel.load(Ordering::SeqCst) || remaining().is_zero();
+    let cancelled_or_expired = || cancel.is_cancelled() || remaining().is_zero();
 
     if cancelled_or_expired() {
         return QmiRejectOutcome::QmiError {
@@ -563,38 +752,33 @@ pub fn reject_incoming_via_qmi(
         };
     }
 
-    let mut endpoints = match transport.discover_endpoints(deadline) {
+    let mut endpoints = match transport.discover_endpoints(deadline, cancel) {
         Ok(eps) => eps,
-        Err(QmiTransportError::Unavailable(_)) => return QmiRejectOutcome::NotQmiModem,
         Err(error) => {
             return QmiRejectOutcome::QmiError {
-                reason: format!("QMI VOICE discovery failed: {error:?}"),
+                reason: format!(
+                    "QMI VOICE discovery failed for watched modem qrtr{pinned_qrtr_node}: {error:?}"
+                ),
             };
         }
     };
     let mut unique_endpoints = Vec::with_capacity(endpoints.len());
     for ep in endpoints.drain(..) {
-        if !unique_endpoints.contains(&ep) {
+        if ep.node == pinned_qrtr_node && !unique_endpoints.contains(&ep) {
             unique_endpoints.push(ep);
         }
     }
     if unique_endpoints.is_empty() {
-        return QmiRejectOutcome::NotQmiModem;
-    }
-    if let Some(node) = preferred_qrtr_node {
-        unique_endpoints.retain(|ep| ep.node == node);
-        if unique_endpoints.is_empty() {
-            return QmiRejectOutcome::QmiError {
-                reason: format!(
-                    "no QMI_SERVICE_VOICE server registered on watched modem qrtr{node}"
-                ),
-            };
-        }
+        return QmiRejectOutcome::QmiError {
+            reason: format!(
+                "no QMI_SERVICE_VOICE server registered on watched modem qrtr{pinned_qrtr_node}"
+            ),
+        };
     }
     if unique_endpoints.len() != 1 {
         return QmiRejectOutcome::QmiError {
             reason: format!(
-                "ambiguous QMI_SERVICE_VOICE routing: {} endpoints discovered",
+                "ambiguous QMI_SERVICE_VOICE routing on qrtr{pinned_qrtr_node}: {} endpoints discovered",
                 unique_endpoints.len()
             ),
         };
@@ -609,7 +793,7 @@ pub fn reject_incoming_via_qmi(
 
     let mut txn_id: u16 = 1;
     let query_req = encode_get_all_call_info_request(txn_id);
-    let initial_calls = match transport.exchange_on(endpoint, &query_req, remaining()) {
+    let initial_calls = match transport.exchange_on(endpoint, &query_req, remaining(), cancel) {
         Ok(resp) => match parse_get_all_call_info_response(&resp, txn_id) {
             Ok(calls) => calls,
             Err(error) => {
@@ -650,12 +834,15 @@ pub fn reject_incoming_via_qmi(
             };
         }
 
-        // Revalidate target identity, direction, ringing state, and competing lines before every
-        // command so retries can never release an answered call or a newly held line.
+        // Revalidate target identity (including anonymous-only binding), direction, ringing state,
+        // and competing lines from the latest fresh 0x002F snapshot before every command.
         let Some(live_target) = current_calls.iter().find(|call| call.id == qmi_call_id) else {
             return QmiRejectOutcome::AlreadyGone;
         };
         if live_target.state.is_ended() {
+            return QmiRejectOutcome::AlreadyGone;
+        }
+        if !call_matches_target_identity(live_target, expected_number) {
             return QmiRejectOutcome::AlreadyGone;
         }
         if live_target.direction != QmiVoiceDirection::Mt || !live_target.state.is_ringing_in() {
@@ -663,15 +850,6 @@ pub fn reject_incoming_via_qmi(
                 qmi_call_id,
                 state: live_target.state,
             };
-        }
-        if let Some(expected) = expected_number {
-            if !live_target
-                .number
-                .as_deref()
-                .is_some_and(|n| numbers_match(n, expected))
-            {
-                return QmiRejectOutcome::AlreadyGone;
-            }
         }
 
         let mut command = if force_end_call {
@@ -690,9 +868,10 @@ pub fn reject_incoming_via_qmi(
             qmi_call_id,
             command,
             remaining(),
+            cancel,
         ) {
-            // If VOICE_MANAGE_CALLS returned a QMI service error, revalidate the baseband and try
-            // targeted VOICE_END_CALL (with VOICE_REJECT_CAUSE_USER_BUSY) once before failing.
+            // If VOICE_MANAGE_CALLS returned a QMI service error, revalidate target identity and
+            // ringing state via 0x002F and try targeted VOICE_END_CALL (USER_BUSY) once.
             let can_try_end_call =
                 qmi_err.is_some() && matches!(command, QmiRejectCommand::ManageCalls { .. });
             if !can_try_end_call || cancelled_or_expired() {
@@ -701,21 +880,24 @@ pub fn reject_incoming_via_qmi(
             force_end_call = true;
             txn_id = txn_id.wrapping_add(1).max(1);
             let recheck_req = encode_get_all_call_info_request(txn_id);
-            let recheck_calls = match transport.exchange_on(endpoint, &recheck_req, remaining()) {
-                Ok(resp) => match parse_get_all_call_info_response(&resp, txn_id) {
-                    Ok(calls) => calls,
+            let recheck_calls =
+                match transport.exchange_on(endpoint, &recheck_req, remaining(), cancel) {
+                    Ok(resp) => match parse_get_all_call_info_response(&resp, txn_id) {
+                        Ok(calls) => calls,
+                        Err(error) => {
+                            return QmiRejectOutcome::QmiError {
+                                reason: format!(
+                                    "{reason}; baseband recheck parse failed: {error:?}"
+                                ),
+                            };
+                        }
+                    },
                     Err(error) => {
                         return QmiRejectOutcome::QmiError {
-                            reason: format!("{reason}; baseband recheck parse failed: {error:?}"),
+                            reason: format!("{reason}; baseband recheck failed: {error:?}"),
                         };
                     }
-                },
-                Err(error) => {
-                    return QmiRejectOutcome::QmiError {
-                        reason: format!("{reason}; baseband recheck failed: {error:?}"),
-                    };
-                }
-            };
+                };
             match recheck_calls.iter().find(|call| call.id == qmi_call_id) {
                 None => {
                     return QmiRejectOutcome::Rejected {
@@ -729,6 +911,9 @@ pub fn reject_incoming_via_qmi(
                         command,
                     };
                 }
+                Some(call) if !call_matches_target_identity(call, expected_number) => {
+                    return QmiRejectOutcome::AlreadyGone;
+                }
                 Some(call)
                     if call.direction != QmiVoiceDirection::Mt || !call.state.is_ringing_in() =>
                 {
@@ -737,17 +922,7 @@ pub fn reject_incoming_via_qmi(
                         state: call.state,
                     };
                 }
-                Some(call) => {
-                    if let Some(expected) = expected_number {
-                        if !call
-                            .number
-                            .as_deref()
-                            .is_some_and(|n| numbers_match(n, expected))
-                        {
-                            return QmiRejectOutcome::AlreadyGone;
-                        }
-                    }
-                }
+                Some(_) => {}
             }
             if cancelled_or_expired() {
                 return QmiRejectOutcome::QmiError {
@@ -765,6 +940,7 @@ pub fn reject_incoming_via_qmi(
                 qmi_call_id,
                 command,
                 remaining(),
+                cancel,
             ) {
                 return QmiRejectOutcome::QmiError {
                     reason: format!("{reason}; {end_reason}"),
@@ -773,23 +949,32 @@ pub fn reject_incoming_via_qmi(
         }
 
         // Verify baseband call state via GET_ALL_CALL_INFO on the same pinned endpoint rather than
-        // trusting ModemManager's synthetic `terminated` state.
+        // trusting ModemManager's synthetic `terminated` state. Every verification step replaces
+        // `latest_verified` so a failure on the final read after the retry delay never lets a retry
+        // act on stale state from before the delay.
         let check_delay = retry_delays.get(attempt).copied().unwrap_or(Duration::ZERO);
+        let check_steps = if attempt + 1 < max_attempts || !check_delay.is_zero() {
+            2
+        } else {
+            1
+        };
         let mut latest_verified: Option<Vec<QmiVoiceCallInfo>> = None;
-        for check_step in 0..2 {
+        for check_step in 0..check_steps {
             if check_step == 1 && !check_delay.is_zero() {
                 let sleep_for = check_delay.min(remaining());
-                if sleep_for.is_zero() || cancel.load(Ordering::SeqCst) {
+                if sleep_for.is_zero() || cancel.wait_timeout(sleep_for) {
+                    latest_verified = None;
                     break;
                 }
-                std::thread::sleep(sleep_for);
             }
+            // Clear prior snapshot before issuing the next read so only the final read counts.
+            latest_verified = None;
             if cancelled_or_expired() {
                 break;
             }
             txn_id = txn_id.wrapping_add(1).max(1);
             let check_req = encode_get_all_call_info_request(txn_id);
-            if let Ok(resp) = transport.exchange_on(endpoint, &check_req, remaining()) {
+            if let Ok(resp) = transport.exchange_on(endpoint, &check_req, remaining(), cancel) {
                 if let Ok(calls) = parse_get_all_call_info_response(&resp, txn_id) {
                     match calls.iter().find(|call| call.id == qmi_call_id) {
                         None => {
@@ -803,6 +988,9 @@ pub fn reject_incoming_via_qmi(
                                 qmi_call_id,
                                 command,
                             };
+                        }
+                        Some(call) if !call_matches_target_identity(call, expected_number) => {
+                            return QmiRejectOutcome::AlreadyGone;
                         }
                         Some(call)
                             if call.direction != QmiVoiceDirection::Mt
@@ -822,7 +1010,8 @@ pub fn reject_incoming_via_qmi(
             }
         }
 
-        // Stop on uncertainty: never issue another reject attempt if baseband verification failed.
+        // Stop on uncertainty: never issue another reject attempt unless the final baseband read
+        // succeeded cleanly.
         match latest_verified {
             Some(fresh) => current_calls = fresh,
             None => {
@@ -967,25 +1156,38 @@ impl QrtrQmiVoiceTransport {
         Ok((fd, local))
     }
 
-    fn poll_readable(fd: libc::c_int, timeout: Duration) -> Result<(), QmiTransportError> {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc == 0 {
-            return Err(QmiTransportError::Timeout);
-        }
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+    fn poll_readable(
+        fd: libc::c_int,
+        deadline: Instant,
+        cancel: &QmiCancelToken,
+    ) -> Result<(), QmiTransportError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(QmiTransportError::Timeout);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(QmiTransportError::Timeout);
+            }
+            let slice = rem.min(Duration::from_millis(25));
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc > 0 {
                 return Ok(());
             }
-            return Err(QmiTransportError::Io(err.to_string()));
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(QmiTransportError::Io(err.to_string()));
+            }
         }
-        Ok(())
     }
 }
 
@@ -994,6 +1196,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
     fn discover_endpoints(
         &self,
         deadline: Instant,
+        cancel: &QmiCancelToken,
     ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
         let (fd, local) = Self::open_socket()?;
 
@@ -1006,11 +1209,11 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
             sq_port: Self::QRTR_PORT_CTRL,
         };
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+        if rem.is_zero() || cancel.is_cancelled() {
             return Err(QmiTransportError::Timeout);
         }
         Self::set_socket_timeout(fd.0, rem);
-        if unsafe {
+        if let Err(err) = cancel.run_interruptible_syscall(|| unsafe {
             libc::sendto(
                 fd.0,
                 lookup.as_ptr().cast(),
@@ -1019,10 +1222,10 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
                 (&ctrl_addr as *const SockAddrQrtr).cast(),
                 std::mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
             )
-        } < 0
-        {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
+        }) {
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
                 return Err(QmiTransportError::Timeout);
             }
             return Err(QmiTransportError::Unavailable(err.to_string()));
@@ -1031,11 +1234,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
         let mut endpoints = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(QmiTransportError::Timeout);
-            }
-            Self::poll_readable(fd.0, rem)?;
+            Self::poll_readable(fd.0, deadline, cancel)?;
             let n =
                 unsafe { libc::recv(fd.0, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
             if n < 0 {
@@ -1075,6 +1274,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
         endpoint: QmiVoiceEndpoint,
         request: &[u8],
         timeout: Duration,
+        cancel: &QmiCancelToken,
     ) -> Result<Vec<u8>, QmiTransportError> {
         let deadline = Instant::now() + timeout;
         let (fd, _local) = Self::open_socket()?;
@@ -1085,11 +1285,13 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
             sq_port: endpoint.port,
         };
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+        if rem.is_zero() || cancel.is_cancelled() {
             return Err(QmiTransportError::Timeout);
         }
         Self::set_socket_timeout(fd.0, rem);
-        if unsafe {
+        // Wrap `sendto` in the interruptible signal boundary so `cancel.cancel()` wakes a
+        // flow-controlled `qrtr_tx_wait` immediately with `-ERESTARTSYS` -> `kfree_skb(skb)`.
+        if let Err(err) = cancel.run_interruptible_syscall(|| unsafe {
             libc::sendto(
                 fd.0,
                 request.as_ptr().cast(),
@@ -1098,10 +1300,10 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
                 (&target_addr as *const SockAddrQrtr).cast(),
                 std::mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
             )
-        } < 0
-        {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
+        }) {
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
                 return Err(QmiTransportError::Timeout);
             }
             return Err(QmiTransportError::Io(err.to_string()));
@@ -1118,11 +1320,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
 
         let mut buf = [0u8; 4096];
         loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(QmiTransportError::Timeout);
-            }
-            Self::poll_readable(fd.0, rem)?;
+            Self::poll_readable(fd.0, deadline, cancel)?;
             let mut from = SockAddrQrtr {
                 sq_family: 0,
                 sq_node: 0,
@@ -1182,6 +1380,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
     fn discover_endpoints(
         &self,
         _deadline: Instant,
+        _cancel: &QmiCancelToken,
     ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
         Err(QmiTransportError::Unavailable(
             "QRTR QMI voice is Linux-only".into(),
@@ -1193,6 +1392,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
         _endpoint: QmiVoiceEndpoint,
         _request: &[u8],
         _timeout: Duration,
+        _cancel: &QmiCancelToken,
     ) -> Result<Vec<u8>, QmiTransportError> {
         Err(QmiTransportError::Unavailable(
             "QRTR QMI voice is Linux-only".into(),

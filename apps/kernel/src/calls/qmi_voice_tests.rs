@@ -10,14 +10,15 @@ use std::time::{Duration, Instant};
 use super::bridge::LoopbackCallBridge;
 use super::modem::MmcliModemBackend;
 use super::qmi_voice::{
-    QmiTransportError, QmiVoiceEndpoint, QmiVoiceTransport, QMI_VOICE_CALL_TYPE_VOIP,
-    QMI_VOICE_MSG_END_CALL, QMI_VOICE_MSG_GET_ALL_CALL_INFO, QMI_VOICE_MSG_MANAGE_CALLS,
+    QmiCancelToken, QmiTransportError, QmiVoiceEndpoint, QmiVoiceTransport, QMI_VOICE_MSG_END_CALL,
+    QMI_VOICE_MSG_GET_ALL_CALL_INFO, QMI_VOICE_MSG_MANAGE_CALLS,
 };
 use super::CallService;
 use crate::local::{CallActor, CallEndReason, CallState};
 use crate::test_support::TestTempDir;
 
 const EP_MODEM0: QmiVoiceEndpoint = QmiVoiceEndpoint { node: 0, port: 10 };
+const EP_MODEM0_ALT: QmiVoiceEndpoint = QmiVoiceEndpoint { node: 0, port: 11 };
 const EP_MODEM2: QmiVoiceEndpoint = QmiVoiceEndpoint { node: 2, port: 20 };
 
 #[derive(Clone)]
@@ -34,18 +35,28 @@ impl SimCall {
         Self {
             id,
             state: 0x02,     // INCOMING
-            call_type: 0x00, // VOICE (CS)
+            call_type: 0x00, // CALL_TYPE_VOICE_V02 (CS)
             direction: 0x02, // MT
             number,
         }
     }
 
-    fn voip_incoming(id: u8, number: &'static str) -> Self {
+    fn cs_waiting(id: u8, number: &'static str) -> Self {
         Self {
             id,
-            state: 0x02,
-            call_type: QMI_VOICE_CALL_TYPE_VOIP,
-            direction: 0x02,
+            state: 0x07,     // WAITING
+            call_type: 0x00, // CS
+            direction: 0x02, // MT
+            number,
+        }
+    }
+
+    fn cs_active(id: u8, number: &'static str) -> Self {
+        Self {
+            id,
+            state: 0x03,     // CONVERSATION
+            call_type: 0x00, // CS
+            direction: 0x01, // MO
             number,
         }
     }
@@ -54,20 +65,22 @@ impl SimCall {
         Self {
             id,
             state: 0x06,     // HOLD
-            call_type: 0x00, // VOICE (CS)
+            call_type: 0x00, // CS
             direction: 0x01, // MO
             number,
         }
     }
 }
 
+type GetInfoOverride = Box<dyn Fn(u16, usize, &mut Vec<SimCall>) -> Option<Vec<u8>> + Send>;
+
 struct ServerState {
     calls: Vec<SimCall>,
     sent: Vec<Vec<u8>>,
     stick_incoming: bool,
     get_info_qmi_error: Option<u16>,
-    /// Optional per-call-count error for GET_ALL_CALL_INFO (1-based query index).
-    fail_get_info_after: Option<usize>,
+    /// Optional per-query override for GET_ALL_CALL_INFO (1-based query index).
+    on_get_info: Option<GetInfoOverride>,
     get_info_queries: usize,
     manage_calls_qmi_error: Option<u16>,
     end_call_qmi_error: Option<u16>,
@@ -83,7 +96,7 @@ impl ServerState {
             sent: Vec::new(),
             stick_incoming: false,
             get_info_qmi_error: None,
-            fail_get_info_after: None,
+            on_get_info: None,
             get_info_queries: 0,
             manage_calls_qmi_error: None,
             end_call_qmi_error: None,
@@ -94,7 +107,7 @@ impl ServerState {
 }
 
 struct FakeQmiVoice {
-    endpoints: Vec<QmiVoiceEndpoint>,
+    discover_result: Mutex<Result<Vec<QmiVoiceEndpoint>, QmiTransportError>>,
     servers: Mutex<BTreeMap<(u32, u32), ServerState>>,
 }
 
@@ -103,7 +116,7 @@ impl FakeQmiVoice {
         let mut servers = BTreeMap::new();
         servers.insert((EP_MODEM0.node, EP_MODEM0.port), ServerState::new(calls));
         Arc::new(Self {
-            endpoints: vec![EP_MODEM0],
+            discover_result: Mutex::new(Ok(vec![EP_MODEM0])),
             servers: Mutex::new(servers),
         })
     }
@@ -116,8 +129,15 @@ impl FakeQmiVoice {
             servers.insert((ep.node, ep.port), ServerState::new(calls));
         }
         Arc::new(Self {
-            endpoints,
+            discover_result: Mutex::new(Ok(endpoints)),
             servers: Mutex::new(servers),
+        })
+    }
+
+    fn with_discover_result(result: Result<Vec<QmiVoiceEndpoint>, QmiTransportError>) -> Arc<Self> {
+        Arc::new(Self {
+            discover_result: Mutex::new(result),
+            servers: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -173,8 +193,9 @@ impl QmiVoiceTransport for FakeQmiVoice {
     fn discover_endpoints(
         &self,
         _deadline: Instant,
+        _cancel: &QmiCancelToken,
     ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
-        Ok(self.endpoints.clone())
+        self.discover_result.lock().unwrap().clone()
     }
 
     fn exchange_on(
@@ -182,6 +203,7 @@ impl QmiVoiceTransport for FakeQmiVoice {
         endpoint: QmiVoiceEndpoint,
         request: &[u8],
         _timeout: Duration,
+        _cancel: &QmiCancelToken,
     ) -> Result<Vec<u8>, QmiTransportError> {
         let mut map = self.servers.lock().unwrap();
         let Some(server) = map.get_mut(&(endpoint.node, endpoint.port)) else {
@@ -197,15 +219,17 @@ impl QmiVoiceTransport for FakeQmiVoice {
         match msg_id {
             QMI_VOICE_MSG_GET_ALL_CALL_INFO => {
                 server.get_info_queries += 1;
+                let query_idx = server.get_info_queries;
+                if let Some(hook) = server.on_get_info.take() {
+                    let custom = hook(txn_id, query_idx, &mut server.calls);
+                    server.on_get_info = Some(hook);
+                    if let Some(raw) = custom {
+                        return Ok(raw);
+                    }
+                }
                 if let Some(err_code) = server.get_info_qmi_error {
                     let err_tlv = Self::error_tlv(err_code);
                     return Ok(Self::build_response(txn_id, msg_id, &[(0x02, &err_tlv)]));
-                }
-                if let Some(after) = server.fail_get_info_after {
-                    if server.get_info_queries > after {
-                        let err_tlv = Self::error_tlv(0x0003);
-                        return Ok(Self::build_response(txn_id, msg_id, &[(0x02, &err_tlv)]));
-                    }
                 }
                 let mut info = vec![server.calls.len() as u8];
                 let mut nums = vec![server.calls.len() as u8];
@@ -232,7 +256,12 @@ impl QmiVoiceTransport for FakeQmiVoice {
             }
             QMI_VOICE_MSG_MANAGE_CALLS => {
                 server.manage_calls_seen += 1;
+                let seen = server.manage_calls_seen;
                 if let Some(err_code) = server.manage_calls_qmi_error {
+                    if let Some(hook) = server.on_manage_calls.take() {
+                        hook(&mut server.calls, seen);
+                        server.on_manage_calls = Some(hook);
+                    }
                     let err_tlv = Self::error_tlv(err_code);
                     return Ok(Self::build_response(txn_id, msg_id, &[(0x02, &err_tlv)]));
                 }
@@ -253,7 +282,7 @@ impl QmiVoiceTransport for FakeQmiVoice {
                 }
                 // Model real Qualcomm QMI IDL semantics accurately:
                 // - sups 0x01 (RELEASE_HELD_OR_WAITING / UDUB) acts globally on ALL held and
-                //   incoming/waiting CS calls (ignoring call_id).
+                //   incoming/waiting CS calls (ignoring call_id), and does NOT act on VoIP (0x02).
                 // - sups 0x09 (RELEASE_SPECIFIED_CALL) acts ONLY on `call_id`.
                 match sups {
                     Some(0x01) => {
@@ -262,7 +291,7 @@ impl QmiVoiceTransport for FakeQmiVoice {
                                 c.state = 0x09; // UDUB releases HELD calls!
                             } else if !server.stick_incoming
                                 && matches!(c.state, 0x02 | 0x07 | 0x0A | 0x0B)
-                                && c.call_type != QMI_VOICE_CALL_TYPE_VOIP
+                                && !matches!(c.call_type, 0x02 | 0x03 | 0x0B)
                             {
                                 c.state = 0x09;
                             }
@@ -281,7 +310,6 @@ impl QmiVoiceTransport for FakeQmiVoice {
                     }
                     _ => {}
                 }
-                let seen = server.manage_calls_seen;
                 if let Some(hook) = server.on_manage_calls.take() {
                     hook(&mut server.calls, seen);
                     server.on_manage_calls = Some(hook);
@@ -323,7 +351,13 @@ impl QmiVoiceTransport for FakeQmiVoice {
     }
 }
 
-fn write_fake_mmcli(dir: &Path, ports_json: Option<&str>, hangup_flag: Option<&Path>) -> String {
+fn write_fake_mmcli_with_number(
+    dir: &Path,
+    ports_json: Option<&str>,
+    hangup_flag: Option<&Path>,
+    number: &str,
+    incoming_state: &str,
+) -> String {
     let script = dir.join("mmcli");
     let ports_field = match ports_json {
         Some(ports) => format!(r#","ports":{ports}"#),
@@ -340,9 +374,9 @@ case "$*" in
   "-J -m 0 --voice-list-calls") echo '{{"modem.voice.call":["/org/freedesktop/ModemManager1/Call/7"]}}' ;;
   "-J -m 0 -o 7")
     if [ -f "{flag_path}" ]; then
-      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"+14155550199","direction":"incoming","state":"terminated","state-reason":"terminated","multiparty":"no","audio-port":"--"}}}}}}'
+      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"{number}","direction":"incoming","state":"terminated","state-reason":"terminated","multiparty":"no","audio-port":"--"}}}}}}'
     else
-      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"+14155550199","direction":"incoming","state":"ringing-in","state-reason":"incoming-new","multiparty":"no","audio-port":"--"}}}}}}'
+      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"{number}","direction":"incoming","state":"{incoming_state}","state-reason":"incoming-new","multiparty":"no","audio-port":"--"}}}}}}'
     fi
     ;;
   "-m 0 -o 7 --hangup")
@@ -358,13 +392,15 @@ esac
     script.display().to_string()
 }
 
+fn write_fake_mmcli(dir: &Path, ports_json: Option<&str>, hangup_flag: Option<&Path>) -> String {
+    write_fake_mmcli_with_number(dir, ports_json, hangup_flag, "+14155550199", "ringing-in")
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn row_1289_qrtr_bind_preserves_kernel_local_node() {
     use super::qmi_voice::{local_qrtr_bind_addr, QrtrQmiVoiceTransport, SockAddrQrtr};
 
-    // Linux v6.12 initializes AF_QIPCRTR sockets with sq_node = qrtr_local_nid = 1 and rejects
-    // bind(sq_node = 0) with EINVAL. Verify local_qrtr_bind_addr preserves sq_node = 1.
     let from_getsockname = SockAddrQrtr {
         sq_family: QrtrQmiVoiceTransport::AF_QIPCRTR as libc::sa_family_t,
         sq_node: 1,
@@ -379,10 +415,54 @@ fn row_1289_qrtr_bind_preserves_kernel_local_node() {
     assert_eq!(bind_addr.sq_port, 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn row_1289_cancel_token_interrupts_real_linux_blocking_syscall() {
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let rfd = fds[0];
+    let wfd = fds[1];
+
+    let token = Arc::new(QmiCancelToken::new());
+    let worker_token = Arc::clone(&token);
+    let entered = Arc::new(AtomicBool::new(false));
+    let worker_entered = Arc::clone(&entered);
+
+    let handle = std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        worker_entered.store(true, Ordering::SeqCst);
+        worker_token
+            .run_interruptible_syscall(|| unsafe { libc::read(rfd, byte.as_mut_ptr().cast(), 1) })
+    });
+
+    while !entered.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let cancel_started = Instant::now();
+    token.cancel();
+
+    let result = handle.join().unwrap();
+    unsafe {
+        libc::close(rfd);
+        libc::close(wfd);
+    }
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        Some(libc::EINTR),
+        "cancel() must interrupt a real blocking Linux syscall with EINTR; got {err:?}"
+    );
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(250),
+        "interruption must complete promptly"
+    );
+}
+
 #[tokio::test]
-async fn row_1289_qmi_decline_sends_idl_udub_or_targeted_end_and_protects_other_lines() {
-    // 1. Lone CS incoming call -> VOICE_MANAGE_CALLS (0x0031) with TLV 0x01 = 0x01 (UDUB),
-    //    NO TLV 0x10 call_id (per QMI IDL), and TLV 0x11 = VOICE_REJECT_CAUSE_USER_BUSY (1u32 LE).
+async fn row_1289_qmi_decline_sends_idl_udub_or_voip_end_call_and_protects_other_lines() {
+    // 1. Lone CS incoming call (call_type literal 0x00) -> VOICE_MANAGE_CALLS (0x0031) with
+    //    TLV 0x01 = 0x01 (UDUB), NO TLV 0x10 call_id (per QMI IDL), TLV 0x11 = USER_BUSY.
     let dir1 = TestTempDir::new("calls-qmi-1289-udub");
     let script1 = write_fake_mmcli(dir1.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
     let qmi1 = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
@@ -414,7 +494,6 @@ async fn row_1289_qmi_decline_sends_idl_udub_or_targeted_end_and_protects_other_
     );
     let manage1 = qmi1.sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS);
     assert_eq!(manage1.len(), 1);
-    // TLV 0x01 (len 1) = 0x01; TLV 0x11 (len 4) = 0x0000_0001 (USER_BUSY); NO TLV 0x10 call_id!
     assert_eq!(
         &manage1[0][7..],
         &[0x01, 0x01, 0x00, 0x01, 0x11, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00]
@@ -467,11 +546,17 @@ async fn row_1289_qmi_decline_sends_idl_udub_or_targeted_end_and_protects_other_
         "held line must stay HOLD"
     );
 
-    // 3. VoIP/VoLTE incoming call (call_type == 0x09) -> sends VOICE_END_CALL (0x0021) with
-    //    TLV 0x01 = call_id and TLV 0x10 = VOICE_REJECT_CAUSE_USER_BUSY (1u32 LE), never UDUB 0x01.
-    let dir3 = TestTempDir::new("calls-qmi-1289-voip");
+    // 3. Finding 1: VoIP/VoLTE wire byte is literal 0x02 (CALL_TYPE_VOICE_IP_V02), NOT 0x09
+    //    (EMERGENCY). Must send VOICE_END_CALL (0x0021) with USER_BUSY and 0 MANAGE_CALLS.
+    let dir3 = TestTempDir::new("calls-qmi-1289-voip-02");
     let script3 = write_fake_mmcli(dir3.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
-    let qmi3 = FakeQmiVoice::single(vec![SimCall::voip_incoming(8, "+14155550199")]);
+    let qmi3 = FakeQmiVoice::single(vec![SimCall {
+        id: 8,
+        state: 0x02,
+        call_type: 0x02, // literal wire byte CALL_TYPE_VOICE_IP_V02
+        direction: 0x02,
+        number: "+14155550199",
+    }]);
     let svc3 = CallService::with_parts(
         dir3.path().to_path_buf(),
         Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
@@ -490,12 +575,12 @@ async fn row_1289_qmi_decline_sends_idl_udub_or_targeted_end_and_protects_other_
         },
     )
     .await
-    .expect("VoIP call rejected via VOICE_END_CALL with USER_BUSY cause");
+    .expect("VoIP call (wire byte 0x02) rejected via VOICE_END_CALL with USER_BUSY");
     assert_eq!(
         qmi3.sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS)
             .len(),
         0,
-        "VoIP incoming call must not use CS UDUB MANAGE_CALLS"
+        "VoIP incoming call (0x02) must never use CS MANAGE_CALLS"
     );
     let end3 = qmi3.sent_packets(EP_MODEM0, QMI_VOICE_MSG_END_CALL);
     assert_eq!(end3.len(), 1);
@@ -544,59 +629,216 @@ async fn row_1289_qmi_decline_sends_idl_udub_or_targeted_end_and_protects_other_
 }
 
 #[tokio::test]
-async fn row_1289_initial_qmi_error_refuses_synthetic_mm_terminated() {
-    // Finding 3: Initial GET_ALL_CALL_INFO returns a QMI error. Must NOT fall back to mmcli
-    // --hangup (whose synthetic `terminated` state would falsely record Declined).
-    let dir = TestTempDir::new("calls-qmi-1289-init-err");
-    let hangup_flag = dir.path().join("mm-terminated");
-    let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&hangup_flag));
-    let qmi = FakeQmiVoice::single(vec![SimCall::cs_incoming(5, "+14155550199")]);
-    qmi.with_server_mut(EP_MODEM0, |s| {
-        s.get_info_qmi_error = Some(0x0003);
-    });
+async fn row_1289_call_waiting_line_accepted_and_active_line_protected() {
+    // Finding 2 (QMI + MM): Active line (Call/7) alongside incoming call-waiting line (Call/8,
+    // ModemManager state="waiting", QMI state=0x07). Decline must accept Waiting, reach QMI,
+    // reject only the waiting line, and leave the active line untouched.
+    let dir = TestTempDir::new("calls-qmi-1289-waiting");
+    let flag_call8 = dir.path().join("call8-terminated");
+    let script = dir.path().join("mmcli");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-J -L") echo '{{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}}' ;;
+  "-J -m 0") echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"manufacturer":"QUALCOMM","model":"SDM845","state":"registered","own-numbers":["+14155550100"],"ports":["qrtr0 (qmi)"]}},"voice":{{"call":["/org/freedesktop/ModemManager1/Call/7","/org/freedesktop/ModemManager1/Call/8"]}}}}}}' ;;
+  "-J -m 0 --voice-list-calls") echo '{{"modem.voice.call":["/org/freedesktop/ModemManager1/Call/7","/org/freedesktop/ModemManager1/Call/8"]}}' ;;
+  "-J -m 0 -o 7") echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{{"number":"+14155550101","direction":"outgoing","state":"active","state-reason":"accepted","multiparty":"no","audio-port":"--"}}}}}}' ;;
+  "-J -m 0 -o 8")
+    if [ -f "{flag}" ]; then
+      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/8","properties":{{"number":"+14155550199","direction":"incoming","state":"terminated","state-reason":"terminated","multiparty":"no","audio-port":"--"}}}}}}'
+    else
+      echo '{{"call":{{"dbus-path":"/org/freedesktop/ModemManager1/Call/8","properties":{{"number":"+14155550199","direction":"incoming","state":"waiting","state-reason":"incoming-new","multiparty":"no","audio-port":"--"}}}}}}'
+    fi
+    ;;
+  "-m 0 -o 8 --hangup") touch "{flag}"; exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+            flag = flag_call8.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let qmi = FakeQmiVoice::single(vec![
+        SimCall::cs_active(1, "+14155550101"),
+        SimCall::cs_waiting(4, "+14155550199"),
+    ]);
     let svc = CallService::with_parts(
         dir.path().to_path_buf(),
         Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
-            script,
+            script.display().to_string(),
             Duration::from_secs(5),
             qmi.clone(),
         )),
         Arc::new(LoopbackCallBridge::new()),
     );
     svc.watch_modem().await;
-    let ringing = svc.reconcile(12 * 60).await.unwrap().remove(0);
-    let _ = svc.take_unpublished();
+    let calls = svc.reconcile(12 * 60).await.unwrap();
+    let waiting = calls
+        .iter()
+        .find(|c| c.state == CallState::RingingIn)
+        .expect("waiting call surfaced as RingingIn")
+        .clone();
 
-    let err = svc
+    let declined = svc
         .decline(
-            &ringing.call_id,
+            &waiting.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("call-waiting Decline must succeed via QMI");
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        qmi.with_server_mut(EP_MODEM0, |s| s
+            .calls
+            .iter()
+            .find(|c| c.id == 1)
+            .unwrap()
+            .state),
+        0x03,
+        "active call must remain CONVERSATION untouched"
+    );
+    assert_eq!(
+        qmi.with_server_mut(EP_MODEM0, |s| s
+            .calls
+            .iter()
+            .find(|c| c.id == 4)
+            .unwrap()
+            .state),
+        0x09,
+        "waiting call must be ended on baseband"
+    );
+}
+
+#[tokio::test]
+async fn row_1289_initial_qmi_error_and_discovery_failures_never_fallback_to_mmcli() {
+    // 1. Initial GET_ALL_CALL_INFO QMI service error on pinned qrtr0 -> fail closed, 0 mmcli hangup.
+    let dir1 = TestTempDir::new("calls-qmi-1289-init-err");
+    let flag1 = dir1.path().join("mm-terminated");
+    let script1 = write_fake_mmcli(dir1.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&flag1));
+    let qmi1 = FakeQmiVoice::single(vec![SimCall::cs_incoming(5, "+14155550199")]);
+    qmi1.with_server_mut(EP_MODEM0, |s| {
+        s.get_info_qmi_error = Some(0x0003);
+    });
+    let svc1 = CallService::with_parts(
+        dir1.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script1,
+            Duration::from_secs(5),
+            qmi1,
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc1.watch_modem().await;
+    let r1 = svc1.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = svc1.take_unpublished();
+    let e1 = svc1
+        .decline(
+            &r1.call_id,
             CallActor::Person {
                 client: "phone".into(),
             },
         )
         .await
         .unwrap_err();
+    assert!(e1.to_string().contains("could not end the incoming call"));
     assert!(
-        err.to_string().contains("could not end the incoming call"),
-        "expected unconfirmed decline error, got: {err}"
+        !flag1.exists(),
+        "initial QMI error must NOT call mmcli --hangup"
     );
-    assert!(
-        !hangup_flag.exists(),
-        "initial QMI error must NOT call mmcli --hangup (prevents synthetic Terminated)"
-    );
-    assert_eq!(svc.open_calls().len(), 1);
     assert_eq!(
-        svc.open_call(&ringing.call_id).unwrap().state,
+        svc1.open_call(&r1.call_id).unwrap().state,
         CallState::RingingIn
     );
-    assert!(svc.take_unpublished().is_empty());
+    assert!(svc1.take_unpublished().is_empty());
+
+    // 2. Finding 5A: Pinned qrtr0 modem with EMPTY discovery -> call_decline_not_confirmed, 0 hangup.
+    let dir2 = TestTempDir::new("calls-qmi-1289-empty-disc");
+    let flag2 = dir2.path().join("mm-terminated");
+    let script2 = write_fake_mmcli(dir2.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&flag2));
+    let svc2 = CallService::with_parts(
+        dir2.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script2,
+            Duration::from_secs(5),
+            FakeQmiVoice::with_discover_result(Ok(vec![])),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc2.watch_modem().await;
+    let r2 = svc2.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = svc2.take_unpublished();
+    let e2 = svc2
+        .decline(
+            &r2.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e2.to_string().contains("could not end the incoming call"));
+    assert!(
+        !flag2.exists(),
+        "empty discovery on qrtr0 must NOT call mmcli --hangup"
+    );
+    assert_eq!(
+        svc2.open_call(&r2.call_id).unwrap().state,
+        CallState::RingingIn
+    );
+    assert!(svc2.take_unpublished().is_empty());
+
+    // 3. Finding 5B: Pinned qrtr0 modem with Unavailable discovery -> call_decline_not_confirmed, 0 hangup.
+    let dir3 = TestTempDir::new("calls-qmi-1289-unavail-disc");
+    let flag3 = dir3.path().join("mm-terminated");
+    let script3 = write_fake_mmcli(dir3.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&flag3));
+    let svc3 = CallService::with_parts(
+        dir3.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script3,
+            Duration::from_secs(5),
+            FakeQmiVoice::with_discover_result(Err(QmiTransportError::Unavailable(
+                "qrtr-ns down".into(),
+            ))),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc3.watch_modem().await;
+    let r3 = svc3.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = svc3.take_unpublished();
+    let e3 = svc3
+        .decline(
+            &r3.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e3.to_string().contains("could not end the incoming call"));
+    assert!(
+        !flag3.exists(),
+        "Unavailable QRTR on qrtr0 must NOT call mmcli --hangup"
+    );
+    assert_eq!(
+        svc3.open_call(&r3.call_id).unwrap().state,
+        CallState::RingingIn
+    );
+    assert!(svc3.take_unpublished().is_empty());
 }
 
 #[tokio::test]
 async fn row_1289_failed_qmi_reject_survives_reconcile_and_succeeds_on_retry() {
-    // Finding 4: A failed QMI reject must NOT synthetically terminate ModemManager's D-Bus call.
-    // A subsequent modem signal (reconcile) must keep the call RingingIn (NOT Missed), and a
-    // second Decline after the transient error clears must succeed cleanly.
     let dir = TestTempDir::new("calls-qmi-1289-retry-card");
     let hangup_flag = dir.path().join("mm-terminated");
     let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&hangup_flag));
@@ -628,12 +870,8 @@ async fn row_1289_failed_qmi_reject_survives_reconcile_and_succeeds_on_retry() {
         .await
         .unwrap_err();
     assert!(err1.to_string().contains("could not end the incoming call"));
-    assert!(
-        !hangup_flag.exists(),
-        "failed QMI reject must NOT force synthetic MM termination"
-    );
+    assert!(!hangup_flag.exists());
 
-    // Modem signal / reconcile runs while still ringing -> call MUST stay RingingIn, NOT Missed.
     let after_reconcile = svc.reconcile(12 * 60).await.unwrap();
     assert!(
         after_reconcile
@@ -646,7 +884,6 @@ async fn row_1289_failed_qmi_reject_survives_reconcile_and_succeeds_on_retry() {
         CallState::RingingIn
     );
 
-    // Transient QMI failure clears; user retries Decline -> succeeds and records Declined.
     qmi.with_server_mut(EP_MODEM0, |s| {
         s.manage_calls_qmi_error = None;
         s.end_call_qmi_error = None;
@@ -669,10 +906,125 @@ async fn row_1289_failed_qmi_reject_survives_reconcile_and_succeeds_on_retry() {
 }
 
 #[tokio::test]
-async fn row_1289_qmi_retry_revalidates_competing_lines_and_stops_on_uncertainty() {
-    // Finding 5A: Attempt 0 runs with no held line (sends 0x01 UDUB, call stays INCOMING). Before
-    // attempt 1, another line enters HOLD -> attempt 1 MUST switch to 0x09 (RELEASE_SPECIFIED_CALL)
-    // and keep the held line intact (FakeQmiVoice drops HOLD lines if 0x01 is sent!).
+async fn row_1289_qmi_retry_requires_final_read_and_rechecks_anonymous_identity() {
+    // 1. Finding 3A: Query 1 finds A ringing. Attempt 0 UDUB runs. Query 2 (immediate) still sees
+    //    A ringing. During the 150ms delay A is answered and B moves to HOLD, then Query 3 (final
+    //    read) returns a QMI error. Must NOT retry UDUB on stale Query 2, and B must stay HOLD!
+    let dir_q3 = TestTempDir::new("calls-qmi-1289-q3-fail");
+    let script_q3 = write_fake_mmcli(dir_q3.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
+    let qmi_q3 = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    qmi_q3.with_server_mut(EP_MODEM0, |s| {
+        s.stick_incoming = true;
+        s.on_get_info = Some(Box::new(|txn_id, query_idx, calls| {
+            if query_idx == 3 {
+                // During the delay, A was answered and B went on HOLD, and Query 3 errors.
+                if let Some(a) = calls.iter_mut().find(|c| c.id == 3) {
+                    a.state = 0x03; // CONVERSATION
+                }
+                calls.push(SimCall::cs_held(1, "+14155550101"));
+                let err_tlv = FakeQmiVoice::error_tlv(0x0003);
+                return Some(FakeQmiVoice::build_response(
+                    txn_id,
+                    QMI_VOICE_MSG_GET_ALL_CALL_INFO,
+                    &[(0x02, &err_tlv)],
+                ));
+            }
+            None
+        }));
+    });
+    let svc_q3 = CallService::with_parts(
+        dir_q3.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script_q3,
+            Duration::from_secs(5),
+            qmi_q3.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc_q3.watch_modem().await;
+    let r_q3 = svc_q3.reconcile(12 * 60).await.unwrap().remove(0);
+    let err_q3 = svc_q3
+        .decline(
+            &r_q3.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err_q3
+        .to_string()
+        .contains("could not end the incoming call"));
+    assert_eq!(
+        qmi_q3
+            .sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS)
+            .len(),
+        1,
+        "failed Query 3 must block retry instead of re-using stale Query 2"
+    );
+    assert_eq!(
+        qmi_q3.with_server_mut(EP_MODEM0, |s| s
+            .calls
+            .iter()
+            .find(|c| c.id == 1)
+            .unwrap()
+            .state),
+        0x06,
+        "held line B must remain HOLD"
+    );
+
+    // 2. Finding 3B: Anonymous target (`number = ""`), MANAGE_CALLS returns QMI error and before
+    //    the END_CALL fallback recheck, call ID 3 is reused by a NUMBERED incoming caller ->
+    //    must refuse with call_not_found and send 0 VOICE_END_CALL packets.
+    let dir_anon = TestTempDir::new("calls-qmi-1289-anon-recheck");
+    let script_anon = write_fake_mmcli_with_number(
+        dir_anon.path(),
+        Some(r#"["qrtr0 (qmi)"]"#),
+        None,
+        "",
+        "ringing-in",
+    );
+    let qmi_anon = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "")]);
+    qmi_anon.with_server_mut(EP_MODEM0, |s| {
+        s.manage_calls_qmi_error = Some(0x001A);
+        s.on_manage_calls = Some(Box::new(|calls, _| {
+            // Anonymous call ended and ID 3 was reused by a numbered caller!
+            calls[0].number = "+14155550200";
+        }));
+    });
+    let svc_anon = CallService::with_parts(
+        dir_anon.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script_anon,
+            Duration::from_secs(5),
+            qmi_anon.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc_anon.watch_modem().await;
+    let r_anon = svc_anon.reconcile(12 * 60).await.unwrap().remove(0);
+    let err_anon = svc_anon
+        .decline(
+            &r_anon.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_anon.to_string().contains("already ended"),
+        "expected call_not_found when anonymous call ID was reused by numbered caller, got: {err_anon}"
+    );
+    assert_eq!(
+        qmi_anon
+            .sent_packets(EP_MODEM0, QMI_VOICE_MSG_END_CALL)
+            .len(),
+        0,
+        "must not send VOICE_END_CALL against a reused call ID now belonging to a numbered caller"
+    );
+
+    // 3. Competing HOLD line appears between attempt 0 and attempt 1 -> attempt 1 switches to 0x09.
     let dir_hold = TestTempDir::new("calls-qmi-1289-retry-hold");
     let script_hold = write_fake_mmcli(dir_hold.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
     let qmi_hold = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
@@ -680,10 +1032,8 @@ async fn row_1289_qmi_retry_revalidates_competing_lines_and_stops_on_uncertainty
         s.stick_incoming = true;
         s.on_manage_calls = Some(Box::new(|calls, seen| {
             if seen == 1 {
-                // Another line moves onto HOLD after attempt 0; attempt 1 should now release id=3.
                 calls.push(SimCall::cs_held(1, "+14155550101"));
             } else if seen == 2 {
-                // Attempt 1 used targeted 0x09 -> release id=3 cleanly.
                 if let Some(target) = calls.iter_mut().find(|c| c.id == 3) {
                     target.state = 0x09;
                 }
@@ -700,27 +1050,20 @@ async fn row_1289_qmi_retry_revalidates_competing_lines_and_stops_on_uncertainty
         Arc::new(LoopbackCallBridge::new()),
     );
     svc_hold.watch_modem().await;
-    let ringing_hold = svc_hold.reconcile(12 * 60).await.unwrap().remove(0);
+    let r_hold = svc_hold.reconcile(12 * 60).await.unwrap().remove(0);
     svc_hold
         .decline(
-            &ringing_hold.call_id,
+            &r_hold.call_id,
             CallActor::Person {
                 client: "phone".into(),
             },
         )
         .await
-        .expect("attempt 1 switched to RELEASE_SPECIFIED_CALL and succeeded");
+        .expect("attempt 1 switched to 0x09 and succeeded");
     let pkts = qmi_hold.sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS);
-    assert_eq!(
-        pkts.len(),
-        2,
-        "expected attempt 0 (0x01) + attempt 1 (0x09)"
-    );
-    assert_eq!(pkts[0][10], 0x01, "attempt 0 should be UDUB 0x01");
-    assert_eq!(
-        pkts[1][10], 0x09,
-        "attempt 1 must switch to RELEASE_SPECIFIED_CALL 0x09"
-    );
+    assert_eq!(pkts.len(), 2);
+    assert_eq!(pkts[0][10], 0x01);
+    assert_eq!(pkts[1][10], 0x09);
     assert_eq!(
         qmi_hold.with_server_mut(EP_MODEM0, |s| s
             .calls
@@ -728,113 +1071,13 @@ async fn row_1289_qmi_retry_revalidates_competing_lines_and_stops_on_uncertainty
             .find(|c| c.id == 1)
             .unwrap()
             .state),
-        0x06,
-        "newly held line must NOT be dropped on retry"
-    );
-
-    // Finding 5B: Target becomes CONVERSATION (answered) while another line is HOLD -> stop
-    // immediately with call_not_ringing, zero second MANAGE_CALLS, held line untouched.
-    let dir_ans = TestTempDir::new("calls-qmi-1289-retry-answered");
-    let script_ans = write_fake_mmcli(dir_ans.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
-    let qmi_ans = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
-    qmi_ans.with_server_mut(EP_MODEM0, |s| {
-        s.stick_incoming = true;
-        s.on_manage_calls = Some(Box::new(|calls, seen| {
-            if seen == 1 {
-                if let Some(target) = calls.iter_mut().find(|c| c.id == 3) {
-                    target.state = 0x03; // CONVERSATION (answered)
-                }
-                calls.push(SimCall::cs_held(1, "+14155550101"));
-            }
-        }));
-    });
-    let svc_ans = CallService::with_parts(
-        dir_ans.path().to_path_buf(),
-        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
-            script_ans,
-            Duration::from_secs(5),
-            qmi_ans.clone(),
-        )),
-        Arc::new(LoopbackCallBridge::new()),
-    );
-    svc_ans.watch_modem().await;
-    let ringing_ans = svc_ans.reconcile(12 * 60).await.unwrap().remove(0);
-    let err_ans = svc_ans
-        .decline(
-            &ringing_ans.call_id,
-            CallActor::Person {
-                client: "phone".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        err_ans.to_string().contains("no longer ringing"),
-        "got: {err_ans}"
-    );
-    assert_eq!(
-        qmi_ans
-            .sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS)
-            .len(),
-        1,
-        "must stop immediately once target is answered"
-    );
-    assert_eq!(
-        qmi_ans.with_server_mut(EP_MODEM0, |s| s
-            .calls
-            .iter()
-            .find(|c| c.id == 1)
-            .unwrap()
-            .state),
-        0x06,
-        "held line must stay HOLD"
-    );
-
-    // Finding 5C: Verification GET_ALL_CALL_INFO fails after attempt 0 -> stop on uncertainty,
-    // never blindly retry 0x01.
-    let dir_unc = TestTempDir::new("calls-qmi-1289-retry-uncertain");
-    let script_unc = write_fake_mmcli(dir_unc.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
-    let qmi_unc = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
-    qmi_unc.with_server_mut(EP_MODEM0, |s| {
-        s.stick_incoming = true;
-        s.fail_get_info_after = Some(1); // initial query succeeds; post-reject verification fails
-    });
-    let svc_unc = CallService::with_parts(
-        dir_unc.path().to_path_buf(),
-        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
-            script_unc,
-            Duration::from_secs(5),
-            qmi_unc.clone(),
-        )),
-        Arc::new(LoopbackCallBridge::new()),
-    );
-    svc_unc.watch_modem().await;
-    let ringing_unc = svc_unc.reconcile(12 * 60).await.unwrap().remove(0);
-    let err_unc = svc_unc
-        .decline(
-            &ringing_unc.call_id,
-            CallActor::Person {
-                client: "phone".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(err_unc
-        .to_string()
-        .contains("could not end the incoming call"));
-    assert_eq!(
-        qmi_unc
-            .sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS)
-            .len(),
-        1,
-        "must stop on uncertain baseband read instead of retrying UDUB"
+        0x06
     );
 }
 
 #[tokio::test]
-async fn row_1289_qrtr_discovery_pins_watched_modem_and_refuses_ambiguous_servers() {
-    // Finding 6A: Two VOICE servers on QRTR (node 0 and node 2) with identical call tables.
-    // Watched modem reports `qrtr0 (qmi)` -> pins strictly to EP_MODEM0, sends 0 packets to EP_MODEM2.
+async fn row_1289_qrtr_pinning_and_unbound_qmi_modem_isolation() {
+    // 1. Pinned qrtr0 with two QRTR nodes -> talks ONLY to EP_MODEM0, 0 packets to EP_MODEM2.
     let dir_pin = TestTempDir::new("calls-qmi-1289-pin");
     let script_pin = write_fake_mmcli(dir_pin.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
     let qmi_pin = FakeQmiVoice::multi(vec![
@@ -851,34 +1094,99 @@ async fn row_1289_qrtr_discovery_pins_watched_modem_and_refuses_ambiguous_server
         Arc::new(LoopbackCallBridge::new()),
     );
     svc_pin.watch_modem().await;
-    let ringing_pin = svc_pin.reconcile(12 * 60).await.unwrap().remove(0);
+    let r_pin = svc_pin.reconcile(12 * 60).await.unwrap().remove(0);
     svc_pin
         .decline(
-            &ringing_pin.call_id,
+            &r_pin.call_id,
             CallActor::Person {
                 client: "phone".into(),
             },
         )
         .await
         .expect("pinned qrtr0 endpoint should reject cleanly");
-    assert_eq!(
-        qmi_pin.total_sent(EP_MODEM2),
-        0,
-        "unwatched server must receive 0 packets"
-    );
+    assert_eq!(qmi_pin.total_sent(EP_MODEM2), 0);
     assert_eq!(
         qmi_pin.with_server_mut(EP_MODEM2, |s| s.calls[0].state),
-        0x02,
-        "unwatched server's call must remain untouched"
+        0x02
     );
 
-    // Finding 6B: Two VOICE servers with NO qrtr<N> binding on watched modem -> refuse ambiguous
-    // routing without sending any reject command to either server.
-    let dir_amb = TestTempDir::new("calls-qmi-1289-ambiguous");
-    let script_amb = write_fake_mmcli(dir_amb.path(), None, None);
+    // 2. Finding 6A: Unbound USB QMI modem (`cdc-wdm0 (qmi)`) with an unrelated local QRTR VOICE
+    //    server having a withheld incoming call -> MUST send 0 packets to the QRTR server!
+    let dir_usb = TestTempDir::new("calls-qmi-1289-usb-qmi");
+    let script_usb = write_fake_mmcli_with_number(
+        dir_usb.path(),
+        Some(r#"["cdc-wdm0 (qmi)"]"#),
+        None,
+        "",
+        "ringing-in",
+    );
+    let qmi_usb = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "")]);
+    let svc_usb = CallService::with_parts(
+        dir_usb.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script_usb,
+            Duration::from_secs(5),
+            qmi_usb.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc_usb.watch_modem().await;
+    let r_usb = svc_usb.reconcile(12 * 60).await.unwrap().remove(0);
+    svc_usb
+        .decline(
+            &r_usb.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("USB QMI modem uses its own mmcli path without touching QRTR");
+    assert_eq!(
+        qmi_usb.total_sent(EP_MODEM0),
+        0,
+        "unbound USB QMI modem must NEVER query or mutate an unrelated local QRTR server"
+    );
+    assert_eq!(
+        qmi_usb.with_server_mut(EP_MODEM0, |s| s.calls[0].state),
+        0x02,
+        "unrelated QRTR server's withheld call must stay INCOMING untouched"
+    );
+
+    // 3. Finding 6B: Missing port metadata with one unrelated local QRTR server -> 0 QRTR packets.
+    let dir_none = TestTempDir::new("calls-qmi-1289-no-ports");
+    let script_none = write_fake_mmcli(dir_none.path(), None, None);
+    let qmi_none = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    let svc_none = CallService::with_parts(
+        dir_none.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script_none,
+            Duration::from_secs(5),
+            qmi_none.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc_none.watch_modem().await;
+    let r_none = svc_none.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = svc_none
+        .decline(
+            &r_none.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await;
+    assert_eq!(qmi_none.total_sent(EP_MODEM0), 0);
+    assert_eq!(
+        qmi_none.with_server_mut(EP_MODEM0, |s| s.calls[0].state),
+        0x02
+    );
+
+    // 4. Two VOICE servers on the SAME pinned node 0 -> refuses ambiguous routing, 0 packets.
+    let dir_amb = TestTempDir::new("calls-qmi-1289-amb-same-node");
+    let script_amb = write_fake_mmcli(dir_amb.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
     let qmi_amb = FakeQmiVoice::multi(vec![
         (EP_MODEM0, vec![SimCall::cs_incoming(3, "+14155550199")]),
-        (EP_MODEM2, vec![SimCall::cs_incoming(3, "+14155550199")]),
+        (EP_MODEM0_ALT, vec![SimCall::cs_incoming(3, "+14155550199")]),
     ]);
     let svc_amb = CallService::with_parts(
         dir_amb.path().to_path_buf(),
@@ -890,10 +1198,10 @@ async fn row_1289_qrtr_discovery_pins_watched_modem_and_refuses_ambiguous_server
         Arc::new(LoopbackCallBridge::new()),
     );
     svc_amb.watch_modem().await;
-    let ringing_amb = svc_amb.reconcile(12 * 60).await.unwrap().remove(0);
+    let r_amb = svc_amb.reconcile(12 * 60).await.unwrap().remove(0);
     let err_amb = svc_amb
         .decline(
-            &ringing_amb.call_id,
+            &r_amb.call_id,
             CallActor::Person {
                 client: "phone".into(),
             },
@@ -904,32 +1212,139 @@ async fn row_1289_qrtr_discovery_pins_watched_modem_and_refuses_ambiguous_server
         .to_string()
         .contains("could not end the incoming call"));
     assert_eq!(qmi_amb.total_sent(EP_MODEM0), 0);
-    assert_eq!(qmi_amb.total_sent(EP_MODEM2), 0);
-    assert_eq!(
-        qmi_amb.with_server_mut(EP_MODEM0, |s| s.calls[0].state),
-        0x02
-    );
-    assert_eq!(
-        qmi_amb.with_server_mut(EP_MODEM2, |s| s.calls[0].state),
-        0x02
-    );
+    assert_eq!(qmi_amb.total_sent(EP_MODEM0_ALT), 0);
 }
 
 #[tokio::test]
-async fn row_1289_stalled_qmi_transport_bounded_by_deadline_without_late_reject() {
-    // Finding 7: A QRTR send/exchange stalled in the kernel (`qrtr_tx_wait`) ignores SO_SNDTIMEO.
-    // The async caller must still return at the decline deadline AND prevent any late reject
-    // command if the stalled thread unblocks afterwards.
-    struct StalledQmiVoice {
-        gate: (Mutex<bool>, Condvar),
-        rejects_sent: AtomicUsize,
-        query_entered: AtomicBool,
+async fn row_1289_malformed_verification_packets_never_confirm_release() {
+    // Finding 7A: After MANAGE_CALLS ACK, 0x002F verification returns a matching 7-byte header
+    // with ZERO TLVs (missing mandatory TLV 0x02) while the line still rings -> MUST refuse,
+    // never call mmcli --hangup, never record Declined.
+    let dir_no02 = TestTempDir::new("calls-qmi-1289-malformed-no02");
+    let flag_no02 = dir_no02.path().join("mm-terminated");
+    let script_no02 = write_fake_mmcli(
+        dir_no02.path(),
+        Some(r#"["qrtr0 (qmi)"]"#),
+        Some(&flag_no02),
+    );
+    let qmi_no02 = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    qmi_no02.with_server_mut(EP_MODEM0, |s| {
+        s.stick_incoming = true;
+        s.on_get_info = Some(Box::new(|txn_id, query_idx, _| {
+            if query_idx >= 2 {
+                // Header with 0 payload bytes (missing mandatory result TLV 0x02).
+                return Some(FakeQmiVoice::build_response(
+                    txn_id,
+                    QMI_VOICE_MSG_GET_ALL_CALL_INFO,
+                    &[],
+                ));
+            }
+            None
+        }));
+    });
+    let svc_no02 = CallService::with_parts(
+        dir_no02.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script_no02,
+            Duration::from_secs(5),
+            qmi_no02,
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc_no02.watch_modem().await;
+    let r_no02 = svc_no02.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = svc_no02.take_unpublished();
+    let e_no02 = svc_no02
+        .decline(
+            &r_no02.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e_no02
+        .to_string()
+        .contains("could not end the incoming call"));
+    assert!(
+        !flag_no02.exists(),
+        "missing TLV 0x02 must NOT trigger mmcli --hangup"
+    );
+    assert!(svc_no02.take_unpublished().is_empty());
+
+    // Finding 7B: After MANAGE_CALLS ACK, 0x002F returns TLV 0x02=OK + truncated TLV 0x10=[0x01]
+    // (declares count 1 with 0 record bytes!) while the line still rings -> MUST refuse, never
+    // call mmcli --hangup, never record Declined.
+    let dir_trunc = TestTempDir::new("calls-qmi-1289-malformed-trunc10");
+    let flag_trunc = dir_trunc.path().join("mm-terminated");
+    let script_trunc = write_fake_mmcli(
+        dir_trunc.path(),
+        Some(r#"["qrtr0 (qmi)"]"#),
+        Some(&flag_trunc),
+    );
+    let qmi_trunc = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    qmi_trunc.with_server_mut(EP_MODEM0, |s| {
+        s.stick_incoming = true;
+        s.on_get_info = Some(Box::new(|txn_id, query_idx, _| {
+            if query_idx >= 2 {
+                let ok_tlv = [0u8, 0, 0, 0];
+                let bad_info = [1u8]; // count=1, 0 bytes of records!
+                return Some(FakeQmiVoice::build_response(
+                    txn_id,
+                    QMI_VOICE_MSG_GET_ALL_CALL_INFO,
+                    &[(0x02, &ok_tlv), (0x10, &bad_info)],
+                ));
+            }
+            None
+        }));
+    });
+    let svc_trunc = CallService::with_parts(
+        dir_trunc.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script_trunc,
+            Duration::from_secs(5),
+            qmi_trunc,
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc_trunc.watch_modem().await;
+    let r_trunc = svc_trunc.reconcile(12 * 60).await.unwrap().remove(0);
+    let _ = svc_trunc.take_unpublished();
+    let e_trunc = svc_trunc
+        .decline(
+            &r_trunc.call_id,
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e_trunc
+        .to_string()
+        .contains("could not end the incoming call"));
+    assert!(
+        !flag_trunc.exists(),
+        "truncated TLV 0x10 must NOT trigger mmcli --hangup"
+    );
+    assert!(svc_trunc.take_unpublished().is_empty());
+}
+
+#[tokio::test]
+async fn row_1289_stalled_mutating_send_interrupted_on_timeout_with_zero_delivery() {
+    // Finding 4: Stall the MUTATING VOICE_MANAGE_CALLS (0x0031) send itself (mirroring Linux
+    // `qrtr_tx_wait` blocked at destination high watermark). On timeout, `cancel.cancel()`
+    // interrupts the blocked send; resuming transmit credit AFTER timeout delivers ZERO packets.
+    struct StalledMutatingSend {
+        tx_resumed: (Mutex<bool>, Condvar),
+        mutating_entered: AtomicBool,
+        delivered_to_modem: AtomicUsize,
     }
 
-    impl QmiVoiceTransport for StalledQmiVoice {
+    impl QmiVoiceTransport for StalledMutatingSend {
         fn discover_endpoints(
             &self,
             _deadline: Instant,
+            _cancel: &QmiCancelToken,
         ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
             Ok(vec![EP_MODEM0])
         }
@@ -939,21 +1354,12 @@ async fn row_1289_stalled_qmi_transport_bounded_by_deadline_without_late_reject(
             _endpoint: QmiVoiceEndpoint,
             request: &[u8],
             _timeout: Duration,
+            cancel: &QmiCancelToken,
         ) -> Result<Vec<u8>, QmiTransportError> {
             let txn_id = u16::from_le_bytes([request[1], request[2]]);
             let msg_id = u16::from_le_bytes([request[3], request[4]]);
+            let ok_tlv = [0u8, 0, 0, 0];
             if msg_id == QMI_VOICE_MSG_GET_ALL_CALL_INFO {
-                self.query_entered.store(true, Ordering::SeqCst);
-                let (lock, cv) = &self.gate;
-                let mut released = lock.lock().unwrap();
-                while !*released {
-                    let (guard, _) = cv.wait_timeout(released, Duration::from_secs(5)).unwrap();
-                    released = guard;
-                    if !*released {
-                        return Err(QmiTransportError::Timeout);
-                    }
-                }
-                let ok_tlv = [0u8, 0, 0, 0];
                 let info = [1u8, 3, 0x02, 0x00, 0x02, 0x04, 0x00, 0x00];
                 let num = b"+14155550199";
                 let mut nums = vec![1u8, 3, 0x00, num.len() as u8];
@@ -964,21 +1370,43 @@ async fn row_1289_stalled_qmi_transport_bounded_by_deadline_without_late_reject(
                     &[(0x02, &ok_tlv), (0x10, &info), (0x11, &nums)],
                 ));
             }
-            self.rejects_sent.fetch_add(1, Ordering::SeqCst);
+            // Mutating send (0x0031 or 0x0021): stall waiting for TX flow-control resume OR
+            // interruptible cancellation (mirroring `wait_event_interruptible_locked_irq`).
+            self.mutating_entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    // Kernel frees skb without transmitting!
+                    return Err(QmiTransportError::Timeout);
+                }
+                {
+                    let (lock, _) = &self.tx_resumed;
+                    if *lock.lock().unwrap() {
+                        break;
+                    }
+                }
+                if cancel.wait_timeout(Duration::from_millis(10)) {
+                    return Err(QmiTransportError::Timeout);
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(QmiTransportError::Timeout);
+            }
+            self.delivered_to_modem.fetch_add(1, Ordering::SeqCst);
             Ok(FakeQmiVoice::build_response(
                 txn_id,
                 msg_id,
-                &[(0x02, &[0u8, 0, 0, 0])],
+                &[(0x02, &ok_tlv)],
             ))
         }
     }
 
-    let dir = TestTempDir::new("calls-qmi-1289-stalled");
+    let dir = TestTempDir::new("calls-qmi-1289-stalled-mut");
     let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
-    let stalled = Arc::new(StalledQmiVoice {
-        gate: (Mutex::new(false), Condvar::new()),
-        rejects_sent: AtomicUsize::new(0),
-        query_entered: AtomicBool::new(false),
+    let stalled = Arc::new(StalledMutatingSend {
+        tx_resumed: (Mutex::new(false), Condvar::new()),
+        mutating_entered: AtomicBool::new(false),
+        delivered_to_modem: AtomicUsize::new(0),
     });
     let svc = CallService::with_parts_and_decline_timeout(
         dir.path().to_path_buf(),
@@ -1006,29 +1434,26 @@ async fn row_1289_stalled_qmi_transport_bounded_by_deadline_without_late_reject(
     let elapsed = start.elapsed();
 
     assert!(
-        stalled.query_entered.load(Ordering::SeqCst),
-        "test must reach the stalled QMI transport"
+        stalled.mutating_entered.load(Ordering::SeqCst),
+        "test must stall inside the mutating VOICE_MANAGE_CALLS send itself"
     );
-    assert!(
-        err.to_string().contains("could not end the incoming call"),
-        "expected bounded decline timeout refusal, got: {err}"
-    );
+    assert!(err.to_string().contains("could not end the incoming call"));
     assert!(
         elapsed < Duration::from_millis(1200),
-        "caller wait must be bounded by decline deadline even when transport stalls; took {elapsed:?}"
+        "caller wait must be bounded by decline deadline; took {elapsed:?}"
     );
     assert_eq!(svc.open_calls().len(), 1);
 
-    // Now unblock the stalled transport thread and verify it does NOT emit a late reject command.
+    // Resume modem TX flow control AFTER timeout and confirm ZERO late delivery.
     {
-        let (lock, cv) = &stalled.gate;
+        let (lock, cv) = &stalled.tx_resumed;
         *lock.lock().unwrap() = true;
         cv.notify_all();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        stalled.rejects_sent.load(Ordering::SeqCst),
+        stalled.delivered_to_modem.load(Ordering::SeqCst),
         0,
-        "unblocked transport after deadline must NEVER issue a late QMI reject"
+        "interrupted mutating send must deliver ZERO packets after timeout resume"
     );
 }

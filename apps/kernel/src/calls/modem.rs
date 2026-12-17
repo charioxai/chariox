@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ use serde_json::Value;
 
 use super::emergency::normalize_dial_number;
 use super::qmi_voice::{
-    numbers_match, reject_incoming_via_qmi, QmiRejectOutcome, QmiVoiceTransport,
+    numbers_match, reject_incoming_via_qmi, QmiCancelToken, QmiRejectOutcome, QmiVoiceTransport,
     QrtrQmiVoiceTransport,
 };
 use crate::error::DaemonError;
@@ -96,6 +95,18 @@ pub struct ModemCall {
     pub audio_port: Option<String>,
     pub audio_format: Option<String>,
     pub started_at_ms: Option<u64>,
+}
+
+impl ModemCall {
+    /// Returns true iff this ModemManager call is an incoming call eligible for Decline
+    /// (both primary `RingingIn` and call-waiting `Waiting`).
+    pub fn is_declinable_incoming(&self) -> bool {
+        self.direction == ModemCallDirection::Incoming
+            && matches!(
+                self.state,
+                ModemCallState::RingingIn | ModemCallState::Waiting
+            )
+    }
 }
 
 pub trait ModemBackend: Send + Sync {
@@ -220,12 +231,11 @@ pub fn validate_dtmf_tones(tones: &str) -> Result<&str, DaemonError> {
 /// How a ModemManager modem maps onto the Linux QRTR QMI VOICE bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModemQmiBinding {
-    /// `mmcli -J -m <id>` reported a unique `qrtr<N>` port pinning this modem to QRTR node `N`.
+    /// `mmcli -J -m <id>` explicitly reported a unique `qrtr<N>` port pinning this modem to node `N`.
     QrtrNode(u32),
-    /// `mmcli -J -m <id>` reported QMI without a single `qrtr<N>` node or omitted port metadata.
-    AnySingleEndpoint,
-    /// `mmcli -J -m <id>` explicitly reported only non-QMI ports (e.g. AT/MBIM); skip QRTR.
-    NonQmi,
+    /// No proven unique `qrtr<N>` mapping (USB `cdc-wdm0 (qmi)`, AT/MBIM, or missing port metadata).
+    /// Must NOT issue direct QRTR commands against an unrelated local QRTR server.
+    NotQrtrBound,
 }
 
 /// ModemManager backend executing `mmcli -J` through `bounded_process`, with optional direct
@@ -525,7 +535,7 @@ impl ModemBackend for MmcliModemBackend {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
 
-            // Resolve which QRTR node (if any) backs this watched modem.
+            // Resolve whether this watched modem has a proven unique `qrtr<N>` node binding.
             let binding = match self.cached_qmi_binding(&modem_id) {
                 Some(cached) => cached,
                 None => {
@@ -544,22 +554,23 @@ impl ModemBackend for MmcliModemBackend {
                             self.record_qmi_binding(&modem_id, parsed);
                             parsed
                         } else {
-                            ModemQmiBinding::AnySingleEndpoint
+                            ModemQmiBinding::NotQrtrBound
                         }
                     } else {
-                        ModemQmiBinding::AnySingleEndpoint
+                        ModemQmiBinding::NotQrtrBound
                     }
                 }
             };
-            let preferred_qrtr_node = match binding {
-                ModemQmiBinding::NonQmi => return Ok(None),
-                ModemQmiBinding::QrtrNode(node) => Some(node),
-                ModemQmiBinding::AnySingleEndpoint => None,
+            let ModemQmiBinding::QrtrNode(pinned_qrtr_node) = binding else {
+                // Without a proven `qrtr<N>` binding (e.g. USB `cdc-wdm0 (qmi)`, AT modem, or
+                // missing metadata), never touch a local QRTR server that may belong to another
+                // modem.
+                return Ok(None);
             };
 
-            // Confirm the requested ModemManager call object is still ringing before issuing QMI
-            // rejection, so an already-expired call cannot accidentally target a newer call from
-            // the same or another caller.
+            // Confirm the requested ModemManager call object is still an incoming ringing/waiting
+            // call before issuing QMI rejection, so an already-expired or answered call cannot be
+            // rejected or confused with a newer call.
             let mut target_number = number;
             let precheck_timeout = deadline
                 .saturating_duration_since(Instant::now())
@@ -583,10 +594,7 @@ impl ModemBackend for MmcliModemBackend {
                             false,
                         ))));
                     }
-                    Ok(Some(mm_call))
-                        if mm_call.direction != ModemCallDirection::Incoming
-                            || mm_call.state != ModemCallState::RingingIn =>
-                    {
+                    Ok(Some(mm_call)) if !mm_call.is_declinable_incoming() => {
                         return Ok(Some(Err(super::refuse(
                             "call_not_ringing",
                             "This call is no longer ringing; hang it up instead.",
@@ -624,9 +632,10 @@ impl ModemBackend for MmcliModemBackend {
                 }
             }
 
-            // Strictly bound the blocking QRTR worker with an outer async timeout and cancellation
-            // flag: Linux QRTR transmit flow control (`qrtr_tx_wait`) ignores `SO_SNDTIMEO`, so a
-            // stalled modem must never block the retry card or send a late reject after timeout.
+            // Strictly bound the blocking QRTR worker with an outer async timeout and an
+            // interruptible cancellation token: Linux QRTR transmit flow control (`qrtr_tx_wait`)
+            // ignores `SO_SNDTIMEO`, so `cancel.cancel()` interrupts the blocked syscall before
+            // returning so no stale reject can transmit after timeout.
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Ok(Some(Err(super::refuse(
@@ -635,14 +644,14 @@ impl ModemBackend for MmcliModemBackend {
                     true,
                 ))));
             }
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(QmiCancelToken::new());
             let cancel_worker = Arc::clone(&cancel);
             let outcome = match tokio::time::timeout(
                 rem,
                 tokio::task::spawn_blocking(move || {
                     reject_incoming_via_qmi(
                         transport.as_ref(),
-                        preferred_qrtr_node,
+                        pinned_qrtr_node,
                         target_number.as_deref(),
                         deadline,
                         retry_delays,
@@ -654,7 +663,7 @@ impl ModemBackend for MmcliModemBackend {
             {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
-                    cancel.store(true, Ordering::SeqCst);
+                    let _ = tokio::task::spawn_blocking(move || cancel.cancel()).await;
                     return Err(super::refuse(
                         "calls_modem_exec_failed",
                         format!("QMI voice reject task failed: {error}."),
@@ -662,7 +671,7 @@ impl ModemBackend for MmcliModemBackend {
                     ));
                 }
                 Err(_elapsed) => {
-                    cancel.store(true, Ordering::SeqCst);
+                    let _ = tokio::task::spawn_blocking(move || cancel.cancel()).await;
                     crate::logging::warn_with_fields(
                         "calls.qmi",
                         "QMI voice reject exceeded decline deadline (stalled transport)",
@@ -680,7 +689,6 @@ impl ModemBackend for MmcliModemBackend {
             };
 
             match outcome {
-                QmiRejectOutcome::NotQmiModem => Ok(None),
                 QmiRejectOutcome::AlreadyGone => Ok(Some(Err(super::refuse(
                     "call_not_found",
                     "The call already ended.",
@@ -718,14 +726,14 @@ impl ModemBackend for MmcliModemBackend {
                         }),
                     );
                     // Only sync ModemManager's D-Bus call object AFTER baseband release is already
-                    // confirmed by QMI 0x002F.
+                    // confirmed by QMI 0x002F, and only if MM still considers it declinable incoming.
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if !rem.is_zero() {
                         if let Ok(Some(mm_call)) = self
                             .get_call_detail_with_timeout(&modem_id, &call_id, rem)
                             .await
                         {
-                            if mm_call.state != ModemCallState::Terminated {
+                            if mm_call.is_declinable_incoming() {
                                 let rem2 = deadline.saturating_duration_since(Instant::now());
                                 if !rem2.is_zero() {
                                     let _ = self
@@ -1002,29 +1010,25 @@ fn parse_qrtr_port_node(raw: &str) -> Option<u32> {
     suffix.parse::<u32>().ok()
 }
 
-/// Extracts how a ModemManager modem (`mmcli -J -m <id>`) maps onto Linux QRTR QMI VOICE.
+/// Extracts a proven unique Linux QRTR node (`qrtr<N>`) from `mmcli -J -m <id>` output.
+/// Modems without a unique `qrtr<N>` port (USB `cdc-wdm0 (qmi)`, AT/MBIM, or missing metadata)
+/// return `NotQrtrBound` so they never send direct QRTR commands to an unrelated local modem.
 fn parse_modem_qmi_binding_json(json: &str) -> ModemQmiBinding {
     let Ok(value) = parse_json(json) else {
-        return ModemQmiBinding::AnySingleEndpoint;
+        return ModemQmiBinding::NotQrtrBound;
     };
     let Some(generic) = value.get("modem").and_then(|m| m.get("generic")) else {
-        return ModemQmiBinding::AnySingleEndpoint;
+        return ModemQmiBinding::NotQrtrBound;
     };
     let mut qrtr_nodes = std::collections::BTreeSet::new();
-    let mut saw_any_port = false;
-    let mut saw_qmi_or_qrtr = false;
 
     if let Some(primary) = generic
         .get("primary-port")
         .and_then(Value::as_str)
         .and_then(non_placeholder_str)
     {
-        saw_any_port = true;
         if let Some(node) = parse_qrtr_port_node(&primary) {
             qrtr_nodes.insert(node);
-            saw_qmi_or_qrtr = true;
-        } else if primary.to_ascii_lowercase().contains("qmi") {
-            saw_qmi_or_qrtr = true;
         }
     }
     if let Some(ports) = generic.get("ports").and_then(Value::as_array) {
@@ -1033,23 +1037,16 @@ fn parse_modem_qmi_binding_json(json: &str) -> ModemQmiBinding {
             .filter_map(Value::as_str)
             .filter_map(non_placeholder_str)
         {
-            saw_any_port = true;
-            let lower = entry.to_ascii_lowercase();
             if let Some(node) = parse_qrtr_port_node(&entry) {
                 qrtr_nodes.insert(node);
-                saw_qmi_or_qrtr = true;
-            } else if lower.contains("(qmi)") || lower.contains("qmi") {
-                saw_qmi_or_qrtr = true;
             }
         }
     }
 
     if qrtr_nodes.len() == 1 {
         ModemQmiBinding::QrtrNode(*qrtr_nodes.iter().next().unwrap())
-    } else if saw_any_port && !saw_qmi_or_qrtr {
-        ModemQmiBinding::NonQmi
     } else {
-        ModemQmiBinding::AnySingleEndpoint
+        ModemQmiBinding::NotQrtrBound
     }
 }
 
