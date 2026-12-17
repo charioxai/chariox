@@ -108,7 +108,8 @@ function makeRegionHarness({ viewport, box, clip = null, composited = false, reg
         return {};
       }
       if (method === 'Runtime.evaluate') {
-        const value = vm.runInNewContext(params.expression, sandbox);
+        let value = vm.runInNewContext(params.expression, sandbox);
+        if (params.awaitPromise && value && typeof value.then === 'function') value = await value;
         if (value && typeof value === 'object' && value.ok) installedCtl = Object.keys(sandbox).find(k => k.startsWith('__cxDvCtl_'));
         return { result: { value } };
       }
@@ -918,6 +919,7 @@ function makeObserverVm({ width = 432, height = 912, videoRect = { x: -100, y: 8
   });
   const docBus = makeBus(), winBus = makeBus(), vvBus = makeBus();
   const html = makeEl('html'), body = makeEl('body'), scroller = makeEl('div', { x: 0, y: 0, width, height: 700 });
+  const unrelated = makeEl('div', { x: 0, y: 500, width: 300, height: 100 });
   const video = makeEl('video', videoRect);
   video.readyState = 4; video.videoWidth = 1280; video.videoHeight = 720; video.controls = false;
   const doc = {
@@ -928,10 +930,11 @@ function makeObserverVm({ width = 432, height = 912, videoRect = { x: -100, y: 8
     getElementsByTagName: () => [], getSelection: () => null,
     addEventListener: docBus.addEventListener, removeEventListener: docBus.removeEventListener,
   };
-  html.ownerDocument = body.ownerDocument = scroller.ownerDocument = video.ownerDocument = doc;
+  html.ownerDocument = body.ownerDocument = scroller.ownerDocument = unrelated.ownerDocument = video.ownerDocument = doc;
   html.parentNode = doc; html.childNodes = [body];
-  body.parentNode = body.parentElement = html; body.childNodes = [scroller];
+  body.parentNode = body.parentElement = html; body.childNodes = [scroller, unrelated];
   scroller.parentNode = scroller.parentElement = body; scroller.childNodes = [video];
+  unrelated.parentNode = unrelated.parentElement = body;
   video.parentNode = video.parentElement = scroller;
   const visualViewport = {
     pageLeft: 0, pageTop: 0, scale: 1,
@@ -970,7 +973,7 @@ function makeObserverVm({ width = 432, height = 912, videoRect = { x: -100, y: 8
     docBus.dispatch('scroll', ev, true);
   };
   return {
-    win, doc, scroller, video, obs, videoId, docBus, winBus, vvBus,
+    win, doc, scroller, unrelated, video, obs, videoId, docBus, winBus, vvBus,
     setWindowScroll(x, y) {
       win.scrollX = x; win.scrollY = y;
       visualViewport.pageLeft = x; visualViewport.pageTop = y;
@@ -983,6 +986,10 @@ function makeObserverVm({ width = 432, height = 912, videoRect = { x: -100, y: 8
         left: videoRect.x - dx, top: videoRect.y - dy, right: videoRect.x - dx + videoRect.width, bottom: videoRect.y - dy + videoRect.height,
       };
       dispatchScroll(scroller);
+    },
+    scrollUnrelated(dx) {
+      unrelated.scrollLeft = dx;
+      dispatchScroll(unrelated);
     },
   };
 }
@@ -1144,6 +1151,12 @@ test('Row 1301 P2: cross-origin iframe internal scroller bounce advances combine
   };
 
   const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: [0, 80, 432, 243], composited: true, regionId: 'n1000000008' });
+  const childEntry = {
+    slot: 1, hostSlot: 0, loaderId: 'child-doc',
+    child: { ref: 'child', frame: { id: 'child-frame' }, connection: h.host.browser.connection, sessionId: 'sess-child', contextId: 9 },
+  };
+  h.stream.frames.set('n5', childEntry);
+  h.stream.frameSlots.set(1, childEntry);
   const readIframeBox = async () => {
     const boxes = await frames.regionBoxes(fakeStream, { ref: 'host' }, h.tab, h.host.protection);
     return boxes.map(b => ({ ...b, id: 'n1000000008' }));
@@ -1239,6 +1252,179 @@ test('Row 1301 P2: cross-origin iframe internal scroller bounce advances combine
     assert.deepEqual([...decoded.pixels.subarray(lastRowOffset, lastRowOffset + 4)], [0, 221, 0, 255]);
     childVm.obs.dispose();
   } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1301 P2: unrelated auto-scrolling sibling carousel next to a paused video does not bump its scroll_gen or starve exact stills', async () => {
+  const vmObs = makeObserverVm({ width: 432, height: 912, videoRect: { x: -100, y: 80, width: 532, height: 243 } });
+  const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: [-100, 80, 532, 243] });
+  const readRealBox = () => {
+    const m = vmObs.obs.measureRegion(vmObs.videoId);
+    return m?.box ? { ...m.box, id: 'n1' } : null;
+  };
+  h.regions.mirror.regionBoxes = async () => [readRealBox()];
+  h.regions.mirror.regionBox = async () => ({ box: readRealBox() });
+
+  let shots = 0;
+  let unrelatedTick = 0;
+  const origSend = h.host.browser.connection.send;
+  h.host.browser.connection.send = async (method, params, sessionId) => {
+    if (method === 'Page.getLayoutMetrics') {
+      // Simulate an unrelated auto-scrolling strip ticking on every frame/metrics read while video stays still.
+      vmObs.scrollUnrelated(++unrelatedTick);
+      return { cssVisualViewport: { scale: 1, pageX: 0, pageY: 0 } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  h.host.inputEpochs = new Map([['tab-1', 1]]);
+  h.host.inputChangedAt = new Map();
+  h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  h.host.screenshot = async (_tab, clip) => {
+    shots++;
+    vmObs.scrollUnrelated(++unrelatedTick);
+    const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+    return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: makeSolidPng(w, ht, 0, 221, 0) };
+  };
+
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.ok(display);
+    const first = await displayPushCredit(
+      h.host, display,
+      { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: true } },
+      new AbortController().signal,
+      { budgetMs: 80 },
+    );
+    assert.equal(first.frame_sent, true);
+    display.regionSource.changedAt = performance.now() - 5000;
+
+    let exactFrame = null;
+    for (let i = 0; i < 10 && !exactFrame; i++) {
+      vmObs.scrollUnrelated(++unrelatedTick);
+      const reply = await displayPushCredit(
+        h.host, display,
+        { tab_id: 'tab-1', generation: 1, after_sequence: display.sequence, push: { reset: false } },
+        new AbortController().signal,
+        { budgetMs: 80 },
+      );
+      if (reply.frame_sent && reply.display_frame?.kind === 'png') exactFrame = reply.display_frame;
+      else await new Promise(res => setTimeout(res, 15));
+    }
+    assert.ok(exactFrame, 'unrelated auto-scrolling sibling must never starve paused video exact still');
+    assert.equal(shots, 1, `unrelated sibling scrolling should accept the first clean screenshot, got ${shots} shots`);
+    vmObs.obs.dispose();
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 1301 P2: flushScroll skips busy unrelated sibling cross-origin iframes and fails closed within host deadline when relevant world is throttled', async () => {
+  const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: [0, 80, 432, 243] });
+  let siblingEvalCalls = 0;
+  const siblingTimers = [];
+  const slowSiblingConn = {
+    isOpen: () => true,
+    send: () => {
+      siblingEvalCalls++;
+      return new Promise(resolve => {
+        const t = setTimeout(() => resolve({ result: { value: true } }), 1250);
+        siblingTimers.push(t);
+      });
+    },
+  };
+  const siblingEntry = {
+    slot: 1, hostSlot: 0, loaderId: 'sib-doc',
+    child: { ref: 'sib', frame: { id: 'sib-frame' }, connection: slowSiblingConn, sessionId: 'sess-sib', contextId: 99 },
+  };
+  h.stream.frames.set('n9', siblingEntry);
+  h.stream.frameSlots.set(1, siblingEntry);
+
+  let throttleMainFlush = false;
+  const hungMainTimers = [];
+  const origSend = h.host.browser.connection.send;
+  h.host.browser.connection.send = async (method, params, sessionId, opts) => {
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { scale: 1, pageX: 0, pageY: 0 } };
+    if (method === 'Runtime.evaluate' && params?.awaitPromise && throttleMainFlush) {
+      return new Promise(resolve => {
+        const t = setTimeout(() => resolve({ result: { value: true } }), 1500);
+        hungMainTimers.push(t);
+      });
+    }
+    return origSend(method, params, sessionId, opts);
+  };
+  h.host.screenshot = async (_tab, clip) => {
+    const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+    return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: makeSolidPng(w, ht, 0, 221, 0) };
+  };
+
+  let capturedExact = null;
+  class CapturingScreencast {
+    constructor(opts) {
+      this.opts = opts;
+      this.region = { css_width: opts.rect.width, css_height: opts.rect.height };
+      this.connection = h.host.browser.connection;
+      this.sessionId = 'sess-1';
+      capturedExact = opts.exact;
+    }
+    async start() {}
+    valid() { return true; }
+    subscribe() { return () => {}; }
+    sample() { return null; }
+    async close() {}
+  }
+
+  const prevDirect = process.env.CHARIOX_BROWSER_DIRECT_VIDEO;
+  process.env.CHARIOX_BROWSER_DIRECT_VIDEO = '0';
+  try {
+    await subscribeScreencastRegion(
+      h.host,
+      {
+        op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+        codecs: ['chariox-relay-binary-v96'],
+        target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+      },
+      'scope-1',
+      undefined,
+      { Screencast: CapturingScreencast },
+    );
+    assert.ok(capturedExact);
+
+    // 1. Busy cross-origin sibling iframe (1250ms hung) must NEVER be touched or delay top-level exact still.
+    const t0 = performance.now();
+    const clean = await capturedExact();
+    const elapsed = performance.now() - t0;
+    assert.ok(clean?.data_base64, 'top-level exact still must succeed despite busy sibling iframe');
+    assert.equal(siblingEvalCalls, 0, 'top-level region flush must NOT evaluate in unrelated sibling iframe');
+    assert.ok(elapsed < 250, `top-level exact still must not wait on 1250ms sibling iframe (took ${elapsed.toFixed(1)}ms)`);
+
+    // 2. When THIS region's own relevant world is throttled/stalled (1500ms), host deadline bounds the wait
+    //    and fails closed with busy:true so stale pixels are never admitted on timeout.
+    throttleMainFlush = true;
+    const t1 = performance.now();
+    await assert.rejects(
+      capturedExact(),
+      err => err && err.busy === true,
+      'throttled relevant world flush must fail closed as busy:true instead of admitting unconfirmed pixels',
+    );
+    const throttledMs = performance.now() - t1;
+    assert.ok(throttledMs < 250, `host deadline must bound throttled relevant world flush (took ${throttledMs.toFixed(1)}ms)`);
+  } finally {
+    if (prevDirect === undefined) delete process.env.CHARIOX_BROWSER_DIRECT_VIDEO;
+    else process.env.CHARIOX_BROWSER_DIRECT_VIDEO = prevDirect;
+    for (const t of [...siblingTimers, ...hungMainTimers]) clearTimeout(t);
     for (const s of [...h.host.displays.values()]) await s.close();
   }
 });

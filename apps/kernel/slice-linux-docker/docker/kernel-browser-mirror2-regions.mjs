@@ -2,7 +2,10 @@
 // Public subscribe/input wiring belongs to 519. No client crop or OS handle.
 import { randomUUID } from 'node:crypto';
 import { assertNotCancelled, assertCurrentDocument } from './browser-controller-actions.mjs';
+import { slotOf } from './kernel-browser-mirror2-frames.mjs';
 import {mediaLayerEvidence} from './kernel-browser-media-layers.mjs';
+
+const FLUSH_SCROLL_EXPR = 'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true';
 
 const refuse = (reason, missingReason) => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; if (missingReason) error.missingReason = missingReason; throw error; };
 const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', 'sequence', 'region_id']);
@@ -242,12 +245,35 @@ export class Mirror2Regions {
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
         isAlive:alive,isCurrent:()=>this.locked(stream,validate),pageOrigin:()=>sampledOrigin,
-        flushScroll:async expr=>{
-          const worlds=[stream.world];
-          for(const entry of stream.frames?.values?.()??[]) if(entry?.child?.connection?.send) worlds.push(entry.child);
-          await Promise.all(worlds.filter(w=>w?.connection?.send&&w.connection.isOpen?.()!==false).map(w=>
-            w.connection.send('Runtime.evaluate',{expression:expr,awaitPromise:true,...(Number.isSafeInteger(w.contextId)?{contextId:w.contextId}:{})},w.sessionId).catch(()=>{})
-          ));
+        flushScroll:async (timeoutMs=60)=>{
+          const chain=[];
+          let slot=slotOf(request.region_id);
+          const seen=new Set();
+          while(slot>0){
+            if(seen.has(slot))return false;
+            seen.add(slot);
+            let entry=stream.frameSlots?.get?.(slot);
+            if(!entry){
+              for(const candidate of stream.frames?.values?.()??[]){
+                if(candidate?.slot===slot){entry=candidate;break;}
+              }
+            }
+            if(!entry?.child)return false;
+            chain.push(entry.child);
+            slot=entry.hostSlot??0;
+          }
+          if(!stream.world)return false;
+          chain.push(stream.world);
+          for(const w of chain) if(!w?.connection?.send||w.connection.isOpen?.()===false) return false;
+          let timer;
+          try{
+            const flushes=Promise.all(chain.map(w=>
+              w.connection.send('Runtime.evaluate',{expression:FLUSH_SCROLL_EXPR,awaitPromise:true,...(Number.isSafeInteger(w.contextId)?{contextId:w.contextId}:{})},w.sessionId,{timeoutMs})
+                .then(r=>!r?.exceptionDetails&&r?.result?.value===true,()=>false)
+            )).then(results=>results.every(Boolean));
+            const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),timeoutMs);timer.unref?.();});
+            return await Promise.race([flushes,timeout]);
+          }finally{clearTimeout(timer);}
         },
         publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
         // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed

@@ -96,12 +96,22 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    // Row 1301: a scroll performed inside requestAnimationFrame paints in that frame (visible to
    // Page.captureScreenshot) while its DOM scroll event fires in the next frame's RunScrollSteps.
-   // Flush one bounded animation frame before post-readback validation so every intervening scroll
-   // event has been observed in scroll_gen before accepting the exact still.
+   // Flush only this region's frame chain under a host-enforced deadline (60 ms) and fail closed
+   // as `busy` if unconfirmed so a throttled renderer never admits stale pixels and an unrelated
+   // busy sibling iframe never delays this capture.
    if(sampled&&Number.isSafeInteger(sampled.scroll_gen)){
-    const flushExpr='typeof requestAnimationFrame==="function"?new Promise(r=>{const t=setTimeout(r,50);requestAnimationFrame(()=>{clearTimeout(t);r();});}):undefined';
-    if(typeof lease.flushScroll==='function')await lease.flushScroll(flushExpr).catch(()=>{});
-    else if(typeof targetConn?.connection?.send==='function')await targetConn.connection.send('Runtime.evaluate',{expression:flushExpr,awaitPromise:true,...(Number.isSafeInteger(targetConn.executionContextId)?{contextId:targetConn.executionContextId}:{})},targetConn.sessionId).catch(()=>{});
+    const flushed=typeof lease.flushScroll==='function'
+      ?await lease.flushScroll(60)
+      :await new Promise(resolve=>{
+        if(typeof targetConn?.connection?.send!=='function'||targetConn.connection.isOpen?.()===false){resolve(false);return;}
+        let done=false;
+        const finish=ok=>{if(done)return;done=true;clearTimeout(timer);resolve(ok);};
+        const timer=setTimeout(()=>finish(false),60);
+        timer.unref?.();
+        targetConn.connection.send('Runtime.evaluate',{expression:'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true',awaitPromise:true,...(Number.isSafeInteger(targetConn.executionContextId)?{contextId:targetConn.executionContextId}:{})},targetConn.sessionId,{timeoutMs:60})
+          .then(r=>finish(!r?.exceptionDetails&&r?.result?.value===true),()=>finish(false));
+      });
+    if(!flushed)throw Object.assign(Error('MP-08: screencast region scroll flush timed out'),{busy:true});
    }
    // Row 1301: uncached live lease check after readback confirms geometry and viewport origin
    // stayed consistent across the readback even when Mirror2 movedAt is delayed.
