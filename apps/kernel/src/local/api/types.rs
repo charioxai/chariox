@@ -894,4 +894,5 @@ pub use workspace::*;
 /// Local 1041 (row 1226): kind-only lock-screen cards (`LockState.cards`, `LockScreenCard`,
 /// `LockScreenCardKind`) beside the row 1156 counts, and `LockState.do_not_disturb`.
 /// Local 1041 (row 507, peer 464): `Machine login` Vault Kind (`VaultUseTarget::MachineLogin { kernel_id }`) for privileged sudo on its machine.
+/// Local 1041 (row 1312): optional `unavailable_peers` (`ProviderAccountCopyUnavailablePeer`) on `ProviderAccountCopyOffers`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

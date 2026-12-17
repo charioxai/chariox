@@ -2,8 +2,9 @@
 use super::*;
 use crate::local::CopyProviderAccountFromKernelRequest;
 use crate::provider_account_copy::{
-    failure, ProviderAccountCopyBinding, ProviderAccountCopyOffer, ProviderAccountCopyOutcome,
-    ProviderAccountCopyReceipt, PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY,
+    failure, failure_with_message, ProviderAccountCopyBinding, ProviderAccountCopyOffer,
+    ProviderAccountCopyOutcome, ProviderAccountCopyReceipt, ProviderAccountCopyUnavailablePeer,
+    PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY,
 };
 use crate::runtime::command::{command_caller_user_id, KernelCommand};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
@@ -46,12 +47,17 @@ fn enrolled_owner(
     Ok(enrollment.user_id.clone())
 }
 
+pub(crate) struct ProviderAccountCopyOfferList {
+    pub(crate) offers: Vec<ProviderAccountCopyOffer>,
+    pub(crate) unavailable_peers: Vec<ProviderAccountCopyUnavailablePeer>,
+}
+
 impl KernelRuntimeState {
     pub(crate) async fn list_provider_account_copy_offers(
         &self,
         caller: &str,
-    ) -> Result<Vec<ProviderAccountCopyOffer>, DaemonError> {
-        let mut offers = self.discover_provider_account_copy_offers(caller).await?;
+    ) -> Result<ProviderAccountCopyOfferList, DaemonError> {
+        let mut discovered = self.discover_provider_account_copy_offers(caller).await?;
         let owner = self.provider_account_authority_owner_user_id(caller);
         let installed = self
             .provider_account_profile_registry()
@@ -59,7 +65,7 @@ impl KernelRuntimeState {
             .into_iter()
             .map(|profile| profile.profile_id)
             .collect::<std::collections::BTreeSet<_>>();
-        offers.retain(|offer| {
+        discovered.offers.retain(|offer| {
             !installed.contains(&crate::provider_account_copy::copy_profile_id(
                 &offer.source_kernel_id,
                 &offer.source_key_thumbprint,
@@ -68,13 +74,13 @@ impl KernelRuntimeState {
                 &offer.target_kernel_id,
             ))
         });
-        Ok(offers)
+        Ok(discovered)
     }
 
     async fn discover_provider_account_copy_offers(
         &self,
         caller: &str,
-    ) -> Result<Vec<ProviderAccountCopyOffer>, DaemonError> {
+    ) -> Result<ProviderAccountCopyOfferList, DaemonError> {
         let config = self.config_snapshot().await;
         if caller != crate::session::DEFAULT_LOCAL_USER_ID
             && config
@@ -112,7 +118,10 @@ impl KernelRuntimeState {
             })
             .collect::<Vec<_>>();
         if config.cloud_relay.is_none() || !self.owned.relay_state.read().await.connected() {
-            return Ok(offers);
+            return Ok(ProviderAccountCopyOfferList {
+                offers,
+                unavailable_peers: Vec::new(),
+            });
         }
         enrolled_owner(&config, caller)?;
         let peers = crate::managed_context::owner_authority::account_copy_peers(&config).await?;
@@ -127,25 +136,159 @@ impl KernelRuntimeState {
                 }
             }
         }
-        let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
-            .await
-            .map_err(|_| failure("provider_account_copy_unavailable"))?;
-        let machines = crate::transport::relay_discovery::list_live_machines(&discovery)
-            .await
-            .map_err(|_| failure("provider_account_copy_unavailable"))?;
+        let remote_peers: Vec<_> = peers
+            .iter()
+            .filter(|entry| entry.target.kernel_id != config.daemon_id)
+            .collect();
+        if remote_peers.is_empty() {
+            sort_copy_offers(&mut offers);
+            return Ok(ProviderAccountCopyOfferList {
+                offers,
+                unavailable_peers: Vec::new(),
+            });
+        }
+        let main =
+            crate::transport::relay_client::MainConnection::new(self.owned.relay_state.clone());
+        let discovery =
+            match crate::transport::relay_discovery::metadata_discovery_config(&config).await {
+                Ok(discovery) => discovery,
+                Err(error) => {
+                    return finish_global_discovery_failure(
+                        offers,
+                        &remote_peers,
+                        "metadata_discovery_config",
+                        &error,
+                    );
+                }
+            };
+        let machines = match crate::transport::relay_discovery::list_live_machines_over(
+            &discovery,
+            Some(&main),
+        )
+        .await
+        {
+            Ok(machines) => machines,
+            Err(error) => {
+                return finish_global_discovery_failure(
+                    offers,
+                    &remote_peers,
+                    "list_live_machines",
+                    &error,
+                );
+            }
+        };
+        let mut unavailable_peers = Vec::new();
+        let mut succeeded_remote_machines = 0usize;
         for machine in machines {
-            if !peers.iter().any(|entry| {
-                entry.target.machine_id == machine.machine_id
-                    && entry.target.kernel_id != config.daemon_id
-            }) {
+            let matching_peers: Vec<_> = remote_peers
+                .iter()
+                .copied()
+                .filter(|entry| entry.target.machine_id == machine.machine_id)
+                .collect();
+            if matching_peers.is_empty() {
                 continue;
             }
-            let kernels = crate::transport::relay_discovery::list_live_kernels_for_machine(
-                &discovery,
-                &machine.machine_id,
-            )
-            .await
-            .map_err(|_| failure("provider_account_copy_unavailable"))?;
+            let mut reported_old_kernels = std::collections::BTreeSet::new();
+            for old_kernel in &machine.update_needed_kernels {
+                let Some(entry) = matching_peers
+                    .iter()
+                    .copied()
+                    .find(|entry| entry.target.kernel_id == old_kernel.kernel_id)
+                else {
+                    continue;
+                };
+                reported_old_kernels.insert(old_kernel.kernel_id.clone());
+                let peer_label = resolve_offer_source_label(
+                    entry.label.as_deref(),
+                    None,
+                    machine.machine_alias.as_deref(),
+                    &old_kernel.kernel_id,
+                );
+                let message = match old_kernel.local_protocol {
+                    Some(protocol) => format!(
+                        "{peer_label} runs an older Chariox release (protocol {protocol}) and cannot offer account copies; update {peer_label} and retry."
+                    ),
+                    None => format!(
+                        "{peer_label} runs an older Chariox release and cannot offer account copies; update {peer_label} and retry."
+                    ),
+                };
+                crate::logging::warn_with_fields(
+                    "daemon.provider_account_copy",
+                    "skipping outdated peer during account copy offer discovery",
+                    serde_json::json!({
+                        "machine_id": machine.machine_id,
+                        "kernel_id": old_kernel.kernel_id,
+                        "peer_label": peer_label,
+                        "local_protocol": old_kernel.local_protocol,
+                    }),
+                );
+                unavailable_peers.push(ProviderAccountCopyUnavailablePeer {
+                    machine_id: machine.machine_id.clone(),
+                    kernel_ids: vec![old_kernel.kernel_id.clone()],
+                    peer_label,
+                    code: "provider_account_copy_unsupported".into(),
+                    message,
+                });
+            }
+            if machine.kernel_count == 0
+                || matching_peers
+                    .iter()
+                    .all(|entry| reported_old_kernels.contains(&entry.target.kernel_id))
+            {
+                continue;
+            }
+            let kernels =
+                match crate::transport::relay_discovery::list_live_kernels_for_machine_over(
+                    &discovery,
+                    Some(&main),
+                    &machine.machine_id,
+                )
+                .await
+                {
+                    Ok(kernels) => kernels,
+                    Err(error) => {
+                        let unchecked_peers: Vec<_> = matching_peers
+                            .iter()
+                            .copied()
+                            .filter(|entry| !reported_old_kernels.contains(&entry.target.kernel_id))
+                            .collect();
+                        let reported_peers = if unchecked_peers.is_empty() {
+                            &matching_peers
+                        } else {
+                            &unchecked_peers
+                        };
+                        let peer_label = resolve_peer_machine_label(
+                            reported_peers,
+                            machine.machine_alias.as_deref(),
+                            &machine.machine_id,
+                        );
+                        let kernel_ids: Vec<String> = reported_peers
+                            .iter()
+                            .map(|entry| entry.target.kernel_id.clone())
+                            .collect();
+                        crate::logging::warn_with_fields(
+                            "daemon.provider_account_copy",
+                            "skipping unavailable peer during account copy offer discovery",
+                            serde_json::json!({
+                                "machine_id": machine.machine_id,
+                                "kernel_ids": kernel_ids,
+                                "peer_label": peer_label,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        unavailable_peers.push(ProviderAccountCopyUnavailablePeer {
+                        machine_id: machine.machine_id.clone(),
+                        kernel_ids,
+                        message: format!(
+                            "Could not check accounts on {peer_label}; reconnect {peer_label} and retry."
+                        ),
+                        peer_label,
+                        code: "provider_account_copy_unavailable".into(),
+                    });
+                        continue;
+                    }
+                };
+            succeeded_remote_machines += 1;
             for kernel in kernels {
                 let Some(entry) = peers.iter().find(|entry| {
                     let peer = &entry.target;
@@ -206,22 +349,26 @@ impl KernelRuntimeState {
                 }
             }
         }
-        disambiguate_duplicate_offer_labels(&mut offers);
-        offers.sort_by(|a, b| {
-            (
-                &a.source_label,
-                &a.label,
-                &a.source_kernel_id,
-                &a.account_profile,
-            )
-                .cmp(&(
-                    &b.source_label,
-                    &b.label,
-                    &b.source_kernel_id,
-                    &b.account_profile,
-                ))
-        });
-        Ok(offers)
+        sort_unavailable_peers(&mut unavailable_peers);
+        sort_copy_offers(&mut offers);
+        if offers.is_empty() && succeeded_remote_machines == 0 && !unavailable_peers.is_empty() {
+            let code = if unavailable_peers
+                .iter()
+                .all(|peer| peer.code == "provider_account_copy_unsupported")
+            {
+                "provider_account_copy_unsupported"
+            } else {
+                "provider_account_copy_unavailable"
+            };
+            return Err(failure_with_message(
+                code,
+                combined_unavailable_peers_message(&unavailable_peers),
+            ));
+        }
+        Ok(ProviderAccountCopyOfferList {
+            offers,
+            unavailable_peers,
+        })
     }
 
     /// The owner's own client (`command.is_terminal_caller()`) asked for this
@@ -269,17 +416,30 @@ impl KernelRuntimeState {
             replace: request.replace,
         };
         binding.validate()?;
-        let offer = self
-            .discover_provider_account_copy_offers(caller)
-            .await?
-            .into_iter()
-            .find(|offer| {
-                offer.source_kernel_id == binding.source_kernel_id
-                    && offer.source_key_thumbprint == binding.source_key_thumbprint
-                    && offer.provider == binding.provider
-                    && offer.account_profile == binding.source_profile_id
-            })
-            .ok_or_else(|| failure("provider_account_copy_profile"))?;
+        let discovered = self.discover_provider_account_copy_offers(caller).await?;
+        let offer = match discovered.offers.into_iter().find(|offer| {
+            offer.source_kernel_id == binding.source_kernel_id
+                && offer.source_key_thumbprint == binding.source_key_thumbprint
+                && offer.provider == binding.provider
+                && offer.account_profile == binding.source_profile_id
+        }) {
+            Some(offer) => offer,
+            None => {
+                if let Some(unavailable) = discovered
+                    .unavailable_peers
+                    .iter()
+                    .find(|peer| peer.kernel_ids.contains(&binding.source_kernel_id))
+                {
+                    let code = if unavailable.code == "provider_account_copy_unsupported" {
+                        "provider_account_copy_unsupported"
+                    } else {
+                        "provider_account_copy_unavailable"
+                    };
+                    return Err(failure_with_message(code, unavailable.message.clone()));
+                }
+                return Err(failure("provider_account_copy_profile"));
+            }
+        };
         if !command.is_terminal_caller() {
             self.await_copy_consent(&owner, &binding, &offer).await?;
         }
@@ -294,13 +454,29 @@ impl KernelRuntimeState {
         }
         let discovery = crate::transport::relay_discovery::metadata_discovery_config(&current)
             .await
-            .map_err(|_| failure("provider_account_copy_unavailable"))?;
+            .map_err(|_| {
+                failure_with_message(
+                    "provider_account_copy_unavailable",
+                    format!(
+                        "Could not reach {} to copy the account; reconnect {} and retry the same operation.",
+                        offer.source_label, offer.source_label
+                    ),
+                )
+            })?;
         let source = crate::transport::relay_discovery::get_live_kernel(
             &discovery,
             &binding.source_kernel_id,
         )
         .await
-        .map_err(|_| failure("provider_account_copy_unavailable"))?;
+        .map_err(|_| {
+            failure_with_message(
+                "provider_account_copy_unavailable",
+                format!(
+                    "{} is unavailable; reconnect {} and retry the same operation.",
+                    offer.source_label, offer.source_label
+                ),
+            )
+        })?;
         if crate::runtime::terminal_pairings::public_key_thumbprint(&source.public_key)
             != binding.source_key_thumbprint
         {
@@ -522,6 +698,138 @@ fn disambiguate_duplicate_offer_labels(offers: &mut [ProviderAccountCopyOffer]) 
             offer.source_label = format!("{} ({suffix})", offer.source_label);
         }
     }
+}
+
+fn sort_copy_offers(offers: &mut [ProviderAccountCopyOffer]) {
+    disambiguate_duplicate_offer_labels(offers);
+    offers.sort_by(|a, b| {
+        (
+            &a.source_label,
+            &a.label,
+            &a.source_kernel_id,
+            &a.account_profile,
+        )
+            .cmp(&(
+                &b.source_label,
+                &b.label,
+                &b.source_kernel_id,
+                &b.account_profile,
+            ))
+    });
+}
+
+fn sort_unavailable_peers(unavailable_peers: &mut [ProviderAccountCopyUnavailablePeer]) {
+    for peer in unavailable_peers.iter_mut() {
+        peer.kernel_ids.sort();
+        peer.kernel_ids.dedup();
+    }
+    unavailable_peers.sort_by(|a, b| {
+        (&a.peer_label, &a.machine_id, &a.kernel_ids).cmp(&(
+            &b.peer_label,
+            &b.machine_id,
+            &b.kernel_ids,
+        ))
+    });
+}
+
+fn resolve_peer_machine_label(
+    peers: &[&crate::managed_context::owner_authority::AccountCopyPeer],
+    machine_alias: Option<&str>,
+    machine_id: &str,
+) -> String {
+    let labels: Vec<String> = peers
+        .iter()
+        .filter_map(|entry| non_empty_trimmed(entry.label.as_deref()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !labels.is_empty() {
+        return labels.join(", ");
+    }
+    non_empty_trimmed(machine_alias).unwrap_or_else(|| machine_id.to_string())
+}
+
+fn combined_unavailable_peers_message(peers: &[ProviderAccountCopyUnavailablePeer]) -> String {
+    if peers.len() == 1 {
+        return peers[0].message.clone();
+    }
+    let names: Vec<&str> = peers.iter().map(|peer| peer.peer_label.as_str()).collect();
+    if peers
+        .iter()
+        .all(|peer| peer.code == "provider_account_copy_unsupported")
+    {
+        format!(
+            "Peers {} run older Chariox releases and cannot offer account copies; update them and retry.",
+            names.join(", ")
+        )
+    } else {
+        format!(
+            "Could not check accounts on {}; reconnect them or check relay discovery and retry.",
+            names.join(", ")
+        )
+    }
+}
+
+fn finish_global_discovery_failure(
+    mut offers: Vec<ProviderAccountCopyOffer>,
+    remote_peers: &[&crate::managed_context::owner_authority::AccountCopyPeer],
+    stage: &'static str,
+    error: &DaemonError,
+) -> Result<ProviderAccountCopyOfferList, DaemonError> {
+    let mut by_machine: std::collections::BTreeMap<
+        String,
+        Vec<&crate::managed_context::owner_authority::AccountCopyPeer>,
+    > = std::collections::BTreeMap::new();
+    for entry in remote_peers {
+        by_machine
+            .entry(entry.target.machine_id.clone())
+            .or_default()
+            .push(*entry);
+    }
+    let mut unavailable_peers: Vec<ProviderAccountCopyUnavailablePeer> = by_machine
+        .into_iter()
+        .map(|(machine_id, entries)| {
+            let peer_label = resolve_peer_machine_label(&entries, None, &machine_id);
+            let kernel_ids: Vec<String> = entries
+                .iter()
+                .map(|entry| entry.target.kernel_id.clone())
+                .collect();
+            ProviderAccountCopyUnavailablePeer {
+                machine_id,
+                kernel_ids,
+                message: format!(
+                    "Could not check accounts on {peer_label}; reconnect {peer_label} or check relay discovery and retry."
+                ),
+                peer_label,
+                code: "provider_account_copy_unavailable".into(),
+            }
+        })
+        .collect();
+    sort_unavailable_peers(&mut unavailable_peers);
+    let peer_labels: Vec<&str> = unavailable_peers
+        .iter()
+        .map(|peer| peer.peer_label.as_str())
+        .collect();
+    crate::logging::warn_with_fields(
+        "daemon.provider_account_copy",
+        "relay peer discovery failed while listing account copy offers",
+        serde_json::json!({
+            "stage": stage,
+            "peers": peer_labels,
+            "error": error.to_string(),
+        }),
+    );
+    sort_copy_offers(&mut offers);
+    if offers.is_empty() {
+        return Err(failure_with_message(
+            "provider_account_copy_unavailable",
+            combined_unavailable_peers_message(&unavailable_peers),
+        ));
+    }
+    Ok(ProviderAccountCopyOfferList {
+        offers,
+        unavailable_peers,
+    })
 }
 
 pub(super) fn pull_source_failure(code: &str) -> DaemonError {

@@ -880,7 +880,10 @@ impl CommandRouter {
                 self.runtime_state
                     .list_provider_account_copy_offers(&command_caller_user_id(&command))
                     .await
-                    .map(|offers| LocalDaemonResponse::ProviderAccountCopyOffers { offers })
+                    .map(|list| LocalDaemonResponse::ProviderAccountCopyOffers {
+                        offers: list.offers,
+                        unavailable_peers: list.unavailable_peers,
+                    })
             }),
             LocalDaemonRequest::CopyProviderAccountToKernel(request) => {
                 boxed_handler(|| async move {
