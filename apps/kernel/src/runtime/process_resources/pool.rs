@@ -46,7 +46,8 @@ pub(super) struct Pool {
     /// where the host reports neither.
     gauge: Box<dyn Fn() -> Option<exhaustion::Gauge> + Send + Sync>,
     exhaustion: Mutex<exhaustion::Exhaustion>,
-    /// The unit whose `memory.high` the throttle lowered, to lift it again.
+    /// The unit whose `memory.high` the throttle lowered, to lift it again (a Linux cgroup).
+    #[cfg(target_os = "linux")]
     throttled: Mutex<Option<std::path::PathBuf>>,
     /// When the kernel's own memory protection was last compared to its need.
     protection_checked: Mutex<Option<Instant>>,
@@ -164,6 +165,7 @@ impl Pool {
             #[cfg(test)]
             gauge: Box::new(|| None),
             exhaustion: Mutex::default(),
+            #[cfg(target_os = "linux")]
             throttled: Mutex::new(None),
             gauge_logged: Mutex::new(None),
             handing_over: std::sync::atomic::AtomicBool::new(false),
@@ -759,7 +761,8 @@ impl Pool {
 
     fn carry_stop(&self, command: &str, action: &exhaustion::Action, found: &admission::Candidate) {
         let member = &found.member;
-        let notice = exhaustion::stopped_line(command, action);
+        let others = other_memory_consumers(action.pid);
+        let notice = exhaustion::stopped_line_with_others(command, action, &others);
         if found.root {
             // The workload itself ends with its typed outcome; the agent and
             // the pane hear the stop here.
@@ -1171,22 +1174,32 @@ impl Pool {
             Cause::Cap(cap) => (
                 cap,
                 format!(
-                    "chariox: stopped this command at its owner-set memory cap of {} MiB ({} MiB in use)\n",
+                    "chariox: stopped this command at its owner-set memory cap of {} MiB ({} MiB in use; set by the owner)\n",
                     cap / MIB,
                     owner_bytes / MIB
                 ),
             ),
             Cause::Stalled(_) => return,
-            Cause::Pressure => (
-                share,
-                format!(
-                    "chariox: stopped this command under memory pressure: {} MiB resident, {} MiB for its owner, fair share {} MiB of the {} MiB shared ceiling\n",
-                    command.resident / MIB,
-                    owner_bytes / MIB,
-                    share / MIB,
-                    self.ceiling / MIB
-                ),
-            ),
+            Cause::Pressure => {
+                let others = other_memory_consumers(command.pid);
+                let pool_used: u64 = units.values().copied().sum();
+                let other_used = pool_used.saturating_sub(command.resident);
+                let others_clause = if others.is_empty() {
+                    String::new()
+                } else {
+                    exhaustion::format_other_consumers(other_used, &others)
+                };
+                (
+                    share,
+                    format!(
+                        "chariox: stopped this command because the machine is short of memory: this process held {} MiB ({} MiB for its owner; fair share {} MiB of the kernel's {} MiB shared machine memory ceiling{others_clause})\n",
+                        command.resident / MIB,
+                        owner_bytes / MIB,
+                        share / MIB,
+                        self.ceiling / MIB
+                    ),
+                )
+            }
         };
         crate::logging::warn_with_fields(
             "process_resources.memory_stop",
@@ -1212,6 +1225,70 @@ impl Pool {
             stopped_at.insert(key, Instant::now());
         }
     }
+}
+
+/// Top other memory-using programs on the machine (excluding `exclude_pid`),
+/// aggregated by process name so small-machine stops show what else holds RAM.
+#[cfg(target_os = "linux")]
+fn other_memory_consumers(exclude_pid: u32) -> Vec<(String, u64)> {
+    const MIN_REPORT_BYTES: u64 = 64 * MIB;
+    const MAX_PROC_SCAN: usize = 4096;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return Vec::new();
+    }
+    let page_size = page_size as u64;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut by_name = BTreeMap::<String, u64>::new();
+    for entry in entries.take(MAX_PROC_SCAN).flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(statm) = std::fs::read_to_string(dir.join("statm")) else {
+            continue;
+        };
+        let Some(rss_pages) = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let rss_bytes = rss_pages.saturating_mul(page_size);
+        if rss_bytes == 0 {
+            continue;
+        }
+        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+            continue;
+        };
+        let name = comm.trim();
+        if name.is_empty() {
+            continue;
+        }
+        *by_name.entry(name.to_string()).or_default() += rss_bytes;
+    }
+    let mut consumers: Vec<(String, u64)> = by_name
+        .into_iter()
+        .filter(|(_, bytes)| *bytes >= MIN_REPORT_BYTES)
+        .collect();
+    consumers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    consumers.truncate(3);
+    consumers
+}
+
+#[cfg(not(target_os = "linux"))]
+fn other_memory_consumers(_exclude_pid: u32) -> Vec<(String, u64)> {
+    Vec::new()
 }
 
 /// What all agent work of the kernel may hold together: the machine (or the

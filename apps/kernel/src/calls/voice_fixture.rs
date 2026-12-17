@@ -75,6 +75,15 @@ impl ScriptedVoiceKit {
         self.tts.calls.lock().unwrap().clone()
     }
 
+    /// `frames` of caller speech, as fast as the loop reads them.
+    pub fn speech(&self, frames: usize) {
+        let caller = self.caller.lock().unwrap();
+        let caller = caller.as_ref().expect("the call's voice is open");
+        for _ in 0..frames {
+            let _ = caller.send(speech_frame());
+        }
+    }
+
     /// `frames` of caller silence, as fast as the loop reads them.
     pub fn silence(&self, frames: usize) {
         let caller = self.caller.lock().unwrap();

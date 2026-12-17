@@ -26,10 +26,6 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         provider: "dev-stub".into(),
         model: "workflow-test-idle".into(),
         account_id: None,
-        voice_engine: crate::calls::CallVoiceEngineMode::Auto,
-        duplex_provider: None,
-        voice: None,
-        require_matching_agent_provider: true,
     }
 }
 
@@ -1746,4 +1742,132 @@ fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_person
         })
     });
     assert_eq!(rig.open_calls()[0].call_id, ringing.call_id);
+}
+
+#[test]
+fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_and_redacts_response(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-locked-direct-answer");
+    let ringing = rig.ring("+15550199");
+
+    let phone_thumbprint = "phone-locked-call-agent-1156";
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let mut phone_screen = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_screen.public_key_thumbprint = Some(phone_thumbprint.into());
+
+    // Configure PIN and lock the device's own screen.
+    for cmd in [
+        crate::local::LockCommand::SetPin {
+            current_pin: None,
+            new_pin: crate::local::DevicePin::new("2580"),
+        },
+        crate::local::LockCommand::Lock,
+    ] {
+        rig.harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(cmd),
+                }),
+                phone_screen.clone(),
+            )
+            .expect("lock device");
+    }
+
+    // Confirm the lock is actively enforced for this phone screen caller.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock },
+    } = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Status),
+            }),
+            phone_screen.clone(),
+        )
+        .expect("lock status")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(lock.locked && lock.enforced_for_client);
+
+    // Custom instruction on direct Call.Answer(Agent) remains refused while locked.
+    let custom_err = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::Answer {
+                    call_id: ringing.call_id.clone(),
+                    handler: CallHandlerChoice::Agent {
+                        instruction: "Secret custom prompt".into(),
+                    },
+                },
+            }),
+            phone_screen.clone(),
+        )
+        .expect_err("custom instruction must be refused while locked");
+    match custom_err {
+        crate::error::DaemonError::MachineRequest { code, .. } => {
+            assert_eq!(code, "device_locked");
+        }
+        other => panic!("expected device_locked MachineRequest, got {other:?}"),
+    }
+
+    // Empty instruction succeeds through the router using the default incoming-call instruction,
+    // and the locked response redacts the agent instruction/audit and transcript lines.
+    let LocalDaemonResponse::Call { result: answered } = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::Answer {
+                    call_id: ringing.call_id.clone(),
+                    handler: CallHandlerChoice::Agent {
+                        instruction: String::new(),
+                    },
+                },
+            }),
+            phone_screen.clone(),
+        )
+        .expect("empty-instruction Call.Answer(Agent) must succeed over lock")
+    else {
+        panic!("expected LocalDaemonResponse::Call");
+    };
+    let CallResult::Call { call, lines, .. } = answered else {
+        panic!("expected CallResult::Call, got {answered:?}");
+    };
+    assert_eq!(call.call_id, ringing.call_id);
+    assert_eq!(call.state, CallState::Active);
+    assert!(lines.is_empty());
+    match &call.handler {
+        CallHandler::Agent { instruction, .. } => assert!(
+            instruction.is_empty(),
+            "locked Call.Answer response must redact agent instruction"
+        ),
+        other => panic!("expected CallHandler::Agent, got {other:?}"),
+    }
+
+    // Unlocking restores the real default screening instruction on Call.Status.
+    rig.harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock {
+                    pin: crate::local::DevicePin::new("2580"),
+                }),
+            }),
+            phone_screen,
+        )
+        .expect("unlock device");
+    let unlocked = rig.open_calls();
+    assert_eq!(unlocked.len(), 1);
+    match &unlocked[0].handler {
+        CallHandler::Agent { instruction, .. } => assert!(
+            !instruction.trim().is_empty(),
+            "unlocked call must carry the default incoming-call screening instruction"
+        ),
+        other => panic!("expected CallHandler::Agent after unlock, got {other:?}"),
+    }
 }

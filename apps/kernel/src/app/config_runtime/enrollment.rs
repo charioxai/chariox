@@ -71,6 +71,10 @@ impl DaemonApp {
         // workflows of the enrolled owner.
         self.durable_state
             .enroll_app_owner(DEFAULT_LOCAL_USER_ID, owner)?;
+        // Notification sources, subscriptions, watchers and remote-install metadata
+        // follow their Rooms and Apps to the enrolled owner.
+        self.durable_state
+            .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         // A view the owner took away from an agent stays taken away after enrollment.
         self.durable_state
             .enroll_owner_view_owner(DEFAULT_LOCAL_USER_ID, owner)?;
@@ -413,10 +417,9 @@ mod tests {
             "project_archive_ended_sessions",
             "retired_sessions",
         ];
-        // Kept under the identity a Room made before enrollment keeps for its owner
-        // (`local`): the enrolled owner reaches them as that Room's owner
-        // (`acts_for_room_owner`, `room_member_user_id_in`), so they are not re-owned.
-        const KEPT_FOR_ROOM: &[&str] = &[
+        // Adopted by `enroll_notification_owner`: sources, subscriptions, watchers,
+        // grants and remote-install metadata follow their Rooms and Apps.
+        const NOTIFICATION_ADOPTED: &[&str] = &[
             "notification_watchers",
             "workflow_notification_exit_sources",
             "workflow_notification_generations",
@@ -435,7 +438,7 @@ mod tests {
         let classified = ADOPTED
             .iter()
             .chain(KERNEL_KEYED)
-            .chain(KEPT_FOR_ROOM)
+            .chain(NOTIFICATION_ADOPTED)
             .chain(OWNER_VIEW_ADOPTED)
             .chain(APP_ADOPTED)
             .chain(NOT_ADOPTED)
@@ -451,5 +454,278 @@ mod tests {
             Vec::<&String>::new(),
             "drop classifications for tables that no longer exist"
         );
+    }
+
+    #[test]
+    fn cloud_enrollment_adopts_notification_sources_subscriptions_watchers_and_metadata() {
+        use crate::durable_state::workflow_notifications::{
+            watcher::{WatcherOperation, WatcherRecord},
+            NotificationOperation, SourceAdmission,
+        };
+        use crate::local::{
+            NotificationSourceKind, WatcherCoalesce, WatcherEventDeclaration, WatcherHealth,
+            WatcherManifest, WatcherMode, WatcherScript, WatcherState, WorkflowNotificationSource,
+            WorkflowNotificationSourceSummary, WorkflowNotificationSubscription,
+            WorkflowNotificationTargetKind,
+        };
+
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("enrollment-notifications");
+        let path = root.path().join("kernel/state.db");
+        let store = crate::durable_state::DurableKernelStateStore::open(path.clone()).unwrap();
+
+        let make_watcher = |watcher_id: &str, owner: &str| WatcherRecord {
+            watcher_id: watcher_id.into(),
+            owner_id: owner.into(),
+            source_id: format!("watcher_{watcher_id}"),
+            kernel_id: "kernel-1".into(),
+            session_id: "room-1".into(),
+            creator_agent_id: None,
+            owner_activation: false,
+            manifest: WatcherManifest {
+                name: format!("watch-{watcher_id}"),
+                sentence: "Watches status".into(),
+                mode: WatcherMode::Poll { every_s: 60 },
+                command: vec!["true".into()],
+                events: vec![WatcherEventDeclaration {
+                    name: "changed".into(),
+                    keyed: false,
+                }],
+                coalesce: WatcherCoalesce::Every,
+                debounce_s: 0,
+            },
+            script: WatcherScript {
+                file_name: "watch.sh".into(),
+                text: "#!/bin/sh\n".into(),
+            },
+            state: WatcherState::Draft,
+            health: WatcherHealth::Ok,
+            revision: 1,
+            dry_run: None,
+            cursor: None,
+            reading: None,
+            last_check_ms: None,
+            last_ok_ms: None,
+            active_since_ms: None,
+            last_fired_ms: None,
+            fired_count: 0,
+            fired_window: Vec::new(),
+            held: Vec::new(),
+            held_release_ms: None,
+            last_failure_output: None,
+            created_ms: 1,
+        };
+
+        store
+            .watcher_write(WatcherOperation::Create(Box::new(make_watcher(
+                "w-local",
+                DEFAULT_LOCAL_USER_ID,
+            ))))
+            .unwrap();
+        store
+            .watcher_write(WatcherOperation::Create(Box::new(make_watcher(
+                "w-foreign",
+                "other-person",
+            ))))
+            .unwrap();
+
+        let local_sub = WorkflowNotificationSubscription {
+            subscription_id: "sub-local".into(),
+            source_id: "watcher_w-local".into(),
+            owner_user_id: DEFAULT_LOCAL_USER_ID.into(),
+            created_by_user_id: DEFAULT_LOCAL_USER_ID.into(),
+            target_kernel_id: "kernel-1".into(),
+            target_kind: WorkflowNotificationTargetKind::Agent,
+            session_id: "room-1".into(),
+            workflow_id: String::new(),
+            publication_id: "trig-1".into(),
+            endpoint_id: "agent-1".into(),
+            queue_id: "agent-1".into(),
+            source_available: true,
+            source_kernel_id: "kernel-1".into(),
+            agent_id: Some("agent-1".into()),
+            trigger_id: Some("trig-1".into()),
+        };
+        let collab_sub = WorkflowNotificationSubscription {
+            subscription_id: "sub-collab".into(),
+            created_by_user_id: "collaborator".into(),
+            publication_id: "trig-2".into(),
+            trigger_id: Some("trig-2".into()),
+            ..local_sub.clone()
+        };
+        store
+            .notify(NotificationOperation::RemoteAttach {
+                subscription: local_sub.clone(),
+            })
+            .unwrap();
+        store
+            .notify(NotificationOperation::RemoteAttach {
+                subscription: collab_sub.clone(),
+            })
+            .unwrap();
+
+        // Also seed a deterministic KernelPresence source + cached peer sources + remote install / grants / generations / fence.
+        let presence = WorkflowNotificationSource {
+            kind: NotificationSourceKind::KernelPresence,
+            source_id: "kernel_presence_local_stable".into(),
+            owner_user_id: DEFAULT_LOCAL_USER_ID.into(),
+            kernel_id: "kernel-1".into(),
+            session_id: "kernel_presence".into(),
+            workflow_id: "kernel_presence".into(),
+            exit_node_id: "event".into(),
+            enabled: true,
+            available: true,
+            name: "kernel_presence".into(),
+            exit_ordinal: 0,
+            display_name: "Kernel presence".into(),
+            options: Vec::new(),
+        };
+        store
+            .notify(NotificationOperation::Register(SourceAdmission {
+                source: presence.clone(),
+                workflow_json: String::new(),
+            }))
+            .unwrap();
+        store
+            .notify(NotificationOperation::Cache {
+                owner: DEFAULT_LOCAL_USER_ID.into(),
+                kernel: "peer-kernel".into(),
+                sources: vec![WorkflowNotificationSourceSummary {
+                    kind: NotificationSourceKind::WorkflowExit,
+                    source_id: "peer-src".into(),
+                    kernel_id: "peer-kernel".into(),
+                    session_id: "peer-room".into(),
+                    workflow_id: "peer-wf".into(),
+                    exit_node_id: "exit-1".into(),
+                    exit_ordinal: 1,
+                    name: "peer".into(),
+                    display_name: "peer".into(),
+                    available: true,
+                    options: Vec::new(),
+                }],
+            })
+            .unwrap();
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "INSERT INTO workflow_notification_grants VALUES (?1,'sub-local','grant-1')",
+                [DEFAULT_LOCAL_USER_ID],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO workflow_notification_generations VALUES (?1,'sub-local',3)",
+                [DEFAULT_LOCAL_USER_ID],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO workflow_notification_source_fence VALUES (?1,'sub-local',2)",
+                [DEFAULT_LOCAL_USER_ID],
+            )
+            .unwrap();
+            let sub_json = serde_json::to_string(&local_sub).unwrap();
+            db.execute(
+                "INSERT INTO workflow_notification_remote_installs(owner_id,subscription_id,source_kernel_id,state,prior_json,desired_json,next_attempt_at_ms,attempts,generation,dirty,established)
+                 VALUES (?1,'sub-local','peer-kernel','reconcile',?2,?2,0,0,1,0,1)",
+                rusqlite::params![DEFAULT_LOCAL_USER_ID, sub_json],
+            )
+            .unwrap();
+        }
+
+        // Run in the exact order `enroll_existing_local_state` uses: `enroll_app_owner` first,
+        // then `enroll_notification_owner`, then an idempotent second pass.
+        store
+            .enroll_app_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .unwrap();
+        store
+            .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .unwrap();
+        store
+            .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .unwrap();
+
+        let (local_sources, local_subs, _) = store
+            .notification_inventory(DEFAULT_LOCAL_USER_ID)
+            .unwrap();
+        assert!(local_sources.is_empty(), "{local_sources:?}");
+        assert!(local_subs.is_empty(), "{local_subs:?}");
+
+        let (sources, subs, _) = store.notification_inventory("enrolled-person").unwrap();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        assert!(sources
+            .iter()
+            .all(|s| s.owner_user_id == "enrolled-person"));
+        assert!(sources.iter().any(|s| s.source_id == "watcher_w-local"));
+        assert!(sources
+            .iter()
+            .any(|s| s.source_id == "kernel_presence_local_stable"));
+
+        let adopted_local = subs.iter().find(|s| s.subscription_id == "sub-local").unwrap();
+        assert_eq!(adopted_local.owner_user_id, "enrolled-person");
+        assert_eq!(adopted_local.created_by_user_id, "enrolled-person");
+        let adopted_collab = subs
+            .iter()
+            .find(|s| s.subscription_id == "sub-collab")
+            .unwrap();
+        assert_eq!(adopted_collab.owner_user_id, "enrolled-person");
+        assert_eq!(
+            adopted_collab.created_by_user_id, "collaborator",
+            "collaborator identity must stay unchanged on enrollment"
+        );
+
+        assert!(store.watchers(Some(DEFAULT_LOCAL_USER_ID)).unwrap().is_empty());
+        let enrolled_watchers = store.watchers(Some("enrolled-person")).unwrap();
+        assert_eq!(enrolled_watchers.len(), 1);
+        assert_eq!(enrolled_watchers[0].watcher_id, "w-local");
+        assert_eq!(enrolled_watchers[0].owner_id, "enrolled-person");
+
+        let foreign_watchers = store.watchers(Some("other-person")).unwrap();
+        assert_eq!(foreign_watchers.len(), 1);
+        assert_eq!(foreign_watchers[0].watcher_id, "w-foreign");
+
+        assert_eq!(
+            store
+                .notification_cached_sources("enrolled-person")
+                .unwrap()
+                .len(),
+            1
+        );
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let grant_owner: String = db
+            .query_row(
+                "SELECT owner_id FROM workflow_notification_grants WHERE subscription_id='sub-local'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grant_owner, "enrolled-person");
+        let gen_owner: String = db
+            .query_row(
+                "SELECT owner_id FROM workflow_notification_generations WHERE subscription_id='sub-local'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gen_owner, "enrolled-person");
+        let fence_owner: String = db
+            .query_row(
+                "SELECT owner_id FROM workflow_notification_source_fence WHERE subscription_id='sub-local'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fence_owner, "enrolled-person");
+        let (ri_owner, ri_prior, ri_desired): (String, String, String) = db
+            .query_row(
+                "SELECT owner_id, prior_json, desired_json FROM workflow_notification_remote_installs WHERE subscription_id='sub-local'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ri_owner, "enrolled-person");
+        let ri_prior: WorkflowNotificationSubscription = serde_json::from_str(&ri_prior).unwrap();
+        let ri_desired: WorkflowNotificationSubscription =
+            serde_json::from_str(&ri_desired).unwrap();
+        assert_eq!(ri_prior.owner_user_id, "enrolled-person");
+        assert_eq!(ri_desired.owner_user_id, "enrolled-person");
     }
 }

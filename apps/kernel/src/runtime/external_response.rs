@@ -235,8 +235,10 @@ response_policies! {
         // The Messages handler verifies the live owner before returning SMS data.
         // Keep normal credential redaction on the CLI response.
         Messages,
+        Assistants,
         ControlPlane,
         MachineAcquisition,
+        Store,
         EventSubscription,
         NotificationSources,
         EventsListed,

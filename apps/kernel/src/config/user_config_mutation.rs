@@ -126,6 +126,30 @@ impl CharioxUserConfig {
                 candidate.validate()?;
                 self.secret_link = candidate;
             }
+            "store.url" => {
+                let mut candidate = self.store.clone();
+                candidate.url = Some(value.trim().trim_end_matches('/').to_owned());
+                candidate.validate()?;
+                self.store = candidate;
+            }
+            "store.publisher_id" => {
+                let mut candidate = self.store.clone();
+                candidate.publisher_id = normalized_optional(Some(value));
+                candidate.validate()?;
+                self.store = candidate;
+            }
+            "store.key_id" => {
+                let mut candidate = self.store.clone();
+                candidate.key_id = normalized_optional(Some(value));
+                candidate.validate()?;
+                self.store = candidate;
+            }
+            "store.public_key_base64" => {
+                let mut candidate = self.store.clone();
+                candidate.public_key_base64 = normalized_optional(Some(value));
+                candidate.validate()?;
+                self.store = candidate;
+            }
             "relay.accept_remote_leases" => {
                 self.relay.accept_remote_leases =
                     Some(parse_config_bool("relay.accept_remote_leases", &value)?)
@@ -578,6 +602,10 @@ impl CharioxUserConfig {
             }
             "relay.url" => self.relay.url = None,
             "secret_link.page_url" => self.secret_link.page_url = None,
+            "store.url" => self.store.url = None,
+            "store.publisher_id" => self.store.publisher_id = None,
+            "store.key_id" => self.store.key_id = None,
+            "store.public_key_base64" => self.store.public_key_base64 = None,
             "relay.accept_remote_leases" => self.relay.accept_remote_leases = None,
             "agents.offload_without_asking" => self.agents.offload_without_asking = None,
             "agents.offload_daily_cap_micros" => self.agents.offload_daily_cap_micros = None,

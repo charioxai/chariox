@@ -168,6 +168,15 @@ impl PendingInteraction {
             Some("it unlocks the Vault")
         } else if super::vault_use::is_vault_payment_decision(interaction.id()) {
             Some("it approves a payment")
+        } else if interaction.app_confirmation().is_some() {
+            // A person-confirmed App action runs on the person's Confirm alone (row 1177), as on
+            // the Room-command path (`decision_holder::UserOnly::AppConfirmation`).
+            Some("it confirms an App action")
+        } else if interaction.kernel_operation_id().is_some_and(|id| {
+            id.starts_with(crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_OPERATION)
+        }) {
+            // A remote assistant's App action waits on the person here (row 1182).
+            Some("it decides an assistant's App action")
         } else if interaction
             .choices()
             .iter()
@@ -178,8 +187,6 @@ impl PendingInteraction {
                 .is_some_and(|prompt| prompt.kind != crate::local::PasskeyPromptKind::AppInstall)
         {
             Some("it needs the passkey")
-        } else if super::agent_deadline_status::is_deadline_status(interaction.id()) {
-            Some("it changes the agent’s time limit")
         } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
             && !super::provider_stall::is_provider_stall_decision(interaction)
         {

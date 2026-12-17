@@ -41,6 +41,7 @@ impl Followed {
 pub(crate) struct Tell(mpsc::Sender<()>);
 
 impl Tell {
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) fn from_sender(sender: mpsc::Sender<()>) -> Self {
         Self(sender)
     }

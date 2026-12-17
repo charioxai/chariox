@@ -379,3 +379,62 @@ test('row 634: spoofed plain Error cannot impersonate ResizeRefusal through host
  assert(!reply.error.message.includes('private-canary'),reply.error.message);
  assert.match(reply.error.message,/MD-2: host browser operation failed/);
 });
+
+test('row 1218: headless resize recovers cleanly after OS clamps narrow or tall window bounds',async()=>{
+ const tab={tab_id:'t',target_id:'T',document_id:'doc'};
+ const bounds={width:1280,height:887,windowState:'normal'};
+ let page={width:1280,height:800};
+ const layouts=[];
+ const host={
+  generation:1,tabs:new Map([['t',tab]]),displays:new Map(),pageSize:()=>page,
+  browser:{resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p)=>{
+   if(m==='Browser.setWindowBounds'){
+    // Simulate macOS Cocoa NSWindow min width (500px) and display height clamp (945px)
+    bounds.width=Math.max(500,p.bounds.width);
+    bounds.height=Math.min(945,Math.max(200,p.bounds.height));
+   }
+   return {windowId:7,bounds:{...bounds}};
+  }}})},
+  chromium:{desktop:null},closeCompositors:async()=>{},
+  setLayout:async(_t,_o,size)=>{page={...size};layouts.push(size);},
+  stateSignal:{notify(){}},rebindWindows:async()=>{},
+ };
+ // Narrow pane (e.g. 350px) gets clamped to 500px by OS; subsequent enlarge to 1200x800 must NOT fail with geometry_unavailable.
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:350,height:600}),{width:350,height:600});
+ assert.equal(bounds.width,500);
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1200,height:800}),{width:1200,height:800});
+ assert.equal(bounds.width,1200);
+ assert.equal(bounds.height,887);
+ // Tall pane clamped by display height must also allow subsequent resizes cleanly.
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1400,height:960}),{width:1400,height:960});
+ assert.equal(bounds.height,945);
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1280,height:720}),{width:1280,height:720});
+ assert.deepEqual(layouts,[{width:350,height:600},{width:1200,height:800},{width:1400,height:960},{width:1280,height:720}]);
+});
+
+test('row 1218: resize closes region screencasts and screencastFor replaces stale-dimension screencasts',async()=>{
+ const {host,tab,calls}=fixture();
+ host.chromium.desktop={binding:()=>null};
+ host.closeRegionScreencasts=async()=>calls.push('close_region_screencasts');
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ assert(calls.includes('close_region_screencasts'),'resize must close active region screencasts alongside compositors');
+
+ // Also verify screencastFor itself never reuses a RegionScreencast with stale page dimensions even if users > 0.
+ let closedOld=0;
+ const oldSource={width:800,height:600,valid:()=>true,close:async()=>{closedOld++;}};
+ const host2=Object.create(KernelBrowserHost.prototype);
+ Object.assign(host2,{
+  generation:1,protection:{unknown:false,values:[],targets:[]},
+  layouts:new Map([['t',{width:1200,height:800,subscriptionId:'resize'}]]),
+  regionScreencasts:new Map([['t',{source:oldSource,document:'doc',scale:1,users:1,ready:Promise.resolve(oldSource)}]]),
+  regionScreencastClosing:new Map(),
+  browser:{resolvePageTarget:async()=>({connection:{subscribe:()=>()=>{},send:async()=>({})},sessionId:'s'})},
+  timing:()=>{},
+ });
+ const shared=await host2.screencastFor({tab_id:'t',target_id:'T',document_id:'doc'},1);
+ await shared.ready;
+ assert.equal(shared.source.width,1200);
+ assert.equal(shared.source.height,800);
+ assert.equal(closedOld,1,'stale-dimension RegionScreencast must be closed and replaced');
+ await shared.release();
+});

@@ -527,6 +527,8 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
         .answer_by_agent(
             &call_id,
             AgentBinding {
+                owner_id: "owner-1".into(),
+                live_voice: Default::default(),
                 session_id: "room".into(),
                 agent_id: "agent".into(),
                 instruction: "Take a message".into(),
@@ -1531,5 +1533,125 @@ mod device {
         .await
         .unwrap();
         assert!(after_refused.is_empty(), "{after_refused:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_feed_scrubs_inbox_and_messages_and_pushes_notification_counts_only() {
+        let kernel = Kernel::new();
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_owned();
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal-r1156")
+            .await;
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone-r1156".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(owner.clone()),
+                public_key_thumbprint: Some("phone-r1156-feed".into()),
+            }));
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint("phone-r1156-feed");
+
+        // Configure PIN and lock.
+        for req in [
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("2580"),
+                }),
+            }),
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+            }),
+        ] {
+            kernel
+                .router
+                .dispatch(
+                    KernelCommand::from_local_request_with_caller(
+                        "setup-lock",
+                        KernelCommandSource::LocalCli,
+                        terminal.clone(),
+                        None,
+                        None,
+                        &req,
+                    ),
+                    req,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Add a private inbox notice with secret content.
+        kernel
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .replace_person_notice(crate::durable_state::StoredNotice {
+                card_id: "feed-secret-card".into(),
+                owner_user_id: owner.clone(),
+                session_id: String::new(),
+                agent_id: "device:battery".into(),
+                title: "PRIVATE_LOCK_SECRET_TITLE".into(),
+                body: Some("PRIVATE_LOCK_SECRET_BODY".into()),
+                link: None,
+                priority: crate::local::PersonInboxPriority::High,
+                created_at_ms: crate::session::unix_epoch_ms(),
+                read: false,
+                folded: 0,
+            })
+            .unwrap();
+
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![
+                area("lock", None),
+                watch("person_inbox", None),
+                watch("calls", None),
+                watch("messages", None),
+                watch("vault_entries", None),
+            ],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        let refused_names: Vec<_> = refused
+            .iter()
+            .map(|r| (r.resource.as_str(), r.code.as_str()))
+            .collect();
+        assert_eq!(refused_names, [("vault_entries", "device_locked")]);
+
+        // Collect initial snapshots for lock, person_inbox, calls, messages: none may contain
+        // private notice title or body!
+        let mut saw_lock = false;
+        let mut saw_inbox = false;
+        for _ in 0..4 {
+            let (_revision, body) = next_change(&mut phone_events).await;
+            let raw = serde_json::to_string(&body).unwrap();
+            assert!(
+                !raw.contains("PRIVATE_LOCK_SECRET_TITLE")
+                    && !raw.contains("PRIVATE_LOCK_SECRET_BODY"),
+                "locked feed leaked private notice: {raw}"
+            );
+            let data = &body["snapshot"]["data"];
+            if data["result"]["op"] == "lock" {
+                saw_lock = true;
+                assert_eq!(data["result"]["lock"]["locked"], true);
+                assert!(data["result"]["lock"]["notifications"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()));
+            } else if data.get("cards").is_some() {
+                saw_inbox = true;
+                assert_eq!(data["cards"], serde_json::json!([]));
+            }
+        }
+        assert!(saw_lock && saw_inbox);
     }
 }

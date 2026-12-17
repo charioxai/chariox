@@ -234,6 +234,7 @@ export class KernelBrowserHost {
       targets_before: before.targets.length, targets_after: policy.targets.length, targets_changed: changed(before.targets, policy.targets), unknown_before: Number(before.unknown === true), unknown_after: Number(policy.unknown === true) });
     // R1-S3/S4: a region screencast fences before the new policy (a Vault fill registers its target here first) takes effect.
     for (const entry of this.regionScreencasts?.values() ?? []) entry.source.fence('policy', true);
+    for (const source of this.directVideoRegions ?? []) source.fence('policy', true);
     this.protection = policy;
     this.stateSignal.notify();
     await this.desktopDisplay.retireSource();
@@ -724,6 +725,22 @@ export class KernelBrowserHost {
     this.displayTeardowns.add(closing);
     if(!detachOnly)await closing;
   }
+  async closeRegionScreencasts(tabId) {
+    if (!this.regionScreencasts?.size) return;
+    this.regionScreencastClosing ??= new Map();
+    const pending = [];
+    for (const [id, entry] of [...this.regionScreencasts]) {
+      if (tabId !== undefined && id !== tabId) continue;
+      this.regionScreencasts.delete(id);
+      const prev = this.regionScreencastClosing.get(id) ?? Promise.resolve();
+      const closing = prev.then(() => entry.source.close().catch(() => {})).finally(() => {
+        if (this.regionScreencastClosing.get(id) === closing) this.regionScreencastClosing.delete(id);
+      });
+      this.regionScreencastClosing.set(id, closing);
+      pending.push(closing);
+    }
+    if (pending.length) await Promise.all(pending);
+  }
   // MP-08/MP-10: one fixed-label diagnostic per change of native refusal scope.
   nativeScope(reason){if(this.nativeScopeReason!==reason){this.nativeScopeReason=reason;if(reason)this.timing('native_unavailable_scope '+reason,timestamp());}}
   // R1: a region of a browser without its own display is a crop of its Tab's raw region screencast (orch14 decision 11-22 under
@@ -734,10 +751,13 @@ export class KernelBrowserHost {
     this.regionScreencastClosing??=new Map();
     const takeOrRetire=()=>{
       const current=this.regionScreencasts.get(tab.tab_id);
-      if(!current||(current.document===tab.document_id&&current.scale===scale&&current.source.valid()))return current??null;
-      // Only a live same-document screencast with active users refuses a conflicting scale; a prior document or
-      // already-fenced source can no longer emit frames, so replace it cleanly instead of stalling the new document.
-      if(current.users&&current.document===tab.document_id&&current.source.valid())throw new UserDomainRefusal('stale_reference','region_retired');
+      if(!current)return null;
+      const size=this.pageSize(tab.tab_id);
+      const samePageSize=current.source?.width===size.width*current.scale&&current.source?.height===size.height*current.scale;
+      if(current.document===tab.document_id&&current.scale===scale&&samePageSize&&current.source.valid())return current;
+      // Only a live same-document, same-size screencast with active users refuses a conflicting scale; a prior document,
+      // resized viewport, or already-fenced source can no longer serve the new geometry, so replace it cleanly.
+      if(current.users&&current.document===tab.document_id&&samePageSize&&current.source.valid())throw new UserDomainRefusal('stale_reference','region_retired');
       this.regionScreencasts.delete(tab.tab_id);
       const prev=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
       const closing=prev.then(()=>current.source.close().catch(()=>{})).finally(()=>{if(this.regionScreencastClosing.get(tab.tab_id)===closing)this.regionScreencastClosing.delete(tab.tab_id);});
@@ -779,8 +799,10 @@ export class KernelBrowserHost {
     if(refusals&&performance.now()<entry.retryAt)return null;
     // MP-08/MP-10: a CDP fallback after a refused native start retries native
     // with backoff (nativeRetryDelayMs) for the same document.
+    const pageSize=this.pageSize(tab.tab_id),expectedW=pageSize.width*stream.device_scale_factor,expectedH=pageSize.height*stream.device_scale_factor;
     const retry=this.nativeRetryAt?.get(tab.tab_id),retryNative=entry&&!(entry.source instanceof LinuxCapture)&&retry?.document===tab.document_id&&performance.now()>=retry.at;
-    if(entry&&(entry.document!==tab.document_id||entry.source?.closed||retryNative)){await this.closeCompositors(tab.tab_id);entry=null;}
+    const sizeChanged=entry&&entry.source instanceof CompositorSource&&(entry.source.width!==expectedW||entry.source.height!==expectedH);
+    if(entry&&(entry.document!==tab.document_id||entry.source?.closed||retryNative||sizeChanged)){await this.closeCompositors(tab.tab_id);entry=null;}
     if(!entry){
       const {connection,sessionId}=await this.browser.resolvePageTarget(tab.target_id);
       const policy=this.protection,generation=this.generation;
@@ -812,8 +834,9 @@ export class KernelBrowserHost {
         // retires on that resize, so no live band may be left to notice it: rebind from the owner's inventory.
         finally{this.chromeWindows.resolve().catch(()=>{});}
       }});
-      source??=new CompositorSource({connection,sessionId,tab,scale:stream.device_scale_factor,policy,timing:this.timing,width:this.pageSize(tab.tab_id).width*stream.device_scale_factor,height:this.pageSize(tab.tab_id).height*stream.device_scale_factor,format:'jpeg',acquire:()=>this.sampleLane(tab).run('input',()=>this.browser.inputCapture.hold(connection,sessionId)),
-        screenshot:clip=>this.displayScreenshot(tab,clip),protect:()=>this.displayScreenshot(tab),allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
+      const unprotectedRaw=!policy.unknown&&!policy.values.length&&!policy.targets.length&&!this.browser?.fillTargets?.size;
+      source??=new CompositorSource({connection,sessionId,tab,scale:stream.device_scale_factor,policy,timing:this.timing,width:expectedW,height:expectedH,format:'jpeg',unprotectedRaw,acquire:()=>this.sampleLane(tab).run('input',()=>this.browser.inputCapture.hold(connection,sessionId)),
+        screenshot:clip=>this.displayScreenshot(tab,clip),protect:unprotectedRaw?null:()=>this.displayScreenshot(tab),allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&!this.browser?.fillTargets?.size&&this.generation===generation});
       // A credit still in flight for a removed display starts no compositor: nothing would stop it.
       if(this.displays.get(stream.subscription_id)!==stream){if(source instanceof LinuxCapture)await source.close();return null;}
       const created={source,document:tab.document_id,policy};
@@ -1896,7 +1919,7 @@ export class KernelBrowserHost {
       const scale = this.viewport().device_scale_factor;
       this.scales.set(tab.tab_id, scale);
       const id = `host-display-${randomUUID()}`;
-      const codec=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER&&command.codecs.includes('avc1.420033')?'avc1.420033':command.codecs.find(c=>['vp8','vp09.00.50.08','vp09.00.40.08','vp09.00.10.08','avc1.420033'].includes(c))??'png';
+      const codec=command.codecs.includes('avc1.420033')?'avc1.420033':command.codecs.find(c=>['vp8','vp09.00.50.08','vp09.00.40.08','vp09.00.10.08','avc1.420033'].includes(c))??'png';
       const {DisplayStream} = await import('./kernel-browser-display.mjs');
       const {BrowserEncoder} = await import('./kernel-browser-webcodecs.mjs');
       // Row 332: the Tab's whole-page video sizes its rate by its picture (areaBitrate).

@@ -68,6 +68,8 @@ struct LoopbackState {
     active: BTreeMap<String, BridgeHandle>,
     started_calls: Vec<String>,
     stopped_calls: Vec<String>,
+    #[cfg(test)]
+    handoffs: Vec<CallAudioUse>,
     rx_pcm: BTreeMap<String, Vec<u8>>,
     tx_pcm: BTreeMap<String, Vec<u8>>,
     routes: BTreeMap<String, (bool, bool)>,
@@ -131,6 +133,11 @@ impl LoopbackCallBridge {
             .start_delay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    #[cfg(test)]
+    pub(super) fn handoffs(&self) -> Vec<CallAudioUse> {
+        self.lock().handoffs.clone()
     }
 
     pub fn stopped_history(&self) -> Vec<String> {
@@ -242,6 +249,8 @@ impl CallAudioBridge for LoopbackCallBridge {
             )
         })?;
         handle.audio_use = CallAudioUse::Person;
+        #[cfg(test)]
+        state.handoffs.push(CallAudioUse::Person);
         Ok(())
     }
 
@@ -255,6 +264,8 @@ impl CallAudioBridge for LoopbackCallBridge {
             )
         })?;
         handle.audio_use = CallAudioUse::KernelVoice;
+        #[cfg(test)]
+        state.handoffs.push(CallAudioUse::KernelVoice);
         Ok(())
     }
 

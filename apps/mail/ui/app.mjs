@@ -16,6 +16,8 @@ import {
   applyFlagPatchToSelection,
   createRemoteImagePolicy,
   describeAccountError,
+  formatCount,
+  pluralize,
   resolveKeyboardShortcut,
 } from './components/utils.mjs';
 
@@ -106,6 +108,7 @@ const state = {
   // Remote images the kernel loaded on the person's request, by address (chariox.images.load).
   loadedImages: new Map(),
   lastUndoToken: null,
+  hostThemeTokens: null,
 };
 
 function persistLocalPrefs() {
@@ -118,8 +121,11 @@ function persistLocalPrefs() {
 function applyDocumentTokens() {
   const root = document.documentElement;
   const theme = state.preferences.theme || 'system';
+  const hostBase = root.dataset.charioxTheme;
   if (theme === 'light' || theme === 'dark') {
     root.dataset.theme = theme;
+  } else if (hostBase === 'light' || hostBase === 'dark') {
+    root.dataset.theme = hostBase;
   } else {
     delete root.dataset.theme;
   }
@@ -137,7 +143,11 @@ function applyDocumentTokens() {
 
 function setStatus(text) {
   const pill = el('status-pill');
-  if (pill) pill.textContent = text;
+  if (!pill) return;
+  const trimmed = String(text || '').trim();
+  const idle = !trimmed || trimmed.toLowerCase() === 'ready';
+  pill.textContent = idle ? '' : trimmed;
+  pill.classList.toggle('hidden', idle);
 }
 
 let toastTimer = null;
@@ -223,7 +233,8 @@ function updateHealthBanner() {
     ['paused_rebind', 'partial_failure', 'uncertain'].includes(o.status),
   );
   if (needsOutbox.length > 0) {
-    showGlobalBanner(`${needsOutbox.length} Outbox message(s) require your review before delivery.`, {
+    const verb = pluralize(needsOutbox.length, 'requires', 'require');
+    showGlobalBanner(`${formatCount(needsOutbox.length, 'Outbox message')} ${verb} your review before delivery.`, {
       tone: 'warn',
       actionLabel: 'Open Outbox',
       onAction: () => composer.openOutbox(state.outboxPending),
@@ -283,13 +294,13 @@ function promptMoveMessages(messageIds) {
   }
   wrap.append(sel);
   openActionModal({
-    title: `Move ${messageIds.length} message(s)`,
+    title: `Move ${formatCount(messageIds.length, 'message')}`,
     bodyEl: wrap,
     confirmLabel: 'Move',
     onConfirm: async () => {
       const res = await callBackend('mail_move', { messageIds, targetFolder: sel.value });
       state.selectedIds.clear();
-      showToast(`Moved ${res.moved ?? messageIds.length} message(s) to ${sel.value}`, { undoToken: res.undoToken });
+      showToast(`Moved ${formatCount(res.moved ?? messageIds.length, 'message')} to ${sel.value}`, { undoToken: res.undoToken });
       await refreshAll();
     },
   });
@@ -318,7 +329,7 @@ function promptLabelMessages(messageIds) {
   wrap.append(addField, rmField);
 
   openActionModal({
-    title: `Label ${messageIds.length} message(s)`,
+    title: `Label ${formatCount(messageIds.length, 'message')}`,
     bodyEl: wrap,
     confirmLabel: 'Apply labels',
     onConfirm: async () => {
@@ -326,7 +337,7 @@ function promptLabelMessages(messageIds) {
       const remove = rmInp.value.split(',').map((s) => s.trim()).filter(Boolean);
       if (add.length === 0 && remove.length === 0) return;
       const res = await callBackend('mail_label', { messageIds, add, remove });
-      showToast(`Updated labels on ${res.updated ?? messageIds.length} message(s)`, { undoToken: res.undoToken });
+      showToast(`Updated labels on ${formatCount(res.updated ?? messageIds.length, 'message')}`, { undoToken: res.undoToken });
       await refreshAll();
     },
   });
@@ -335,7 +346,7 @@ function promptLabelMessages(messageIds) {
 function promptPermanentDelete(messageIds) {
   const p = document.createElement('p');
   p.style.margin = '0';
-  p.textContent = `Permanently expunge ${messageIds.length} message(s)? This cannot be undone.`;
+  p.textContent = `Permanently expunge ${formatCount(messageIds.length, 'message')}? This cannot be undone.`;
   openActionModal({
     title: 'Permanent Delete',
     bodyEl: p,
@@ -347,7 +358,7 @@ function promptPermanentDelete(messageIds) {
       if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
         clearReaderSelection();
       }
-      showToast(`Permanently deleted ${messageIds.length} message(s)`);
+      showToast(`Permanently deleted ${formatCount(messageIds.length, 'message')}`);
       await refreshAll();
     },
   });
@@ -402,10 +413,6 @@ const messageList = createMessageListView({
   filterAfterEl: el('filter-after'),
   filterBeforeEl: el('filter-before'),
   quickFilterBarEl: el('quick-filter-bar'),
-  sortSelectEl: el('sort-select'),
-  sortDirBtnEl: el('btn-sort-dir'),
-  densitySelectEl: el('density-select'),
-  threadedToggleBtnEl: el('btn-toggle-threaded'),
   folderMenuBtnEl: el('btn-folder-menu'),
   folderMenuEl: el('folder-menu'),
   bulkToolbarEl: el('bulk-toolbar'),
@@ -455,6 +462,9 @@ const messageList = createMessageListView({
     },
     onOpenMessage(msg) {
       void openConversation(msg);
+    },
+    onAddAccount() {
+      settings.open(state, 'setup');
     },
     onBulkAction(action) {
       const ids = [...state.selectedIds];
@@ -576,7 +586,7 @@ const reader = createReaderView({
       } catch (err) {
         showToast(err?.message || 'Failed loading remaining HTML');
       } finally {
-        setStatus('Ready');
+        setStatus('');
       }
     },
     async onLoadMoreBody(messageId, nextBodyOffset) {
@@ -591,7 +601,7 @@ const reader = createReaderView({
         }
         reader.render(state);
       }
-      setStatus('Ready');
+      setStatus('');
     },
     async onUnsubscribe(messageId) {
       setStatus('Unsubscribing…');
@@ -607,7 +617,7 @@ const reader = createReaderView({
       } catch (err) {
         showToast(err?.message || 'Unsubscribe failed');
       } finally {
-        setStatus('Ready');
+        setStatus('');
       }
     },
     async onReaderAction(action) {
@@ -815,6 +825,7 @@ function clearReaderSelection() {
   state.selectedThreadMessages = [];
   reader.resetOverrides();
   reader.render(state);
+  messageList.render(state);
   setMobilePane('list');
 }
 
@@ -854,12 +865,12 @@ async function runArchive(messageIds) {
   if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
     advanceAfterRemoval(state.selectedMessage.id);
   }
-  showToast(`Archived ${res?.moved ?? messageIds.length} message(s)`, { undoToken: res?.undoToken });
+  showToast(`Archived ${formatCount(res?.moved ?? messageIds.length, 'message')}`, { undoToken: res?.undoToken });
   await refreshAll();
 }
 
 async function runDelete(messageIds) {
-  if (state.preferences.confirmDelete && !window.confirm(`Move ${messageIds.length} message(s) to Trash?`)) {
+  if (state.preferences.confirmDelete && !window.confirm(`Move ${formatCount(messageIds.length, 'message')} to Trash?`)) {
     return;
   }
   const res = await callBackend('mail_delete', { messageIds });
@@ -867,7 +878,7 @@ async function runDelete(messageIds) {
   if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
     advanceAfterRemoval(state.selectedMessage.id);
   }
-  showToast(`Moved ${res?.moved ?? messageIds.length} message(s) to Trash`, { undoToken: res?.undoToken });
+  showToast(`Moved ${formatCount(res?.moved ?? messageIds.length, 'message')} to Trash`, { undoToken: res?.undoToken });
   await refreshAll();
 }
 
@@ -954,7 +965,7 @@ async function openConversation(msg) {
     setMobilePane('reader');
     renderAll();
     void refreshMessages();
-    setStatus('Ready');
+    setStatus('');
   } catch (err) {
     setStatus(err?.message || 'Read error');
   }
@@ -1028,7 +1039,7 @@ async function refreshAll() {
     phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
-    setStatus('Ready');
+    setStatus('');
   } catch (err) {
     setStatus(err?.message || 'Error');
   }
@@ -1109,10 +1120,12 @@ el('btn-close-drawer')?.addEventListener('click', () => {
   closeDrawer();
   if (window.innerWidth < 768) setMobilePane('list');
 });
-el('btn-mobile-back')?.addEventListener('click', () => setMobilePane('list'));
-
-document.addEventListener('click', () => {
-  el('folder-menu')?.classList.add('hidden');
+el('btn-mobile-back')?.addEventListener('click', () => {
+  if (window.innerWidth < 768) {
+    clearReaderSelection();
+    return;
+  }
+  setMobilePane('list');
 });
 
 // ---- Global Keyboard Shortcuts ----
@@ -1314,6 +1327,11 @@ if (typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
     state.offline = true;
     updateHealthBanner();
+  });
+  document.documentElement.addEventListener('chariox:themechange', (ev) => {
+    state.hostThemeTokens = ev?.detail?.tokens ?? null;
+    applyDocumentTokens();
+    if (state.selectedMessage || state.selectedThreadMessages?.length) reader.render(state);
   });
   window.__charioxMailPhone = phoneController;
 }

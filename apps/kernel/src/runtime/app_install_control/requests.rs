@@ -109,10 +109,16 @@ impl AppInstallControl {
         };
         let begin = match begin {
             Some((session, upload, digest, update)) => {
-                if !identity(session) || upload.len() != 71 || digest.len() != 71 {
+                let roomless_library = session.is_empty()
+                    && source
+                        == chariox_app_runtime::installation::channel::AcquisitionSource::Library;
+                if (!roomless_library && !identity(session))
+                    || upload.len() != 71
+                    || digest.len() != 71
+                {
                     return Some(failed(AppRequestErrorCode::InvalidRequest));
                 }
-                if !runtime.app_install_session_member(session, &owner) {
+                if !roomless_library && !runtime.app_install_session_member(session, &owner) {
                     return Some(failed(AppRequestErrorCode::Unauthorized));
                 }
                 Some((

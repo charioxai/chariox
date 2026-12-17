@@ -341,6 +341,44 @@ test("/cloud link triggers hosted device login flow", async () => {
   assert.equal(notices.at(-1), "cloud linked: user")
 })
 
+test("/cloud link API_URL starts the device login at that Cloud", async () => {
+  const started: string[] = []
+  const flashed: string[] = []
+  const handlers = createCommandActionHandlers(makeCommandDeps({
+    cloudRelayApiUrl: "https://chariox.com",
+    flashFooter: (message: string) => { flashed.push(message) },
+    getRelayStatus: async () => ({
+      configured: false,
+      connected: false,
+      relay_url: null,
+      relay_token_configured: false,
+      daemon_id: "daemon-1",
+      machine_id: "machine-1",
+      machine_alias: "laptop",
+    }),
+    startCloudDeviceLogin: async (apiUrl: string) => {
+      started.push(apiUrl)
+      return {
+        apiUrl,
+        deviceCode: "device-code",
+        userCode: "ABCD-EFGH",
+        verificationUrl: `${apiUrl}/activate?user_code=ABCD-EFGH`,
+        expiresAtMs: Date.now() + 60_000,
+        intervalSeconds: 1,
+      }
+    },
+    pollCloudDeviceLogin: async () => ({ status: "expired_token" }),
+    saveCloudRelayProfile: async () => {},
+  }))
+
+  await handlers.handleCloudCommand({ kind: "cloud", raw: "/cloud link https://staging.chariox.com", args: ["link", "https://staging.chariox.com"] })
+  assert.deepEqual(started, ["https://staging.chariox.com"])
+
+  await handlers.handleCloudCommand({ kind: "cloud", raw: "/cloud link a b", args: ["link", "a", "b"] })
+  assert.deepEqual(started, ["https://staging.chariox.com"], "a second argument is refused, not ignored")
+  assert.match(flashed.at(-1) ?? "", /usage: \/cloud link \[api-url\]/)
+})
+
 test("relay cloud login without args prefers configured hosted api url", async () => {
   const handlers = createCommandActionHandlers(makeCommandDeps({
     clientId: "client-1",

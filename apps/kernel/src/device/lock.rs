@@ -32,6 +32,8 @@ struct PersistedLockRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin_hash_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_length: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_lock_secs: Option<u64>,
     #[serde(default)]
     chariox_locked: bool,
@@ -52,6 +54,7 @@ struct LockRuntime {
     screen_blanked: bool,
     failed_attempts: u32,
     locked_until_ms: Option<u64>,
+    locked_since_ms: Option<u64>,
 }
 
 struct LockInner {
@@ -81,12 +84,14 @@ impl LockController {
                 screen_blanked: false,
                 failed_attempts: 0,
                 locked_until_ms: None,
+                locked_since_ms: initially_locked.then(crate::session::unix_epoch_ms),
             }),
             policy_changes,
             lock_changes,
         }))
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn subscribe_policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.0.policy_changes.subscribe()
     }
@@ -115,10 +120,15 @@ impl LockController {
         guard.persisted.chariox_locked || guard.shell_locked
     }
 
+    pub(crate) fn locked_since_ms(&self) -> Option<u64> {
+        self.lock_runtime().locked_since_ms
+    }
+
     pub(crate) fn is_pin_configured(&self) -> bool {
         self.lock_runtime().persisted.pin_configured()
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn auto_lock_secs(&self) -> Option<u64> {
         let guard = self.lock_runtime();
         guard
@@ -182,7 +192,14 @@ impl LockController {
         let mut changed = false;
         if let Some(locked) = shell_locked {
             if guard.shell_locked != locked {
+                let was_locked = guard.persisted.chariox_locked || guard.shell_locked;
                 guard.shell_locked = locked;
+                let now_locked = guard.persisted.chariox_locked || guard.shell_locked;
+                if now_locked && !was_locked {
+                    guard.locked_since_ms = Some(crate::session::unix_epoch_ms());
+                } else if !now_locked {
+                    guard.locked_since_ms = None;
+                }
                 changed = true;
             }
         }
@@ -199,6 +216,7 @@ impl LockController {
         changed
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_auto_timer(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
@@ -209,6 +227,30 @@ impl LockController {
                 return false;
             }
             guard.persisted.chariox_locked = true;
+            guard
+                .locked_since_ms
+                .get_or_insert_with(crate::session::unix_epoch_ms);
+            guard.persisted.clone()
+        };
+        let path = self.0.state_path.clone();
+        let _ = tokio::task::spawn_blocking(move || save_persisted(&path, &to_save)).await;
+        self.notify_state_change();
+        true
+    }
+
+    /// Engages Chariox's PIN lock immediately on a hardware power-button press or logind
+    /// `PrepareForSleep(true)` transition. No-op when no PIN is configured or already locked.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
+        let to_save = {
+            let mut guard = self.lock_runtime();
+            if !guard.persisted.pin_configured() || guard.persisted.chariox_locked {
+                return false;
+            }
+            guard.persisted.chariox_locked = true;
+            guard
+                .locked_since_ms
+                .get_or_insert_with(crate::session::unix_epoch_ms);
             guard.persisted.clone()
         };
         let path = self.0.state_path.clone();
@@ -234,6 +276,9 @@ impl LockController {
                     let to_save = {
                         let mut guard = self.lock_runtime();
                         guard.persisted.chariox_locked = true;
+                        guard
+                            .locked_since_ms
+                            .get_or_insert_with(crate::session::unix_epoch_ms);
                         guard.persisted.clone()
                     };
                     self.persist(to_save).await?;
@@ -277,6 +322,9 @@ impl LockController {
                 let to_save = {
                     let mut guard = self.lock_runtime();
                     guard.persisted.chariox_locked = false;
+                    if !guard.shell_locked {
+                        guard.locked_since_ms = None;
+                    }
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
                     guard.persisted.clone()
@@ -314,12 +362,14 @@ impl LockController {
                         return Err(self.record_wrong_pin());
                     }
                 }
+                let new_pin_len = new_pin.expose_secret().len().min(u8::MAX as usize) as u8;
                 let (new_salt_b64, new_hash_b64) = hash_pin_async(new_pin).await?;
                 let to_save = {
                     let mut guard = self.lock_runtime();
                     let was_configured = guard.persisted.pin_configured();
                     guard.persisted.pin_salt_b64 = Some(new_salt_b64);
                     guard.persisted.pin_hash_b64 = Some(new_hash_b64);
+                    guard.persisted.pin_length = Some(new_pin_len);
                     if !was_configured && guard.persisted.auto_lock_secs.is_none() {
                         guard.persisted.auto_lock_secs = Some(DEFAULT_AUTO_LOCK_SECS);
                     }
@@ -351,7 +401,11 @@ impl LockController {
                     let mut guard = self.lock_runtime();
                     guard.persisted.pin_salt_b64 = None;
                     guard.persisted.pin_hash_b64 = None;
+                    guard.persisted.pin_length = None;
                     guard.persisted.chariox_locked = false;
+                    if !guard.shell_locked {
+                        guard.locked_since_ms = None;
+                    }
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
                     guard.persisted.clone()
@@ -435,6 +489,11 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
     let shell_locked = guard.shell_locked;
     LockState {
         pin_configured: guard.persisted.pin_configured(),
+        pin_length: guard
+            .persisted
+            .pin_configured()
+            .then_some(guard.persisted.pin_length)
+            .flatten(),
         locked: chariox_locked || shell_locked,
         chariox_locked,
         shell_locked,
@@ -443,6 +502,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         failed_attempts: guard.failed_attempts,
         retry_after_ms,
         enforced_for_client: false,
+        notifications: Vec::new(),
     }
 }
 
@@ -595,6 +655,7 @@ fn save_persisted(path: &Path, record: &PersistedLockRecord) -> Result<(), Daemo
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(crate) fn reconcile_auto_lock_deadline(
     blanked_since: Option<tokio::time::Instant>,
     is_locked: bool,
@@ -608,7 +669,8 @@ pub(crate) fn reconcile_auto_lock_deadline(
     Some(since + std::time::Duration::from_secs(secs))
 }
 
-#[cfg(target_os = "linux")]
+// Only the Linux device module (`device/mod.rs`) has the buses this needs; see src/lib.rs.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) mod linux {
     use super::super::{
         display, log_debug, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
@@ -631,6 +693,7 @@ pub(super) mod linux {
             ("org.freedesktop.login1.Session", "Unlock"),
             ("org.freedesktop.login1.Manager", "SessionNew"),
             ("org.freedesktop.login1.Manager", "SessionRemoved"),
+            ("org.freedesktop.login1.Manager", "PrepareForSleep"),
         ],
         object_manager: None,
     }];
@@ -653,6 +716,9 @@ pub(super) mod linux {
         fn list_sessions(
             &self,
         ) -> zbus::Result<Vec<(String, u32, String, String, OwnedObjectPath)>>;
+
+        #[zbus(signal)]
+        fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
     }
 
     #[zbus::proxy(
@@ -779,6 +845,183 @@ pub(super) mod linux {
         false
     }
 
+    const EV_KEY: u16 = 1;
+    const KEY_POWER: u16 = 116;
+
+    /// Parses a Linux sysfs `/sys/class/input/eventN/device/capabilities/key` bitmask line and
+    /// reports whether bit `KEY_POWER` (116) is advertised.
+    pub(crate) fn key_capabilities_has_power_key(hex_mask: &str, bits_per_word: usize) -> bool {
+        if bits_per_word == 0 {
+            return false;
+        }
+        let target_bit = usize::from(KEY_POWER);
+        let word_from_right = target_bit / bits_per_word;
+        let bit_in_word = target_bit % bits_per_word;
+        let words: Vec<&str> = hex_mask.split_whitespace().collect();
+        let Some(idx) = words.len().checked_sub(1 + word_from_right) else {
+            return false;
+        };
+        let Ok(word) = u128::from_str_radix(words[idx], 16) else {
+            return false;
+        };
+        ((word >> bit_in_word) & 1) == 1
+    }
+
+    /// Parses one raw Linux `struct input_event` buffer and returns `true` when it represents a
+    /// `KEY_POWER` press (`type == EV_KEY && code == KEY_POWER && value == 1`).
+    pub(crate) fn parse_input_event_power_press(bytes: &[u8]) -> bool {
+        let timeval_len = std::mem::size_of::<libc::timeval>();
+        let event_len = std::mem::size_of::<libc::input_event>();
+        if bytes.len() < event_len || timeval_len + 8 > bytes.len() {
+            return false;
+        }
+        let ev_type = u16::from_ne_bytes([bytes[timeval_len], bytes[timeval_len + 1]]);
+        let code = u16::from_ne_bytes([bytes[timeval_len + 2], bytes[timeval_len + 3]]);
+        let value = i32::from_ne_bytes([
+            bytes[timeval_len + 4],
+            bytes[timeval_len + 5],
+            bytes[timeval_len + 6],
+            bytes[timeval_len + 7],
+        ]);
+        ev_type == EV_KEY && code == KEY_POWER && value == 1
+    }
+
+    fn discover_power_key_devices() -> Vec<std::path::PathBuf> {
+        let bits_per_word = std::mem::size_of::<libc::c_ulong>() * 8;
+        let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("event") {
+                continue;
+            }
+            let cap_path = entry.path().join("device/capabilities/key");
+            let Ok(cap_text) = std::fs::read_to_string(&cap_path) else {
+                continue;
+            };
+            if key_capabilities_has_power_key(&cap_text, bits_per_word) {
+                let dev_path = std::path::PathBuf::from("/dev/input").join(name_str);
+                if dev_path.exists() {
+                    paths.push(dev_path);
+                }
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    async fn watch_power_key_device(
+        path: std::path::PathBuf,
+        controller: LockController,
+        tell: Tell,
+    ) {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use tokio::io::unix::AsyncFd;
+
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+        else {
+            return;
+        };
+        let Ok(async_fd) = AsyncFd::new(file) else {
+            return;
+        };
+        let event_len = std::mem::size_of::<libc::input_event>();
+        let mut buf = vec![0u8; event_len];
+        let mut filled = 0usize;
+        loop {
+            let Ok(mut guard) = async_fd.readable().await else {
+                return;
+            };
+            match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
+                Ok(Ok(0)) => return,
+                Ok(Ok(n)) => {
+                    filled += n;
+                    if filled == event_len {
+                        filled = 0;
+                        if parse_input_event_power_press(&buf)
+                            && controller.lock_from_power_or_sleep().await
+                        {
+                            log_debug(
+                                "device locked by power button",
+                                serde_json::json!({ "device": path.display().to_string() }),
+                            );
+                            tell.changed();
+                        }
+                    }
+                }
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(Err(_)) => return,
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    async fn watch_power_key(controller: &LockController, tell: Tell) {
+        let devices = tokio::task::spawn_blocking(discover_power_key_devices)
+            .await
+            .unwrap_or_default();
+        if devices.is_empty() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let mut handles = Vec::with_capacity(devices.len());
+        for path in devices {
+            handles.push(tokio::spawn(watch_power_key_device(
+                path,
+                controller.clone(),
+                tell.clone(),
+            )));
+        }
+        let _ = futures_util::future::join_all(handles).await;
+    }
+
+    async fn watch_prepare_for_sleep(
+        environment: &DeviceEnvironment,
+        controller: &LockController,
+        tell: Tell,
+    ) {
+        use futures_util::StreamExt as _;
+        const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        loop {
+            let Ok(system) = environment
+                .connect(Bus::System, environment.waits.call)
+                .await
+            else {
+                tokio::time::sleep(RETRY_WAIT).await;
+                continue;
+            };
+            let Ok(manager) = uncached(LoginManagerProxy::builder(&system)).await else {
+                tokio::time::sleep(RETRY_WAIT).await;
+                continue;
+            };
+            let Ok(mut stream) = manager.receive_prepare_for_sleep().await else {
+                tokio::time::sleep(RETRY_WAIT).await;
+                continue;
+            };
+            while let Some(signal) = stream.next().await {
+                if let Ok(args) = signal.args() {
+                    if *args.start() && controller.lock_from_power_or_sleep().await {
+                        log_debug(
+                            "device locked by logind PrepareForSleep",
+                            serde_json::json!({ "going_to_sleep": true }),
+                        );
+                        tell.changed();
+                    }
+                }
+            }
+            tokio::time::sleep(RETRY_WAIT).await;
+        }
+    }
+
     pub(in crate::device) async fn watch_shell_lock(
         environment: &DeviceEnvironment,
         controller: &LockController,
@@ -788,6 +1031,8 @@ pub(super) mod linux {
         let notify_logind = Tell::from_sender(tx.clone());
         let notify_screensaver = Tell::from_sender(tx.clone());
         let notify_backlight = Tell::from_sender(tx);
+        let power_tell = tell.clone();
+        let sleep_tell = tell.clone();
         let logind_watch = async move {
             signals::tell_changes(environment, Bus::System, &LOGIND_WATCHED, &notify_logind).await;
         };
@@ -803,6 +1048,8 @@ pub(super) mod linux {
         let backlight_watch = async move {
             display::follow(&environment.backlight_dir, &notify_backlight).await;
         };
+        let power_key_watch = watch_power_key(controller, power_tell);
+        let sleep_watch = watch_prepare_for_sleep(environment, controller, sleep_tell);
 
         let react = async move {
             let mut blanked_since: Option<tokio::time::Instant> = None;
@@ -895,6 +1142,13 @@ pub(super) mod linux {
             }
         };
 
-        tokio::join!(logind_watch, screensaver_watch, backlight_watch, react);
+        tokio::join!(
+            logind_watch,
+            screensaver_watch,
+            backlight_watch,
+            power_key_watch,
+            sleep_watch,
+            react
+        );
     }
 }

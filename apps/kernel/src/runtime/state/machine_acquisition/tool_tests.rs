@@ -2047,3 +2047,128 @@ async fn an_acquire_without_a_request_id_waits_names_its_id_and_the_retry_uses_t
         .iter()
         .all(|card| !card.interaction_id.starts_with("machine-acquisition-")));
 }
+
+#[tokio::test]
+async fn repeated_machine_tool_acquire_without_request_id_reuses_open_card_and_request_id() {
+    let service = service(vec![option("small", "north", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = None;
+    state.owned.config_projection.update(config);
+    let session = state
+        .owned
+        .session_store
+        .list_sessions()
+        .into_iter()
+        .next()
+        .unwrap();
+    let (room, owner) = (session.id().to_owned(), session.owner_user_id().to_owned());
+
+    let first = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({ "class_id": "small" }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(first["status"], "waiting_for_owner", "{first}");
+    let first_request_id = first["request_id"]
+        .as_str()
+        .expect("first request_id")
+        .to_owned();
+    assert!(first_request_id.starts_with("machine-"), "{first}");
+
+    let card = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .expect("first tool acquire opens one card")
+        .interaction_id;
+
+    // Repeated tool acquire without request_id reuses the open card and reports the same request_id.
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({ "class_id": "small" }),
+        ),
+    )
+    .await
+    .expect("repeated tool acquire without request_id returns waiting_for_owner")
+    .unwrap()
+    .payload;
+    assert_eq!(second["status"], "waiting_for_owner", "{second}");
+    let shared_request_id = second["request_id"]
+        .as_str()
+        .expect("shared request_id")
+        .to_owned();
+    assert_eq!(shared_request_id, first_request_id, "{second}");
+    assert!(
+        second["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(&card)),
+        "expected card id {card} in {second}"
+    );
+    let open_cards: Vec<_> = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .filter(|c| c.interaction_id.starts_with("machine-acquisition-"))
+        .map(|c| c.interaction_id)
+        .collect();
+    assert_eq!(open_cards, vec![card.clone()]);
+
+    state
+        .resolve_terminal_runtime_interaction(&room, &card, "approve", None, Some(&owner))
+        .await
+        .unwrap();
+    // The approval is recorded in the background; retrying with the shared request_id acquires once.
+    let mut acquired = None;
+    for _ in 0..100 {
+        match state
+            .machine_tool(
+                &token,
+                "chariox.machines.acquire",
+                serde_json::json!({ "request_id": shared_request_id }),
+            )
+            .await
+        {
+            Ok(result) if result.payload["status"] != "waiting_for_owner" => {
+                acquired = Some(result.payload);
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let acquired = acquired.expect("retry with shared request_id acquires");
+    assert_eq!(
+        acquired["allocation"]["allocation_ref"], "allocation-1",
+        "{acquired}"
+    );
+    // Retrying again with the shared_request_id replays the exact same service request_id.
+    let replayed = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({ "request_id": shared_request_id }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        replayed["allocation"]["allocation_ref"], "allocation-1",
+        "{replayed}"
+    );
+    let acquires = service.acquires.lock().unwrap();
+    assert_eq!(acquires.len(), 2, "{acquires:?}");
+    assert_eq!(
+        acquires[0]["request_id"], acquires[1]["request_id"],
+        "retry with the shared request_id must replay the same service request_id"
+    );
+    assert!(state
+        .list_owner_interactions(&owner)
+        .iter()
+        .all(|c| !c.interaction_id.starts_with("machine-acquisition-")));
+}

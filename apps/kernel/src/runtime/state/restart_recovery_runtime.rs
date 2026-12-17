@@ -185,6 +185,16 @@ const RESTART_RECOVERY_RETRY_DELAY: std::time::Duration = std::time::Duration::f
 
 pub(crate) struct DurableRestartRecoveryTask(tokio::task::JoinHandle<()>);
 
+#[cfg(test)]
+impl DurableRestartRecoveryTask {
+    pub(super) async fn wait(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut self.0)
+            .await
+            .expect("durable restart recovery task should finish within 30s")
+            .expect("durable restart recovery task should not panic");
+    }
+}
+
 impl Drop for DurableRestartRecoveryTask {
     fn drop(&mut self) {
         // In particular, a publication which never activates must not retain
@@ -298,7 +308,9 @@ impl KernelRuntimeState {
             state.resolve_stored_agent_models().await;
             state.owned.settle_ended_turns_after_restart();
             // A leased turn's committed ending finishes before its successor starts.
-            state.resume_remote_prompt_settlements_after_restart().await;
+            state
+                .resume_remote_prompt_settlements_after_restart(&idle_queue_agents)
+                .await;
             state.resume_idle_agent_trigger_queues(idle_queue_agents);
             for (session_id, agent_id, prompt_id) in uncertain_steer_targets {
                 state.spawn_remote_queued_steer_receipt_reconciliation(
@@ -884,7 +896,11 @@ impl KernelRuntimeState {
                                 session_id == session.id() && queued_agent_id == agent_id
                             },
                         );
-                        (!held && !publication && prompt.launch_wait().is_none())
+                        let blocked = self
+                            .owned
+                            .agent_has_open_blocked_task(session.id(), agent_id)
+                            .unwrap_or(true);
+                        (!held && !publication && !blocked && prompt.launch_wait().is_none())
                             .then(|| (session.id().to_string(), agent_id.to_string()))
                     })
                     .collect::<Vec<_>>()
@@ -8633,6 +8649,402 @@ mod tests {
         assert!(
             leaked_records.is_empty(),
             "kernel-recovery envelope must never be echoed to other attachments; leaked records = {leaked_records:#?}",
+        );
+    }
+
+    /// Row 865: an open task blocked on the owner keeps holding its agent's queue across a
+    /// kernel restart (so the queued successor does not start and supersede it), while an idle
+    /// agent without an open blocked task still resumes its queue. Cancelling the blocked task
+    /// as owner releases the held successor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_task_holds_queued_successor_across_restart_until_owner_cancels() {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+        use crate::local::UsageLimitStopAction;
+
+        let worktree = crate::test_support::TestWorktree::new("row865-blocked-queue-restart");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let worktree_str = worktree.path().to_string_lossy().into_owned();
+
+        let (
+            session_id,
+            blocked_agent_id,
+            control_agent_id,
+            blocked_prompt_id,
+            successor_id,
+            control_id,
+        ) = {
+            let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+            let (session, _default_agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new("workspace-r865", &worktree_str))
+                .expect("session should create");
+            let blocked_agent = KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(session.id(), "dev-stub").with_worktree(&worktree_str),
+                )
+                .expect("blocked agent should create");
+            let control_agent = KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(session.id(), "dev-stub").with_worktree(&worktree_str),
+                )
+                .expect("control agent should create");
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    "attachment-r865",
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attachment should attach");
+            let blocked_prompt_id = "prompt-blocked-before-restart".to_string();
+            let now = crate::session::unix_epoch_ms();
+            app.durable_state_store()
+                .agent_lifecycle(Operation::Begin {
+                    owner: session.owner_user_id().to_string(),
+                    room: session.id().to_string(),
+                    agent: blocked_agent.id().to_string(),
+                    prompt: blocked_prompt_id.clone(),
+                    run: None,
+                    now,
+                })
+                .expect("blocked task should begin");
+            app.durable_state_store()
+                .agent_lifecycle(Operation::BlockInterrupted {
+                    task: blocked_prompt_id.clone(),
+                    prompt: blocked_prompt_id.clone(),
+                    reason: "Interrupted before restart; waiting for owner".into(),
+                })
+                .expect("blocked task should enter Blocked");
+
+            let successor = PromptQueueItem::new(
+                "pending-r865-successor",
+                attachment.id(),
+                blocked_agent.id(),
+                "queued successor behind blocked task",
+                PromptStatus::Queued,
+            )
+            .with_durable_operation("op-r865-successor", "fp-r865-successor");
+            let crate::session::PromptSubmissionOutcome::Queued { prompt: successor } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), successor, true)
+                .expect("successor prompt should queue")
+            else {
+                panic!("successor prompt must stay queued");
+            };
+
+            let control = PromptQueueItem::new(
+                "pending-r865-control",
+                attachment.id(),
+                control_agent.id(),
+                "queued prompt on idle agent without blocked task",
+                PromptStatus::Queued,
+            )
+            .with_durable_operation("op-r865-control", "fp-r865-control");
+            let crate::session::PromptSubmissionOutcome::Queued { prompt: control } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), control, true)
+                .expect("control prompt should queue")
+            else {
+                panic!("control prompt must stay queued");
+            };
+
+            let session_id = session.id().to_string();
+            let blocked_agent_id = blocked_agent.id().to_string();
+            let control_agent_id = control_agent.id().to_string();
+            drop(app);
+            (
+                session_id,
+                blocked_agent_id,
+                control_agent_id,
+                blocked_prompt_id,
+                successor.id().to_string(),
+                control.id().to_string(),
+            )
+        };
+
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match DaemonApp::bootstrap(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("kernel should restart cleanly: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("previous kernel owner lock should release");
+        let app = Arc::new(Mutex::new(restarted));
+        let runtime =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 1)
+                .runtime_state();
+
+        let mut recovery = runtime.spawn_durable_restart_recovery();
+        recovery.wait().await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .expect("session should restore");
+            let (_, control_queued) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, &control_agent_id);
+            if control_queued
+                .iter()
+                .all(|prompt| prompt.id() != control_id)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "control agent idle queue never resumed after restart: {control_queued:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Let any erroneously spawned local promotion on blocked_agent run before asserting.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_task(&blocked_prompt_id)
+            .expect("task should load")
+            .expect("blocked task should persist");
+        assert_eq!(
+            task.state,
+            ExecutionState::Blocked,
+            "restart idle-queue resume must not supersede an open blocked task: {task:?}"
+        );
+        assert_eq!(task.blocked_revision, 2, "blocked once: {task:?}");
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session should load");
+        assert!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &blocked_agent_id)
+                .is_none(),
+            "blocked agent must not start a turn while blocked"
+        );
+        let (_, queued) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &blocked_agent_id);
+        assert_eq!(
+            queued.iter().map(|prompt| prompt.id()).collect::<Vec<_>>(),
+            vec![successor_id.as_str()],
+            "queued successor must stay held behind the blocked task across restart"
+        );
+
+        let blocked_agent = runtime
+            .owned
+            .agent_store
+            .get_agent(&blocked_agent_id)
+            .expect("blocked agent should load");
+        runtime
+            .resolve_blocked_task_command(&blocked_agent, None, UsageLimitStopAction::Cancel)
+            .await
+            .expect("owner cancel should settle the blocked task");
+
+        let cancelled = runtime
+            .owned
+            .durable_state_store
+            .agent_task(&blocked_prompt_id)
+            .expect("task should load")
+            .expect("cancelled task should persist");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .expect("session should load");
+            let (_, queued) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, &blocked_agent_id);
+            if queued.iter().all(|prompt| prompt.id() != successor_id) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelling the blocked task must release its held queued successor: {queued:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Row 865: when the owner resumes a blocked task that is holding a queued successor after
+    /// restart, the resumed task's continuation starts first while the successor stays queued
+    /// behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_task_owner_resume_runs_before_held_queued_successor_after_restart() {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+        use crate::local::UsageLimitStopAction;
+
+        let worktree = crate::test_support::TestWorktree::new("row865-blocked-queue-resume");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let worktree_str = worktree.path().to_string_lossy().into_owned();
+
+        let (session_id, agent_id, blocked_prompt_id, successor_id) = {
+            let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+            let (session, _default_agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    "workspace-r865-resume",
+                    &worktree_str,
+                ))
+                .expect("session should create");
+            let agent = KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(session.id(), "dev-stub").with_worktree(&worktree_str),
+                )
+                .expect("agent should create");
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    "attachment-r865-resume",
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attachment should attach");
+            let blocked_prompt_id = "prompt-owner-blocked".to_string();
+            let now = crate::session::unix_epoch_ms();
+            app.durable_state_store()
+                .agent_lifecycle(Operation::Begin {
+                    owner: session.owner_user_id().to_string(),
+                    room: session.id().to_string(),
+                    agent: agent.id().to_string(),
+                    prompt: blocked_prompt_id.clone(),
+                    run: None,
+                    now,
+                })
+                .expect("task should begin");
+            app.durable_state_store()
+                .agent_lifecycle(Operation::Block {
+                    task: blocked_prompt_id.clone(),
+                    prompt: blocked_prompt_id.clone(),
+                    reason: "Waiting for owner before continuing".into(),
+                })
+                .expect("task should block");
+
+            let successor = PromptQueueItem::new(
+                "pending-r865-resume-successor",
+                attachment.id(),
+                agent.id(),
+                "queued successor waiting behind resumed task",
+                PromptStatus::Queued,
+            )
+            .with_durable_operation("op-r865-resume-successor", "fp-r865-resume-successor");
+            let crate::session::PromptSubmissionOutcome::Queued { prompt: successor } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), successor, true)
+                .expect("successor prompt should queue")
+            else {
+                panic!("successor prompt must stay queued");
+            };
+
+            let session_id = session.id().to_string();
+            let agent_id = agent.id().to_string();
+            drop(app);
+            (
+                session_id,
+                agent_id,
+                blocked_prompt_id,
+                successor.id().to_string(),
+            )
+        };
+
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match DaemonApp::bootstrap(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("kernel should restart cleanly: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("previous kernel owner lock should release");
+        let app = Arc::new(Mutex::new(restarted));
+        let runtime =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 1)
+                .runtime_state();
+
+        let mut recovery = runtime.spawn_durable_restart_recovery();
+        recovery.wait().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session should load");
+        let (active_after, queued_after) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &agent_id);
+        assert!(
+            active_after.is_none(),
+            "blocked task must keep holding the queue across restart"
+        );
+        assert_eq!(
+            queued_after
+                .iter()
+                .map(|prompt| prompt.id())
+                .collect::<Vec<_>>(),
+            vec![successor_id.as_str()]
+        );
+
+        let agent = runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("agent should load");
+        runtime
+            .resolve_blocked_task_command(&agent, None, UsageLimitStopAction::ResumeWhenBack)
+            .await
+            .expect("owner resume should start the blocked task continuation");
+
+        let resumed = runtime
+            .owned
+            .durable_state_store
+            .agent_task(&blocked_prompt_id)
+            .expect("task should load")
+            .expect("task should exist");
+        assert_eq!(resumed.state, ExecutionState::Working);
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session should load");
+        let active = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .expect("resumed continuation must start immediately as the active prompt");
+        assert!(
+            crate::durable_state::agent_lifecycle::goals::is_owner_resume_prompt_id(active.id()),
+            "resumed task continuation must start before the held successor; active was {}",
+            active.id()
+        );
+        let (_, queued) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &agent_id);
+        assert_eq!(
+            queued.iter().map(|prompt| prompt.id()).collect::<Vec<_>>(),
+            vec![successor_id.as_str()],
+            "held successor must remain queued behind the resumed task"
         );
     }
 }

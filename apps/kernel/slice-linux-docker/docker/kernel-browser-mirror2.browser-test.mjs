@@ -3933,3 +3933,71 @@ test("Row 745: sign_out_site removes a site's partitioned (CHIPS) cookie in real
     await rm(apps, { recursive: true, force: true });
   }
 });
+
+
+test('row 1218 fix 4: regionBoxes excludes invisible, fullscreen-occluded, opaque-covered, and duplicate stacked canvas regions', () => mirrored(
+  `<style>html,body{margin:0;padding:0;background:#000}
+    #cin1,#cin2{position:fixed;left:0;top:0;width:400px;height:300px}
+    #hid{position:fixed;left:420px;top:0;width:200px;height:150px;opacity:0}
+    #hud{position:fixed;left:640px;top:0;width:120px;height:80px;pointer-events:none;z-index:10}
+    #player{position:fixed;left:0;top:0;width:400px;height:300px;background:#000;z-index:5}
+    #v{width:400px;height:300px;display:block}
+    #bgv{position:fixed;left:420px;top:200px;width:200px;height:120px}
+  </style>
+  <canvas id="cin1" width="400" height="300"></canvas>
+  <canvas id="cin2" width="400" height="300"></canvas>
+  <canvas id="hid" width="200" height="150"></canvas>
+  <canvas id="hud" width="120" height="80"></canvas>
+  <div id="player"><video id="v"></video></div>
+  <video id="bgv"></video>`,
+  async ({ next, host, subscription_id, evaluate }) => {
+    const first = await next();
+    assert(!first.fallback);
+    const idOf = domId => {
+      let id = 0;
+      for (const row of first.nodes) {
+        id += row[0];
+        if (row.some(v => v && typeof v === 'object' && !Array.isArray(v) && v.id === domId)) return `n${id}`;
+      }
+      return null;
+    };
+    const ids = {
+      cin1: idOf('cin1'), cin2: idOf('cin2'), hid: idOf('hid'),
+      hud: idOf('hud'), v: idOf('v'), bgv: idOf('bgv'),
+    };
+    for (const [k, val] of Object.entries(ids)) assert.ok(val, `missing mirrored id for ${k}`);
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = [...host.tabs.values()][0];
+
+    // 1) Before fullscreen:
+    //    - #hid (opacity:0) excluded by invisible()
+    //    - #cin1 & #cin2 behind opaque #player (#000) excluded by occludedByOpaqueElement()
+    //    - #hud (pointer-events:none on top of #000 body) MUST STAY INCLUDED!
+    //    - #v and #bgv visible
+    const boxes1 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(boxes1.includes(ids.hid), false, 'opacity:0 canvas must be excluded from regionBoxes');
+    assert.equal(boxes1.includes(ids.cin1), false, 'canvas occluded behind opaque #player must be excluded');
+    assert.equal(boxes1.includes(ids.cin2), false, 'second canvas occluded behind opaque #player must be excluded');
+    assert.equal(boxes1.includes(ids.hud), true, 'pointer-events:none overlay canvas above dark body must NOT be excluded');
+    assert.equal(boxes1.includes(ids.v), true, 'visible player video must stay included');
+    assert.equal(boxes1.includes(ids.bgv), true, 'visible second video must stay included before fullscreen');
+
+    // 2) Uncover #cin1 & #cin2 (hide #player): stacked identical-clip canvases must deduplicate to ONE region!
+    await evaluate("document.getElementById('player').style.display='none';true");
+    const boxes2 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    const cinCount = [ids.cin1, ids.cin2].filter(id => boxes2.includes(id)).length;
+    assert.equal(cinCount, 1, `two identical-clip stacked canvases must deduplicate to 1 region, got ${cinCount}`);
+    assert.equal(boxes2.includes(ids.cin2), true, 'topmost stacked canvas (#cin2) must win deduplication');
+
+    // 3) Enter REAL Chromium fullscreen on #player (via userGesture) with #player visible again:
+    //    EVERY tile outside #player (#cin1, #cin2, #hud, #bgv) must be excluded, leaving ONLY #v!
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    await connection.send('Runtime.evaluate', {
+      expression: "(async()=>{const p=document.getElementById('player');p.style.display='block';await p.requestFullscreen();return Boolean(document.fullscreenElement===p);})()",
+      awaitPromise: true,
+      userGesture: true,
+      returnByValue: true,
+    }, sessionId);
+    const boxes3 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.deepEqual(boxes3, [ids.v], `fullscreenElement must leave only the fullscreen subtree's region (${ids.v}), got ${JSON.stringify(boxes3)}`);
+  }));

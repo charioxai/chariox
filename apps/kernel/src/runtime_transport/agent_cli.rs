@@ -290,6 +290,23 @@ pub(super) fn permits_peer_request(
             .is_some_and(|agent| state.authorize_room_agent_request(agent, request).is_ok())
 }
 
+/// What the owner's agent may not do from its shell either: payments and secrets.
+pub(super) fn refusal(
+    request_id: String,
+    error: &crate::error::DaemonError,
+) -> KernelOutgoingFrame {
+    KernelOutgoingFrame::Response {
+        kernel: None,
+        request_id,
+        response: Box::new(None),
+        error: Some(KernelTransportError {
+            code: "kernel_access_denied".into(),
+            message: error.to_string(),
+            retryable: false,
+        }),
+    }
+}
+
 pub(super) fn room_refusal(request_id: String) -> KernelOutgoingFrame {
     KernelOutgoingFrame::Response {
         kernel: None,

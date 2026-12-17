@@ -125,6 +125,7 @@ pub(crate) fn extra_runtime_tool_specs_for_test(
     specs.push(super::file_copy_tool::file_copy_spec());
     specs.extend(super::machine_files_tools::files_tool_specs());
     specs.extend(super::machine_acquisition::machine_tool_specs());
+    specs.extend(crate::runtime::store::store_tool_specs());
     specs.extend(super::kernel_enrollment::kernel_enrollment_tool_specs());
     specs.extend(super::machine_acquisition::limits_tool_specs());
     specs.push(super::kernel_restart_spec());
@@ -295,6 +296,7 @@ impl KernelRuntimeState {
             specs.push(super::file_copy_tool::file_copy_spec());
             specs.extend(super::machine_files_tools::files_tool_specs());
             specs.extend(super::machine_acquisition::machine_tool_specs());
+            specs.extend(crate::runtime::store::store_tool_specs());
             // Enrolling a kernel needs this kernel's Cloud sign-in: the tool appears only when it can work.
             if crate::runtime::cloud_relay_control::active_cloud_profile(
                 &self.owned.config_projection.snapshot(),
@@ -535,6 +537,15 @@ impl KernelRuntimeState {
                 | "chariox.machines.set_limits"
         ) {
             return self.machine_tool(auth_token, tool_name, arguments).await;
+        }
+        if matches!(
+            tool_name,
+            "chariox.store.list" | "chariox.store.get" | "chariox.store.install"
+        ) {
+            return crate::runtime::store::dispatch_store_tool(
+                self, auth_token, tool_name, arguments,
+            )
+            .await;
         }
         if tool_name == super::kernel_enrollment::ENROLL_TOOL {
             return self.kernel_enrollment_tool(auth_token, arguments).await;

@@ -557,9 +557,22 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_kernel_websocket_server_with_router_on_listener<F>(
     router: Arc<CommandRouter>,
     listener: StdTcpListener,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    run_kernel_websocket_server_with_router_on_listeners(router, listener, None, shutdown).await
+}
+
+pub(crate) async fn run_kernel_websocket_server_with_router_on_listeners<F>(
+    router: Arc<CommandRouter>,
+    listener: StdTcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
     shutdown: F,
 ) -> Result<(), DaemonError>
 where
@@ -582,7 +595,14 @@ where
         listener.local_addr(),
     )?;
     let _local_presence = local_presence::LocalKernelPresenceLease::start(&router, &listener).await;
-    run_kernel_websocket_server_with_bound_listener(router, listener, local_auth, shutdown).await
+    run_kernel_websocket_server_with_bound_listener_and_unix(
+        router,
+        listener,
+        unix_listener,
+        local_auth,
+        shutdown,
+    )
+    .await
 }
 
 async fn run_kernel_websocket_server_on_listener_with_auth<F>(
@@ -654,17 +674,35 @@ async fn run_kernel_websocket_server_with_bound_listener<F>(
 where
     F: Future<Output = ()>,
 {
+    run_kernel_websocket_server_with_bound_listener_and_unix(
+        router, listener, None, local_auth, shutdown,
+    )
+    .await
+}
+
+async fn run_kernel_websocket_server_with_bound_listener_and_unix<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
     let mcp_listener = crate::transport::mcp_server::bind_mcp_http_server(&router).await?;
-    run_kernel_websocket_server_with_bound_listeners(
+    run_kernel_websocket_server_with_bound_listeners_and_unix(
         router,
         listener,
         mcp_listener,
+        unix_listener,
         local_auth,
         shutdown,
     )
     .await
 }
 
+#[cfg(test)]
 async fn run_kernel_websocket_server_with_bound_listeners<F>(
     router: Arc<CommandRouter>,
     listener: TcpListener,
@@ -675,10 +713,34 @@ async fn run_kernel_websocket_server_with_bound_listeners<F>(
 where
     F: Future<Output = ()>,
 {
-    let unix_listener = crate::local::ipc::LocalIpcListener::bind(
-        router.kernel_local_socket_path(),
+    run_kernel_websocket_server_with_bound_listeners_and_unix(
+        router,
+        listener,
+        mcp_listener,
+        None,
+        local_auth,
+        shutdown,
     )
-    .map_err(|e| crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}")))?;
+    .await
+}
+
+async fn run_kernel_websocket_server_with_bound_listeners_and_unix<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    mcp_listener: TcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    let unix_listener = match unix_listener {
+        Some(listener) => listener,
+        None => crate::local::LocalIpcListener::bind(router.kernel_local_socket_path()).map_err(
+            |e| crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}")),
+        )?,
+    };
     let transport_health = router.transport_health_store();
     let durable_snapshot_scheduler = router.durable_snapshot_scheduler();
     let event_counter_path = router.kernel_event_counter_path();
@@ -867,7 +929,9 @@ where
     let machine_notice_state = router.runtime_state();
     let machine_notice_task =
         tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_state = router.runtime_state();
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
     let messages_watcher_state = router.runtime_state();
@@ -895,6 +959,7 @@ where
                 wake_scheduler_task.abort();
                 contended_claim_task.abort();
                 machine_notice_task.abort();
+                #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
                 device_events_task.abort();
                 messages_watcher_task.abort();
                 shell_notifications_task.abort();
@@ -1663,6 +1728,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 }
                 return;
             }
+            let external_caller_id = external_caller
+                .as_ref()
+                .map(|caller| caller.caller_id.clone());
             let caller = match (external_caller, &agent_live) {
                 (Some(caller), _) => caller,
                 (None, Some(live)) => live.caller(),
@@ -1690,7 +1758,39 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 causation_id.clone(),
                 &request,
             );
-            if let Some(live) = &agent_live {
+            // An owner's agent acts as the owner's agent whichever way its shell reaches this
+            // kernel (row 1162): over the Unix socket as its run's reach, or with its run's CLI
+            // credential. Both are judged like its `chariox_kernel_request` tool: the reach
+            // refusal list, then Room admission.
+            let reach = match (&external_caller_id, &agent_live) {
+                (Some(caller_id), _) => router.runtime_state().reach_for_id(caller_id),
+                (None, Some(live)) => live
+                    .run()
+                    .and_then(|run| router.runtime_state().reach_caller_for_run(run.id()).ok()),
+                (None, None) => None,
+            };
+            if let Some(reach) = &reach {
+                if agent_live.is_some() {
+                    if let Err(error) = router
+                        .runtime_state()
+                        .authorize_reach_request(&reach.id, &request)
+                    {
+                        let _ = try_send_outgoing_frame(
+                            outgoing_tx,
+                            close_tx,
+                            close_requested,
+                            &runtime.transport_health,
+                            agent_cli::refusal(request_id, &error),
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+                }
+                router
+                    .runtime_state()
+                    .act_as_owner_agent(reach, &mut command, &request);
+            } else if let Some(live) = &agent_live {
                 command.provider_run_id = live.run().map(|run| run.id().to_string());
                 let targeted_session = command.session_id.clone().or_else(|| {
                     command

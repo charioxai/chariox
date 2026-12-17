@@ -11,6 +11,7 @@ use super::*;
 use crate::dictation::streaming::{DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES};
 use crate::local::{
     CallActor, CallEndReason, CallHandler, CallState, CallTranscriptSpeaker, CallVoiceMode,
+    CallVoiceStage,
 };
 use crate::test_temp_dir::TestTempDir;
 
@@ -97,6 +98,8 @@ impl Phone {
 
 fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
         session_id: "room-1".into(),
         agent_id: "agent-1".into(),
         instruction: instruction.into(),
@@ -818,4 +821,67 @@ async fn a_take_over_whose_microphone_does_not_come_back_fails_and_can_be_retrie
 
     assert_eq!(taken.handler, CallHandler::Person);
     assert_eq!(loopback.audio_use(&incoming.id), Some(CallAudioUse::Person));
+}
+
+/// Row 1334: Miguel's 17 December call ran on the cascade and its record had no response timing, so nobody could
+/// say which step made the reply late. A cascade call now times every step it has, like the live voice: the end of
+/// the caller's speech, the voice detector's endpoint, recognition, the words reaching the agent, the agent's words,
+/// the first synthesized audio and the first audio on the line.
+#[tokio::test]
+async fn row_1334_a_cascade_call_times_each_step_from_the_callers_words_to_the_reply_on_the_line() {
+    let phone = Phone::new("calls-agent-cascade-timing").await;
+    let (_call_id, _modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message for the person.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("", true).await })
+    };
+    phone
+        .voice
+        .caller_says("This is Anna. Please call me back.");
+    let (heard, _) = waiting.await.unwrap();
+    assert_eq!(
+        heard,
+        Heard::Reply("This is Anna. Please call me back.".into())
+    );
+    let (_, spoken) = conversation
+        .speak("Thank you, Anna, I will pass it on.", false)
+        .await;
+    assert!(spoken > 0, "the reply is queued");
+    phone.until_spoken("I will pass it on.").await;
+    phone.until_quiet(&conversation).await;
+
+    let timing = conversation
+        .voice_timing()
+        .expect("a cascade call records its response timing");
+    assert_eq!(timing.replies, 1, "{timing:?}");
+    assert!(
+        timing.greetings >= 1,
+        "the disclosure counts as a greeting: {timing:?}"
+    );
+    let has = |from: CallVoiceStage, to: CallVoiceStage| {
+        timing.stages.iter().any(|stage| {
+            stage.from == from && stage.to == to && stage.count == 1 && stage.p50_ms.is_some()
+        })
+    };
+    for (from, to) in [
+        (CallVoiceStage::SpeechEnd, CallVoiceStage::Endpoint),
+        (CallVoiceStage::Endpoint, CallVoiceStage::Recognized),
+        (CallVoiceStage::Recognized, CallVoiceStage::Delivered),
+        (CallVoiceStage::Delivered, CallVoiceStage::ModelFirstToken),
+        (
+            CallVoiceStage::ModelFirstToken,
+            CallVoiceStage::SynthFirstAudio,
+        ),
+        (
+            CallVoiceStage::SynthFirstAudio,
+            CallVoiceStage::FirstAudioOut,
+        ),
+        (CallVoiceStage::SpeechEnd, CallVoiceStage::FirstAudioOut),
+    ] {
+        assert!(has(from, to), "{from:?} -> {to:?} missing: {timing:?}");
+    }
 }

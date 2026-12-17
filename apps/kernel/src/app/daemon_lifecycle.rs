@@ -214,16 +214,34 @@ impl DaemonApp {
     }
 
     pub async fn run(self) -> Result<(), DaemonError> {
-        self.run_with_listener(None).await
+        self.run_with_listener(None, None).await
     }
 
     pub async fn run_on_listener(self, listener: TcpListener) -> Result<(), DaemonError> {
-        self.run_with_listener(Some(listener)).await
+        self.run_with_listener(Some(listener), None).await
     }
 
-    async fn run_with_listener(self, listener: Option<TcpListener>) -> Result<(), DaemonError> {
-        self.run_inner(listener, None::<std::future::Pending<()>>, |_| {})
+    pub async fn run_on_listeners(
+        self,
+        listener: TcpListener,
+        unix_listener: crate::local::LocalIpcListener,
+    ) -> Result<(), DaemonError> {
+        self.run_with_listener(Some(listener), Some(unix_listener))
             .await
+    }
+
+    async fn run_with_listener(
+        self,
+        listener: Option<TcpListener>,
+        unix_listener: Option<crate::local::LocalIpcListener>,
+    ) -> Result<(), DaemonError> {
+        self.run_inner(
+            listener,
+            unix_listener,
+            None::<std::future::Pending<()>>,
+            |_| {},
+        )
+        .await
     }
 
     /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
@@ -234,12 +252,13 @@ impl DaemonApp {
         stop: impl std::future::Future<Output = ()>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
     ) -> Result<(), DaemonError> {
-        self.run_inner(listener, Some(stop), started).await
+        self.run_inner(listener, None, Some(stop), started).await
     }
 
     async fn run_inner(
         self,
         listener: Option<TcpListener>,
+        unix_listener: Option<crate::local::LocalIpcListener>,
         stop: Option<impl std::future::Future<Output = ()>>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
     ) -> Result<(), DaemonError> {
@@ -425,12 +444,16 @@ impl DaemonApp {
         };
         let result = match listener {
             Some(listener) => {
-                crate::runtime_transport::run_kernel_websocket_server_with_router_on_listener(
-                    router, listener, shutdown,
+                crate::runtime_transport::run_kernel_websocket_server_with_router_on_listeners(
+                    router,
+                    listener,
+                    unix_listener,
+                    shutdown,
                 )
                 .await
             }
             None => {
+                drop(unix_listener);
                 crate::runtime_transport::run_kernel_websocket_server_with_router(router, shutdown)
                     .await
             }

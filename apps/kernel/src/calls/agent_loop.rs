@@ -1358,6 +1358,25 @@ pub trait DuplexConversation: Send {
     fn next_speech(&mut self) -> Option<String>;
     /// After each caller frame: what it led to, and whether the agent's voice is still playing.
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
+    /// A step of a reply's response time, as the loop reaches it (row 1334).
+    fn on_stage(&mut self, _stage: LoopStage) {}
+}
+
+/// The steps between the caller's words and the agent's reply on the line that the cascade loop sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStage {
+    /// One caller frame, and whether it carried speech.
+    CallerFrame { voiced: bool },
+    /// The voice detector ended the caller's turn.
+    Endpoint,
+    /// Speech recognition returned the caller's words.
+    Recognized,
+    /// The reply's first synthesized audio is ready.
+    SynthFirstAudio,
+    /// A frame of the reply went to the line.
+    AudioOut,
+    /// The reply finished playing.
+    ReplyFinished,
 }
 
 /// A loop whose replies come only from its responder.

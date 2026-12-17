@@ -1,6 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use chariox_app_package::v2::{Build, ManifestV2, RequiredFeature, RuntimeV2};
@@ -9,166 +7,20 @@ use chariox_app_runtime::installation::activation::AuthoritySet;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::duplex::{
-    AgentToolInvoker, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport,
-    DuplexFrontUplink, DuplexGuidance, DuplexSession, DuplexToolCall, DuplexUplink,
-    OpenAiRealtimeCodec, OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME,
-    OPENAI_REALTIME_SAMPLE_RATE_HZ,
+    DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexToolCall, OpenAiRealtimeCodec,
+    OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, OPENAI_REALTIME_SAMPLE_RATE_HZ,
 };
 use super::gemini_live::{
-    GeminiLiveCodec, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+    GeminiLiveCodec, GeminiTurnTracker, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
     GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
 };
 use super::{
     app_voice_setup_plan, app_voice_setup_plan_with_available, providers_matching_capabilities,
-    voice_capabilities_for_agent_provider,
 };
 use crate::error::DaemonError;
-
-#[derive(Default)]
-struct MockUplinkState {
-    sent_audio: Mutex<Vec<Vec<u8>>>,
-    sent_guidance: Mutex<Vec<DuplexGuidance>>,
-    sent_tool_results: Mutex<Vec<(String, String)>>,
-    cancel_count: AtomicUsize,
-    closed: AtomicBool,
-}
-
-impl DuplexFrontUplink for MockUplinkState {
-    fn send_user_audio<'a>(&'a self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.sent_audio.lock().unwrap().push(pcm.to_vec());
-        Box::pin(async { Ok(()) })
-    }
-
-    fn send_guidance<'a>(
-        &'a self,
-        guidance: &'a DuplexGuidance,
-    ) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.sent_guidance.lock().unwrap().push(guidance.clone());
-        Box::pin(async { Ok(()) })
-    }
-
-    fn send_tool_result<'a>(
-        &'a self,
-        call_id: &'a str,
-        output: &'a str,
-    ) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.sent_tool_results
-            .lock()
-            .unwrap()
-            .push((call_id.to_owned(), output.to_owned()));
-        Box::pin(async { Ok(()) })
-    }
-
-    fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.cancel_count.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
-        self.closed.store(true, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
-    }
-}
-
-struct MockDuplexTransport {
-    incoming: mpsc::UnboundedReceiver<DuplexEvent>,
-    uplink: Arc<MockUplinkState>,
-}
-
-impl MockDuplexTransport {
-    fn channel() -> (
-        Self,
-        mpsc::UnboundedSender<DuplexEvent>,
-        Arc<MockUplinkState>,
-    ) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let uplink = Arc::new(MockUplinkState::default());
-        (
-            Self {
-                incoming: rx,
-                uplink: Arc::clone(&uplink),
-            },
-            tx,
-            uplink,
-        )
-    }
-}
-
-impl DuplexFrontTransport for MockDuplexTransport {
-    fn uplink(&self) -> DuplexUplink {
-        DuplexUplink::new(Arc::clone(&self.uplink) as Arc<dyn DuplexFrontUplink>)
-    }
-
-    fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<DuplexEvent>, DaemonError>> {
-        Box::pin(async move { Ok(self.incoming.recv().await) })
-    }
-}
-
-struct RecordingAgentInvoker {
-    calls: Mutex<Vec<(String, String, String)>>,
-    reply: String,
-}
-
-impl AgentToolInvoker for RecordingAgentInvoker {
-    fn invoke_agent<'a>(
-        &'a self,
-        session_id: &'a str,
-        agent_id: &'a str,
-        prompt: &'a str,
-    ) -> BoxFuture<'a, Result<String, DaemonError>> {
-        self.calls.lock().unwrap().push((
-            session_id.to_owned(),
-            agent_id.to_owned(),
-            prompt.to_owned(),
-        ));
-        let reply = self.reply.clone();
-        Box::pin(async move { Ok(reply) })
-    }
-}
-
-struct GatedAgentInvoker {
-    started: Arc<Notify>,
-    release: Arc<Notify>,
-    reply: String,
-}
-
-impl AgentToolInvoker for GatedAgentInvoker {
-    fn invoke_agent<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _agent_id: &'a str,
-        _prompt: &'a str,
-    ) -> BoxFuture<'a, Result<String, DaemonError>> {
-        let started = Arc::clone(&self.started);
-        let release = Arc::clone(&self.release);
-        let reply = self.reply.clone();
-        Box::pin(async move {
-            started.notify_one();
-            release.notified().await;
-            Ok(reply)
-        })
-    }
-}
-
-struct FailingAgentInvoker {
-    message: String,
-}
-
-impl AgentToolInvoker for FailingAgentInvoker {
-    fn invoke_agent<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _agent_id: &'a str,
-        _prompt: &'a str,
-    ) -> BoxFuture<'a, Result<String, DaemonError>> {
-        let message = self.message.clone();
-        Box::pin(async move { Err(DaemonError::ProviderRefusal { message }) })
-    }
-}
 
 fn manifest_with_voice(voice: Vec<VoiceCapability>, features: Vec<RequiredFeature>) -> ManifestV2 {
     ManifestV2 {
@@ -247,10 +99,8 @@ fn setup_filters_to_only_providers_matching_declared_voice_capabilities() {
     };
     let plan = app_voice_setup_plan(&duplex_caps);
     assert!(plan.setup_available);
-    assert_eq!(
-        plan.matching_provider_ids,
-        vec!["openai", "elevenlabs", "gemini"]
-    );
+    // ElevenLabs has no realtime transport, so it is not offered for duplex.
+    assert_eq!(plan.matching_provider_ids, vec!["openai", "gemini"]);
     assert!(!plan
         .matching_provider_ids
         .iter()
@@ -271,430 +121,147 @@ fn setup_filters_to_only_providers_matching_declared_voice_capabilities() {
             .map(|provider| provider.id)
             .collect();
     assert_eq!(both, vec!["openai", "elevenlabs"]);
-
-    assert!(voice_capabilities_for_agent_provider("codex").contains(&VoiceCapability::Duplex));
-    assert!(voice_capabilities_for_agent_provider("antigravity").contains(&VoiceCapability::Duplex));
-    assert!(voice_capabilities_for_agent_provider("claude").is_empty());
 }
 
 #[test]
-fn duplex_voice_front_calls_chariox_agent_as_tool_and_handles_barge_in() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let invoker = Arc::new(RecordingAgentInvoker {
-            calls: Mutex::new(Vec::new()),
-            reply: "All 42 tests passed cleanly.".into(),
-        });
-        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
-        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker.clone());
-
-        session.send_user_audio(&[9, 8, 7, 6]).await.unwrap();
-        assert_eq!(
-            uplink_state.sent_audio.lock().unwrap().as_slice(),
-            &[vec![9, 8, 7, 6]]
-        );
-
-        events_tx
-            .send(DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "call-1".into(),
-                name: DUPLEX_AGENT_TOOL_NAME.into(),
-                arguments_json: r#"{"prompt":"Did the unit tests pass?"}"#.into(),
-            }))
-            .unwrap();
-        let action1 = session.step().await.unwrap().unwrap();
-        assert_eq!(
-            action1,
-            DuplexAction::AgentToolCompleted {
-                call_id: "call-1".into(),
-                prompt: "Did the unit tests pass?".into(),
-                reply: "All 42 tests passed cleanly.".into(),
-            }
-        );
-        assert_eq!(
-            invoker.calls.lock().unwrap().as_slice(),
-            &[(
-                "room-1".to_owned(),
-                "agent-1".to_owned(),
-                "Did the unit tests pass?".to_owned()
-            )]
-        );
-
-        events_tx
-            .send(DuplexEvent::AudioDelta {
-                pcm: vec![1, 2, 3, 4],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            })
-            .unwrap();
-        let action2 = session.step().await.unwrap().unwrap();
-        assert_eq!(
-            action2,
-            DuplexAction::PlayAudio {
-                pcm: vec![1, 2, 3, 4],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            }
-        );
-        assert!(session.is_response_active());
-
-        events_tx.send(DuplexEvent::BargeIn).unwrap();
-        let action3 = session.step().await.unwrap().unwrap();
-        assert_eq!(action3, DuplexAction::StopPlayback);
-        assert!(session.is_interrupted());
-        assert!(!session.is_response_active());
-        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
-
-        events_tx
-            .send(DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "call-2".into(),
-                name: "unauthorized_shell".into(),
-                arguments_json: "{}".into(),
-            }))
-            .unwrap();
-        let action4 = session.step().await.unwrap().unwrap();
-        match action4 {
-            DuplexAction::AgentToolCompleted { call_id, reply, .. } => {
-                assert_eq!(call_id, "call-2");
-                assert!(reply.contains("unavailable"));
-            }
-            other => panic!("expected refused tool result, got {other:?}"),
-        }
-
-        session.close().await.unwrap();
-        assert!(uplink_state.closed.load(Ordering::SeqCst));
-    });
-}
-
-#[test]
-fn speech_started_only_cancels_when_response_is_active_and_recoverable_error_keeps_session_open() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let invoker = Arc::new(RecordingAgentInvoker {
-            calls: Mutex::new(Vec::new()),
-            reply: "ok".into(),
-        });
-        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
-        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
-
-        // 1. User's first turn (idle): speech_started must send 0 response.cancel frames.
-        events_tx.send(DuplexEvent::BargeIn).unwrap();
-        assert_eq!(
-            session.step().await.unwrap(),
-            Some(DuplexAction::StopPlayback)
-        );
-        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 0);
-        assert!(!session.is_response_active());
-
-        // 2. Response finishes, then user speaks again: still 0 response.cancel frames.
-        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
-        events_tx.send(DuplexEvent::ResponseFinished).unwrap();
-        events_tx.send(DuplexEvent::BargeIn).unwrap();
-        assert_eq!(
-            session.step().await.unwrap(),
-            Some(DuplexAction::StopPlayback)
-        );
-        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 0);
-        assert!(!session.is_response_active());
-
-        // 3. Recoverable race error keeps session open for subsequent frames.
-        let recoverable = OpenAiRealtimeCodec::parse_server_frame(
-            r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"Cancellation failed: no active response found"}}"#,
-        )
-        .unwrap();
-        assert!(matches!(recoverable, DuplexEvent::RecoverableError { .. }));
-        events_tx.send(recoverable).unwrap();
-        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
-        events_tx.send(DuplexEvent::BargeIn).unwrap();
-
-        // 4. speech_started while response IS active sends exactly one cancel_response and clears response_active.
-        assert_eq!(
-            session.step().await.unwrap(),
-            Some(DuplexAction::StopPlayback)
-        );
-        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
-        assert!(!session.is_response_active());
-        assert!(session.is_interrupted());
-
-        // 5. A second speech_started immediately after does not cancel again.
-        events_tx.send(DuplexEvent::BargeIn).unwrap();
-        assert_eq!(
-            session.step().await.unwrap(),
-            Some(DuplexAction::StopPlayback)
-        );
-        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
-
-        // 6. Stale post-barge-in AudioDelta is dropped while interrupted until ResponseStarted.
-        events_tx
-            .send(DuplexEvent::AudioDelta {
-                pcm: vec![9, 9, 9, 9],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            })
-            .unwrap();
-        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
-        events_tx
-            .send(DuplexEvent::AudioDelta {
-                pcm: vec![5, 6, 7, 8],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            })
-            .unwrap();
-        assert_eq!(
-            session.step().await.unwrap(),
-            Some(DuplexAction::PlayAudio {
-                pcm: vec![5, 6, 7, 8],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            })
-        );
-        assert!(session.is_response_active());
-        assert!(!session.is_interrupted());
-    });
-}
-
-#[test]
-fn concurrent_uplink_audio_succeeds_while_step_awaits_downlink() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let invoker = Arc::new(RecordingAgentInvoker {
-            calls: Mutex::new(Vec::new()),
-            reply: "ok".into(),
-        });
-        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
-        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
-        let uplink = session.uplink();
-
-        let step_task = tokio::spawn(async move {
-            let action = session.step().await.unwrap();
-            (session, action)
-        });
-
-        // Give step_task a chance to enter transport.next_event().await.
-        tokio::task::yield_now().await;
-        uplink.send_user_audio(&[11, 22, 33, 44]).await.unwrap();
-        assert_eq!(
-            uplink_state.sent_audio.lock().unwrap().as_slice(),
-            &[vec![11, 22, 33, 44]]
-        );
-
-        events_tx
-            .send(DuplexEvent::TranscriptDelta {
-                role: "user".into(),
-                text: "hello".into(),
-            })
-            .unwrap();
-        let (_session, action) = tokio::time::timeout(Duration::from_secs(2), step_task)
-            .await
-            .expect("step should finish once downlink event arrives")
-            .unwrap();
-        assert_eq!(
-            action,
-            Some(DuplexAction::Transcript {
-                role: "user".into(),
-                text: "hello".into(),
-            })
-        );
-    });
-}
-
-#[test]
-fn slow_agent_invoker_does_not_block_barge_in_or_other_downlink_events() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let invoker = Arc::new(GatedAgentInvoker {
-            started: Arc::clone(&started),
-            release: Arc::clone(&release),
-            reply: "Slow agent finished.".into(),
-        });
-        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
-        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
-
-        events_tx.send(DuplexEvent::ResponseStarted).unwrap();
-        events_tx
-            .send(DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "slow-1".into(),
-                name: DUPLEX_AGENT_TOOL_NAME.into(),
-                arguments_json: r#"{"prompt":"Run the full test suite"}"#.into(),
-            }))
-            .unwrap();
-        events_tx.send(DuplexEvent::BargeIn).unwrap();
-
-        // BargeIn must be processed immediately even while the agent turn is blocked on `release`.
-        let action = tokio::time::timeout(Duration::from_secs(2), session.step())
-            .await
-            .expect("step must not block on slow agent invoker")
-            .unwrap();
-        assert_eq!(action, Some(DuplexAction::StopPlayback));
-        assert_eq!(uplink_state.cancel_count.load(Ordering::SeqCst), 1);
-
-        // Wait until the background task is definitely running, then release it.
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
-            .await
-            .expect("background agent task should have started");
-        release.notify_one();
-
-        let completed = tokio::time::timeout(Duration::from_secs(2), session.step())
-            .await
-            .expect("completed tool result should arrive once released")
-            .unwrap();
-        assert_eq!(
-            completed,
-            Some(DuplexAction::AgentToolCompleted {
-                call_id: "slow-1".into(),
-                prompt: "Run the full test suite".into(),
-                reply: "Slow agent finished.".into(),
-            })
-        );
-        assert_eq!(
-            uplink_state.sent_tool_results.lock().unwrap().as_slice(),
-            &[("slow-1".to_owned(), "Slow agent finished.".to_owned())]
-        );
-    });
-}
-
-#[test]
-fn malformed_tool_json_and_failing_invoker_send_error_output_without_stranding_call() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let invoker = Arc::new(FailingAgentInvoker {
-            message: "Agent worker is temporarily busy.".into(),
-        });
-        let (transport, events_tx, uplink_state) = MockDuplexTransport::channel();
-        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
-
-        // 1. Malformed JSON arguments: must send error function_call_output and keep session open.
-        events_tx
-            .send(DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "bad-json".into(),
-                name: DUPLEX_AGENT_TOOL_NAME.into(),
-                arguments_json: "{not valid json".into(),
-            }))
-            .unwrap();
-        let action1 = session.step().await.unwrap().unwrap();
-        match action1 {
-            DuplexAction::AgentToolCompleted { call_id, reply, .. } => {
-                assert_eq!(call_id, "bad-json");
-                let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
-                assert!(parsed["error"].as_str().is_some_and(|s| !s.is_empty()));
-            }
-            other => panic!("expected error tool completion, got {other:?}"),
-        }
-
-        // 2. Failing invoker: must also send error function_call_output for call_id and keep session open.
-        events_tx
-            .send(DuplexEvent::ToolCall(DuplexToolCall {
-                call_id: "failed-run".into(),
-                name: DUPLEX_AGENT_TOOL_NAME.into(),
-                arguments_json: r#"{"prompt":"Check deployment status"}"#.into(),
-            }))
-            .unwrap();
-        let action2 = session.step().await.unwrap().unwrap();
-        match action2 {
-            DuplexAction::AgentToolCompleted {
-                call_id,
-                prompt,
-                reply,
-            } => {
-                assert_eq!(call_id, "failed-run");
-                assert_eq!(prompt, "Check deployment status");
-                let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
-                assert_eq!(parsed["error"], "Agent worker is temporarily busy.");
-            }
-            other => panic!("expected error tool completion, got {other:?}"),
-        }
-
-        // Verify both tool calls were sent back over uplink (never stranded).
-        let sent = uplink_state.sent_tool_results.lock().unwrap().clone();
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0].0, "bad-json");
-        assert_eq!(sent[1].0, "failed-run");
-
-        // Session is still healthy for subsequent events.
-        events_tx
-            .send(DuplexEvent::TranscriptDelta {
-                role: "assistant".into(),
-                text: "Let me try again.".into(),
-            })
-            .unwrap();
-        assert_eq!(
-            session.step().await.unwrap(),
-            Some(DuplexAction::Transcript {
-                role: "assistant".into(),
-                text: "Let me try again.".into(),
-            })
-        );
-    });
-}
-
-#[test]
-fn openai_realtime_codec_serializes_tool_and_parses_events() {
-    let update = OpenAiRealtimeCodec::session_update_frame("alloy", "Be concise.");
-    let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
-    assert_eq!(parsed["type"], "session.update");
+fn openai_realtime_codec_builds_the_ga_session_update() {
+    let update: serde_json::Value = serde_json::from_str(
+        &OpenAiRealtimeCodec::session_update_frame("marin", "Be concise."),
+    )
+    .unwrap();
+    assert_eq!(update["type"], "session.update");
+    let session = &update["session"];
+    assert_eq!(session["type"], "realtime");
+    assert_eq!(session["output_modalities"], serde_json::json!(["audio"]));
+    assert_eq!(session["instructions"], "Be concise.");
+    let pcm_24k = serde_json::json!({ "type": "audio/pcm", "rate": 24_000 });
+    assert_eq!(session["audio"]["input"]["format"], pcm_24k);
     assert_eq!(
-        parsed["session"]["input_audio_transcription"]["model"],
+        session["audio"]["input"]["transcription"]["model"],
         "gpt-4o-mini-transcribe"
     );
     assert_eq!(
-        parsed["session"]["tools"][0]["name"],
-        DUPLEX_AGENT_TOOL_NAME
+        session["audio"]["input"]["turn_detection"]["type"],
+        "server_vad"
     );
+    assert_eq!(session["audio"]["output"]["format"], pcm_24k);
+    assert_eq!(session["audio"]["output"]["voice"], "marin");
+    assert_eq!(session["tools"][0]["type"], "function");
+    assert_eq!(session["tools"][0]["name"], DUPLEX_AGENT_TOOL_NAME);
+    assert_eq!(session["tool_choice"], "auto");
+    for beta_field in [
+        "modalities",
+        "voice",
+        "input_audio_format",
+        "output_audio_format",
+        "input_audio_transcription",
+        "turn_detection",
+    ] {
+        assert!(
+            session.get(beta_field).is_none(),
+            "beta session field `{beta_field}` must not be sent"
+        );
+    }
+}
 
+/// Row 1053 D4: an OpenAI account with no API credit ended the live voice with a raw error nobody read; the account
+/// errors a person can fix end it with a sentence that says how, and never quote OpenAI's text (it can hold key
+/// characters).
+#[test]
+fn openai_account_errors_end_the_live_voice_with_a_plain_reason() {
+    let reason = |frame: &str| match OpenAiRealtimeCodec::parse_server_frame(frame) {
+        Some(DuplexEvent::SessionClosed {
+            reason: Some(reason),
+        }) => reason,
+        other => panic!("expected a closing reason, got {other:?}"),
+    };
+    let no_credit = reason(
+        r#"{"type":"error","error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}"#,
+    );
+    assert!(
+        no_credit.starts_with("Your OpenAI account has no API credit."),
+        "{no_credit}"
+    );
+    let bad_key = reason(
+        r#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_api_key","message":"Incorrect API key provided: sk-abc***wxyz."}}"#,
+    );
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"response.created"}"#),
+        bad_key,
+        "OpenAI refused the saved API key. Replace it in Settings → Voice."
+    );
+    assert!(!bad_key.contains("sk-"));
+    let limited = reason(
+        r#"{"type":"error","error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached."}}"#,
+    );
+    assert!(
+        limited.starts_with("OpenAI is limiting requests"),
+        "{limited}"
+    );
+}
+
+#[test]
+fn openai_realtime_codec_parses_ga_server_events() {
+    let parse = OpenAiRealtimeCodec::parse_server_frame;
+    assert_eq!(
+        parse(r#"{"type":"response.created"}"#),
         Some(DuplexEvent::ResponseStarted)
     );
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"response.done"}"#),
+        parse(r#"{"type":"response.done"}"#),
         Some(DuplexEvent::ResponseFinished)
     );
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"response.cancelled"}"#),
-        Some(DuplexEvent::ResponseFinished)
-    );
-
-    let audio_event = OpenAiRealtimeCodec::parse_server_frame(
-        r#"{"type":"response.audio.delta","delta":"AQIDBA=="}"#,
-    );
-    assert_eq!(
-        audio_event,
+        parse(r#"{"type":"response.output_audio.delta","delta":"AQIDBA=="}"#),
         Some(DuplexEvent::AudioDelta {
             pcm: vec![1, 2, 3, 4],
             sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
         })
     );
-
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(r#"{"type":"input_audio_buffer.speech_started"}"#),
+        parse(r#"{"type":"response.output_audio_transcript.delta","delta":"The office "}"#),
+        Some(DuplexEvent::TranscriptDelta {
+            role: "assistant".into(),
+            text: "The office ".into(),
+        })
+    );
+    assert_eq!(
+        parse(
+            r#"{"type":"response.output_audio_transcript.done","transcript":"The office is open."}"#
+        ),
+        Some(DuplexEvent::TranscriptFinal {
+            role: "assistant".into(),
+            text: "The office is open.".into(),
+        })
+    );
+    assert_eq!(
+        parse(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Is it open?"}"#
+        ),
+        Some(DuplexEvent::TranscriptFinal {
+            role: "user".into(),
+            text: "Is it open?".into(),
+        })
+    );
+    assert_eq!(
+        parse(r#"{"type":"input_audio_buffer.speech_started"}"#),
         Some(DuplexEvent::BargeIn)
     );
-
-    let call_event = OpenAiRealtimeCodec::parse_server_frame(
-        r#"{"type":"response.function_call_arguments.done","call_id":"fc_1","name":"ask_chariox_agent","arguments":"{\"prompt\":\"hi\"}"}"#,
+    assert_eq!(
+        parse(r#"{"type":"input_audio_buffer.speech_stopped"}"#),
+        Some(DuplexEvent::SpeechStopped)
     );
     assert_eq!(
-        call_event,
+        parse(
+            r#"{"type":"response.function_call_arguments.done","call_id":"fc_1","name":"ask_chariox_agent","arguments":"{\"prompt\":\"hi\"}"}"#
+        ),
         Some(DuplexEvent::ToolCall(DuplexToolCall {
             call_id: "fc_1".into(),
             name: DUPLEX_AGENT_TOOL_NAME.into(),
             arguments_json: r#"{"prompt":"hi"}"#.into(),
         }))
     );
-
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(
+        parse(
             r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"no active response"}}"#
         ),
         Some(DuplexEvent::RecoverableError {
@@ -703,7 +270,7 @@ fn openai_realtime_codec_serializes_tool_and_parses_events() {
         })
     );
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(
+        parse(
             r#"{"type":"error","error":{"code":"conversation_already_has_active_response","message":"busy"}}"#
         ),
         Some(DuplexEvent::RecoverableError {
@@ -712,100 +279,106 @@ fn openai_realtime_codec_serializes_tool_and_parses_events() {
         })
     );
     assert_eq!(
-        OpenAiRealtimeCodec::parse_server_frame(
+        parse(
             r#"{"type":"error","error":{"code":"invalid_request_error","message":"bad session"}}"#
         ),
         Some(DuplexEvent::SessionClosed {
-            reason: Some("bad session".into()),
+            reason: Some("OpenAI ended the live voice: bad session".into()),
         })
     );
+
+    for beta_event in [
+        r#"{"type":"response.audio.delta","delta":"AQIDBA=="}"#,
+        r#"{"type":"response.audio_transcript.delta","delta":"hi"}"#,
+        r#"{"type":"response.audio_transcript.done","transcript":"hi"}"#,
+        r#"{"type":"response.cancelled"}"#,
+    ] {
+        assert_eq!(
+            parse(beta_event),
+            None,
+            "beta event must be ignored: {beta_event}"
+        );
+    }
 }
 
-#[test]
-fn openai_realtime_transport_supports_concurrent_uplink_downlink_and_ping_pong() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+#[tokio::test]
+async fn openai_realtime_transport_streams_uplink_while_reading_downlink_and_answers_ping() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let first = next_ws_json(&mut ws).await;
+        assert_eq!(first["type"], "session.update");
+        assert_eq!(first["session"]["type"], "realtime");
+
+        // Uplink audio arrives while the client is blocked reading the downlink.
+        let audio = next_ws_json(&mut ws).await;
+        assert_eq!(audio["type"], "input_audio_buffer.append");
+
+        ws.send(Message::Ping(b"ping-check".to_vec().into()))
+            .await
+            .unwrap();
+        let pong = ws.next().await.unwrap().unwrap();
+        assert_eq!(pong, Message::Pong(b"ping-check".to_vec().into()));
+
+        ws.send(Message::Text(
+            r#"{"type":"response.output_audio.delta","delta":"AQIDBA=="}"#.into(),
+        ))
+        .await
         .unwrap();
-    runtime.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-
-            // First frame must be session.update with input_audio_transcription.
-            let first = ws.next().await.unwrap().unwrap();
-            let text = first.into_text().unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-            assert_eq!(parsed["type"], "session.update");
-            assert_eq!(
-                parsed["session"]["input_audio_transcription"]["model"],
-                "gpt-4o-mini-transcribe"
-            );
-
-            // Receive uplink audio while client is concurrently awaiting downlink.
-            let audio_frame = ws.next().await.unwrap().unwrap();
-            let audio_json: serde_json::Value =
-                serde_json::from_str(audio_frame.into_text().unwrap().as_str()).unwrap();
-            assert_eq!(audio_json["type"], "input_audio_buffer.append");
-
-            // Send Ping and verify Pong comes back cleanly.
-            ws.send(Message::Ping(b"ping-check".to_vec().into()))
-                .await
-                .unwrap();
-            let pong = ws.next().await.unwrap().unwrap();
-            assert_eq!(pong, Message::Pong(b"ping-check".to_vec().into()));
-
-            // Send response audio delta to unblock client step().
-            ws.send(Message::Text(
-                r#"{"type":"response.audio.delta","delta":"AQIDBA=="}"#.into(),
-            ))
-            .await
-            .unwrap();
-
-            // Wait for client close frame.
-            let _ = ws.next().await;
-        });
-
-        let url = format!("ws://{addr}");
-        let transport =
-            OpenAiRealtimeTransport::connect_url(&url, "sk-test-key", "alloy", "Be concise.")
-                .await
-                .unwrap();
-        let invoker = Arc::new(RecordingAgentInvoker {
-            calls: Mutex::new(Vec::new()),
-            reply: "ok".into(),
-        });
-        let mut session = DuplexSession::new("room-1", "agent-1", transport, invoker);
-        let uplink = session.uplink();
-
-        let step_handle = tokio::spawn(async move {
-            let action = session.step().await.unwrap();
-            (session, action)
-        });
-
-        // Stream audio over uplink while step_handle is actively polling downlink.
-        uplink.send_user_audio(&[10, 20, 30, 40]).await.unwrap();
-
-        let (mut session, action) = tokio::time::timeout(Duration::from_secs(3), step_handle)
-            .await
-            .expect("full-duplex step should complete")
-            .unwrap();
-        assert_eq!(
-            action,
-            Some(DuplexAction::PlayAudio {
-                pcm: vec![1, 2, 3, 4],
-                sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-            })
-        );
-        session.close().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), server)
-            .await
-            .expect("mock server should finish cleanly")
-            .unwrap();
+        let _ = ws.next().await;
     });
+
+    let mut transport = OpenAiRealtimeTransport::connect_url(
+        &format!("ws://{addr}"),
+        "sk-test-key",
+        "marin",
+        "Be concise.",
+    )
+    .await
+    .unwrap();
+    let uplink = transport.uplink();
+    let reader = tokio::spawn(async move {
+        let event = transport.next_event().await.unwrap();
+        (transport, event)
+    });
+
+    uplink.send_user_audio(&[10, 20, 30, 40]).await.unwrap();
+
+    let (_transport, event) = tokio::time::timeout(Duration::from_secs(3), reader)
+        .await
+        .expect("downlink event should arrive while uplink streams")
+        .unwrap();
+    assert_eq!(
+        event,
+        Some(DuplexEvent::AudioDelta {
+            pcm: vec![1, 2, 3, 4],
+            sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+        })
+    );
+    uplink.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("mock server should finish cleanly")
+        .unwrap();
+}
+
+async fn next_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> serde_json::Value {
+    while let Some(frame) = ws.next().await {
+        match frame.expect("valid websocket frame") {
+            Message::Text(text) => {
+                return serde_json::from_str(text.as_str()).expect("valid JSON websocket frame");
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected websocket frame from duplex client: {other:?}"),
+        }
+    }
+    panic!("websocket closed before expected client frame");
 }
 
 #[test]
@@ -881,168 +454,6 @@ fn openai_realtime_transport_rejects_non_wss_non_loopback_url() {
     });
 }
 
-async fn next_ws_json(
-    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-) -> serde_json::Value {
-    while let Some(frame) = ws.next().await {
-        match frame.expect("valid websocket frame") {
-            Message::Text(text) => {
-                return serde_json::from_str(text.as_str()).expect("valid JSON websocket frame");
-            }
-            Message::Ping(_) | Message::Pong(_) => continue,
-            other => panic!("unexpected websocket frame from duplex client: {other:?}"),
-        }
-    }
-    panic!("websocket closed before expected client frame");
-}
-
-#[tokio::test]
-async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() {
-    let total_start = Instant::now();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let ws_url = format!("ws://{addr}");
-    let server_audio_pcm: Vec<u8> = vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
-    let expected_pcm = server_audio_pcm.clone();
-
-    let server = tokio::spawn(async move {
-        let (stream, _peer) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-
-        // 1. Client registers ask_chariox_agent via session.update on connect.
-        let session_update = next_ws_json(&mut ws).await;
-        assert_eq!(session_update["type"], "session.update");
-        assert_eq!(
-            session_update["session"]["tools"][0]["name"],
-            DUPLEX_AGENT_TOOL_NAME
-        );
-        assert_eq!(
-            session_update["session"]["turn_detection"]["type"],
-            "server_vad"
-        );
-
-        // 2. Idle speech_started must NOT trigger a spurious response.cancel; uplink audio arrives cleanly.
-        ws.send(Message::Text(
-            serde_json::json!({ "type": "input_audio_buffer.speech_started" })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let uplink_frame = next_ws_json(&mut ws).await;
-        assert_eq!(uplink_frame["type"], "input_audio_buffer.append");
-
-        // 3. Server invokes ask_chariox_agent over the real WebSocket.
-        let tool_call_start = Instant::now();
-        let tool_call_frame = serde_json::json!({
-            "type": "response.function_call_arguments.done",
-            "call_id": "fc_vo07_1",
-            "name": DUPLEX_AGENT_TOOL_NAME,
-            "arguments": r#"{"prompt":"check build status"}"#,
-        });
-        ws.send(Message::Text(tool_call_frame.to_string().into()))
-            .await
-            .unwrap();
-
-        // 4. Client returns conversation.item.create + response.create with agent reply.
-        let item_create = next_ws_json(&mut ws).await;
-        assert_eq!(item_create["type"], "conversation.item.create");
-        assert_eq!(item_create["item"]["type"], "function_call_output");
-        assert_eq!(item_create["item"]["call_id"], "fc_vo07_1");
-        assert_eq!(item_create["item"]["output"], "Build passed with 0 errors.");
-
-        let response_create = next_ws_json(&mut ws).await;
-        assert_eq!(response_create["type"], "response.create");
-        let tool_roundtrip_us = tool_call_start.elapsed().as_micros();
-
-        // 5. Server streams PCM audio delta, then signals user speech barge-in.
-        let encoded_pcm = base64::engine::general_purpose::STANDARD.encode(&server_audio_pcm);
-        let audio_frame = serde_json::json!({
-            "type": "response.audio.delta",
-            "delta": encoded_pcm,
-        });
-        ws.send(Message::Text(audio_frame.to_string().into()))
-            .await
-            .unwrap();
-
-        let barge_in_start = Instant::now();
-        let speech_started = serde_json::json!({
-            "type": "input_audio_buffer.speech_started",
-        });
-        ws.send(Message::Text(speech_started.to_string().into()))
-            .await
-            .unwrap();
-
-        // 6. Client sends response.cancel over the real WebSocket on active barge-in.
-        let cancel_frame = next_ws_json(&mut ws).await;
-        assert_eq!(cancel_frame["type"], "response.cancel");
-        let barge_in_cancel_us = barge_in_start.elapsed().as_micros();
-
-        (tool_roundtrip_us, barge_in_cancel_us)
-    });
-
-    let invoker = Arc::new(RecordingAgentInvoker {
-        calls: Mutex::new(Vec::new()),
-        reply: "Build passed with 0 errors.".into(),
-    });
-    let connect_start = Instant::now();
-    let transport = OpenAiRealtimeTransport::connect_url(
-        &ws_url,
-        "test-loopback-key",
-        "alloy",
-        "Be concise and direct.",
-    )
-    .await
-    .unwrap();
-    let connect_us = connect_start.elapsed().as_micros();
-    let mut session = DuplexSession::new("room-vo07", "agent-vo07", transport, invoker.clone());
-    let uplink = session.uplink();
-
-    // Idle speech_started stops playback locally without sending response.cancel, and uplink sends concurrently.
-    let idle_barge = session.step().await.unwrap().unwrap();
-    assert_eq!(idle_barge, DuplexAction::StopPlayback);
-    uplink.send_user_audio(&[9, 8, 7, 6]).await.unwrap();
-
-    let tool_action = session.step().await.unwrap().unwrap();
-    assert_eq!(
-        tool_action,
-        DuplexAction::AgentToolCompleted {
-            call_id: "fc_vo07_1".into(),
-            prompt: "check build status".into(),
-            reply: "Build passed with 0 errors.".into(),
-        }
-    );
-    assert_eq!(
-        invoker.calls.lock().unwrap().as_slice(),
-        &[(
-            "room-vo07".to_owned(),
-            "agent-vo07".to_owned(),
-            "check build status".to_owned()
-        )]
-    );
-
-    let audio_action = session.step().await.unwrap().unwrap();
-    assert_eq!(
-        audio_action,
-        DuplexAction::PlayAudio {
-            pcm: expected_pcm,
-            sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
-        }
-    );
-    assert!(!session.is_interrupted());
-
-    let barge_in_action = session.step().await.unwrap().unwrap();
-    assert_eq!(barge_in_action, DuplexAction::StopPlayback);
-    assert!(session.is_interrupted());
-
-    session.close().await.unwrap();
-    let (tool_roundtrip_us, barge_in_cancel_us) = server.await.unwrap();
-    let total_us = total_start.elapsed().as_micros();
-    println!(
-        "VO-07 loopback WebSocket: addr={addr} connect_us={connect_us} tool_roundtrip_us={tool_roundtrip_us} barge_in_cancel_us={barge_in_cancel_us} total_us={total_us}"
-    );
-}
-
 #[test]
 fn row1053_openai_guidance_frames_include_session_update_system_item_and_optional_response_create()
 {
@@ -1055,6 +466,7 @@ fn row1053_openai_guidance_frames_include_session_update_system_item_and_optiona
     let v1: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
     let v2: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
     assert_eq!(v0["type"], "session.update");
+    assert_eq!(v0["session"]["type"], "realtime");
     assert_eq!(v0["session"]["instructions"], "New call instructions.");
     assert_eq!(v1["type"], "conversation.item.create");
     assert_eq!(v1["item"]["role"], "system");
@@ -1077,6 +489,10 @@ fn row1053_gemini_live_codec_encodes_and_parses_audio_guidance_barge_in_and_tool
     ))
     .unwrap();
     assert_eq!(setup["setup"]["model"], GEMINI_LIVE_DEFAULT_MODEL);
+    assert_eq!(
+        GEMINI_LIVE_DEFAULT_MODEL,
+        "models/gemini-2.5-flash-native-audio-preview-12-2025"
+    );
     assert_eq!(
         setup["setup"]["tools"][0]["functionDeclarations"][0]["name"],
         DUPLEX_AGENT_TOOL_NAME
@@ -1118,6 +534,7 @@ fn row1053_gemini_live_codec_encodes_and_parses_audio_guidance_barge_in_and_tool
                 role: "user".into(),
                 text: "Hello".into(),
             },
+            DuplexEvent::ResponseStarted,
             DuplexEvent::TranscriptDelta {
                 role: "assistant".into(),
                 text: "Hi there".into(),
@@ -1149,4 +566,115 @@ fn row1053_gemini_live_codec_encodes_and_parses_audio_guidance_barge_in_and_tool
             arguments_json: "{\"prompt\":\"check calendar\"}".into(),
         })]
     );
+}
+
+#[test]
+fn gemini_turn_tracker_opens_one_response_per_turn() {
+    let output = |text: &str| {
+        serde_json::json!({ "serverContent": { "outputTranscription": { "text": text } } })
+            .to_string()
+    };
+    let frames = [
+        output("Monday "),
+        output("is free."),
+        serde_json::json!({ "serverContent": { "generationComplete": true } }).to_string(),
+        serde_json::json!({ "serverContent": { "turnComplete": true } }).to_string(),
+        output("Anything "),
+        serde_json::json!({ "serverContent": { "interrupted": true } }).to_string(),
+        output("Sure."),
+    ];
+    let mut tracker = GeminiTurnTracker::default();
+    let events: Vec<DuplexEvent> = frames
+        .iter()
+        .flat_map(|frame| {
+            tracker
+                .track(GeminiLiveCodec::parse_server_frame(frame))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let assistant = |text: &str| DuplexEvent::TranscriptDelta {
+        role: "assistant".into(),
+        text: text.into(),
+    };
+    assert_eq!(
+        events,
+        vec![
+            DuplexEvent::ResponseStarted,
+            assistant("Monday "),
+            assistant("is free."),
+            DuplexEvent::ResponseFinished,
+            DuplexEvent::ResponseStarted,
+            assistant("Anything "),
+            DuplexEvent::BargeIn,
+            DuplexEvent::ResponseStarted,
+            assistant("Sure."),
+        ]
+    );
+}
+
+#[test]
+fn live_voice_auto_talks_live_whenever_the_chosen_providers_key_is_saved() {
+    use super::{LiveVoiceMode, LiveVoicePick, LiveVoiceSettings};
+    let auto = LiveVoiceSettings::default();
+    assert_eq!(
+        auto.pick(&["gemini", "openai"]),
+        LiveVoicePick::Live {
+            provider_id: "gemini".into(),
+            voice: None
+        },
+        "with none chosen, the first provider whose key is saved"
+    );
+    let LiveVoicePick::StepByStep {
+        reason: Some(reason),
+    } = auto.pick(&[])
+    else {
+        panic!("no key: the step-by-step voices, with the reason");
+    };
+    assert!(reason.contains("Settings → Voice"), "{reason}");
+
+    let openai = LiveVoiceSettings {
+        mode: LiveVoiceMode::Auto,
+        provider: Some("openai".into()),
+        voice: Some("marin".into()),
+    };
+    assert_eq!(
+        openai.pick(&["gemini", "openai"]),
+        LiveVoicePick::Live {
+            provider_id: "openai".into(),
+            voice: Some("marin".into())
+        }
+    );
+    let LiveVoicePick::StepByStep {
+        reason: Some(reason),
+    } = openai.pick(&["gemini"])
+    else {
+        panic!("the chosen provider has no key: never another provider");
+    };
+    assert!(reason.contains("OpenAI"), "{reason}");
+
+    let off = LiveVoiceSettings {
+        mode: LiveVoiceMode::Off,
+        ..openai
+    };
+    assert_eq!(
+        off.pick(&["openai"]),
+        LiveVoicePick::StepByStep { reason: None }
+    );
+}
+
+#[test]
+fn live_voice_choice_names_only_live_voice_providers() {
+    use super::LiveVoiceSettings;
+    let choice = |provider: &str| LiveVoiceSettings {
+        provider: Some(provider.into()),
+        ..LiveVoiceSettings::default()
+    };
+    assert_eq!(
+        choice(" Gemini ").normalized().unwrap().provider.as_deref(),
+        Some("gemini")
+    );
+    for refused in ["elevenlabs", "local-piper", "codex"] {
+        let reason = choice(refused).normalized().unwrap_err();
+        assert!(reason.contains("openai, gemini"), "{refused}: {reason}");
+    }
 }

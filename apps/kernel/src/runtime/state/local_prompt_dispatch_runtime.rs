@@ -1437,7 +1437,7 @@ impl KernelRuntimeState {
                         .clone()
                         .map(|failure| super::prompt::FailedDeliveryOutcome {
                             failure,
-                            provider_termination,
+                            provider_termination: provider_termination.clone(),
                         }),
                 ) {
                 Ok(Some(released_claim)) => (true, released_claim),
@@ -1454,29 +1454,49 @@ impl KernelRuntimeState {
                             "error": settlement_error.to_string(),
                         }),
                     );
-                    // A turn whose removal is durable ended too; its settlement's retry finishes it.
-                    let cancelled = failed_prompt_matches
-                        && (owned
-                            .end_failed_delivery_turn_only(
+                    // One owner finishes it: a turn whose removal is durable by its held turn's
+                    // retry, any other by this delivery's own retry once its writes land. Both end
+                    // the turn and promote the agent's queue; until then the turn keeps its prompt.
+                    if let Some(failed_prompt) =
+                        failed_prompt.as_ref().filter(|_| failed_prompt_matches)
+                    {
+                        if owned.retry_held_turn_settlement(
+                            &dispatch.session_id,
+                            &dispatch.agent_id,
+                            &dispatch.prompt_id,
+                            &dispatch.provider_run_id,
+                            0,
+                        ) {
+                            owned.record_failed_request(
                                 &dispatch.session_id,
-                                &dispatch.agent_id,
-                                failure.clone(),
-                                &shown_failure,
-                            )
-                            .is_ok()
-                            || owned.retry_held_turn_settlement(
-                                &dispatch.session_id,
-                                &dispatch.agent_id,
-                                &dispatch.prompt_id,
                                 &dispatch.provider_run_id,
-                                0,
-                            ));
-                    let released_claim = if cancelled {
-                        owned.clear_prompt_activity(&dispatch.provider_run_id)
-                    } else {
-                        false
-                    };
-                    (cancelled, released_claim)
+                                &dispatch.agent_id,
+                                failed_prompt,
+                                failure.as_ref(),
+                            );
+                        } else {
+                            owned.retry_failed_local_delivery(
+                                crate::provider::FinishedProviderPromptSubmitJob {
+                                    session_id: dispatch.session_id.clone(),
+                                    provider_run_id: dispatch.provider_run_id.clone(),
+                                    agent_id: dispatch.agent_id.clone(),
+                                    prompt_id: dispatch.prompt_id.clone(),
+                                    result: Err(DaemonError::LocalTransport {
+                                        operation: "durable_state.settle_failed_delivery",
+                                        message: settlement_error.to_string(),
+                                    }),
+                                    settlement_retry_attempt: 0,
+                                    failure: crate::provider::DeliveryFailureReport::Local {
+                                        reason: shown_failure.clone(),
+                                        outcome: failure.clone(),
+                                        provider_termination,
+                                    },
+                                },
+                                &settlement_error,
+                            );
+                        }
+                    }
+                    (false, false)
                 }
             };
             if let Some(failed_prompt) = failed_prompt

@@ -1631,7 +1631,12 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
 
 1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
-   from the containment layer; macOS cannot reach a member that left the group).
+   from the containment layer; macOS cannot reach a member that left the group). By default
+   `events.process` launches `argv` confined inside Bubblewrap/Seatbelt (`confinement: "confined"`).
+   An owner-acting Chariox Full-access unrestricted build run on a local host kernel (not a leased
+   worker, guest, non-owner, or managed-isolation kernel) may pass `confinement: "unconfined"` for
+   namespace-using commands and tests; there is no silent fallback, and the tool response,
+   `process_output_matched`, and `process_exited` events report the `confinement` mode that ran.
 2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
    be a running process of the agent's own run: on Linux it carries the run's
    `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it
@@ -8976,8 +8981,9 @@ like `CancelAgentWork`) stops what the wait is on (its timers, watched processes
 registered for the wait. The wait's `provider_tool` row (which now also carries `task_id`) is rewritten in place as
 `"status":"completed"` with `woken_by {kind:"cancelled"}`. A goal's wait is refused (stop the goal), and so is a task that has
 other open work. `RoomListItemActivitySummary.waiting` and `AgentRuntimeActivity.waiting` (omitted when false) say that
-an agent has armed waits or events (a task in a wait, or a scheduled, starting or running timer or source); the Room summary
-carries the count as `waiting_agent_count`. A `SessionHistoryOutlineTurn` the kernel started itself (an inbox wake of a
+an agent is registered for an event the kernel controls (a task in a wait, a scheduled, starting or running timer or source,
+or a card it asked that waits on an answer); the Room summary carries the count as `waiting_agent_count`. In the Room list an
+agent whose turn runs is `working` and never `waiting`: waiting is the time between turns. A `SessionHistoryOutlineTurn` the kernel started itself (an inbox wake of a
 waiting agent, or a schedule, HTTP or notification trigger) carries `system_prompt: true`; the outline now keeps the text of a
 wake prompt, which it used to blank. Focused check: `cargo test -p chariox-kernel --lib -- owner_wait system_prompt r16_ protocol_shapes`.
 
@@ -9692,3 +9698,19 @@ release.
 `chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
 `unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
 Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.
+
+## Assistants (local 1041, rows 1134 and 1162)
+
+`docs/ASSISTANTS.md` is the design. One request keeps the person's assistants on a machine:
+`Assistants { action: list | create | ensure_default | set_default | rename | delete, ... }`, answered by
+`Assistants { result: { kind: listed | created | ensured | updated | deleted, ... } }`. Only the machine's owner, or an
+agent acting as the owner (an assistant included, itself too), may send it (`assistant_refused` otherwise).
+`ensure_default` is atomic: it returns the machine's default assistant, or makes one with the given choices and makes it
+the default, so two clients sending a first prompt at once get the same assistant.
+
+`AssistantView` names the assistant, its provider, model, account and effort, whether it is this machine's default and
+since when (`default_since_ms`; the person's default is the newest across machines), the machine's name, its activity
+(`idle | working | waiting`) and its `thread { session_id, agent_id }`. The thread is a hidden Room: prompt it and read
+it with the Room requests (`AttachToSession`, `SubmitPrompt`, history). It never appears in Room lists; owner clients
+see the machine's assistants in `RoomListSnapshot.assistants`, and a change to one changes the snapshot's versions, so
+every client following the Room list hears of it. In that Room `SpawnAgent` and workflow creation are refused.
