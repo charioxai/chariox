@@ -227,18 +227,41 @@ export function createMessageListView({
       }
     }
 
+    const isSyncing =
+      Boolean(state.syncing) ||
+      (state.accounts ?? []).some(
+        (a) =>
+          a.status === 'syncing' &&
+          (state.unifiedInbox || !state.selectedAccountId || a.id === state.selectedAccountId),
+      );
+
     if (statusEl) {
       const folderName = state.selectedFolder || 'All Mail';
-      statusEl.textContent = `${folderName} · ${items.length} ${state.uiPrefs.threadedView !== false ? 'conversations' : 'messages'}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      if (items.length === 0 && isSyncing) {
+        statusEl.textContent = `${folderName} · Syncing…`;
+      } else {
+        statusEl.textContent = `${folderName} · ${items.length} ${state.uiPrefs.threadedView !== false ? 'conversations' : 'messages'}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      }
     }
 
     if (!listEl) return;
     if (items.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'list-empty';
-      empty.textContent = state.searchFilters.rawQuery
-        ? 'No messages match your search.'
-        : 'No messages in this folder.';
+      if (!state.searchFilters.rawQuery && isSyncing) {
+        empty.classList.add('list-empty-syncing');
+        const heading = document.createElement('p');
+        heading.className = 'list-empty-title';
+        heading.textContent = 'Syncing your mail…';
+        const hint = document.createElement('p');
+        hint.className = 'list-empty-hint';
+        hint.textContent = 'Your messages will appear here automatically.';
+        empty.append(heading, hint);
+      } else {
+        empty.textContent = state.searchFilters.rawQuery
+          ? 'No messages match your search.'
+          : 'No messages in this folder.';
+      }
       listEl.replaceChildren(empty);
       return;
     }

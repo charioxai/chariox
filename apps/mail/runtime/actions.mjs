@@ -250,6 +250,21 @@ export class MailActions {
     // Ensure default INBOX folder row exists immediately so UI can render.
     this.db.upsertFolder({ accountId: account.id, path: 'INBOX', specialUse: 'inbox' });
     this.sync?.startIdle?.(account.id);
+    this.sync?.startPeriodicPoll?.();
+    if (typeof this.sync?.syncAccount === 'function') {
+      this.db.setAccountStatus(account.id, 'syncing', null);
+      this.recordChange('account_registered', { accountId: account.id });
+      queueMicrotask(() => {
+        this.sync.syncAccount(account.id).catch((err) => {
+          this.log?.write?.(
+            'debug',
+            'initial account sync failed',
+            JSON.stringify({ accountId: account.id, error: err?.message ?? String(err) }),
+          );
+        });
+      });
+      return { account: this.db.getAccount(account.id) ?? account };
+    }
     this.recordChange('account_registered', { accountId: account.id });
     return { account };
   }

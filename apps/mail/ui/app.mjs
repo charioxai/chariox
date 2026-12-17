@@ -106,7 +106,13 @@ const state = {
   // Remote images the kernel loaded on the person's request, by address (chariox.images.load).
   loadedImages: new Map(),
   lastUndoToken: null,
+  syncing: false,
 };
+
+let manualSyncInFlight = false;
+function hasSyncingAccount() {
+  return (state.accounts ?? []).some((a) => a.status === 'syncing');
+}
 
 function persistLocalPrefs() {
   saveLocalUiPrefs({
@@ -694,7 +700,15 @@ const settings = createSettingsController({
   callBackend,
   callbacks: {
     onTabChange: () => settings.render(state),
-    onAccountsChanged: () => void refreshAll(),
+    onAccountsChanged: (detail) => {
+      if (detail?.added) {
+        settings.close();
+        state.syncing = true;
+        setStatus('Syncing…');
+        renderAll();
+      }
+      void refreshAll();
+    },
     async onUpdateAccountAppearance(accountId, patch) {
       state.accountAppearance[accountId] = {
         displayName: patch.displayName,
@@ -1025,22 +1039,30 @@ async function refreshAll() {
       state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
     updateHealthBanner();
+    state.syncing = manualSyncInFlight || hasSyncingAccount();
     phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
-    setStatus('Ready');
+    setStatus(state.syncing ? 'Syncing…' : 'Ready');
   } catch (err) {
     setStatus(err?.message || 'Error');
   }
 }
 
 async function triggerSync() {
+  manualSyncInFlight = true;
+  state.syncing = true;
   setStatus('Syncing…');
+  messageList.render(state);
   try {
     const input = !state.unifiedInbox && state.selectedAccountId ? { accountId: state.selectedAccountId } : {};
     await callBackend('mail_sync', input);
+    manualSyncInFlight = false;
     await refreshAll();
   } catch (err) {
+    manualSyncInFlight = false;
+    state.syncing = hasSyncingAccount();
+    messageList.render(state);
     setStatus(err?.message || 'Sync error');
   }
 }

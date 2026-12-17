@@ -348,7 +348,7 @@ export function createSettingsController({
       }
     };
 
-    const registerAccount = async (accountLabelOverride) => {
+    const registerAccount = async (accountLabelOverride, vaultBindingIdOverride = '') => {
       const email = emailInput.value.trim();
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
       if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
@@ -363,6 +363,7 @@ export function createSettingsController({
         authKind: authSel.value,
         vaultAccountLabel:
           accountLabelOverride || normalizeAccountLabel(vaultLabel.inp.value, 'mail-default'),
+        vaultBindingId: vaultBindingIdOverride || '',
         providerId: activeCfg.providerId || 'generic',
         imap: {
           host: imapHost.inp.value.trim(),
@@ -379,6 +380,7 @@ export function createSettingsController({
           username: email,
         },
       });
+      return id;
     };
 
     cancelOAuthBtn.addEventListener('click', async () => {
@@ -489,9 +491,12 @@ export function createSettingsController({
               } else if (flow.binding_status === 'bound') {
                 stopOAuthPoll();
                 try {
-                  await registerAccount(flow.bound_account?.account || payload.bind_on_complete.account);
+                  const accountId = await registerAccount(
+                    flow.bound_account?.account || payload.bind_on_complete.account,
+                    flow.bound_account?.vault_binding_id || '',
+                  );
                   statusMsg.textContent = `Connected ${email}.`;
-                  callbacks.onAccountsChanged?.();
+                  callbacks.onAccountsChanged?.({ added: true, accountId });
                 } catch (regErr) {
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
                 }
@@ -523,9 +528,9 @@ export function createSettingsController({
         return;
       }
       try {
-        await registerAccount();
+        const accountId = await registerAccount();
         statusMsg.textContent = `Connected ${email}.`;
-        callbacks.onAccountsChanged?.();
+        callbacks.onAccountsChanged?.({ added: true, accountId });
       } catch (err) {
         errBox.textContent = err?.message || 'Could not save account.';
       }
