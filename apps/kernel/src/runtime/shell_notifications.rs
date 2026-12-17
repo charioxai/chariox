@@ -225,13 +225,30 @@ fn card_created_at_ms(card: &PersonInboxCard) -> u64 {
 }
 
 /// The banner-worthy cards that wait for the person now: needs-you, call/SMS, and unread high
-/// notices, none that is snoozed.
-fn waiting(cards: &[PersonInboxCard]) -> Vec<(String, ShellText, ShellAlert)> {
+/// notices, none that is snoozed. While the device is `locked` the shell is given only each
+/// card's kind, the words of its lock card (row 1303): a shell may show its notifications over
+/// its own lock screen.
+fn waiting(cards: &[PersonInboxCard], locked: bool) -> Vec<(String, ShellText, ShellAlert)> {
     cards
         .iter()
         .filter(|card| is_banner_worthy(card))
-        .map(|card| (card.card_id.clone(), shell_text(card), shell_alert(card)))
+        .map(|card| {
+            let text = if locked {
+                kind_text(card)
+            } else {
+                shell_text(card)
+            };
+            (card.card_id.clone(), text, shell_alert(card))
+        })
         .collect()
+}
+
+fn kind_text(card: &PersonInboxCard) -> ShellText {
+    let (summary, body) = lock_screen_text(lock_screen_kind(card));
+    ShellText {
+        summary: summary.to_owned(),
+        body: body.to_owned(),
+    }
 }
 
 /// Brings what `shell` shows to `waiting`.
@@ -340,10 +357,13 @@ impl KernelRuntimeState {
     /// shown. A shell that starts later has nothing, and is shown everything that waits then.
     pub(crate) fn inbox_on_shell(&self, shell: Shell) -> InboxOnShell {
         let shown = if shell.present() {
-            waiting(&self.owner_inbox_cards().unwrap_or_default())
-                .into_iter()
-                .map(|(card_id, text, _)| (card_id, Shown { id: None, text }))
-                .collect()
+            waiting(
+                &self.owner_inbox_cards().unwrap_or_default(),
+                self.device_services().is_locked(),
+            )
+            .into_iter()
+            .map(|(card_id, text, _)| (card_id, Shown { id: None, text }))
+            .collect()
         } else {
             BTreeMap::new()
         };
@@ -356,6 +376,8 @@ impl KernelRuntimeState {
             mut shell,
             mut shown,
         } = view;
+        // Locking and unlocking change the words the shell may show, so they read again.
+        let mut lock_changes = self.device_services().subscribe_lock_changes();
         loop {
             if !shell.present() {
                 // Nothing is read for a shell that is not there.
@@ -382,7 +404,8 @@ impl KernelRuntimeState {
                     .filter(|card| periods.iter().any(|period| period.contains(&arrival(card))))
                     .map(|card| card.card_id.as_str())
                     .collect();
-                show_waiting(&mut shell, &mut shown, waiting(cards), &quiet).await;
+                let locked = self.device_services().is_locked();
+                show_waiting(&mut shell, &mut shown, waiting(cards, locked), &quiet).await;
             }
             let snooze_ends = cards
                 .iter()
@@ -393,6 +416,7 @@ impl KernelRuntimeState {
             tokio::select! {
                 () = self.wait_for_person_inbox_change_after(inbox_seen) => {}
                 () = self.wait_for_session_projection_change_after(sessions_seen) => {}
+                Ok(()) = lock_changes.changed() => {}
                 () = async {
                     match snooze_ends {
                         Some(left) => tokio::time::sleep(left).await,

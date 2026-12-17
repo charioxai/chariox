@@ -312,3 +312,95 @@ async fn do_not_disturb_survives_two_quiet_periods_before_shell_start_and_restar
         .all(|id| cards.iter().any(|card| &card.card_id == id)));
     task.abort();
 }
+
+/// Row 1303 under the row 1156 locked-privacy rule: while the device is locked the shell is
+/// shown only each card's kind, the words of the lock cards; unlocked, the card's own words.
+/// Locking and unlocking replace what the shell shows in place, and no replacement wakes the
+/// screen or plays a sound again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_device_shows_the_shell_only_each_cards_kind() {
+    use serde_json::json;
+    let phone = phone("shell-locked-kind");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    let runtime = &phone.room.router.runtime_state;
+    let device = |command: serde_json::Value| async move {
+        runtime
+            .device_request(serde_json::from_value(command).unwrap())
+            .await
+            .unwrap();
+    };
+    let words = |sent: &crate::device::test_shell::Sent| format!("{} {}", sent.summary, sent.body);
+
+    // Unlocked: the card's own words.
+    phone
+        .room
+        .notify(json!({"title": "SHELL_PRIVATE_TITLE_A", "body": "SHELL_PRIVATE_BODY_A", "priority": "high"}))
+        .await
+        .unwrap();
+    let sent = world.sent(1).await;
+    assert_eq!(
+        (sent[0].summary.as_str(), sent[0].body.as_str()),
+        ("SHELL_PRIVATE_TITLE_A", "SHELL_PRIVATE_BODY_A")
+    );
+    let shown_a = sent[0].id;
+
+    // Unlock -> lock: the shown card is replaced in place by its kind.
+    device(json!({"op": "lock", "action": "set_pin", "new_pin": "2580"})).await;
+    device(json!({"op": "lock", "action": "lock"})).await;
+    let sent = world.sent(2).await;
+    assert_eq!(sent[1].replaces_id, shown_a);
+    assert_eq!(
+        (sent[1].summary.as_str(), sent[1].body.as_str()),
+        ("Notification", "Unlock to view")
+    );
+
+    // Locked: a new card reaches the shell by its kind only.
+    phone
+        .room
+        .notify(json!({"title": "SHELL_PRIVATE_TITLE_B", "body": "SHELL_PRIVATE_BODY_B", "priority": "high"}))
+        .await
+        .unwrap();
+    let sent = world.sent(3).await;
+    assert_eq!(sent[2].replaces_id, 0);
+    assert_eq!(
+        (sent[2].summary.as_str(), sent[2].body.as_str()),
+        ("Notification", "Unlock to view")
+    );
+    for locked in &sent[1..3] {
+        assert!(
+            !words(locked).contains("SHELL_PRIVATE"),
+            "a locked device's shell is shown no card words: {locked:?}"
+        );
+    }
+
+    // Lock -> unlock: both cards get their own words back in place.
+    device(json!({"op": "lock", "action": "unlock", "pin": "2580"})).await;
+    let sent = world.sent(5).await;
+    let mut restored: Vec<_> = sent[3..5]
+        .iter()
+        .map(|sent| (sent.replaces_id != 0, words(sent)))
+        .collect();
+    restored.sort();
+    assert_eq!(
+        restored,
+        [
+            (
+                true,
+                "SHELL_PRIVATE_TITLE_A SHELL_PRIVATE_BODY_A".to_owned()
+            ),
+            (
+                true,
+                "SHELL_PRIVATE_TITLE_B SHELL_PRIVATE_BODY_B".to_owned()
+            ),
+        ]
+    );
+
+    // Only the two new cards woke the screen and sounded; no replacement did.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(world.get().sent.len(), 5);
+    assert_eq!(world.get().screen_wakes, 2);
+    assert_eq!(world.get().feedback.len(), 2);
+    task.abort();
+}
