@@ -48,7 +48,7 @@ const WATCH_INBOX_CAPACITY: usize = 8;
 const PERSON_INBOX_SETTLE: Duration = Duration::from_millis(100);
 
 /// Command types that change a feed resource; reads among them change nothing.
-const CHANGING_COMMANDS: [&str; 8] = [
+const CHANGING_COMMANDS: [&str; 14] = [
     "credential",
     "vault.",
     "provider_account.",
@@ -57,6 +57,13 @@ const CHANGING_COMMANDS: [&str; 8] = [
     "app.install",
     "app.update",
     "app.uninstall",
+    // A Room archived, restored or deleted, alone or with its Project.
+    "session.end",
+    "session.restore",
+    "session.delete",
+    "project.archive",
+    "project.restore",
+    "project.delete",
 ];
 const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
 
@@ -147,6 +154,7 @@ enum FeedResource {
     VaultEntries,
     ProviderAccounts,
     ProviderAccountCopies,
+    ArchivedRooms,
     AppInstallations {
         session_id: Option<String>,
     },
@@ -196,6 +204,7 @@ impl FeedResource {
             "provider_accounts" => allow_only(&[]).map(|()| Self::ProviderAccounts),
             "owner_view" => allow_only(&[]).map(|()| Self::OwnerView),
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
+            "archived_rooms" => allow_only(&[]).map(|()| Self::ArchivedRooms),
 
             "device_areas" => allow_only(&[]).map(|()| Self::DeviceAreas),
             "messages" => allow_only(&[]).map(|()| Self::Messages),
@@ -514,6 +523,18 @@ impl Feed {
                     .get_mut("copies")
                     .map(Value::take)
                     .unwrap_or_else(|| serde_json::json!([])))
+            }
+            FeedResource::ArchivedRooms => {
+                let mut listed = self
+                    .read_request(LocalDaemonRequest::ListArchivedSessions(
+                        crate::local::ListArchivedSessionsRequest,
+                    ))
+                    .await?;
+                let rooms = listed
+                    .get_mut("sessions")
+                    .map(Value::take)
+                    .unwrap_or_else(|| serde_json::json!([]));
+                Ok(serde_json::json!({ "rooms": rooms }))
             }
             FeedResource::AppInstallations { session_id } => {
                 self.read_app_installations(session_id.clone()).await

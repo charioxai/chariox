@@ -53,12 +53,14 @@ mod relay_collaborator_gate;
 mod relay_peer_bridge;
 mod room_exec_place;
 mod runtime_tool_bridge;
+mod service_parity;
 mod skills_v2_dispatch;
 mod slice_relay_token_bridge;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
 pub(in crate::runtime) use slice_relay_token_bridge::{
     managed_slice_relay_identity_from_environment, ManagedSliceRelayIdentity,
 };
+mod archived_rooms;
 mod provider_discovery;
 mod provider_updates;
 mod status_projection_bridge;
@@ -293,6 +295,7 @@ mod tests {
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
     // Device services are Linux services; other platforms answer every area as absent.
+    mod archived_rooms;
     mod call_agent;
     mod calls;
     #[cfg(target_os = "linux")]
@@ -307,6 +310,7 @@ mod tests {
     #[cfg(unix)]
     mod room_terminal;
     mod runtime_persistence;
+    mod service_parity;
     mod session_actor_projection;
     mod session_lifecycle_projection;
     mod session_read_projection;
