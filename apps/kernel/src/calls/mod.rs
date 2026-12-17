@@ -18,6 +18,7 @@ pub mod remote_audio;
 pub mod speaker_profile;
 pub mod turn_timing;
 mod voice_driver;
+mod voice_stream;
 pub mod watcher;
 
 #[cfg(test)]

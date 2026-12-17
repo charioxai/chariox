@@ -475,6 +475,7 @@ impl CallService {
                 modem_call_id: call.id,
                 snapshot: snapshot.clone(),
                 acting: false,
+                routing: false,
             },
         );
         Ok(PlaceOutcome::Placed(Box::new(snapshot)))

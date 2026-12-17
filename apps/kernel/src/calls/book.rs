@@ -22,6 +22,9 @@ pub(super) struct TrackedCall {
     pub(super) snapshot: CallSnapshot,
     /// An action of the person is on its way to the modem; a second one is refused (first answer wins).
     pub(super) acting: bool,
+    /// The action under way is a microphone or speaker change. A hang-up still goes through:
+    /// the modem ends the call while the voice path settles.
+    pub(super) routing: bool,
 }
 
 /// What a `Place` request led to.
@@ -268,6 +271,7 @@ impl CallService {
                                 modem_call_id: call.id.clone(),
                                 snapshot,
                                 acting: false,
+                                routing: false,
                             },
                         );
                     }
@@ -289,6 +293,7 @@ impl CallService {
                                 modem_call_id: call.id.clone(),
                                 snapshot,
                                 acting: false,
+                                routing: false,
                             },
                         );
                     }
@@ -360,6 +365,7 @@ impl CallService {
                 modem_call_id: call.id,
                 snapshot: snapshot.clone(),
                 acting: false,
+                routing: false,
             },
         );
         snapshot
@@ -389,12 +395,30 @@ impl CallService {
         call_id: &str,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
     ) -> Result<TrackedCall, DaemonError> {
+        self.take_action(call_id, false, ready)
+    }
+
+    /// Takes the call for a hang-up, which also goes through while a route change is under way.
+    fn begin_hangup(
+        &self,
+        call_id: &str,
+        ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
+    ) -> Result<TrackedCall, DaemonError> {
+        self.take_action(call_id, true, ready)
+    }
+
+    fn take_action(
+        &self,
+        call_id: &str,
+        over_route: bool,
+        ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
+    ) -> Result<TrackedCall, DaemonError> {
         let mut state = self.lock();
         let tracked = state
             .calls
             .get_mut(call_id)
             .ok_or_else(|| not_found(call_id))?;
-        if tracked.acting {
+        if tracked.acting && !(over_route && tracked.routing) {
             return Err(refuse(
                 "call_busy",
                 "Another action on this call is still running.",
@@ -415,6 +439,7 @@ impl CallService {
         let mut state = self.lock();
         let tracked = state.calls.get_mut(call_id)?;
         tracked.acting = false;
+        tracked.routing = false;
         if let Some(snapshot) = snapshot {
             tracked.snapshot = snapshot;
         }
@@ -489,7 +514,7 @@ impl CallService {
         call_id: &str,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match call.state {
+        let tracked = self.begin_hangup(call_id, |call| match call.state {
             CallState::Active | CallState::Dialing | CallState::RingingOut => Ok(()),
             CallState::RingingIn => Err(refuse(
                 "call_not_active",
@@ -614,6 +639,9 @@ impl CallService {
                 )),
             })
             .inspect_err(refused)?;
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            tracked.routing = true;
+        }
         if self.set_remote_audio_muted(call_id, muted) {
             let mut snapshot = tracked.snapshot;
             snapshot.audio = CallAudioRoute { muted, speaker };
@@ -647,13 +675,30 @@ impl CallService {
                 Ok(updated)
             }
             Err(error) => {
-                self.finish_action(call_id, None);
+                // Every client sees the route the phone is really in after a refusal.
+                let actual = self
+                    .bridge
+                    .audio_route(&tracked.modem_call_id)
+                    .map(|audio| {
+                        let mut snapshot = tracked.snapshot.clone();
+                        snapshot.audio = audio;
+                        snapshot
+                    });
+                self.finish_action(call_id, actual);
                 refused(&error);
-                Err(refuse(
-                    "call_audio_route_refused",
-                    "The phone could not confirm the microphone or speaker change. Try again.",
-                    true,
-                ))
+                match error {
+                    DaemonError::RelayTransport { ref code, .. }
+                        if code == "calls_audio_not_restored"
+                            || code == "calls_audio_stream_failed" =>
+                    {
+                        Err(error)
+                    }
+                    _ => Err(refuse(
+                        "call_audio_route_refused",
+                        "The phone could not confirm the microphone or speaker change. Try again.",
+                        true,
+                    )),
+                }
             }
         }
     }
@@ -693,6 +738,7 @@ impl CallService {
                 modem_call_id: call.id,
                 snapshot: snapshot.clone(),
                 acting: false,
+                routing: false,
             },
         );
         Ok(snapshot)
