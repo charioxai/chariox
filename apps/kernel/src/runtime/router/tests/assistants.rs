@@ -367,14 +367,15 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
         "chariox.ui_invoke",
         "app.open",
         "app.open_installed",
-        "chariox.app_view_catalog",
-        "chariox.app_view_invoke",
+        "chariox.list_extensions",
+        "chariox.request_extension",
         "chariox.commands.docs",
         "chariox.room.run_command",
         "camera",
         "chariox.notify_person",
         "chariox.messages.",
-        "chariox.browser.",
+        "chariox.load_kernel_browser",
+        "chariox.kernel_browser",
         "OS desktop binaries",
     ] {
         assert!(
@@ -437,9 +438,12 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
     for tool_name in [
         "chariox.ui_catalog",
         "chariox.ui_invoke",
+        "chariox.list_extensions",
+        "chariox.request_extension",
         "chariox.commands.docs",
         "chariox.room.run_command",
         "chariox.notify_person",
+        "chariox.load_kernel_browser",
     ] {
         assert!(
             tools
