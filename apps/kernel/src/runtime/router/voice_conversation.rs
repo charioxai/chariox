@@ -217,12 +217,10 @@ impl CommandRouter {
             }
             // No live voice: the same conversation on the step-by-step voices, with why.
             LiveVoicePick::StepByStep { reason } => {
-                let transcriber =
-                    Arc::new(crate::calls::LocalWhisperCallTranscriber::for_phone_call(
-                        self.runtime_state.dictation_dir(),
-                        voice_service.dir(),
-                        Some(owner),
-                    ));
+                let transcriber = Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
+                    self.runtime_state.dictation_service(),
+                    owner,
+                ));
                 conversations
                     .start_step_by_step(
                         new,

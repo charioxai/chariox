@@ -353,8 +353,8 @@ impl KernelRuntimeState {
         &self.owned.voice_conversations
     }
 
-    pub(crate) fn dictation_dir(&self) -> &std::path::Path {
-        self.owned.dictation.dir()
+    pub(crate) fn dictation_service(&self) -> Arc<crate::dictation::DictationService> {
+        Arc::clone(&self.owned.dictation)
     }
 
     pub(crate) fn voice_service(&self) -> Arc<crate::voice::VoiceService> {
