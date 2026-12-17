@@ -83,6 +83,38 @@ impl KernelRuntimeState {
         close
     }
 
+    /// Resolve the room ID that a scoped message (`scope: "descendants"` or `scope: "room"`)
+    /// targets, enforcing guest isolation and same-owner access identically to single-target sends.
+    pub(crate) fn resolve_message_scope_room(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+        room: Option<&str>,
+    ) -> Result<String, DaemonError> {
+        let room = room
+            .map(str::trim)
+            .filter(|room| !room.is_empty())
+            .unwrap_or(session.id());
+        if room == session.id() {
+            return Ok(session.id().to_owned());
+        }
+        if self.drives_as_room_guest(session, sender) {
+            return Err(denied(
+                "a guest of this room reaches only the agents in this room; ask the room's owner",
+            ));
+        }
+        let resolved = self
+            .owned
+            .session_store
+            .read()
+            .resolve_session_ref(room, None)
+            .map_err(|_| unavailable())?;
+        if !self.same_owner(resolved.owner_user_id(), sender.owner_user_id()) {
+            return Err(unavailable());
+        }
+        Ok(resolved.id().to_owned())
+    }
+
     fn resolve_exact_message_target(
         &self,
         session: &crate::session::RuntimeSession,
@@ -96,7 +128,11 @@ impl KernelRuntimeState {
             .filter(|room| !room.is_empty())
             .unwrap_or(session.id());
         if room == session.id() {
-            return resolve_agent(&self.session_agents(room), room, reference).cloned();
+            let target = resolve_agent(&self.session_agents(room), room, reference).cloned()?;
+            if target.archived() {
+                return Err(denied("agent is unavailable in this room"));
+            }
+            return Ok(target);
         }
         if self.drives_as_room_guest(session, sender) {
             return Err(denied(
