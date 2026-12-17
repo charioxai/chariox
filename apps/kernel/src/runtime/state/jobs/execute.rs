@@ -1103,32 +1103,33 @@ impl KernelRuntimeState {
                 let samples = self
                     .unless_held_machine_goes(record, remote.samples())
                     .await;
-                if matches!(&samples, Err(error) if is_held_release(error)) {
-                    return Err(samples.err().expect("checked above"));
-                }
-                if let Ok(mut samples) = samples {
-                    for sample in &mut samples {
-                        sample.owner =
-                            crate::runtime::process_resources::SessionProcessOwner::Agent(
-                                record.agent_id.clone(),
-                            );
-                        sample.process.process_id =
-                            format!("{}:{}", record.job_id, sample.process.process_id);
-                        sample.placement = Some(crate::local::RemoteJobPlacement {
-                            machine_label: record.machine_label.clone().unwrap_or_default(),
-                            address: record.address.clone(),
-                        });
+                match samples {
+                    Err(error) if is_held_release(&error) => return Err(error),
+                    Ok(mut samples) => {
+                        for sample in &mut samples {
+                            sample.owner =
+                                crate::runtime::process_resources::SessionProcessOwner::Agent(
+                                    record.agent_id.clone(),
+                                );
+                            sample.process.process_id =
+                                format!("{}:{}", record.job_id, sample.process.process_id);
+                            sample.placement = Some(crate::local::RemoteJobPlacement {
+                                machine_label: record.machine_label.clone().unwrap_or_default(),
+                                address: record.address.clone(),
+                            });
+                        }
+                        if let Some(driver) = &self.job_wake_driver {
+                            driver
+                                .remote_samples
+                                .lock()
+                                .expect("remote job samples")
+                                .insert(record.job_id.clone(), samples);
+                        }
+                        self.owned
+                            .session_projection
+                            .record_session_change(&record.room_id);
                     }
-                    if let Some(driver) = &self.job_wake_driver {
-                        driver
-                            .remote_samples
-                            .lock()
-                            .expect("remote job samples")
-                            .insert(record.job_id.clone(), samples);
-                    }
-                    self.owned
-                        .session_projection
-                        .record_session_change(&record.room_id);
+                    Err(_) => {}
                 }
                 last_samples = tokio::time::Instant::now();
             }

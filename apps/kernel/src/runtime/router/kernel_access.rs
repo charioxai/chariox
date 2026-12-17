@@ -629,6 +629,39 @@ fn gateway_kernels_cover_target(
     })
 }
 
+/// The person's own frontend channels: their views, browser, notes, App views and cards outside
+/// any Room. Only a terminal (the person's client, or the person's own gateway grant forwarded
+/// from another machine) sends them; agents use the focus-admitted MCP seam.
+pub(crate) fn is_human_frontend_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::OwnerView(_)
+            | LocalDaemonRequest::KernelBrowser(_)
+            | LocalDaemonRequest::RespondToHandoff(_)
+            | LocalDaemonRequest::Notes(_)
+            | LocalDaemonRequest::Dictation(_)
+            | LocalDaemonRequest::Voice(_)
+            | LocalDaemonRequest::VoiceConversation(_)
+            | LocalDaemonRequest::CaptureVisibleRegion(_)
+            | LocalDaemonRequest::ClientAppView(_)
+            | LocalDaemonRequest::OpenUserAppView(_)
+            | LocalDaemonRequest::ListUserAppViews(_)
+            | LocalDaemonRequest::CloseUserAppView(_)
+            | LocalDaemonRequest::GetUserAppViewFrontend(_)
+            | LocalDaemonRequest::CallUserAppView(_)
+            | LocalDaemonRequest::SubscribeUserAppViews(_)
+            | LocalDaemonRequest::AppViewPrepareReady(_)
+            | LocalDaemonRequest::GetAppViewOperation(_)
+            | LocalDaemonRequest::AnswerUserDomainInteraction(_)
+    ) || matches!(
+        request,
+        LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+    ) || matches!(
+        request,
+        LocalDaemonRequest::Call(call) if !call.open_to_agents()
+    )
+}
+
 #[cfg(test)]
 mod user_domain_admission_tests {
     use super::*;
@@ -808,37 +841,4 @@ mod user_domain_admission_tests {
             );
         }
     }
-}
-
-/// The person's own frontend channels: their views, browser, notes, App views and cards outside
-/// any Room. Only a terminal (the person's client, or the person's own gateway grant forwarded
-/// from another machine) sends them; agents use the focus-admitted MCP seam.
-pub(crate) fn is_human_frontend_request(request: &LocalDaemonRequest) -> bool {
-    matches!(
-        request,
-        LocalDaemonRequest::OwnerView(_)
-            | LocalDaemonRequest::KernelBrowser(_)
-            | LocalDaemonRequest::RespondToHandoff(_)
-            | LocalDaemonRequest::Notes(_)
-            | LocalDaemonRequest::Dictation(_)
-            | LocalDaemonRequest::Voice(_)
-            | LocalDaemonRequest::VoiceConversation(_)
-            | LocalDaemonRequest::CaptureVisibleRegion(_)
-            | LocalDaemonRequest::ClientAppView(_)
-            | LocalDaemonRequest::OpenUserAppView(_)
-            | LocalDaemonRequest::ListUserAppViews(_)
-            | LocalDaemonRequest::CloseUserAppView(_)
-            | LocalDaemonRequest::GetUserAppViewFrontend(_)
-            | LocalDaemonRequest::CallUserAppView(_)
-            | LocalDaemonRequest::SubscribeUserAppViews(_)
-            | LocalDaemonRequest::AppViewPrepareReady(_)
-            | LocalDaemonRequest::GetAppViewOperation(_)
-            | LocalDaemonRequest::AnswerUserDomainInteraction(_)
-    ) || matches!(
-        request,
-        LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
-    ) || matches!(
-        request,
-        LocalDaemonRequest::Call(call) if !call.open_to_agents()
-    )
 }

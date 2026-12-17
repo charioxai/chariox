@@ -589,8 +589,8 @@ impl CommandRouter {
                     machine,
                     LocalDaemonRequest::StartManagedContextTransfer(Box::new(
                         StartManagedContextTransferRequest {
-                            ticket,
-                            owner_managed,
+                            ticket: ticket.map(|t| *t),
+                            owner_managed: owner_managed.map(|o| *o),
                             interactive,
                             launch_id,
                         },

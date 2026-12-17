@@ -991,7 +991,7 @@ impl RuntimeInteraction {
 
     /// A kernel decision the person answers by picking a choice, like a Room's App
     /// confirmation, rather than allowing or denying a permission.
-    pub(crate) fn as_choice(mut self) -> Self {
+    pub(crate) fn into_choice(mut self) -> Self {
         self.kind = RuntimeInteractionKind::Choice;
         self
     }

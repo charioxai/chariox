@@ -51,11 +51,13 @@ pub(crate) enum DeliveryFailureReport {
     Reported,
     /// A local dispatch failure whose settlement could not be written yet: its retry ends the
     /// turn with this reason and outcome and leaves the provider run as the dispatch left it.
-    Local {
-        reason: String,
-        outcome: Option<crate::provider::TurnOutcome>,
-        provider_termination: Option<crate::provider::ProviderRunTermination>,
-    },
+    Local(Box<LocalDeliveryFailure>),
+}
+
+pub(crate) struct LocalDeliveryFailure {
+    pub(crate) reason: String,
+    pub(crate) outcome: Option<crate::provider::TurnOutcome>,
+    pub(crate) provider_termination: Option<crate::provider::ProviderRunTermination>,
 }
 
 pub(crate) struct FinishedProviderPromptAbortJob {

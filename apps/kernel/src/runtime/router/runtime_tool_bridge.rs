@@ -707,7 +707,7 @@ fn request_shape_problem(error: &serde_json::Error) -> String {
             (shared > 0).then(|| (shared, named.first() == asked.first(), name))
         })
         .collect();
-    similar.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    similar.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
     let similar: Vec<&str> = similar
         .into_iter()
         .take(12)
@@ -721,6 +721,24 @@ fn request_shape_problem(error: &serde_json::Error) -> String {
             similar.join(", ")
         )
     }
+}
+
+/// `kernel` of `chariox_kernel_request`: absent or blank is this kernel; else one name, a list
+/// of names or `"all"`.
+fn parse_kernel_target(
+    arguments: &serde_json::Value,
+) -> Result<Option<crate::local::KernelTarget>, DaemonError> {
+    let named = match arguments.get("kernel") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(name)) if name.trim().is_empty() => return Ok(None),
+        Some(serde_json::Value::String(name)) => serde_json::Value::String(name.trim().to_owned()),
+        Some(other) => other.clone(),
+    };
+    serde_json::from_value(named).map(Some).map_err(|error| {
+        crate::runtime::kernel_access::error(format!(
+            "invalid kernel: {error}. Name one kernel, a list of kernel names, or \"all\"."
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -756,22 +774,4 @@ mod tests {
             "{near}"
         );
     }
-}
-
-/// `kernel` of `chariox_kernel_request`: absent or blank is this kernel; else one name, a list
-/// of names or `"all"`.
-fn parse_kernel_target(
-    arguments: &serde_json::Value,
-) -> Result<Option<crate::local::KernelTarget>, DaemonError> {
-    let named = match arguments.get("kernel") {
-        None | Some(serde_json::Value::Null) => return Ok(None),
-        Some(serde_json::Value::String(name)) if name.trim().is_empty() => return Ok(None),
-        Some(serde_json::Value::String(name)) => serde_json::Value::String(name.trim().to_owned()),
-        Some(other) => other.clone(),
-    };
-    serde_json::from_value(named).map(Some).map_err(|error| {
-        crate::runtime::kernel_access::error(format!(
-            "invalid kernel: {error}. Name one kernel, a list of kernel names, or \"all\"."
-        ))
-    })
 }

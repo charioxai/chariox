@@ -12,7 +12,6 @@ fn select(harness: &LocalRouterTestHarness, provider: &str, model: &str, profile
                 provider: provider.into(),
                 model: model.into(),
                 account_id: Some(profile),
-                ..stub_choice()
             }),
         }))
         .unwrap();

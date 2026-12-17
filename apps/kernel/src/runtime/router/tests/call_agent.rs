@@ -1466,7 +1466,6 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some("work".into()),
-                ..stub_choice()
             },
             "This phone has no claude account work. Choose one of its accounts in Phone settings.",
         ),
@@ -1921,7 +1920,6 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some(profile.profile_id),
-                ..stub_choice()
             }),
         }))
         .unwrap();

@@ -43,8 +43,9 @@ use finished_jobs::{
 };
 pub(crate) use finished_jobs::{
     DeliveryFailureReport, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
-    FinishedProviderPromptSubmitJob, FinishedProviderRunSelectionSyncJob, OutputPublicationClaim,
-    ProviderOutputPromptIdentity, ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
+    FinishedProviderPromptSubmitJob, FinishedProviderRunSelectionSyncJob, LocalDeliveryFailure,
+    OutputPublicationClaim, ProviderOutputPromptIdentity, ProviderPromptSubmitAcknowledgement,
+    ProviderPromptSubmitReceipt,
 };
 use in_flight::ProviderRunInFlightState;
 pub(crate) use native_interaction::{
