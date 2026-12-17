@@ -135,7 +135,10 @@
       "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
       "chip_screen": "Screen it",
       "chip_message": "Take a message",
-      "chip_busy": "Say I'm busy"
+      "chip_busy": "Say I'm busy",
+      "decline_failed": "Could not decline the call on the network. Try declining again.",
+      "answer_failed": "Could not answer the call. Try again.",
+      "action_failed": "That call action did not go through. Try again."
     }
   },
   {
