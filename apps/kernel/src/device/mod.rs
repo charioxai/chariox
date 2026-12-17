@@ -26,6 +26,7 @@ mod camera_linux;
 mod camera_mock;
 #[cfg(test)]
 mod camera_tests;
+mod camera_viewfinder;
 mod contacts;
 #[cfg(test)]
 mod contacts_tests;
@@ -252,6 +253,10 @@ impl DeviceServices {
 
     pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
         self.camera.policy()
+    }
+
+    pub(crate) fn stop_camera_preview(&self) {
+        self.camera.stop_preview();
     }
 
     pub(crate) async fn handle_camera_for_actor(

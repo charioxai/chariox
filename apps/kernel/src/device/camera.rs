@@ -39,6 +39,8 @@ pub(crate) struct CaptureOutput {
 
 pub(crate) trait CameraBackend: Send + Sync {
     fn service_name(&self) -> &'static str;
+    /// Let go of the camera when the viewfinder closes (a backend that keeps a pipeline running closes it).
+    fn stop_preview(&self) {}
     fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError>;
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError>;
     fn preview_frame(
@@ -107,6 +109,7 @@ struct InnerState {
     config: PersistedCameraConfig,
     active: CameraActivity,
     in_flight_captures: u32,
+    viewfinder_epoch: u64,
 }
 
 pub(crate) struct CameraController {
@@ -167,6 +170,7 @@ impl CameraController {
                 config,
                 active: CameraActivity::default(),
                 in_flight_captures: 0,
+                viewfinder_epoch: 0,
             }),
             revision: AtomicU64::new(1),
             change_tx,
@@ -177,6 +181,14 @@ impl CameraController {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.change_tx.subscribe()
+    }
+
+    pub(crate) fn stop_preview(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active.viewfinder_open = false;
+            guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+        }
+        self.backend.stop_preview();
     }
 
     pub(crate) fn current_revision(&self) -> u64 {
@@ -419,15 +431,34 @@ impl CameraController {
                         let _ = save_persisted_config(&self.settings_path, &guard.config);
                     }
                 }
+                let _capture_guard = self.capture_lock.lock().await;
+                {
+                    let mut guard = self.lock_inner()?;
+                    guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+                }
                 if disable_torch {
                     let backend = self.backend.clone();
                     let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
+                }
+                {
+                    let backend = self.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.stop_preview()).await;
                 }
                 self.bump_revision(panels);
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::State { state })
             }
             CameraCommand::PreviewFrame {} => {
+                let epoch = {
+                    let guard = self.lock_inner()?;
+                    if !guard.active.viewfinder_open {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_viewfinder_closed".into(),
+                            message: "Camera viewfinder closed.".into(),
+                        });
+                    }
+                    guard.viewfinder_epoch
+                };
                 let cameras = self.discover_cameras().await?;
                 let (selected, resolution, zoom_tenths, flash) = {
                     let guard = self.lock_inner()?;
@@ -456,6 +487,15 @@ impl CameraController {
                     (selected, res, zoom, guard.config.settings.flash)
                 };
                 let _capture_guard = self.capture_lock.lock().await;
+                {
+                    let guard = self.lock_inner()?;
+                    if guard.viewfinder_epoch != epoch || !guard.active.viewfinder_open {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_viewfinder_closed".into(),
+                            message: "Camera viewfinder closed.".into(),
+                        });
+                    }
+                }
                 let backend = self.backend.clone();
                 let cam_clone = selected.clone();
                 let output = tokio::task::spawn_blocking(move || {

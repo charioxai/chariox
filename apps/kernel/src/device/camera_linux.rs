@@ -2,6 +2,7 @@
 //! Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
 use super::camera::{CameraBackend, CaptureOutput};
+use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use serde_json::Value;
@@ -29,6 +30,11 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// keeping N - 1). Auto exposure starts from dark on every start; measured on the OnePlus 6 front sensor (12-17):
 /// 4 pictures were pure black, 8 matched 40 (mean within 0.5 %), so 12 keeps a safe margin.
 pub(crate) const LIBCAMERA_SETTLE_FRAMES: u32 = 12;
+/// How long a viewfinder pipeline runs without anybody asking for a picture.
+const VIEWFINDER_IDLE: Duration = Duration::from_secs(5);
+/// A viewfinder pipeline ends itself after this many pictures (about 4-5 minutes at 30 fps), so one that outlives
+/// the kernel cannot hold the camera for good; the next request starts a new one.
+const VIEWFINDER_MAX_PICTURES: u32 = 8000;
 /// How long the camera list is reused. Every `pw-dump` start makes libcamera configure the camera streams, so asking
 /// for the list on every viewfinder picture kept the cameras busy and raced the stream that was running.
 const NODE_LIST_TTL: Duration = Duration::from_secs(30);
@@ -66,6 +72,10 @@ pub(crate) struct LinuxCameraBackend {
     /// Whether GStreamer's `libcamerasrc` is installed, asked once. With it libcamera runs inside the capture
     /// process: a stall that makes libcamera abort ends that process, not PipeWire and the call audio with it.
     libcamerasrc: std::sync::OnceLock<bool>,
+    /// The running viewfinder pipeline, when `libcamerasrc` is used.
+    viewfinder: ViewfinderStream,
+    /// Deadline for one viewfinder picture (startup or fresh frame after a mid-stream stall).
+    preview_timeout: Duration,
 }
 
 impl LinuxCameraBackend {
@@ -82,7 +92,21 @@ impl LinuxCameraBackend {
             last_pipewire_nodes: Mutex::new(None),
             flash_leds: FLASH_LED_CANDIDATES.iter().map(PathBuf::from).collect(),
             libcamerasrc: std::sync::OnceLock::new(),
+            viewfinder: ViewfinderStream::new(VIEWFINDER_IDLE),
+            preview_timeout: PREVIEW_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_viewfinder_idle(mut self, idle: Duration) -> Self {
+        self.viewfinder = ViewfinderStream::new(idle);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_preview_timeout(mut self, timeout: Duration) -> Self {
+        self.preview_timeout = timeout;
+        self
     }
 
     #[cfg(test)]
@@ -222,6 +246,74 @@ impl LinuxCameraBackend {
             cmd.arg("libcamerasrc");
             run_command_bounded(cmd, Duration::from_secs(5)).is_ok_and(|out| out.status.success())
         })
+    }
+
+    /// A viewfinder picture from the session's `libcamerasrc` pipeline, which is started when none runs for this
+    /// camera, size and zoom.
+    fn stream_preview(
+        &self,
+        node: &LinuxCameraNode,
+        libcamera_name: &str,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+    ) -> Result<CaptureOutput, DaemonError> {
+        let key = format!(
+            "{libcamera_name}|{}x{}|{zoom_tenths}",
+            resolution.width, resolution.height
+        );
+        let build_cmd = |dir: &Path| {
+            let mut args = vec![
+                "libcamerasrc".to_owned(),
+                format!("camera-name={libcamera_name}"),
+                "!".into(),
+                "identity".into(),
+                format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
+            ];
+            args.extend(build_transform_args(
+                node.device.rotation_degrees,
+                resolution,
+                zoom_tenths,
+            ));
+            args.extend([
+                "!".into(),
+                "jpegenc".into(),
+                "quality=80".into(),
+                "!".into(),
+                "multifilesink".into(),
+                format!("location={}/f%06d.jpg", dir.display()),
+                "max-files=4".into(),
+            ]);
+            let mut cmd = self.command("gst-launch-1.0");
+            cmd.arg("-q").arg("-e").args(&args);
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            cmd
+        };
+        match self
+            .viewfinder
+            .latest_picture(&key, build_cmd, self.preview_timeout)
+        {
+            Ok(bytes) => {
+                self.mark_delivered(&node.device.id);
+                Ok(CaptureOutput {
+                    bytes,
+                    mime_type: "image/jpeg".into(),
+                    width: resolution.width,
+                    height: resolution.height,
+                    duration_ms: None,
+                })
+            }
+            Err(failure) => {
+                let (detail, stalled) = match failure {
+                    StreamFailure::Stalled => (TIMED_OUT.to_owned(), true),
+                    StreamFailure::Failed(detail) => (detail, false),
+                };
+                if stalled {
+                    self.mark_stalled(&node.device.id);
+                }
+                self.expire_node_list();
+                Err(capture_failure("preview", node, &detail, stalled))
+            }
+        }
     }
 
     fn pipewire_running(&self) -> bool {
@@ -379,6 +471,10 @@ impl CameraBackend for LinuxCameraBackend {
         )
     }
 
+    fn stop_preview(&self) {
+        self.viewfinder.stop();
+    }
+
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError> {
         let value = if enabled { "180" } else { "0" };
         for path in &self.flash_leds {
@@ -404,12 +500,21 @@ impl CameraBackend for LinuxCameraBackend {
         let node = self.resolve_node(&camera.id)?;
         let preview_res =
             oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
+        if let (true, Some(name)) = (
+            self.libcamerasrc_installed(),
+            node.libcamera_name.as_deref(),
+        ) {
+            return self.stream_preview(&node, name, preview_res, zoom_tenths);
+        }
+        // Switching from a libcamerasrc camera to a PipeWire/V4L2 camera must release the previous stream first.
+        self.viewfinder.stop();
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
             std::process::id(),
             crate::session::unix_epoch_ms()
         ));
-        let res = self.run_gstreamer_photo(&node, preview_res, zoom_tenths, &tmp, PREVIEW_TIMEOUT);
+        let res =
+            self.run_gstreamer_photo(&node, preview_res, zoom_tenths, &tmp, self.preview_timeout);
         let _ = std::fs::remove_file(&tmp);
         let bytes = res?;
         Ok(CaptureOutput {
@@ -431,6 +536,8 @@ impl CameraBackend for LinuxCameraBackend {
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
         let out_res = oriented_resolution(node.device.rotation_degrees, resolution);
+        // The camera has one owner at a time: the viewfinder lets go of it for the photo.
+        self.viewfinder.stop();
         let pulse_flash =
             camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Auto);
         if pulse_flash {
@@ -467,6 +574,7 @@ impl CameraBackend for LinuxCameraBackend {
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
         let out_res = oriented_resolution(node.device.rotation_degrees, resolution);
+        self.viewfinder.stop();
         let torch =
             camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Torch);
         if torch {
@@ -667,7 +775,7 @@ fn build_source_args(
 ) -> Result<Vec<String>, DaemonError> {
     if let (true, Some(name)) = (libcamerasrc, &node.libcamera_name) {
         // `libcamerasrc` has no `num-buffers`; `identity eos-after` ends the stream. The first pictures after a
-        // start are black until auto exposure has settled (OnePlus 6: 4 frames give a black picture, 40 a real one).
+        // start are black until auto exposure has settled (OnePlus 6: 4 were black, 8 matched 40; 12 keeps margin).
         return Ok(vec![
             "libcamerasrc".into(),
             format!("camera-name={name}"),
@@ -750,7 +858,7 @@ fn build_transform_args(
     let aspect_w = scale_res.width.max(1) / aspect_gcd;
     let aspect_h = scale_res.height.max(1) / aspect_gcd;
     // Lanczos (`method=3`) averages out libcamera 0.4.0's 2-pixel Bayer checker pattern (default bilinear turns it
-    // into moire stripes; measured on imx371: neighbour-diff 0.47 preview / 1.72 photo vs 29.06 for 4-tap).
+    // into moire stripes; measured on imx371: neighbour-diff 0.79 vs 29.06 for 4-tap).
     let mut args = vec![
         "!".into(),
         "videoconvert".into(),
@@ -877,29 +985,36 @@ pub(crate) fn drop_stalled(
 
 /// Interrupt the tool and give it a moment to close its camera stream: a capture that is killed outright leaves
 /// PipeWire stopping the camera with requests still queued, which libcamera 0.4.0 asserts on (PipeWire aborts).
-fn stop_gracefully(child: &mut std::process::Child) {
+pub(crate) fn stop_gracefully(child: &mut std::process::Child) {
+    use crate::runtime::bounded_process::BoundedChildExt;
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(unix)]
     {
         if let Ok(pid) = i32::try_from(child.id()) {
-            // SAFETY: plain `kill(2)` on the pid of our own child, which we have not waited for yet.
-            unsafe { libc::kill(pid, libc::SIGINT) };
-            let until = Instant::now() + STOP_GRACE;
-            while Instant::now() < until {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+            if pid > 1 {
+                // SAFETY: `try_wait()` just confirmed this child has not exited or been reaped yet.
+                unsafe { libc::kill(pid, libc::SIGINT) };
+                let until = Instant::now() + STOP_GRACE;
+                while Instant::now() < until {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                std::thread::sleep(Duration::from_millis(25));
             }
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.bounded_wait();
 }
 
 pub(crate) fn run_command_bounded(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    use crate::runtime::bounded_process::BoundedChildExt;
     use std::io::Read;
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -940,7 +1055,7 @@ pub(crate) fn run_command_bounded(
             }
             Err(error) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.bounded_wait();
                 break Err(format!("Could not monitor camera tool: {error}"));
             }
         }

@@ -574,6 +574,8 @@ impl KernelRuntimeState {
     /// off, would never reach the cleanup that ends providers.
     pub(crate) async fn begin_shutdown(&self) {
         self.owned.provider_store.stop_launches_for_shutdown();
+        let device = self.owned.device.clone();
+        let _ = tokio::task::spawn_blocking(move || device.stop_camera_preview()).await;
         self.finish_outside_waits_on_shutdown().await;
     }
 
