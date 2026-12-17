@@ -170,6 +170,64 @@ class LinkWatchTest(unittest.TestCase):
         self.assertIn("step=reconnect result=failed (no carrier)", "\n".join(logs))
         self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
 
+    def test_a_call_in_progress_keeps_wifi_untouched(self):
+        on_call = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, False, True)
+        system = FakeSystem([on_call] * 6)
+        _, logs = self.run_ticks(system, 6)
+        self.assertEqual(system.steps, ["mobile_up"], "only mobile data is started during a call")
+        self.assertEqual(sum("call is in progress" in line for line in logs), 1, "said once, not every poll")
+
+    def test_the_wifi_ladder_runs_once_the_call_has_ended(self):
+        on_call = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, True, True)
+        system = FakeSystem([on_call] * 3 + [HUNG] * 4, fixes={"reconnect"})
+        self.run_ticks(system, 6)
+        self.assertEqual(system.steps[-1], "reconnect")
+        self.assertNotIn("radio", system.steps)
+
+    def test_each_failed_ladder_doubles_the_wait_up_to_a_limit(self):
+        system = FakeSystem([HUNG] * 500)
+        watcher = mod.Watcher(system)
+        waits = []
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(2):
+                watcher.tick()
+                system.poll()
+            for _ in range(6):
+                before = len(system.steps)
+                while len(system.steps) == before:
+                    watcher.tick()
+                    system.poll()
+                    system.clock += 5
+                waits.append(round(watcher.cooldown_until - system.clock))
+                system.clock = watcher.cooldown_until
+        # Each ladder's own duration is inside the cooldown, so compare the cooldown lengths directly.
+        self.assertLessEqual(max(waits), mod.MAX_COOLDOWN_SECS)
+        self.assertGreater(waits[2], waits[0])
+        self.assertGreaterEqual(watcher.failed_ladders, 6)
+
+    def test_the_driver_is_not_reloaded_again_within_half_an_hour(self):
+        system = FakeSystem([HUNG] * 500)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            logging.info("start")
+            for _ in range(2):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps.count("driver"), 1)
+            system.clock = watcher.cooldown_until
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps.count("driver"), 1, "second ladder skips the driver")
+            self.assertIn("step=driver skipped", "\n".join(logs.output))
+            system.clock += mod.DRIVER_RELOAD_GAP_SECS
+            system.clock = max(system.clock, watcher.cooldown_until)
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+        self.assertEqual(system.steps.count("driver"), 2, "after the gap it may reload again")
+
 
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
@@ -187,6 +245,12 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((seen.mobile_profile, seen.mobile_data_on, seen.mobile_active), ("Mobile data", True, False))
         self.assertTrue(seen.wifi_hung)
         self.assertFalse(seen.online)
+
+    def test_a_call_is_found_in_the_modem_call_list(self):
+        self.assertTrue(mod.parse_call_active("    /org/freedesktop/ModemManager1/Call/3 (incoming) [ringing-in]"))
+        self.assertTrue(mod.parse_call_active("/org/freedesktop/ModemManager1/Call/2 (outgoing) [active]"))
+        self.assertFalse(mod.parse_call_active("/org/freedesktop/ModemManager1/Call/1 (incoming) [terminated]"))
+        self.assertFalse(mod.parse_call_active(""))
 
     def test_a_disconnected_wifi_is_not_a_hang(self):
         seen = mod.parse_observation("none", "wlan0:wifi:disconnected:\n", None, "")

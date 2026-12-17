@@ -12,7 +12,9 @@ service polls NetworkManager's own check of the internet and repairs the link in
   * driver      unload and load the Wi-Fi driver (clears a wedged firmware).
 
 A step is tried only while Wi-Fi is associated and its own check still fails, and the whole ladder fits in about
-a minute. After a ladder the service waits before it starts another. The state is also written to
+a minute. After a failed ladder the service waits before it starts another, and that wait doubles with each
+failure (a dead access point must not cause endless repairs); the driver is reloaded at most once in half an hour.
+While a call is in progress no Wi-Fi step is taken, only mobile data is started. The state is also written to
 /run/chariox/link-health.json for the phone's own screens.
 """
 from __future__ import annotations
@@ -33,6 +35,9 @@ DEGRADED_POLLS = int(os.environ.get("CHARIOX_LINK_DEGRADED_POLLS", "2"))
 # Seconds a step gets to take effect before the next one: 10 + 10 + 15 keeps the ladder under a minute.
 STEP_WAIT = {"reconnect": 10.0, "radio": 10.0, "driver": 15.0}
 COOLDOWN_SECS = 120.0
+MAX_COOLDOWN_SECS = 900.0
+DRIVER_RELOAD_GAP_SECS = 1800.0
+MOBILE_RETRY_SECS = 60.0
 LADDER = ("reconnect", "radio", "driver")
 WIFI_DRIVER_MODULES = ("ath10k_snoc", "ath10k_core")
 HEALTH_FILE = os.environ.get("CHARIOX_LINK_HEALTH_FILE", "/run/chariox/link-health.json")
@@ -51,6 +56,7 @@ class Observation:
     mobile_profile: Optional[str] = None
     mobile_data_on: bool = False  # the profile autoconnects: the person's data switch
     mobile_active: bool = False
+    call_active: bool = False  # a call is ringing, dialing, active or held
 
     @property
     def online(self) -> bool:
@@ -95,8 +101,13 @@ def split_terse(line: str) -> list[str]:
     return fields
 
 
+def parse_call_active(calls: str) -> bool:
+    """`mmcli --voice-list-calls`: one line per call, its state in brackets."""
+    return any(f"[{state}]" in calls for state in ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting"))
+
+
 def parse_observation(
-    connectivity: str, devices: str, wifi_connectivity: Optional[str], connections: str
+    connectivity: str, devices: str, wifi_connectivity: Optional[str], connections: str, calls: str = ""
 ) -> Observation:
     wifi_device = wifi_connection = None
     associated = False
@@ -124,6 +135,7 @@ def parse_observation(
         mobile_profile=mobile_profile,
         mobile_data_on=data_on,
         mobile_active=active,
+        call_active=parse_call_active(calls),
     )
 
 
@@ -134,6 +146,10 @@ class Watcher:
         self.degraded_since: Optional[float] = None
         self.cooldown_until = 0.0
         self.offline = False  # a ladder has run and the link is still bad
+        self.failed_ladders = 0
+        self.last_driver_reload: Optional[float] = None
+        self.call_noted = False
+        self.last_mobile_up: Optional[float] = None
 
     def tick(self) -> Observation:
         seen = self.system.observe()
@@ -145,6 +161,7 @@ class Watcher:
                     self.system.now() - self.degraded_since,
                 )
             self.bad_polls, self.degraded_since, self.offline = 0, None, False
+            self.failed_ladders, self.call_noted = 0, False
             self._health("ok", seen)
             return seen
         if self.degraded_since is None:
@@ -167,13 +184,27 @@ class Watcher:
         self._health("recovering", seen)
         if not seen.online:
             if seen.mobile_profile and seen.mobile_data_on and not seen.mobile_active:
-                self._run("mobile_up", seen)
+                last = self.last_mobile_up
+                if last is None or self.system.now() - last >= MOBILE_RETRY_SECS:
+                    self.last_mobile_up = self.system.now()
+                    self._run("mobile_up", seen)
             elif seen.mobile_profile and not seen.mobile_data_on:
                 logging.info("link-watch: mobile data is off, so it cannot take over")
             elif not seen.mobile_profile:
                 logging.info("link-watch: no mobile data connection exists on this phone")
+        if seen.call_active and seen.wifi_hung:
+            if not self.call_noted:
+                logging.info("link-watch: a call is in progress, so Wi-Fi is left alone until it ends")
+                self.call_noted = True
+            self._health("degraded", seen)
+            return
         # Only an associated Wi-Fi that passes nothing is repaired; a phone with no Wi-Fi in range keeps its mobile data.
         for name in LADDER if seen.wifi_hung else ():
+            if name == "driver" and self._driver_reloaded_recently():
+                logging.info("link-watch: step=driver skipped (reloaded less than %.0f min ago)", DRIVER_RELOAD_GAP_SECS / 60)
+                continue
+            if name == "driver":
+                self.last_driver_reload = self.system.now()
             self._run(name, seen)
             self.system.sleep(STEP_WAIT[name])
             seen = self.system.observe()
@@ -182,14 +213,20 @@ class Watcher:
         if seen.online:
             logging.info("link-watch: internet reachable again")
         else:
-            logging.warning("link-watch: still offline after the ladder; trying again in %.0f s", COOLDOWN_SECS)
-        self.cooldown_until = self.system.now() + COOLDOWN_SECS
+            logging.warning("link-watch: still offline after the ladder; trying again later")
         self.offline = not seen.online
+        self.failed_ladders = self.failed_ladders + 1 if self.offline else 0
+        cooldown = min(COOLDOWN_SECS * 2 ** max(self.failed_ladders - 1, 0), MAX_COOLDOWN_SECS)
+        self.cooldown_until = self.system.now() + cooldown
         self._health("offline" if self.offline else "ok", seen)
 
     def _run(self, name: str, seen: Observation) -> None:
         ok, detail = self.system.step(name, seen)
         logging.info("link-watch: step=%s result=%s%s", name, "ok" if ok else "failed", f" ({detail})" if detail else "")
+
+    def _driver_reloaded_recently(self) -> bool:
+        last = self.last_driver_reload
+        return last is not None and self.system.now() - last < DRIVER_RELOAD_GAP_SECS
 
     @staticmethod
     def _mobile_word(seen: Observation) -> str:
@@ -240,11 +277,12 @@ class NmSystem:
         connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
         devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status").stdout
         connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show").stdout
-        wifi = parse_observation(connectivity, devices, None, connections)
+        calls = self._run("mmcli", "-m", "any", "--voice-list-calls").stdout
+        wifi = parse_observation(connectivity, devices, None, connections, calls)
         wifi_check = None
         if wifi.wifi_device and wifi.wifi_associated:
             wifi_check = self._run("nmcli", "-t", "-g", "GENERAL.IP4-CONNECTIVITY", "device", "show", wifi.wifi_device).stdout
-        return parse_observation(connectivity, devices, wifi_check, connections)
+        return parse_observation(connectivity, devices, wifi_check, connections, calls)
 
     def step(self, name: str, observation: Observation) -> tuple[bool, str]:
         device, connection = observation.wifi_device, observation.wifi_connection
