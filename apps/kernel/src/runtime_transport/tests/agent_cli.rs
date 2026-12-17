@@ -1840,10 +1840,11 @@ fn the_kernel_finds_chariox_beside_itself_in_the_release_bundle_layout() {
 
 /// Review P2 on #1772: on a real launch the launch preparation has already put
 /// `CHARIOX_CLI` into the run's environment (with the local access socket). The
-/// agent's PATH must still lead with that command's folder, or `chariox` is "not
-/// found" although `CHARIOX_CLI` names it.
+/// agent's PATH must still find that command first, or `chariox` is "not found" (or
+/// another install) although `CHARIOX_CLI` names it. The launch's own PATH order stays
+/// (a Room may pin its PATH).
 #[test]
-fn the_path_leads_with_the_chariox_folder_when_launch_preparation_already_named_it() {
+fn the_path_finds_the_prepared_chariox_when_launch_preparation_already_named_it() {
     use std::os::unix::fs::PermissionsExt;
 
     let _environment = crate::env_lock::lock();
@@ -1900,9 +1901,9 @@ fn the_path_leads_with_the_chariox_folder_when_launch_preparation_already_named_
         );
         let path = environment.get("PATH").expect("the run names its PATH");
         assert_eq!(
-            std::env::split_paths(path).next(),
+            std::env::split_paths(path).find(|folder| folder.join("chariox").is_file()),
             Some(bin.clone()),
-            "{mode}: the folder of the prepared chariox leads the PATH"
+            "{mode}: the prepared chariox is the first chariox on the PATH"
         );
         assert!(std::env::split_paths(path).any(|folder| folder == Path::new("/usr/bin")));
     }
