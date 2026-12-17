@@ -124,7 +124,7 @@ fn locked_start_names_the_phone_and_keeps_the_existing_unlock_action() {
 fn failed_start(
     (provider, model): (&str, &str),
     auth: Option<ProviderAccountAuthState>,
-    expected: &str,
+    check: impl FnOnce(&str),
 ) {
     let harness = LocalRouterTestHarness::with_config(phone_config());
     let registry = harness.with_app(|app| app.provider_account_profile_registry());
@@ -157,7 +157,7 @@ fn failed_start(
     assert!(harness
         .block_on_test_task(runtime.warm_call_agent(None))
         .is_err());
-    assert_eq!(reason(&harness), expected);
+    check(&reason(&harness));
     assert!(runtime.calls().changes().sequence() > seen);
     harness
         .dispatch(LocalDaemonRequest::Call(CallRequest {
@@ -170,38 +170,53 @@ fn failed_start(
 #[test]
 fn removed_account() {
     crate::test_support::isolated_env_test!();
-    failed_start(
-        CLAUDE,
-        None,
-        "The selected account is unavailable. Choose another account in Phone settings.",
-    );
+    failed_start(CLAUDE, None, |got| {
+        assert_eq!(
+            got,
+            "The selected account is unavailable. Choose another account in Phone settings."
+        );
+    });
 }
 
 #[test]
 fn unverified_account() {
     crate::test_support::isolated_env_test!();
-    failed_start(
-        CLAUDE,
-        Some(ProviderAccountAuthState::Unknown),
-        "The selected account hasn’t been verified. Check it in Accounts.",
-    );
+    failed_start(CLAUDE, Some(ProviderAccountAuthState::Unknown), |got| {
+        assert_eq!(
+            got,
+            "The selected account hasn’t been verified. Check it in Accounts."
+        );
+    });
 }
 
 #[test]
 fn expired_sign_in() {
     crate::test_support::isolated_env_test!();
-    failed_start(
-        CLAUDE,
-        Some(ProviderAccountAuthState::Expired),
-        "Sign in again to the selected account in Accounts.",
-    );
+    failed_start(CLAUDE, Some(ProviderAccountAuthState::Expired), |got| {
+        assert_eq!(
+            got,
+            "Its account Private needs sign-in. Sign in to it or choose another account for the call agent in Phone settings."
+        );
+    });
 }
 
 #[test]
 fn exhausted_allowance() {
     crate::test_support::isolated_env_test!();
     // Claude also draws credits, so only Codex is blocked by the one exhausted allowance the fixture sets.
-    failed_start(("codex", "gpt-6.1-sol"), Some(ProviderAccountAuthState::Authenticated), "The selected account has reached its usage limit. Choose another account in Phone settings.");
+    failed_start(
+        ("codex", "gpt-6.1-sol"),
+        Some(ProviderAccountAuthState::Authenticated),
+        |got| {
+            assert!(
+                got.starts_with("Its account Private reached its usage limit until ")
+                    && got.ends_with(
+                        " UTC. Choose another account for the call agent in Phone settings."
+                    ),
+                "unexpected refusal reason: {got}"
+            );
+        },
+    );
 }
 
 #[test]
