@@ -1026,12 +1026,12 @@ test("MP-11 band input admission uses the cached active Tab and asks the browser
 // vidlat r22 (coordinator 22:55Z): source publication may reuse the native owner verdict only while nothing
 // it depends on changed. Every owner/resize/detach/geometry/window trigger forces the next publication fresh.
 const publishFixture=async()=>{
- const {ChromeTabGroups,TAB_GROUPS_EXTENSION_ID}=await import('./kernel-browser-tab-groups.mjs');
+ const {ChromeTabGroups,TAB_GROUPS_EXTENSION_ID,TAB_GROUPS_REVISION_CHECK}=await import('./kernel-browser-tab-groups.mjs');
  let listener,viewport={target_id:'tb',width:1280,height:800},reads=0;
  const connection={subscribe(fn){listener=fn;return()=>{listener=null}},isOpen:()=>true,async send(method,params){
   if(method==='Target.getTargets')return {targetInfos:[{type:'service_worker',targetId:'worker',url:`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js`}]};
   if(method==='Target.attachToTarget')return {sessionId:'worker-session'};
-  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 10')return{result:{value:true}};reads++;return {result:{value:viewport}};}
+  if(method==='Runtime.evaluate'){if(params.expression===TAB_GROUPS_REVISION_CHECK)return{result:{value:true}};reads++;return {result:{value:viewport}};}
   if(method==='Browser.getWindowForTarget')return {windowId:1,bounds:{left:0,top:0,width:1280,height:887,windowState:'normal'}};
   return {};
  }};
