@@ -558,34 +558,7 @@ impl KernelRuntimeState {
             .get_runs_by_runtime_mcp_auth_token(auth_token)
         {
             if let Some(agent) = run.agent_instance_id() {
-                let session = self.owned.session_store.get_session(run.session_id())?;
-                if self
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, agent)
-                    .is_some_and(|p| {
-                        p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck
-                    })
-                {
-                    return Err(crate::durable_state::agent_lifecycle::error(
-                        "completion_check cannot run tools",
-                    ));
-                }
-                if self
-                    .owned
-                    .durable_state_store
-                    .agent_tasks(Some(run.session_id()), Some(agent))?
-                    .iter()
-                    .any(|t| {
-                        t.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
-                            && crate::durable_state::agent_lifecycle::goals::is_check(
-                                t,
-                                &t.prompt_id,
-                            )
-                    })
-                {
-                    return Err(crate::durable_state::agent_lifecycle::error("completion_check is assessment only; tools cannot run work or mint authority"));
-                }
+                self.refuse_during_completion_check(run.session_id(), agent)?;
             }
         }
         if let Some(result) =
@@ -1381,3 +1354,63 @@ mod recall_scope_tests;
 #[cfg(test)]
 #[path = "tool_dispatch/ui_agent_tests.rs"]
 mod ui_agent_tests;
+
+impl KernelRuntimeState {
+    /// A completion check judges the turn; it runs no tool and no room command, whatever its
+    /// family (one gate for tool calls and both room-command paths).
+    pub(crate) fn refuse_during_completion_check(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck)
+        {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "completion_check cannot run tools",
+            ));
+        }
+        if self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(session_id), Some(agent_id))?
+            .iter()
+            .any(|t| {
+                t.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                    && crate::durable_state::agent_lifecycle::goals::is_check(t, &t.prompt_id)
+            })
+        {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "completion_check is assessment only; tools cannot run work or mint authority",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes a completion check the agent's active turn (the agent must have no turn running).
+    #[cfg(test)]
+    pub(crate) fn start_completion_check_for_test(&self, session_id: &str, agent_id: &str) {
+        let session = self.owned.session_store.get_session(session_id).unwrap();
+        let prompt = crate::session::PromptQueueItem::new(
+            "completion-check-1",
+            "test-client",
+            agent_id,
+            "check",
+            crate::session::PromptStatus::Running,
+        )
+        .with_prompt_origin(crate::session::PromptOrigin::CompletionCheck);
+        self.owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .unwrap();
+        assert!(self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck));
+    }
+}
