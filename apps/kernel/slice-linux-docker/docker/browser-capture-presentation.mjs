@@ -77,7 +77,9 @@ async function presentationWorld(owner, connection, sessionId) {
 export function fenceScreenshotPresentation(connection) {
   const send = connection.send.bind(connection), fence = new CapturePresentationFence();
   connection.presentationFence = fence;
-  connection.send = (method, params, sessionId, options) => method !== 'Page.captureScreenshot' ? send(method, params, sessionId, options) :
+  // A caller whose capture changes no presentation (viewport, native scale, no clip) says so: it neither opens an interval
+  // nor needs a restore proof, so a renderer too busy to prove one cannot leave the fence closed after it.
+  connection.send = (method, params, sessionId, options) => method !== 'Page.captureScreenshot' || options?.presentationUnchanged === true ? send(method, params, sessionId, options) :
     fence.run(() => send(method, params, sessionId, options), async () => {
       const at = performance.timeOrigin + performance.now();
       try {

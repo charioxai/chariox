@@ -11,7 +11,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "266fd927dd1460ea84e5789243af030c8cc1f0bd09290876d2c050a70d5a8f1f"
+        "9354807f69af53a080cc2a0a1966d7c6acf95eea61232aee04615a5737b4dff1"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [

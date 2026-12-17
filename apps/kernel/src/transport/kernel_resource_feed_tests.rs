@@ -1334,7 +1334,7 @@ mod device {
         let (inbox, mut events) = kernel.feed();
         let unknown = KernelResourceWatch {
             resource: "device_area".into(),
-            params: json!({ "area": "camera" }),
+            params: json!({ "area": "toaster" }),
             known_revision: None,
         };
         let refused = submit_watch_set(
@@ -1374,7 +1374,7 @@ mod device {
             codes,
             [
                 ("power", "device_bus_unavailable"),
-                ("camera", "invalid_params")
+                ("toaster", "invalid_params")
             ],
             "a refused watch carries the request's own code, never an empty snapshot"
         );

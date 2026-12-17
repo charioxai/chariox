@@ -3474,9 +3474,11 @@ test("MP-08/MP-10 protocol 629: a link visited after the snapshot re-marks witho
 }, visitedRoutes));
 
 
-for (const kind of ['click','scroll']) test(`MP-08/MP-10 resized iframe opaque region ${kind} reaches the real canvas`,()=>mirrored(
-  '<style>body{margin:0}</style><iframe src="http://localhost:PORT/region" style="position:absolute;left:1400px;top:820px;width:100px;height:60px;border:0"></iframe><script>window.regionEvents=[];addEventListener("message",e=>regionEvents.push(e.data))</script>',
+// Row 1310: the same on a page scrolled before the resize: the frame a headed resize waits for is the one at the real scroll offset.
+for (const [kind,scrolled] of [['click',0],['scroll',0],['click',600],['scroll',600]]) test(`MP-08/MP-10 resized iframe opaque region ${kind} reaches the real canvas${scrolled?' on a scrolled page':''}`,()=>mirrored(
+  `<style>body{margin:0;height:${900+scrolled*3}px}</style><iframe src="http://localhost:PORT/region" style="position:absolute;left:1400px;top:${820+scrolled}px;width:100px;height:60px;border:0"></iframe><script>window.regionEvents=[];addEventListener("message",e=>regionEvents.push(e.data))</script>`,
   async ({host,tab_id,generation,next,subscription_id,evaluate})=>{
+    if(scrolled){await evaluate(`scrollTo(0,${scrolled});scrollY`);assert.equal(await evaluate('scrollY'),scrolled);}
     await host.request({op:'resize',tab_id,generation,width:1610,height:900});
     let packet,region;
     for(let n=0;n<12&&!region;n++){
