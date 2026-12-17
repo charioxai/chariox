@@ -764,6 +764,7 @@ impl KernelRuntimeOwnedState {
                     withdrawn: true,
                 });
             }
+            drop(_mutation);
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
@@ -892,6 +893,9 @@ impl KernelRuntimeOwnedState {
                 withdrawn: false,
             });
         }
+        // Release the interaction mutation lock before the durable snapshot read so
+        // concurrent card answers never wait behind SQLite snapshot I/O.
+        drop(_mutation);
         if pending.kernel_wide_interaction.is_none() {
             self.session_snapshot(session_id)?;
             self.terminal_stream

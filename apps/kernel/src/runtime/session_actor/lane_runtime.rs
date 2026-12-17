@@ -23,6 +23,7 @@ use super::lane_resolution;
 use super::store::SessionRuntimeStore;
 
 const ROOM_INTERRUPT_LANE_SUFFIX: &str = "::room-interrupt";
+const INTERACTION_LANE_SUFFIX: &str = "::interaction";
 
 #[derive(Debug)]
 struct SessionCommandEnvelope {
@@ -441,6 +442,11 @@ fn session_command_lane_id(request: &LocalDaemonRequest, session_id: &str) -> St
         // waits, without blocking notices, input or interaction responses.
         return format!("{session_id}::agent-config:{agent_id}");
     }
+    if matches!(request, LocalDaemonRequest::RespondToInteraction(_)) {
+        // Keep interaction answers off the serial session mutation lane so a slow
+        // spawn, teardown or room-environment action cannot stall card replies.
+        return format!("{session_id}{INTERACTION_LANE_SUFFIX}");
+    }
     if matches!(
         request,
         LocalDaemonRequest::CancelRoomEnvironmentAction(_)
@@ -553,6 +559,28 @@ mod tests {
         assert_eq!(
             session_command_lane_id(&takeover, "session-1"),
             "session-1::room-interrupt"
+        );
+        assert_eq!(session_command_lane_id(&query, "session-1"), "session-1");
+    }
+
+    #[test]
+    fn interaction_responses_use_their_own_lane_independent_from_ordinary_session_work() {
+        let answer =
+            LocalDaemonRequest::RespondToInteraction(crate::local::RespondToInteractionRequest {
+                session_id: "session-1".to_string(),
+                interaction_id: "interaction-1".to_string(),
+                choice_id: "allow_once".to_string(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            });
+        let query = LocalDaemonRequest::GetRoomEnvironmentState(GetRoomEnvironmentStateRequest {
+            session_id: "session-1".to_string(),
+        });
+
+        assert_eq!(
+            session_command_lane_id(&answer, "session-1"),
+            "session-1::interaction"
         );
         assert_eq!(session_command_lane_id(&query, "session-1"), "session-1");
     }
