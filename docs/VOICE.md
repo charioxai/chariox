@@ -216,10 +216,10 @@ status reports the phone's language (the kernel host's locale, else `en`) with
 `RecognitionLanguages`): with one language it is forced, with several Whisper detects
 among those only, and with `auto_detect` it detects any language. Remote speech
 services get the language only when there is exactly one. Dictation and the call
-recognizer (`LocalWhisperCallTranscriber::for_phone_call`) use the same choice. Other
-kernel code reads it through `DictationService::recognition_languages(owner)`, the
-accessor for the live voice. The spoken output's `Voice set_language` is a separate
-setting.
+recognizer (`LocalWhisperCallTranscriber::for_phone_call`) use the same choice.
+`DictationService::recognition_languages(owner)` is provided as the in-memory accessor
+for kernel callers that hold a `DictationService` (such as live voice once wired). The
+spoken output's `Voice set_language` is a separate setting.
 
 **Measured on the OnePlus (public FLEURS audio, 6 clips per language, offline decode
 after the endpoint):**
