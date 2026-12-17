@@ -1268,7 +1268,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div><div id="m14"></div><div id="m15"></div><div id="m16a"></div><div id="m16b"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div><div id="m14"></div><div id="m15"></div><div id="m16"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1684,56 +1684,56 @@ async function run() {
   const v15ReplayedStaleDraft = backendCalls.some(c => c.tag === 'v15' && c.method === 'recovered_after_host_reload');
   await v15.close({ force: true });
 
-  // Case 16a: Slow host iframe reload (first bytes commit immediately, body finishes after 400ms)
-  // with Stay at 150ms -> finishes inside abort()'s wait, recovers draft, returns CLOSE_ABORTED!
-  const v16a = mountAppView(document.getElementById('m16a'), {
-    hostUrl: '/assets/app-view-host/host.html',
-    bundle: packs.autosavePause.bundle,
-    trust: packs.autosavePause.trust,
-    call: makeCall('v16a'),
-    confirmLeave: async () => {
-      await fetch('/set-slow-host?ms=400');
-      document.querySelector('#m16a iframe').contentWindow.location.reload();
-      await new Promise(r => setTimeout(r, 150));
-      return false; // Stay while host.html is still streaming!
-    },
-  });
-  await v16a.ready;
-  await waitFor(() => backendCalls.some(c => c.tag === 'v16a' && c.method === 'guest_ready'), 'v16a ready');
-  await waitFor(() => v16a.hasUnsavedChanges() === true, 'v16a dirty arrived');
-  const v16aCloseErr = await v16a.close().then(() => null, e => e.code);
-  await waitFor(() => backendCalls.some(c => c.tag === 'v16a' && c.method === 'recovered_after_host_reload'), 'v16a recovered draft after slow reload');
-  const v16aRecovered = backendCalls.some(c => c.tag === 'v16a' && c.method === 'recovered_after_host_reload');
-  const v16aUnavailable = backendCalls.some(c => c.tag === 'v16a' && c.method === 'host_reloaded_unavailable');
-  const v16aDirtyAfter = v16a.hasUnsavedChanges();
-  const v16aUpdates = backendCalls.filter(c => c.tag === 'v16a' && c.method === 'update_document').length;
-  await v16a.close({ force: true });
-
-  // Case 16b: Slower host iframe reload (900ms, exceeds abort()'s cancel+reattach wait)
-  // with Stay at 150ms -> abort() preserves snapshot and dirty state so when the slow host
-  // finishes loading, the new guest STILL recovers the draft instead of host_reloaded_unavailable!
-  const v16b = mountAppView(document.getElementById('m16b'), {
-    hostUrl: '/assets/app-view-host/host.html',
-    bundle: packs.autosavePause.bundle,
-    trust: packs.autosavePause.trust,
-    call: makeCall('v16b'),
-    confirmLeave: async () => {
-      await fetch('/set-slow-host?ms=900');
-      document.querySelector('#m16b iframe').contentWindow.location.reload();
-      await new Promise(r => setTimeout(r, 150));
-      return false; // Stay while host.html is streaming slowly (900ms)!
-    },
-  });
-  await v16b.ready;
-  await waitFor(() => backendCalls.some(c => c.tag === 'v16b' && c.method === 'guest_ready'), 'v16b ready');
-  await waitFor(() => v16b.hasUnsavedChanges() === true, 'v16b dirty arrived');
-  const v16bCloseErr = await v16b.close().then(() => null, e => e.code);
-  await waitFor(() => backendCalls.some(c => c.tag === 'v16b' && c.method === 'recovered_after_host_reload'), 'v16b recovered draft after extra-slow reload');
-  const v16bRecovered = backendCalls.some(c => c.tag === 'v16b' && c.method === 'recovered_after_host_reload');
-  const v16bUnavailable = backendCalls.some(c => c.tag === 'v16b' && c.method === 'host_reloaded_unavailable');
-  const v16bDirtyAfter = v16b.hasUnsavedChanges();
-  const v16bUpdates = backendCalls.filter(c => c.tag === 'v16b' && c.method === 'update_document').length;
-  await v16b.close({ force: true });
+  // Case 16: Slow host iframe reloads across the full timing band (600, 700, 800, 900 ms at
+  // Stay=150 ms; 900 ms at Stay=400 ms; plus 1400 ms awaitingReconnect):
+  // - Whenever the reloaded host finishes during abort() (600..900 ms), abort() MUST adopt the
+  //   reattached channel, return CLOSE_ABORTED, recover the draft, and NEVER send host-disconnected!
+  // - When a very slow reload (1400 ms) lands after abort() times out, awaitingReconnect STILL
+  //   recovers the draft with dirty preserved and ZERO host-disconnected sent to the new guest!
+  const v16Results = [];
+  const slowReloadSpecs = [
+    { label: '600ms-stay150', slowMs: 600, stayDelayMs: 150, mustBeCloseAborted: true },
+    { label: '700ms-stay150', slowMs: 700, stayDelayMs: 150, mustBeCloseAborted: true },
+    { label: '800ms-stay150', slowMs: 800, stayDelayMs: 150, mustBeCloseAborted: true },
+    { label: '900ms-stay150', slowMs: 900, stayDelayMs: 150, mustBeCloseAborted: true },
+    { label: '900ms-stay400', slowMs: 900, stayDelayMs: 400, mustBeCloseAborted: true },
+    { label: '1400ms-stay150', slowMs: 1400, stayDelayMs: 150, mustBeCloseAborted: false },
+  ];
+  for (const spec of slowReloadSpecs) {
+    const tag = 'v16-' + spec.label;
+    const container = document.getElementById('m16');
+    container.textContent = '';
+    const v = mountAppView(container, {
+      hostUrl: '/assets/app-view-host/host.html',
+      bundle: packs.autosavePause.bundle,
+      trust: packs.autosavePause.trust,
+      call: makeCall(tag),
+      confirmLeave: async () => {
+        await fetch('/set-slow-host?ms=' + spec.slowMs);
+        container.querySelector('iframe').contentWindow.location.reload();
+        await new Promise(r => setTimeout(r, spec.stayDelayMs));
+        return false; // Stay while host.html is still streaming!
+      },
+    });
+    await v.ready;
+    await waitFor(() => backendCalls.some(c => c.tag === tag && c.method === 'guest_ready'), tag + ' ready');
+    await waitFor(() => v.hasUnsavedChanges() === true, tag + ' dirty arrived');
+    const closeErr = await v.close().then(() => null, e => e.code);
+    await waitFor(() => backendCalls.some(c => c.tag === tag && c.method === 'recovered_after_host_reload'), tag + ' recovered draft');
+    // Give any stray host-disconnected message time to surface if buggy.
+    await new Promise(r => setTimeout(r, 80));
+    v16Results.push({
+      label: spec.label,
+      mustBeCloseAborted: spec.mustBeCloseAborted,
+      closeErr,
+      recovered: backendCalls.some(c => c.tag === tag && c.method === 'recovered_after_host_reload'),
+      unavailable: backendCalls.some(c => c.tag === tag && c.method === 'host_reloaded_unavailable'),
+      sawDisconnected: backendCalls.some(c => c.tag === tag && c.method === 'disconnected_after_close_abort'),
+      dirtyAfter: v.hasUnsavedChanges(),
+      updates: backendCalls.filter(c => c.tag === tag && c.method === 'update_document').length,
+    });
+    await v.close({ force: true });
+  }
 
   await fetch('/report', {
     method: 'POST',
@@ -1803,16 +1803,7 @@ async function run() {
       v15StayErr,
       v15SawUnavailable,
       v15ReplayedStaleDraft,
-      v16aCloseErr,
-      v16aRecovered,
-      v16aUnavailable,
-      v16aDirtyAfter,
-      v16aUpdates,
-      v16bCloseErr,
-      v16bRecovered,
-      v16bUnavailable,
-      v16bDirtyAfter,
-      v16bUpdates,
+      v16Results,
     }),
   });
 }
@@ -1912,7 +1903,7 @@ run().catch(async error => {
 
   let timeoutId;
   const timeout = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(`Chrome leave-decision harness timed out. stderr:\n${stderrLines.join('')}`)), 25000);
+    timeoutId = setTimeout(() => reject(new Error(`Chrome leave-decision harness timed out. stderr:\n${stderrLines.join('')}`)), 35000);
   });
   let report;
   try {
@@ -2007,16 +1998,20 @@ run().catch(async error => {
   assert.equal(report.v15StayErr, 'CLOSE_ABORTED');
   assert.equal(report.v15SawUnavailable, true);
   assert.equal(report.v15ReplayedStaleDraft, false);
-  // 16a. Slow host reload (400ms) with Stay at 150ms finishes inside abort() & recovers draft cleanly
-  assert.equal(report.v16aCloseErr, 'CLOSE_ABORTED');
-  assert.equal(report.v16aRecovered, true);
-  assert.equal(report.v16aUnavailable, false);
-  assert.equal(report.v16aDirtyAfter, true);
-  assert.equal(report.v16aUpdates, 0);
-  // 16b. Slower host reload (900ms, past abort wait) still preserves snapshot & dirty state until reload lands
-  assert.ok(['CLOSE_ABORTED', 'VIEW_DISCONNECTED'].includes(report.v16bCloseErr));
-  assert.equal(report.v16bRecovered, true);
-  assert.equal(report.v16bUnavailable, false);
-  assert.equal(report.v16bDirtyAfter, true);
-  assert.equal(report.v16bUpdates, 0);
+  // 16. Slow host reloads (600/700/800/900 ms at Stay=150 ms, 900 ms at Stay=400 ms, and 1400 ms)
+  // MUST recover the draft, keep dirty=true, perform zero writes, NEVER send host-disconnected to
+  // the healthy reloaded view, and return CLOSE_ABORTED for the entire 600–900 ms band!
+  assert.equal(report.v16Results.length, 6);
+  for (const r of report.v16Results) {
+    if (r.mustBeCloseAborted) {
+      assert.equal(r.closeErr, 'CLOSE_ABORTED', `${r.label}: expected CLOSE_ABORTED, got ${r.closeErr}`);
+    } else {
+      assert.ok(['CLOSE_ABORTED', 'VIEW_DISCONNECTED'].includes(r.closeErr), `${r.label}: unexpected ${r.closeErr}`);
+    }
+    assert.equal(r.recovered, true, `${r.label}: must recover draft`);
+    assert.equal(r.unavailable, false, `${r.label}: must never send host_reloaded_unavailable`);
+    assert.equal(r.sawDisconnected, false, `${r.label}: healthy reloaded view must never receive host-disconnected`);
+    assert.equal(r.dirtyAfter, true, `${r.label}: must preserve hasUnsavedChanges`);
+    assert.equal(r.updates, 0, `${r.label}: must perform zero writes`);
+  }
 });

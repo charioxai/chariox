@@ -40,6 +40,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   let lastRecoveryCloseId = -1;
   let hostReattachPromise = null;
   let resolveHostReattach = null;
+  let hostReattachGeneration = 0;
   let portReattachResolve = null;
   const closeDoneListeners = new Set();
   const cancelAckListeners = new Map();
@@ -165,6 +166,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           }
         };
         void deliverRecovery().finally(() => {
+          hostReattachGeneration += 1;
           const done = resolveHostReattach;
           resolveHostReattach = null;
           hostReattachPromise = null;
@@ -290,6 +292,13 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     const prevResolve = resolveHostReattach;
     hostReattachPromise = new Promise(resolve => { resolveHostReattach = resolve; });
     prevResolve?.(false);
+    // Cancel any in-flight wait on the replaced port immediately so abort() switches to awaiting
+    // this live host reattach instead of timing out and sending host-disconnected to the new view.
+    const stalePortReattach = portReattachResolve;
+    portReattachResolve = null;
+    stalePortReattach?.(false);
+    for (const resolveAck of [...cancelAckListeners.values()]) resolveAck(false);
+    cancelAckListeners.clear();
     const nextChannel = new MessageChannel();
     bindChannel(nextChannel);
     try {
@@ -443,19 +452,34 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           let finalCode = code;
           let finalMessage = message;
           if (notifiedGuest) {
-            if (hostReattachPromise) {
-              await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 3000))]);
-              if (settled) return;
-            }
-            let acked = await sendCancelAndWaitAck(closeId, 400);
+            let seenReattachGen = hostReattachGeneration;
+            let acked = false;
+            const waitReattachAndCancel = async (budgetMs = 3000) => {
+              let remaining = budgetMs;
+              while (!acked && !settled && (hostReattachPromise || hostReattachGeneration !== seenReattachGen)) {
+                if (hostReattachPromise) {
+                  if (remaining <= 0) break;
+                  const waitStart = Date.now();
+                  await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, remaining))]);
+                  remaining = Math.max(0, remaining - (Date.now() - waitStart));
+                  if (settled) return;
+                }
+                if (hostReattachGeneration !== seenReattachGen) {
+                  seenReattachGen = hostReattachGeneration;
+                  acked = await sendCancelAndWaitAck(closeId, 400);
+                  if (settled) return;
+                } else {
+                  break;
+                }
+              }
+            };
+            await waitReattachAndCancel(3000);
             if (settled) return;
             if (!acked) {
-              if (hostReattachPromise) {
-                await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 3000))]);
-                if (settled) return;
-                acked = await sendCancelAndWaitAck(closeId, 400);
-                if (settled) return;
-              }
+              acked = await sendCancelAndWaitAck(closeId, 400);
+              if (settled) return;
+              await waitReattachAndCancel(3000);
+              if (settled) return;
             }
             if (!acked) {
               const reattached = await reattachPort(400);
@@ -463,12 +487,9 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
               if (reattached) {
                 acked = await sendCancelAndWaitAck(closeId, 400);
                 if (settled) return;
-              } else if (hostReattachPromise) {
-                await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 3000))]);
-                if (settled) return;
-                acked = await sendCancelAndWaitAck(closeId, 400);
-                if (settled) return;
               }
+              await waitReattachAndCancel(3000);
+              if (settled) return;
             }
             if (acked) {
               // Commit Stay: invalidate the frozen-decision snapshot immediately so newer edits

@@ -1668,6 +1668,7 @@ mod tests {
         .unwrap());
 
         let AcquireOutcome::Acquired {
+            token: a3_tok,
             epoch: a3,
             previous_high_water_epoch: prev_after_other,
             ..
@@ -1681,6 +1682,26 @@ mod tests {
             prev_after_other, a2,
             "intervening doc-a editor must advance doc-a's previous_high_water_epoch"
         );
+        // Renewing a3 preserves the slot's previous_high_water_epoch (other_ep, not a3).
+        let AcquireOutcome::Acquired {
+            epoch: a3_renew,
+            previous_high_water_epoch: prev_on_renew,
+            ..
+        } = block_on(acquire(
+            &store,
+            0,
+            "doc-a",
+            Some(&LeaseToken {
+                token: a3_tok,
+                epoch: a3,
+            }),
+        ))
+        .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(a3_renew, a3);
+        assert_eq!(prev_on_renew, other_ep);
     }
 
     #[test]
