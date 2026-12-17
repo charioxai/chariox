@@ -3,7 +3,9 @@
 //! one that follows it, so the end of a worker it answers is never also an inbox event.
 use super::*;
 use crate::runtime::state::{KernelRuntimeState, WorkerCaller, WorkerEnd};
-use crate::transport::runtime_tools::{AgentsRunArgs, AgentsRunWorker, AGENTS_RUN_MAX_WORKERS};
+use crate::transport::runtime_tools::{
+    AgentsRunArgs, AgentsRunWorker, AGENTS_RUN_MAX_WAIT, AGENTS_RUN_MAX_WORKERS,
+};
 
 /// A started worker the call still waits for. Dropping it (the call ends, or the caller's turn
 /// is cancelled) stops the wait. An end the call took but never returned to its caller is
@@ -41,7 +43,7 @@ impl CommandRouter {
         auth_token: &str,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        self.dispatch_agents_run_within(auth_token, arguments, crate::room_terminal::MAX_WAIT)
+        self.dispatch_agents_run_within(auth_token, arguments, AGENTS_RUN_MAX_WAIT)
             .await
     }
 
@@ -90,7 +92,7 @@ impl CommandRouter {
                 &session,
                 &caller,
                 arguments,
-                crate::room_terminal::MAX_WAIT,
+                AGENTS_RUN_MAX_WAIT,
             )
             .await
     }
@@ -114,6 +116,9 @@ impl CommandRouter {
                 "origin_prompt_id is not this running turn's; use the exact id from this turn's hidden context",
             ));
         }
+        // Measure the whole call (spawns plus wait) against `max_wait` so slow spawns cannot push
+        // the MCP call past Claude CLI's 120 s backgrounding cutoff.
+        let deadline = tokio::time::Instant::now() + max_wait;
         let mut items = Vec::with_capacity(args.workers.len());
         let mut waited = Vec::new();
         for worker in &args.workers {
@@ -130,7 +135,6 @@ impl CommandRouter {
         }
         // Each end stays with its worker, unanswered, until the aggregate is returned: a call that
         // ends before that gives the ends back to the event path.
-        let deadline = tokio::time::Instant::now() + max_wait;
         let mut ended = Vec::new();
         for (index, mut worker) in waited {
             match tokio::time::timeout_at(deadline, &mut worker.end).await {
