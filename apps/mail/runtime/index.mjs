@@ -78,6 +78,7 @@ export default {
     mail_preferences_preview: (input) => actions.mailPreferencesPreview(input),
     mail_accounts: () => actions.mailAccounts(),
     mail_account_register: (input) => actions.mailAccountRegister(input),
+    mail_open_add_account: (input) => actions.mailOpenAddAccount(input),
     mail_account_remove: (input) => actions.mailAccountRemove(input),
     mail_folders: (input) => actions.mailFolders(input),
     mail_sync: (input) => actions.mailSync(input),
