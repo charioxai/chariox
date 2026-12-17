@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const MAX_WAIT_MS: u64 = 30_000;
+/// Cap plain `read_media` calls coming through the App broker to 1280px / <= 350 KB raw JPEG so
+/// responses never exceed `app_catalog::MAX_CALL_BYTES` (512 KiB JSON).
+const APP_READ_MEDIA_MAX_DIMENSION: u32 = 1280;
 
 #[derive(Clone)]
 pub(crate) struct AppDeviceCameraBroker {
@@ -18,11 +21,21 @@ pub(crate) struct AppDeviceCameraBroker {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadMediaPreviewParams {
+    path: String,
+    #[serde(default)]
+    max_dimension: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CameraBrokerParams {
     #[serde(default)]
     command: Option<CameraCommand>,
     #[serde(default)]
     preview_frame_only: bool,
+    #[serde(default)]
+    read_media_preview: Option<ReadMediaPreviewParams>,
     #[serde(default)]
     wait_change_since: Option<u64>,
     #[serde(default)]
@@ -79,28 +92,54 @@ impl AppDeviceCameraBroker {
                 })?;
             return Ok(json!({ "kind": "preview_frame", "frame": frame }));
         }
+        if let Some(preview) = params.read_media_preview {
+            let result = host
+                .state
+                .device_services()
+                .read_camera_media_preview(&preview.path, preview.max_dimension)
+                .await
+                .map_err(map_camera_error)?;
+            return serde_json::to_value(result).map_err(|error| RemoteError {
+                code: "INTERNAL".into(),
+                message: format!("Could not encode camera response: {error}"),
+                retryable: Some(false),
+            });
+        }
         let command = params.command.ok_or_else(|| RemoteError {
             code: "INVALID_ARGUMENT".into(),
-            message: "Provide command, waitChangeSince, or previewFrameOnly.".into(),
+            message: "Provide command, waitChangeSince, previewFrameOnly, or readMediaPreview."
+                .into(),
             retryable: Some(false),
         })?;
-        let result = host
-            .state
-            .device_services()
-            .handle_camera_for_actor(command, "ui")
-            .await
-            .map_err(|error| RemoteError {
-                code: match &error {
-                    crate::error::DaemonError::MachineRequest { code, .. } => code.clone(),
-                    _ => "CAMERA_ERROR".into(),
-                },
-                message: error.to_string(),
-                retryable: Some(false),
-            })?;
+        let result = match command {
+            CameraCommand::ReadMedia { path } => host
+                .state
+                .device_services()
+                .read_camera_media_preview(&path, Some(APP_READ_MEDIA_MAX_DIMENSION))
+                .await
+                .map_err(map_camera_error)?,
+            other => host
+                .state
+                .device_services()
+                .handle_camera_for_actor(other, "ui")
+                .await
+                .map_err(map_camera_error)?,
+        };
         serde_json::to_value(result).map_err(|error| RemoteError {
             code: "INTERNAL".into(),
             message: format!("Could not encode camera response: {error}"),
             retryable: Some(false),
         })
+    }
+}
+
+fn map_camera_error(error: crate::error::DaemonError) -> RemoteError {
+    RemoteError {
+        code: match &error {
+            crate::error::DaemonError::MachineRequest { code, .. } => code.clone(),
+            _ => "CAMERA_ERROR".into(),
+        },
+        message: error.to_string(),
+        retryable: Some(false),
     }
 }

@@ -1814,3 +1814,128 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         "{front_args}"
     );
 }
+
+#[tokio::test]
+async fn read_media_preview_transcodes_oversized_jpeg_under_512kib_limit_and_caches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-media-preview-transcode");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let runs = temp.path().join("gst-runs.log");
+    let args_log = temp.path().join("gst-args.txt");
+    let gst = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\necho run >> '{}'\necho \"$@\" > '{}'\n/bin/cat >/dev/null\nprintf '\\377\\330\\377\\376\\000\\007thumb\\377\\331'\n",
+            runs.display(),
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = DeviceEnvironment::without_buses(temp.path());
+    env.tool_path = Some(bin.into_os_string());
+    let save_dir = temp.path().join("Pictures").join("Camera");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let services = DeviceServices::with_mock_camera(env, save_dir.clone());
+
+    // Build a 460 KB valid-SOF0 720x1280 JPEG (> 512 KiB once base64-encoded, like failing OnePlus 6 photos).
+    let mut big_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    big_jpg.extend_from_slice(&1280u16.to_be_bytes());
+    big_jpg.extend_from_slice(&720u16.to_be_bytes());
+    big_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
+    big_jpg.resize(460_000 - 2, 0x42);
+    big_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    let photo_path = save_dir.join("IMG_oversized.jpg");
+    std::fs::write(&photo_path, &big_jpg).unwrap();
+
+    let CameraResult::Media { item, data_base64 } = services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Media");
+    };
+    assert_eq!(item.name, "IMG_oversized.jpg");
+    assert_eq!(item.size_bytes, 460_000);
+    assert!(
+        data_base64.len() < 512 * 1024,
+        "preview must stay safely under app_catalog MAX_CALL_BYTES: {}",
+        data_base64.len()
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&data_base64)
+        .unwrap();
+    assert!(decoded.starts_with(b"\xff\xd8") && decoded.ends_with(b"\xff\xd9"));
+
+    let args = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        args.contains("fdsrc fd=0 ! jpegparse ! jpegdec ! videoconvert ! videoscale ! video/x-raw,width=202,height=360 ! jpegenc quality=75 ! fdsink fd=1"),
+        "{args}"
+    );
+
+    // Second call for same (path, mtime, size, max_dim) hits the in-memory cache without re-running gst-launch.
+    let _ = services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&runs).unwrap().lines().count(),
+        1,
+        "second thumbnail read must hit preview_cache"
+    );
+
+    // Deleting the photo evicts the cache and subsequent reads return not found.
+    services
+        .handle_camera_for_actor(
+            CameraCommand::DeleteMedia {
+                path: photo_path.display().to_string(),
+            },
+            "ui",
+        )
+        .await
+        .unwrap();
+    assert!(services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn read_media_preview_fast_paths_small_images_and_confines_paths() {
+    let temp = TestTempDir::new("camera-media-preview-fastpath");
+    let (services, save_dir) = test_services(&temp);
+    std::fs::create_dir_all(&save_dir).unwrap();
+
+    // Small 640x480 JPEG under budget with max_dim=1280 returns raw bytes with zero subprocesses.
+    let mut small_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    small_jpg.extend_from_slice(&480u16.to_be_bytes());
+    small_jpg.extend_from_slice(&640u16.to_be_bytes());
+    small_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+    let photo_path = save_dir.join("IMG_small.jpg");
+    std::fs::write(&photo_path, &small_jpg).unwrap();
+
+    let CameraResult::Media { data_base64, .. } = services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(1280))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Media");
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&data_base64)
+        .unwrap();
+    assert_eq!(decoded, small_jpg);
+
+    // Path traversal outside save_dir is still rejected.
+    let outside = temp.path().join("outside.jpg");
+    std::fs::write(&outside, &small_jpg).unwrap();
+    let err = services
+        .read_camera_media_preview(&outside.display().to_string(), Some(360))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Camera folder"), "{err}");
+}
