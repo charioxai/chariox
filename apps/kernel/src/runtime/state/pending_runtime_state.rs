@@ -192,6 +192,8 @@ impl PendingInteraction {
                 .is_some_and(|prompt| prompt.kind != crate::local::PasskeyPromptKind::AppInstall)
         {
             Some("it needs the passkey")
+        } else if super::messages_runtime::is_sms_send_preview_decision(interaction) {
+            Some("it confirms sending a text message")
         } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
             && !super::provider_stall::is_provider_stall_decision(interaction)
         {

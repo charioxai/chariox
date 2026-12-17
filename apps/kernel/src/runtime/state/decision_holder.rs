@@ -44,6 +44,8 @@ pub(crate) enum UserOnly {
     AccessGrant,
     /// Browser decisions of the user's own domain.
     UserDomain,
+    /// Outbound SMS send-preview confirmation (`sms_reply_approval`).
+    SmsSend,
     /// Anything the kernel marked critical.
     Critical,
     /// Any other kernel operation: acquiring or starting a machine, installs, unclassified.
@@ -74,6 +76,8 @@ pub(crate) fn user_only(
         Some(UserOnly::Payment)
     } else if interaction.app_confirmation().is_some() {
         Some(UserOnly::AppConfirmation)
+    } else if super::messages_runtime::is_sms_send_preview_decision(interaction) {
+        Some(UserOnly::SmsSend)
     } else if pending.passkey_prompt.is_some()
         || interaction
             .choices()

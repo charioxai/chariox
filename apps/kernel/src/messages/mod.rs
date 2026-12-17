@@ -216,7 +216,9 @@ impl MessagesService {
         session_id: Option<String>,
     ) -> Result<(SmsMessageRecord, SmsThreadSummary), DaemonError> {
         let body = validate_body(body)?;
-        let (peer, thread_id) = self.resolve_outbound_target(owner_user_id, to)?;
+        let OutboundTarget {
+            peer, thread_id, ..
+        } = self.outbound_target(owner_user_id, to)?;
         let now_ms = unix_epoch_ms();
         let message_id = format!("sms-{}", Uuid::new_v4().simple());
 
@@ -400,11 +402,13 @@ impl MessagesService {
         Ok(rx)
     }
 
-    fn resolve_outbound_target(
+    /// Resolves `to`, either an E.164 phone number or an existing `thread_id`, to the peer and
+    /// thread a text to it goes to.
+    pub fn outbound_target(
         &self,
         owner_user_id: &str,
         to: &str,
-    ) -> Result<(String, String), DaemonError> {
+    ) -> Result<OutboundTarget, DaemonError> {
         let trimmed = to.trim();
         if trimmed.is_empty() {
             return Err(refuse(
@@ -421,13 +425,89 @@ impl MessagesService {
                     false,
                 ));
             }
-            return Ok((thread.peer, thread.thread_id));
+            return Ok(OutboundTarget {
+                peer: thread.peer,
+                thread_id: thread.thread_id,
+                existing_thread: true,
+            });
         }
         let peer = normalize_e164(trimmed)
             .map_err(|reason| refuse("messages_invalid_recipient", reason, false))?;
         let thread_id = thread_id_for_peer(owner_user_id, &peer);
-        Ok((peer, thread_id))
+        let existing_thread = self
+            .store
+            .find_sms_thread(owner_user_id, &thread_id)?
+            .is_some();
+        Ok(OutboundTarget {
+            peer,
+            thread_id,
+            existing_thread,
+        })
     }
+
+    /// Standing send: the person let agents text this contact without confirming each text. A
+    /// contact rule decides for its peer; the default `auto_reply` covers replies in threads that
+    /// exist, never a first text to a new number.
+    pub fn has_standing_send(
+        &self,
+        owner_user_id: &str,
+        target: &OutboundTarget,
+    ) -> Result<bool, DaemonError> {
+        let rules = self.store.sms_rules(owner_user_id)?;
+        let mode = match rules.contact_rules.iter().find(|r| r.peer == target.peer) {
+            Some(contact) => contact.mode,
+            None if target.existing_thread => rules.default_rule.mode,
+            None => SmsAutoReplyMode::Off,
+        };
+        Ok(mode == SmsAutoReplyMode::AutoReply)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboundTarget {
+    pub peer: String,
+    pub thread_id: String,
+    pub existing_thread: bool,
+}
+
+impl std::fmt::Debug for OutboundTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundTarget")
+            .field("peer", &"<redacted>")
+            .field("thread_id", &self.thread_id)
+            .field("existing_thread", &self.existing_thread)
+            .finish()
+    }
+}
+
+/// What `next` newly lets agents text without the person's confirmation that `current` did not:
+/// each contact's number (including removing a per-contact opt-out under an `auto_reply` default
+/// rule), or "every existing thread" for the default rule. Only the person grants it.
+pub fn new_standing_sends(current: &MessagesRules, next: &MessagesRules) -> Vec<String> {
+    let auto = |mode: SmsAutoReplyMode| mode == SmsAutoReplyMode::AutoReply;
+    let mut granted: Vec<String> = next
+        .contact_rules
+        .iter()
+        .filter(|rule| {
+            auto(rule.mode)
+                && !current
+                    .contact_rules
+                    .iter()
+                    .any(|old| old.peer == rule.peer && auto(old.mode))
+        })
+        .map(|rule| rule.peer.clone())
+        .collect();
+    if auto(next.default_rule.mode) {
+        for old in &current.contact_rules {
+            if !auto(old.mode) && !next.contact_rules.iter().any(|rule| rule.peer == old.peer) {
+                granted.push(old.peer.clone());
+            }
+        }
+        if !auto(current.default_rule.mode) {
+            granted.push("every existing thread".to_string());
+        }
+    }
+    granted
 }
 
 pub fn validate_body(body: &str) -> Result<String, DaemonError> {
