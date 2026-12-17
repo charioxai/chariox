@@ -569,6 +569,9 @@ impl KernelRuntimeState {
         };
         if let Some(next) = cancellation.dispatch {
             follow_ups.local.push(next);
+        } else {
+            self.retire_stale_local_run_after_turn_end(&dispatch.session_id, &agent_id)
+                .await;
         }
         if cancellation.queue_head_deferred {
             follow_ups
@@ -695,6 +698,9 @@ impl KernelRuntimeState {
     ) {
         if let Some(next) = cancellation.dispatch {
             self.spawn_prompt_dispatch(next, self.provider_runtime_lanes.clone());
+        } else {
+            self.retire_stale_local_run_after_turn_end(session_id, agent_id)
+                .await;
         }
         if cancellation.queue_head_deferred {
             Box::pin(self.advance_project_queued_prompt_after_settlement(session_id, agent_id))

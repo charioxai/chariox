@@ -1807,6 +1807,8 @@ impl KernelRuntimeState {
                         target_agent_id,
                         &completion.completion,
                     )?;
+                    self.retire_stale_local_run_after_turn_end(session_id, target_agent_id)
+                        .await;
                     self.spawn_workflow_prompt_dispatches(
                         owned.workflow_maybe_start_next_queued_prompt(session_id),
                     );

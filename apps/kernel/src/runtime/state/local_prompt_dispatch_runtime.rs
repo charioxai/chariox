@@ -415,9 +415,125 @@ impl KernelRuntimeState {
             .map(Some)
     }
 
+    /// A non-steering turn bound to a local run whose profile went stale before delivery
+    /// (for example, a concurrent `UpdateAgentProfile`) retires the stale process and moves
+    /// to a fresh run on the agent's current profile.
+    pub(super) async fn dispatch_off_stale_run(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<Option<crate::app::KernelPromptDispatch>, DaemonError> {
+        if dispatch.steering
+            || is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id)
+        {
+            return Ok(None);
+        }
+        let Ok(run) = self.owned.provider_store.get_run(&dispatch.provider_run_id) else {
+            return Ok(None);
+        };
+        let agent = self.owned.agent_store.get_agent(&dispatch.agent_id)?;
+        if agent.remote_execution().is_some()
+            || self
+                .owned
+                .provider_run_projection
+                .is_leased_provider_run(run.id())
+            || !super::agent_settings_change::run_profile_is_stale_for_agent(&run, &agent)
+        {
+            return Ok(None);
+        }
+        let prompt_still_reroutable = |prompt: &crate::session::PromptQueueItem| {
+            prompt.id() == dispatch.prompt_id
+                && prompt.status() != crate::session::PromptStatus::Cancelling
+                && prompt.durable_delivery_phase()
+                    != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                && prompt.durable_recovery_operation_id().is_none()
+        };
+        let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        if !self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .is_some_and(|prompt| prompt_still_reroutable(&prompt))
+        {
+            return Ok(None);
+        }
+        self.flush_provider_history(run.id()).await?;
+        if self
+            .owned
+            .run_has_running_background_calls(&dispatch.session_id, run.id())?
+        {
+            return Ok(None);
+        }
+        let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        let Some(ended_run_id) = self.owned.prompt_state_owner.with_active_prompt(
+            &session,
+            &dispatch.agent_id,
+            |active| {
+                if !active.is_some_and(prompt_still_reroutable) {
+                    return Ok(None);
+                }
+                let agent = self.owned.agent_store.get_agent(&dispatch.agent_id)?;
+                if agent.remote_execution().is_some()
+                    || self
+                        .owned
+                        .provider_run_projection
+                        .is_leased_provider_run(&dispatch.provider_run_id)
+                {
+                    return Ok(None);
+                }
+                let Ok(current_run) = self.owned.provider_store.get_run(&dispatch.provider_run_id)
+                else {
+                    return Ok(None);
+                };
+                if !super::agent_settings_change::run_profile_is_stale_for_agent(
+                    &current_run,
+                    &agent,
+                ) {
+                    return Ok(None);
+                }
+                let ended = self.owned.provider_store.retire_run_before_prompt_write(
+                    &dispatch.session_id,
+                    current_run.id(),
+                    &dispatch.prompt_id,
+                )?;
+                let ended_id = ended.id().to_string();
+                self.owned
+                    .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_id)?;
+                self.owned.provider_run_projection.update(ended);
+                Ok(Some(ended_id))
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Err(error) = self.retire_provider_run_process(&ended_run_id).await {
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "stale provider process retirement remains pending during dispatch reroute",
+                serde_json::json!({
+                    "session_id": dispatch.session_id,
+                    "agent_id": dispatch.agent_id,
+                    "provider_run_id": ended_run_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        let Some(prompt) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .filter(|prompt| prompt_still_reroutable(prompt))
+        else {
+            return Ok(None);
+        };
+        self.redispatch_on_fresh_run(dispatch, &prompt)
+            .await
+            .map(Some)
+    }
+
     /// A run that ended before this dispatch reached it (its provider exited
     /// between turns) never received the prompt: it goes to a fresh run.
-    async fn dispatch_off_ended_run(
+    pub(super) async fn dispatch_off_ended_run(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
     ) -> Result<Option<crate::app::KernelPromptDispatch>, DaemonError> {
@@ -445,6 +561,7 @@ impl KernelRuntimeState {
                     prompt.durable_delivery_phase()
                 };
                 prompt.id() == dispatch.prompt_id
+                    && prompt.status() != crate::session::PromptStatus::Cancelling
                     && phase != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
             })
         else {
@@ -644,7 +761,10 @@ impl KernelRuntimeState {
                 Some(rerouted) => Some(rerouted),
                 None => match self.dispatch_off_refused_run(&current).await? {
                     Some(rerouted) => Some(rerouted),
-                    None => self.dispatch_off_ended_run(&current).await?,
+                    None => match self.dispatch_off_stale_run(&current).await? {
+                        Some(rerouted) => Some(rerouted),
+                        None => self.dispatch_off_ended_run(&current).await?,
+                    },
                 },
             };
             match rerouted {
@@ -653,6 +773,9 @@ impl KernelRuntimeState {
             }
         }
         let dispatch = &current;
+        if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
+            return Ok(PromptDispatchAcceptance::Dropped);
+        }
         if !dispatch.steering {
             let provider_run = owned
                 .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
@@ -1548,6 +1671,8 @@ impl KernelRuntimeState {
             }
         }
         if advance_queued_prompt_after_failure {
+            self.retire_stale_local_run_after_turn_end(&dispatch.session_id, &dispatch.agent_id)
+                .await;
             // The queue head starts the way it does after any settlement: a workflow node gets
             // its workflow-capable run, an ordinary prompt a plain one.
             Box::pin(self.advance_project_queued_prompt_after_settlement(
