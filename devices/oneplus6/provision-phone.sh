@@ -126,7 +126,9 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
          audio/chariox-voice-stream audio/chariox-voice-stream.conf \
-         network/nm-connectivity.sh network/nm-connectivity.conf camera/camera-access.sh; do
+         network/nm-connectivity.sh network/nm-connectivity.conf \
+         network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
+         network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf camera/camera-access.sh; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -342,6 +344,17 @@ if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash
 
 # --- 3g. Re-provision Qualcomm Primary GW UIM session after a SIM hot-swap (row 1104).
 if (( DRY )); then bash "$here/network/install-sim-provision.sh" --dry-run; else bash "$here/network/install-sim-provision.sh"; fi
+
+# --- 3h. A mobile data connection exists (Wi-Fi first, mobile data when Wi-Fi cannot carry traffic): row 1309.
+# CHARIOX_PHONE_MOBILE_DATA=off creates it switched off; an existing connection keeps its switch.
+if (( DRY )); then bash "$here/network/install-mobile-data.sh" --dry-run; else bash "$here/network/install-mobile-data.sh"; fi
+
+# --- 3i. Repair a Wi-Fi that stays associated but passes no traffic, and start mobile data when the link is bad (row 1309).
+if (( DRY )); then bash "$here/network/install-link-watch.sh" --dry-run; else bash "$here/network/install-link-watch.sh"; fi
+
+# --- 3j. A resolver that survives restarts on every link: a DNS server set at run time (on the USB link) is lost when
+# a service restarts, and the restarted kernel then cannot resolve the relay (row 1309).
+if (( DRY )); then bash "$here/network/install-resolver-fallback.sh" --dry-run; else bash "$here/network/install-resolver-fallback.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
