@@ -7,6 +7,7 @@ import {
   BEFORE_CLOSE_CANCEL,
   BEFORE_CLOSE_CANCELLED,
   BEFORE_CLOSE_DONE,
+  BEFORE_CLOSE_RESUME,
   EXTERNAL_FILES,
   MAX_CALL_ENTITY_ID_CHARS,
   MAX_CALL_OPERATION_ID_CHARS,
@@ -339,6 +340,8 @@ test('before-close-done and unsaved-state frames are validated and relayed clean
   assert.equal(readHostEvent({ type: BEFORE_CLOSE, id: -1 }), null);
   assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE_CANCEL, id: 4 }), { type: BEFORE_CLOSE_CANCEL, id: 4 });
   assert.equal(readHostEvent({ type: BEFORE_CLOSE_CANCEL }), null);
+  assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE_RESUME, id: 4 }), { type: BEFORE_CLOSE_RESUME, id: 4 });
+  assert.equal(readHostEvent({ type: BEFORE_CLOSE_RESUME }), null);
   assert.deepEqual(readBeforeCloseCancelled({ type: BEFORE_CLOSE_CANCELLED, id: 4 }), { type: BEFORE_CLOSE_CANCELLED, id: 4 });
   assert.equal(readBeforeCloseCancelled({ type: BEFORE_CLOSE_CANCELLED }), null);
 

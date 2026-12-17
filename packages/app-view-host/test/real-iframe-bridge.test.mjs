@@ -1175,6 +1175,10 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
         paused = true;
         if (timer !== null) { clearTimeout(timer); timer = null; }
         ctx.signal.addEventListener('abort', () => {
+          if (ctx.signal.reason?.code === 'VIEW_DISCONNECTED') {
+            void window.chariox.call('disconnected_after_close_abort', { code: 'VIEW_DISCONNECTED' });
+            return;
+          }
           paused = false;
           schedule();
         }, { once: true });
@@ -1183,6 +1187,8 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
       window.chariox.view.onHandoff(restore => {
         if (restore.terminalOutcome === 'host_reloaded' && restore.draft) {
           void window.chariox.call('recovered_after_host_reload', { draft: restore.draft });
+        } else if (restore.terminalOutcome === 'host_reloaded_unavailable') {
+          void window.chariox.call('host_reloaded_unavailable', { draft: restore.draft });
         }
       });
       await window.chariox.call('guest_ready', { kind: 'autosave-pause' });
@@ -1214,7 +1220,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div><div id="m14"></div><div id="m15"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1572,6 +1578,64 @@ async function run() {
   const v13GuestAliveAfterReload = document.querySelectorAll('#m13 iframe').length === 1;
   await v13.close({ force: true });
 
+  // Case 14: Dropping before-close-cancelled ACKs on client port -> guest receives before-close-cancel
+  // but stays frozen without before-close-resume; client times out with VIEW_DISCONNECTED and sends
+  // host-disconnected; guest NEVER resumes or publishes update_document!
+  let v14DroppedAcks = 0;
+  window.MessageChannel = function DropCancelAckMessageChannel() {
+    const ch = new OrigMessageChannel();
+    const origAdd = ch.port1.addEventListener.bind(ch.port1);
+    ch.port1.addEventListener = (type, listener, options) => {
+      if (type === 'message' && typeof listener === 'function') {
+        return origAdd(type, event => {
+          if (event.data?.type === 'chariox.app-view.before-close-cancelled') {
+            v14DroppedAcks += 1;
+            return;
+          }
+          listener(event);
+        }, options);
+      }
+      return origAdd(type, listener, options);
+    };
+    return ch;
+  };
+  const v14 = mountAppView(document.getElementById('m14'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v14'),
+    confirmLeave: async () => false, // Stay
+  });
+  await v14.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v14' && c.method === 'guest_ready'), 'v14 ready');
+  await waitFor(() => v14.hasUnsavedChanges() === true, 'v14 dirty arrived');
+  const v14CloseErr = await v14.close().then(() => null, e => e.code);
+  window.MessageChannel = OrigMessageChannel;
+  await new Promise(r => setTimeout(r, 320));
+  const v14Updates = backendCalls.filter(c => c.tag === 'v14' && c.method === 'update_document').length;
+  const v14SawDisconnected = backendCalls.some(c => c.tag === 'v14' && c.method === 'disconnected_after_close_abort');
+  await v14.close({ force: true });
+
+  // Case 15: Reloading host iframe AFTER Stay -> client MUST NOT replay obsolete pre-Stay
+  // recovery snapshot; it sends host_reloaded_unavailable (draft: null) instead!
+  const v15 = mountAppView(document.getElementById('m15'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v15'),
+    confirmLeave: async () => false, // Stay
+  });
+  await v15.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v15' && c.method === 'guest_ready'), 'v15 ready');
+  await waitFor(() => v15.hasUnsavedChanges() === true, 'v15 dirty arrived');
+  const v15StayErr = await v15.close().then(() => null, e => e.code);
+  // Immediately reload the host iframe after Stay while view is still dirty!
+  document.querySelector('#m15 iframe').contentWindow.location.reload();
+  await waitFor(() => backendCalls.some(c => c.tag === 'v15' && c.method === 'host_reloaded_unavailable'), 'v15 host_reloaded_unavailable');
+  const v15SawUnavailable = backendCalls.some(c => c.tag === 'v15' && c.method === 'host_reloaded_unavailable');
+  const v15ReplayedStaleDraft = backendCalls.some(c => c.tag === 'v15' && c.method === 'recovered_after_host_reload');
+  await v15.close({ force: true });
+
   await fetch('/report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1633,6 +1697,13 @@ async function run() {
       v13StayErr,
       v13RecoveredDraft,
       v13GuestAliveAfterReload,
+      v14DroppedAcks,
+      v14CloseErr,
+      v14Updates,
+      v14SawDisconnected,
+      v15StayErr,
+      v15SawUnavailable,
+      v15ReplayedStaleDraft,
     }),
   });
 }
@@ -1716,7 +1787,7 @@ run().catch(async error => {
 
   let timeoutId;
   const timeout = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(`Chrome leave-decision harness timed out. stderr:\n${stderrLines.join('')}`)), 15000);
+    timeoutId = setTimeout(() => reject(new Error(`Chrome leave-decision harness timed out. stderr:\n${stderrLines.join('')}`)), 25000);
   });
   let report;
   try {
@@ -1802,4 +1873,13 @@ run().catch(async error => {
   assert.equal(report.v13StayErr, 'CLOSE_ABORTED');
   assert.equal(report.v13RecoveredDraft, true);
   assert.equal(report.v13GuestAliveAfterReload, true);
+  // 14. Dropped before-close-cancelled ACKs keep guest frozen on 2-phase Stay, reject with VIEW_DISCONNECTED, zero writes
+  assert.ok(report.v14DroppedAcks >= 1, 'guest emitted cancel ACK that client dropped');
+  assert.equal(report.v14CloseErr, 'VIEW_DISCONNECTED');
+  assert.equal(report.v14Updates, 0);
+  assert.equal(report.v14SawDisconnected, true);
+  // 15. Host iframe reload AFTER Stay never replays obsolete pre-Stay snapshot; delivers host_reloaded_unavailable
+  assert.equal(report.v15StayErr, 'CLOSE_ABORTED');
+  assert.equal(report.v15SawUnavailable, true);
+  assert.equal(report.v15ReplayedStaleDraft, false);
 });

@@ -94,6 +94,7 @@ pub struct ActiveLease {
     pub token: String,
     pub epoch: u64,
     pub expires_at_ms: u64,
+    pub request_id: Option<String>,
 }
 
 /// Per-resource fencing slot stored under `editor_lease::<resource_id>`. `high_water_epoch` is
@@ -102,6 +103,8 @@ pub struct ActiveLease {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceSlot {
     pub high_water_epoch: u64,
+    pub previous_high_water_epoch: u64,
+    pub last_request_id: Option<String>,
     pub active: Option<ActiveLease>,
 }
 
@@ -112,6 +115,23 @@ impl ResourceSlot {
         let high_water_epoch = value["high_water_epoch"]
             .as_u64()
             .ok_or_else(|| error("INVALID_STATE", "the editor state is damaged"))?;
+        let previous_high_water_epoch = match value.get("previous_high_water_epoch") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v
+                .as_u64()
+                .filter(|&e| e <= high_water_epoch)
+                .ok_or_else(|| error("INVALID_STATE", "the editor state is damaged"))?,
+        };
+        let last_request_id = match value.get("last_request_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let id = v
+                    .as_str()
+                    .ok_or_else(|| error("INVALID_STATE", "the editor state is damaged"))?;
+                check_id("request_id", id)?;
+                Some(id.to_owned())
+            }
+        };
         let active = match &value["active"] {
             Value::Null => None,
             Value::Object(map) => {
@@ -129,34 +149,58 @@ impl ResourceSlot {
                     .get("expires_at_ms")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| error("INVALID_STATE", "the editor state is damaged"))?;
+                let request_id = match map.get("request_id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let id = v
+                            .as_str()
+                            .ok_or_else(|| error("INVALID_STATE", "the editor state is damaged"))?;
+                        check_id("request_id", id)?;
+                        Some(id.to_owned())
+                    }
+                };
                 Some(ActiveLease {
                     token: token.to_owned(),
                     epoch,
                     expires_at_ms,
+                    request_id,
                 })
             }
             _ => return Err(error("INVALID_STATE", "the editor state is damaged")),
         };
         Ok(Self {
             high_water_epoch,
+            previous_high_water_epoch,
+            last_request_id,
             active,
         })
     }
 
     pub fn to_json_string(&self) -> String {
         let active = match &self.active {
-            Some(a) => json!({
-                "token": a.token,
-                "epoch": a.epoch,
-                "expires_at_ms": a.expires_at_ms,
-            }),
+            Some(a) => {
+                let mut map = serde_json::Map::new();
+                map.insert("token".into(), json!(a.token));
+                map.insert("epoch".into(), json!(a.epoch));
+                map.insert("expires_at_ms".into(), json!(a.expires_at_ms));
+                if let Some(ref rid) = a.request_id {
+                    map.insert("request_id".into(), json!(rid));
+                }
+                Value::Object(map)
+            }
             None => Value::Null,
         };
-        json!({
-            "high_water_epoch": self.high_water_epoch,
-            "active": active,
-        })
-        .to_string()
+        let mut root = serde_json::Map::new();
+        root.insert("high_water_epoch".into(), json!(self.high_water_epoch));
+        root.insert(
+            "previous_high_water_epoch".into(),
+            json!(self.previous_high_water_epoch),
+        );
+        if let Some(ref rid) = self.last_request_id {
+            root.insert("last_request_id".into(), json!(rid));
+        }
+        root.insert("active".into(), active);
+        Value::Object(root).to_string()
     }
 
     pub fn active(&self, now_ms: u64) -> Option<&ActiveLease> {
@@ -215,6 +259,7 @@ pub enum AcquireOutcome {
     Acquired {
         token: String,
         epoch: u64,
+        previous_high_water_epoch: u64,
         expires_at_ms: u64,
         ttl_ms: u64,
     },
@@ -230,12 +275,14 @@ impl AcquireOutcome {
             Self::Acquired {
                 token,
                 epoch,
+                previous_high_water_epoch,
                 expires_at_ms,
                 ttl_ms,
             } => json!({
                 "acquired": true,
                 "lease_token": token,
                 "lease_epoch": epoch,
+                "previous_lease_epoch": previous_high_water_epoch,
                 "expires_at_ms": expires_at_ms,
                 "ttl_ms": ttl_ms,
             }),
@@ -339,6 +386,21 @@ pub fn parse_acquire_renewal(input: &Value) -> Result<Option<LeaseToken>, AppErr
     parse_optional_token_pair(input)
 }
 
+/// Parses optional client-supplied `request_id` for idempotent fresh acquisition recovery
+/// across host reloads while an acquisition reply was still in flight.
+pub fn parse_acquire_request_id(input: &Value) -> Result<Option<String>, AppError> {
+    match input.get("request_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let id = v
+                .as_str()
+                .ok_or_else(|| error("INVALID_ARGUMENT", "request_id must be a string"))?;
+            check_id("request_id", id)?;
+            Ok(Some(id.to_owned()))
+        }
+    }
+}
+
 /// Parses required `(lease_token, lease_epoch)` for `release_editor`.
 pub fn parse_required_token(input: &Value) -> Result<LeaseToken, AppError> {
     parse_optional_token_pair(input)?
@@ -374,10 +436,36 @@ pub fn plan_acquire(
     now_ms: u64,
     mint_token: impl FnOnce() -> String,
 ) -> Result<AcquirePlan, AppError> {
+    plan_acquire_with_request(loaded, counter, renew, None, now_ms, mint_token)
+}
+
+/// Plans a fresh acquire (`renew == None`) or renewal (`renew == Some(pair)`) for one resource
+/// with optional idempotent `request_id` support. Returns the resource-specific
+/// `previous_high_water_epoch` atomically so callers can prove no intervening editor acquired
+/// this resource even when unrelated resources advanced the shared `EpochCounter`.
+pub fn plan_acquire_with_request(
+    loaded: &LoadedLease,
+    counter: &EpochCounter,
+    renew: Option<&LeaseToken>,
+    request_id: Option<&str>,
+    now_ms: u64,
+    mint_token: impl FnOnce() -> String,
+) -> Result<AcquirePlan, AppError> {
+    if let Some(rid) = request_id {
+        check_id("request_id", rid)?;
+    }
     let active = loaded.slot.active(now_ms);
     let current_high_water = loaded.slot.high_water_epoch;
 
-    let (token, epoch, window, touches_counter) = match renew {
+    let (
+        token,
+        epoch,
+        prev_high_water,
+        next_prev_high_water,
+        next_request_id,
+        window,
+        touches_counter,
+    ) = match renew {
         Some(provided) => {
             check_id("token", &provided.token)?;
             match active {
@@ -391,7 +479,15 @@ pub fn plan_acquire(
                         not_before_ms: None,
                         before_ms: Some(a.expires_at_ms.min(expires_at_ms)),
                     };
-                    (a.token.clone(), a.epoch, window, false)
+                    (
+                        a.token.clone(),
+                        a.epoch,
+                        a.epoch,
+                        loaded.slot.previous_high_water_epoch,
+                        a.request_id.clone(),
+                        window,
+                        false,
+                    )
                 }
                 other => {
                     return Ok(AcquirePlan::Denied(AcquireOutcome::Denied {
@@ -403,34 +499,70 @@ pub fn plan_acquire(
         }
         None => {
             if let Some(a) = active {
-                return Ok(AcquirePlan::Denied(AcquireOutcome::Denied {
-                    expires_at_ms: Some(a.expires_at_ms),
-                    ttl_ms: LEASE_TTL_MS,
-                }));
+                if request_id.is_some() && a.request_id.as_deref() == request_id {
+                    let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
+                    let window = state::CommitWindow {
+                        not_before_ms: None,
+                        before_ms: Some(a.expires_at_ms.min(expires_at_ms)),
+                    };
+                    (
+                        a.token.clone(),
+                        a.epoch,
+                        loaded.slot.previous_high_water_epoch,
+                        loaded.slot.previous_high_water_epoch,
+                        a.request_id.clone(),
+                        window,
+                        false,
+                    )
+                } else {
+                    return Ok(AcquirePlan::Denied(AcquireOutcome::Denied {
+                        expires_at_ms: Some(a.expires_at_ms),
+                        ttl_ms: LEASE_TTL_MS,
+                    }));
+                }
+            } else {
+                let next_epoch = counter
+                    .high_water_epoch
+                    .max(current_high_water)
+                    .checked_add(1)
+                    .ok_or_else(|| error("INVALID_STATE", "editor epoch overflow"))?;
+                let token = mint_token();
+                check_id("token", &token)?;
+                let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
+                let window = state::CommitWindow {
+                    not_before_ms: loaded.slot.active.as_ref().map(|a| a.expires_at_ms),
+                    before_ms: Some(expires_at_ms),
+                };
+                let effective_prev = if request_id.is_some()
+                    && loaded.slot.last_request_id.as_deref() == request_id
+                {
+                    loaded.slot.previous_high_water_epoch
+                } else {
+                    current_high_water
+                };
+                (
+                    token,
+                    next_epoch,
+                    effective_prev,
+                    effective_prev,
+                    request_id.map(str::to_owned),
+                    window,
+                    true,
+                )
             }
-            let next_epoch = counter
-                .high_water_epoch
-                .max(current_high_water)
-                .checked_add(1)
-                .ok_or_else(|| error("INVALID_STATE", "editor epoch overflow"))?;
-            let token = mint_token();
-            check_id("token", &token)?;
-            let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
-            let window = state::CommitWindow {
-                not_before_ms: loaded.slot.active.as_ref().map(|a| a.expires_at_ms),
-                before_ms: Some(expires_at_ms),
-            };
-            (token, next_epoch, window, true)
         }
     };
 
     let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
     let next_slot = ResourceSlot {
         high_water_epoch: epoch,
+        previous_high_water_epoch: next_prev_high_water,
+        last_request_id: next_request_id.clone(),
         active: Some(ActiveLease {
             token: token.clone(),
             epoch,
             expires_at_ms,
+            request_id: next_request_id,
         }),
     };
     let mut checks = Vec::with_capacity(2);
@@ -451,6 +583,7 @@ pub fn plan_acquire(
         outcome: AcquireOutcome::Acquired {
             token,
             epoch,
+            previous_high_water_epoch: prev_high_water,
             expires_at_ms,
             ttl_ms: LEASE_TTL_MS,
         },
@@ -479,6 +612,8 @@ pub fn plan_release(
 
     let next_slot = ResourceSlot {
         high_water_epoch: loaded.slot.high_water_epoch,
+        previous_high_water_epoch: loaded.slot.previous_high_water_epoch,
+        last_request_id: None,
         active: None,
     };
     let window = state::CommitWindow {
@@ -515,10 +650,13 @@ pub fn verify_write_tx(
     let expires_at_ms = now_ms.saturating_add(LEASE_TTL_MS);
     let next_slot = ResourceSlot {
         high_water_epoch: loaded.slot.high_water_epoch,
+        previous_high_water_epoch: loaded.slot.previous_high_water_epoch,
+        last_request_id: loaded.slot.last_request_id.clone(),
         active: Some(ActiveLease {
             token: active.token.clone(),
             epoch: active.epoch,
             expires_at_ms,
+            request_id: active.request_id.clone(),
         }),
     };
     let window = state::CommitWindow {
@@ -777,6 +915,9 @@ mod tests {
         }
         fn set_now(&self, now_ms: u64) {
             self.now.set(now_ms);
+        }
+        fn advance_ms(&self, delta: u64) {
+            self.now.set(self.now.get().saturating_add(delta));
         }
     }
 
@@ -1449,5 +1590,256 @@ mod tests {
         .unwrap());
         let loaded_after = block_on(load(&store, "doc-1")).unwrap();
         assert!(verify_delete_tx(&loaded_after, None, false, 2_500).is_ok());
+    }
+
+    #[test]
+    fn previous_high_water_epoch_is_per_resource_across_unrelated_acquires_and_detects_same_resource_intervening_editor(
+    ) {
+        let store = FakeStore::new(1_000);
+        // 1. Acquire A at epoch 1.
+        let AcquireOutcome::Acquired {
+            epoch: a1,
+            previous_high_water_epoch: a0,
+            ..
+        } = block_on(acquire(&store, 0, "doc-a", None)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(a0, 0);
+        assert_eq!(a1, 1);
+
+        // 2. Acquire & release unrelated B at epoch 2.
+        let AcquireOutcome::Acquired {
+            token: b_tok,
+            epoch: b1,
+            ..
+        } = block_on(acquire(&store, 0, "doc-b", None)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(b1, 2);
+        assert!(block_on(release(
+            &store,
+            0,
+            "doc-b",
+            &LeaseToken {
+                token: b_tok,
+                epoch: b1
+            }
+        ))
+        .unwrap());
+
+        // 3. A expires -> fresh acquire on A gets epoch 3, with previous_high_water_epoch == 1!
+        store.advance_ms(LEASE_TTL_MS + 100);
+        let AcquireOutcome::Acquired {
+            epoch: a2,
+            previous_high_water_epoch: prev_a,
+            ..
+        } = block_on(acquire(&store, 0, "doc-a", None)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(a2, 3);
+        assert_eq!(
+            prev_a, a1,
+            "unrelated doc-b epoch must not hide that doc-a's previous high-water was still a1"
+        );
+
+        // 4. Another window acquires & releases doc-a (epoch 4, zero edits) -> next acquire sees prev == 4 (!= 3).
+        store.advance_ms(LEASE_TTL_MS + 100);
+        let AcquireOutcome::Acquired {
+            token: other_tok,
+            epoch: other_ep,
+            ..
+        } = block_on(acquire(&store, 0, "doc-a", None)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(other_ep, 4);
+        assert!(block_on(release(
+            &store,
+            0,
+            "doc-a",
+            &LeaseToken {
+                token: other_tok,
+                epoch: other_ep
+            }
+        ))
+        .unwrap());
+
+        let AcquireOutcome::Acquired {
+            epoch: a3,
+            previous_high_water_epoch: prev_after_other,
+            ..
+        } = block_on(acquire(&store, 0, "doc-a", None)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(a3, 5);
+        assert_eq!(prev_after_other, other_ep);
+        assert_ne!(
+            prev_after_other, a2,
+            "intervening doc-a editor must advance doc-a's previous_high_water_epoch"
+        );
+    }
+
+    #[test]
+    fn request_id_idempotently_recovers_unreceived_acquire_while_fencing_different_windows() {
+        let store = FakeStore::new(1_000);
+        let loaded0 = block_on(load(&store, "doc-a")).unwrap();
+        let counter0 = block_on(load_epoch_counter(&store)).unwrap();
+        // Acquire initial epoch 1 and expire it.
+        let AcquireOutcome::Acquired { epoch: e1, .. } =
+            block_on(acquire(&store, 0, "doc-a", None)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(e1, 1);
+        assert_eq!(loaded0.high_water_epoch(), 0);
+        assert_eq!(counter0.high_water_epoch, 0);
+        store.advance_ms(LEASE_TTL_MS + 100);
+
+        // Fresh acquire with request_id "req-win1" commits epoch 2 (suppose reply was lost on host reload).
+        let loaded1 = block_on(load(&store, "doc-a")).unwrap();
+        let counter1 = block_on(load_epoch_counter(&store)).unwrap();
+        let AcquirePlan::Commit {
+            outcome,
+            checks,
+            writes,
+            window,
+        } = plan_acquire_with_request(
+            &loaded1,
+            &counter1,
+            None,
+            Some("req-win1"),
+            store.now_ms(),
+            || "tok_req1".into(),
+        )
+        .unwrap()
+        else {
+            unreachable!();
+        };
+        block_on(store.transact_bounded(
+            state::Transaction {
+                schema_version: 0,
+                checks,
+                writes,
+                occurrences: Vec::new(),
+                wakes: Vec::new(),
+            },
+            window,
+        ))
+        .unwrap();
+        let AcquireOutcome::Acquired {
+            token: t2,
+            epoch: e2,
+            previous_high_water_epoch: p2,
+            ..
+        } = outcome
+        else {
+            unreachable!();
+        };
+        assert_eq!(e2, 2);
+        assert_eq!(p2, 1);
+
+        // A DIFFERENT window (different or no request_id) is DENIED while tok_req1 is active!
+        let loaded2 = block_on(load(&store, "doc-a")).unwrap();
+        let counter2 = block_on(load_epoch_counter(&store)).unwrap();
+        let denied = plan_acquire_with_request(
+            &loaded2,
+            &counter2,
+            None,
+            Some("req-win2"),
+            store.now_ms(),
+            || "tok_other".into(),
+        )
+        .unwrap();
+        assert!(matches!(denied, AcquirePlan::Denied(_)));
+
+        // Reloaded win1 retries with the SAME request_id "req-win1" while active -> recovers exact (tok_req1, epoch 2, prev 1)!
+        let AcquirePlan::Commit {
+            outcome: rec_active,
+            checks,
+            writes,
+            window,
+        } = plan_acquire_with_request(
+            &loaded2,
+            &counter2,
+            None,
+            Some("req-win1"),
+            store.now_ms(),
+            || "unused".into(),
+        )
+        .unwrap()
+        else {
+            unreachable!();
+        };
+        block_on(store.transact_bounded(
+            state::Transaction {
+                schema_version: 0,
+                checks,
+                writes,
+                occurrences: Vec::new(),
+                wakes: Vec::new(),
+            },
+            window,
+        ))
+        .unwrap();
+        let AcquireOutcome::Acquired {
+            token: rt,
+            epoch: re,
+            previous_high_water_epoch: rp,
+            ..
+        } = rec_active
+        else {
+            unreachable!();
+        };
+        assert_eq!(rt, t2);
+        assert_eq!(re, e2);
+        assert_eq!(rp, 1);
+
+        // If tok_req1 expires before win1 retries (with no intervening window), retrying with "req-win1"
+        // mints epoch 3 and still reports previous_high_water_epoch == 1!
+        store.advance_ms(LEASE_TTL_MS + 100);
+        let loaded3 = block_on(load(&store, "doc-a")).unwrap();
+        let counter3 = block_on(load_epoch_counter(&store)).unwrap();
+        let AcquirePlan::Commit {
+            outcome: rec_expired,
+            checks,
+            writes,
+            window,
+        } = plan_acquire_with_request(
+            &loaded3,
+            &counter3,
+            None,
+            Some("req-win1"),
+            store.now_ms(),
+            || "tok_req1_b".into(),
+        )
+        .unwrap()
+        else {
+            unreachable!();
+        };
+        block_on(store.transact_bounded(
+            state::Transaction {
+                schema_version: 0,
+                checks,
+                writes,
+                occurrences: Vec::new(),
+                wakes: Vec::new(),
+            },
+            window,
+        ))
+        .unwrap();
+        let AcquireOutcome::Acquired {
+            epoch: e3,
+            previous_high_water_epoch: p3,
+            ..
+        } = rec_expired
+        else {
+            unreachable!();
+        };
+        assert_eq!(e3, 3);
+        assert_eq!(p3, 1);
     }
 }

@@ -342,7 +342,8 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
     reason: 'storage unavailable',
   });
 
-  // Cancel aborts the handler's signal and suppresses any late before-close-done reply.
+  // 2-phase Stay: before-close-cancel ACKs idempotently while keeping guest paused;
+  // before-close-resume commits Stay and aborts the handler's signal, suppressing any late before-close-done reply.
   let observedSignal = null;
   let releaseSlow;
   const { parent: p2, deliver: d2, chariox: c2 } = page();
@@ -358,10 +359,21 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   while (!observedSignal) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(observedSignal.aborted, false);
   ch2.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 9 });
+  while (f2.length < 1) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(f2, [{ type: 'chariox.app-view.before-close-cancelled', id: 9 }]);
+  assert.equal(observedSignal.aborted, false, 'cancel ACK alone must keep guest paused until before-close-resume');
+  // Duplicate cancel retry is idempotent and still does not abort before resume.
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 9 });
+  while (f2.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(observedSignal.aborted, false);
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close-resume', id: 9 });
   while (!observedSignal.aborted) await new Promise(resolve => setTimeout(resolve, 5));
   releaseSlow();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.deepEqual(f2, [{ type: 'chariox.app-view.before-close-cancelled', id: 9 }]);
+  assert.deepEqual(f2, [
+    { type: 'chariox.app-view.before-close-cancelled', id: 9 },
+    { type: 'chariox.app-view.before-close-cancelled', id: 9 },
+  ]);
   ch2.port1.close(); ch2.port2.close();
 
   chariox.view.setUnsavedChanges(true);
@@ -419,20 +431,29 @@ test('chariox.view.beforeClose rejects excess overlapping requests without evict
     reason: 'Close request requires a numeric id',
   });
 
-  // Cancelling all 16 accepted IDs (including ID 1) fires every abort listener 1..16 and emits cancel ACKs!
+  // Cancelling then resuming all 16 accepted IDs (including ID 1) emits cancel ACKs and fires every abort listener 1..16!
   for (let id = 1; id <= 16; id += 1) {
     channel.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id });
   }
-  while (aborted.length < 16) await new Promise(resolve => setTimeout(resolve, 5));
-  assert.deepEqual(aborted, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
   while (frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length < 16) {
     await new Promise(resolve => setTimeout(resolve, 5));
   }
+  assert.deepEqual(aborted, [], 'cancel ACKs alone keep all 16 controllers paused');
+  for (let id = 1; id <= 16; id += 1) {
+    channel.port1.postMessage({ type: 'chariox.app-view.before-close-resume', id });
+  }
+  while (aborted.length < 16) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(aborted, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
-  // host-disconnected from parent aborts active controllers with VIEW_DISCONNECTED reason.
+  // host-disconnected from parent aborts active controllers with VIEW_DISCONNECTED reason
+  // and terminally ignores any later cancel or resume for that closeId.
   let disconnectedReason = null;
+  let abortCount99 = 0;
   chariox.view.beforeClose(({ signal }) => {
-    signal.addEventListener('abort', () => { disconnectedReason = signal.reason; }, { once: true });
+    signal.addEventListener('abort', () => {
+      abortCount99 += 1;
+      disconnectedReason = signal.reason;
+    }, { once: true });
     return { ok: false, reason: 'dirty' };
   });
   channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 99 });
@@ -441,6 +462,12 @@ test('chariox.view.beforeClose rejects excess overlapping requests without evict
   }
   deliver(parent, { type: 'chariox.app-view.host-disconnected', id: 99 }, []);
   assert.equal(disconnectedReason?.code, 'VIEW_DISCONNECTED');
+  const cancelsBeforeLate = frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length;
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 99 });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close-resume', id: 99 });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length, cancelsBeforeLate);
+  assert.equal(abortCount99, 1);
 
   channel.port1.close(); channel.port2.close();
 });

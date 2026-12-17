@@ -11,6 +11,7 @@ export const BEFORE_CLOSE = 'chariox.app-view.before-close';
 export const BEFORE_CLOSE_DONE = 'chariox.app-view.before-close-done';
 export const BEFORE_CLOSE_CANCEL = 'chariox.app-view.before-close-cancel';
 export const BEFORE_CLOSE_CANCELLED = 'chariox.app-view.before-close-cancelled';
+export const BEFORE_CLOSE_RESUME = 'chariox.app-view.before-close-resume';
 export const UNSAVED_STATE = 'chariox.app-view.unsaved-state';
 export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
@@ -540,6 +541,10 @@ export function readHostEvent(data) {
   }
   if (data.type === BEFORE_CLOSE_CANCEL) {
     if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE_CANCEL, id: data.id };
+    return null;
+  }
+  if (data.type === BEFORE_CLOSE_RESUME) {
+    if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE_RESUME, id: data.id };
     return null;
   }
   if (data.type === BEFORE_UPDATE) {

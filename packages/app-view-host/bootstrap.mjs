@@ -276,6 +276,14 @@ export function bootstrap() {
   let unsavedChanges = false;
   const beforeCloseHandlers = new Set();
   const activeCloseControllers = new Map();
+  const disconnectedCloseIds = new Set();
+  const markCloseDisconnected = id => {
+    if (disconnectedCloseIds.size >= 64) {
+      const oldest = disconnectedCloseIds.values().next().value;
+      if (oldest !== undefined) disconnectedCloseIds.delete(oldest);
+    }
+    disconnectedCloseIds.add(id);
+  };
   const makeCloseSignal = () => {
     if (typeof AbortController === 'function') {
       const ac = new AbortController();
@@ -749,6 +757,7 @@ export function bootstrap() {
     if (event.data?.type === 'chariox.app-view.host-disconnected') {
       const disconnectReason = coded('VIEW_DISCONNECTED', 'Connection to the view was lost');
       if (Number.isSafeInteger(event.data.id) && event.data.id >= 0) {
+        markCloseDisconnected(event.data.id);
         const ctrl = activeCloseControllers.get(event.data.id);
         if (ctrl) {
           activeCloseControllers.delete(event.data.id);
@@ -756,6 +765,7 @@ export function bootstrap() {
         }
       } else {
         for (const [id, ctrl] of [...activeCloseControllers.entries()]) {
+          markCloseDisconnected(id);
           activeCloseControllers.delete(id);
           ctrl.abort(disconnectReason);
         }
@@ -831,15 +841,24 @@ export function bootstrap() {
         return;
       }
       if (data.type === 'chariox.app-view.before-close-cancel') {
-        if (Number.isSafeInteger(data.id) && data.id >= 0) {
+        // Phase 1 of Stay: acknowledge reachability idempotently while keeping editing paused
+        // until the client commits Stay via before-close-resume (or marks terminal disconnect).
+        if (Number.isSafeInteger(data.id) && data.id >= 0
+            && activeCloseControllers.has(data.id) && !disconnectedCloseIds.has(data.id)) {
+          try {
+            port?.postMessage({ type: 'chariox.app-view.before-close-cancelled', id: data.id });
+          } catch {}
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-close-resume') {
+        // Phase 2 of Stay: client confirmed receipt and committed Stay.
+        if (Number.isSafeInteger(data.id) && data.id >= 0 && !disconnectedCloseIds.has(data.id)) {
           const ctrl = activeCloseControllers.get(data.id);
           if (ctrl) {
             activeCloseControllers.delete(data.id);
             ctrl.abort();
           }
-          try {
-            port?.postMessage({ type: 'chariox.app-view.before-close-cancelled', id: data.id });
-          } catch {}
         }
         return;
       }

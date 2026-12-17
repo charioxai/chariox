@@ -3,6 +3,7 @@ import {
   BEFORE_CLOSE_CANCEL,
   BEFORE_CLOSE_CANCELLED,
   BEFORE_CLOSE_DONE,
+  BEFORE_CLOSE_RESUME,
   BEFORE_UPDATE,
   DEFAULT_PREPARE_DEADLINE_MS,
   FOOTER_ACTION,
@@ -34,7 +35,9 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   let finish, stopServing = () => {};
   let mounted = false, closed = false, activeClose = null, nextCloseId = 0, nextReconnectId = 0;
   let hasUnsavedChanges = false;
-  let pendingRecoveryDraft = null;
+  let pendingRecoveryDraft = null; // { closeId, seq, draft } — strictly scoped to an active frozen close decision
+  let recoverySeq = 0;
+  let lastRecoveryCloseId = -1;
   let hostReattachPromise = null;
   let resolveHostReattach = null;
   let portReattachResolve = null;
@@ -70,7 +73,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     } catch {
       throw Object.assign(new Error('Host event could not be cloned'), { code: 'INVALID_HOST_EVENT' });
     }
-    if (copy?.type === BEFORE_CLOSE || copy?.type === BEFORE_CLOSE_CANCEL) {
+    if (copy?.type === BEFORE_CLOSE || copy?.type === BEFORE_CLOSE_CANCEL || copy?.type === BEFORE_CLOSE_RESUME) {
       throw Object.assign(new Error('Close lifecycle events are managed by close()'), { code: 'INVALID_HOST_EVENT' });
     }
     return copy;
@@ -78,7 +81,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const enqueueSend = snapshot => {
     const run = async () => {
       if (closed) throw Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' });
-      if (snapshot?.type === BEFORE_CLOSE || snapshot?.type === BEFORE_CLOSE_CANCEL) {
+      if (snapshot?.type === BEFORE_CLOSE || snapshot?.type === BEFORE_CLOSE_CANCEL || snapshot?.type === BEFORE_CLOSE_RESUME) {
         throw Object.assign(new Error('Close lifecycle events are managed by close()'), { code: 'INVALID_HOST_EVENT' });
       }
       if (snapshot?.type === HANDOFF_ABORT && typeof snapshot.handoff_id === 'string') {
@@ -114,15 +117,30 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       } else {
         const deliverRecovery = async () => {
           if (closed) return;
-          if (pendingRecoveryDraft !== null) {
+          if (activeClose && pendingRecoveryDraft !== null && pendingRecoveryDraft.closeId === activeClose.closeId) {
             try {
               await sendHostEvent(channel.port1, {
                 type: HANDOFF_RESTORE,
                 handoff_id: `host-reconnect-${++nextReconnectId}`,
                 entity_id: 'recovery',
                 base_revision: '0',
-                draft: pendingRecoveryDraft,
+                draft: pendingRecoveryDraft.draft,
                 terminal_outcome: 'host_reloaded',
+              });
+            } catch {}
+          } else if (hasUnsavedChanges) {
+            // Host iframe reloaded outside a frozen decision (e.g. after Stay): never replay
+            // an obsolete earlier snapshot over newer edits; surface unavailable recovery instead.
+            pendingRecoveryDraft = null;
+            hasUnsavedChanges = false;
+            try {
+              await sendHostEvent(channel.port1, {
+                type: HANDOFF_RESTORE,
+                handoff_id: `host-reconnect-${++nextReconnectId}`,
+                entity_id: 'recovery',
+                base_revision: '0',
+                draft: null,
+                terminal_outcome: 'host_reloaded_unavailable',
               });
             } catch {}
           }
@@ -170,7 +188,15 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       const done = readBeforeCloseDone(data);
       if (done) {
         if (done.dirty === true) hasUnsavedChanges = true;
-        if (typeof done.draft === 'string') pendingRecoveryDraft = done.draft;
+        if (
+          typeof done.draft === 'string'
+          && activeClose
+          && done.id === activeClose.closeId
+          && done.id >= lastRecoveryCloseId
+        ) {
+          lastRecoveryCloseId = done.id;
+          pendingRecoveryDraft = { closeId: done.id, seq: ++recoverySeq, draft: done.draft };
+        }
         for (const listener of [...closeDoneListeners]) listener(done);
       }
       return;
@@ -293,6 +319,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
 
   const teardown = () => {
     closed = true;
+    pendingRecoveryDraft = null;
     view.removeEventListener('message', onHostWindowMessage);
     removeUnloadListeners();
     closeDoneListeners.clear();
@@ -401,6 +428,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           closeDoneListeners.delete(onDone);
           let finalCode = code;
           let finalMessage = message;
+          pendingRecoveryDraft = null;
           if (notifiedGuest) {
             if (hostReattachPromise) {
               await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 1500))]);
@@ -416,7 +444,18 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
                 if (settled) return;
               }
             }
-            if (!acked) {
+            if (acked) {
+              // Commit Stay: invalidate the frozen-decision snapshot immediately so newer edits
+              // made after Stay can never be replaced by an obsolete prompt snapshot on reload,
+              // then instruct the guest to resume editing.
+              pendingRecoveryDraft = null;
+              try {
+                channel.port1.postMessage({ type: BEFORE_CLOSE_RESUME, id: closeId });
+              } catch {}
+            } else {
+              // Terminal disconnect: guest never received before-close-resume and stayed frozen;
+              // notify it over the parent channel so it surfaces Copy recovery without saving.
+              pendingRecoveryDraft = null;
               try {
                 host.contentWindow?.postMessage({ type: 'chariox.app-host.disconnect-guest', id: closeId }, url.origin);
               } catch {}
