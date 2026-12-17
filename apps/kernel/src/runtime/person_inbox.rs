@@ -313,7 +313,7 @@ pub(crate) fn execute_set_inbox_mute(
     }
     let user = caller_user_id(caller);
     let session = runtime_state
-        .list_session_health_snapshots()
+        .list_inbox_session_snapshots()
         .into_iter()
         .find(|session| {
             session.id() == request.origin.session_id
@@ -430,7 +430,7 @@ impl OwnedInbox {
         let user = caller_user_id(caller);
         let show_relink = runtime_state.can_read_workflow_relink_notice(caller);
         let sessions = runtime_state
-            .list_session_health_snapshots()
+            .list_inbox_session_snapshots()
             .into_iter()
             .filter(|session| runtime_state.acts_for_room_owner(session, &user))
             .collect::<Vec<_>>();
