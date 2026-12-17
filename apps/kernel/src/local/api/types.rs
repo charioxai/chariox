@@ -879,4 +879,6 @@ pub use workspace::*;
 /// Local 1041 (row 1145): Contacts extensions (`CONTACTS_LIST_LIMIT_MAX` raised to 2000, `list` pagination
 /// `offset`/`next_offset`, `favorite`/`is_me`/`photo_data_url`/`organization` on contacts, and vCard
 /// 2.1/3.0/4.0 `preview_import`, `import_vcard`, `undo_import`, `export_vcard`).
+/// Local 1041 (row 871): Room Browser tab ownership (`owner_room_id` on tabs, `owner_scope` on `StateWait`,
+/// expanded `Room`-scoped browser commands) and `DisplaySubscribe.focused` + `DisplayFocus` for CPU-bound fallback.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
