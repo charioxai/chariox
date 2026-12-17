@@ -226,7 +226,7 @@ export function createSettingsController({
     const authNote = document.createElement('div');
     authNote.className = 'setup-manual-note';
 
-    const displayName = mkField('Display name', 'text', '', 'Work Mail');
+    const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
     const vaultLabel = mkField('Vault account label', 'text', '', 'my-mail');
 
     const authField = document.createElement('label');
@@ -302,7 +302,6 @@ export function createSettingsController({
 
       const email = emailInput.value.trim();
       const localPart = email.split('@')[0] || '';
-      displayName.inp.value = cfg.displayName || localPart;
       vaultLabel.inp.value =
         cfg.vaultAccountLabel || localPart.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'mail-acct';
       imapHost.inp.value = cfg.imap?.host || '';
@@ -358,7 +357,7 @@ export function createSettingsController({
       await callBackend('mail_account_register', {
         id,
         email,
-        displayName: displayName.inp.value.trim() || email,
+        displayName: displayName.inp.value.trim(),
         color: ACTOR_COLORS[0].hex,
         authKind: authSel.value,
         vaultAccountLabel:
@@ -400,9 +399,6 @@ export function createSettingsController({
         errBox.textContent = `Enter your ${activeProviderLabel} email address first.`;
         emailInput.focus?.();
         return;
-      }
-      if (!displayName.inp.value.trim()) {
-        displayName.inp.value = email.split('@')[0] || email;
       }
       if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value === 'mail-acct') {
         vaultLabel.inp.value =
@@ -628,10 +624,11 @@ export function createSettingsController({
 
     const nameField = document.createElement('label');
     nameField.className = 'field';
-    nameField.innerHTML = '<span>Account display name</span>';
+    nameField.innerHTML = '<span>Your name (shown to recipients)</span>';
     const nameInput = document.createElement('input');
     nameInput.type = 'text';
-    nameInput.value = acc.displayName || acc.email;
+    nameInput.placeholder = 'Your name (optional)';
+    nameInput.value = primaryIdent.name && primaryIdent.name !== acc.email ? primaryIdent.name : '';
     nameField.append(nameInput);
 
     // Color swatches
@@ -725,8 +722,9 @@ export function createSettingsController({
     saveBtn.className = 'btn-primary';
     saveBtn.textContent = 'Save appearance & identity';
     saveBtn.addEventListener('click', () => {
+      const senderName = nameInput.value.trim();
       callbacks.onUpdateAccountAppearance(acc.id, {
-        displayName: nameInput.value.trim() || acc.email,
+        displayName: senderName || acc.email,
         color: chosenColor,
         avatar: {
           mode: avModeSel.value,
@@ -735,7 +733,7 @@ export function createSettingsController({
         },
         identity: {
           ...primaryIdent,
-          name: nameInput.value.trim() || acc.email,
+          name: senderName,
           replyTo: replyToInp.value.trim(),
           signatureText: sigTextarea.value,
           signaturePosition: sigPosSel.value,
