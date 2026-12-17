@@ -823,12 +823,22 @@ export function bootstrap() {
       }
       if (data.type === 'chariox.app-view.before-close') {
         const closeId = Number.isSafeInteger(data.id) && data.id >= 0 ? data.id : undefined;
+        if (closeId !== undefined && (activeCloseControllers.has(closeId) || activeCloseControllers.size >= 16)) {
+          // Never evict an accepted close controller without aborting it: reject excess or
+          // duplicate overlapping close requests before invoking any guest handler.
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok: false,
+              dirty: unsavedChanges,
+              id: closeId,
+              reason: 'Too many concurrent close requests',
+            });
+          } catch {}
+          return;
+        }
         const ctrl = makeCloseSignal();
         if (closeId !== undefined) {
-          if (activeCloseControllers.size >= 16) {
-            const oldest = activeCloseControllers.keys().next().value;
-            if (oldest !== undefined) activeCloseControllers.delete(oldest);
-          }
           activeCloseControllers.set(closeId, ctrl);
         }
         const context = Object.freeze({ signal: ctrl.signal });

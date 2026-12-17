@@ -374,3 +374,45 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
 
   channel.port1.close(); channel.port2.close();
 });
+
+test('chariox.view.beforeClose rejects excess overlapping requests without evicting earlier Stay controllers', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const frames = [];
+  channel.port1.onmessage = event => frames.push(event.data);
+  deliver(parent, portMessage, [channel.port2]);
+
+  let handlerCalls = 0;
+  const aborted = [];
+  chariox.view.beforeClose(({ signal }) => {
+    const ordinal = ++handlerCalls;
+    signal.addEventListener('abort', () => aborted.push(ordinal), { once: true });
+    return { ok: true };
+  });
+
+  // Send 17 overlapping close requests (IDs 1..17) without cancelling any first.
+  for (let id = 1; id <= 17; id += 1) {
+    channel.port1.postMessage({ type: 'chariox.app-view.before-close', id });
+  }
+  while (frames.length < 17) await new Promise(resolve => setTimeout(resolve, 5));
+
+  // Only the first 16 invoked the guest handler; the 17th was explicitly rejected before running handlers.
+  assert.equal(handlerCalls, 16);
+  const reply17 = frames.find(f => f.type === 'chariox.app-view.before-close-done' && f.id === 17);
+  assert.deepEqual(reply17, {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: false,
+    id: 17,
+    reason: 'Too many concurrent close requests',
+  });
+
+  // Cancelling all 16 accepted IDs (including ID 1) fires every abort listener 1..16!
+  for (let id = 1; id <= 16; id += 1) {
+    channel.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id });
+  }
+  while (aborted.length < 16) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(aborted, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+  channel.port1.close(); channel.port2.close();
+});

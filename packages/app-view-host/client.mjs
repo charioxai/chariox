@@ -65,6 +65,9 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   };
   const send = event => {
     if (closed) return Promise.reject(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
+    if (event?.type === BEFORE_CLOSE || event?.type === BEFORE_CLOSE_CANCEL) {
+      return Promise.reject(Object.assign(new Error('Close lifecycle events are managed by close()'), { code: 'INVALID_HOST_EVENT' }));
+    }
     if (!mounted) {
       return new Promise((resolve, reject) => {
         pendingEvents.push({ event, resolve, reject });

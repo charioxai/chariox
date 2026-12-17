@@ -1209,7 +1209,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1456,6 +1456,33 @@ async function run() {
   const v9bResumedAfterStay = backendCalls.some(c => c.tag === 'v9b' && c.method === 'resumed_after_stay');
   await v9b.close({ force: true });
 
+  // Case 10: mounted.send() MUST reject before-close and before-close-cancel so overlapping sends
+  // cannot interfere with or evict an active close()'s Stay signal!
+  let v10SendRejectedCount = 0;
+  let v10CancelRejectedCount = 0;
+  const v10 = mountAppView(document.getElementById('m10'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v10'),
+    confirmLeave: async () => {
+      for (let i = 0; i < 16; i += 1) {
+        const err1 = await v10.send({ type: 'chariox.app-view.before-close', id: 100 + i }).then(() => null, e => e.code);
+        if (err1 === 'INVALID_HOST_EVENT') v10SendRejectedCount += 1;
+        const err2 = await v10.send({ type: 'chariox.app-view.before-close-cancel', id: 100 + i }).then(() => null, e => e.code);
+        if (err2 === 'INVALID_HOST_EVENT') v10CancelRejectedCount += 1;
+      }
+      return false; // Stay on original prompt
+    },
+  });
+  await v10.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v10' && c.method === 'guest_ready'), 'v10 ready');
+  await waitFor(() => v10.hasUnsavedChanges() === true, 'v10 dirty arrived');
+  const v10StayErr = await v10.close().then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v10' && c.method === 'update_document'), 'v10 original Stay still resumed autosave');
+  const v10ResumedAfterStay = backendCalls.some(c => c.tag === 'v10' && c.method === 'update_document');
+  await v10.close({ force: true });
+
   await fetch('/report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1506,6 +1533,10 @@ async function run() {
       v9bReleaseFinishedBeforeStay,
       v9bTimeoutErr,
       v9bResumedAfterStay,
+      v10SendRejectedCount,
+      v10CancelRejectedCount,
+      v10StayErr,
+      v10ResumedAfterStay,
     }),
   });
 }
@@ -1660,4 +1691,9 @@ run().catch(async error => {
   assert.equal(report.v9bReleaseFinishedBeforeStay, true);
   assert.equal(report.v9bTimeoutErr, 'CLOSE_TIMEOUT');
   assert.equal(report.v9bResumedAfterStay, true);
+  // 10. mounted.send() rejects close lifecycle events so overlapping sends cannot evict or strand Stay
+  assert.equal(report.v10SendRejectedCount, 16);
+  assert.equal(report.v10CancelRejectedCount, 16);
+  assert.equal(report.v10StayErr, 'CLOSE_ABORTED');
+  assert.equal(report.v10ResumedAfterStay, true);
 });
