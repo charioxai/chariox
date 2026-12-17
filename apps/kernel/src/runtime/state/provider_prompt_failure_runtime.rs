@@ -415,7 +415,7 @@ impl KernelRuntimeState {
                 .prompt_state_owner
                 .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
                 .is_some();
-        if !held_ended && !queued_prompt_pending {
+        if !held_ended {
             self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
                 .await;
         }
