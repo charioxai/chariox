@@ -209,7 +209,8 @@ impl KernelRuntimeState {
                 Ok(owner) => owner,
                 Err(code) => return Some(failed(code)),
             };
-            return Some(Box::pin(self.start_app_oauth_flow(owner, request)).await);
+            let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
+            return Some(Box::pin(self.start_app_oauth_flow(owner, origin_client, request)).await);
         }
         if let LocalDaemonRequest::GetAppOAuthStatus(request) = request {
             let owner = match crate::runtime::app_control::owner(command) {
@@ -903,6 +904,7 @@ impl KernelRuntimeState {
     pub(super) async fn start_app_oauth_flow(
         &self,
         owner: String,
+        origin_client: Option<crate::runtime::ui_surface::UiClient>,
         request: &crate::local::StartAppOAuthRequest,
     ) -> LocalDaemonResponse {
         let caps = match self
@@ -1004,12 +1006,19 @@ impl KernelRuntimeState {
         {
             Ok(snap) => {
                 if let Some(session_id) = request.present_in_session_id.clone() {
+                    let (app_id, app_display_name) = self
+                        .resolve_oauth_app_identity(&owner, &request.installation_id)
+                        .await;
                     self.spawn_app_oauth_presentation(
                         super::app_oauth_presentation::AppOAuthPresentationSpec {
                             owner,
+                            origin_client,
                             session_id,
                             installation_id: request.installation_id.clone(),
+                            app_id,
+                            app_display_name,
                             provider_id: snap.provider_id.clone(),
+                            login_hint: request.login_hint.clone(),
                             flow_id: snap.flow_id.clone(),
                             authorization_url: snap.authorization_url.clone(),
                             vault_credential_id: requested_cred_id.to_owned(),
@@ -1035,6 +1044,39 @@ impl KernelRuntimeState {
                 binding_status: None,
                 bound_account: None,
             }),
+        }
+    }
+
+    async fn resolve_oauth_app_identity(
+        &self,
+        owner: &str,
+        installation_id: &str,
+    ) -> (Option<String>, String) {
+        let store = self.owned.durable_state_store.clone();
+        let owner_owned = owner.to_owned();
+        let install_owned = installation_id.to_owned();
+        let record = tokio::task::spawn_blocking(move || {
+            store
+                .get_app_installation(&owner_owned, &install_owned)
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        match record {
+            Some(installation) => {
+                let display_name = installation
+                    .data_release()
+                    .and_then(|data| data.release.display_name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        super::app_oauth_presentation::friendly_app_name_from_id(
+                            &installation.app_id,
+                        )
+                    });
+                (Some(installation.app_id), display_name)
+            }
+            None => (None, "this app".to_owned()),
         }
     }
 }
