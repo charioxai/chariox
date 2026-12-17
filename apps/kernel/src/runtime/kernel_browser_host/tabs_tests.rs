@@ -453,3 +453,192 @@ done
     host.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+const ROW_1373_ASSISTANT_TAB_CONTROLLER: &str = r#"set -eu
+log="$1"
+has_room=0
+has_wiki=0
+active="google"
+emit_tabs() {
+  tabs='{"tab_id":"google","document_id":"doc-google"}'
+  if [ "$has_room" = 1 ]; then
+    tabs="$tabs,{\"tab_id\":\"room-tab\",\"document_id\":\"doc-room\"}"
+  fi
+  if [ "$has_wiki" = 1 ]; then
+    tabs="$tabs,{\"tab_id\":\"wiki-tab\",\"document_id\":\"doc-wiki\"}"
+  fi
+  printf '[%s]' "$tabs"
+}
+while IFS= read -r request; do
+  id=${request#*:}; id=${id%%,*}
+  case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"op":"open"'*)
+    printf '%s\n' "$request" >> "$log"
+    case "$request" in
+    *'"_bring_to_front":true'*)
+      has_wiki=1
+      active="wiki-tab"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"wiki-tab","active_tab_id":"%s","tabs":%s}}\n' "$id" "$active" "$(emit_tabs)" ;;
+    *)
+      has_room=1
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"room-tab","active_tab_id":"%s","tabs":%s}}\n' "$id" "$active" "$(emit_tabs)" ;;
+    esac ;;
+  *'"op":"navigate"'*)
+    printf '%s\n' "$request" >> "$log"
+    case "$request" in
+    *'"_bring_to_front":true'*)
+      tab=${request#*'"tab_id":"'}; tab=${tab%%'"'*}
+      active="$tab" ;;
+    esac
+    printf '{"id":%s,"ok":true,"result":{"generation":1,"active_tab_id":"%s","tabs":%s}}\n' "$id" "$active" "$(emit_tabs)" ;;
+  *'"method":"host.browser"'*)
+    printf '{"id":%s,"ok":true,"result":{"generation":1,"active_tab_id":"%s","tabs":%s}}\n' "$id" "$active" "$(emit_tabs)" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  esac
+done
+"#;
+
+#[test]
+fn row_1373_assistant_person_tab_ownership_and_bring_to_front() {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-r1373-assistant-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let log = root.join("requests.ndjson");
+    let script = root.join("controller.sh");
+    std::fs::write(
+        &script,
+        ROW_1373_ASSISTANT_TAB_CONTROLLER
+            .replace("\"$1\"", &format!("{:?}", log.display().to_string())),
+    )
+    .unwrap();
+    let host = KernelBrowserHost::new(root.clone());
+    host.install_fixture_backend("alice", &script, &root);
+    host.backend("alice")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .start()
+        .unwrap();
+    for agent in ["room-agent", "assistant-1"] {
+        host.load_for(
+            "alice",
+            agent,
+            crate::runtime::kernel_browser_host::KernelBrowserCapability::Browser,
+        );
+    }
+    let policy = json!({"values":[],"targets":[],"unknown":false});
+
+    // 1. Regular Room agent opens a tab: Room-scoped (`owner_room_id = "room-1"`), stays hidden from person view.
+    let room_open = host
+        .protected_request(
+            "alice",
+            Some("room-agent"),
+            "host.browser",
+            json!({"op":"open","url":"https://docs.example","focused_agent":true,"_download_session":"room-1"}),
+            policy.clone(),
+        )
+        .unwrap();
+    assert_eq!(room_open["tab_id"], "room-tab");
+
+    // 2. Assistant opens a tab (`_person_tab: true`, `_bring_to_front: true`, `_download_session: "assistant-room"`):
+    //    belongs to person scope (`owner_room_id: null`) and becomes `active_tab_id`.
+    let wiki_open = host
+        .protected_request(
+            "alice",
+            Some("assistant-1"),
+            "host.browser",
+            json!({"op":"open","url":"https://wikipedia.org","focused_agent":true,"_download_session":"assistant-room","_person_tab":true,"_bring_to_front":true}),
+            policy.clone(),
+        )
+        .unwrap();
+    assert_eq!(wiki_open["tab_id"], "wiki-tab");
+
+    // Person-scoped Browser state sees Google + Wikipedia (NOT room-tab) with Wikipedia active.
+    let person_state = host
+        .protected_request(
+            "alice",
+            None,
+            "host.browser",
+            json!({"op":"state","observed_by":"terminal:phone","_owner_scope":"person"}),
+            policy.clone(),
+        )
+        .unwrap();
+    let person_tabs: Vec<&str> = person_state["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tab| tab["tab_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(person_tabs, vec!["google", "wiki-tab"]);
+    assert_eq!(person_state["active_tab_id"], "wiki-tab");
+    let wiki_row = person_state["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["tab_id"] == "wiki-tab")
+        .unwrap();
+    assert!(wiki_row["owner_room_id"].is_null());
+
+    // 3. Assistant second `open` reuses `wiki-tab` (Row 755 -> rewritten to `navigate`), keeping `_bring_to_front: true`.
+    let reused = host
+        .protected_request(
+            "alice",
+            Some("assistant-1"),
+            "host.browser",
+            json!({"op":"open","url":"https://en.wikipedia.org/wiki/Mars","focused_agent":true,"_download_session":"assistant-room","_person_tab":true,"_bring_to_front":true}),
+            policy.clone(),
+        )
+        .unwrap();
+    assert_eq!(reused["tab_id"], "wiki-tab");
+
+    // 4. Assistant direct `navigate` on person-scope `google` gets `_bring_to_front: true`,
+    //    whereas direct `navigate` on Room-1's `room-tab` does NOT get `_bring_to_front: true`.
+    let nav_google = host
+        .protected_request(
+            "alice",
+            Some("assistant-1"),
+            "host.browser",
+            json!({"op":"navigate","tab_id":"google","generation":1,"url":"https://google.com/search?q=mars","focused_agent":true,"_download_session":"assistant-room","_person_tab":true}),
+            policy.clone(),
+        )
+        .unwrap();
+    assert_eq!(nav_google["active_tab_id"], "google");
+
+    // Release room-agent's active-use hold so assistant-1 can reach room-tab and prove
+    // direct Assistant `navigate` on a Room-owned tab still never gets `_bring_to_front`.
+    host.release_idle_agents("alice", |agent_id| agent_id != "room-agent");
+
+    let nav_room = host
+        .protected_request(
+            "alice",
+            Some("assistant-1"),
+            "host.browser",
+            json!({"op":"navigate","tab_id":"room-tab","generation":1,"url":"https://docs.example/2","focused_agent":true,"_download_session":"assistant-room","_person_tab":true}),
+            policy,
+        )
+        .unwrap();
+    assert_eq!(nav_room["active_tab_id"], "google");
+
+    host.shutdown().unwrap();
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Logged controller calls: [0]=room open, [1]=wiki open, [2]=reused wiki navigate, [3]=direct google navigate, [4]=direct room-tab navigate.
+    assert_eq!(logged.len(), 5);
+    assert!(logged[0]["params"].get("_bring_to_front").is_none());
+    assert_eq!(logged[1]["params"]["_bring_to_front"], true);
+    assert_eq!(logged[2]["params"]["op"], "navigate");
+    assert_eq!(logged[2]["params"]["_bring_to_front"], true);
+    assert_eq!(logged[3]["params"]["op"], "navigate");
+    assert_eq!(logged[3]["params"]["_bring_to_front"], true);
+    assert_eq!(logged[4]["params"]["op"], "navigate");
+    assert!(logged[4]["params"].get("_bring_to_front").is_none());
+}

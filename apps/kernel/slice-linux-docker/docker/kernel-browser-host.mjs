@@ -1350,6 +1350,7 @@ export class KernelBrowserHost {
       if (committedDoc) tab.document_id = committedDoc;
       if (!background) {
         const previousTarget = this.activeTarget;
+        if (previousTarget !== tab.target_id) await this.retireNativeForeground(tab.target_id);
         this.activeTarget = tab.target_id;
         this.holdWatchedBackground(previousTarget);
       }
@@ -1830,15 +1831,19 @@ export class KernelBrowserHost {
     }
     const agentRequest = command.focused_agent || command._agent_input;
     if (agentRequest && ["open", "navigate"].includes(command.op) && extensionManagementUrl(command.url)) throw new Error(EXTENSIONS_REFUSED);
-    // Only the person changes the visible Tab: an agent's new Tab opens behind it.
+    // Regular Room agents open tabs in the background so they never steal the person's tab;
+    // Row 1373: an Assistant opening a page for the person carries kernel-trusted `_bring_to_front`.
     if (command.op === "open") {
+      const bringToFront = command._bring_to_front === true;
+      const background = Boolean(agentRequest) && !bringToFront;
+      if (bringToFront) await this.tabGroups?.personSelection?.().catch(() => {});
       const wantInlineMirror = !agentRequest && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR");
       const deferSession = Boolean(wantInlineMirror && navigationUrl(command.url) !== "about:blank");
       const preholdFocus = wantInlineMirror && !deferSession ? { release: null } : null;
       let opened;
       let mirrorSubscription = null;
       try {
-        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest), preholdFocus, deferSession });
+        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background, preholdFocus, deferSession });
         const deferredSession = opened.deferredSession === true;
         if (deferredSession) delete opened.deferredSession;
         if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) {
@@ -1847,7 +1852,7 @@ export class KernelBrowserHost {
           else void this.rebindWindows().catch(() => {});
         }
         const tab = this.tabs.get(opened.tab_id);
-        if (agentRequest && tab) await this.holdBackground(tab).catch(() => {});
+        if (background && tab) await this.holdBackground(tab).catch(() => {});
         if (wantInlineMirror && !deferredSession && tab) {
           if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
             const totalBudgetMs = Number.isFinite(this.inlineOpenMirrorMs) ? Math.max(0, this.inlineOpenMirrorMs) : 220;
@@ -1992,7 +1997,10 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
-    if (agentRequest) await this.holdBackground(tab).catch(() => {});
+    // Row 1373: skip the background hold on an Assistant foreground `navigate` (matching `open`).
+    if (agentRequest && !(command.op === "navigate" && command._bring_to_front === true)) {
+      await this.holdBackground(tab).catch(() => {});
+    }
     if (agentRequest && command.op === "input" && !command._person_idle_checked) await this.personQuiet(tab.tab_id, signal);
     if(command.op==='resize')return resizeBrowserPage(this,tab,command,signal);
     if (["navigate", "input"].includes(command.op)) this.downloads.bind(tab, command._download_session);
@@ -2099,12 +2107,30 @@ export class KernelBrowserHost {
     if (command.op === "navigate") {
       this.browser?.deferredOpenOptionsByTarget?.delete(tab.target_id);
       // MP-08/MP-10/MP-11: a human navigation selects this owned desktop tab.
+      // Row 1373: an Assistant navigating a person-scope tab (`_bring_to_front`) also activates it.
       // Retire native claims before physical focus can show a different page.
-      if(this.chromium.desktop&&!command._agent_input&&!command.focused_agent){
+      const bringToFront = command._bring_to_front === true;
+      if (bringToFront) {
+        const alreadyFront = this.activeTarget === tab.target_id && (!this.chromium.desktop || await this.nativeFront(tab, { cached: true }).catch(() => false));
+        if (!alreadyFront) {
+          await this.retireNativeForeground(tab.target_id);
+          await this.tabGroups?.personSelection?.().catch(() => {});
+          this.foreground.reset();
+          await this.closeCompositors();
+          await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id });
+          const previousTarget = this.activeTarget;
+          this.activeTarget = tab.target_id;
+          this.observed = ++this.observations;
+          this.pendingActive = null;
+          this.holdWatchedBackground(previousTarget);
+          await this.releaseBackground(tab.target_id).catch(() => {});
+          void this.save().catch(() => {});
+        }
+      } else if (this.chromium.desktop && !command._agent_input && !command.focused_agent) {
         const alreadyFront = this.activeTarget === tab.target_id && await this.nativeFront(tab, { cached: true }).catch(() => false);
         if (!alreadyFront) {
-          this.foreground.reset();await this.closeCompositors();
-          await this.browser.manageTab({...binding,action:'activate'},{signal});
+          this.foreground.reset(); await this.closeCompositors();
+          await this.browser.manageTab({ ...binding, action: 'activate' }, { signal });
         }
       }
       const requestedUrl = navigationUrl(command.url);

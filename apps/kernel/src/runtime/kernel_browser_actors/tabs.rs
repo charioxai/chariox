@@ -224,6 +224,9 @@ impl BrowserTabActivity {
         let (source, _, _) = self.actions.get(action)?;
         self.owner_rooms.get(source).cloned()
     }
+    pub(super) fn owner_room(&self, tab: &str) -> Option<String> {
+        self.owner_rooms.get(tab).cloned()
+    }
     pub(super) fn inherit_owner_room(&mut self, tab: &str, opener_tab: &str) {
         if self.owner_rooms.contains_key(tab) {
             return;

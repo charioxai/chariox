@@ -999,6 +999,18 @@ impl KernelBrowserHost {
                         reused_tab = Some(tab_id);
                     }
                 }
+                // Row 1373: an Assistant navigating a person-scope tab brings it to front too,
+                // without pulling another Room's background tab into the person's view.
+                if method == "host.browser"
+                    && params["_person_tab"] == true
+                    && params["op"] == "navigate"
+                    && params["_bring_to_front"] != true
+                    && params["tab_id"]
+                        .as_str()
+                        .is_some_and(|tab| ledger.tab_owner_room(tab).is_none())
+                {
+                    params["_bring_to_front"] = true.into();
+                }
                 if native_chrome_input {
                     ledger.refresh_chrome_input_document(&mut params)?;
                 }
@@ -1192,7 +1204,11 @@ impl KernelBrowserHost {
             }
             if request_params["op"] == "open" {
                 if let Some(tab) = payload["tab_id"].as_str() {
-                    let owner_room = request_params["_download_session"].as_str();
+                    let owner_room = if request_params["_person_tab"] == true {
+                        None
+                    } else {
+                        request_params["_download_session"].as_str()
+                    };
                     ledger.opened_tab_in_room(
                         browser_actor(admission, &request_params),
                         tab,
@@ -1201,6 +1217,13 @@ impl KernelBrowserHost {
                 }
             }
             if let Some(tab_id) = &reused_tab {
+                if request_params["_person_tab"] == true {
+                    ledger.opened_tab_in_room(
+                        browser_actor(admission, &request_params),
+                        tab_id,
+                        None,
+                    );
+                }
                 if let Some(object) = payload.as_object_mut() {
                     object.insert("tab_id".into(), tab_id.clone().into());
                 }

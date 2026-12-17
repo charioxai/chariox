@@ -1139,6 +1139,7 @@ impl KernelRuntimeState {
         let op = params["op"].as_str().unwrap_or_default().to_owned();
         let acting_tab = params["tab_id"].as_str().map(str::to_owned);
         params["_download_session"] = serde_json::json!(agent.session_id());
+        apply_assistant_browser_scope(&mut params, &op, run.is_assistant());
         let mut payload = if params["op"] == "wait" {
             self.kernel_browser_wait(&user, admission, params).await?
         } else {
@@ -1199,6 +1200,22 @@ impl KernelRuntimeState {
             already_loaded,
             serde_json::json!({"loaded": BROWSER}),
         ))
+    }
+}
+
+/// Row 1373: an Assistant works directly for the person, so tabs it opens belong to the
+/// person's Browser scope (`owner_room_id: null`) and come to front rather than hiding
+/// behind the person's current tab. Regular Room agents stay Room-scoped and backgrounded.
+fn apply_assistant_browser_scope(params: &mut serde_json::Value, op: &str, is_assistant: bool) {
+    if let Some(object) = params.as_object_mut() {
+        object.remove("_person_tab");
+        object.remove("_bring_to_front");
+    }
+    if is_assistant {
+        params["_person_tab"] = serde_json::json!(true);
+        if op == "open" {
+            params["_bring_to_front"] = serde_json::json!(true);
+        }
     }
 }
 
@@ -1537,6 +1554,38 @@ mod document_tests {
             error.contains("terminal display adapter required"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn row_1373_callers_cannot_inject_person_tab_or_bring_to_front() {
+        for bad in [
+            serde_json::json!({"command":{"op":"open","url":"https://wikipedia.org","_bring_to_front":true}}),
+            serde_json::json!({"command":{"op":"open","url":"https://wikipedia.org","_person_tab":true}}),
+            serde_json::json!({"command":{"op":"navigate","tab_id":"t","generation":1,"url":"https://wikipedia.org","_bring_to_front":true}}),
+        ] {
+            assert!(
+                browser_tool_params(bad.clone()).is_err(),
+                "untrusted MCP arguments must not accept private kernel flags: {bad}"
+            );
+        }
+
+        // Assistant open sets both `_person_tab` and `_bring_to_front`; navigate sets `_person_tab`
+        // (and `KernelBrowserHost` promotes `_bring_to_front` only if the tab is person-scoped).
+        let mut assistant_open = serde_json::json!({"op":"open","url":"https://wikipedia.org"});
+        super::apply_assistant_browser_scope(&mut assistant_open, "open", true);
+        assert_eq!(assistant_open["_person_tab"], true);
+        assert_eq!(assistant_open["_bring_to_front"], true);
+
+        let mut assistant_nav = serde_json::json!({"op":"navigate","tab_id":"t","generation":1,"url":"https://wikipedia.org"});
+        super::apply_assistant_browser_scope(&mut assistant_nav, "navigate", true);
+        assert_eq!(assistant_nav["_person_tab"], true);
+        assert!(assistant_nav.get("_bring_to_front").is_none());
+
+        // Regular Room agents never receive `_person_tab` or `_bring_to_front` (even if forged in params).
+        let mut room_open = serde_json::json!({"op":"open","url":"https://docs.example","_person_tab":true,"_bring_to_front":true});
+        super::apply_assistant_browser_scope(&mut room_open, "open", false);
+        assert!(room_open.get("_person_tab").is_none());
+        assert!(room_open.get("_bring_to_front").is_none());
     }
 
     #[test]

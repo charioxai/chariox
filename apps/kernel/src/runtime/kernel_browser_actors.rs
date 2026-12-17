@@ -948,6 +948,9 @@ impl KernelBrowserActors {
     pub(crate) fn opened_tab(&mut self, actor: EnvironmentActor, tab: &str) {
         self.opened_tab_in_room(actor, tab, None);
     }
+    pub(crate) fn tab_owner_room(&self, tab: &str) -> Option<String> {
+        self.tab_activity.owner_room(tab)
+    }
     pub(crate) fn opened_tab_in_room(
         &mut self,
         actor: EnvironmentActor,
