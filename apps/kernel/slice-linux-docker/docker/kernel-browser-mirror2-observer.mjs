@@ -555,12 +555,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
-        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement || target === document.body) { cachedScroll = [scrollX, scrollY]; viewportScrollGen++; } dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
+        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; viewportScrollGen++; dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
         if (root.nodeType === 9) {
+          const bumpScroll = () => { viewportScrollGen++; };
           const bumpViewport = () => { viewportScrollGen++; wake(); };
+          root.defaultView?.addEventListener('scroll', bumpScroll, { capture: true, passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('hashchange', wake, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', wake, { passive: true, signal: listening.signal });
+          root.defaultView?.addEventListener('resize', bumpScroll, { passive: true, signal: listening.signal });
           root.defaultView?.visualViewport?.addEventListener('scroll', bumpViewport, { passive: true, signal: listening.signal });
           root.defaultView?.visualViewport?.addEventListener('resize', bumpViewport, { passive: true, signal: listening.signal });
         }

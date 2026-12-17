@@ -4,6 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
+import { MirrorFrames } from './kernel-browser-mirror2-frames.mjs';
+import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import { subscribeScreencastRegion } from './kernel-browser-screencast-region.mjs';
 import { displayCredit, displayPushCredit } from './kernel-browser-display-credit.mjs';
 import { encodePng, decodePng } from './kernel-browser-pixels.mjs';
@@ -882,5 +884,361 @@ test('Row 1301 P2: pinned (fixed/sticky) video whose scroll reverses during retr
     } finally {
       for (const s of [...h.host.displays.values()]) await s.close();
     }
+  }
+});
+
+function makeObserverVm({ width = 432, height = 912, videoRect = { x: -100, y: 80, width: 532, height: 243 } } = {}) {
+  const makeBus = () => {
+    const list = [];
+    return {
+      addEventListener(type, fn, opts) {
+        const entry = { type, fn, capture: typeof opts === 'boolean' ? opts : Boolean(opts?.capture) };
+        list.push(entry);
+        opts?.signal?.addEventListener?.('abort', () => { const i = list.indexOf(entry); if (i >= 0) list.splice(i, 1); }, { once: true });
+      },
+      removeEventListener(type, fn, opts) {
+        const cap = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+        const i = list.findIndex(e => e.type === type && e.fn === fn && e.capture === cap);
+        if (i >= 0) list.splice(i, 1);
+      },
+      dispatch(type, event, captureOnly = false) {
+        for (const e of [...list]) if (e.type === type && (!captureOnly || e.capture)) e.fn(event);
+      },
+      count: type => list.filter(e => !type || e.type === type).length,
+    };
+  };
+  const makeEl = (tag, rect) => ({
+    nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+    childNodes: [], parentNode: null, parentElement: null, ownerDocument: null, shadowRoot: null,
+    clientLeft: 0, clientTop: 0, clientWidth: rect?.width ?? width, clientHeight: rect?.height ?? height,
+    scrollLeft: 0, scrollTop: 0, attributes: [], value: '', type: '', validity: { customError: false },
+    getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+    _rect: rect ? { ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height } : { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height },
+    getBoundingClientRect() { return { ...this._rect }; },
+  });
+  const docBus = makeBus(), winBus = makeBus(), vvBus = makeBus();
+  const html = makeEl('html'), body = makeEl('body'), scroller = makeEl('div', { x: 0, y: 0, width, height: 700 });
+  const video = makeEl('video', videoRect);
+  video.readyState = 4; video.videoWidth = 1280; video.videoHeight = 720; video.controls = false;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 't',
+    documentElement: html, body, childNodes: [html], activeElement: body,
+    styleSheets: [], adoptedStyleSheets: [], location: { href: 'https://example.com/', hash: '' },
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName: () => [], getSelection: () => null,
+    addEventListener: docBus.addEventListener, removeEventListener: docBus.removeEventListener,
+  };
+  html.ownerDocument = body.ownerDocument = scroller.ownerDocument = video.ownerDocument = doc;
+  html.parentNode = doc; html.childNodes = [body];
+  body.parentNode = body.parentElement = html; body.childNodes = [scroller];
+  scroller.parentNode = scroller.parentElement = body; scroller.childNodes = [video];
+  video.parentNode = video.parentElement = scroller;
+  const visualViewport = {
+    pageLeft: 0, pageTop: 0, scale: 1,
+    addEventListener: vvBus.addEventListener, removeEventListener: vvBus.removeEventListener,
+  };
+  const win = {
+    document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: width, innerHeight: height,
+    visualViewport,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({
+      display: 'block', visibility: 'visible', opacity: '1', transform: 'none', filter: 'none',
+      backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none', perspective: 'none',
+      mixBlendMode: 'normal', clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none', pointerEvents: 'auto',
+      backgroundColor: 'transparent', content: 'none', paddingLeft: '0px', paddingTop: '0px',
+      paddingRight: '0px', paddingBottom: '0px', fontFamily: 'sans-serif', fontWeight: '400',
+      fontStyle: 'normal', fontStretch: '100%', borderTopLeftRadius: '0px', borderTopRightRadius: '0px',
+      borderBottomLeftRadius: '0px', borderBottomRightRadius: '0px',
+    }),
+    addEventListener: winBus.addEventListener, removeEventListener: winBus.removeEventListener,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  const ctx = vm.createContext(win);
+  vm.runInContext('globalThis.window = globalThis; globalThis.top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('m1');
+  const snap = obs.snapshot([]);
+  const videoId = snap.nodes.find(n => n.tag === 'video')?.id;
+  assert.ok(videoId, 'observer must register video node');
+  const dispatchScroll = (target) => {
+    const ev = { target };
+    // DOM capture phase visits window then document for any element scroll (even though scroll does not bubble).
+    winBus.dispatch('scroll', ev, true);
+    docBus.dispatch('scroll', ev, true);
+  };
+  return {
+    win, doc, scroller, video, obs, videoId, docBus, winBus, vvBus,
+    setWindowScroll(x, y) {
+      win.scrollX = x; win.scrollY = y;
+      visualViewport.pageLeft = x; visualViewport.pageTop = y;
+      dispatchScroll(doc);
+    },
+    setScrollerOffset(dx, dy) {
+      scroller.scrollLeft = dx; scroller.scrollTop = dy;
+      video._rect = {
+        x: videoRect.x - dx, y: videoRect.y - dy, width: videoRect.width, height: videoRect.height,
+        left: videoRect.x - dx, top: videoRect.y - dy, right: videoRect.x - dx + videoRect.width, bottom: videoRect.y - dy + videoRect.height,
+      };
+      dispatchScroll(scroller);
+    },
+  };
+}
+
+test('Row 1301 P2: nested overflow:auto vertical container bounce and horizontal carousel bounce during retry invalidate via capture-phase scroll_gen', async () => {
+  for (const kind of ['nested_vertical', 'horizontal_carousel']) {
+    const horizontal = kind === 'horizontal_carousel';
+    const initialBox = horizontal ? [0, 80, 432, 243] : [-100, 80, 532, 243];
+    const vmObs = makeObserverVm({
+      width: 432, height: 912,
+      videoRect: { x: initialBox[0], y: initialBox[1], width: initialBox[2], height: initialBox[3] },
+    });
+    const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: initialBox });
+    // Wire Mirror2Regions directly to the REAL isolated-world observer's regionBoxes()/measureRegion()!
+    const readRealBox = () => {
+      const m = vmObs.obs.measureRegion(vmObs.videoId);
+      return m?.box ? { ...m.box, id: 'n1' } : null;
+    };
+    h.regions.mirror.regionBoxes = async () => [readRealBox()];
+    h.regions.mirror.regionBox = async () => ({ box: readRealBox() });
+
+    let pageY = 0;
+    let metricsCalls = 0;
+    let bounceStep = 0;
+    const origSend = h.host.browser.connection.send;
+    h.host.browser.connection.send = async (method, params, sessionId) => {
+      if (method === 'Page.getLayoutMetrics') {
+        metricsCalls++;
+        if (metricsCalls === 1) {
+          // Step 1: window scrolls 0 -> 20 after metrics read to force retry via scroll_gen (matches reviewer repro).
+          const reply = { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+          pageY = 20; vmObs.setWindowScroll(0, 20);
+          return reply;
+        }
+        if (metricsCalls === 2) {
+          pageY = 0; vmObs.setWindowScroll(0, 0);
+          return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+        }
+        if (metricsCalls === 3 && bounceStep === 0) {
+          // Step 2 (retry): after pre-capture metrics read, bounce nested scroller 0 -> 45 so capture reads red outside video.
+          const reply = { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+          bounceStep = 1;
+          if (horizontal) vmObs.setScrollerOffset(45, 0);
+          else vmObs.setScrollerOffset(0, 45);
+          return reply;
+        }
+        if (metricsCalls === 4 && bounceStep === 1) {
+          // Step 3: restore nested scroller back to 0 before post-readback metrics + live check!
+          bounceStep = 2;
+          vmObs.setScrollerOffset(0, 0);
+          return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+        }
+        return { cssVisualViewport: { scale: 1, pageX: 0, pageY } };
+      }
+      return origSend(method, params, sessionId);
+    };
+    h.host.inputEpochs = new Map([['tab-1', 1]]);
+    h.host.inputChangedAt = new Map();
+    h.host.scrolling = new Map();
+    h.host.compositorFor = async (_tab, s) => s.regionSource;
+    h.host.screenshot = async (_tab, clip) => {
+      const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+      const r = vmObs.video._rect;
+      // Current video page-space rect at the instant Chrome renders the screenshot:
+      const vx0 = pageY * 0 + r.x, vx1 = r.x + r.width, vy0 = pageY + r.y, vy1 = pageY + r.y + r.height;
+      const pixels = Buffer.alloc(w * ht * 4);
+      for (let row = 0; row < ht; row++) {
+        const py = clip.y + row / clip.scale;
+        for (let col = 0; col < w; col++) {
+          const px = clip.x + col / clip.scale;
+          const inVideo = px >= vx0 && px < vx1 && py >= vy0 && py < vy1;
+          const idx = (row * w + col) * 4;
+          pixels[idx] = inVideo ? 0 : 255;
+          pixels[idx + 1] = inVideo ? 221 : 0;
+          pixels[idx + 2] = 0;
+          pixels[idx + 3] = 255;
+        }
+      }
+      return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: encodePng(w, ht, pixels).toString('base64') };
+    };
+
+    const result = await subscribeScreencastRegion(
+      h.host,
+      {
+        op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+        codecs: ['chariox-relay-binary-v96'],
+        target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+      },
+      'scope-1',
+      undefined,
+      { Screencast: h.FakeScreencast },
+    );
+    try {
+      const display = h.host.displays.get(result.subscription_id);
+      assert.ok(display);
+      const first = await displayPushCredit(
+        h.host, display,
+        { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: true } },
+        new AbortController().signal,
+        { budgetMs: 80 },
+      );
+      assert.equal(first.frame_sent, true);
+      display.regionSource.changedAt = performance.now() - 5000;
+
+      let exactFrame = null;
+      for (let i = 0; i < 30 && !exactFrame; i++) {
+        const reply = await displayPushCredit(
+          h.host, display,
+          { tab_id: 'tab-1', generation: 1, after_sequence: display.sequence, push: { reset: false } },
+          new AbortController().signal,
+          { budgetMs: 80 },
+        );
+        if (reply.frame_sent && reply.display_frame?.kind === 'png') exactFrame = reply.display_frame;
+        else await new Promise(res => setTimeout(res, 15));
+      }
+      assert.ok(exactFrame, `${kind}: must invalidate nested bounce and emit a clean exact PNG on retry`);
+      const decoded = decodePng(Buffer.from(exactFrame.data_base64, 'base64'));
+      const checkOffset = horizontal
+        ? ((Math.floor(decoded.height / 2) * decoded.width) + (decoded.width - 1)) * 4
+        : (decoded.height - 1) * decoded.width * 4;
+      assert.deepEqual(
+        [...decoded.pixels.subarray(checkOffset, checkOffset + 4)],
+        [0, 221, 0, 255],
+        `${kind}: edge pixel must be green video, never red adjacent container/carousel content`,
+      );
+      // Verify observer dispose() returns every scroll/resize/visualViewport listener to zero baseline.
+      vmObs.obs.dispose();
+      assert.equal(vmObs.docBus.count('scroll'), 0);
+      assert.equal(vmObs.winBus.count('scroll'), 0);
+      assert.equal(vmObs.winBus.count('resize'), 0);
+      assert.equal(vmObs.vvBus.count('scroll'), 0);
+      assert.equal(vmObs.vvBus.count('resize'), 0);
+    } finally {
+      for (const s of [...h.host.displays.values()]) await s.close();
+    }
+  }
+});
+
+test('Row 1301 P2: cross-origin iframe internal scroller bounce advances combined page_origin.scroll_gen through MirrorFrames.regionBoxes', async () => {
+  const childVm = makeObserverVm({ width: 432, height: 600, videoRect: { x: 0, y: 40, width: 432, height: 243 } });
+  const hostOrigin = { pageX: 0, pageY: 0, scale: 1, scroll_gen: 0 };
+  const frames = new MirrorFrames({
+    host: { browser: {} },
+    protectTargets: async () => {},
+    evaluate: async (world, expr) => {
+      if (world.ref === 'host' && expr.includes('regionShape')) {
+        return { id: 'n5', box: [0, 40, 432, 600], clip: [0, 40, 432, 600], contentBox: [0, 40, 432, 600], distorted: true, moved: false, page_origin: { ...hostOrigin } };
+      }
+      if (world.ref === 'child' && expr.includes('regionBoxes')) {
+        return childVm.obs.regionBoxes();
+      }
+      return [];
+    },
+  });
+  frames.loaderId = async () => 'child-doc';
+  frames.hostWorld = () => ({ ref: 'host' });
+  const fakeStream = {
+    frames: new Map([['n5', { slot: 1, hostSlot: 0, loaderId: 'child-doc', child: { ref: 'child', frame: { id: 'child-frame' } } }]]),
+  };
+
+  const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: [0, 80, 432, 243], composited: true, regionId: 'n1000000008' });
+  const readIframeBox = async () => {
+    const boxes = await frames.regionBoxes(fakeStream, { ref: 'host' }, h.tab, h.host.protection);
+    return boxes.map(b => ({ ...b, id: 'n1000000008' }));
+  };
+  h.regions.mirror.regionBoxes = readIframeBox;
+  h.regions.mirror.regionBox = async () => ({ box: (await readIframeBox())[0] });
+
+  let metricsCalls = 0;
+  let bounced = 0;
+  const origSend = h.host.browser.connection.send;
+  h.host.browser.connection.send = async (method, params, sessionId) => {
+    if (method === 'Page.getLayoutMetrics') {
+      metricsCalls++;
+      if (metricsCalls === 1 && bounced === 0) {
+        // After pre-capture metrics, iframe's internal scroller scrolls 0 -> 45 so video moves up inside iframe!
+        const reply = { cssVisualViewport: { scale: 1, pageX: 0, pageY: 0 } };
+        bounced = 1;
+        childVm.setScrollerOffset(0, 45);
+        return reply;
+      }
+      if (metricsCalls === 2 && bounced === 1) {
+        // Restore iframe internal scroller back to 0 before post-readback validation!
+        bounced = 2;
+        childVm.setScrollerOffset(0, 0);
+        return { cssVisualViewport: { scale: 1, pageX: 0, pageY: 0 } };
+      }
+      return { cssVisualViewport: { scale: 1, pageX: 0, pageY: 0 } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  h.host.inputEpochs = new Map([['tab-1', 1]]);
+  h.host.inputChangedAt = new Map();
+  h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  h.host.screenshot = async (_tab, clip) => {
+    const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
+    const vy0 = 40 + childVm.video._rect.y, vy1 = vy0 + childVm.video._rect.height;
+    const pixels = Buffer.alloc(w * ht * 4);
+    for (let row = 0; row < ht; row++) {
+      const py = clip.y + row / clip.scale;
+      const inVideo = py >= vy0 && py < vy1;
+      for (let col = 0; col < w; col++) {
+        const idx = (row * w + col) * 4;
+        pixels[idx] = inVideo ? 0 : 255;
+        pixels[idx + 1] = inVideo ? 221 : 0;
+        pixels[idx + 2] = 0;
+        pixels[idx + 3] = 255;
+      }
+    }
+    return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: encodePng(w, ht, pixels).toString('base64') };
+  };
+
+  // Use ScreencastRegionCapture-style exact callback directly (cross-origin iframe uses screencast path, not DirectVideoCapture).
+  let capturedExact = null;
+  class CapturingScreencast {
+    constructor(opts) {
+      this.opts = opts;
+      this.region = { css_width: opts.rect.width, css_height: opts.rect.height };
+      this.connection = h.host.browser.connection;
+      this.sessionId = 'sess-1';
+      capturedExact = opts.exact;
+    }
+    async start() {}
+    valid() { return true; }
+    subscribe() { return () => {}; }
+    sample() { return null; }
+    async close() {}
+  }
+
+  const sub = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1000000008' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: CapturingScreencast },
+  );
+  try {
+    assert.ok(capturedExact, 'iframe region must wire exact capture callback');
+    // Attempt 1 bounces child iframe internal scroller 0 -> 45 -> 0 during capture: MUST reject with busy:true!
+    await assert.rejects(
+      capturedExact(),
+      err => err && err.busy === true,
+      'iframe-internal scroller bounce during exact capture must be rejected via combined child scroll_gen',
+    );
+    // Attempt 2 runs with settled iframe scroller -> succeeds cleanly with green pixels!
+    const clean = await capturedExact();
+    const decoded = decodePng(Buffer.from(clean.data_base64, 'base64'));
+    const lastRowOffset = (decoded.height - 1) * decoded.width * 4;
+    assert.deepEqual([...decoded.pixels.subarray(lastRowOffset, lastRowOffset + 4)], [0, 221, 0, 255]);
+    childVm.obs.dispose();
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
   }
 });

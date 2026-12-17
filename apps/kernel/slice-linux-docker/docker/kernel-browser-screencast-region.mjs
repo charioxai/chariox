@@ -94,6 +94,15 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const {protected_regions=[],...shot}=await host.screenshot(tab,{x:clipOrigin.pageX+snapLeft/motion,y:clipOrigin.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
    const after=await origin();
    if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+   // Row 1301: a scroll performed inside requestAnimationFrame paints in that frame (visible to
+   // Page.captureScreenshot) while its DOM scroll event fires in the next frame's RunScrollSteps.
+   // Flush one bounded animation frame before post-readback validation so every intervening scroll
+   // event has been observed in scroll_gen before accepting the exact still.
+   if(sampled&&Number.isSafeInteger(sampled.scroll_gen)){
+    const flushExpr='typeof requestAnimationFrame==="function"?new Promise(r=>{const t=setTimeout(r,50);requestAnimationFrame(()=>{clearTimeout(t);r();});}):undefined';
+    if(typeof lease.flushScroll==='function')await lease.flushScroll(flushExpr).catch(()=>{});
+    else if(typeof targetConn?.connection?.send==='function')await targetConn.connection.send('Runtime.evaluate',{expression:flushExpr,awaitPromise:true,...(Number.isSafeInteger(targetConn.executionContextId)?{contextId:targetConn.executionContextId}:{})},targetConn.sessionId).catch(()=>{});
+   }
    // Row 1301: uncached live lease check after readback confirms geometry and viewport origin
    // stayed consistent across the readback even when Mirror2 movedAt is delayed.
    if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});

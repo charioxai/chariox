@@ -241,7 +241,15 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),pageOrigin:()=>sampledOrigin,publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),pageOrigin:()=>sampledOrigin,
+        flushScroll:async expr=>{
+          const worlds=[stream.world];
+          for(const entry of stream.frames?.values?.()??[]) if(entry?.child?.connection?.send) worlds.push(entry.child);
+          await Promise.all(worlds.filter(w=>w?.connection?.send&&w.connection.isOpen?.()!==false).map(w=>
+            w.connection.send('Runtime.evaluate',{expression:expr,awaitPromise:true,...(Number.isSafeInteger(w.contextId)?{contextId:w.contextId}:{})},w.sessionId).catch(()=>{})
+          ));
+        },
+        publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
         // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
         // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
         // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).
