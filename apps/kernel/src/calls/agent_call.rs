@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::DaemonError;
 use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker};
@@ -32,6 +32,9 @@ pub const DISCLOSURE_OUTGOING: &str =
 pub const LOCAL_VOICE_SERVICES: [&str; 2] = ["whisper (on this phone)", "piper (on this phone)"];
 /// A `speak` that waits gives up after this much caller silence.
 pub const SPEAK_WAIT: Duration = Duration::from_secs(20);
+/// An answer waits at most this long for a caller who is still talking (row 1297), then plays anyway, so a voice
+/// detector held open by line noise never silences the agent.
+pub const HOLD_FOR_CALLER: Duration = Duration::from_secs(5);
 
 /// The streams and engines of one agent call.
 pub struct CallVoiceParts {
@@ -134,6 +137,14 @@ enum ReplyWindow {
 struct ConversationState {
     lines: Vec<CallTranscriptLine>,
     speech: VecDeque<String>,
+    /// When the first queued words were queued: they wait while the caller talks (row 1297).
+    speech_queued_at: Option<Instant>,
+    /// The call ended with queued words not yet said.
+    ended_unsaid: bool,
+    /// The queued words are waiting for the caller to pause.
+    held_for_caller: bool,
+    /// The agent is hanging up: its last words are said without waiting and are never dropped.
+    farewell: bool,
     heard: VecDeque<Heard>,
     /// The caller talked over the agent since the last utterance.
     barged_in: bool,
@@ -231,6 +242,10 @@ impl AgentConversation {
 
     /// One waiting tool owns the turn, including its silence timeout. A cancelled wait leaves
     /// any queued words in place, so a retry listens instead of repeating them.
+    ///
+    /// Row 1297: an answer is never thrown away because the caller is talking. It waits, and the voice loop plays it
+    /// at the caller's pause; caller words recognized meanwhile reach the agent as usual and never cancel it. Words
+    /// are refused only before they are queued: caller words already waiting, or a reply already open.
     pub async fn speak(&self, text: &str, wait: bool) -> (Heard, usize) {
         let Ok(_speaker) = self.speaker.try_lock() else {
             return (Heard::Waiting, 0);
@@ -252,9 +267,13 @@ impl AgentConversation {
                 ReplyWindow::Playing => true,
                 ReplyWindow::ListeningUntil(until) => tokio::time::Instant::now() < until,
             };
-            if waiting || state.caller_speaking || text.is_empty() {
+            // A caller who is talking does not stop the answer: the voice loop holds it until they pause.
+            if waiting || text.is_empty() {
                 0
             } else {
+                if state.speech.is_empty() {
+                    state.speech_queued_at = Some(Instant::now());
+                }
                 state.speech.push_back(text.to_string());
                 state.reply = ReplyWindow::Playing;
                 text.chars().count()
@@ -279,7 +298,10 @@ impl AgentConversation {
                     return (heard, spoken);
                 }
                 if let Some(end) = state.ended {
-                    return (Heard::Ended(end), spoken);
+                    return (
+                        Heard::Ended(end),
+                        if state.ended_unsaid { 0 } else { spoken },
+                    );
                 }
                 if state.agent_speaking || !state.speech.is_empty() || state.caller_speaking {
                     None
@@ -314,6 +336,7 @@ impl AgentConversation {
         let mut state = self.lock();
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
+            state.farewell = true;
         }
     }
 
@@ -367,6 +390,7 @@ impl AgentConversation {
             if state.ended.is_none() {
                 state.ended = Some(how);
             }
+            state.ended_unsaid = !state.speech.is_empty();
             state.agent_speaking = false;
             state.speech.clear();
         }
@@ -374,7 +398,46 @@ impl AgentConversation {
         self.changed.notify_waiters();
     }
 
-    fn caller_said(&self, text: String) {
+    /// Hanging up: the words still queued or held are said before the line closes, like a farewell (row 1297).
+    pub(super) fn say_queued_before_hang_up(&self) {
+        let mut state = self.lock();
+        if !state.speech.is_empty() {
+            state.farewell = true;
+        }
+    }
+
+    /// The next queued words, held while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is not held.
+    pub(super) fn take_speech_after_caller(&self, caller_speaking: bool) -> Option<String> {
+        let mut state = self.lock();
+        let waited = state
+            .speech_queued_at
+            .map_or(Duration::ZERO, |at| at.elapsed());
+        if caller_speaking
+            && !state.farewell
+            && !state.speech.is_empty()
+            && waited < HOLD_FOR_CALLER
+        {
+            state.held_for_caller = true;
+            return None;
+        }
+        let next = state.speech.pop_front()?;
+        state.agent_speaking = true;
+        state.speech_queued_at = (!state.speech.is_empty()).then(Instant::now);
+        if std::mem::take(&mut state.held_for_caller) {
+            crate::logging::info_with_fields(
+                "calls.agent.reply_held",
+                "The agent's words waited for the caller to pause",
+                serde_json::json!({
+                    "call_id": self.call_id,
+                    "held_ms": waited.as_millis() as u64,
+                    "caller_still_speaking": caller_speaking,
+                }),
+            );
+        }
+        Some(next)
+    }
+
+    pub(super) fn caller_said(&self, text: String) {
         {
             let mut state = self.lock();
             state.caller_speaking = false;
@@ -415,13 +478,8 @@ impl CallTranscriptObserver for ToConversation {
 struct LoopHook(Arc<AgentConversation>);
 
 impl DuplexConversation for LoopHook {
-    fn next_speech(&mut self) -> Option<String> {
-        let mut state = self.0.lock();
-        let next = state.speech.pop_front();
-        if next.is_some() {
-            state.agent_speaking = true;
-        }
-        next
+    fn next_speech(&mut self, caller_speaking: bool) -> Option<String> {
+        self.0.take_speech_after_caller(caller_speaking)
     }
 
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool) {

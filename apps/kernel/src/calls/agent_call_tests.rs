@@ -819,3 +819,109 @@ async fn a_take_over_whose_microphone_does_not_come_back_fails_and_can_be_retrie
     assert_eq!(taken.handler, CallHandler::Person);
     assert_eq!(loopback.audio_use(&incoming.id), Some(CallAudioUse::Person));
 }
+
+/// Row 1297 (Miguel's calls of 2026-12-16): the agent's answer lands while the caller says "hello?" again. It waits for
+/// the caller's pause and is then said, before their new words are even recognized; it is never thrown away.
+#[tokio::test]
+async fn row_1297_an_answer_while_the_caller_talks_is_said_when_they_pause() {
+    let phone = Phone::new("calls-1297-held").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+491701234567", "Screen the call.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    let talking = phone
+        .voice
+        .caller_talks("Hello?", Duration::from_millis(1_500));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let answer = "We are open until six.";
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak(answer, true).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !phone
+            .voice
+            .spoken()
+            .iter()
+            .any(|said| said.contains(answer)),
+        "not over the caller"
+    );
+    tokio::task::spawn_blocking(move || talking.join().unwrap())
+        .await
+        .unwrap();
+    phone.until_spoken(answer).await;
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Reply("Hello?".into()), answer.chars().count())
+    );
+}
+
+/// Row 1297 (review of fe00ecd8a7): the caller says "Hello?", pauses and says it again while the agent is slow, so the
+/// first "Hello?" is recognized while the answer is held for the second. The held answer is still said at the pause,
+/// and the newer words reach the agent with the real count of what was said.
+#[tokio::test]
+async fn row_1297_a_held_answer_is_said_after_newer_caller_words_arrive() {
+    let conversation = AgentConversation::new(
+        "call-1297".into(),
+        "session-1297".into(),
+        "agent-1".into(),
+        "Screen the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.caller_said("Hello.".into());
+    assert_eq!(
+        conversation.speak("", true).await,
+        (Heard::Reply("Hello.".into()), 0)
+    );
+    let answer = "We are open until six.";
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak(answer, true).await })
+    };
+    while !conversation.is_agent_speaking() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        conversation.take_speech_after_caller(true),
+        None,
+        "held while the caller talks"
+    );
+    conversation.caller_said("Hello?".into());
+    assert_eq!(
+        conversation.take_speech_after_caller(false),
+        Some(answer.to_string()),
+        "said at the caller's pause"
+    );
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Reply("Hello?".into()), answer.chars().count())
+    );
+}
+
+/// Row 1297: a call that ends before held words play never reports them as said.
+#[tokio::test]
+async fn row_1297_words_cut_by_the_end_of_the_call_are_not_reported_as_said() {
+    let conversation = AgentConversation::new(
+        "call-1297-end".into(),
+        "session-1297".into(),
+        "agent-1".into(),
+        "Screen the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.caller_said("Hello.".into());
+    conversation.speak("", true).await;
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("We are open until six.", true).await })
+    };
+    while !conversation.is_agent_speaking() {
+        tokio::task::yield_now().await;
+    }
+    conversation.end(ConversationEnd::PersonTookOver);
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Ended(ConversationEnd::PersonTookOver), 0)
+    );
+}
