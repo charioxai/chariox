@@ -31,6 +31,8 @@ mod dsp_bridge_tests;
 #[cfg(test)]
 mod duplex_call_tests;
 #[cfg(test)]
+mod qmi_voice_tests;
+#[cfg(test)]
 mod remote_audio_tests;
 #[cfg(test)]
 mod row1037_tests;
