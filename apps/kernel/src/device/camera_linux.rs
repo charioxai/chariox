@@ -23,6 +23,9 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(6);
 const STALL_PRONE_SENSORS: [&str; 1] = ["imx519"];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long the camera list is reused. Every `pw-dump` start makes libcamera configure the camera streams, so asking
+/// for the list on every viewfinder picture kept the cameras busy and raced the stream that was running.
+const NODE_LIST_TTL: Duration = Duration::from_secs(30);
 /// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
 const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
@@ -47,7 +50,7 @@ pub(crate) struct LinuxCameraBackend {
     stalled: Mutex<HashMap<String, Instant>>,
     /// The last camera list PipeWire gave. A `pw-dump` that fails while a camera is busy must not send the next
     /// request to raw v4l2, which cannot work on a libcamera sensor pipeline.
-    last_pipewire_nodes: Mutex<Vec<LinuxCameraNode>>,
+    last_pipewire_nodes: Mutex<Option<(Instant, Vec<LinuxCameraNode>)>>,
     /// Brightness files of the torch LEDs.
     flash_leds: Vec<PathBuf>,
 }
@@ -63,7 +66,7 @@ impl LinuxCameraBackend {
             tool_path,
             capture_timeout,
             stalled: Mutex::new(HashMap::new()),
-            last_pipewire_nodes: Mutex::new(Vec::new()),
+            last_pipewire_nodes: Mutex::new(None),
             flash_leds: FLASH_LED_CANDIDATES.iter().map(PathBuf::from).collect(),
         }
     }
@@ -111,11 +114,14 @@ impl LinuxCameraBackend {
         if self.runtime_dir.is_none() && self.tool_path.is_none() {
             return Ok(Vec::new());
         }
+        if let Some(nodes) = self.fresh_nodes() {
+            return Ok(nodes);
+        }
         let has_flash = self.has_writable_flash_led();
         match self.discover_pipewire_nodes(has_flash) {
             Some(nodes) if !nodes.is_empty() => {
                 if let Ok(mut last) = self.last_pipewire_nodes.lock() {
-                    last.clone_from(&nodes);
+                    *last = Some((Instant::now(), nodes.clone()));
                 }
                 return Ok(nodes);
             }
@@ -124,8 +130,8 @@ impl LinuxCameraBackend {
             // `pw-dump` itself failed: keep the list that worked rather than falling to raw v4l2.
             None => {
                 if let Ok(last) = self.last_pipewire_nodes.lock() {
-                    if !last.is_empty() {
-                        return Ok(last.clone());
+                    if let Some((_, nodes)) = last.as_ref() {
+                        return Ok(nodes.clone());
                     }
                 }
                 // PipeWire is running, so its cameras are libcamera sensors that raw v4l2 cannot read (the VFE
@@ -149,6 +155,25 @@ impl LinuxCameraBackend {
         };
         let parsed = serde_json::from_slice::<Value>(&output).ok()?;
         Some(parse_pipewire_camera_nodes(&parsed, has_flash))
+    }
+
+    /// The list from the last `pw-dump`, while it is young enough to trust.
+    fn fresh_nodes(&self) -> Option<Vec<LinuxCameraNode>> {
+        let last = self.last_pipewire_nodes.lock().ok()?;
+        let (at, nodes) = last.as_ref()?;
+        (at.elapsed() < NODE_LIST_TTL).then(|| nodes.clone())
+    }
+
+    /// After a failed capture the node serials may be old (PipeWire restarted): read the list again next time, and
+    /// keep the old one only as the answer for a `pw-dump` that fails.
+    fn expire_node_list(&self) {
+        if let Ok(mut last) = self.last_pipewire_nodes.lock() {
+            if let Some((at, _)) = last.as_mut() {
+                *at = Instant::now()
+                    .checked_sub(NODE_LIST_TTL)
+                    .unwrap_or_else(Instant::now);
+            }
+        }
     }
 
     fn pipewire_running(&self) -> bool {
@@ -218,11 +243,13 @@ impl LinuxCameraBackend {
                 if stalled {
                     self.mark_stalled(&node.device.id);
                 }
+                self.expire_node_list();
                 return Err(capture_failure("photo", node, &detail, stalled));
             }
         };
         if !out.status.success() {
             let detail = String::from_utf8_lossy(&out.stderr);
+            self.expire_node_list();
             return Err(capture_failure("photo", node, detail.trim(), false));
         }
         let bytes = std::fs::read(output_path)
@@ -269,11 +296,13 @@ impl LinuxCameraBackend {
                 if stalled {
                     self.mark_stalled(&node.device.id);
                 }
+                self.expire_node_list();
                 return Err(capture_failure("video", node, &detail, stalled));
             }
         };
         if !out.status.success() {
             let detail = String::from_utf8_lossy(&out.stderr);
+            self.expire_node_list();
             return Err(capture_failure("video", node, detail.trim(), false));
         }
         let bytes = std::fs::read(output_path)

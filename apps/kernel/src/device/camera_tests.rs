@@ -722,3 +722,44 @@ fn a_capture_tool_that_has_to_stop_is_interrupted_and_closes_before_it_is_killed
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert!(started.elapsed() < Duration::from_secs(8));
 }
+
+#[test]
+fn the_camera_list_is_read_once_and_reused_for_every_viewfinder_picture() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-list-reuse");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.path().join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let runs = temp.path().join("pw-dump-runs");
+    let tool = bin.join("pw-dump");
+    // Every start of `pw-dump` makes libcamera configure the camera streams on the phone: count the starts.
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\n/bin/cat '{}'\n",
+            runs.display(),
+            dump.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(bin.into_os_string()),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+
+    for _ in 0..5 {
+        assert_eq!(backend.discover_cameras().unwrap().len(), 2);
+    }
+    let starts = std::fs::read_to_string(&runs).unwrap().lines().count();
+    assert_eq!(
+        starts, 1,
+        "five viewfinder pictures started `pw-dump` {starts} times"
+    );
+}
