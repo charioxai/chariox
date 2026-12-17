@@ -87,7 +87,7 @@ fn call_agent_specs() -> Vec<RuntimeToolSpec> {
 
 fn in_call_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause. If their newer words reach you first, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1},"wait":{"type":"boolean"}},"additionalProperties":false})),
+        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1},"wait":{"type":"boolean"}},"additionalProperties":false})),
         spec(CALL_HANG_UP, "End the call: the farewell is said first. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_SEND_DTMF, "Press keypad tones on the call (0-9, *, #, A-D), up to 6 at a time; longer sequences are the person's.", serde_json::json!({"type":"object","required":["tones"],"properties":{"tones":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_HAND_OVER, "Ask the person to take the call over (the caller asked for them, or it is beyond what you may do). Say 'One moment, please.' first. Returns accepted, declined or no_answer (after 20 s); on declined or no_answer go on, for example take a message.", serde_json::json!({"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false})),
@@ -160,9 +160,8 @@ fn args<T: serde::de::DeserializeOwned>(arguments: serde_json::Value) -> Result<
 }
 
 /// Row 1297: the agent is told plainly when its words were not said, so it never assumes the caller heard them.
-const NOT_SAID: &str =
-    "Your words were not said: the caller spoke again first, or another speak is open. \
-     Answer the caller's newest words, or listen with empty text.";
+const NOT_SAID: &str = "Your words were not said: the caller's newer words came first, a reply of yours is \
+     still playing or open, or the call ended. Answer the caller's newest words, or listen with empty text.";
 
 fn heard_payload(heard: Heard, spoken_chars: usize) -> serde_json::Value {
     use crate::calls::agent_call::ConversationEnd;
@@ -346,10 +345,7 @@ impl KernelRuntimeState {
                 let SpeakArgs { text, wait } = args(arguments)?;
                 let (_, conversation) = self.bound_call(&agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
-                let not_said = conversation.take_dropped()
-                    || (spoken == 0
-                        && !text.trim().is_empty()
-                        && !matches!(heard, Heard::Ended(_)));
+                let not_said = spoken == 0 && !text.trim().is_empty();
                 let mut payload = heard_payload(heard, spoken);
                 if not_said {
                     payload["not_said"] = serde_json::json!(NOT_SAID);

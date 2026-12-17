@@ -856,13 +856,13 @@ async fn row_1297_an_answer_while_the_caller_talks_is_said_when_they_pause() {
         reply.await.unwrap(),
         (Heard::Reply("Hello?".into()), answer.chars().count())
     );
-    assert!(!conversation.take_dropped());
 }
 
-/// Row 1297: caller words recognized before the agent's held answer started make that answer stale. It is not said,
-/// and the agent learns that plainly with the newer words.
+/// Row 1297 (review of fe00ecd8a7): the caller says "Hello?", pauses and says it again while the agent is slow, so the
+/// first "Hello?" is recognized while the answer is held for the second. The held answer is still said at the pause,
+/// and the newer words reach the agent with the real count of what was said.
 #[tokio::test]
-async fn row_1297_newer_caller_words_drop_an_unstarted_answer_and_the_agent_is_told() {
+async fn row_1297_a_held_answer_is_said_after_newer_caller_words_arrive() {
     let conversation = AgentConversation::new(
         "call-1297".into(),
         "session-1297".into(),
@@ -875,24 +875,53 @@ async fn row_1297_newer_caller_words_drop_an_unstarted_answer_and_the_agent_is_t
         conversation.speak("", true).await,
         (Heard::Reply("Hello.".into()), 0)
     );
-    // The caller talks again while the agent writes: its answer is queued, held for their pause.
     let answer = "We are open until six.";
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak(answer, true).await })
+    };
+    while !conversation.is_agent_speaking() {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
-        conversation.speak(answer, false).await,
-        (Heard::Queued, answer.chars().count())
+        conversation.take_speech_after_caller(true),
+        None,
+        "held while the caller talks"
     );
-    assert!(!conversation.take_dropped());
-    // Their earlier words are recognized before the answer started.
-    conversation.caller_said("Are you there?".into());
+    conversation.caller_said("Hello?".into());
     assert_eq!(
         conversation.take_speech_after_caller(false),
-        None,
-        "the stale answer is not said"
+        Some(answer.to_string()),
+        "said at the caller's pause"
     );
-    assert!(conversation.take_dropped(), "the agent is told");
-    assert!(!conversation.take_dropped(), "once");
     assert_eq!(
-        conversation.speak("", true).await,
-        (Heard::Reply("Are you there?".into()), 0)
+        reply.await.unwrap(),
+        (Heard::Reply("Hello?".into()), answer.chars().count())
+    );
+}
+
+/// Row 1297: a call that ends before held words play never reports them as said.
+#[tokio::test]
+async fn row_1297_words_cut_by_the_end_of_the_call_are_not_reported_as_said() {
+    let conversation = AgentConversation::new(
+        "call-1297-end".into(),
+        "session-1297".into(),
+        "agent-1".into(),
+        "Screen the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.caller_said("Hello.".into());
+    conversation.speak("", true).await;
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("We are open until six.", true).await })
+    };
+    while !conversation.is_agent_speaking() {
+        tokio::task::yield_now().await;
+    }
+    conversation.end(ConversationEnd::PersonTookOver);
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Ended(ConversationEnd::PersonTookOver), 0)
     );
 }

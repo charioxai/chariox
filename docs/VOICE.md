@@ -272,11 +272,13 @@ concise speech:
   the person you called."), then the card's line. One prompt starts the agent's turn; that turn is the call. The
   agent talks with `chariox.call.speak {text, wait}` (returns reply, interrupted, instruction, silence,
   person_took_over or ended). A caller who spoke first is heard before the proposed words are queued
-  (`spoken_chars: 0`, and `not_said` tells the agent plainly). Row 1297: an answer that arrives while the caller is
-  talking is never thrown away. The voice loop holds it until the caller's end of speech (at most 5 s, so line noise
-  cannot silence the agent) and then plays it. Only caller words recognized before it started drop it, with
-  `not_said`. The log records each hold (`calls.agent.reply_held`) and each drop (`calls.agent.reply_dropped`) by
-  call id and length. On incoming calls the greeting is the first turn. The agent listens for the caller
+  (`spoken_chars: 0`, and `not_said` tells the agent plainly). Row 1297: an
+  answer that arrives while the caller is talking is never thrown away. The voice loop holds it until the caller's
+  end of speech (at most 5 s, so line noise cannot silence the agent) and then plays it; caller words recognized
+  meanwhile reach the agent as usual and never cancel it. Words are refused only before they are queued (caller words
+  already waiting, or a reply already open), with `not_said`. A hang-up says queued words before the line closes,
+  and words cut by the end of the call are not reported as said. The log records each hold
+  (`calls.agent.reply_held`) by call id and duration. On incoming calls the greeting is the first turn. The agent listens for the caller
   or 20 seconds of quiet starting at the last playback frame. Empty transcriptions and noise annotations
   leave that deadline unchanged. One reply can be queued per turn. With `wait: false`, `queued` acknowledges playback
   and `waiting` indicates a turn already in progress.

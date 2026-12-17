@@ -139,11 +139,11 @@ struct ConversationState {
     speech: VecDeque<String>,
     /// When the first queued words were queued: they wait while the caller talks (row 1297).
     speech_queued_at: Option<Instant>,
-    /// Queued words were dropped for newer caller words; the agent has not been told yet.
-    dropped: bool,
+    /// The call ended with queued words not yet said.
+    ended_unsaid: bool,
     /// The queued words are waiting for the caller to pause.
     held_for_caller: bool,
-    /// The agent is hanging up: its farewell is said without waiting and is never dropped.
+    /// The agent is hanging up: its last words are said without waiting and are never dropped.
     farewell: bool,
     heard: VecDeque<Heard>,
     /// The caller talked over the agent since the last utterance.
@@ -244,8 +244,8 @@ impl AgentConversation {
     /// any queued words in place, so a retry listens instead of repeating them.
     ///
     /// Row 1297: an answer is never thrown away because the caller is talking. It waits, and the voice loop plays it
-    /// at the caller's end of speech. Only caller words that reach the agent first (recognized before the answer
-    /// started) drop it: the agent gets those words, and [`Self::take_dropped`] tells it its words were not said.
+    /// at the caller's pause; caller words recognized meanwhile reach the agent as usual and never cancel it. Words
+    /// are refused only before they are queued: caller words already waiting, or a reply already open.
     pub async fn speak(&self, text: &str, wait: bool) -> (Heard, usize) {
         let Ok(_speaker) = self.speaker.try_lock() else {
             return (Heard::Waiting, 0);
@@ -295,10 +295,13 @@ impl AgentConversation {
                 let mut state = self.lock();
                 if let Some(heard) = state.heard.pop_front() {
                     state.reply = ReplyWindow::Ready;
-                    return (heard, if state.dropped { 0 } else { spoken });
+                    return (heard, spoken);
                 }
                 if let Some(end) = state.ended {
-                    return (Heard::Ended(end), spoken);
+                    return (
+                        Heard::Ended(end),
+                        if state.ended_unsaid { 0 } else { spoken },
+                    );
                 }
                 if state.agent_speaking || !state.speech.is_empty() || state.caller_speaking {
                     None
@@ -387,6 +390,7 @@ impl AgentConversation {
             if state.ended.is_none() {
                 state.ended = Some(how);
             }
+            state.ended_unsaid = !state.speech.is_empty();
             state.agent_speaking = false;
             state.speech.clear();
         }
@@ -394,9 +398,12 @@ impl AgentConversation {
         self.changed.notify_waiters();
     }
 
-    /// The agent's last words were dropped unsaid since it was last told (row 1297).
-    pub fn take_dropped(&self) -> bool {
-        std::mem::take(&mut self.lock().dropped)
+    /// Hanging up: the words still queued or held are said before the line closes, like a farewell (row 1297).
+    pub(super) fn say_queued_before_hang_up(&self) {
+        let mut state = self.lock();
+        if !state.speech.is_empty() {
+            state.farewell = true;
+        }
     }
 
     /// The next queued words, held while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is not held.
@@ -434,19 +441,6 @@ impl AgentConversation {
         {
             let mut state = self.lock();
             state.caller_speaking = false;
-            // Words the voice has not started were written before these caller words: the agent answers anew.
-            if !state.farewell && !state.agent_speaking && !state.speech.is_empty() {
-                let chars: usize = state.speech.iter().map(|words| words.chars().count()).sum();
-                state.speech.clear();
-                state.speech_queued_at = None;
-                state.held_for_caller = false;
-                state.dropped = true;
-                crate::logging::info_with_fields(
-                    "calls.agent.reply_dropped",
-                    "The caller's newer words reached the agent before its answer started; it was not said",
-                    serde_json::json!({ "call_id": self.call_id, "chars": chars }),
-                );
-            }
             let barged = std::mem::take(&mut state.barged_in);
             state.heard.push_back(if barged {
                 Heard::Interrupted(text)
