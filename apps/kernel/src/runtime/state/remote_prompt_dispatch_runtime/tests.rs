@@ -24,7 +24,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
 mod harvest_route;
 mod inline_acknowledgement;
-mod rejection_settlement;
+mod rejection_settlement_tests;
 
 #[derive(Clone)]
 struct ClaimTestRelayLifecycleProbe {
