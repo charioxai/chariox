@@ -1629,6 +1629,10 @@ impl DurableKernelStateStore {
         self.writer.health.received.load(Ordering::Acquire)
     }
 
+    pub(crate) fn writer_queued_count(&self) -> u64 {
+        self.writer.health_snapshot().queued
+    }
+
     #[cfg(test)]
     pub(crate) fn set_writer_fatal_for_test(&self, fatal: bool) {
         self.writer.health.fatal.store(fatal, Ordering::Release);
@@ -3712,6 +3716,28 @@ pub(crate) fn await_writer_response<T>(receiver: Receiver<T>) -> Result<T, mpsc:
     let observation = crate::runtime::request_metrics::RequestObservation::current();
     let started = Instant::now();
     let receive = || receiver.recv();
+    let result = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(receive)
+    } else {
+        receive()
+    };
+    if let Some(observation) = observation {
+        observation.record_durable_wait(started.elapsed());
+    }
+    result
+}
+
+/// Bounded durable wait for callers that must return a finite hold reason when
+/// the writer is congested rather than waiting indefinitely.
+pub(crate) fn await_writer_response_timeout<T>(
+    receiver: Receiver<T>,
+    timeout: Duration,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let observation = crate::runtime::request_metrics::RequestObservation::current();
+    let started = Instant::now();
+    let receive = || receiver.recv_timeout(timeout);
     let result = if tokio::runtime::Handle::try_current()
         .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
