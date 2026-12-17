@@ -106,7 +106,19 @@ ACTIVE_CALL_STATES = ("dialing", "ringing-in", "ringing-out", "active", "held", 
 # A call whose state cannot be read is treated as in progress: a Wi-Fi repair must never cut a call.
 UNREADABLE_CALL = "unreadable"
 GONE_CALL = "gone"  # ended between the list and its read
-NO_MODEM_MESSAGES = ("couldn't find modem", "no modems were found", "no modem")
+# What mmcli says when no call can exist: no modem, a modem with no Voice interface (no SIM, or a SIM still locked), or no
+# ModemManager on the bus. Wi-Fi repair must not wait for a call in any of these.
+NO_MODEM_MESSAGES = (
+    "couldn't find modem",
+    "no modems were found",
+    "no modem",
+    "no voice capabilities",
+    "modemmanager process",
+    "couldn't connect to modemmanager",
+)
+# A list that fails for any other reason counts as a call in progress, but only for this long: a Wi-Fi that stays hung
+# for minutes is worse than a repair that could interrupt a call whose list has not been readable for that long.
+UNREADABLE_LIST_GRACE_SECS = 180.0
 MAX_CALLS_READ = 8
 
 
@@ -306,6 +318,11 @@ def write_health(state: dict) -> None:
 class NmSystem:
     """The real phone: NetworkManager through nmcli, the Wi-Fi driver through modprobe."""
 
+    def __init__(self) -> None:
+        self.clock: Callable[[], float] = time.monotonic
+        self.list_failing_since: Optional[float] = None
+        self.grace_noted = False
+
     def _run(self, *argv: str, check: bool = False) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
@@ -327,9 +344,19 @@ class NmSystem:
         read, the list or a call, counts as a call in progress."""
         listing = self._run("mmcli", "-J", "-m", "any", "--voice-list-calls")
         if listing.returncode == 127 or any(text in listing.stderr.lower() for text in NO_MODEM_MESSAGES):
+            self.list_failing_since, self.grace_noted = None, False
             return []
         if listing.returncode:
+            now = self.clock()
+            if self.list_failing_since is None:
+                self.list_failing_since = now
+            if now - self.list_failing_since >= UNREADABLE_LIST_GRACE_SECS:
+                if not self.grace_noted:
+                    logging.warning("link-watch: the call list has been unreadable for %.0f s; not holding Wi-Fi repair back", now - self.list_failing_since)
+                    self.grace_noted = True
+                return []
             return [UNREADABLE_CALL]
+        self.list_failing_since, self.grace_noted = None, False
         states = []
         for call in reversed(parse_call_ids(listing.stdout)[-MAX_CALLS_READ:]):
             detail = self._run("mmcli", "-J", "-o", call)

@@ -420,6 +420,36 @@ class ParseTest(unittest.TestCase):
         self.fake_mmcli("", {}, list_rc=1, list_err="error: something unexpected happened")
         self.assertEqual(mod.NmSystem().call_states(), ["unreadable"])
 
+    def test_a_phone_with_no_call_possible_still_gets_its_wifi_repaired(self):
+        # The list fails because no call can exist: no SIM or a locked SIM (no Voice interface) and no ModemManager.
+        for message in ("error: modem has no voice capabilities", "error: couldn't find the ModemManager process in the bus"):
+            self.fake_mmcli("", {}, list_rc=1, list_err=message)
+            states = mod.NmSystem().call_states()
+            self.assertEqual(states, [], message)
+            seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+            self.assertFalse(seen.call_active, message)
+        system = FakeSystem([Obs("limited", "wlan0", "Home", True, "limited", None, False, False, False)] * 3, fixes={"reconnect"})
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+        self.assertIn("reconnect", system.steps, "the Wi-Fi ladder runs on a phone with no SIM")
+
+    def test_a_list_that_keeps_failing_for_an_unknown_reason_stops_blocking_wifi_after_a_while(self):
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: something nobody has seen before")
+        now = [1000.0]
+        system = mod.NmSystem()
+        system.clock = lambda: now[0]
+        self.assertEqual(system.call_states(), ["unreadable"], "at first an unreadable list is treated as a call")
+        now[0] += mod.UNREADABLE_LIST_GRACE_SECS - 1
+        self.assertEqual(system.call_states(), ["unreadable"])
+        now[0] += 2
+        self.assertEqual(system.call_states(), [], "after the grace it no longer holds Wi-Fi repair back")
+        self.fake_mmcli(self.listing(7), {7: (self.detail(7, "active"), "", 0)})
+        self.assertEqual(system.call_states(), ["active"], "a readable list is believed again at once")
+
     def test_a_ringing_or_active_call_blocks_wifi_steps_and_an_ended_one_does_not(self):
         for state in ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting"):
             seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", [state])
