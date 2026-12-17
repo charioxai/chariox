@@ -109,6 +109,7 @@ struct InnerState {
     config: PersistedCameraConfig,
     active: CameraActivity,
     in_flight_captures: u32,
+    viewfinder_epoch: u64,
 }
 
 pub(crate) struct CameraController {
@@ -169,6 +170,7 @@ impl CameraController {
                 config,
                 active: CameraActivity::default(),
                 in_flight_captures: 0,
+                viewfinder_epoch: 0,
             }),
             revision: AtomicU64::new(1),
             change_tx,
@@ -179,6 +181,14 @@ impl CameraController {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.change_tx.subscribe()
+    }
+
+    pub(crate) fn stop_preview(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active.viewfinder_open = false;
+            guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+        }
+        self.backend.stop_preview();
     }
 
     pub(crate) fn current_revision(&self) -> u64 {
@@ -408,6 +418,7 @@ impl CameraController {
                 {
                     let mut guard = self.lock_inner()?;
                     guard.active.viewfinder_open = false;
+                    guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
                     if guard.in_flight_captures == 0 {
                         guard.active.in_use = false;
                         guard.active.recording = false;
@@ -421,6 +432,7 @@ impl CameraController {
                         let _ = save_persisted_config(&self.settings_path, &guard.config);
                     }
                 }
+                let _capture_guard = self.capture_lock.lock().await;
                 if disable_torch {
                     let backend = self.backend.clone();
                     let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
@@ -435,7 +447,7 @@ impl CameraController {
             }
             CameraCommand::PreviewFrame {} => {
                 let cameras = self.discover_cameras().await?;
-                let (selected, resolution, zoom_tenths, flash) = {
+                let (selected, resolution, zoom_tenths, flash, epoch) = {
                     let guard = self.lock_inner()?;
                     let selected = resolve_camera(
                         &cameras,
@@ -459,9 +471,21 @@ impl CameraController {
                         .settings
                         .zoom_tenths
                         .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
-                    (selected, res, zoom, guard.config.settings.flash)
+                    (
+                        selected,
+                        res,
+                        zoom,
+                        guard.config.settings.flash,
+                        guard.viewfinder_epoch,
+                    )
                 };
                 let _capture_guard = self.capture_lock.lock().await;
+                if self.lock_inner()?.viewfinder_epoch != epoch {
+                    return Err(DaemonError::MachineRequest {
+                        code: "camera_viewfinder_closed".into(),
+                        message: "Camera viewfinder closed.".into(),
+                    });
+                }
                 let backend = self.backend.clone();
                 let cam_clone = selected.clone();
                 let output = tokio::task::spawn_blocking(move || {

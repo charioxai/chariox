@@ -252,6 +252,10 @@ impl DeviceServices {
         self.camera.policy()
     }
 
+    pub(crate) fn stop_camera_preview(&self) {
+        self.camera.stop_preview();
+    }
+
     pub(crate) async fn handle_camera_for_actor(
         &self,
         command: crate::local::CameraCommand,
