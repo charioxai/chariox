@@ -239,6 +239,14 @@ const AGENT_CHIPS: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// The agent's part on the phone's own voice. Every call to a tool before the reply is time the caller waits in
+/// silence (row 1334: a note before the reply cost 0.6 s), so the reply comes first.
+const PHONE_VOICE_ROLE: &str = "The kernel has already told the other side that they are talking to an automated \
+     assistant. Talk only through chariox.call.speak (wait returns what the caller says next). Reply to the caller \
+     first, in one short chariox.call.speak; only after that, show the person notes with chariox.call.note. Use \
+     chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
+     summary}: the summary is what the person reads afterwards.";
+
 /// The prompt that starts the bound agent's turn: that one turn is the call. On a live voice the agent supervises:
 /// the voice talks, the agent follows, steers and answers its questions.
 fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> String {
@@ -262,10 +270,7 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
          use chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
          summary}: the summary is what the person reads afterwards."
     } else {
-        "The kernel has already told the other side that they are talking to an automated assistant. Talk only \
-         through chariox.call.speak (wait returns what the caller says next), show the person notes with \
-         chariox.call.note, use chariox.call.hand_over when the caller needs the person, and end with \
-         chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards."
+        PHONE_VOICE_ROLE
     };
     format!(
         "{how} (call {}). {}{}\n\nYou are on the call now. {role}\n\n{}",
@@ -1342,6 +1347,18 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod card_copy_tests {
     use super::*;
+
+    /// Row 1334: on Miguel's call the agent wrote a note before two of its replies, each 0.6 s of silence.
+    #[test]
+    fn row_1334_the_phone_voice_agent_replies_before_it_writes_notes() {
+        let reply = PHONE_VOICE_ROLE
+            .find("Reply to the caller first")
+            .expect("the brief puts the reply first");
+        let note = PHONE_VOICE_ROLE
+            .find("chariox.call.note")
+            .expect("notes stay available");
+        assert!(reply < note, "{PHONE_VOICE_ROLE}");
+    }
 
     #[test]
     fn every_call_card_word_comes_from_the_registry() {
