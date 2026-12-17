@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
+import { ISPDB_PROVIDERS } from './ispdb-snapshot.mjs';
 import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
@@ -19,6 +20,32 @@ export function loadUiActionsFromDisk(manifestDir) {
 }
 
 const ALLOWED_MAIL_PORTS = new Set([143, 465, 587, 993, 2525]);
+
+const PROVIDER_DISPLAY_LABELS = new Set(
+  [
+    ...Object.values(ISPDB_PROVIDERS).map((p) => p.displayName),
+    'IMAP/SMTP',
+    'Exchange / Autodiscover',
+    'Microsoft 365 / Exchange',
+    'Microsoft 365',
+    'Outlook.com',
+  ]
+    .filter(Boolean)
+    .map((label) => String(label).trim().toLowerCase()),
+);
+
+/**
+ * Strips ISPDB / autoconfig provider labels (e.g. "Gmail / Google Workspace") and bare email echoes
+ * so outgoing `From:` headers never display a provider name instead of the person's own name.
+ */
+function sanitizeSenderDisplayName(rawName, email) {
+  const trimmed = String(rawName ?? '').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === String(email ?? '').trim().toLowerCase()) return '';
+  if (PROVIDER_DISPLAY_LABELS.has(lower)) return '';
+  return trimmed;
+}
 
 function assertSupportedPort(port, role) {
   const num = Number(port);
@@ -119,13 +146,8 @@ export class MailActions {
 
   mailSendPreview(input) {
     const rows = [
-      { label: 'Account', value: clip(input?.accountId || 'unknown', 380) },
-      { label: 'From', value: clip(input?.from || '', 380) },
       { label: 'To', value: clip((input?.to ?? []).join(', ') || '(none)', 380) },
     ];
-    if (input?.replyTo) {
-      rows.push({ label: 'Reply-To', value: clip(input.replyTo, 380) });
-    }
     if (input?.cc?.length) {
       rows.push({ label: 'Cc', value: clip(input.cc.join(', '), 380) });
     }
@@ -133,17 +155,16 @@ export class MailActions {
       rows.push({ label: 'Bcc', value: clip(input.bcc.join(', '), 380) });
     }
     rows.push({ label: 'Subject', value: clip(input?.subject || '(no subject)', 380) });
+    const bodyPreview = String(input?.textBody || '').replace(/[\r\n\t]+/g, ' ').trim();
+    rows.push({ label: 'Text', value: clip(bodyPreview || '(empty)', 380) });
     if (input?.parts?.length) {
-      const names = input.parts.map((p) => `${p.filename} (${p.disposition}, ${p.sizeBytes} B)`).join(', ');
+      const names = input.parts.map((p) => p.filename || 'attachment').join(', ');
       rows.push({ label: 'Attachments', value: clip(names, 380) });
     }
-    const bodyPreview = String(input?.textBody || '(empty body)').replace(/[\r\n\t]+/g, ' ').trim();
-    rows.push({ label: 'Body preview', value: clip(bodyPreview || '(empty)', 380) });
     const sendAfterMs = Number(input?.sendAfterMs ?? 0);
     if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
       rows.push({ label: 'Scheduled for', value: clip(new Date(sendAfterMs).toISOString(), 380) });
     }
-    rows.push({ label: 'Digest', value: clip(String(input?.messageDigest || ''), 380) });
     return { rows: rows.slice(0, 12) };
   }
 
@@ -235,10 +256,11 @@ export class MailActions {
     if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
+    const senderName = sanitizeSenderDisplayName(input.displayName, input.email);
     const account = this.db.upsertAccount({
       id: input.id,
       email: input.email,
-      displayName: input.displayName || input.email,
+      displayName: senderName,
       color: input.color || '#2563eb',
       authKind: input.authKind || 'app_password',
       vaultAccountLabel: input.vaultAccountLabel,
@@ -250,6 +272,21 @@ export class MailActions {
     // Ensure default INBOX folder row exists immediately so UI can render.
     this.db.upsertFolder({ accountId: account.id, path: 'INBOX', specialUse: 'inbox' });
     this.sync?.startIdle?.(account.id);
+    this.sync?.startPeriodicPoll?.();
+    if (typeof this.sync?.syncAccount === 'function') {
+      this.db.setAccountStatus(account.id, 'syncing', null);
+      this.recordChange('account_registered', { accountId: account.id });
+      queueMicrotask(() => {
+        this.sync.syncAccount(account.id).catch((err) => {
+          this.log?.write?.(
+            'debug',
+            'initial account sync failed',
+            JSON.stringify({ accountId: account.id, error: err?.message ?? String(err) }),
+          );
+        });
+      });
+      return { account: this.db.getAccount(account.id) ?? account };
+    }
     this.recordChange('account_registered', { accountId: account.id });
     return { account };
   }

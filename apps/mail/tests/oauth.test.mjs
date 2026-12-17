@@ -179,6 +179,7 @@ function makeEl(tag = 'div') {
     value: '',
     placeholder: '',
     disabled: false,
+    open: false,
     textContent: '',
     innerHTML: '',
     className: '',
@@ -192,6 +193,7 @@ function makeEl(tag = 'div') {
       contains: (c) => classes.has(c),
     },
     setAttribute() {},
+    focus() {},
     append(...nodes) {
       for (const n of nodes) if (n) el.children.push(n);
     },
@@ -264,7 +266,11 @@ async function withSettingsForm(backend, body) {
     });
     controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
     walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value = 'alice@gmail.com';
-    await walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Discover'))[0].click();
+    const discoverBtn = walk(
+      setupPanel,
+      (n) => n.tagName === 'BUTTON' && (n.dataset.setupAction === 'discover' || n.textContent.includes('Discover')),
+    )[0];
+    await discoverBtn.click();
     const oauthBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Sign in with Google'))[0];
     await body({ controller, oauthBtn, intervals, setupPanel, calls });
   } finally {
@@ -653,13 +659,15 @@ describe('Add Account on a phone: what the screen shows', () => {
     assert.match(block, /white-space:\s*nowrap/);
   });
 
-  it('a provider with a Sign in button shows no CLI grant command; an app-password provider still shows it', async () => {
-    const statusOf = (setupPanel) => walk(setupPanel, (n) => typeof n.textContent === 'string' && n.textContent.startsWith('Found settings via'))[0]?.textContent ?? '';
+  it('a provider with a Sign in button shows no CLI grant command; an app-password provider still shows it in Manual setup', async () => {
+    const allText = (node) => walk(node, (n) => typeof n.textContent === 'string' && n.textContent.length > 0).map((n) => n.textContent).join('\n');
     const gmail = await offlineDiscovery('alice@gmail.com');
     await withSettingsForm(
       async (method) => (method === 'mail_setup_discover' ? gmail : undefined),
       async ({ setupPanel }) => {
-        assert.match(statusOf(setupPanel), /^Found settings via ispdb \(google\)\.$/);
+        const text = allText(setupPanel);
+        assert.doesNotMatch(text, /CLI grant:|\/app account grant/);
+        assert.doesNotMatch(text, /ISPDB|HTTPS autoconfig|DNS SRV/i);
       },
     );
     await withSettingsForm(
@@ -667,8 +675,79 @@ describe('Add Account on a phone: what the screen shows', () => {
         ? { found: true, source: 'autoconfig', providerId: 'generic', recommendedAuth: 'app_password', imap: { host: 'imap.example.com', port: 993 }, smtp: { host: 'smtp.example.com', port: 465 } }
         : undefined),
       async ({ setupPanel }) => {
-        assert.match(statusOf(setupPanel), /CLI grant: \/app account grant /);
+        const manual = walk(setupPanel, (n) => n.tagName === 'DETAILS')[0];
+        assert.ok(manual, 'manual setup disclosure exists');
+        assert.equal(manual.open, true, 'app-password discovery expands Manual setup');
+        assert.match(allText(manual), /CLI grant: \/app account grant /);
       },
     );
+  });
+
+  it('starts Google-first in plain words with Manual setup collapsed and zero technical jargon visible', async () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const calls = [];
+      const setupPanel = makeEl('div');
+      const controller = createSettingsController({
+        modalEl: makeEl('div'),
+        tabsEl: makeEl('div'),
+        panelsByTab: { setup: setupPanel },
+        closeBtnEl: makeEl('button'),
+        callBackend: async (method, input) => {
+          calls.push({ method, input });
+          if (method === 'chariox.oauth.start') return { flow_id: 'oauth-google-direct', status: 'awaiting_callback' };
+          return {};
+        },
+        callbacks: {},
+      });
+      controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
+
+      const manual = walk(setupPanel, (n) => n.tagName === 'DETAILS')[0];
+      assert.ok(manual, 'Manual setup disclosure is present');
+      assert.equal(manual.open, false, 'Manual setup starts collapsed');
+
+      const visibleText = (function collect(node) {
+        if (node === manual) return '';
+        let out = node.textContent || '';
+        for (const c of node.children ?? []) out += '\n' + collect(c);
+        return out;
+      })(setupPanel);
+      assert.doesNotMatch(visibleText, /\b(IMAP|SMTP|ISPDB|autoconfig|DNS SRV|143|465|587|993|2525)\b/i);
+
+      const googleBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Sign in with Google')[0];
+      assert.ok(googleBtn, 'Sign in with Google primary CTA is visible before discovery');
+
+      // Tapping without an email guides in plain words without starting OAuth.
+      await googleBtn.click();
+      assert.equal(calls.filter((c) => c.method === 'chariox.oauth.start').length, 0);
+
+      // Entering a Gmail address and tapping Sign in with Google starts OAuth directly (no discover click needed).
+      walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value = 'miguel@gmail.com';
+      await googleBtn.click();
+      const startCalls = calls.filter((c) => c.method === 'chariox.oauth.start');
+      assert.equal(startCalls.length, 1);
+      assert.equal(startCalls[0].input.provider_id, 'google');
+      assert.equal(startCalls[0].input.login_hint, 'miguel@gmail.com');
+      assert.deepEqual(startCalls[0].input.tcp_endpoints, [
+        { host: 'imap.gmail.com', port: 993 },
+        { host: 'smtp.gmail.com', port: 465 },
+      ]);
+      assert.equal(manual.open, false, 'Google OAuth keeps Manual setup collapsed');
+      controller.close();
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it('uses concise unclipped phone tab labels while keeping all four data-settings-tab hooks', () => {
+    const html = fs.readFileSync(path.join(import.meta.dirname, '../ui/index.html'), 'utf8');
+    const tabs = [...html.matchAll(/data-settings-tab="([^"]+)"[^>]*>([^<]+)</g)].map((m) => [m[1], m[2].trim()]);
+    assert.deepEqual(tabs, [
+      ['setup', 'Add'],
+      ['accounts', 'Accounts'],
+      ['display', 'Display'],
+      ['privacy', 'Privacy'],
+    ]);
   });
 });

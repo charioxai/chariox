@@ -122,6 +122,9 @@ export default {
       const accounts = db.listAccounts();
       for (const acc of accounts) {
         sync.startIdle(acc.id);
+        sync.syncAccount(acc.id).catch((err) => {
+          log.write('debug', 'startup catch-up sync failed', JSON.stringify({ accountId: acc.id, error: err?.message ?? String(err) }));
+        });
       }
       outbox.startAutoReconcile();
       sync.startPeriodicPoll();
