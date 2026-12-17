@@ -3888,8 +3888,9 @@ Workflow trigger and deployment direction:
 - protocol 1041 / relay peer 464: one ordinary Vault entry can list multiple bound uses via optional `VaultUseBinding.extra_targets` (up to 16 total targets, omitted when empty) and the typed `VaultUseTarget::HttpHeader {origin, name?, value?}` (defaults `Authorization` / `Bearer ${secret}`). `OwnerVault` adds `add_use {id, target}` and `remove_use {id, target}`; agents call the on-demand `vault uses <add|remove> '<json>'` room command via `chariox.room.run_command` (found through `chariox.commands.docs`, forwarded to the home Vault on leased workers). Payment cards, TOTP seeds, backup codes and WebAuthn entries stay single-use. Each declared use authorizes only its own channel and exact destination, and rotating the secret once via `OwnerVault::Replace` updates every use.
   and Use in place: the id and the saved value stay, the new Use takes effect at once and the entry's Activity records who
   changed it from what to what. A Payment card and a 2FA setup key keep their Kind, and no other entry can become one: the
-  kernel answers why. An API key entry sends `Authorization: Bearer <value>` to exactly its site origin. A refusal of a
-  credential used for the wrong purpose names the Kind that serves it ("change Kind to API key in the Vault").
+  kernel answers why. A Machine login password (local 1040 / peer 463) also keeps its Kind (only its `kernel_id` can be updated
+  in place), and no other entry can become one. An API key entry sends `Authorization: Bearer <value>` to exactly its site origin.
+  A refusal of a credential used for the wrong purpose names the Kind that serves it ("change Kind to API key in the Vault").
 - protocol 1012 / relay peer 449: `AppConfirmationFrame.input`, the exact input
   the kernel runs when the person confirms (sorted pretty JSON, cut with a "N more bytes" note
   past 4096 bytes), written by the kernel and required in every `app_confirmation`.
@@ -9622,11 +9623,11 @@ Vault entry the card names, before the card closes; a store the Vault refuses le
 - Outside a running turn the call keeps its earlier blocking form.
 
 `secret_card.rs` pins the card shape.
-### Privileged run — Landing 15 (the union sets the local number)
+### Privileged run — local 1040 / peer 463
 `OwnerVault` takes `{action: "run_privileged", id, argv, machine?, timeout_seconds?}` and answers
 `{result: {action: "privileged_run", id, outcome}}`. The kernel runs `argv` as root with `sudo -S` as its own user,
 outside the agent sandbox, typing the sudo password from the Vault entry `id` on sudo's stdin; the entry must be a
-`command_stdin` entry for this machine (`https://<kernel id>.machine.chariox.invalid`). `outcome` is `{status
+`Machine login` entry bound to this kernel (`use_binding.target: {kind: "machine_login", kernel_id: "<kernel id>"}`). `outcome` is `{status
 (exited, timed_out, lost), exit_code?, stdout, stderr, machine, ran_as, truncated}` with the password read
 `[vault:<id>]`. Only the owner's own client may send it; an agent uses the runtime tool `chariox.privileged.run`
 with the same fields. Refusals name the next step (`wrong_password`, `not_in_sudoers`, `command_not_allowed`,

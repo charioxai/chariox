@@ -893,4 +893,5 @@ pub use workspace::*;
 /// the agent keeps waiting), and waiting Question cards use choice id `dismiss` for Dismiss instead of `cancel`.
 /// Local 1041 (row 1226): kind-only lock-screen cards (`LockState.cards`, `LockScreenCard`,
 /// `LockScreenCardKind`) beside the row 1156 counts, and `LockState.do_not_disturb`.
+/// Local 1041 (row 507, peer 464): `Machine login` Vault Kind (`VaultUseTarget::MachineLogin { kernel_id }`) for privileged sudo on its machine.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

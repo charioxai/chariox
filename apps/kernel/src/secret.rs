@@ -814,9 +814,9 @@ impl RuntimeSecretService {
         use crate::config::VaultUseTarget;
         target.validate()?;
         let requested = match target {
-            VaultUseTarget::CommandEnvironment { .. } | VaultUseTarget::CommandStdin { .. } => {
-                UserCredentialUse::Env
-            }
+            VaultUseTarget::CommandEnvironment { .. }
+            | VaultUseTarget::CommandStdin { .. }
+            | VaultUseTarget::MachineLogin { .. } => UserCredentialUse::Env,
             VaultUseTarget::File { .. } => UserCredentialUse::File,
             VaultUseTarget::Wifi { .. } => UserCredentialUse::Wifi,
             _ => {
@@ -1629,6 +1629,7 @@ impl RuntimeSecretService {
                         t,
                         VaultUseTarget::CommandEnvironment { .. }
                             | VaultUseTarget::CommandStdin { .. }
+                            | VaultUseTarget::MachineLogin { .. }
                     )
                 }),
                 UserCredentialUse::File => binding

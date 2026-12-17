@@ -33,7 +33,7 @@ struct RunArgs {
 pub(crate) fn privileged_run_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: PRIVILEGED_RUN.into(),
-        description: "Run one command (argv, no shell) as root with sudo on this machine. The kernel types the sudo password from credential_id, the owner's command_stdin Vault entry for this machine; you never see it.".into(),
+        description: "Run one command (argv, no shell) as root with sudo on this machine. The kernel types the sudo password from credential_id, the owner's Machine login Vault entry for this machine; you never see it.".into(),
         input_schema: serde_json::json!({"type":"object","required":["argv","credential_id"],"properties":{
             "argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
             "credential_id":{"type":"string"},
@@ -74,8 +74,8 @@ impl Run {
     }
 
     fn target(&self) -> crate::config::VaultUseTarget {
-        crate::config::VaultUseTarget::CommandStdin {
-            origin: self.machine.origin.clone(),
+        crate::config::VaultUseTarget::MachineLogin {
+            kernel_id: self.machine.name.clone(),
         }
     }
 }
@@ -296,18 +296,18 @@ fn entry_not_in_home_vault(
     machine: &Machine,
     homes_rooms: bool,
 ) -> String {
-    let Machine { name, origin } = machine;
+    let Machine { name } = machine;
     let own_vault = if homes_rooms {
         format!("; or run from a Room homed on {name} to use {name}'s own Vault")
     } else {
         String::new()
     };
     format!(
-        "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel ({home}), which has no entry `{entry}`. To run a privileged command on {name} from this Room, the owner adds the sudo password of {name} to {home}'s Vault (use: command_stdin, origin {origin}) and you retry{own_vault}."
+        "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel ({home}), which has no entry `{entry}`. To run a privileged command on {name} from this Room, the owner adds a Machine login entry for {name} to {home}'s Vault and you retry{own_vault}."
     )
 }
 
-/// A sudo password is bound to one machine. Naming the origin tells the
+/// A sudo password is bound to one machine. Naming the machine tells the
 /// owner which entry to make when the one given is for another use.
 fn check_entry_machine(
     service: &crate::secret::RuntimeSecretService,
@@ -324,25 +324,24 @@ fn check_entry_machine(
         return Ok(());
     }
     Err(error(format!(
-        "entry_wrong_machine: {id} is not the sudo password of {}. Make an entry for it (use: command_stdin, origin {}) or use the entry made for this machine",
-        run.machine.name, run.machine.origin
+        "entry_wrong_machine: {id} is not the Machine login password of {}. Make a Machine login entry for machine {} in the Vault or use the entry made for this machine",
+        run.machine.name, run.machine.name
     )))
 }
 
-/// The machine a sudo password belongs to: the origin the entry is bound to.
+/// The machine a sudo password belongs to: this kernel's id.
 struct Machine {
     name: String,
-    origin: String,
 }
 
 impl Machine {
     fn of(kernel_id: &str) -> Result<Self, DaemonError> {
-        Ok(Self {
-            origin: crate::config::vault_use::vault_origin(&format!(
-                "https://{kernel_id}.machine.chariox.invalid"
-            ))?,
-            name: kernel_id.to_string(),
-        })
+        let name = kernel_id.to_string();
+        crate::config::VaultUseTarget::MachineLogin {
+            kernel_id: name.clone(),
+        }
+        .validate()?;
+        Ok(Self { name })
     }
 }
 
@@ -528,7 +527,7 @@ mod unit_tests {
         let machine = Machine::of("worker-1").unwrap();
         // The whole text: the home Vault and the entry it lacks, then the owner's step with the
         // origin to bind. Nothing in it says what the machine's own Vault holds.
-        let owner_step = "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel (home-1), which has no entry `sudo-nelpx`. To run a privileged command on worker-1 from this Room, the owner adds the sudo password of worker-1 to home-1's Vault (use: command_stdin, origin https://worker-1.machine.chariox.invalid) and you retry";
+        let owner_step = "entry_not_in_home_vault: this agent's Vault is the Vault of its home kernel (home-1), which has no entry `sudo-nelpx`. To run a privileged command on worker-1 from this Room, the owner adds a Machine login entry for worker-1 to home-1's Vault and you retry";
         assert_eq!(
             entry_not_in_home_vault("sudo-nelpx", "home-1", &machine, true),
             format!(

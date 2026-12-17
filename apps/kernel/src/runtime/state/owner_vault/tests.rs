@@ -569,3 +569,161 @@ fn row_1064_one_secret_several_uses_enforces_channels_and_rotates_in_one_place()
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn machine_login_entries_bind_to_one_kernel_retarget_in_place_and_refuse_kind_changes() {
+    let entry = owner_credential(
+        "owner".into(),
+        "sudo of kernel-a".into(),
+        "Machine login",
+        VaultUseBinding {
+            target: VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-a".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(entry.allowed_hosts.is_empty());
+    assert_eq!(entry.allowed_uses, vec![UserCredentialUse::Env]);
+    assert_eq!(entry.injection, UserCredentialInjectionConfig::Env);
+    assert_eq!(
+        entry.metadata.as_ref().unwrap().created_by_kind.as_deref(),
+        Some("owner_machine_login")
+    );
+    assert_eq!(VaultKind::of(&entry), Some(VaultKind::MachineLogin));
+
+    // Owner Update can retarget a Machine login entry to another kernel_id in place.
+    let updated = rekinded_credential(
+        &entry,
+        "Machine login",
+        VaultUseBinding {
+            target: VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-b".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.id, entry.id);
+    assert!(updated.allowed_hosts.is_empty());
+    assert_eq!(
+        updated.metadata.as_ref().unwrap().use_binding,
+        Some(VaultUseBinding {
+            target: VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-b".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
+        })
+    );
+    assert_eq!(
+        updated
+            .metadata
+            .as_ref()
+            .unwrap()
+            .created_by_kind
+            .as_deref(),
+        Some("owner_machine_login")
+    );
+
+    // Converting Machine login -> another Kind is refused.
+    for (other_kind, target) in [
+        (
+            "Password",
+            VaultUseTarget::site("https://example.org").unwrap(),
+        ),
+        (
+            "API key",
+            VaultUseTarget::site("https://example.org").unwrap(),
+        ),
+        (
+            "Command secret",
+            VaultUseTarget::CommandStdin {
+                origin: "https://example.org".into(),
+            },
+        ),
+        (
+            "File secret",
+            VaultUseTarget::File {
+                path: "/work/secret".into(),
+            },
+        ),
+    ] {
+        let err = rekinded_credential(
+            &entry,
+            other_kind,
+            VaultUseBinding {
+                target: target.clone(),
+                value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("A Machine login password is only for sudo on its machine"),
+            "{other_kind}: {err}"
+        );
+
+        // Converting another Kind -> Machine login is also refused.
+        let other = owner_credential(
+            "owner".into(),
+            "other".into(),
+            other_kind,
+            VaultUseBinding {
+                target,
+                value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+        )
+        .unwrap();
+        let err = rekinded_credential(
+            &other,
+            "Machine login",
+            VaultUseBinding {
+                target: VaultUseTarget::MachineLogin {
+                    kernel_id: "kernel-a".into(),
+                },
+                value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("A Machine login password is only for sudo on its machine"),
+            "{other_kind} -> Machine login: {err}"
+        );
+    }
+
+    // Mismatched kind/target combinations are refused.
+    assert!(owner_credential(
+        "owner".into(),
+        "mismatch".into(),
+        "Machine login",
+        VaultUseBinding {
+            target: VaultUseTarget::CommandStdin {
+                origin: "https://example.org".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
+        },
+    )
+    .is_err());
+    assert!(owner_credential(
+        "owner".into(),
+        "mismatch".into(),
+        "Command secret",
+        VaultUseBinding {
+            target: VaultUseTarget::MachineLogin {
+                kernel_id: "kernel-a".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
+        },
+    )
+    .is_err());
+}

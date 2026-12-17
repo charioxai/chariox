@@ -116,6 +116,11 @@ fn entry_shape(
             vec![UserCredentialUse::File],
             UserCredentialInjectionConfig::File,
         ),
+        (VaultUseTarget::MachineLogin { .. }, VaultKind::MachineLogin) => (
+            vec![],
+            vec![UserCredentialUse::Env],
+            UserCredentialInjectionConfig::Env,
+        ),
         _ => return Err(failure("Choose the matching kind for this use.")),
     })
 }

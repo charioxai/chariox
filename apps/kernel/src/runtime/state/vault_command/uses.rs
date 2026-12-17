@@ -165,9 +165,10 @@ pub(in crate::runtime::state) fn append_extra_target_permissions(
             VaultUseTarget::Totp { .. }
             | VaultUseTarget::WebAuthn { .. }
             | VaultUseTarget::Wifi { .. }
+            | VaultUseTarget::MachineLogin { .. }
             | VaultUseTarget::AnySite => {
                 return Err(error(
-                    "2FA seeds, passkeys, Wi-Fi passwords and payment cards cannot be added as extra uses",
+                    "2FA seeds, passkeys, Wi-Fi passwords, Machine logins and payment cards cannot be added as extra uses",
                 ));
             }
         }
@@ -202,6 +203,9 @@ pub(in crate::runtime::state) fn sync_entry_permissions(
         }
         (VaultUseTarget::Wifi { .. }, _) => {
             allowed_uses.push(UserCredentialUse::Wifi);
+        }
+        (VaultUseTarget::MachineLogin { .. }, _) => {
+            allowed_uses.push(UserCredentialUse::Env);
         }
         (VaultUseTarget::Totp { origin }, _) => {
             allowed_uses.push(UserCredentialUse::Browser);

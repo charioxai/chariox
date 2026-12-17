@@ -10,6 +10,11 @@ use serde_json::json;
 // The public tool names, pinned literally so these tests also run on the base.
 const RUN: &str = "chariox.privileged.run";
 const CAPTURE: &str = "chariox.vault.capture_command";
+const USE_ENV: &str = "chariox.vault.use_env";
+const COPY_FOR_USE: &str = "chariox.vault.copy_for_use";
+const WRITE_FILE: &str = "chariox.vault.write_file";
+const GENERATE: &str = "chariox.vault.generate";
+const HTTP: &str = "chariox.http_request_with_credential";
 const SECRET: &str = "pw-9f8e7d6c5b4a-sudo-canary";
 const OTHER: &str = "pw-1a2b3c4d5e6f-other-canary";
 
@@ -19,13 +24,6 @@ fn workspace(f: &Fixture) -> std::path::PathBuf {
 
 fn machine(f: &Fixture) -> String {
     f.state.owned.config_projection.snapshot().daemon_id
-}
-
-fn origin(f: &Fixture) -> String {
-    format!(
-        "https://{}.machine.chariox.invalid",
-        machine(f).to_lowercase()
-    )
 }
 
 /// A sudo that accepts exactly `accepts`, echoes what it typed the way a
@@ -60,20 +58,34 @@ fn fake_sudo(dir: &std::path::Path, accepts: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// The owner's entry for this machine's sudo password.
-async fn sudo_entry(f: &Fixture, request_id: &str, value: &str, origin: &str) -> String {
-    let host = origin.trim_start_matches("https://").to_string();
-    let made = call(
+/// The owner's Machine login entry for `kernel_id`.
+async fn sudo_entry(f: &Fixture, name: &str, value: &str, kernel_id: &str) -> String {
+    use crate::local::{LocalDaemonResponse, OwnerVaultRequest, OwnerVaultResult, VaultPassphrase};
+    let created = owner(
         f,
-        CAPTURE,
-        json!({"request_id": request_id, "host": host, "label": "sudo",
-            "argv": ["/bin/sh", "-c", format!("printf '%s\\n' '{value}'")],
-            "extract": {"kind": "stdout"},
-            "use_binding": {"target": {"kind": "command_stdin", "origin": origin}}}),
+        crate::local::KernelConnectionClass::Terminal,
+        OwnerVaultRequest::Create {
+            name: name.into(),
+            kind: "Machine login".into(),
+            use_binding: crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::MachineLogin {
+                    kernel_id: kernel_id.into(),
+                },
+                value_kind: crate::config::VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+            value: VaultPassphrase::new(value),
+        },
     )
     .await
     .unwrap();
-    made["credential_id"].as_str().unwrap().to_string()
+    let LocalDaemonResponse::OwnerVault {
+        result: OwnerVaultResult::Saved { id },
+    } = created
+    else {
+        panic!("owner machine login creation failed")
+    };
+    id
 }
 
 fn with_fake_sudo(f: &Fixture, accepts: &str) -> std::path::PathBuf {
@@ -98,7 +110,7 @@ async fn the_owners_agent_runs_a_command_with_sudo_and_never_sees_the_password()
     unlock(&f);
     assert!(names(&f).iter().any(|name| name == RUN));
     let dir = with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "sudo", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "sudo", SECRET, &machine(&f)).await;
     let arguments = json!({"credential_id": handle,
         "argv": ["/bin/sh", "-c", "echo ran; cat; exit 7"]});
     assert!(!arguments.to_string().contains(SECRET));
@@ -162,6 +174,23 @@ async fn the_owners_agent_runs_a_command_with_sudo_and_never_sees_the_password()
     let turn = f.run.session_id().to_string();
     let session = serde_json::to_string(&f.state.owned.session_snapshot(&turn).unwrap()).unwrap();
     assert!(!session.contains(SECRET));
+    let activity = f
+        .state
+        .home_runtime_secret_service()
+        .unwrap()
+        .vault_activity(&handle)
+        .unwrap();
+    let agent_id = f.run.agent_instance_id().unwrap();
+    assert!(
+        activity
+            .iter()
+            .any(|row| row.event == format!("Used at machine {} by {agent_id}", machine(&f))),
+        "{activity:?}"
+    );
+    assert!(
+        !activity.iter().any(|row| row.event.contains(SECRET)),
+        "{activity:?}"
+    );
     f.state.shutdown_cleanup().await.unwrap();
 }
 
@@ -171,7 +200,7 @@ async fn a_wrong_password_is_refused_with_the_next_step_and_nothing_runs() {
     let f = fixture();
     unlock(&f);
     with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "wrong", OTHER, &origin(&f)).await;
+    let handle = sudo_entry(&f, "wrong", OTHER, &machine(&f)).await;
     let marker = workspace(&f).join("must-not-run");
     let refused = call(
         &f,
@@ -199,13 +228,7 @@ async fn an_entry_for_another_machine_or_another_machine_is_refused_before_any_r
     let f = fixture();
     unlock(&f);
     let dir = with_fake_sudo(&f, SECRET);
-    let elsewhere = sudo_entry(
-        &f,
-        "else",
-        SECRET,
-        "https://other-kernel.machine.chariox.invalid",
-    )
-    .await;
+    let elsewhere = sudo_entry(&f, "else", SECRET, "other-kernel").await;
     let refused = call(
         &f,
         RUN,
@@ -215,8 +238,9 @@ async fn an_entry_for_another_machine_or_another_machine_is_refused_before_any_r
     .unwrap_err()
     .to_string();
     assert!(refused.contains("entry_wrong_machine"), "{refused}");
-    assert!(refused.contains(&origin(&f)), "{refused}");
-    let here = sudo_entry(&f, "here", SECRET, &origin(&f)).await;
+    assert!(refused.contains("Machine login"), "{refused}");
+    assert!(refused.contains(&machine(&f)), "{refused}");
+    let here = sudo_entry(&f, "here", SECRET, &machine(&f)).await;
     let refused = call(
         &f,
         RUN,
@@ -250,7 +274,7 @@ async fn a_command_that_outlives_its_timeout_is_ended_inside_sudo() {
     let f = fixture();
     unlock(&f);
     with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "slow", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "slow", SECRET, &machine(&f)).await;
     let started = std::time::Instant::now();
     let slow = call(
         &f,
@@ -271,7 +295,7 @@ async fn a_sudo_that_never_reads_the_password_still_gives_the_command_no_input()
     unlock(&f);
     // A NOPASSWD rule (or a kernel that is already root): sudo leaves the pipe unread.
     with_fake_sudo(&f, "");
-    let handle = sudo_entry(&f, "nopasswd", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "nopasswd", SECRET, &machine(&f)).await;
     let used = call(
         &f,
         RUN,
@@ -291,7 +315,7 @@ async fn a_command_that_ignores_the_stop_request_is_still_reported_as_timed_out(
     let f = fixture();
     unlock(&f);
     with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "stubborn", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "stubborn", SECRET, &machine(&f)).await;
     let started = std::time::Instant::now();
     let slow = call(
         &f,
@@ -388,30 +412,7 @@ async fn owner(
 }
 
 async fn owner_entry(f: &Fixture, value: &str) -> String {
-    use crate::local::{LocalDaemonResponse, OwnerVaultRequest, OwnerVaultResult, VaultPassphrase};
-    let created = owner(
-        f,
-        crate::local::KernelConnectionClass::Terminal,
-        OwnerVaultRequest::Create {
-            name: "sudo".into(),
-            kind: "Command secret".into(),
-            use_binding: crate::config::VaultUseBinding {
-                target: crate::config::VaultUseTarget::CommandStdin { origin: origin(f) },
-                extra_targets: Vec::new(),
-                value_kind: crate::config::VaultValueKind::Secret,
-            },
-            value: VaultPassphrase::new(value),
-        },
-    )
-    .await
-    .unwrap();
-    let LocalDaemonResponse::OwnerVault {
-        result: OwnerVaultResult::Saved { id },
-    } = created
-    else {
-        panic!("owner creation failed")
-    };
-    id
+    sudo_entry(f, "sudo", value, &machine(f)).await
 }
 
 #[tokio::test]
@@ -469,7 +470,8 @@ async fn the_owner_runs_the_same_request_and_gets_the_same_result() {
     };
     assert!(events
         .iter()
-        .any(|e| e.event.starts_with("Used by owner for sudo on")));
+        .any(|e| e.event == format!("Used by owner for sudo on {}", machine(&f))));
+    assert!(!events.iter().any(|e| e.event.contains(SECRET)));
     // An agent's connection is not the owner's client: refused, nothing runs.
     let marker = workspace(&f).join("must-not-run");
     let marker_text = marker.display().to_string();
@@ -501,7 +503,7 @@ async fn a_privileged_run_cut_inside_the_password_returns_no_start_of_it() {
     let f = fixture();
     unlock(&f);
     with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "cut", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "cut", SECRET, &machine(&f)).await;
     // The fake sudo writes "typed <password>\n" first; stderr is collected up to
     // 1 MiB and 12 bytes of the password the command prints fall before that limit.
     let typed = "typed \n".len() + SECRET.len();
@@ -535,7 +537,7 @@ async fn privileged_cli_uses_its_bound_agent_run_and_keeps_other_vault_actions_o
     let f = fixture();
     unlock(&f);
     let _dir = with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "cli-sudo", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "sudo", SECRET, &machine(&f)).await;
     use crate::local::{
         KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest,
         OwnerVaultResult,
@@ -726,7 +728,7 @@ async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_run
     let f = fixture();
     unlock(&f);
     let dir = with_fake_sudo(&f, SECRET);
-    let handle = sudo_entry(&f, "mode-refusal", SECRET, &origin(&f)).await;
+    let handle = sudo_entry(&f, "mode-refusal", SECRET, &machine(&f)).await;
     let marker = workspace(&f).join("must-not-run-in-restricted-mode");
 
     let cases = [
@@ -838,5 +840,320 @@ async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_run
     .await
     .unwrap();
     assert_eq!(ok["stdout"], "allowed\n");
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn privileged_run_refuses_non_machine_login_kinds_including_command_stdin() {
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    use crate::local::{
+        KernelConnectionClass, LocalDaemonResponse, OwnerVaultRequest, OwnerVaultResult,
+        VaultPassphrase,
+    };
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    let dir = with_fake_sudo(&f, SECRET);
+    let own = machine(&f);
+    let legacy_origin = format!("https://{}.machine.chariox.invalid", own.to_lowercase());
+    let file_path = workspace(&f).join("secret.env").display().to_string();
+
+    let non_machine_entries = [
+        (
+            "Command secret",
+            VaultUseTarget::CommandStdin {
+                origin: legacy_origin,
+            },
+        ),
+        (
+            "Command secret",
+            VaultUseTarget::CommandEnvironment {
+                name: "SUDO_PW".into(),
+                origin: "https://example.com".into(),
+            },
+        ),
+        (
+            "Password",
+            VaultUseTarget::site("https://example.com").unwrap(),
+        ),
+        (
+            "API key",
+            VaultUseTarget::site("https://api.example.com").unwrap(),
+        ),
+        ("File secret", VaultUseTarget::File { path: file_path }),
+    ];
+
+    for (index, (kind, target)) in non_machine_entries.into_iter().enumerate() {
+        let created = owner(
+            &f,
+            KernelConnectionClass::Terminal,
+            OwnerVaultRequest::Create {
+                name: format!("non-machine-{index}"),
+                kind: kind.into(),
+                use_binding: VaultUseBinding {
+                    target,
+                    value_kind: VaultValueKind::Secret,
+                    extra_targets: Vec::new(),
+                },
+                value: VaultPassphrase::new(SECRET),
+            },
+        )
+        .await
+        .unwrap();
+        let LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } = created
+        else {
+            panic!("creation failed")
+        };
+
+        let agent_refused = call(&f, RUN, json!({"credential_id": id, "argv": ["/bin/true"]}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            agent_refused.contains("entry_wrong_machine")
+                && agent_refused.contains("Machine login")
+                && agent_refused.contains(&own),
+            "{kind}: {agent_refused}"
+        );
+        assert!(!agent_refused.contains(SECRET));
+
+        let owner_refused = owner(
+            &f,
+            KernelConnectionClass::Terminal,
+            OwnerVaultRequest::RunPrivileged {
+                id,
+                argv: vec!["/bin/true".into()],
+                machine: None,
+                timeout_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            owner_refused.contains("entry_wrong_machine")
+                && owner_refused.contains("Machine login")
+                && owner_refused.contains(&own),
+            "{kind} (owner): {owner_refused}"
+        );
+    }
+    assert!(!dir.join("argv").exists());
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn machine_login_is_refused_by_other_vault_tools_and_kind_conversions_but_retargets_in_place()
+{
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    use crate::local::{KernelConnectionClass, OwnerVaultRequest};
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    with_fake_sudo(&f, SECRET);
+    let own = machine(&f);
+    let handle = sudo_entry(&f, "my-machine-sudo", SECRET, &own).await;
+
+    // 1. Refused by chariox.vault.use_env (both env and stdin), without suggesting a Kind change.
+    for args in [
+        json!({"origin": "https://example.com", "argv": ["/usr/bin/env"], "env": {"PW": handle}}),
+        json!({"origin": "https://example.com", "argv": ["/bin/cat"], "stdin": handle}),
+    ] {
+        let refused = call(&f, USE_ENV, args).await.unwrap_err().to_string();
+        assert!(!refused.contains(SECRET), "{refused}");
+        assert!(
+            !refused.contains("change Kind to"),
+            "must never suggest converting Machine login: {refused}"
+        );
+    }
+
+    // 2. Refused by chariox.vault.copy_for_use (both as source AND as destination).
+    let copy_from_refused = call(
+        &f,
+        COPY_FOR_USE,
+        json!({
+            "request_id": "copy-machine-login-src",
+            "from": handle,
+            "use_binding": {"target": {"kind": "site", "origin": "https://api.example.com"}}
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        copy_from_refused.contains("Machine login")
+            && copy_from_refused.contains("cannot be copied"),
+        "{copy_from_refused}"
+    );
+    assert!(!copy_from_refused.contains(SECRET));
+
+    let ordinary = call(
+        &f,
+        CAPTURE,
+        json!({
+            "request_id": "cap-ordinary",
+            "host": "api.example.com",
+            "label": "ordinary",
+            "argv": ["/bin/sh", "-c", "printf 'ordinary-token\\n'"],
+            "extract": {"kind": "stdout"},
+            "use_binding": {"target": {"kind": "command_stdin", "origin": "https://api.example.com"}}
+        }),
+    )
+    .await
+    .unwrap()["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copy_to_refused = call(
+        &f,
+        COPY_FOR_USE,
+        json!({
+            "request_id": "copy-machine-login-dst",
+            "from": ordinary,
+            "use_binding": {"target": {"kind": "machine_login", "kernel_id": own}}
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        copy_to_refused.contains("Machine login"),
+        "{copy_to_refused}"
+    );
+
+    // 3. Refused by chariox.http_request_with_credential and chariox.vault.write_file.
+    let http_refused = call(
+        &f,
+        HTTP,
+        json!({"credential_id": handle, "url": "https://example.com", "timeout_ms": 5000}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(!http_refused.contains(SECRET), "{http_refused}");
+    assert!(
+        !http_refused.contains("change Kind to"),
+        "must never suggest converting Machine login: {http_refused}"
+    );
+
+    let file_refused = call(
+        &f,
+        WRITE_FILE,
+        json!({"path": "out.env", "template": "PW={{PW}}\n", "values": {"PW": handle}}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(!file_refused.contains(SECRET), "{file_refused}");
+    assert!(
+        !file_refused.contains("change Kind to"),
+        "must never suggest converting Machine login: {file_refused}"
+    );
+
+    // 4. Agents cannot create Machine login via capture_command or vault.generate.
+    assert!(call(
+        &f,
+        CAPTURE,
+        json!({
+            "request_id": "cap-machine-login",
+            "host": "example.com",
+            "argv": ["/bin/sh", "-c", "printf 'secret\\n'"],
+            "use_binding": {"target": {"kind": "machine_login", "kernel_id": own}}
+        }),
+    )
+    .await
+    .is_err());
+    assert!(call(
+        &f,
+        GENERATE,
+        json!({
+            "request_id": "gen-machine-login",
+            "use_binding": {"target": {"kind": "machine_login", "kernel_id": own}}
+        }),
+    )
+    .await
+    .is_err());
+
+    // 5. Owner Kind conversions to/from Machine login are refused.
+    let convert_out = owner(
+        &f,
+        KernelConnectionClass::Terminal,
+        OwnerVaultRequest::Update {
+            id: handle.clone(),
+            kind: "Command secret".into(),
+            use_binding: VaultUseBinding {
+                target: VaultUseTarget::CommandStdin {
+                    origin: "https://example.com".into(),
+                },
+                value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        convert_out.contains("A Machine login password is only for sudo on its machine"),
+        "{convert_out}"
+    );
+
+    // 6. Owner Update CAN retarget kernel_id in place, immediately switching which machine it serves.
+    owner(
+        &f,
+        KernelConnectionClass::Terminal,
+        OwnerVaultRequest::Update {
+            id: handle.clone(),
+            kind: "Machine login".into(),
+            use_binding: VaultUseBinding {
+                target: VaultUseTarget::MachineLogin {
+                    kernel_id: "other-kernel-2".into(),
+                },
+                value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let refused_after_retarget = call(
+        &f,
+        RUN,
+        json!({"credential_id": handle, "argv": ["/bin/true"]}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused_after_retarget.contains("entry_wrong_machine"),
+        "{refused_after_retarget}"
+    );
+
+    // Retarget back to this kernel -> privileged.run succeeds again with the same saved password!
+    owner(
+        &f,
+        KernelConnectionClass::Terminal,
+        OwnerVaultRequest::Update {
+            id: handle.clone(),
+            kind: "Machine login".into(),
+            use_binding: VaultUseBinding {
+                target: VaultUseTarget::MachineLogin {
+                    kernel_id: own.clone(),
+                },
+                value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let ran = call(
+        &f,
+        RUN,
+        json!({"credential_id": handle, "argv": ["/bin/echo", "retargeted-ok"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ran["stdout"], "retargeted-ok\n");
+    assert_eq!(ran["exit_code"], 0);
     f.state.shutdown_cleanup().await.unwrap();
 }

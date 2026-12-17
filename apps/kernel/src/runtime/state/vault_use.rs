@@ -69,6 +69,7 @@ pub(super) fn vault_use_destination(target: &VaultUseTarget) -> String {
         VaultUseTarget::Wifi { .. } => target.summary(),
         VaultUseTarget::File { path } => path.clone(),
         VaultUseTarget::AnySite => "any site".into(),
+        VaultUseTarget::MachineLogin { kernel_id } => format!("machine {kernel_id}"),
     }
 }
 

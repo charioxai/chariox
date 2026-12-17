@@ -63,6 +63,15 @@ pub(super) fn credential_from_runtime_input(
             message: "runtime-created credentials must use a vault source".to_string(),
         });
     }
+    if matches!(
+        input.use_binding.target,
+        crate::config::VaultUseTarget::MachineLogin { .. }
+    ) {
+        return Err(DaemonError::LocalTransport {
+            operation: "runtime_tool_credential_input",
+            message: "Machine login entries are created only by the owner in the Vault".to_string(),
+        });
+    }
     let credential = crate::config::UserCredentialConfig {
         id: input.id,
         description: input.description,
