@@ -275,6 +275,20 @@ impl ProviderUsageRefresher {
         key: &UsageAccountKey,
         usage: ProviderAccountUsageSnapshot,
     ) -> Result<(), ProviderUsageReadError> {
+        if key.provider == "opencode" && usage.source == "opencode.go_not_entitled" {
+            // A Zen-only Console account has no Go quota windows; commit the
+            // observation timestamp so due_accounts respects the refresh cadence.
+            return self
+                .registry
+                .update_usage(
+                    &key.owner_user_id,
+                    &key.provider,
+                    &key.profile_id,
+                    usage.with_reading_source("refresh"),
+                )
+                .map(|_| ())
+                .map_err(ProviderUsageReadError::from);
+        }
         if usage.availability == ProviderAccountUsageAvailability::Unavailable
             || usage.meters.is_empty()
         {

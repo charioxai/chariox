@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import dns from 'chariox:app/dns@1.2.0';
 import events from 'chariox:app/events@1.0.0';
 import log from 'chariox:app/log@1.0.0';
+import notifications from 'chariox:app/notifications@1.0.0';
 import tcp from 'chariox:app/tcp@1.2.0';
 import { loadUiActionsFromDisk, MailActions } from './actions.mjs';
 import { brokerHttpsFetch } from './broker-transport.mjs';
@@ -24,6 +25,7 @@ const sync = new MailSyncEngine({
   db,
   tcp,
   events,
+  notifications,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
   onMailReceived: (payload) => rules?.evaluateMessage(payload),
@@ -47,6 +49,7 @@ actions = new MailActions({
   outbox,
   dns,
   fetchFn: (url, opts) => brokerHttpsFetch(tcp, url, opts),
+  notifications,
   log,
   uiActions,
 });
@@ -78,6 +81,7 @@ export default {
     mail_preferences_preview: (input) => actions.mailPreferencesPreview(input),
     mail_accounts: () => actions.mailAccounts(),
     mail_account_register: (input) => actions.mailAccountRegister(input),
+    mail_open_add_account: (input) => actions.mailOpenAddAccount(input),
     mail_account_remove: (input) => actions.mailAccountRemove(input),
     mail_folders: (input) => actions.mailFolders(input),
     mail_sync: (input) => actions.mailSync(input),

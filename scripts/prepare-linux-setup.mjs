@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process"
 import { createHash, verify } from "node:crypto"
-import { copyFile, lstat, mkdir, readFile, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { renderInstallScript } from "./build-chariox-setup.mjs"
+import { renderInstallScript, routedLinuxPlatforms } from "./build-chariox-setup.mjs"
 import { assemble, exportSliceBuildContext, PLATFORMS, publicKeyFromHex, verifyBundle } from "./release-bundle.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -13,9 +13,17 @@ function resolveLinuxPlatform(value = "linux-x64") {
   if (!LINUX_PLATFORMS.includes(value)) throw new Error(`unsupported Linux Setup platform: ${value}`)
   return value
 }
+// The Linux platforms the whole release provides. Its installer routes only these, so every run of `prepare`
+// for the release renders the same install.sh, and `finish` refuses a release that misses one of them.
+function resolveReleasePlatforms(value) {
+  const platforms = String(value ?? "").split(",").filter(Boolean)
+  if (!platforms.length || new Set(platforms).size !== platforms.length) throw new Error("--platforms names the release's Linux platforms, e.g. linux-x64,linux-arm64")
+  return platforms.map(resolveLinuxPlatform)
+}
 
-export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, releaseBase, controlPlaneUrl, builtinAppsDir, output, platform: requestedPlatform }) {
+export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, releaseBase, controlPlaneUrl, builtinAppsDir, output, platform: requestedPlatform, platforms }) {
   const platform = resolveLinuxPlatform(requestedPlatform)
+  if (!platforms.includes(platform)) throw new Error(`${platform} is not one of the release platforms ${platforms.join(", ")}`)
   publicKeyFromHex(pin)
   const setup = join(output, "setup"), executables = join(output, "executables")
   const name = `chariox-${version}-${platform}`, bundle = join(output, name)
@@ -39,7 +47,7 @@ export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, 
   execFileSync(process.execPath, buildArgs, { cwd: root, stdio: "inherit", timeout: 120_000 })
   const bootstrap = join(setup, "install.sh")
   const template = await readFile(join(root, "deploy/setup/install.sh"), "utf8")
-  await writeFile(bootstrap, renderInstallScript(template, { version, publicKeyHex: pin, releaseBase, linuxOnly: true }))
+  await writeFile(bootstrap, renderInstallScript(template, { version, publicKeyHex: pin, releaseBase, linuxOnly: true, linuxPlatforms: platforms }))
   await copyFile(join(setup, "chariox-setup"), join(executables, "bin/chariox-setup"))
   await exportSliceBuildContext(root, sourceCommit, context)
   await assemble({ platform, version, sourceCommit, executables, sliceBuildContext: context, builtinAppsDir, output: bundle })
@@ -55,7 +63,7 @@ export async function prepareLinuxSetup({ version, pin, binaries, sourceCommit, 
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
-export async function assembleLinuxSetup({ version, pin, output, signed, platform: requestedPlatform }) {
+export async function assembleLinuxSetup({ version, pin, output, signed, platform: requestedPlatform, assets = join(output, "assets") }) {
   const platform = resolveLinuxPlatform(requestedPlatform)
   const name = `chariox-${version}-${platform}`
   const bundle = join(output, name)
@@ -77,9 +85,11 @@ export async function assembleLinuxSetup({ version, pin, output, signed, platfor
   await writeFile(join(bundle, "manifest.sig"), signatures["manifest.json"])
   const receipt = await verifyBundle(bundle, pin)
   if (receipt.version !== version || receipt.platform !== platform) throw new Error("unexpected Linux bundle")
-  const assets = join(output, "assets")
-  await mkdir(assets)
-  await writeFile(join(assets, "install.sh"), install)
+  // One release directory holds every platform's files; its install.sh is the same for all of them.
+  await mkdir(assets, { recursive: true })
+  const existing = await readFile(join(assets, "install.sh")).catch(() => null)
+  if (existing && !existing.equals(install)) throw new Error("this platform's install.sh differs from the release's; prepare every platform with the same --platforms")
+  if (!existing) await writeFile(join(assets, "install.sh"), install)
   await copyFile(join(bundle, "bin/chariox-setup"), join(assets, setup))
   await writeFile(join(assets, setup + ".sig"), signatures.setup)
   await writeFile(join(assets, name + ".manifest.json"), manifest)
@@ -87,27 +97,63 @@ export async function assembleLinuxSetup({ version, pin, output, signed, platfor
   execFileSync("tar", ["-czf", join(assets, name + ".tar.gz"), "-C", output, name], { timeout: 300_000 })
 }
 
+/** Completes a release directory: every platform its install.sh routes to must be there, signed; then SHA256SUMS. */
+export async function finishLinuxSetup({ version, pin, assets }) {
+  const routed = routedLinuxPlatforms(await readFile(join(assets, "install.sh"), "utf8"))
+  if (!routed.length) throw new Error("the release's install.sh routes no Linux platform")
+  const key = publicKeyFromHex(pin)
+  for (const platform of routed) {
+    const name = `chariox-${version}-${platform}`, setup = `chariox-setup-${version}-${platform}`
+    const files = [setup, setup + ".sig", name + ".manifest.json", name + ".manifest.sig", name + ".tar.gz"]
+    const missing = []
+    for (const file of files) if (!(await lstat(join(assets, file)).catch(() => null))?.isFile()) missing.push(file)
+    if (missing.length) {
+      throw new Error(`the release's install.sh sends ${platform} machines to a Setup this release does not have (missing ${missing.join(", ")}); prepare and assemble ${platform} too`)
+    }
+    const signed = async (bytes, file) => {
+      const signature = (await readFile(join(assets, file), "utf8")).trim()
+      if (!/^[a-f0-9]{128}$/.test(signature) || !verify(null, bytes, key, Buffer.from(signature, "hex"))) throw new Error(`${file} does not match the release key`)
+    }
+    await signed(Buffer.from("chariox-linux-setup-sha256:" + sha256(await readFile(join(assets, setup)))), setup + ".sig")
+    await signed(await readFile(join(assets, name + ".manifest.json")), name + ".manifest.sig")
+  }
+  const names = (await readdir(assets)).filter(file => file !== "SHA256SUMS").sort()
+  const sums = []
+  for (const file of names) sums.push(`${sha256(await readFile(join(assets, file)))}  ${file}`)
+  await writeFile(join(assets, "SHA256SUMS"), sums.join("\n") + "\n")
+  return { platforms: routed }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2)
-  const required = action === "prepare"
-    ? ["version", "public-key", "executables", "release-base", "control-plane-url", "builtin-apps-dir", "output"]
-    : ["version", "public-key", "output", "signed"]
-  const allowed = [...required, "platform"]
+  const required = {
+    prepare: ["version", "public-key", "platforms", "executables", "release-base", "control-plane-url", "builtin-apps-dir", "output"],
+    assemble: ["version", "public-key", "output", "signed"],
+    finish: ["version", "public-key", "assets"],
+  }[action] ?? []
+  const allowed = [...required, ...(action === "finish" ? [] : ["platform"]), ...(action === "assemble" ? ["assets"] : [])]
   const options = {}
   for (let i = 0; i < args.length; i += 2) {
     const field = args[i].slice(2)
     if (!args[i].startsWith("--") || !allowed.includes(field) || !args[i + 1] || Object.hasOwn(options, field)) throw new Error("invalid Linux Setup arguments")
     options[field] = args[i + 1]
   }
-  if (!["prepare", "assemble"].includes(action) || !required.every(field => options[field])) {
-    throw new Error(`Usage: prepare-linux-setup.mjs prepare|assemble ${required.map(field => "--" + field + " VALUE").join(" ")} [--platform linux-x64|linux-arm64]`)
+  if (!required.length || !required.every(field => options[field])) {
+    throw new Error("Usage: prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64 [--platform P] --version V --public-key K --executables DIR --release-base URL --control-plane-url URL --builtin-apps-dir DIR --output DIR\n"
+      + "       prepare-linux-setup.mjs assemble [--platform P] [--assets DIR] --version V --public-key K --output DIR --signed DIR\n"
+      + "       prepare-linux-setup.mjs finish --version V --public-key K --assets DIR")
   }
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(options.version)) throw new Error("invalid Linux Setup version")
-  const common = { version: options.version, pin: options["public-key"], output: resolve(options.output), platform: resolveLinuxPlatform(options.platform) }
-  if (action === "prepare") {
-    const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
-    await prepareLinuxSetup({ ...common, sourceCommit, binaries: resolve(options.executables),
-      releaseBase: options["release-base"], controlPlaneUrl: options["control-plane-url"],
-      builtinAppsDir: resolve(options["builtin-apps-dir"]) })
-  } else await assembleLinuxSetup({ ...common, signed: resolve(options.signed) })
+  if (action === "finish") {
+    const { platforms } = await finishLinuxSetup({ version: options.version, pin: options["public-key"], assets: resolve(options.assets) })
+    console.log(`Linux Setup ${options.version} is complete for ${platforms.join(", ")}; SHA256SUMS written.`)
+  } else {
+    const common = { version: options.version, pin: options["public-key"], output: resolve(options.output), platform: resolveLinuxPlatform(options.platform) }
+    if (action === "prepare") {
+      const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
+      await prepareLinuxSetup({ ...common, platforms: resolveReleasePlatforms(options.platforms), sourceCommit, binaries: resolve(options.executables),
+        releaseBase: options["release-base"], controlPlaneUrl: options["control-plane-url"],
+        builtinAppsDir: resolve(options["builtin-apps-dir"]) })
+    } else await assembleLinuxSetup({ ...common, signed: resolve(options.signed), ...(options.assets ? { assets: resolve(options.assets) } : {}) })
+  }
 }

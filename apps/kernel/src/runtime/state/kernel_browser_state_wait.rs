@@ -58,6 +58,7 @@ impl KernelRuntimeState {
         after: &str,
         wait_ms: u32,
         known_favicons: &[String],
+        owner_filter: &crate::runtime::kernel_browser_actors::TabOwnerFilter,
     ) -> Result<Value, DaemonError> {
         if wait_ms > MAX_WAIT_MS {
             return Err(host_error(format!(
@@ -112,13 +113,13 @@ impl KernelRuntimeState {
                 .owned
                 .kernel_browser_host
                 .admit_terminal(&user, caller.terminal_lifetime.clone().unwrap_or_default());
+            let mut params =
+                serde_json::json!({"op":"state","state_wait":true,"observed_by":actor});
+            if let Some(scope) = owner_filter.to_param() {
+                params["_owner_scope"] = scope;
+            }
             let mut state = self
-                .kernel_browser_operation_admitted(
-                    &user,
-                    Some(admission),
-                    "host.browser",
-                    serde_json::json!({"op":"state","state_wait":true,"observed_by":actor}),
-                )
+                .kernel_browser_operation_admitted(&user, Some(admission), "host.browser", params)
                 .await?;
             signal = state
                 .as_object_mut()

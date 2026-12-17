@@ -4,7 +4,9 @@ use super::browser_controller_process::{
     RetireLane,
 };
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
-use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
+use super::kernel_browser_actors::{
+    filter_tabs, HandoffTabReservation, KernelBrowserActors, TabOwnerFilter,
+};
 use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
@@ -864,6 +866,18 @@ impl KernelBrowserHost {
                         reused_tab = Some(tab_id);
                     }
                 }
+                // Row 1373: an Assistant navigating a person-scope tab brings it to front too,
+                // without pulling another Room's background tab into the person's view.
+                if method == "host.browser"
+                    && params["_person_tab"] == true
+                    && params["op"] == "navigate"
+                    && params["_bring_to_front"] != true
+                    && params["tab_id"]
+                        .as_str()
+                        .is_some_and(|tab| ledger.tab_owner_room(tab).is_none())
+                {
+                    params["_bring_to_front"] = true.into();
+                }
                 if native_chrome_input {
                     ledger.refresh_chrome_input_document(&mut params)?;
                 }
@@ -1056,15 +1070,33 @@ impl KernelBrowserHost {
             }
             if request_params["op"] == "open" {
                 if let Some(tab) = payload["tab_id"].as_str() {
-                    ledger.opened_tab(browser_actor(admission, &request_params), tab);
+                    let owner_room = if request_params["_person_tab"] == true {
+                        None
+                    } else {
+                        request_params["_download_session"].as_str()
+                    };
+                    ledger.opened_tab_in_room(
+                        browser_actor(admission, &request_params),
+                        tab,
+                        owner_room,
+                    );
                 }
             }
             if let Some(tab_id) = &reused_tab {
+                if request_params["_person_tab"] == true {
+                    ledger.opened_tab_in_room(
+                        browser_actor(admission, &request_params),
+                        tab_id,
+                        None,
+                    );
+                }
                 if let Some(object) = payload.as_object_mut() {
                     object.insert("tab_id".into(), tab_id.clone().into());
                 }
             }
             ledger.project_tabs(payload);
+            let owner_filter = TabOwnerFilter::from_param(&request_params["_owner_scope"]);
+            filter_tabs(payload, &owner_filter);
             // The same lock hold as the projection: the digest and the `taken_over` marks are one snapshot.
             if request_params["state_wait"] == true {
                 payload["_control"] = ledger.person_control().into();

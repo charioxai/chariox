@@ -35,7 +35,7 @@ export type AgentRuntimeActivity = {
   active_prompt_count?: number
   queued_prompt_count?: number
   unread_idle_output: boolean
-  /** The agent has armed waits or events and will be woken by them. */
+  /** The agent is registered for an event the kernel controls (a timer, a wake, a subscription, the person's answer on a card). */
   waiting?: boolean
   queued_prompt_controls?: Record<string, AgentQueuedPromptControl>
   active_turn?: AgentActiveTurn | null
@@ -302,18 +302,21 @@ export type VaultPaymentClaim = {
   currency: string
 }
 
-/** A Vault entry's one declared use. A payment card is saved for `any_site`. */
+/** A Vault entry's declared destination. A payment card is saved for `any_site`. */
 export type VaultUseTarget =
   | { kind: "site"; origin: string }
+  | { kind: "http_header"; origin: string; name?: string; value?: string }
   | { kind: "command_environment"; name: string; origin: string }
   | { kind: "command_stdin"; origin: string }
   | { kind: "file"; path: string }
   | { kind: "totp"; origin: string }
   | { kind: "web_authn"; origin: string; rp_id: string }
   | { kind: "any_site" }
+  | { kind: "machine_login"; kernel_id: string }
 
 export type VaultUseBinding = {
   target: VaultUseTarget
+  extra_targets?: VaultUseTarget[]
   value_kind?: "secret" | "payment_card"
 }
 
@@ -334,6 +337,17 @@ export type RuntimeInteractionChoice = {
   style?: "primary" | "secondary" | "danger" | null
   /** Protocol 392: answering with this choice needs the Chariox passkey. */
   requires_passkey?: boolean
+}
+
+/** Protocol 1040: what an accepted RespondToInteraction choice did. */
+export type InteractionOutcome = "answered" | "dismissed"
+
+export type InteractionRespondedResponse = {
+  InteractionResponded: {
+    interaction_id: string
+    choice_id: string
+    outcome: InteractionOutcome
+  }
 }
 
 /** Protocol 403: a kernel-owned pending interaction that needs the Chariox
@@ -755,6 +769,8 @@ export type KernelAccessGrant = {
   expires_at_ms?: number | null
   /** Protocol 641: the background processes the grant covers by name; absent when none. */
   covered?: KernelCoveredProcess[]
+  /** Protocol 1041 (row 819): the scheduled jobs the grant covers by name; absent when none. */
+  covered_jobs?: KernelCoveredJobSummary[]
   /** Protocol 1039: the durable identity backing this grant when durable re-attach is approved. */
   durable_identity_id?: string
 }
@@ -766,8 +782,19 @@ export type DurableKernelAccessIdentity = {
   approved_at_ms: number
 }
 export type KernelCoveredProcess = { pid: number; start: number; executable: string }
+export type KernelCoveredJob = { job_id: string; name: string; file: string }
+export type KernelCoveredJobSummary = { job_id: string; name: string }
 export type KernelAccessCoveredResponse = { KernelAccessCovered: { grant_id: string; process: KernelCoveredProcess } }
+export type KernelAccessJobCoveredResponse = { KernelAccessJobCovered: { grant_id: string; job: KernelCoveredJob } }
 export type KernelAccessGrantedResponse = { KernelAccessGranted: { grant: KernelAccessGrant } }
+/** Protocol 1040: one kernel an active access grant or owner-agent reach already covers. */
+export type KernelAccessCoveredKernel = {
+  kernel_id: string
+  name: string
+  reason: string
+  via?: "hosted" | "self_hosted"
+  status?: "online" | "offline" | "unpaired"
+}
 /** Protocol 938: one holder identity's access, as the kernel resolves it; never another process's. */
 export type KernelAccessStatus = {
   state: "granted" | "pending" | "ended" | "not_requested"
@@ -778,6 +805,8 @@ export type KernelAccessStatus = {
   /** Protocol 1012: how many targets and sources the granted holder's event subscription follows; absent without a grant. */
   follows?: number
   reason?: { code: string; message: string }
+  /** Protocol 1040: the kernels this grant or owner-agent reach already covers; absent when access is not granted. */
+  kernels?: KernelAccessCoveredKernel[]
 }
 export type KernelAccessStatusResponse = { KernelAccessStatus: { status: KernelAccessStatus } }
 export type KernelAccessGrantsListedResponse = { KernelAccessGrantsListed: { grants: KernelAccessGrant[]; sudo_turns: KernelSudoTurn[]; durable_identities?: DurableKernelAccessIdentity[] } }

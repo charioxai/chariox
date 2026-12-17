@@ -607,6 +607,7 @@ mod tests {
             region: None,
             created_at: None,
             hard_stop_at: None,
+            billed_cost: None,
         }
     }
 

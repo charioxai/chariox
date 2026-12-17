@@ -128,3 +128,48 @@ test('a failed load that Chrome shows as an error page is the page now; an abort
     (error) => error instanceof BrowserCompatibilityError && error.code === 'browser_navigation_failed',
   );
 });
+
+test("row 1219: navigateBrowser accepts about:blank and rejects other about URLs and credentials", async () => {
+  const calls = [];
+  const connection = {
+    send: async (method, params, sessionId) => {
+      calls.push({ method, params, sessionId });
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { loaderId: "loader-a" } } };
+      }
+      return { loaderId: "loader-blank" };
+    },
+  };
+
+  const blank = await navigateBrowser({
+    connection,
+    sessionId: "session-a",
+    targetId: "target-a",
+    documentId: "loader-a",
+    url: "about:blank",
+  });
+  assert.deepEqual(blank, {
+    target_id: "target-a",
+    document_id: "loader-blank",
+    url: "about:blank",
+  });
+  assert.deepEqual(calls[1], {
+    method: "Page.navigate",
+    params: { url: "about:blank" },
+    sessionId: "session-a",
+  });
+
+  for (const invalid of ["about:settings", "about:blank#frag", "javascript:alert(1)", "https://user:pass@example.test/"]) {
+    await assert.rejects(
+      navigateBrowser({
+        connection,
+        sessionId: "session-a",
+        targetId: "target-a",
+        documentId: "loader-a",
+        url: invalid,
+      }),
+      (error) => error instanceof BrowserCompatibilityError && error.code === "browser_navigation_invalid",
+      `expected browser_navigation_invalid for ${invalid}`,
+    );
+  }
+});

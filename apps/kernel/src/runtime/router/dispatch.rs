@@ -152,19 +152,63 @@ impl CommandRouter {
         if !self.is_device_screen_locked(&command.caller, command.same_computer) {
             return Ok(());
         }
-        let allowed_while_locked = matches!(
-            request,
+        let allowed_while_locked = match request {
             LocalDaemonRequest::Device(crate::local::DeviceRequest {
-                command: crate::local::DeviceCommand::Areas
+                command:
+                    crate::local::DeviceCommand::Areas
                     | crate::local::DeviceCommand::Lock(
                         crate::local::LockCommand::Status
-                            | crate::local::LockCommand::Lock
-                            | crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::Lock
+                        | crate::local::LockCommand::Unlock { .. },
                     )
-            }) | LocalDaemonRequest::RelayStatus(_)
-                | LocalDaemonRequest::GetDaemonHealth(_)
-                | LocalDaemonRequest::WatchKernelResources(_)
-        );
+                    | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
+                    | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)
+                    | crate::local::DeviceCommand::Airplane(crate::local::AirplaneCommand::Status)
+                    | crate::local::DeviceCommand::Notifications(
+                        crate::local::NotificationsCommand::Status,
+                    ),
+            })
+            | LocalDaemonRequest::RelayStatus(_)
+            | LocalDaemonRequest::GetDaemonHealth(_)
+            | LocalDaemonRequest::WatchKernelResources(_) => true,
+            LocalDaemonRequest::Call(crate::local::CallRequest {
+                command: call_command,
+            }) => match call_command {
+                crate::local::CallCommand::Status
+                | crate::local::CallCommand::Answer {
+                    handler: crate::local::CallHandlerChoice::Person,
+                    ..
+                }
+                | crate::local::CallCommand::Decline { .. }
+                | crate::local::CallCommand::Hangup { .. }
+                | crate::local::CallCommand::SendDtmf { .. }
+                | crate::local::CallCommand::SetAudioRoute { .. } => true,
+                crate::local::CallCommand::Answer {
+                    handler: crate::local::CallHandlerChoice::Agent { instruction },
+                    ..
+                } => instruction.trim().is_empty(),
+                crate::local::CallCommand::Place {
+                    number,
+                    handler: crate::local::CallHandlerChoice::Person,
+                } => crate::calls::emergency::normalize_dial_number(number)
+                    .is_ok_and(|dial| crate::calls::emergency::is_emergency_number(&dial, &[])),
+                _ => false,
+            },
+            LocalDaemonRequest::RespondToInteraction(respond) => {
+                respond.interaction_id.starts_with("call-ring-")
+                    && matches!(
+                        respond.choice_id.as_str(),
+                        "answer" | "decline" | "agent_answers"
+                    )
+                    && respond
+                        .custom_reply
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+            }
+            _ => false,
+        };
         if allowed_while_locked {
             return Ok(());
         }
@@ -229,20 +273,30 @@ impl CommandRouter {
                 &self.config_projection.snapshot(),
                 &request,
             )?;
-            if command.caller.connection_class
-                != Some(crate::local::KernelConnectionClass::ExternalAgent)
+            // Row 1162: an owner's agent follows other Rooms' agents from its shell as an external
+            // agent does (subscribe, then wait), under its run's reach identity.
+            let origin = if let Some(reach) = command
+                .reach_caller_id()
+                .and_then(|id| self.runtime_state.reach_for_id(&id))
             {
+                reach.origin()
+            } else if command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent)
+            {
+                let grant = self
+                    .runtime_state
+                    .access_grant_summary(&command.caller.caller_id)
+                    .ok_or_else(|| {
+                        crate::runtime::kernel_access::error("grant revoked or expired")
+                    })?;
+                crate::runtime::kernel_gateway::Origin {
+                    grant_id: grant.grant_id.clone(),
+                    harness: crate::runtime::kernel_gateway::harness_name(&grant),
+                }
+            } else {
                 return Err(crate::runtime::kernel_access::error(
-                    "outside event subscriptions require a local external access grant",
+                    "outside event subscriptions need a local external access grant or an agent of the kernel's owner",
                 ));
-            }
-            let grant = self
-                .runtime_state
-                .access_grant_summary(&command.caller.caller_id)
-                .ok_or_else(|| crate::runtime::kernel_access::error("grant revoked or expired"))?;
-            let origin = crate::runtime::kernel_gateway::Origin {
-                grant_id: grant.grant_id.clone(),
-                harness: crate::runtime::kernel_gateway::harness_name(&grant),
             };
             return self
                 .kernel_gateway

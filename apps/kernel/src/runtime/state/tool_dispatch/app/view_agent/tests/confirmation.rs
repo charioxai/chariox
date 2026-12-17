@@ -1908,3 +1908,146 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         Err(AppRequestErrorCode::NotFound)
     ));
 }
+
+/// Row 1176 live finding: a view an assistant opened has no client renewing its 60 s lease, so
+/// it closed while the person's confirmation card waited and the Confirm met "unknown_view".
+/// While the call waits on the person, it keeps the view it is bound to leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waiting_on_the_persons_card_keeps_its_view_open() {
+    let mut rig = rig();
+    rig.grant().await;
+    let mut context = backend_context(&rig);
+    let views = rig.runtime.app_control().user_views();
+    let view = views
+        .open("alice", context.binding.clone(), "campaign")
+        .unwrap();
+    let started = tokio::time::Instant::now() - std::time::Duration::from_secs(50);
+    assert!(views.lease("alice", &view.view_id, started));
+    let lapses = views.lease_deadline(&view.view_id).unwrap();
+    context.user_view = Some(BoundUserView {
+        owner: "alice".into(),
+        view_id: view.view_id.clone(),
+        retained: Box::new((context.binding.clone(), view.clone())),
+    });
+    let input = json!({"amount": 1200});
+    let ask = rig.runtime.ask_person_to_confirm(
+        rig.run.id(),
+        &rig.agent,
+        &context,
+        frame_with_rows(),
+        &input,
+    );
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = pending_confirmation(&rig).await;
+        let mut renewed = false;
+        for _ in 0..80 {
+            renewed = views.lease_deadline(&view.view_id).unwrap()
+                > lapses + std::time::Duration::from_secs(30);
+            if renewed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(renewed, "the waiting call renewed the view's lease");
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "cancel", None)
+            .await
+            .unwrap();
+    });
+    assert_eq!(outcome.unwrap_err().code, "confirmation_declined");
+    assert!(views.get("alice", &view.view_id).is_some());
+}
+
+/// Row 1216: the agent's turn ended before the person answered. The card stays; a later Confirm
+/// runs exactly the confirmed input (here it reaches the App's backend, which this rig does not
+/// run), the Room says what happened and the agent's inbox gets the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1216_a_confirmation_outlives_its_turn_and_a_late_confirm_runs_the_action() {
+    let mut rig = rig_in_room_work();
+    let mut actions = declared();
+    actions.push(action("pay", UiActionEffect::PersonConfirmed));
+    let generation = rig.install_signed_v2_actions("1.0.0", &actions, false);
+    rig.grant().await;
+    let context = rig.context_at(generation, actions);
+    let input = json!({"amount": 1200});
+    let ask = rig.runtime.ask_person_to_confirm(
+        rig.run.id(),
+        &rig.agent,
+        &context,
+        frame_with_rows(),
+        &input,
+    );
+    // The provider gives up on the call, then the turn ends, before the person answers.
+    let card = tokio::select! {
+        _ = ask => panic!("the call waits for the person"),
+        card = pending_confirmation(&rig) => card,
+    };
+    rig.runtime
+        .end_agent_turn_for_tests(&rig.session, rig.agent.id(), false)
+        .await
+        .unwrap();
+    let session = rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rig.session)
+        .unwrap();
+    assert!(
+        session
+            .active_interactions()
+            .iter()
+            .any(|i| i.id() == card.id()),
+        "the person's card outlives the call and the turn"
+    );
+    // The full input stays inspectable with the surviving card, not with the dropped call.
+    let held = rig
+        .runtime
+        .app_control()
+        .confirmation_inputs()
+        .get(card.id())
+        .expect("the full confirmation input lives as long as its card");
+    assert_eq!(
+        held.bytes.as_str(),
+        serde_json::to_string_pretty(&input).unwrap()
+    );
+    rig.runtime
+        .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
+        .await
+        .unwrap();
+    let mut outcome = None;
+    for _ in 0..200 {
+        outcome = rig
+            .runtime
+            .durable_state_store()
+            .agent_inbox(&rig.session, rig.agent.id(), 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.payload["public_answer"]["action"] == "pay");
+        if outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let outcome = outcome.expect("the late Confirm's outcome reaches the agent's inbox");
+    assert!(
+        rig.runtime
+            .app_control()
+            .confirmation_inputs()
+            .get(card.id())
+            .is_none(),
+        "the input leaves with the closed card"
+    );
+    let answer = &outcome.payload["public_answer"];
+    assert_eq!(answer["status"], "refused", "{answer}");
+    let message = answer["message"].as_str().unwrap();
+    assert!(
+        message.contains("APP_UNAVAILABLE"),
+        "the confirmed run passed every check and reached the App's backend: {message}"
+    );
+    assert_eq!(outcome.payload["after_turn"], true, "it wakes the agent");
+    assert!(rig
+        .runtime
+        .session_notices_for_test(&rig.session)
+        .iter()
+        .any(|notice| notice.contains("The person confirmed pay")));
+}

@@ -8,6 +8,7 @@ fn payment_card_1002_shapes_are_pinned() {
     let metadata = crate::config::UserCredentialMetadataConfig {
         use_binding: Some(crate::config::VaultUseBinding {
             target: crate::config::VaultUseTarget::AnySite,
+            extra_targets: Vec::new(),
             value_kind: crate::config::VaultValueKind::PaymentCard,
         }),
         payment_card: Some(crate::config::PaymentCardSummary {

@@ -13,6 +13,8 @@ use crate::local::{
 };
 use crate::session::RuntimeInteraction;
 
+mod startup;
+
 struct Rig {
     harness: LocalRouterTestHarness,
     session_id: String,
@@ -26,10 +28,6 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         provider: "dev-stub".into(),
         model: "workflow-test-idle".into(),
         account_id: None,
-        voice_engine: crate::calls::CallVoiceEngineMode::Auto,
-        duplex_provider: None,
-        voice: None,
-        require_matching_agent_provider: true,
     }
 }
 
@@ -498,6 +496,7 @@ fn one_caller_line_allows_one_spoken_reply_and_only_quiet_allows_a_retry() {
     rig.until("the end of playback", || !conversation.is_agent_speaking());
     assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING, "Who is calling?"]);
     assert_eq!(early["spoken_chars"], 0);
+    assert!(early["not_said"].is_string(), "row 1297: the agent is told");
     assert_eq!(question["event"], "queued");
     assert_eq!(duplicate["event"], "waiting");
     assert_eq!(duplicate["spoken_chars"], 0);
@@ -672,6 +671,7 @@ fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
         let received = rig.finish(listen).unwrap();
         assert_eq!(received["heard"], text);
         assert_eq!(received["spoken_chars"], 0);
+        assert!(received["not_said"].is_string(), "row 1297: {received}");
     }
     assert_eq!(rig.spoken(), [DISCLOSURE_INCOMING]);
     let end = rig.tool(
@@ -1466,7 +1466,6 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some("work".into()),
-                ..stub_choice()
             },
             "This phone has no claude account work. Choose one of its accounts in Phone settings.",
         ),
@@ -1746,4 +1745,232 @@ fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_person
         })
     });
     assert_eq!(rig.open_calls()[0].call_id, ringing.call_id);
+}
+
+#[test]
+fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_and_redacts_response(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-locked-direct-answer");
+    let ringing = rig.ring("+15550199");
+
+    let phone_thumbprint = "phone-locked-call-agent-1156";
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let mut phone_screen = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_screen.public_key_thumbprint = Some(phone_thumbprint.into());
+
+    // Configure PIN and lock the device's own screen.
+    for cmd in [
+        crate::local::LockCommand::SetPin {
+            current_pin: None,
+            new_pin: crate::local::DevicePin::new("2580"),
+        },
+        crate::local::LockCommand::Lock,
+    ] {
+        rig.harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(cmd),
+                }),
+                phone_screen.clone(),
+            )
+            .expect("lock device");
+    }
+
+    // Confirm the lock is actively enforced for this phone screen caller.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock },
+    } = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Status),
+            }),
+            phone_screen.clone(),
+        )
+        .expect("lock status")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(lock.locked && lock.enforced_for_client);
+
+    // Custom instruction on direct Call.Answer(Agent) remains refused while locked.
+    let custom_err = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::Answer {
+                    call_id: ringing.call_id.clone(),
+                    handler: CallHandlerChoice::Agent {
+                        instruction: "Secret custom prompt".into(),
+                    },
+                },
+            }),
+            phone_screen.clone(),
+        )
+        .expect_err("custom instruction must be refused while locked");
+    match custom_err {
+        crate::error::DaemonError::MachineRequest { code, .. } => {
+            assert_eq!(code, "device_locked");
+        }
+        other => panic!("expected device_locked MachineRequest, got {other:?}"),
+    }
+
+    // Empty instruction succeeds through the router using the default incoming-call instruction,
+    // and the locked response redacts the agent instruction/audit and transcript lines.
+    let LocalDaemonResponse::Call { result: answered } = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::Answer {
+                    call_id: ringing.call_id.clone(),
+                    handler: CallHandlerChoice::Agent {
+                        instruction: String::new(),
+                    },
+                },
+            }),
+            phone_screen.clone(),
+        )
+        .expect("empty-instruction Call.Answer(Agent) must succeed over lock")
+    else {
+        panic!("expected LocalDaemonResponse::Call");
+    };
+    let CallResult::Call { call, lines, .. } = answered else {
+        panic!("expected CallResult::Call, got {answered:?}");
+    };
+    assert_eq!(call.call_id, ringing.call_id);
+    assert_eq!(call.state, CallState::Active);
+    assert!(lines.is_empty());
+    match &call.handler {
+        CallHandler::Agent { instruction, .. } => assert!(
+            instruction.is_empty(),
+            "locked Call.Answer response must redact agent instruction"
+        ),
+        other => panic!("expected CallHandler::Agent, got {other:?}"),
+    }
+
+    // Unlocking restores the real default screening instruction on Call.Status.
+    rig.harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock {
+                    pin: crate::local::DevicePin::new("2580"),
+                }),
+            }),
+            phone_screen,
+        )
+        .expect("unlock device");
+    let unlocked = rig.open_calls();
+    assert_eq!(unlocked.len(), 1);
+    match &unlocked[0].handler {
+        CallHandler::Agent { instruction, .. } => assert!(
+            !instruction.trim().is_empty(),
+            "unlocked call must carry the default incoming-call screening instruction"
+        ),
+        other => panic!("expected CallHandler::Agent after unlock, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("phone-voice-vault");
+    let vault = dir.path().join("vault.json");
+    let mut config = phone_config();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    config.user_config.credential_vault.unlock_policy =
+        crate::config::CredentialVaultUnlockPolicy::Always;
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = harness.with_app(|app| app.provider_account_profile_registry());
+    let profile = registry
+        .create_managed(owner, "claude", "Phone test")
+        .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        &format!("test-{}", rand::random::<u64>()),
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    crate::provider::store_provider_account_credential(
+        &config,
+        owner,
+        "claude",
+        &profile.profile_id,
+        "test-only",
+        false,
+    )
+    .unwrap();
+    crate::test_support::authenticate_provider_account(
+        &registry,
+        owner,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(crate::calls::CallAgentChoice {
+                provider: "claude".into(),
+                model: "claude-fable-5".into(),
+                account_id: Some(profile.profile_id),
+            }),
+        }))
+        .unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+
+    let state = harness.runtime_state();
+    let bound = state.calls().call_agent_ref().unwrap();
+    let warm = harness.spawn_test_task(async move { state.warm_call_agent(None).await });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let interaction_id = loop {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+            .unwrap()
+        else {
+            panic!("expected the owner's inbox");
+        };
+        if let Some(request) = cards.iter().find(|card| {
+            card.session_id == bound.session_id
+                && matches!(&card.body, PersonInboxCardBody::NeedsYou { interaction }
+                    if interaction.card_type() == "vault_unlock" && interaction.choice("unlock_kernel").is_some())
+        }) {
+            break request.card_id.clone();
+        }
+        assert!(
+            !warm.is_finished() && Instant::now() < deadline,
+            "locked Voice startup offered no Vault unlock"
+        );
+        harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    };
+    let status = harness.runtime_state().call_agent_status().unwrap();
+    assert!(
+        matches!(status.state, crate::local::CallAgentState::Unavailable { reason }
+        if reason.contains("Unlock") && reason.contains("Vault"))
+    );
+    harness
+        .dispatch(LocalDaemonRequest::RespondToInteraction(
+            RespondToInteractionRequest {
+                session_id: bound.session_id,
+                interaction_id,
+                choice_id: "cancel".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            },
+        ))
+        .unwrap();
+    assert!(harness.block_on_test_task(warm).unwrap().is_err());
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault)
+            .unwrap()
+            .unlocked
+    );
 }

@@ -59,9 +59,6 @@ pub(super) fn apply_antigravity_message(
 
     // 3. Notification (`session/update`).
     if message.get("method").and_then(Value::as_str) == Some("session/update") {
-        if state.active_prompt_request_id.is_some() {
-            state.turn_watchdog.record_runtime_message(Instant::now());
-        }
         if let Some(params) = message.get("params") {
             apply_session_update(run.id(), state, params, batch);
         }
@@ -92,12 +89,20 @@ fn apply_session_update(
     let Some(update) = params.get("update") else {
         return;
     };
-    // Any ACP session/update notification shows the provider process is actively communicating.
-    batch.provider_activity = true;
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
         .unwrap_or_default();
+
+    // Only turn-progress notifications reset the stall watchdog or count as provider activity;
+    // session metadata notifications (`config_option_update`, `available_commands_update`,
+    // `session_info_update`) can arrive periodically while a turn is otherwise silent.
+    if is_turn_progress_session_update(kind) {
+        batch.provider_activity = true;
+        if state.active_prompt_request_id.is_some() {
+            state.turn_watchdog.record_runtime_message(Instant::now());
+        }
+    }
 
     let turn_key = state
         .active_prompt_request_id
@@ -119,8 +124,22 @@ fn apply_session_update(
         "agent_message_chunk" => {
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
+                    reconcile_superseded_active_tools(state, batch);
+                    if !state.turn_emitted_assistant_output {
+                        if let Some(provider_error) = extract_antigravity_warning_error(&text) {
+                            batch.explicit_provider_error = true;
+                            if let Some(existing) = batch.terminal_failure.take() {
+                                batch.terminal_failure =
+                                    Some(format!("{provider_error}; {existing}"));
+                            } else {
+                                batch.terminal_failure = Some(provider_error);
+                            }
+                            return;
+                        }
+                    }
                     if !text.trim().is_empty() {
                         state.turn_emitted_assistant_output = true;
+                        state.turn_error_banner = agy_error_banner(&text);
                     }
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
@@ -133,6 +152,8 @@ fn apply_session_update(
         "agent_thought_chunk" => {
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
+                    state.turn_error_banner = None;
+                    reconcile_superseded_active_tools(state, batch);
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderReasoning,
                         merge_key: Some(format!(
@@ -144,6 +165,7 @@ fn apply_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
+            state.turn_error_banner = None;
             track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
         }
@@ -196,12 +218,16 @@ fn apply_prompt_response(
     previous_retry: Option<ActiveAntigravityPromptRetry>,
     batch: &mut ProviderPromptSignalBatch,
 ) {
-    let has_error = message.get("error").is_some();
     let stop_reason = message
         .get("result")
         .and_then(|result| result.get("stopReason"))
         .and_then(Value::as_str);
     let provider_cancelled = stop_reason == Some("cancelled");
+    let error_banner = state
+        .turn_error_banner
+        .take()
+        .filter(|_| !provider_cancelled && !was_cancelling);
+    let has_error = message.get("error").is_some() || error_banner.is_some();
 
     if has_error || provider_cancelled || was_cancelling {
         state.pending_hidden_base = None;
@@ -309,11 +335,17 @@ fn apply_prompt_response(
             }
             _ => error_message.to_string(),
         };
+        batch.explicit_provider_error = true;
         if let Some(existing) = batch.terminal_failure.take() {
             batch.terminal_failure = Some(format!("{formatted}; {existing}"));
         } else {
             batch.terminal_failure = Some(formatted);
         }
+    } else if let Some(banner) = error_banner {
+        batch.terminal_failure = Some(match batch.terminal_failure.take() {
+            Some(existing) => format!("{banner}; {existing}"),
+            None => banner,
+        });
     } else if let Some(result) = message.get("result") {
         if let Some(usage_value) = result.get("usage") {
             record_prompt_usage(run, state, usage_value, batch);
@@ -340,6 +372,45 @@ fn apply_prompt_response(
         completed_at_ms: unix_epoch_ms(),
     });
     batch.prompt_completed = true;
+}
+
+/// Recognizes `agy acp` API failure notices emitted inside `agent_message_chunk`
+/// (e.g. `\n⚠ NOT_FOUND (code 404): Requested entity was not found`) before normal
+/// assistant text so they are classified by `TurnOutcome` instead of shown raw.
+fn extract_antigravity_warning_error(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('⚠')?.trim_start();
+    if is_antigravity_api_status_error(rest) {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_antigravity_api_status_error(text: &str) -> bool {
+    let mut parts = text.splitn(2, ' ');
+    let code = parts.next().unwrap_or_default().trim_end_matches(':');
+    let after = parts.next().unwrap_or_default().trim_start();
+    let is_status_token = !code.is_empty()
+        && code.len() <= 32
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+        && matches!(
+            code,
+            "NOT_FOUND"
+                | "UNAUTHENTICATED"
+                | "PERMISSION_DENIED"
+                | "RESOURCE_EXHAUSTED"
+                | "INVALID_ARGUMENT"
+                | "FAILED_PRECONDITION"
+                | "UNAVAILABLE"
+                | "DEADLINE_EXCEEDED"
+                | "INTERNAL"
+                | "ABORTED"
+                | "UNKNOWN"
+        );
+    is_status_token && (after.starts_with("(code ") || after.contains("code "))
 }
 
 pub(super) fn report_undelivered_steers(
@@ -828,6 +899,74 @@ fn is_terminal_tool_status(status: &str) -> bool {
     )
 }
 
+fn is_turn_progress_session_update(kind: &str) -> bool {
+    matches!(
+        kind,
+        "agent_message_chunk"
+            | "agent_thought_chunk"
+            | "tool_call"
+            | "tool_call_update"
+            | "usage_update"
+    )
+}
+
+fn is_background_capable_tool(name: &str) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    matches!(
+        lower_name.as_str(),
+        "run_command" | "invoke_subagent" | "run_workflow" | "schedule" | "swarm"
+    ) || lower_name.ends_with(":run_command")
+        || lower_name.ends_with(":invoke_subagent")
+        || lower_name.ends_with(":run_workflow")
+        || lower_name.ends_with(":schedule")
+        || lower_name.ends_with(":swarm")
+}
+
+/// When `agy acp` backgrounds a `run_command` after `WaitMsBeforeAsync`, it keeps that tool call
+/// in `status: "in_progress"` without emitting a `completed` `tool_call_update` when control
+/// returns to the model. Subsequent model generation (`agent_thought_chunk` /
+/// `agent_message_chunk`) proves every earlier still-open tool call has already returned to the
+/// model, so clear it from `active_tool_ids` and close its active-tool row so neither the adapter
+/// watchdog nor the kernel provider-stall detector is permanently suppressed.
+fn reconcile_superseded_active_tools(
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    if state.active_tool_ids.is_empty() {
+        return;
+    }
+    let now_ms = unix_epoch_ms();
+    let superseded_ids: Vec<String> = std::mem::take(&mut state.active_tool_ids)
+        .into_iter()
+        .collect();
+    for tool_call_id in superseded_ids {
+        let Some(meta) = state.tool_calls.get_mut(&tool_call_id) else {
+            continue;
+        };
+        meta.superseded = true;
+        let mut payload = json!({
+            "id": tool_call_id,
+            "tool": meta.name,
+            "status": "completed",
+            "title": meta.title,
+            "input": meta.input,
+            "output": Value::Null,
+            "started_at_ms": meta.started_at_ms,
+            "finished_at_ms": now_ms,
+        });
+        if is_background_capable_tool(&meta.name) {
+            payload["background"] = Value::Bool(true);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            batch.chunks.push(ProviderPromptChunk {
+                kind: TerminalOutputKind::ProviderTool,
+                merge_key: Some(format!("antigravity-tool:{tool_call_id}")),
+                bytes,
+            });
+        }
+    }
+}
+
 fn track_active_tool(state: &mut AntigravityRuntimeState, kind: &str, update: &Value) {
     let Some(tool_call_id) = update
         .get("toolCallId")
@@ -842,13 +981,21 @@ fn track_active_tool(state: &mut AntigravityRuntimeState, kind: &str, update: &V
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let superseded = state
+        .tool_calls
+        .get(tool_call_id)
+        .is_some_and(|meta| meta.superseded);
     match (kind, status) {
         (_, Some(status)) if is_terminal_tool_status(status) => {
             state.active_tool_ids.remove(tool_call_id);
         }
+        // A tool already superseded by later model generation (backgrounded command) must not
+        // re-enter `active_tool_ids` on trailing non-terminal `tool_call_update` frames.
+        (_, Some(_)) if superseded => {}
         (_, Some(_)) => {
             state.active_tool_ids.insert(tool_call_id.to_string());
         }
+        ("tool_call", None) if superseded => {}
         ("tool_call", None) => {
             state.active_tool_ids.insert(tool_call_id.to_string());
         }
@@ -895,6 +1042,7 @@ fn emit_tool_update(
             input: explicit_input.clone().unwrap_or(Value::Null),
             started_at_ms: now_ms,
             background: false,
+            superseded: false,
         });
     if let Some(name) = explicit_name {
         // Keep a specific tool name over a generic ACP kind when tool_call_update omits `name`,
@@ -916,10 +1064,18 @@ fn emit_tool_update(
     let title = meta.title.clone();
     let input = meta.input.clone();
     let started_at_ms = meta.started_at_ms;
-    let status = update
+    let superseded = meta.superseded;
+    let raw_status = update
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("in_progress");
+    // Do not re-open `ActivePromptState.active_tools` if ACP emits a trailing non-terminal
+    // update for a backgrounded tool already superseded by later model generation.
+    let status = if superseded && !is_terminal_tool_status(raw_status) {
+        "completed"
+    } else {
+        raw_status
+    };
     let output = update
         .get("rawOutput")
         .or_else(|| update.get("content"))
@@ -931,8 +1087,9 @@ fn emit_tool_update(
         normalized_status.as_str(),
         "completed" | "complete" | "succeeded" | "success"
     );
-    let background = meta.background
-        || (succeeded && antigravity_launches_background_work(&name, &input, &output));
+    let background = !superseded
+        && (meta.background
+            || (succeeded && antigravity_launches_background_work(&name, &input, &output)));
     if background {
         meta.background = true;
     }
@@ -946,6 +1103,12 @@ fn emit_tool_update(
         "output": output,
         "started_at_ms": started_at_ms,
     });
+    if superseded && !is_terminal_tool_status(raw_status) {
+        payload["finished_at_ms"] = json!(now_ms);
+        if is_background_capable_tool(&name) {
+            payload["background"] = Value::Bool(true);
+        }
+    }
     if background {
         payload["background"] = Value::Bool(true);
         // Antigravity ACP never sends a subsequent tool_call_update with `finished_at_ms` when
@@ -1030,6 +1193,20 @@ fn output_indicates_background(output: &Value) -> bool {
     text.contains("running as a background task")
         || text.contains("running in the background")
         || text.contains("background task with task id")
+}
+
+/// The message of `agy acp`'s error banner, which it writes as one `"\n⚠ {message}\n"` chunk.
+/// Only a whole chunk of that shape counts, and only while it is the turn's last output, so
+/// prose that quotes a banner still completes its turn.
+fn agy_error_banner(text: &str) -> Option<String> {
+    let message = text
+        .strip_prefix('\n')?
+        .strip_suffix('\n')?
+        .strip_prefix("⚠ ")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!message.is_empty()).then_some(message)
 }
 
 fn extract_content_text(content: Option<&Value>) -> Option<String> {
@@ -1625,5 +1802,21 @@ mod tests {
             .typed_answer
             .expect("a typed answer that names no option must travel on to the agent");
         assert!(typed.contains("abort everything") && typed.contains("Pick deployment target"));
+    }
+
+    #[test]
+    fn row1150_antigravity_warning_api_error_chunk_becomes_terminal_failure_not_raw_output() {
+        assert_eq!(
+            extract_antigravity_warning_error(
+                "\n⚠ NOT_FOUND (code 404): Requested entity was not found\n"
+            )
+            .as_deref(),
+            Some("NOT_FOUND (code 404): Requested entity was not found")
+        );
+        assert_eq!(
+            extract_antigravity_warning_error("⚠ Remember to run tests before pushing"),
+            None,
+            "plain assistant warnings must stay normal assistant output"
+        );
     }
 }

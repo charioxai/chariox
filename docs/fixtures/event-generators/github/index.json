@@ -113,5 +113,10 @@
     "fixture": "push-tag.json",
     "github_event": "push",
     "event_type": "push"
+  },
+  {
+    "fixture": "status-success.json",
+    "github_event": "status",
+    "event_type": "status"
   }
 ]

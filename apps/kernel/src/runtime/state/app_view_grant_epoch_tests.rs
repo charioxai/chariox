@@ -650,3 +650,69 @@ async fn execute_app_view_request_rejects_empty_session_inspect_for_non_terminal
 
 #[path = "app_host_concurrency_tests.rs"]
 mod host_concurrency_tests;
+
+/// Row 1176: an assistant holds no App grant; it calls in the person's view with the person's App
+/// permissions (past the agent gates). The same agent without a grant and outside an assistant's
+/// Room is refused, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_assistant_calls_the_persons_app_view_without_an_app_grant() {
+    let ViewFixture {
+        state,
+        agent,
+        binding,
+        view,
+        observations: _,
+        _cleanup,
+    } = prepare(Mode::ToolEcho);
+    let agent = state
+        .owned
+        .agent_store
+        .revoke_extension(
+            agent.id(),
+            crate::extension::ExtensionKind::App,
+            "installed",
+        )
+        .unwrap();
+    state
+        .app_control()
+        .lifecycle()
+        .start_active_blocking("alice", "installed", tokio::runtime::Handle::current())
+        .unwrap();
+    wait_worker(&state).await;
+    let call = |caller: crate::agent::AgentInstance| {
+        let (state, binding, view) = (state.clone(), binding.clone(), view.clone());
+        async move {
+            let mut tracked = state.app_control().views().track_call(&view, &view, None);
+            let method = tool_method(&state);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                state.invoke_user_app_view_call(
+                    "alice",
+                    &view,
+                    &binding,
+                    &method,
+                    serde_json::json!({"text":"assistant"}),
+                    &mut tracked,
+                    ViewCaller::Agent(&caller),
+                ),
+            )
+            .await
+        }
+    };
+    let ordinary = call(agent.clone()).await;
+    assert!(
+        matches!(ordinary, Ok(Err(ref error)) if error.code == "AGENT_APP_NOT_GRANTED"),
+        "{ordinary:?}"
+    );
+    {
+        let mut sessions = state.owned.session_store.write();
+        let mut room = sessions.get_session(agent.session_id()).unwrap();
+        room.set_assistant(Some(crate::session::SessionAssistant::new(
+            "Assistant".into(),
+        )));
+        sessions.restore_session(room);
+    }
+    let assistant = call(agent.clone()).await;
+    cleanup_worker(&state).await;
+    assert!(matches!(assistant, Ok(Ok(_))), "{assistant:?}");
+}

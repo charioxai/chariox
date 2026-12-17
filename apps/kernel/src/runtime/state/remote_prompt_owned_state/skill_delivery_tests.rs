@@ -95,6 +95,7 @@ async fn fixture_with_dispatch(
         remote_roots: Default::default(),
         native_tool_loads: Default::default(),
         compaction_revision: None,
+        held_skill_digests: Default::default(),
     };
     runtime
         .owned
@@ -2038,6 +2039,7 @@ async fn claude_hook_delivery_receipt_records_the_local_run_load_once() {
         remote_roots: Default::default(),
         native_tool_loads: Default::default(),
         compaction_revision: None,
+        held_skill_digests: Default::default(),
     };
     runtime
         .owned
@@ -2155,6 +2157,7 @@ async fn a_streamed_claude_compaction_re_attaches_the_held_load() {
         remote_roots: Default::default(),
         native_tool_loads: Default::default(),
         compaction_revision: None,
+        held_skill_digests: Default::default(),
     };
     runtime
         .owned
@@ -2298,6 +2301,7 @@ async fn load_by_name_settles_loaded_on_the_canonical_skill_id() {
         remote_roots: Default::default(),
         native_tool_loads: Default::default(),
         compaction_revision: None,
+        held_skill_digests: Default::default(),
     };
     runtime
         .owned
@@ -2838,4 +2842,273 @@ async fn leased_home_skill_receipt_uses_the_live_native_run_during_dispatch() {
     assert!(acknowledge(&runtime, &stale, acknowledgement)
         .await
         .is_err());
+}
+
+// Row 1109: a long-running agent with large context calling load_skill on a later turn
+// for a skill already loaded earlier in the same uncompacted run gets an already_loaded
+// response instead of failing with "leaves no room", while a genuinely new skill uses
+// conservative token units rather than comparing raw bytes to tokens.
+#[tokio::test]
+async fn row1109_long_running_agent_load_skill_answers_already_loaded_and_uses_token_units() {
+    use crate::skill::service::SkillCatalogService;
+    crate::test_support::isolated_env_test!();
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
+    #[cfg(unix)]
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let worktree = crate::test_support::TestWorktree::new("row1109-large-context");
+    let (runtime, session_id, agent_id, attachment, run) =
+        super::tests::local_claude_fixture(&worktree).await;
+    let config = runtime.owned.config_projection.snapshot();
+    let storage = SkillCatalogStorage::new(
+        config.user_config_path.parent().unwrap(),
+        runtime.owned.durable_state_store.clone(),
+    )
+    .unwrap();
+    let service = SkillCatalogService::new(storage.clone());
+    let fresh_body = "y".repeat(9_000);
+    let mutation = SkillCatalogMutation {
+        scope: SkillScope::Chariox,
+        expected_revision: 0,
+        actions: vec![
+            SkillCatalogAction::Install {
+                source: SkillInstallSource::Content {
+                    skill_md: format!(
+                        "---\nname: orchestrator\ndescription: Orchestrate agents\n---\n{}\n",
+                        "x".repeat(12_000)
+                    ),
+                },
+                collision: SkillCollisionAction::Reject,
+                package_id: None,
+            },
+            SkillCatalogAction::Install {
+                source: SkillInstallSource::Content {
+                    skill_md: format!(
+                        "---\nname: fresh-skill\ndescription: New skill\n---\n{fresh_body}\n"
+                    ),
+                },
+                collision: SkillCollisionAction::Reject,
+                package_id: None,
+            },
+        ],
+    };
+    let prepared = service.prepare(&mutation).unwrap();
+    let catalog = service.publish_authorized(&mutation, &prepared).unwrap();
+    let orchestrator = catalog.catalogs[0]
+        .skills
+        .iter()
+        .find(|s| s.name == "orchestrator")
+        .unwrap()
+        .clone();
+    let fresh_skill = catalog.catalogs[0]
+        .skills
+        .iter()
+        .find(|s| s.name == "fresh-skill")
+        .unwrap()
+        .clone();
+
+    let project_id = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .project_id()
+        .to_string();
+
+    // Simulate Turn 1 having already delivered `orchestrator` on this live run
+    // (same `record_load_at_revision(..., Some(&current.project_id), ...)` used by delivery receipts).
+    storage
+        .record_load_at_revision(
+            &SkillLoadRecord {
+                skill_id: orchestrator.id.clone(),
+                digest: orchestrator.digest.clone(),
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                run_id: run.id().into(),
+                prompt_id: "turn-1".into(),
+                reason: SkillLoadReason::Model,
+                context_generation: format!("{}:turn-1:initial", run.id()),
+                delivered_at_ms: 1,
+            },
+            Some(&project_id),
+            catalog.revision,
+        )
+        .unwrap();
+
+    // Simulate a long-running agent whose context is now almost full (200K window, 195K used -> 5K tokens left).
+    runtime
+        .owned
+        .provider_store
+        .apply_structured_output_metadata(
+            run.id(),
+            &crate::provider::ProviderPromptSignalBatch {
+                resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+                    context_window: Some(200_000),
+                    context_tokens: Some(195_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let run = runtime.owned.provider_store.get_run(run.id()).unwrap();
+
+    // Submit Turn 50 through the real local skill-dispatch path so held_skill_digests is populated.
+    let submission = runtime
+        .owned
+        .submit_local_prepared_prompt(&crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: crate::session::PromptQueueItem::new(
+                "turn-50",
+                &attachment,
+                &agent_id,
+                "continue orchestration",
+                crate::session::PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .unwrap()
+        .unwrap();
+    let prompt = match submission.outcome {
+        crate::session::PromptSubmissionOutcome::Started { prompt } => prompt,
+        other => panic!("unexpected prompt: {other:?}"),
+    };
+    let envelope = crate::prompt_assembly::PromptEnvelope::new(
+        "continue orchestration",
+        "",
+        vec![],
+        Default::default(),
+    );
+    super::super::skills_dispatch::bridge(&runtime)
+        .prepare(
+            &run,
+            &session_id,
+            &agent_id,
+            prompt.id(),
+            prompt.id(),
+            &envelope,
+        )
+        .unwrap();
+
+    // 1. Even if remaining context drops to 0, re-loading `orchestrator` answers already_loaded
+    // instead of failing with "this agent's context leaves no room for its selected skills".
+    runtime
+        .owned
+        .provider_store
+        .apply_structured_output_metadata(
+            run.id(),
+            &crate::provider::ProviderPromptSignalBatch {
+                resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+                    context_window: Some(200_000),
+                    context_tokens: Some(200_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let full_run = runtime.owned.provider_store.get_run(run.id()).unwrap();
+    let repeat_by_name = runtime
+        .dispatch_capability_runtime_tool_call(
+            &full_run,
+            crate::transport::runtime_tools::LOAD_SKILL_TOOL,
+            serde_json::json!({"origin_prompt_id": prompt.id(), "skill_id": "orchestrator"}),
+        )
+        .await
+        .expect("already-loaded skill must not fail when context is full");
+    assert!(repeat_by_name.ok, "{:?}", repeat_by_name.payload);
+    assert_eq!(repeat_by_name.payload["already_loaded"], true);
+    assert!(
+        repeat_by_name.payload["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already supplied"),
+        "{:?}",
+        repeat_by_name.payload
+    );
+    let repeat_by_id = runtime
+        .dispatch_capability_runtime_tool_call(
+            &full_run,
+            crate::transport::runtime_tools::LOAD_SKILL_TOOL,
+            serde_json::json!({"origin_prompt_id": prompt.id(), "skill_id": orchestrator.id}),
+        )
+        .await
+        .expect("already-loaded skill by ID must not fail when context is full");
+    assert!(repeat_by_id.ok, "{:?}", repeat_by_id.payload);
+    assert_eq!(repeat_by_id.payload["already_loaded"], true);
+
+    // 2. A genuinely new 9 KB skill (~3,200 tokens) is rejected when 0 tokens remain (with compaction guidance),
+    // and succeeds when 5,000 tokens remain (even though raw JSON bytes ~9,600 > 5,000).
+    let no_room = runtime
+        .dispatch_capability_runtime_tool_call(
+            &full_run,
+            crate::transport::runtime_tools::LOAD_SKILL_TOOL,
+            serde_json::json!({"origin_prompt_id": prompt.id(), "skill_id": fresh_skill.id}),
+        )
+        .await
+        .expect_err("a new skill must still be rejected when 0 tokens remain");
+    assert!(
+        no_room.to_string().contains("leaves no room") && no_room.to_string().contains("compact"),
+        "{no_room}"
+    );
+    runtime
+        .owned
+        .provider_store
+        .apply_structured_output_metadata(
+            run.id(),
+            &crate::provider::ProviderPromptSignalBatch {
+                resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+                    context_window: Some(200_000),
+                    context_tokens: Some(195_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let room_run = runtime.owned.provider_store.get_run(run.id()).unwrap();
+    let loaded_fresh = runtime
+        .dispatch_capability_runtime_tool_call(
+            &room_run,
+            crate::transport::runtime_tools::LOAD_SKILL_TOOL,
+            serde_json::json!({"origin_prompt_id": prompt.id(), "skill_id": fresh_skill.id}),
+        )
+        .await
+        .expect("9 KB skill (~3.2K tokens) fits in 5,000 remaining tokens");
+    assert!(loaded_fresh.ok, "{:?}", loaded_fresh.payload);
+    assert_eq!(loaded_fresh.payload["kind"], "loaded");
+
+    // 3. After a compaction boundary on this run, held_skill_digests is empty on the next turn.
+    runtime
+        .owned
+        .operational_history_store
+        .record_agent_compaction_boundary(
+            &session_id,
+            &agent_id,
+            room_run.provider(),
+            room_run.model(),
+            room_run.account_profile(),
+            super::super::context_handoff::native_session_id(&room_run),
+        )
+        .unwrap();
+    let held_after_compaction = service
+        .held_skill_digests(
+            &catalog,
+            Some(
+                runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .project_id(),
+            ),
+            &agent_id,
+            &session_id,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert!(held_after_compaction.is_empty());
 }

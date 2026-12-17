@@ -20,7 +20,7 @@ CLI=$HOME/.local/bin/chariox
 # The kernel opens its App workers only beside itself and trusts them only when they are not writable by their owner.
 WORKER=$HOME/.local/bin/chariox-app-wasm-worker
 CODEC_DIR=$HOME/.local/lib/chariox/display-codecs
-CODEC_FILES=(libavcodec.so.61 libavutil.so.59 COPYING.LGPLv2.1 FFMPEG-NOTICE.txt)
+CODEC_FILES=(libavcodec.so.61 libavutil.so.59 libva.so.2 libva-drm.so.2 libdrm.so.2 COPYING.LGPLv2.1 COPYING.VAAPI-MIT FFMPEG-NOTICE.txt)
 NODE_WORKER=$HOME/.local/bin/chariox-app-node-worker
 START=$HOME/.local/lib/chariox/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
@@ -362,7 +362,7 @@ case "$command" in
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
     fi
-    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE" "$CODEC_DIR/libavcodec.so.61" "$CODEC_DIR/libavutil.so.59" "$CODEC_DIR/COPYING.LGPLv2.1" "$CODEC_DIR/FFMPEG-NOTICE.txt"; do
+    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE" "${CODEC_FILES[@]/#/$CODEC_DIR/}"; do
       if [[ -e "$path" || -L "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     systemctl --user daemon-reload

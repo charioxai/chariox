@@ -265,7 +265,7 @@ run sources chariox events sources || exit 3
 run follow chariox events subscribe --source "Agent needs your action" || exit 4
 touch ready
 run wait-1 chariox events wait --timeout 280 || exit 5
-node -e 'const e=JSON.parse(require("fs").readFileSync("wait-1.out","utf8")).events.find(x=>x.type==="notification");require("fs").writeFileSync("answer.json",JSON.stringify({RespondToInteraction:{session_id:e.session_id,interaction_id:e.refs.interaction_id,choice_id:"cancel"}}))'
+node -e 'const e=JSON.parse(require("fs").readFileSync("wait-1.out","utf8")).events.find(x=>x.type==="notification");require("fs").writeFileSync("answer.json",JSON.stringify({RespondToInteraction:{session_id:e.session_id,interaction_id:e.refs.interaction_id,choice_id:"dismiss"}}))'
 run answer bash -c 'chariox request < answer.json'
 touch done
 sleep 600
@@ -287,7 +287,7 @@ sleep 600
   assert.equal(file("answer.rc").trim(), "0", `the holder answered the decision: ${file("answer.err")}`)
   assert.equal(file("calls.log").split("\n").filter(l => / start wait-/.test(l)).length, 1, "one wait, no polling")
   await until(async () => !((await home.rpc({ GetSessionState: { session_id: home.sessionId } })).SessionState.session.active_interactions ?? []).some(x => x.id === event.refs.interaction_id), "the decision is closed", 30000)
-  results.ownerAction = { provider, model: agentDefaults.model, wake_after_prompt_ms: woke - sent, interaction_id: event.refs.interaction_id, work_id: event.refs.work_id, summary: event.summary, answer: "cancel", answered_rc: 0 }
+  results.ownerAction = { provider, model: agentDefaults.model, wake_after_prompt_ms: woke - sent, interaction_id: event.refs.interaction_id, work_id: event.refs.work_id, summary: event.summary, answer: "dismiss", answered_rc: 0 }
   for (const f of ["calls.log", "wait-1.out", "answer.rc", "answer.err", "follow.out"]) if (file(f) !== null) writeFileSync(join(evidence, `holder-owner-action-${f}`), file(f))
   note("owner-action", results.ownerAction)
 }

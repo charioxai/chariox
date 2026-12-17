@@ -218,7 +218,8 @@ impl KernelRuntimeState {
                 Some(KernelConnectionClass::Terminal),
             )
             .await?;
-        self.owned
+        let outcome = self
+            .owned
             .resolve_runtime_interaction_authorized(
                 &answer.session_id,
                 &answer.interaction_id,
@@ -241,7 +242,7 @@ impl KernelRuntimeState {
         Ok(LocalDaemonResponse::InteractionResponded {
             interaction_id: answer.interaction_id.clone(),
             choice_id: answer.choice_id.clone(),
-            outcome: crate::local::InteractionOutcome::Answered,
+            outcome,
         })
     }
 }
@@ -272,6 +273,7 @@ fn remote_requester_id(on_behalf_of: &OnBehalfOf) -> String {
 fn remote_requester_grant(on_behalf_of: &OnBehalfOf, owner: &str) -> KernelAccessGrant {
     KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: remote_requester_id(on_behalf_of),
         owner_user_id: owner.into(),
         holder_pid: 0,

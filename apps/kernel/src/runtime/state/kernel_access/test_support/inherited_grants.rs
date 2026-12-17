@@ -74,6 +74,7 @@ async fn a_peer_under_two_grant_holders_uses_the_nearest_holders_grant() {
                 covered: Vec::new(),
                 summary: KernelAccessGrant {
                     covered: Vec::new(),
+                    covered_jobs: Vec::new(),
                     grant_id: id.into(),
                     owner_user_id: "local".into(),
                     holder_pid: holder.pid,
@@ -86,6 +87,7 @@ async fn a_peer_under_two_grant_holders_uses_the_nearest_holders_grant() {
                 },
                 holder,
                 adopted: Vec::new(),
+                covered_jobs: Vec::new(),
                 clock: None,
             },
         );

@@ -1355,16 +1355,36 @@ pub struct DuplexCallRunSummary {
 /// What a call loop asks of the conversation it runs for: words to say that no caller turn produced (an agent's
 /// `speak`), and the loop's events (barge-in, turns).
 pub trait DuplexConversation: Send {
-    fn next_speech(&mut self) -> Option<String>;
+    /// Words to start now; `caller_speaking` is the voice detector's view, so words can wait for the caller's pause.
+    fn next_speech(&mut self, caller_speaking: bool) -> Option<String>;
     /// After each caller frame: what it led to, and whether the agent's voice is still playing.
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
+    /// A step of a reply's response time, as the loop reaches it (row 1334).
+    fn on_stage(&mut self, _stage: LoopStage) {}
+}
+
+/// The steps between the caller's words and the agent's reply on the line that the cascade loop sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStage {
+    /// One caller frame, and whether it carried speech.
+    CallerFrame { voiced: bool },
+    /// The voice detector ended the caller's turn.
+    Endpoint,
+    /// Speech recognition returned the caller's words.
+    Recognized,
+    /// The reply's first synthesized audio is ready.
+    SynthFirstAudio,
+    /// A frame of the reply went to the line.
+    AudioOut,
+    /// The reply finished playing.
+    ReplyFinished,
 }
 
 /// A loop whose replies come only from its responder.
 pub struct ResponderOnly;
 
 impl DuplexConversation for ResponderOnly {
-    fn next_speech(&mut self) -> Option<String> {
+    fn next_speech(&mut self, _caller_speaking: bool) -> Option<String> {
         None
     }
     fn on_event(&mut self, _event: &CallLoopEvent, _agent_speaking: bool) {}
@@ -1407,7 +1427,7 @@ pub async fn run_call_voice_duplex(
             let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
             // What is playing plays to its end (the disclosure first of all); a caller who talks over it stops it.
             if !session.is_agent_speaking() {
-                if let Some(speech) = conversation.next_speech() {
+                if let Some(speech) = conversation.next_speech(session.caller_speaking()) {
                     session.start_reply_playback(&speech).await?;
                 }
             }

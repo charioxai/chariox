@@ -85,3 +85,29 @@ async fn a_socket_directory_other_users_can_write_to_is_refused_and_not_changed(
     assert!(!directory.join("kernel.sock").exists());
     fs::remove_dir_all(&directory).unwrap();
 }
+
+#[tokio::test]
+async fn row390_second_bind_on_live_socket_names_path_reason_and_next_step() {
+    let root = std::env::temp_dir().join(format!("chx-ipc-r390-{:016x}", rand::random::<u64>()));
+    let path = root.join("private/kernel.sock");
+    let listener = LocalIpcListener::bind(path.clone()).unwrap();
+    let error = LocalIpcListener::bind(path.clone())
+        .err()
+        .expect("second kernel binding a live socket must be refused");
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains(&path.display().to_string()),
+        "error should name the colliding socket path: {message}"
+    );
+    assert!(
+        message.contains("already in use"),
+        "error should state why startup was refused: {message}"
+    );
+    assert!(
+        message.contains("CHARIOX_HOME") && message.contains("CHARIOX_DAEMON_SOCKET"),
+        "error should name how to start a separate kernel: {message}"
+    );
+    drop(listener);
+    fs::remove_dir_all(&root).unwrap();
+}

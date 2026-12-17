@@ -1,0 +1,85 @@
+{
+  "local": 1041,
+  "responses": [
+    {
+      "ControlPlane": {
+        "result": {
+          "kind": "machine",
+          "allocation_ref": "alloc-running",
+          "revision": 2,
+          "available_actions": [
+            "stop",
+            "release"
+          ],
+          "state": "ready",
+          "access_state": "available",
+          "access_reason": null,
+          "kernel_target": {
+            "kernel_id": "kernel-1",
+            "machine_id": "machine-1",
+            "relay_realm_id": "realm-1",
+            "key_thumbprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "billed_cost": {
+            "amount_micros": 120000,
+            "currency": "EUR",
+            "measurement": "provider",
+            "final": false
+          }
+        }
+      }
+    },
+    {
+      "ControlPlane": {
+        "result": {
+          "kind": "machine",
+          "allocation_ref": "alloc-released",
+          "revision": 4,
+          "available_actions": [],
+          "state": "deleted",
+          "access_state": "pending",
+          "access_reason": null,
+          "kernel_target": null,
+          "billed_cost": {
+            "amount_micros": 345000,
+            "currency": "EUR",
+            "measurement": "provider",
+            "final": true
+          }
+        }
+      }
+    },
+    {
+      "ControlPlane": {
+        "result": {
+          "kind": "machines",
+          "machines": [
+            {
+              "allocation_ref": "alloc-running",
+              "name": "Hetzner Nuremberg 1",
+              "state": "ready",
+              "revision": 2,
+              "since": "2026-12-14T00:00:00Z",
+              "kernel_id": "kernel-1",
+              "machine_id": "machine-1",
+              "available_actions": [
+                "stop",
+                "release"
+              ],
+              "class_id": "agent-small",
+              "region": "nbg1",
+              "created_at": "2026-12-13T23:00:00Z",
+              "billed_cost": {
+                "amount_micros": 120000,
+                "currency": "EUR",
+                "measurement": "estimated",
+                "final": false
+              }
+            }
+          ],
+          "saved_states": []
+        }
+      }
+    }
+  ]
+}

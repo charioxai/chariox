@@ -301,6 +301,9 @@ async fn start_terminal_provider_auth(
     let opencode_console_before = (provider == "opencode"
         && operation == crate::runtime::state::ProviderAuthProcessOperation::Login)
         .then(|| crate::local::provider_requests::opencode_console_key_fingerprints(&environment));
+    let cleanup_profile_on_duplicate = operation
+        == crate::runtime::state::ProviderAuthProcessOperation::Login
+        && profile_eligible_for_duplicate_cleanup(&profile);
     let record = crate::runtime::state::ProviderLoginProcessRecord {
         owner_user_id: owner_user_id.to_string(),
         kernel_id: runtime_state.provider_login_kernel_id(),
@@ -313,6 +316,7 @@ async fn start_terminal_provider_auth(
         backend: crate::runtime::state::ProviderLoginProcessBackend::Terminal,
         operation,
         login_method: method.clone(),
+        cleanup_profile_on_duplicate,
         opencode_console_before,
         opencode_companion_synced: false,
         setup_token: setup_login.clone(),
@@ -553,27 +557,59 @@ pub(crate) async fn execute_get_provider_login_status_request(
                     == crate::account_profile::ProviderAccountAuthState::Authenticated
             }
             Err(error) => {
-                status = append_provider_login_refresh_failure(
-                    runtime_state,
-                    owner_user_id,
-                    &request.login_id,
-                    crate::runtime::state::ProviderAuthProcessOperation::Login,
-                    &error,
-                )?;
-                let rejected = runtime_state
-                    .provider_account_profile_registry()
-                    .get(owner_user_id, "codex", &record.account_profile)
-                    .is_ok_and(|profile| {
-                        profile.auth_state
-                            == crate::account_profile::ProviderAccountAuthState::Error
-                    });
-                if rejected {
+                let is_duplicate = matches!(error, DaemonError::DuplicateProviderAccount { .. });
+                if is_duplicate {
+                    let cleanup_registry =
+                        runtime_state.provider_account_profile_registry().clone();
+                    let cleanup_owner = owner_user_id.to_string();
+                    let cleanup_profile = record.account_profile.clone();
+                    let remove_profile = record.cleanup_profile_on_duplicate;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cleanup_duplicate_login_profile(
+                            &cleanup_registry,
+                            &cleanup_owner,
+                            "codex",
+                            &cleanup_profile,
+                            remove_profile,
+                        );
+                    })
+                    .await;
+                    runtime_state.record_room_list_change();
+                    runtime_state.provider_login_process_store().set_message(
+                        owner_user_id,
+                        &request.login_id,
+                        &error.to_string(),
+                        now_ms,
+                    )?;
                     status = runtime_state.provider_login_process_store().set_state(
                         owner_user_id,
                         &request.login_id,
                         ProviderLoginProcessState::Failed,
                         now_ms,
                     )?;
+                } else {
+                    status = append_provider_login_refresh_failure(
+                        runtime_state,
+                        owner_user_id,
+                        &request.login_id,
+                        crate::runtime::state::ProviderAuthProcessOperation::Login,
+                        &error,
+                    )?;
+                    let rejected = runtime_state
+                        .provider_account_profile_registry()
+                        .get(owner_user_id, "codex", &record.account_profile)
+                        .is_ok_and(|profile| {
+                            profile.auth_state
+                                == crate::account_profile::ProviderAccountAuthState::Error
+                        });
+                    if rejected {
+                        status = runtime_state.provider_login_process_store().set_state(
+                            owner_user_id,
+                            &request.login_id,
+                            ProviderLoginProcessState::Failed,
+                            now_ms,
+                        )?;
+                    }
                 }
                 false
             }
@@ -703,13 +739,49 @@ pub(crate) async fn execute_get_provider_login_status_request(
         let opencode_console_before = record.opencode_console_before;
         let config = runtime_state.config_snapshot().await;
         let refresh_result = tokio::task::spawn_blocking(move || {
-            let refreshed =
-                crate::local::provider_requests::refresh_provider_account_profile_with_config(
-                    &registry, &owner, &provider, &profile, &config,
-                )?;
+            // Observe any already-authenticated Antigravity siblings missing their account ID
+            // BEFORE validating the newly logged-in profile, so existing non-default profiles
+            // always retain ownership and a duplicate login is rejected naming them.
+            if record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+                && provider == "antigravity"
+            {
+                if let Ok(siblings) =
+                    registry.antigravity_profiles_missing_account_id(&owner, &profile)
+                {
+                    for sibling_profile_id in siblings {
+                        let _ =
+                            crate::local::provider_requests::refresh_provider_account_profile_with_config(
+                                &registry,
+                                &owner,
+                                &provider,
+                                &sibling_profile_id,
+                                &config,
+                            );
+                    }
+                }
+            }
             let environment = registry
                 .resolve_environment(&owner, &provider, &profile)
                 .ok();
+            let sync_opencode_companion = !(provider == "opencode"
+                && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+                && matches!(login_method.as_deref(), Some("terminal") | None)
+                && opencode_console_before.is_some_and(|(before_go, before_zen)| {
+                    environment.as_ref().is_some_and(|env| {
+                        let (after_go, after_zen) =
+                            crate::local::provider_requests::opencode_console_key_fingerprints(env);
+                        after_go == before_go && after_zen == before_zen
+                    })
+                }));
+            let refreshed =
+                crate::local::provider_requests::refresh_provider_account_profile_after_login(
+                    &registry,
+                    &owner,
+                    &provider,
+                    &profile,
+                    &config,
+                    sync_opencode_companion,
+                )?;
             let login_authenticated = provider_login_profile_authenticated(
                 record.operation,
                 &provider,
@@ -752,19 +824,43 @@ pub(crate) async fn execute_get_provider_login_status_request(
         })
         .await
         .map_err(|error| provider_auth_task_error("refresh provider login", error))?;
-        let (authenticated, refresh_error) = match refresh_result {
-            Ok((_profile, login_authenticated)) => (login_authenticated, None),
+        let (authenticated, refresh_error, duplicate_rejection) = match refresh_result {
+            Ok((_profile, login_authenticated)) => (login_authenticated, None, false),
             Err(error) => {
-                append_provider_login_refresh_failure(
-                    runtime_state,
-                    owner_user_id,
-                    &request.login_id,
-                    record.operation,
-                    &error,
-                )?;
-                (false, Some(error.to_string()))
+                let duplicate_rejection =
+                    matches!(error, DaemonError::DuplicateProviderAccount { .. });
+                if !duplicate_rejection {
+                    append_provider_login_refresh_failure(
+                        runtime_state,
+                        owner_user_id,
+                        &request.login_id,
+                        record.operation,
+                        &error,
+                    )?;
+                }
+                (false, Some(error.to_string()), duplicate_rejection)
             }
         };
+        if duplicate_rejection
+            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+        {
+            let cleanup_registry = runtime_state.provider_account_profile_registry().clone();
+            let cleanup_owner = owner_user_id.to_string();
+            let cleanup_provider = record.provider.clone();
+            let cleanup_profile = record.account_profile.clone();
+            let remove_profile = record.cleanup_profile_on_duplicate;
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_duplicate_login_profile(
+                    &cleanup_registry,
+                    &cleanup_owner,
+                    &cleanup_provider,
+                    &cleanup_profile,
+                    remove_profile,
+                );
+            })
+            .await;
+            runtime_state.record_room_list_change();
+        }
         let succeeded = provider_auth_process_succeeded(
             record.operation,
             authenticated,
@@ -833,6 +929,59 @@ pub(crate) async fn execute_get_provider_login_status_request(
             .await;
     }
     Ok(LocalDaemonResponse::ProviderLoginStatus { login: status })
+}
+
+fn profile_eligible_for_duplicate_cleanup(
+    profile: &crate::account_profile::ProviderAccountProfile,
+) -> bool {
+    !profile.is_default
+        && profile.origin == crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated
+        && matches!(
+            profile.auth_state,
+            crate::account_profile::ProviderAccountAuthState::Unknown
+                | crate::account_profile::ProviderAccountAuthState::NotConfigured
+        )
+        && profile.last_validated_at_ms.is_none()
+}
+
+/// Remove local credentials written by a rejected duplicate login without revoking
+/// the existing profile's server-side grant, and delete brand-new profiles so no
+/// broken profile is left behind.
+fn cleanup_duplicate_login_profile(
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+    remove_profile: bool,
+) {
+    if provider == "antigravity" {
+        crate::provider::invalidate_antigravity_account_catalog(owner_user_id, profile_id);
+        if let Ok(environment) = registry.resolve_environment(owner_user_id, provider, profile_id) {
+            if let Some(gemini_dir) = environment
+                .get("ANTIGRAVITY_GEMINI_DIR")
+                .map(String::as_str)
+                .filter(|dir| !dir.is_empty())
+            {
+                let app_data_dir = std::path::Path::new(gemini_dir).join("antigravity-acp");
+                for relative in [
+                    "antigravity-oauth-token",
+                    "jetski_state.pbtxt",
+                    "cache/default_project_id.txt",
+                    "cache/acp-auth-state.json",
+                ] {
+                    let _ = std::fs::remove_file(app_data_dir.join(relative));
+                }
+            }
+        }
+    }
+    if remove_profile
+        && registry
+            .delete_managed_profile_data(owner_user_id, provider, profile_id, profile_id)
+            .is_ok()
+    {
+        return;
+    }
+    let _ = registry.mark_logged_out(owner_user_id, provider, profile_id);
 }
 
 fn provider_login_profile_authenticated(
@@ -1144,6 +1293,7 @@ pub(super) async fn execute_start_provider_login_with_overwrite(
         .serialize_start()
         .await;
     let profile = registry.get(owner_user_id, "codex", &request.account_profile)?;
+    let cleanup_profile_on_duplicate = profile_eligible_for_duplicate_cleanup(&profile);
     if let Some(login) = runtime_state
         .provider_login_process_store()
         .running_start_for_profile(owner_user_id, "codex", &profile.profile_id)
@@ -1190,6 +1340,7 @@ pub(super) async fn execute_start_provider_login_with_overwrite(
                     backend: crate::runtime::state::ProviderLoginProcessBackend::CodexAppServer,
                     operation: crate::runtime::state::ProviderAuthProcessOperation::Login,
                     login_method: Some("device_code".to_string()),
+                    cleanup_profile_on_duplicate,
                     opencode_console_before: None,
                     opencode_companion_synced: false,
                     setup_token: None,
@@ -1546,10 +1697,18 @@ mod tests {
         );
 
         // The default wins the identity, so its automatic label follows the email.
-        assert!(result
-            .expect_err("duplicate login should be rejected")
-            .to_string()
-            .contains("already authenticated as `same`"));
+        let error = result.expect_err("duplicate login should be rejected");
+        assert!(
+            matches!(
+                error,
+                crate::error::DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "claude" && existing_label == "same"
+            ),
+            "expected DuplicateProviderAccount naming same, got: {error}"
+        );
+        assert!(error.to_string().contains("already signed in as same"));
         assert_eq!(
             registry
                 .get("owner-a", "claude", &default.profile_id)

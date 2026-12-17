@@ -32,16 +32,23 @@ function assertSupportedPort(port, role) {
 }
 
 export class MailActions {
-  constructor({ db, sync, outbox, dns, fetchFn, log, uiActions }) {
+  constructor({ db, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
     this.db = db;
     this.sync = sync;
     this.outbox = outbox;
     this.dns = dns;
     this.fetchFn = fetchFn;
+    this.notifications = notifications;
     this.log = log;
     this.uiActions = uiActions ?? [];
     this.changeSeq = 0;
     this.changeLog = [];
+  }
+
+  #clearMailNotifications(messageIds) {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) return;
+    if (typeof this.notifications?.clear !== 'function') return;
+    Promise.resolve(this.notifications.clear(messageIds)).catch(() => {});
   }
 
   recordChange(kind, detail = {}) {
@@ -891,6 +898,9 @@ export class MailActions {
       throw err;
     }
 
+    if (moved.length > 0 && targetFolder !== 'inbox') {
+      this.#clearMailNotifications(moved);
+    }
     this.recordChange('mail_moved', { count: moved.length, targetFolder });
     return { moved: moved.length, undoToken };
   }
@@ -957,6 +967,9 @@ export class MailActions {
         inverse: { opType: 'restore_flags', items: inverseItems },
         undoToken,
       });
+    }
+    if (read === true && updated > 0) {
+      this.#clearMailNotifications(messageIds);
     }
     this.recordChange('mail_flagged', { updated });
     return { updated, undoToken };
@@ -1068,6 +1081,9 @@ export class MailActions {
         },
       });
     }
+    if (deleted > 0) {
+      this.#clearMailNotifications(messageIds);
+    }
     this.recordChange('mail_deleted_permanent', { deleted });
     return { deleted };
   }
@@ -1096,6 +1112,22 @@ export class MailActions {
 
   async mailSetupDiscover({ email }) {
     return await discoverMailConfig(email, { fetchFn: this.fetchFn, dns: this.dns });
+  }
+
+  /**
+   * Asks the open Mail window to show Settings > Add Account with this address filled in and its servers
+   * discovered. The person taps "Sign in with Google" (or the provider's own button) themselves: no sign-in
+   * starts here, and nothing is stored.
+   */
+  mailOpenAddAccount({ email } = {}) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      const err = new Error('mail_open_add_account needs one email address');
+      err.code = 'INVALID_INPUT';
+      throw err;
+    }
+    this.recordChange('open_add_account', { email: address });
+    return { ok: true, email: address };
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {

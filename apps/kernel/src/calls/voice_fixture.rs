@@ -70,9 +70,40 @@ impl ScriptedVoiceKit {
         }
     }
 
+    /// The caller talks without a pause for `talking`, in real time, then stops and the utterance is `text`.
+    pub fn caller_talks(&self, text: &str, talking: Duration) -> std::thread::JoinHandle<()> {
+        self.script.lock().unwrap().push_back(text.to_string());
+        let caller = self
+            .caller
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the call's voice is open");
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + talking;
+            // Faster than the capture's 5 ms silence fill, so no silent frame gets in between.
+            while std::time::Instant::now() < until {
+                let _ = caller.send(speech_frame());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for _ in 0..(CALL_HANGOVER_FRAMES + 5) {
+                let _ = caller.send(vec![0; VAD_FRAME_BYTES]);
+            }
+        })
+    }
+
     /// What the agent's voice said, in order (the TTS input).
     pub fn spoken(&self) -> Vec<String> {
         self.tts.calls.lock().unwrap().clone()
+    }
+
+    /// `frames` of caller speech, as fast as the loop reads them.
+    pub fn speech(&self, frames: usize) {
+        let caller = self.caller.lock().unwrap();
+        let caller = caller.as_ref().expect("the call's voice is open");
+        for _ in 0..frames {
+            let _ = caller.send(speech_frame());
+        }
     }
 
     /// `frames` of caller silence, as fast as the loop reads them.

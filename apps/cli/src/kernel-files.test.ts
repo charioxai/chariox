@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { createHash, randomBytes } from "node:crypto"
-import { chmod, chown, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, chown, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import type { WebSocket } from "ws"
 import { FILE_CHUNK_BYTES, MIN_WINDOW } from "./kernel-file-window.js"
-import { runKernelsCommand } from "./kernels-command.js"
+import { filesRequestTimeoutSeconds, runKernelsCommand } from "./kernels-command.js"
 import { fakeKernelFiles, replyWith, serveKernelFiles, startFakeKernel, type FakeKernel, type FakeKernelFrame, type FakeKernelFiles } from "./fake-unix-kernel.test-support.js"
 
 const CHUNK = FILE_CHUNK_BYTES
@@ -580,4 +580,166 @@ test("get recovers from offset 0 when a stale local .chariox-partial belongs to 
     assert.equal(printed.resumed_from, 0)
     assert.equal(printed.bytes_sent_or_received, remote.length)
   })
+})
+
+test("whole-file hash requests get a 300s default timeout while per-chunk requests stay at 30s and explicit --timeout wins", () => {
+  const threeGib = 3 * 1024 * 1024 * 1024
+  assert.equal(filesRequestTimeoutSeconds({ StatKernelFile: { path: "/big.bin", with_sha256: false } }, undefined), 30)
+  assert.equal(filesRequestTimeoutSeconds({ StatKernelFile: { path: "/big.bin", with_sha256: true } }, undefined), 300)
+  assert.equal(filesRequestTimeoutSeconds({ ReadKernelFile: { path: "/big.bin", offset: threeGib - CHUNK, length: CHUNK } }, undefined), 30)
+  assert.equal(filesRequestTimeoutSeconds({ WriteKernelFile: { path: "/big.bin", offset: 0, total_size: threeGib } }, undefined), 30)
+  assert.equal(filesRequestTimeoutSeconds({ WriteKernelFile: { path: "/big.bin", offset: threeGib - CHUNK, total_size: threeGib } }, undefined), 300)
+  assert.equal(filesRequestTimeoutSeconds({ WriteKernelFile: { path: "/big.bin", offset: threeGib, total_size: threeGib } }, undefined), 300)
+  assert.equal(filesRequestTimeoutSeconds({ StatKernelFile: { path: "/big.bin", with_sha256: true } }, 12), 12)
+  assert.equal(filesRequestTimeoutSeconds({ WriteKernelFile: { path: "/big.bin", offset: threeGib - 1, total_size: threeGib } }, 12), 12)
+})
+
+test("put and get resume and verify a 3 GiB sparse file past the old 2 GiB cap", async () => {
+  const threeGib = 3 * 1024 * 1024 * 1024
+  const tail = Buffer.from("row357-3gib-tail")
+  const prefixLen = threeGib - tail.length
+  const dir = await mkdtemp(join(tmpdir(), "chx-files-3gib-"))
+  const localSrc = join(dir, "src.bin")
+  const localDst = join(dir, "dst.bin")
+  try {
+    const src = await open(localSrc, "w")
+    try {
+      await src.truncate(threeGib)
+      await src.write(tail, 0, tail.length, prefixLen)
+    } finally { await src.close() }
+
+    // Precompute prefix + full hashes of the 3 GiB sparse file (fast in OpenSSL).
+    const prefixHash = createHash("sha256")
+    const fullHash = createHash("sha256")
+    const zeros = Buffer.alloc(1024 * 1024)
+    let rem = prefixLen
+    while (rem > 0) {
+      const slice = rem >= zeros.length ? zeros : zeros.subarray(0, rem)
+      prefixHash.update(slice)
+      fullHash.update(slice)
+      rem -= slice.length
+    }
+    fullHash.update(tail)
+    const expectedPrefixSha = prefixHash.digest("hex")
+    const expectedFullSha = fullHash.digest("hex")
+
+    const partialId = "00000000-0000-0000-0000-000000000357"
+    let uploadedTail: Buffer | null = null
+    const kernel = await startFakeKernel((socket, frame) => {
+      const [name, body] = Object.entries(frame.request)[0] as [string, any]
+      if (name === "StatKernelFile") {
+        if (body.path === "/srv/big.bin.chariox-partial") {
+          return replyWith(socket, frame, {
+            response: { KernelFileStat: { stat: { path: body.path, exists: true, kind: "file", size: prefixLen, modified_ms: 1, sha256: body.with_sha256 ? expectedPrefixSha : null, partial_size: null, partial_upload_id: null } } },
+          })
+        }
+        const exists = uploadedTail !== null
+        return replyWith(socket, frame, {
+          response: { KernelFileStat: { stat: { path: body.path, exists, kind: exists ? "file" : null, size: exists ? threeGib : null, modified_ms: exists ? 1 : null, sha256: exists && body.with_sha256 ? expectedFullSha : null, partial_size: exists ? null : prefixLen, partial_upload_id: exists ? null : partialId } } },
+        })
+      }
+      if (name === "WriteKernelFile") {
+        assert.equal(body.offset, prefixLen)
+        assert.equal(body.total_size, threeGib)
+        assert.equal(body.upload_id, partialId)
+        assert.equal(body.sha256, expectedFullSha)
+        uploadedTail = Buffer.from(body.data_base64, "base64")
+        return replyWith(socket, frame, {
+          response: { KernelFileWritten: { path: body.path, received: threeGib, complete: true, sha256: expectedFullSha } },
+        })
+      }
+      if (name === "ReadKernelFile") {
+        assert.equal(body.offset, prefixLen)
+        assert.equal(body.length, tail.length)
+        return replyWith(socket, frame, {
+          response: { KernelFileChunk: { path: body.path, offset: prefixLen, data_base64: uploadedTail!.toString("base64"), size: threeGib, eof: true } },
+        })
+      }
+      replyWith(socket, frame, { error: { code: "unexpected", message: name, retryable: false } })
+    })
+    try {
+      const put = await chariox(["files", "put", "--socket", kernel.path, localSrc, "/srv/big.bin"])
+      assert.equal(put.exit, 0, put.stderr)
+      assert.deepEqual(uploadedTail, tail)
+      const putOut = JSON.parse(put.stdout)
+      assert.deepEqual([putOut.size, putOut.resumed_from, putOut.bytes_sent_or_received, putOut.sha256], [threeGib, prefixLen, tail.length, expectedFullSha])
+
+      // Pre-seed a sparse local partial for get so we exercise > 2 GiB resume + hashOf.
+      const partial = await open(`${localDst}.chariox-partial`, "w", 0o600)
+      try { await partial.truncate(prefixLen) } finally { await partial.close() }
+      const get = await chariox(["files", "get", "--socket", kernel.path, "/srv/big.bin", localDst])
+      assert.equal(get.exit, 0, get.stderr)
+      const getOut = JSON.parse(get.stdout)
+      assert.deepEqual([getOut.size, getOut.resumed_from, getOut.bytes_sent_or_received, getOut.sha256], [threeGib, prefixLen, tail.length, expectedFullSha])
+      assert.equal((await stat(localDst)).size, threeGib)
+    } finally { await kernel.close() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test("files sync-* verbs send CreateFolderSync, ListFolderSyncs, GetFolderSyncStatus, SetFolderSyncPaused and RemoveFolderSync", async () => {
+  const sampleSync = (paused: boolean) => ({
+    sync_id: "fsync-cli-1",
+    name: "Notes",
+    path: "/home/alice/Notes",
+    state: paused ? "paused" : "synced",
+    paused,
+    machine_count: 2,
+    peers: [{ machine: "MacBook Pro", path: "/Users/alice/Notes", state: paused ? "paused" : "synced", last_synced_ms: 1_797_300_000_000, error: null }],
+    conflicts: [],
+    pending_files: 0,
+    last_synced_ms: 1_797_300_000_000,
+  })
+  const handleSync = (serve: ReturnType<typeof serveKernelFiles>) => (socket: WebSocket, frame: FakeKernelFrame) => {
+    if ("CreateFolderSync" in frame.request) return replyWith(socket, frame, { response: { FolderSync: { sync: sampleSync(false) } } })
+    if ("ListFolderSyncs" in frame.request) return replyWith(socket, frame, { response: { FolderSyncs: { syncs: [sampleSync(false)] } } })
+    if ("GetFolderSyncStatus" in frame.request) return replyWith(socket, frame, { response: { FolderSync: { sync: sampleSync(false) } } })
+    if ("SetFolderSyncPaused" in frame.request) {
+      const paused = Boolean((frame.request.SetFolderSyncPaused as { paused?: boolean }).paused)
+      return replyWith(socket, frame, { response: { FolderSync: { sync: sampleSync(paused) } } })
+    }
+    if ("RemoveFolderSync" in frame.request) {
+      const sync_id = String((frame.request.RemoveFolderSync as { sync_id?: string }).sync_id ?? "")
+      return replyWith(socket, frame, { response: { FolderSyncRemoved: { sync_id } } })
+    }
+    serve(socket, frame)
+  }
+  await withRig(async ({ kernel, socket }) => {
+    const created = await chariox([
+      "files", "sync-create", ...socket,
+      "/home/alice/Notes",
+      "--name", "Notes",
+      "--peer", "MacBook Pro:/Users/alice/Notes",
+    ])
+    assert.equal(created.exit, 0, created.stderr)
+    assert.equal(JSON.parse(created.stdout).sync.sync_id, "fsync-cli-1")
+    assert.deepEqual(requestsOf(kernel, "CreateFolderSync"), [{
+      name: "Notes",
+      path: "/home/alice/Notes",
+      machines: [{ machine: "MacBook Pro", path: "/Users/alice/Notes" }],
+    }])
+
+    const listed = await chariox(["files", "sync-list", ...socket])
+    assert.equal(listed.exit, 0, listed.stderr)
+    assert.equal(JSON.parse(listed.stdout).syncs[0].peers[0].machine, "MacBook Pro")
+
+    const status = await chariox(["files", "sync-status", ...socket, "fsync-cli-1"])
+    assert.equal(status.exit, 0, status.stderr)
+    assert.equal(JSON.parse(status.stdout).sync.state, "synced")
+
+    const paused = await chariox(["files", "sync-pause", ...socket, "fsync-cli-1"])
+    assert.equal(paused.exit, 0, paused.stderr)
+    assert.equal(JSON.parse(paused.stdout).sync.paused, true)
+
+    const resumed = await chariox(["files", "sync-resume", ...socket, "fsync-cli-1"])
+    assert.equal(resumed.exit, 0, resumed.stderr)
+    assert.equal(JSON.parse(resumed.stdout).sync.paused, false)
+    assert.deepEqual(requestsOf(kernel, "SetFolderSyncPaused"), [
+      { sync_id: "fsync-cli-1", paused: true },
+      { sync_id: "fsync-cli-1", paused: false },
+    ])
+
+    const removed = await chariox(["files", "sync-remove", ...socket, "fsync-cli-1"])
+    assert.equal(removed.exit, 0, removed.stderr)
+    assert.equal(JSON.parse(removed.stdout).sync_id, "fsync-cli-1")
+  }, handleSync)
 })

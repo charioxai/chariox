@@ -97,23 +97,27 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Whether a finished task can publish now: not yet published, its agent between turns, and
-    /// nothing the task started still running.
+    /// Whether a finished or cancelled task can publish now: not yet published, nothing the task
+    /// started still running, and (for Done tasks) its agent between turns. A Cancelled task does
+    /// not wait for unrelated later turns once its own prompt and resources have settled.
     fn finished_task_ready(
         &self,
         task: &AgentTaskExecution,
         session: &crate::session::RuntimeSession,
     ) -> Result<bool, DaemonError> {
-        Ok(task.state == ExecutionState::Done
+        let eligible_state = matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled);
+        let between_turns_if_done = task.state != ExecutionState::Done
+            || self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(session, &task.agent_id)
+                .is_none();
+        Ok(eligible_state
             && !self
                 .owned
                 .durable_state_store
                 .agent_task_terminal_recorded(task)?
-            && self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(session, &task.agent_id)
-                .is_none()
+            && between_turns_if_done
             && !self.owned.agent_task_resources_unsettled(task)?)
     }
 
@@ -221,6 +225,9 @@ impl KernelRuntimeState {
                 .durable_state_store
                 .agent_lifecycle(outcome_of(source))?;
         }
+        // Clear any prior sweep ask backoff before announcing so callers observing child_finished
+        // also observe the settled task state without a post-commit race.
+        self.owned.agent_wakes.task_settled(&task.task_id);
         // The parent hears of every ended task, whatever else the child still has open.
         if !self
             .publish_to_parent_once(task, failure, public_answer.as_ref(), terminal)

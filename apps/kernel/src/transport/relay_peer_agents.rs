@@ -101,6 +101,9 @@ pub enum PeerAgentRefusal {
     AgentDeadlineReached {
         message: String,
     },
+    WorkflowStartRefused {
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -193,7 +196,16 @@ mod shapes {
             RelayPeerRequest::DeleteRoomPeer {
                 protocol_version: v,
                 request_id: "request-4".into(),
+                sender: a2.clone(),
+            },
+            RelayPeerRequest::StartRoomWorkflow {
+                protocol_version: v,
+                request_id: "request-5".into(),
                 sender: a2,
+                room: "room-b".into(),
+                workflow_ref: "deploy".into(),
+                endpoint_ref: "default".into(),
+                prompt: Some("ship release".into()),
             },
             RelayPeerRequest::DeliverPeerAgentOutcome {
                 protocol_version: v,
@@ -241,6 +253,19 @@ mod shapes {
                 protocol_version: v,
                 duplicate: true,
             },
+            RelayPeerResponse::RoomWorkflowStarted {
+                protocol_version: v,
+                duplicate: false,
+                disposition: "invoked".into(),
+                workflow_run_id: "run-1".into(),
+                queued_prompt_id: None,
+                queue_id: None,
+                workflow_id: "workflow-1".into(),
+                workflow_alias: Some("deploy".into()),
+                endpoint_id: "endpoint-1".into(),
+                endpoint_alias: Some("default".into()),
+                status: Some("running".into()),
+            },
             RelayPeerResponse::PeerAgentOutcomeAck {
                 protocol_version: v,
                 ack: PeerOutcomeAck::UnknownSubscription,
@@ -255,6 +280,12 @@ mod shapes {
             RelayPeerResponse::PeerAgentRefused {
                 protocol_version: v,
                 refusal: PeerAgentRefusal::RoomUnavailable,
+            },
+            RelayPeerResponse::PeerAgentRefused {
+                protocol_version: v,
+                refusal: PeerAgentRefusal::WorkflowStartRefused {
+                    message: "workflow `missing` was not found".into(),
+                },
             },
             RelayPeerResponse::PeerAgentRefused {
                 protocol_version: v,

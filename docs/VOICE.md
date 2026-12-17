@@ -220,6 +220,48 @@ concise speech:
 - Apps declaring `capabilities.voice = ["duplex"]` trigger setup validation that
   shows only `duplex`-tagged providers.
 
+## Live voice conversations (row 1248)
+
+A person talks with one of their agents the way a caller talks with the call agent: a live voice model speaks with
+them and the agent thinks and acts. It is the same engine as live calls (`DuplexSessionManager` in
+`voice_capabilities`); only the audio ends differ. A call has the modem line; a conversation has a client's
+microphone and speaker.
+
+- **Start.** `VoiceConversation { command: { op: "start", target: { session_id, agent_id }, attachment_id } }` from
+  the client that will hold the microphone. The conversation joins the agent's Room as the person. The kernel
+  checks that the Room is the caller's and picks a live service whose key is saved: OpenAI Realtime first, then
+  Gemini Live. It asks for a Vault unlock only when the Vault hides which keys exist. A person has one open
+  conversation at a time.
+- **Turns in the pane.** Each `ask_chariox_agent` call from the live model is submitted through the ordinary
+  `SubmitPrompt` dispatch as that person from the conversation's own attachment (detached when it ends), so it lands as a normal turn in the agent's pane with the
+  same access checks. The kernel waits for that prompt to settle and gives the live model the answer, stripped of code
+  and logs by `SpokenAgentToolBridge`. A turn longer than 10 minutes answers "still working". A turn that ends with no
+  output answers that too.
+- **Audio up.** `push_audio { conversation_id, seq, pcm_base64 }`: 16 kHz mono s16le, at most 64 KiB per frame. A
+  repeated `seq` is ignored. The kernel resamples to the live service's input rate.
+- **Down: the `voice_conversation` feed** (`WatchKernelResources`, params `{ conversation_id }`). It sends `ready`
+  (the view), `state` (`listening | thinking | speaking`), `caption { line, speaker: person | voice, text }` (the
+  whole line so far; the same `line` replaces it), `audio { seq, sample_rate_hz, pcm_base64 }`, `stop_playback`
+  (barge-in or speaker off: drop queued audio) and `ended { reason }`. When no client watches for 15 s the
+  conversation ends, so a closed tab never leaves a paid session open.
+- **Speaker.** `set_speaker { speaker: false }` stops audio frames and the conversation continues in captions.
+  Mic mute is the client's: it stops sending frames.
+- **Agents.** Agents get no voice tool yet: asking the person to talk needs its own card type (`<agent> wants to
+  talk`, Talk / Not now), which waits for Miguel's decision, and ending a conversation comes with it as one on-demand
+  tool so the agent catalog stays inside its committed budget. Until then an agent asks in words and the person
+  presses Talk or ends the conversation.
+- **CLI.** `chariox voice conversations | end ID | speaker ID on|off`.
+- **No live voice.** When the person's live voice setting picks the step-by-step voices (no key saved, live voice
+  off, or the Vault stays locked), the conversation still starts, with `engine: step_by_step { reason }`. It runs on
+  the cascade call's parts: the energy endpointer (`BargeInDetector`), the call recognizer in the person's language
+  (`LocalWhisperCallTranscriber`), the same person's prompt to the agent, and the person's speech output service for
+  the answer. Speech over the answer stops it.
+- **Read aloud (`read_aloud { target }`).** The prompt-bar speaker with no conversation: the kernel follows the
+  agent's reply text as the provider writes it (published by the output fan-out to `VoiceService::replies()`), says
+  each sentence as soon as it is complete with the person's speech output service, and says the rest when the reply
+  goes quiet for 1.2 s. Same feed, `engine: read_aloud { service }`, no microphone. Talking replaces it; starting a
+  read-aloud for another agent replaces the earlier one.
+
 ## Phase 4: Calls (ModemManager + PipeWire)
 
 - On Linux phones (Mobian/OnePlus 6), the kernel integrates with ModemManager
@@ -272,7 +314,13 @@ concise speech:
   the person you called."), then the card's line. One prompt starts the agent's turn; that turn is the call. The
   agent talks with `chariox.call.speak {text, wait}` (returns reply, interrupted, instruction, silence,
   person_took_over or ended). A caller who spoke first is heard before the proposed words are queued
-  (`spoken_chars: 0`). On incoming calls the greeting is the first turn. The agent listens for the caller
+  (`spoken_chars: 0`, and `not_said` tells the agent plainly). Row 1297: an
+  answer that arrives while the caller is talking is never thrown away. The voice loop holds it until the caller's
+  end of speech (at most 5 s, so line noise cannot silence the agent) and then plays it; caller words recognized
+  meanwhile reach the agent as usual and never cancel it. Words are refused only before they are queued (caller words
+  already waiting, or a reply already open), with `not_said`. A hang-up says queued words before the line closes,
+  and words cut by the end of the call are not reported as said. The log records each hold
+  (`calls.agent.reply_held`) by call id and duration. On incoming calls the greeting is the first turn. The agent listens for the caller
   or 20 seconds of quiet starting at the last playback frame. Empty transcriptions and noise annotations
   leave that deadline unchanged. One reply can be queued per turn. With `wait: false`, `queued` acknowledges playback
   and `waiting` indicates a turn already in progress.
@@ -283,31 +331,34 @@ concise speech:
   `answer` needs a prompt the person sent while that call rang. The person steers with `instruct` and takes the
   call with `take_over` (the phone's own client): the agent's voice stops at its next 20 ms frame and the
   microphone goes back. Every line of the transcript is in `read` and in the `calls` resource; it is stored with
-  the audit row at the end. Mode b only (`voice_mode: cascade`); duplex providers come with row 1027.
-- **Full-duplex voice engine under the designated call agent (row 1053)**:
-  One designated call agent (Phone settings: provider/model/account, running on
-  the phone's kernel) supervises calls while a live full-duplex voice model
-  (**OpenAI Realtime** or **Gemini Live**, over official WebSocket JSON
-  protocols with zero provider SDKs and owner-scoped Vault API keys) talks
-  directly to the caller (`apps/kernel/src/calls/duplex_call.rs`,
-  `apps/kernel/src/voice_capabilities/gemini_live.rs`).
-  - **Matching agent restriction**: By default
-    `CallAgentChoice.require_matching_agent_provider` pairs full-duplex voice with
-    a matching agent provider via `VOICE_PROVIDERS` (`openai` ↔ `codex`,
-    `gemini` ↔ `antigravity`). Through `CallService::start_call_voice` /
-    `DaemonApp::start_call_voice`, `auto` mode automatically starts the local
-    cascade `CallAgentSession` (`StartedCallVoice::Cascade`) when a matching
-    Vault key is missing or locked or the agent mismatches; explicit `duplex`
-    mode refuses with a plain actionable reason (`voice_no_key`,
-    `voice_vault_locked`, or `calls_duplex_agent_mismatch`).
-  - **Supervision**: The kernel speaks/enforces the mandatory disclosure first,
-    streams live redacted caller and voice-model transcript lines to the
-    supervising call agent, injects mid-call guidance (`inject_guidance`) via
-    live protocol directives without reading internal headers aloud, delegates
-    tool/context questions through `ask_chariox_agent` (`SpokenAgentToolBridge`),
-    handles immediate barge-in (`sink.stop_playback()`), supports `hand_over()`
-    (stopping the voice engine while leaving the modem call active for the
-    person), and supports `hang_up()` + max-duration teardown.
+  the audit row at the end. The call talks through the cascade (`voice_mode: cascade`) or a live voice
+  (`voice_mode: duplex`, row 1053 below).
+- **Live voice under the designated call agent (row 1053)**: a live voice model talks with the caller and the
+  call agent supervises it. Chariox is provider-agnostic: every live provider sits behind one adapter
+  (`voice_capabilities::duplex::DuplexFrontTransport`, official WebSocket protocols, no SDKs): **OpenAI Realtime**
+  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The live voice is the person's choice, not the call agent's: one
+  setting in Settings → Voice (`VoiceStatus.live_voice`, set with `VoiceCommand::SetLiveVoice { live_voice: {mode,
+  provider, voice} }`) serves calls and any other live conversation. Its key is in the Vault (the per-owner voice
+  entry; the voice `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
+  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
+    is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
+    or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks
+    through the cascade and the audit's `voice_fallback` says why. `off` always uses the cascade.
+  - **On the call** (`calls/live_voice.rs`): the voice gets the disclosure as its first words, the person's
+    instruction and the call rules; the caller's number is not sent. Caller audio streams to the service; its
+    replies are paced onto the line in 20 ms frames, and caller speech flushes them at once (barge-in). The call
+    agent keeps its `chariox.call.*` tools: `speak` returns what the caller said (`heard`) with what the voice
+    answered (`voice`), its text becomes guidance the voice says next, `question` delivers the voice's
+    `ask_chariox_agent` question and the agent's next words are the answer. Both sides are transcript lines.
+  - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
+    why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
+    gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
+  - **Timing**: every reply is marked `speech_end`, `endpoint`, `response_start`, `first_audio`, `line_audio`
+    (`calls/turn_timing.rs`, see Response latency); the call audit's `voice_timing` holds each interval's p50/p95
+    and count, plus greetings, interruptions and unanswered turns, and each reply logs one `calls.voice.turn` line
+    with stage times only.
+  - **Drill stand-in**: `CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI` / `_GEMINI` point a kernel at a stand-in service
+    (`wss://`, or `ws://` on loopback only); the audit names it "(drill stand-in)".
 - Hardware-only cells (`AP-11` VoLTE/call audio on O2 & Vodafone, `AP-12`
   on-device Snapdragon 845 TTS speed, `AP-13` kiosk mic) stay marked
   `BLOCKED: device` until the OnePlus 6 arrives.
@@ -371,7 +422,6 @@ VoiceResult (serde tag = "event", snake_case, deny_unknown_fields):
 ### P3 Duplex & P4 Calls (reserved shapes)
 
 - `VoiceCommand::Capabilities` → lists registered providers with `{ id, display_name, capabilities: [listen | speak | duplex], configured, ready }`.
-- `VoiceCommand::StartDuplex` / `StopDuplex` / `DuplexAudio` for P3.
 - Calls are `LocalDaemonRequest::Call` (protocol 1026, keypad tones from 1027, Phase 4 above).
 
 ## Acceptance cells

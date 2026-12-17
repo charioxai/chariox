@@ -725,17 +725,28 @@ impl KernelRuntimeOwnedState {
             }
         }
         // A limit or profile that changed since the metaagent's last turn applies from this turn
-        // on. This delivery cannot launch a run, so an idle run off its limit or marked stale
-        // leaves the event to queue promotion, which replaces the run as for any queued prompt.
+        // on. This delivery cannot launch a run, so an idle local agent without a live run (e.g.
+        // after a stale run was retired at turn end) or with a run off its limit / marked stale
+        // leaves the event to queue promotion, which launches or replaces the run as for any
+        // queued prompt.
         let session = self.session_store.get_session(session_id)?;
+        let needs_local_launch = self
+            .agent_store
+            .get_agent(prompt.target_agent_id())
+            .is_ok_and(|agent| agent.remote_execution().is_none())
+            && self
+                .provider_store
+                .get_run_for_agent(session_id, prompt.target_agent_id())
+                .is_none();
         let promote_at_limit = !paused
             && self
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, prompt.target_agent_id())
                 .is_none()
-            && (self
-                .local_run_off_limit(session_id, prompt.target_agent_id())?
-                .is_some()
+            && (needs_local_launch
+                || self
+                    .local_run_off_limit(session_id, prompt.target_agent_id())?
+                    .is_some()
                 || self.local_run_settings_stale_for_next_turn(
                     session_id,
                     prompt.target_agent_id(),

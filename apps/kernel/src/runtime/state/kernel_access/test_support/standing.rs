@@ -297,6 +297,7 @@ async fn a_requester_without_a_parent_is_told_how_to_name_its_holder() {
     let orphan = OrphanHolder::start(&root, "orphan");
     let router = reopen_kernel(&root);
     let state = router.runtime_state();
+    // orphan.requester now has orphan.holder as holder via default_holder's parent fallback.
     let requester = process::inspect(orphan.holder).unwrap().0;
     let refused = state
         .request_kernel_access(
@@ -568,6 +569,18 @@ async fn hidepid2_non_dumpable_kernel_child_fails_closed_as_unconfirmed() {
         assert!(
             err.to_string().contains("could not confirm"),
             "expected unconfirmed refusal, got: {err}"
+        );
+        let wire = crate::runtime_transport::unix_access::access_transport_error(&err);
+        assert_eq!(wire.code, "kernel_access_unconfirmed");
+        assert!(
+            !wire.retryable,
+            "uninspectable ancestor gateway refusal must not loop on retries: {wire:?}"
+        );
+        assert!(
+            wire.message.contains("host ancestry")
+                && !wire.message.to_ascii_lowercase().contains("retry"),
+            "gateway refusal must name ancestry cause and next step instead of generic retry: {}",
+            wire.message
         );
     }
 

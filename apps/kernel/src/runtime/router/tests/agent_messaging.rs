@@ -2341,3 +2341,142 @@ fn meta_and_room_session_overview_project_running_worker_state() {
         }
     });
 }
+
+#[test]
+fn row262_room_command_agent_status_matches_get_session_agent() {
+    run_agent_message_test_with_large_stack("row262-agent-status-room-command", || async {
+        let worktree = crate::test_support::TestWorktree::new("row262-agent-status");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
+        let (session, caller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let worker = spawn_test_agent(&mut app, session.id(), "status-worker", "dev-stub");
+        let caller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            caller.id(),
+            "dev-stub",
+            "dev-stub",
+            "mock-model",
+        );
+        let caller_token = caller_run
+            .runtime_mcp_auth_token()
+            .expect("caller run should have runtime MCP auth token")
+            .to_string();
+        let worker_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            worker.id(),
+            "dev-stub",
+            "dev-stub",
+            "mock-model",
+        );
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "row262-cli",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            session_id: session.id().to_string(),
+            attachment_id: attachment.id().to_string(),
+            target_agent_id: Some(worker.id().to_string()),
+            prompt: "stay active for status check".to_string(),
+            attachments: Vec::new(),
+        });
+        let submit_cmd =
+            KernelCommand::from_local_request("cmd-row262-worker", None, None, &submit_req);
+        router
+            .dispatch(submit_cmd, submit_req)
+            .await
+            .expect("worker prompt should start");
+        assert!(worker_run.id().starts_with("provider-run-"));
+
+        // 1. Lookup by alias must match chariox.get_session_agent payload exactly.
+        let direct_alias = router
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                &caller_token,
+                crate::transport::runtime_tools::GET_SESSION_AGENT_TOOL,
+                serde_json::json!({ "agent": "status-worker" }),
+            )
+            .await
+            .expect("get_session_agent by alias should dispatch");
+        assert!(direct_alias.ok, "{:?}", direct_alias.payload);
+
+        let via_alias = router
+            .dispatch_meta_run_command(
+                &caller_token,
+                serde_json::json!({ "command": "agent status status-worker" }),
+            )
+            .await
+            .expect("agent status by alias should dispatch");
+        assert!(via_alias.ok, "{:?}", via_alias.payload);
+        assert_eq!(via_alias.payload["response"], direct_alias.payload);
+        assert_eq!(via_alias.payload["response"]["agent"]["id"], worker.id());
+        assert_eq!(via_alias.payload["response"]["agent"]["state"], "working");
+        assert_eq!(
+            via_alias.payload["response"]["agent"]["is_processing"],
+            true
+        );
+
+        // 2. Lookup by agent id must match chariox.get_session_agent payload exactly.
+        let direct_id = router
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                &caller_token,
+                crate::transport::runtime_tools::GET_SESSION_AGENT_TOOL,
+                serde_json::json!({ "agent": worker.id() }),
+            )
+            .await
+            .expect("get_session_agent by id should dispatch");
+        assert!(direct_id.ok, "{:?}", direct_id.payload);
+
+        let via_id = router
+            .dispatch_meta_run_command(
+                &caller_token,
+                serde_json::json!({ "command": format!("agent status {}", worker.id()) }),
+            )
+            .await
+            .expect("agent status by id should dispatch");
+        assert!(via_id.ok, "{:?}", via_id.payload);
+        assert_eq!(via_id.payload["response"], direct_id.payload);
+
+        // 3. Unknown alias returns a plain not-found error matching get_session_agent.
+        let direct_unknown = router
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                &caller_token,
+                crate::transport::runtime_tools::GET_SESSION_AGENT_TOOL,
+                serde_json::json!({ "agent": "no-such-agent" }),
+            )
+            .await
+            .expect("get_session_agent for unknown should dispatch");
+        assert!(!direct_unknown.ok, "{:?}", direct_unknown.payload);
+
+        let via_unknown = router
+            .dispatch_meta_run_command(
+                &caller_token,
+                serde_json::json!({ "command": "agent status no-such-agent" }),
+            )
+            .await
+            .expect("agent status for unknown should dispatch");
+        assert!(!via_unknown.ok, "{:?}", via_unknown.payload);
+        assert_eq!(
+            via_unknown.payload["error"],
+            direct_unknown.payload["error"]
+        );
+        assert!(
+            via_unknown.payload["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("does not exist in this session")),
+            "{:?}",
+            via_unknown.payload
+        );
+    });
+}

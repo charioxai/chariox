@@ -91,6 +91,8 @@ mod vault_generate_binding_tests;
 mod vault_owner_kind_tests;
 #[cfg(test)]
 mod vault_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod wifi_tests;
 #[cfg(test)]
 mod window_tests;
 #[cfg(test)]

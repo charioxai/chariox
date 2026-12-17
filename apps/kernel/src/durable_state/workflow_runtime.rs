@@ -59,10 +59,28 @@ impl DurableKernelStateStore {
         reason: &str,
         invocation_creator: Option<super::workflow_invocation_provenance::WorkflowUserInvocation>,
     ) -> Result<u64, DaemonError> {
+        self.persist_workflow_runtime_transition_with_provenance(
+            session,
+            reason,
+            invocation_creator,
+            None,
+        )
+    }
+
+    pub(crate) fn persist_workflow_runtime_transition_with_provenance(
+        &self,
+        session: &RuntimeSession,
+        reason: &str,
+        invocation_creator: Option<super::workflow_invocation_provenance::WorkflowUserInvocation>,
+        peer_workflow_start: Option<(
+            String,
+            super::workflow_invocation_provenance::PeerWorkflowStartRecord,
+        )>,
+    ) -> Result<u64, DaemonError> {
         self.persist_workflow_runtime_event(
             session, "workflow.runtime.updated",
             serde_json::json!({"owner_id":session.host_daemon_id(),"session_id":session.id(),"reason":reason}),
-            Vec::new(), invocation_creator,
+            Vec::new(), invocation_creator, peer_workflow_start,
         )
     }
 
@@ -111,6 +129,7 @@ impl DurableKernelStateStore {
             }),
             prompt_state_jsons,
             None,
+            None,
         )
     }
 
@@ -128,6 +147,7 @@ impl DurableKernelStateStore {
             }),
             Vec::new(),
             None,
+            None,
         )
     }
 
@@ -138,6 +158,10 @@ impl DurableKernelStateStore {
         payload: serde_json::Value,
         prompt_state_jsons: Vec<String>,
         invocation_creator: Option<super::workflow_invocation_provenance::WorkflowUserInvocation>,
+        peer_workflow_start: Option<(
+            String,
+            super::workflow_invocation_provenance::PeerWorkflowStartRecord,
+        )>,
     ) -> Result<u64, DaemonError> {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", super::rand_suffix());
@@ -162,6 +186,7 @@ impl DurableKernelStateStore {
                 delivery_receipts: encoded.delivery_receipts,
                 prompt_state_jsons,
                 invocation_creator,
+                peer_workflow_start,
             })?;
         // Keep instructions available until the terminal state actually commits.
         if let Some(root) = &self.workflow_instruction_root {
@@ -497,6 +522,10 @@ pub(super) struct WorkflowRuntimeTransitionWrite<'a> {
     pub(super) prompt_state_jsons: &'a [String],
     pub(super) invocation_creator:
         Option<&'a super::workflow_invocation_provenance::WorkflowUserInvocation>,
+    pub(super) peer_workflow_start: Option<&'a (
+        String,
+        super::workflow_invocation_provenance::PeerWorkflowStartRecord,
+    )>,
 }
 
 pub(super) fn write_workflow_runtime_transition(
@@ -509,6 +538,15 @@ pub(super) fn write_workflow_runtime_transition(
             write.owner_id,
             write.session_id,
             invocation,
+            write.timestamp_ms,
+        )?;
+    }
+    if let Some((key, record)) = write.peer_workflow_start {
+        super::workflow_invocation_provenance::write_peer_start_in(
+            transaction,
+            write.owner_id,
+            key,
+            record,
             write.timestamp_ms,
         )?;
     }

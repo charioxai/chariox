@@ -136,12 +136,33 @@ impl Output {
     }
 }
 
+#[cfg(test)]
 pub(super) fn drain(
+    stream: impl Read,
+    output: Arc<Output>,
+    pattern: Option<String>,
+    sender: tokio::sync::mpsc::UnboundedSender<Signal>,
+    protect: Arc<dyn Fn(String) -> Option<String> + Send + Sync>,
+) {
+    drain_with_masks(
+        stream,
+        output,
+        pattern,
+        sender,
+        protect,
+        Arc::from([]),
+        false,
+    );
+}
+
+pub(super) fn drain_with_masks(
     mut stream: impl Read,
     output: Arc<Output>,
     pattern: Option<String>,
     sender: tokio::sync::mpsc::UnboundedSender<Signal>,
     protect: Arc<dyn Fn(String) -> Option<String> + Send + Sync>,
+    vault_masks: Arc<[(String, zeroize::Zeroizing<String>)]>,
+    vault_output_withheld: bool,
 ) {
     let mut buffer = [0u8; 4096];
     let mut line = Vec::new();
@@ -149,10 +170,23 @@ pub(super) fn drain(
     let emit = |line: &mut Vec<u8>, truncated: &mut bool| {
         // A cut line could expose only part of a protected value. Withhold
         // it entirely rather than matching or retaining an unsafe prefix.
-        let text = if *truncated {
+        let text = if *truncated || vault_output_withheld {
             None
         } else {
-            protect(sanitize(line))
+            let masked_raw = if vault_masks.is_empty() {
+                None
+            } else {
+                Some(super::vault_command::mask_bytes(line, &vault_masks))
+            };
+            let sanitized = sanitize(masked_raw.as_deref().map_or(line.as_slice(), Vec::as_slice));
+            let sanitized = if vault_masks.is_empty() {
+                sanitized
+            } else {
+                let re_masked =
+                    super::vault_command::mask_bytes(sanitized.as_bytes(), &vault_masks);
+                String::from_utf8_lossy(&re_masked).into_owned()
+            };
+            protect(sanitized)
         };
         line.clear();
         let was_truncated = std::mem::take(truncated);
@@ -160,6 +194,8 @@ pub(super) fn drain(
             output.push(
                 if was_truncated {
                     "[process output line withheld: truncated]"
+                } else if vault_output_withheld {
+                    "[Vault command output withheld after kernel reload]"
                 } else {
                     "[sensitive Room process output withheld]"
                 }
@@ -283,5 +319,60 @@ mod tests {
         assert!(
             tail.len() <= TAIL_BYTES && tail.ends_with("[process output line withheld: truncated]")
         );
+    }
+
+    #[test]
+    fn row607_vault_masks_scrub_lines_ansi_splits_multiline_and_reload_withholding() {
+        let secret = "ghp_Row607SuperSecretToken987654";
+        let multiline = "BEGIN-LINE-SECRET\nSECOND-LINE-SECRET";
+        let masks: Arc<[(String, zeroize::Zeroizing<String>)]> =
+            Arc::from(super::super::vault_command::line_masks(&[
+                ("gh-cred".into(), zeroize::Zeroizing::new(secret.into())),
+                ("pem-cred".into(), zeroize::Zeroizing::new(multiline.into())),
+            ]));
+        let output = Arc::new(Output::default());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let input = format!(
+            "done {secret}\nansi ghp_Row607\x1b[31mSuperSecretToken987654\x1b[0m\nBEGIN-LINE-SECRET\nSECOND-LINE-SECRET\n"
+        );
+        drain_with_masks(
+            input.as_bytes(),
+            output.clone(),
+            Some(secret.into()),
+            sender,
+            Arc::new(Some),
+            masks.clone(),
+            false,
+        );
+        let tail = output.text();
+        assert!(
+            !tail.contains(secret)
+                && !tail.contains("BEGIN-LINE-SECRET")
+                && !tail.contains("SECOND-LINE-SECRET"),
+            "raw secret leaked into tail: {tail}"
+        );
+        assert!(tail.contains("done [vault:gh-cred]"), "{tail}");
+        assert!(tail.contains("ansi [vault:gh-cred]"), "{tail}");
+        assert!(tail.contains("[vault:pem-cred]"), "{tail}");
+        assert!(
+            receiver.try_recv().is_err(),
+            "raw secret must never trigger match_text"
+        );
+
+        let withheld_output = Arc::new(Output::default());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        drain_with_masks(
+            format!("post-reload {secret}\n").as_bytes(),
+            withheld_output.clone(),
+            Some("post-reload".into()),
+            sender,
+            Arc::new(Some),
+            Arc::from([]),
+            true,
+        );
+        let withheld = withheld_output.text();
+        assert!(!withheld.contains(secret) && !withheld.contains("post-reload"));
+        assert!(withheld.contains("[Vault command output withheld after kernel reload]"));
+        assert!(receiver.try_recv().is_err());
     }
 }

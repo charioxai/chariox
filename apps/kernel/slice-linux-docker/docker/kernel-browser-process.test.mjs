@@ -38,7 +38,7 @@ test('MP-08/MP-11 native window ownership selects the CDP browser only from veri
  for(const candidates of [[],[{type:'browser',id:99}],[{type:'browser',id:1}],[{type:'browser',id:42},{type:'browser',id:43}]])
   assert.throws(()=>ownedBrowserPid(candidates,owned),/owned browser PID/);
 });
-test('MP-08/MP-10 production Chromium exposes its shared desktop to native capture',async()=>{
+test('MP-08/MP-10 production Chromium exposes its shared desktop to native capture',{skip:process.platform!=='linux'},async()=>{
  const root=await mkdtemp(tmpdir()+'/chariox-desktop-native-binding-'),getuid=process.getuid;
  process.getuid=()=>1000;
  const host=new HostChromium(root,{appStorageRoot:path.join(root,"app-wasm-state-test"),environment:{CHARIOX_KERNEL_BROWSER_EXECUTABLE:'/bin/false'}});
@@ -49,7 +49,7 @@ test('MP-08/MP-10 production Chromium exposes its shared desktop to native captu
  try{await assert.rejects(host.start(),/host Chromium launch failed/);assert(linked,'native capture must use the desktop that launched Chromium');}
  finally{process.getuid=getuid;await host.stop();await rm(root,{recursive:true,force:true});}
 });
-test('MD-DISPLAY recovering an exited browser closes the previous X server before a failed restart',async()=>{
+test('MD-DISPLAY recovering an exited browser closes the previous X server before a failed restart',{skip:process.platform!=='linux'},async()=>{
  const root=await mkdtemp(tmpdir()+'/chariox-md-recovery-');
  const host=new HostChromium(root,{appStorageRoot:path.join(root,"app-wasm-state-test"),environment:{CHARIOX_KERNEL_BROWSER_EXECUTABLE:'/nonexistent/md-browser',CHARIOX_KERNEL_BROWSER_DISPLAY:'1'}});
  const displays=[];
@@ -117,7 +117,7 @@ test('MP-10 host display renders at the geometry density for negotiated DPR1/2 p
 });
 
 // MP-08/MP-10/MP-11 review #1001 P2: an ambient desktop cannot replace a failed private renderer.
-test('MP-11 headed mirror refuses an unavailable private display before spawning Chromium', async()=>{
+test('MP-11 headed mirror refuses an unavailable private display before spawning Chromium',{skip:process.platform!=='linux'}, async()=>{
  const root=await mkdtemp(tmpdir()+'/chariox-md-display-refusal-');
  const start=LinuxOwnedDesktop.prototype.start,uid=process.getuid;
  process.getuid=()=>2100; // Supplementary policy seam; no real browser is launched.
@@ -144,7 +144,7 @@ test('MP-08/MP-10 browser-only stop preserves a healthy shared desktop',async()=
  }finally{await host.stop();await rm(root,{recursive:true,force:true});}
 });
 
-test('MP-08/MP-10 browser death closes CDP while its supervisor remains alive',async()=>{
+test('MP-08/MP-10 browser death closes CDP while its supervisor remains alive',{skip:process.platform!=='linux'},async()=>{
  const {spawn}=await import('node:child_process');
  const {once}=await import('node:events');
  const {processIdentity}=await import('./linux-owned-process.mjs');
@@ -210,12 +210,22 @@ test('the kernel browser is headless on macOS whatever the environment says, and
  assert.throws(()=>headlessLaunch('win32',{}),/Linux and macOS only/,'Windows never launches a browser');
 });
 
+test('1127 only the private Linux desktop avoids the login keyring',async()=>{
+ const {launchArguments}=await import('./kernel-browser-process.mjs');
+ for(const headless of [false,true])for(const owned of [false,true]){
+  const args=launchArguments('/private',headless,true,1,[],[],owned);
+  assert.deepEqual(args.filter(arg=>arg.startsWith('--password-store')),owned&&!headless?['--password-store=basic']:[]);
+  assert(!args.includes('--no-sandbox'));
+ }
+});
+
 test('MP-08/10/11 every launch flag states what a page can observe of it',async()=>{
  const {launchArguments,launchFlagVisibility}=await import('./kernel-browser-process.mjs');
  const {headlessIdentityArguments}=await import('./kernel-browser-identity.mjs');
+ const macos=await import('./kernel-browser-macos.mjs');
  const used=new Set();
- for(const headless of [false,true])for(const display of [false,true])
-  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155)))used.add(arg.split('=')[0]);
+ for(const headless of [false,true])for(const display of [false,true])for(const extraDisable of [[],macos.disableFeatures()])
+  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155),!headless,extraDisable))used.add(arg.split('=')[0]);
  used.delete('about:blank');
  const unlisted=[...used].filter(flag=>!(flag in launchFlagVisibility));
  assert.deepEqual(unlisted,[],'a new launch flag must say what pages can observe of it (launchFlagVisibility) and be covered by the signal test');
@@ -331,5 +341,253 @@ test('row 665: headless and headed launches disable background timer and rendere
   for(const flag of ['--disable-renderer-backgrounding','--disable-background-timer-throttling','--disable-backgrounding-occluded-windows']){
    assert.ok(args.includes(flag),`expected ${flag} for headless=${headless} display=${display}`);
   }
+ }
+});
+
+test('row 532: HostChromium installs screenshot presentationFence on non-desktop OwnedDisplay',async()=>{
+ const {writeFile,chmod}=await import('node:fs/promises');
+ const root=await mkdtemp(tmpdir()+'/chariox-owned-fence-'),bin=await mkdtemp(tmpdir()+'/chariox-owned-fence-bin-');
+ const getuid=process.getuid;
+ const browser=path.join(bin,'owned-display-browser');
+ await writeFile(browser,`#!${process.execPath}
+const fs=require('node:fs');
+if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ out.write(JSON.stringify({id,result:{product:'Chrome/155.0.8059.79'}})+'\\0');}});
+setInterval(()=>{},1000);
+`);await chmod(browser,0o755);await chmod(bin,0o755);
+ process.getuid=()=>1000;
+ const env={...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'0',CHARIOX_KERNEL_BROWSER_DISPLAY:'1'};
+ delete env.DISPLAY;delete env.XAUTHORITY;
+ const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:env});
+ host.desktop=null;
+ try{
+  const conn=await host.start();
+  assert.ok(host.display,'non-desktop OwnedDisplay started');
+  assert.ok(conn.presentationFence,'OwnedDisplay must install screenshot presentationFence on CDP connection');
+ }finally{
+  process.getuid=getuid;
+  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+ }
+});
+
+test('Row 846: macOS disables MacAppCodeSignClone in one merged --disable-features flag while Linux stays unchanged',async()=>{
+ const {launchArguments}=await import('./kernel-browser-process.mjs');
+ const macos=await import('./kernel-browser-macos.mjs');
+ const linux=await import('./kernel-browser-linux.mjs');
+ assert.deepEqual(macos.disableFeatures(),['MacAppCodeSignClone']);
+ assert.deepEqual(linux.disableFeatures(),[]);
+ assert.deepEqual(
+  launchArguments('/private',true,false,1,[],[],false,macos.disableFeatures()).filter(arg=>arg.startsWith('--disable-features')),
+  ['--disable-features=MacAppCodeSignClone'],
+ );
+ assert.deepEqual(
+  launchArguments('/private',true,true,2,[],[],false,macos.disableFeatures()).filter(arg=>arg.startsWith('--disable-features')),
+  ['--disable-features=ExplicitBrowserSigninUIOnDesktop,SigninPromoOnAvatarPill,MacAppCodeSignClone'],
+ );
+ assert.deepEqual(
+  launchArguments('/private',false,false,1,[],[],false,linux.disableFeatures()).filter(arg=>arg.startsWith('--disable-features')),
+  [],
+ );
+ assert.deepEqual(
+  launchArguments('/private',false,true,1,[],[],false,linux.disableFeatures()).filter(arg=>arg.startsWith('--disable-features')),
+  ['--disable-features=ExplicitBrowserSigninUIOnDesktop,SigninPromoOnAvatarPill'],
+ );
+});
+
+test('Row 846: resolveTranslocationDir only accepts macOS per-user /var/folders/.../T sibling X',async()=>{
+ const {resolveTranslocationDir}=await import('./kernel-browser-macos.mjs');
+ assert.equal(
+  await resolveTranslocationDir({},async()=>({stdout:'/var/folders/c4/ygf_t4gn0tx0k1y1hm32hh6w00b_4p/T/\n'})),
+  '/var/folders/c4/ygf_t4gn0tx0k1y1hm32hh6w00b_4p/X',
+ );
+ assert.equal(
+  await resolveTranslocationDir({},async()=>({stdout:'/private/var/folders/ab/cd123/T\n'})),
+  '/private/var/folders/ab/cd123/X',
+ );
+ assert.equal(
+  await resolveTranslocationDir({TMPDIR:'/var/folders/ab/cd123/T/'},async()=>{throw new Error('no getconf')}),
+  '/var/folders/ab/cd123/X',
+ );
+ for(const bad of ['/tmp/chariox','/var/folders/ab/cd123/T/../etc','/var/folders/ab/T','/var/tmp/T','']){
+  assert.equal(await resolveTranslocationDir({TMPDIR:bad},async()=>({stdout:bad})),null,`must reject ${bad}`);
+ }
+});
+
+test('Row 846: pruneOrphanedCodeSignClones removes aged orphans and preserves live, fresh, cleanup-in-progress, symlink and foreign entries',async()=>{
+ const {mkdir,symlink,utimes,writeFile,access}=await import('node:fs/promises');
+ const {pruneOrphanedCodeSignClones}=await import('./kernel-browser-macos.mjs');
+ const root=await mkdtemp(tmpdir()+'/chariox-r846-clones-');
+ const xDir=path.join(root,'X');
+ const sentinel=path.join(root,'outside-sentinel');
+ const chromeDir=path.join(xDir,'com.google.Chrome.code_sign_clone');
+ const chromiumDir=path.join(xDir,'org.chromium.Chromium.code_sign_clone');
+ const foreignDir=path.join(xDir,'com.example.Other.code_sign_clone');
+ const nowMs=Date.now()+24*3600_000;
+ const fmtUtcLstart=ms=>{
+  const d=new Date(ms);
+  const w=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getUTCDay()];
+  const m=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()];
+  const day=String(d.getUTCDate()).padStart(2,' ');
+  const hh=String(d.getUTCHours()).padStart(2,'0');
+  const mm=String(d.getUTCMinutes()).padStart(2,'0');
+  const ss=String(d.getUTCSeconds()).padStart(2,'0');
+  return `${w} ${m} ${day} ${hh}:${mm}:${ss} ${d.getUTCFullYear()}`;
+ };
+ const setAge=async(dir,ageMs)=>{const at=new Date(nowMs-ageMs);await utimes(dir,at,at);};
+ const exists=async p=>{try{await access(p);return true;}catch{return false;}};
+ try{
+  await mkdir(sentinel,{recursive:true});
+  await writeFile(path.join(sentinel,'keep.txt'),'important');
+  await mkdir(chromeDir,{recursive:true});
+  await mkdir(chromiumDir,{recursive:true});
+  await mkdir(foreignDir,{recursive:true});
+
+  const orphanChrome=path.join(chromeDir,'code_sign_clone.Orph01');
+  const orphanChromium=path.join(chromiumDir,'code_sign_clone.Orph-2');
+  const liveLstart=path.join(chromeDir,'code_sign_clone.Live01');
+  const liveEtime=path.join(chromeDir,'code_sign_clone.Skew01');
+  const freshClone=path.join(chromeDir,'code_sign_clone.New001');
+  const activeCleanup=path.join(chromeDir,'code_sign_clone.Cln001');
+  const symlinkClone=path.join(chromeDir,'code_sign_clone.Sym001');
+  const wrongName=path.join(chromeDir,'code_sign_clone.short');
+  const foreignClone=path.join(foreignDir,'code_sign_clone.For001');
+
+  for(const dir of [orphanChrome,orphanChromium,liveLstart,liveEtime,freshClone,activeCleanup,wrongName,foreignClone]){
+   await mkdir(dir,{recursive:true});
+   await writeFile(path.join(dir,'marker'),'x');
+  }
+  await symlink(sentinel,symlinkClone);
+
+  await setAge(orphanChrome,2*3600_000);       // 2 h old, no browser started near 04:00
+  await setAge(orphanChromium,2*3600_000);     // 2 h old, no Chromium running
+  await setAge(liveLstart,3*3600_000-5_000);   // created 5s after live Chrome lstart (03:00:00)
+  await setAge(liveEtime,1*3600_000);          // matches live Chrome etime (01:00:00 -> 05:00:00)
+  await setAge(freshClone,2*60_000);           // 2 min old (< 10 min grace)
+  await setAge(activeCleanup,2*3600_000);      // 2 h old, active --type=code-sign-clone-cleanup helper
+  await setAge(wrongName,2*3600_000);
+  await setAge(foreignClone,2*3600_000);
+
+  const psOutput=[
+   `  501 01:00:00 ${fmtUtcLstart(nowMs-3*3600_000)} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --flag`,
+   `  502 00:00:02 ${fmtUtcLstart(nowMs-2_000)} /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=code-sign-clone-cleanup --unique-temp-dir-suffix=Cln001`,
+   '  503 1-02:03:04 Mon Dec  4 03:56:56 2026 /usr/sbin/syslogd',
+   '  504 - - <defunct>',
+   '    0 10-00:00:01 Fri Dec  4 00:00:00 2026',
+  ].join('\n');
+
+  // Non-darwin is a no-op.
+  const linuxResult=await pruneOrphanedCodeSignClones({platform:'linux',translocationDir:xDir,now:()=>nowMs,runCommand:async()=>({stdout:psOutput})});
+  assert.equal(linuxResult.removed,0);
+  assert.equal(await exists(orphanChrome),true);
+
+  // Failed ps fails closed (deletes nothing).
+  const failPs=await pruneOrphanedCodeSignClones({platform:'darwin',translocationDir:xDir,now:()=>nowMs,runCommand:async()=>{throw new Error('ps failed')}});
+  assert.equal(failPs.removed,0);
+  assert.equal(await exists(orphanChrome),true);
+
+  // Unparseable Chrome line fails closed even if other lines parse.
+  const badChromeLine=await pruneOrphanedCodeSignClones({
+   platform:'darwin',translocationDir:xDir,now:()=>nowMs,
+   runCommand:async()=>({stdout:'  503 1-02:03:04 Mon Dec  4 03:56:56 2026 /usr/sbin/syslogd\n  505 bad-etime /Applications/Google Chrome.app/Contents/MacOS/Google Chrome'}),
+  });
+  assert.equal(badChromeLine.removed,0);
+  assert.equal(await exists(orphanChrome),true);
+
+  // Active cleanup helper without parseable suffix fails closed.
+  const ambiguousCleanup=await pruneOrphanedCodeSignClones({
+   platform:'darwin',translocationDir:xDir,now:()=>nowMs,
+   runCommand:async()=>({stdout:'  502 00:00:02 Mon Dec 14 05:59:58 2026 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper --type=code-sign-clone-cleanup'}),
+  });
+  assert.equal(ambiguousCleanup.removed,0);
+  assert.equal(await exists(orphanChrome),true);
+
+  // Zero-ms deadline budget stops cleanly without removing anything.
+  const zeroBudget=await pruneOrphanedCodeSignClones({
+   platform:'darwin',translocationDir:xDir,now:()=>nowMs,deadlineMs:0,
+   runCommand:async()=>({stdout:psOutput}),
+  });
+  assert.equal(zeroBudget.removed,0);
+  assert.equal(await exists(orphanChrome),true);
+
+  // Real prune removes ONLY the two verified orphans.
+  const result=await pruneOrphanedCodeSignClones({
+   platform:'darwin',translocationDir:xDir,now:()=>nowMs,
+   runCommand:async()=>({stdout:psOutput}),
+  });
+  assert.equal(result.removed,2);
+  assert.equal(await exists(orphanChrome),false,'aged orphan Chrome clone must be removed');
+  assert.equal(await exists(orphanChromium),false,'aged orphan Chromium clone must be removed');
+  assert.equal(await exists(liveLstart),true,'live personal Chrome clone (lstart match) must be preserved');
+  assert.equal(await exists(liveEtime),true,'live personal Chrome clone (etime skew match) must be preserved');
+  assert.equal(await exists(freshClone),true,'fresh clone inside grace window must be preserved');
+  assert.equal(await exists(activeCleanup),true,'clone with live cleanup helper must be preserved');
+  assert.equal(await exists(symlinkClone),true,'symlink entry must never be removed or followed');
+  assert.equal(await exists(path.join(sentinel,'keep.txt')),true,'symlink target outside X/ must stay intact');
+  assert.equal(await exists(wrongName),true,'non-matching directory name must be preserved');
+  assert.equal(await exists(foreignClone),true,'foreign bundle clone dir must be preserved');
+ }finally{
+  await rm(root,{recursive:true,force:true});
+ }
+});
+
+test('Row 846: pruneOrphanedCodeSignClones bounds total foreground time across discovery, ps and slow removal',async()=>{
+ const {mkdir,utimes,writeFile}=await import('node:fs/promises');
+ const {pruneOrphanedCodeSignClones}=await import('./kernel-browser-macos.mjs');
+ const root=await mkdtemp(tmpdir()+'/chariox-r846-deadline-');
+ const xDir=path.join(root,'X');
+ const chromeDir=path.join(xDir,'com.google.Chrome.code_sign_clone');
+ const baseNow=Date.now()+24*3600_000;
+ const setOld=async dir=>{const at=new Date(baseNow-2*3600_000);await utimes(dir,at,at);};
+ try{
+  await mkdir(chromeDir,{recursive:true});
+  const orphan1=path.join(chromeDir,'code_sign_clone.Slow01');
+  const orphan2=path.join(chromeDir,'code_sign_clone.Slow02');
+  for(const dir of [orphan1,orphan2]){
+   await mkdir(dir,{recursive:true});
+   await writeFile(path.join(dir,'marker'),'x');
+   await setOld(dir);
+  }
+  const psOutput='  503 1-02:03:04 Mon Dec  4 03:56:56 2026 /usr/sbin/syslogd';
+
+  // 1. Elapsed discovery/ps time counts against the entry deadline and prevents removal from starting.
+  let clock=baseNow;
+  const removedDuringDiscoveryTimeout=[];
+  const discoveryBounded=await pruneOrphanedCodeSignClones({
+   platform:'darwin',
+   translocationDir:xDir,
+   now:()=>clock,
+   deadlineMs:100,
+   runCommand:async()=>{clock+=150;return {stdout:psOutput};},
+   removeEntry:async target=>{removedDuringDiscoveryTimeout.push(target);},
+  });
+  assert.equal(discoveryBounded.timedOut,true);
+  assert.equal(discoveryBounded.removed,0);
+  assert.deepEqual(removedDuringDiscoveryTimeout,[]);
+
+  // 2. A hung in-progress removal cannot hold startup/stop past deadlineMs or start deleting the next orphan.
+  const startedRemovals=[];
+  let settleHungRemoval;
+  const hungPromise=new Promise((_,reject)=>{settleHungRemoval=reject;});
+  const wallStart=Date.now();
+  const removalBounded=await pruneOrphanedCodeSignClones({
+   platform:'darwin',
+   translocationDir:xDir,
+   now:()=>baseNow,
+   deadlineMs:40,
+   runCommand:async()=>({stdout:psOutput}),
+   removeEntry:target=>{startedRemovals.push(target);return hungPromise;},
+  });
+  const wallElapsed=Date.now()-wallStart;
+  assert.equal(removalBounded.timedOut,true);
+  assert.equal(removalBounded.removed,0);
+  assert.equal(startedRemovals.length,1,'must not start deleting a second orphan after deadline');
+  assert(wallElapsed<1000,`expected bounded foreground return, took ${wallElapsed}ms`);
+  // Settle the background removal with an error to verify zero unhandled rejections.
+  settleHungRemoval(new Error('late rm failure'));
+  await new Promise(resolve=>setTimeout(resolve,10));
+ }finally{
+  await rm(root,{recursive:true,force:true});
  }
 });

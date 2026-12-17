@@ -20,6 +20,7 @@ pub(super) async fn approve(
             Some(KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
 }
 
 /// Opens a real window through the terminal popup and returns it.

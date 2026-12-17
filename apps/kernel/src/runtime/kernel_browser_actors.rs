@@ -19,7 +19,7 @@ pub(crate) const TAB_TAKEN_OVER_REFUSAL: &str = "MD-3: human_takeover: a person 
 
 mod tabs;
 use tabs::BrowserTabActivity;
-pub(crate) use tabs::HandoffTabReservation;
+pub(crate) use tabs::{filter_tabs, HandoffTabReservation, TabOwnerFilter};
 
 pub(crate) struct KernelBrowserActors {
     tab_activity: BrowserTabActivity,
@@ -142,7 +142,19 @@ impl KernelBrowserActors {
                 }
                 let action = creation_actions[id].as_str()?;
                 let actor = self.tab_activity.creation_actor(action)?;
-                Some((id.to_string(), actor.clone()))
+                let room = self.tab_activity.creation_source_room(action);
+                Some((id.to_string(), actor.clone(), room))
+            })
+            .collect::<Vec<_>>();
+        let discovered_openers = tabs
+            .iter()
+            .filter_map(|tab| {
+                let id = tab["tab_id"].as_str()?;
+                if self.tab(id).is_ok() {
+                    return None;
+                }
+                let opener = tab["opener_tab_id"].as_str()?;
+                Some((id.to_string(), opener.to_string()))
             })
             .collect::<Vec<_>>();
         let observations = tabs
@@ -189,10 +201,16 @@ impl KernelBrowserActors {
             }));
         }
         self.host_tabs.retain(|tab, _| retained.contains(tab));
-        for (tab, actor) in &discovered {
-            self.opened_tab(actor.clone(), tab);
+        for (tab, actor, room) in &discovered {
+            self.opened_tab_in_room(actor.clone(), tab, room.as_deref());
         }
-        Ok(discovered)
+        for (tab, opener) in &discovered_openers {
+            self.tab_activity.inherit_owner_room(tab, opener);
+        }
+        Ok(discovered
+            .into_iter()
+            .map(|(tab, actor, _)| (tab, actor))
+            .collect())
     }
     pub(crate) fn has_live_tabs(&self) -> bool {
         self.generation > 0 && !self.tabs.snapshot().0.is_empty()
@@ -917,10 +935,22 @@ impl KernelBrowserActors {
     pub(crate) fn persist_tab_openers(&mut self, path: std::path::PathBuf) {
         self.tab_activity.persist_at(path);
     }
+    #[cfg(test)]
     pub(crate) fn opened_tab(&mut self, actor: EnvironmentActor, tab: &str) {
+        self.opened_tab_in_room(actor, tab, None);
+    }
+    pub(crate) fn tab_owner_room(&self, tab: &str) -> Option<String> {
+        self.tab_activity.owner_room(tab)
+    }
+    pub(crate) fn opened_tab_in_room(
+        &mut self,
+        actor: EnvironmentActor,
+        tab: &str,
+        owner_room: Option<&str>,
+    ) {
         self.tab_activity
             .touch_agent_use(&actor, tab, Instant::now());
-        self.tab_activity.opened(actor, tab);
+        self.tab_activity.opened_in_room(actor, tab, owner_room);
     }
     /// Row 755: an agent's own live tab (not held by or pending human takeover, and not reserved
     /// by an owner hand-off) to reuse when the agent calls `open` without `new_tab: true`. Never
@@ -2321,5 +2351,103 @@ mod visible_tab_tests {
             model.reusable_agent_tab("agent:a"),
             Some(("host-tab-a".into(), 1))
         );
+    }
+
+    #[test]
+    fn row871_room_and_person_tab_ownership_filters_inherits_popups_and_persists() {
+        let dir = crate::test_support::TestTempDir::new("row871-tab-owners");
+        let persist = dir.path().join("tab-openers.json");
+
+        let mut model = KernelBrowserActors::default();
+        model.persist_tab_openers(persist.clone());
+        let base_state = json!({
+            "generation": 1,
+            "active_tab_id": "tab-person",
+            "tabs": [
+                {"tab_id": "tab-person", "document_id": "d0"},
+                {"tab_id": "tab-room1-agent", "document_id": "d1"},
+                {"tab_id": "tab-room1-human", "document_id": "d2"},
+                {"tab_id": "tab-room2-agent", "document_id": "d3"}
+            ]
+        });
+        model.reconcile(&base_state).unwrap();
+        let owner = || EnvironmentActor::new("owner", EnvironmentActorKind::Human, "Human");
+        model.opened_tab_in_room(owner(), "tab-person", None);
+        model.opened_tab_in_room(actor("agent:a1"), "tab-room1-agent", Some("room-1"));
+        model.opened_tab_in_room(owner(), "tab-room1-human", Some("room-1"));
+        model.opened_tab_in_room(actor("agent:a2"), "tab-room2-agent", Some("room-2"));
+
+        // Popup opened from a Room 1 tab inherits room-1; popup from person tab stays person-owned.
+        let with_popups = json!({
+            "generation": 1,
+            "active_tab_id": "tab-person",
+            "tabs": [
+                {"tab_id": "tab-person", "document_id": "d0"},
+                {"tab_id": "tab-room1-agent", "document_id": "d1"},
+                {"tab_id": "tab-room1-human", "document_id": "d2"},
+                {"tab_id": "tab-room2-agent", "document_id": "d3"},
+                {"tab_id": "tab-room1-popup", "document_id": "d4", "opener_tab_id": "tab-room1-human"},
+                {"tab_id": "tab-person-popup", "document_id": "d5", "opener_tab_id": "tab-person"}
+            ]
+        });
+        model.reconcile(&with_popups).unwrap();
+
+        let mut all = with_popups.clone();
+        model.project_tabs(&mut all);
+        assert_eq!(all["tabs"][0]["owner_room_id"], Value::Null);
+        assert_eq!(all["tabs"][1]["owner_room_id"], "room-1");
+        assert_eq!(all["tabs"][2]["owner_room_id"], "room-1");
+        assert_eq!(all["tabs"][3]["owner_room_id"], "room-2");
+        assert_eq!(all["tabs"][4]["owner_room_id"], "room-1");
+        assert_eq!(all["tabs"][5]["owner_room_id"], Value::Null);
+
+        // Person filter keeps only person tabs and keeps active_tab_id (tab-person).
+        let mut person_view = all.clone();
+        filter_tabs(&mut person_view, &TabOwnerFilter::Person);
+        let person_ids: Vec<&str> = person_view["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tab_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(person_ids, vec!["tab-person", "tab-person-popup"]);
+        assert_eq!(person_view["active_tab_id"], "tab-person");
+
+        // Room 1 filter keeps only Room 1 tabs and clears unrelated active_tab_id.
+        let mut room1_view = all.clone();
+        filter_tabs(&mut room1_view, &TabOwnerFilter::Room("room-1".into()));
+        let room1_ids: Vec<&str> = room1_view["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tab_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            room1_ids,
+            vec!["tab-room1-agent", "tab-room1-human", "tab-room1-popup"]
+        );
+        assert_eq!(room1_view["active_tab_id"], Value::Null);
+
+        // Room 2 filter keeps only Room 2 tabs.
+        let mut room2_view = all.clone();
+        filter_tabs(&mut room2_view, &TabOwnerFilter::Room("room-2".into()));
+        let room2_ids: Vec<&str> = room2_view["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tab_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(room2_ids, vec!["tab-room2-agent"]);
+
+        // Restart / reload preserves room ownership for every surviving tab.
+        let mut reloaded = KernelBrowserActors::default();
+        reloaded.persist_tab_openers(persist);
+        let mut after_reload = with_popups.clone();
+        reloaded.reconcile(&after_reload).unwrap();
+        reloaded.project_tabs(&mut after_reload);
+        assert_eq!(after_reload["tabs"][0]["owner_room_id"], Value::Null);
+        assert_eq!(after_reload["tabs"][1]["owner_room_id"], "room-1");
+        assert_eq!(after_reload["tabs"][3]["owner_room_id"], "room-2");
+        assert_eq!(after_reload["tabs"][4]["owner_room_id"], "room-1");
     }
 }

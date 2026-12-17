@@ -5,6 +5,7 @@ mod agent_events;
 mod agent_messaging_tools;
 mod agent_peek_tools;
 mod agent_run_tool;
+pub(crate) mod camera;
 mod credential_tools;
 mod extension_tools;
 mod jobs;
@@ -17,6 +18,7 @@ mod skill_tools;
 mod slice_tools;
 mod terminal_tools;
 mod validation;
+pub(crate) mod wifi;
 mod workflow_tools;
 mod workspace_live_sync_tools;
 pub(crate) use agent_events::{

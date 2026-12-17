@@ -52,10 +52,13 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        let forbidden = restricted_request(request) || self.answers_a_person_only_card(request);
-        if forbidden {
+        if restricted_request(request) || is_agent_messages_write(request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::PersonCard.error());
         }
         Ok(())
     }
@@ -80,6 +83,19 @@ impl KernelRuntimeState {
                     "only this kernel's owner uses the owner's gateway grant",
                 ))
             };
+        }
+        if is_agent_messages_write(request) {
+            let owner = if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                self.reach_for_id(grant_id)
+                    .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?
+                    .owner_user_id
+            } else if grant_id.starts_with("sudo:") {
+                self.sudo_window_bound(grant_id)?.owner_user_id
+            } else {
+                self.grant_owner(grant_id)?
+            };
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::HumanOnly.error());
         }
         if grant_id.starts_with(super::reach::REACH_PREFIX) {
             return self.authorize_reach_request(grant_id, request);
@@ -116,7 +132,18 @@ impl KernelRuntimeState {
         }
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
-            return Err(Refusal::HumanOnly.error());
+            return Err(Refusal::PersonCard.error());
+        }
+        // A time-limit card is any of the owner's agents' to answer, except the agent's own: like
+        // `SetAgentDeadline`, no agent extends itself.
+        if let LocalDaemonRequest::RespondToInteraction(answer) = request {
+            if super::super::agent_deadline_status::deadline_card_agent(&answer.interaction_id)
+                == Some(caller.agent_id.as_str())
+            {
+                return Err(error(
+                    "an agent does not answer its own time limit: the person or another agent does",
+                ));
+            }
         }
         // No session has an empty id, so the request cannot work as written.
         if matches!(
@@ -224,16 +251,22 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
-        let forbidden = carries_passkey(request)
+        let agent_messages_write = !on_behalf_of
+            .grant_id
+            .starts_with(super::reach::OWNER_GRANT_PREFIX)
+            && is_agent_messages_write(request);
+        let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
+        if carries_passkey(request)
             || restricted_request(request)
             || kept_from_agents
-            || self.answers_a_person_only_card(request);
-        if forbidden {
-            self.audit_human_only_denial(
-                &format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id),
-                &on_behalf_of.harness,
-            );
+            || agent_messages_write
+        {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(Refusal::PersonCard.error());
         }
         Ok(())
     }
@@ -339,6 +372,8 @@ impl KernelRuntimeState {
     pub(crate) fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
         crate::runtime::state::machine_acquisition::is_machine_acquisition_decision(
             &answer.interaction_id,
+        ) || crate::runtime::state::messages_runtime::is_sms_send_preview_interaction_id(
+            &answer.interaction_id,
         ) || self.interaction_person_only(answer)
     }
 
@@ -406,6 +441,20 @@ fn carries_passkey(request: &LocalDaemonRequest) -> bool {
     }
 }
 
+/// Outbound SMS writes an agent cannot execute through a gateway or external-agent grant:
+/// only a human terminal (or a local Room agent through its own send-preview gate) may send
+/// or alter standing-send rules (row 1336).
+pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send { .. }
+                | crate::local::MessagesCommand::SetRules { .. }
+                | crate::local::MessagesCommand::ProposeAgentReply { .. }
+        })
+    )
+}
+
 /// Request shapes a grant holder never sends, locally or through the gateway:
 /// credentials, pairing, relay and Cloud identity, remote admission, protected
 /// configuration. It reads no state, so the origin and the target call the same function.
@@ -416,6 +465,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
             LocalDaemonRequest::RequestKernelAccess(_)
             | LocalDaemonRequest::GetKernelAccessStatus(_)
             | LocalDaemonRequest::CoverKernelAccessProcess(_)
+            | LocalDaemonRequest::CoverKernelAccessJob(_)
                 | LocalDaemonRequest::ManageCredentialVault(_)
                 | LocalDaemonRequest::OwnerVault(_)
                 | LocalDaemonRequest::SetProjectEnvironmentSecret(_)
@@ -428,6 +478,9 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                             | crate::local::LockCommand::SetPin { .. }
                             | crate::local::LockCommand::ClearPin { .. }
                     )
+                        | crate::local::DeviceCommand::Camera(
+                            crate::local::CameraCommand::SetPolicy { .. }
+                        )
                 })
                 | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
                 // Single-entry credential fetches can carry literal injection headers; listing

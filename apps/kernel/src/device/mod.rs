@@ -21,6 +21,12 @@ mod airplane_tests;
 mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
+pub(crate) mod camera;
+mod camera_linux;
+mod camera_mock;
+#[cfg(test)]
+mod camera_tests;
+mod camera_viewfinder;
 mod contacts;
 #[cfg(test)]
 mod contacts_tests;
@@ -39,7 +45,7 @@ mod mobile;
 mod mobile_tests;
 mod network;
 #[cfg(test)]
-mod network_tests;
+pub(crate) mod network_tests;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
@@ -69,7 +75,7 @@ mod vcard_tests;
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
-pub(crate) use shell::Shell;
+pub(crate) use shell::{Shell, ShellAlert};
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
@@ -186,7 +192,9 @@ enum Bus {
 pub struct DeviceServices {
     environment: DeviceEnvironment,
     bluetooth_scan: bluetooth::Scan,
+    contacts_undo: contacts::ImportUndoStore,
     lock: lock::LockController,
+    camera: std::sync::Arc<camera::CameraController>,
     panels: Panels,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
@@ -206,9 +214,17 @@ const ADDRESS_BOOK: (&str, &str) = (
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
         let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let camera = std::sync::Arc::new(camera::CameraController::for_environment(
+            &environment.settings_dir,
+            environment.runtime_dir.clone(),
+            environment.tool_path.clone(),
+            environment.waits.call,
+        ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            contacts_undo: contacts::ImportUndoStore::new(),
             lock,
+            camera,
             environment,
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
@@ -216,8 +232,62 @@ impl DeviceServices {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_mock_camera(environment: DeviceEnvironment, save_dir: PathBuf) -> Self {
+        let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let camera = std::sync::Arc::new(camera::CameraController::with_mock_backend(
+            &environment.settings_dir,
+            save_dir,
+        ));
+        Self {
+            bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            contacts_undo: contacts::ImportUndoStore::new(),
+            lock,
+            camera,
+            environment,
+            panels: Panels::new(),
+            radio_lock: tokio::sync::Mutex::new(()),
+            notification_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
+        self.camera.policy()
+    }
+
+    pub(crate) fn stop_camera_preview(&self) {
+        self.camera.stop_preview();
+    }
+
+    pub(crate) async fn handle_camera_for_actor(
+        &self,
+        command: crate::local::CameraCommand,
+        actor: &str,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        let result = self.camera.run(command, actor, &self.panels).await;
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn(
+                "Device camera request refused",
+                serde_json::json!({"code": code}),
+            );
+        }
+        result
+    }
+
+    pub(crate) async fn wait_camera_change(
+        &self,
+        since_revision: u64,
+        timeout: Duration,
+    ) -> (bool, u64) {
+        self.camera.wait_for_change(since_revision, timeout).await
+    }
+
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
+    }
+
+    pub(crate) fn locked_since_ms(&self) -> Option<u64> {
+        self.lock.locked_since_ms()
     }
 
     pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -245,6 +315,18 @@ impl DeviceServices {
     }
 
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+        self.handle_with_wifi(command, |_, _| async { Ok(None) })
+            .await
+    }
+
+    pub(crate) async fn handle_with_wifi<F>(
+        &self,
+        command: DeviceCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         let changes = command.area().filter(|_| !command.is_read());
         let changes_areas = matches!(
             command,
@@ -263,7 +345,7 @@ impl DeviceServices {
             }
             _ => None,
         };
-        let result = self.run(command).await;
+        let result = self.run(command, password).await;
         // The message can name a network or a device. Only the reason code is public.
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn("Device request refused", serde_json::json!({"code": code}));
@@ -281,6 +363,9 @@ impl DeviceServices {
                 ] {
                     self.panels.tell(Followed::Area(radio));
                 }
+            }
+            if area == DeviceArea::Notifications {
+                self.panels.tell(Followed::Area(DeviceArea::Lock));
             }
         }
         if changes_areas {
@@ -305,7 +390,14 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
-    async fn run(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
+    async fn run<F>(
+        &self,
+        command: DeviceCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         let waits = self.environment.waits;
         match command {
             DeviceCommand::Airplane(command) => self.airplane(command).await,
@@ -316,7 +408,7 @@ impl DeviceServices {
             DeviceCommand::Wifi(command) => {
                 let system = self.system(waits.call).await?;
                 let wifi = network::Wifi::new(&system, waits.wifi_join)
-                    .run(command)
+                    .run(command, password)
                     .await?;
                 Ok(DeviceResult::Wifi { wifi })
             }
@@ -360,7 +452,9 @@ impl DeviceServices {
             }
             DeviceCommand::Contacts(command) => {
                 let session = self.request_bus(Bus::Session, waits.call).await?;
-                let contacts = contacts::Contacts::new(&session).run(command).await?;
+                let contacts = contacts::Contacts::new(&session, Some(&self.contacts_undo))
+                    .run(command)
+                    .await?;
                 Ok(DeviceResult::Contacts { contacts })
             }
             DeviceCommand::Lock(command) => {
@@ -381,6 +475,12 @@ impl DeviceServices {
                     )
                     .await?;
                 Ok(DeviceResult::Lock { lock })
+            }
+            DeviceCommand::Camera(command) => {
+                let camera = self.handle_camera_for_actor(command, "ui").await?;
+                Ok(DeviceResult::Camera {
+                    camera: Box::new(camera),
+                })
             }
         }
     }
@@ -432,6 +532,7 @@ impl DeviceServices {
                 },
                 DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
                 DeviceArea::Lock => self.lock_availability(&system, &session).await,
+                DeviceArea::Camera => self.camera.availability().await,
             };
             areas.push(DeviceAreaStatus { area, availability });
         }
@@ -563,6 +664,7 @@ async fn follow_source(
         Followed::Area(DeviceArea::Lock) => {
             lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
         }
+        Followed::Area(DeviceArea::Camera) => {}
     }
 }
 
@@ -658,6 +760,10 @@ const LOG_COMPONENT: &str = "daemon.device";
 
 fn log_warn(message: &str, fields: serde_json::Value) {
     crate::logging::warn_with_fields(LOG_COMPONENT, message, fields);
+}
+
+fn log_info(message: &str, fields: serde_json::Value) {
+    crate::logging::info_with_fields(LOG_COMPONENT, message, fields);
 }
 
 fn log_debug(message: &str, fields: serde_json::Value) {

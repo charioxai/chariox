@@ -38,20 +38,40 @@ impl KernelRuntimeState {
         if !should_check_snapshot {
             return result;
         }
-        let projected_snapshot = match self.session_snapshot_projection_for_attachment(
-            session_id,
-            attachment_id,
-            self.session_projection_change_sequence(),
-        ) {
-            Ok(mut snapshot) => {
-                snapshot.metadata.last_event_id = self.session_projection_change_sequence();
-                Box::new(
-                    (!previous_snapshot_for_compare
-                        .as_ref()
-                        .is_some_and(|previous| same_snapshot_data(previous, &snapshot)))
-                    .then_some(snapshot),
+        // The snapshot reads durable state and the process table; run it off Tokio's
+        // async workers so periodic subscription reconciliation cannot starve relay I/O
+        // or interactive card replies.
+        let runtime_state = self.clone();
+        let owned_session_id = session_id.to_owned();
+        let owned_attachment_id = attachment_id.to_owned();
+        let snapshot_result = tokio::task::spawn_blocking(move || {
+            let sequence = runtime_state.session_projection_change_sequence();
+            runtime_state
+                .session_snapshot_projection_for_attachment(
+                    &owned_session_id,
+                    &owned_attachment_id,
+                    sequence,
                 )
-            }
+                .map(|mut snapshot| {
+                    snapshot.metadata.last_event_id =
+                        runtime_state.session_projection_change_sequence();
+                    snapshot
+                })
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(DaemonError::LocalTransport {
+                operation: "build subscription session snapshot",
+                message: error.to_string(),
+            })
+        });
+        let projected_snapshot = match snapshot_result {
+            Ok(snapshot) => Box::new(
+                (!previous_snapshot_for_compare
+                    .as_ref()
+                    .is_some_and(|previous| same_snapshot_data(previous, &snapshot)))
+                .then_some(snapshot),
+            ),
             Err(DaemonError::SessionNotFound { .. })
             | Err(DaemonError::AttachmentNotFound { .. })
             | Err(DaemonError::AttachmentNotInSession { .. }) => {

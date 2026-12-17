@@ -44,6 +44,8 @@ pub(crate) enum UserOnly {
     AccessGrant,
     /// Browser decisions of the user's own domain.
     UserDomain,
+    /// Outbound SMS send-preview confirmation (`sms_reply_approval`).
+    SmsSend,
     /// Anything the kernel marked critical.
     Critical,
     /// Any other kernel operation: acquiring or starting a machine, installs, unclassified.
@@ -74,6 +76,8 @@ pub(crate) fn user_only(
         Some(UserOnly::Payment)
     } else if interaction.app_confirmation().is_some() {
         Some(UserOnly::AppConfirmation)
+    } else if super::messages_runtime::is_sms_send_preview_decision(interaction) {
+        Some(UserOnly::SmsSend)
     } else if pending.passkey_prompt.is_some()
         || interaction
             .choices()
@@ -732,13 +736,25 @@ impl KernelRuntimeOwnedState {
             "child_agent_id": child,
             "child_alias": alias,
             "question": question,
-            "choices": interaction.choices().iter().map(|choice| serde_json::json!({
-                "id": choice.id(),
-                "label": choice.label(),
-            })).collect::<Vec<_>>(),
+            "choices": interaction.choices().iter().map(|choice| {
+                let mut item = serde_json::json!({
+                    "id": choice.id(),
+                    "label": choice.label(),
+                });
+                if let Some(description) = choice.description() {
+                    item["description"] = description.into();
+                }
+                item
+            }).collect::<Vec<_>>(),
             "text_allowed": interaction.custom_choice().is_some(),
             "needs_answer": true,
         });
+        if let Some(description) = interaction
+            .custom_choice()
+            .and_then(|custom| custom.description())
+        {
+            payload["reply_description"] = description.into();
+        }
         if session_id != holder_room {
             payload["room_id"] = session_id.into();
         }
@@ -1112,7 +1128,7 @@ impl KernelRuntimeState {
             None,
             Some(AgentInteractionAnswer::Holder(holder)),
         ) {
-            Ok(()) => {
+            Ok(outcome) => {
                 self.audit_interaction_answered(
                     session_id,
                     interaction_id,
@@ -1123,6 +1139,9 @@ impl KernelRuntimeState {
                         child: &child,
                     }),
                 );
+                if outcome == crate::local::InteractionOutcome::Dismissed {
+                    return Ok(ChildDecisionStatus::Dismissed);
+                }
                 self.schedule_question_answer_delivery(interaction_id)?;
                 Ok(ChildDecisionStatus::Answered)
             }
@@ -1197,6 +1216,8 @@ impl KernelRuntimeState {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ChildDecisionStatus {
     Answered,
+    /// The waiting card was hidden everywhere while its child keeps waiting.
+    Dismissed,
     Passed,
     /// The caller does not hold this decision (any more).
     NotHolder,

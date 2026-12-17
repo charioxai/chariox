@@ -53,7 +53,20 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   // event-bound document owner. Stored state may lag a committed navigation.
   const tab=await (host.mirrorTarget??host.displayTarget).call(host,command),policy=host.protection,generation=host.generation;
   let document=tab.document_id;
-  const window=host.chromeWindows.current().tabbed,browser=host.browser;
+  const watchHolder = `visible-page-${randomUUID()}`;
+  let watchReleased = false;
+  let leaseOwned = false;
+  const releaseWatch = async () => {
+    if (watchReleased) return;
+    watchReleased = true;
+    await host.releaseWatchedWindow?.(tab.tab_id, watchHolder)?.catch(() => {});
+  };
+  await host.ensureWatchedWindow?.(tab, watchHolder);
+  try {
+  const window = typeof host.chromeWindows.resolveForTarget === 'function'
+    ? await host.chromeWindows.resolveForTarget(tab.target_id)
+    : host.chromeWindows.current().tabbed;
+  const browser=host.browser;
   if(window?.role!=='tabbed'||typeof window.isCurrent!=='function'||!window.isCurrent()||!Number.isSafeInteger(window.xid)||window.xid<=1)refuse();
   const frameProof=browser.currentPageFrame?.(tab.target_id);
   let connection,sessionId;
@@ -134,7 +147,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const attestation={proven:()=>proofs.get(connection)?.get(tab.target_id)===proofKey,
    prove:()=>{const proven=proofs.get(connection)??new Map();proven.set(tab.target_id,proofKey);proofs.set(connection,proven);}};
   const lease={binding_id:`host-page-region-${randomUUID()}`,document_id:document,sequence:window.window_generation,
-   isAlive:alive,isCurrent:current,close:async()=>{closed=true;closeObserver();}};
+   isAlive:alive,isCurrent:current,close:async()=>{closed=true;closeObserver();await releaseWatch();}};
   installObserver();
   const args={window,viewport,attestation,followsDocument:follows,validateCurrent:current,publishCurrent:publishable,cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>alive()&&window.isPageCurrentCached(tab.target_id):undefined,occluded:async()=>{
     if(typeof host.chromeWindows.inWindowOverNow!=='function')throw Error('MP-11: visible page occlusion unavailable');
@@ -145,10 +158,12 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
     // A resize does not change the page: the same Tab and document, now on the new window.
     if(rebind.tab_id!==tab.tab_id||rebind.regionLease.document_id!==document)refuse();
     await rebindRegion(host,rebind,{lease,args,window,tab,policy,generation,Capture});
+    leaseOwned=true;
     if(follows)rebind.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();rebind.park(false);});
     return null;
    }
    const result=await createRegionDisplay({host,command,scope,signal,target:{kind:'visible_page'},lease,args,window,tab,policy,generation,Capture});
+   leaseOwned=true;
    const stream=host.displays.get(result.subscription_id);
    // Row 487 (local 1015): a viewer that asked keeps this subscription across a resize of the Browser window.
    if(command.resize_rebind===true&&stream){stream.resizeRebind=true;stream.subscribeCommand={...command};stream.rebindSource=signal=>rebindVisiblePage(host,stream,signal,{Capture});}
@@ -159,6 +174,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    stream.tabDisplay=true;
    return {...result,tab_display:true,...rebindable};
   }catch(error){closed=true;closeObserver();throw error;}
+  }catch(error){if(!leaseOwned)await releaseWatch();throw error;}
   }
 }
 // MP-08/MP-10/MP-11: a private source hint can reuse only this exact live

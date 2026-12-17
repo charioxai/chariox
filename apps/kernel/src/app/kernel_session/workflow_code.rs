@@ -3,9 +3,9 @@ use super::*;
 impl<'a> KernelSessionService<'a> {
     #[allow(
         clippy::too_many_arguments,
-        reason = "Preserve the existing apply_workflow_code_definition_with_rebindings_and_alias_base operation signature and explicit context arguments"
+        reason = "Preserve the existing workflow-code apply arguments while carrying optional catalog provenance"
     )]
-    pub(super) fn apply_workflow_code_definition_with_rebindings_and_alias_base(
+    pub(super) fn apply_workflow_code_definition_with_rebindings_alias_base_and_registry_source(
         &mut self,
         session_id: &str,
         definition: &WorkflowCodeDefinition,
@@ -15,6 +15,7 @@ impl<'a> KernelSessionService<'a> {
         provider_rebindings: &[crate::workflow_code::WorkflowCodeProviderRebinding],
         agent_rebindings: &[crate::workflow_code::WorkflowCodeAgentRebinding],
         alias_base: Option<&str>,
+        registry_source: Option<crate::session::WorkflowRegistrySource>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         self.authorize()?;
         if self.app.config().room_agent_tools
@@ -174,26 +175,16 @@ impl<'a> KernelSessionService<'a> {
         self.authorize()?;
         let session_store = self.app.session_state_store();
         let mut sessions = session_store.write();
-        let report = if let Some(alias_base) = alias_base {
-            sessions.apply_workflow_code_definition_with_alias_base(
-                session_id,
-                &definition,
-                &node_agent_ids,
-                limits,
-                created_by_user_id.clone(),
-                controlled_by_metaagent_id.clone(),
-                Some(alias_base),
-            )?
-        } else {
-            sessions.apply_workflow_code_definition(
-                session_id,
-                &definition,
-                &node_agent_ids,
-                limits,
-                created_by_user_id.clone(),
-                controlled_by_metaagent_id.clone(),
-            )?
-        };
+        let report = sessions.apply_workflow_code_definition_with_options(
+            session_id,
+            &definition,
+            &node_agent_ids,
+            limits,
+            created_by_user_id.clone(),
+            controlled_by_metaagent_id.clone(),
+            alias_base,
+            registry_source,
+        )?;
         drop(sessions);
 
         self.app.durable_state_store().append_event(

@@ -106,13 +106,22 @@ impl CommandRouter {
         let args = serde_json::from_value::<AgentsRunArgs>(arguments)
             .map_err(|error| agents_run_error(format!("invalid tool arguments: {error}")))?;
         validate_workers(&args.workers)?;
-        if session
-            .active_prompt_for_agent(caller.id())
-            .is_none_or(|prompt| prompt.id() != args.origin_prompt_id)
-        {
-            return Err(agents_run_error(
-                "origin_prompt_id is not this running turn's; use the exact id from this turn's hidden context",
-            ));
+        match session.active_prompt_for_agent(caller.id()) {
+            Some(prompt) if prompt.id() == args.origin_prompt_id => {}
+            // Row 1274: only the caller's own running turn is named.
+            Some(prompt) => {
+                return Err(agents_run_error(
+                    crate::runtime::state::earlier_turn_id_refusal(
+                        "origin_prompt_id is not this running turn's",
+                        prompt.id(),
+                    ),
+                ));
+            }
+            None => {
+                return Err(agents_run_error(
+                    "origin_prompt_id is not this running turn's; use the exact id from this turn's hidden context",
+                ));
+            }
         }
         let mut items = Vec::with_capacity(args.workers.len());
         let mut waited = Vec::new();
@@ -237,7 +246,9 @@ impl CommandRouter {
             state: self.runtime_state.clone(),
         };
         let brief = crate::transport::runtime_tools::SendAgentMessageArgs {
-            agent: waited.agent.clone(),
+            agent: Some(waited.agent.clone()),
+            agents: None,
+            scope: None,
             room: None,
             kernel: None,
             message: worker.brief.clone(),

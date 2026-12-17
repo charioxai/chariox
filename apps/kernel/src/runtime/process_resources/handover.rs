@@ -50,6 +50,8 @@ impl ReleasedJobs {
 /// of leaving detached workloads orphaned.
 pub(crate) struct UnreadableReleased {
     name: String,
+    /// Memory domains are cgroups, which only Linux has.
+    #[cfg(target_os = "linux")]
     cgroup: Option<std::path::PathBuf>,
     tree: Option<sampling::Owned>,
 }
@@ -61,6 +63,7 @@ impl UnreadableReleased {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
+        #[cfg(target_os = "linux")]
         let cgroup = part
             .get("cgroup")
             .cloned()
@@ -69,7 +72,12 @@ impl UnreadableReleased {
             .get("tree")
             .cloned()
             .and_then(|value| serde_json::from_value::<sampling::Owned>(value).ok());
-        Self { name, cgroup, tree }
+        Self {
+            name,
+            #[cfg(target_os = "linux")]
+            cgroup,
+            tree,
+        }
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -77,20 +85,24 @@ impl UnreadableReleased {
     }
 
     pub(crate) fn pids(&self) -> Vec<u32> {
-        let mut pids: Vec<u32> = self
+        let pids: Vec<u32> = self
             .tree
             .as_ref()
             .into_iter()
             .flat_map(sampling::Owned::alive)
             .collect();
         #[cfg(target_os = "linux")]
-        if let Some(cgroup) = self.cgroup.as_deref() {
-            for pid in super::cgroup::handed_over_members(cgroup) {
-                if !pids.contains(&pid) {
-                    pids.push(pid);
+        let pids = {
+            let mut pids = pids;
+            if let Some(cgroup) = self.cgroup.as_deref() {
+                for pid in super::cgroup::handed_over_members(cgroup) {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
                 }
             }
-        }
+            pids
+        };
         pids
     }
 

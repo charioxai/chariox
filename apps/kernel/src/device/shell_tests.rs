@@ -44,11 +44,21 @@ async fn a_card_is_shown_as_a_chariox_notification_and_replaced_in_place() {
     assert!(shell.present());
 
     let id = shell
-        .show(None, "PR #976 is ready", "Two comments left")
+        .show(
+            None,
+            "PR #976 is ready",
+            "Two comments left",
+            ShellAlert::notice(),
+        )
         .await
         .unwrap();
     let again = shell
-        .show(Some(id), "Reviewer sent 2 more notifications", "")
+        .show(
+            Some(id),
+            "Reviewer sent 2 more notifications",
+            "",
+            ShellAlert::notice(),
+        )
         .await;
 
     assert_eq!(again, Some(id), "an update keeps the notification's place");
@@ -64,6 +74,9 @@ async fn a_card_is_shown_as_a_chariox_notification_and_replaced_in_place() {
                 body: "Two comments left".into(),
                 actions: vec![],
                 desktop_entry: Some("chariox".into()),
+                urgency: Some(1),
+                category: Some("x-chariox.notice".into()),
+                fb_profile: Some("full".into()),
                 expire_timeout: -1,
             },
             Sent {
@@ -75,6 +88,9 @@ async fn a_card_is_shown_as_a_chariox_notification_and_replaced_in_place() {
                 body: String::new(),
                 actions: vec![],
                 desktop_entry: Some("chariox".into()),
+                urgency: Some(1),
+                category: Some("x-chariox.notice".into()),
+                fb_profile: Some("full".into()),
                 expire_timeout: -1,
             },
         ]
@@ -100,7 +116,10 @@ async fn text_is_escaped_only_for_a_service_that_reads_the_body_as_markup() {
         let _service = world.serve(&machine.bus).await;
         let mut shell = machine.services.shell().await.unwrap();
 
-        shell.show(None, "a < b", body).await.unwrap();
+        shell
+            .show(None, "a < b", body, ShellAlert::notice())
+            .await
+            .unwrap();
 
         let sent = world.sent(1).await;
         assert_eq!(sent[0].body, shown);
@@ -114,7 +133,10 @@ async fn closing_takes_the_notification_off_the_shell() {
     let world = ShellWorld::phosh();
     let _service = world.serve(&machine.bus).await;
     let mut shell = machine.services.shell().await.unwrap();
-    let id = shell.show(None, "Done", "").await.unwrap();
+    let id = shell
+        .show(None, "Done", "", ShellAlert::notice())
+        .await
+        .unwrap();
 
     shell.close(id).await;
 
@@ -127,7 +149,9 @@ async fn a_session_without_a_notification_service_shows_nothing_and_sees_one_sta
     let mut shell = machine.services.shell().await.unwrap();
     assert!(!shell.present());
     assert_eq!(
-        shell.show(None, "Nobody shows this", "").await,
+        shell
+            .show(None, "Nobody shows this", "", ShellAlert::notice())
+            .await,
         None,
         "a missing service is not an error anyone sees"
     );
@@ -135,7 +159,10 @@ async fn a_session_without_a_notification_service_shows_nothing_and_sees_one_sta
     let world = ShellWorld::phosh();
     let service = world.serve(&machine.bus).await;
     assert_eq!(shell.presence_changed().await, Some(true));
-    assert!(shell.show(None, "Shown", "").await.is_some());
+    assert!(shell
+        .show(None, "Shown", "", ShellAlert::notice())
+        .await
+        .is_some());
 
     stop(service).await;
     assert_eq!(shell.presence_changed().await, Some(false));
@@ -148,7 +175,10 @@ async fn a_service_that_starts_again_is_asked_again_what_it_can_show() {
     let plain = ShellWorld::default();
     let first = plain.serve(&machine.bus).await;
     let mut shell = machine.services.shell().await.unwrap();
-    shell.show(None, "One", "a & b").await.unwrap();
+    shell
+        .show(None, "One", "a & b", ShellAlert::notice())
+        .await
+        .unwrap();
     assert_eq!(plain.sent(1).await[0].body, "a & b");
 
     stop(first).await;
@@ -156,7 +186,10 @@ async fn a_service_that_starts_again_is_asked_again_what_it_can_show() {
     let phosh = ShellWorld::phosh();
     let _second = phosh.serve(&machine.bus).await;
     assert_eq!(shell.presence_changed().await, Some(true));
-    shell.show(None, "Two", "a & b").await.unwrap();
+    shell
+        .show(None, "Two", "a & b", ShellAlert::notice())
+        .await
+        .unwrap();
 
     assert_eq!(phosh.sent(1).await[0].body, "a &amp; b");
 }
@@ -170,7 +203,7 @@ async fn a_service_that_never_answers_costs_one_short_wait_and_shows_nothing() {
     let mut shell = machine.services.shell().await.unwrap();
 
     let asked = Instant::now();
-    let shown = shell.show(None, "Stuck", "").await;
+    let shown = shell.show(None, "Stuck", "", ShellAlert::notice()).await;
     shell.close(7).await;
 
     assert_eq!(shown, None);
@@ -181,4 +214,35 @@ async fn a_service_that_never_answers_costs_one_short_wait_and_shows_nothing() {
     );
     assert!(world.get().sent.is_empty());
     assert!(world.get().closed.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alert_locked_device_wakes_screen_and_triggers_feedbackd() {
+    let machine = machine();
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&machine.bus).await;
+    let mut shell = machine.services.shell().await.unwrap();
+
+    let id = shell
+        .show(
+            None,
+            "Approve deploy?",
+            "Confirm on phone",
+            ShellAlert::needs_you(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.sent(1).await[0].urgency, Some(2));
+    assert_eq!(
+        world.sent(1).await[0].category.as_deref(),
+        Some("x-chariox.needs-you")
+    );
+    assert!(id > 0);
+
+    shell.alert_locked_device(ShellAlert::needs_you()).await;
+
+    assert_eq!(world.screen_wakes(1).await, 1);
+    let fb = world.feedback(1).await;
+    assert_eq!(fb[0].app_id, "chariox");
+    assert_eq!(fb[0].event, "message-new-instant");
 }

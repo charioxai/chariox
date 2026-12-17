@@ -30,8 +30,13 @@
             <span>Mail</span>
           </div>
           <div class="reader-toolbar-group">
-            <button id="btn-compose" type="button" class="btn-primary" title="Compose (c)">Compose</button>
-            <button id="btn-close-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Close sidebar">×</button>
+            <button id="btn-compose" type="button" class="btn-primary" title="Compose (c)">
+              <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 2.5a1.5 1.5 0 0 1 2.12 2.12L6.4 11.84l-2.9.76.76-2.9Z" /><path d="M10.2 3.8 12.2 5.8" /></svg>
+              <span>Compose</span>
+            </button>
+            <button id="btn-close-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Close sidebar" title="Close sidebar">
+              <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+            </button>
           </div>
         </header>
 
@@ -48,7 +53,9 @@
           <section class="rail-section" aria-label="Mail accounts">
             <div class="rail-section-title">
               <span>Accounts</span>
-              <button id="btn-sync" type="button" class="btn-icon" title="Sync all accounts" aria-label="Sync">↻</button>
+              <button id="btn-sync" type="button" class="btn-icon" title="Sync all accounts" aria-label="Sync">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.46-3.54L13 6" /><path d="M13 2.75V6H9.75" /></svg>
+              </button>
             </div>
             <ul id="account-list" class="rail-list"></ul>
           </section>
@@ -92,10 +99,12 @@
       <section class="mail-list-pane" aria-label="Message list">
         <div class="list-header">
           <div class="search-row">
-            <button id="btn-open-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Open folders">☰</button>
+            <button id="btn-open-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Open folders" title="Folders">
+              <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.25h11M2.5 8h11M2.5 11.75h11" /></svg>
+            </button>
             <div class="search-box">
-              <span class="search-icon" aria-hidden="true">⌕</span>
-              <input id="search-input" type="search" placeholder="Search mail (from: is:unread has:attachment)…" aria-label="Search mail" />
+              <svg class="ui-icon search-box-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+              <input id="search-input" type="search" placeholder="Search mail…" title="Search mail (from:, to:, is:unread, has:attachment)" aria-label="Search mail" />
             </div>
             <button id="btn-search-adv" type="button" class="btn-ghost" aria-expanded="false" title="Structured search filters">Filters</button>
           </div>
@@ -123,31 +132,64 @@
               <button type="button" class="pill-btn" data-filter="attachments">Attachments</button>
             </div>
 
-            <div class="list-view-tools">
-              <select id="sort-select" class="compact-select" aria-label="Sort messages">
-                <option value="date">Date</option>
-                <option value="arrival">Arrival</option>
-                <option value="subject">Subject</option>
-                <option value="sender">Sender</option>
-                <option value="starred">Starred</option>
-                <option value="unread">Unread</option>
-                <option value="attachment">Attachment</option>
-              </select>
-              <button id="btn-sort-dir" type="button" class="btn-icon" data-dir="desc" title="Toggle sort order">↓</button>
-              <select id="density-select" class="compact-select" aria-label="List density">
-                <option value="compact">Compact</option>
-                <option value="comfortable" selected>Comfortable</option>
-                <option value="relaxed">Relaxed</option>
-              </select>
-              <button id="btn-toggle-threaded" type="button" class="btn-ghost active" aria-pressed="true" title="Toggle threaded view">Threads</button>
-              <div class="folder-menu-anchor">
-                <button id="btn-folder-menu" type="button" class="btn-icon" aria-label="Folder actions" title="Folder actions">⋯</button>
-                <div id="folder-menu" class="modal-card narrow folder-menu hidden">
-                  <button type="button" class="rail-item" data-folder-action="mark_all_read">Mark all read</button>
-                  <button type="button" class="rail-item" data-folder-action="send_queued">Send queued (Outbox)</button>
-                  <button type="button" class="rail-item" data-folder-action="empty_spam">Empty Spam</button>
-                  <button type="button" class="rail-item" data-folder-action="empty_trash">Empty Trash</button>
-                </div>
+            <div class="chariox-menu-wrap folder-menu-wrap">
+              <button id="btn-folder-menu" type="button" class="toolbar-icon-btn list-more-btn" aria-label="List and folder options" title="Sort, view, and folder actions" aria-haspopup="menu" aria-expanded="false" aria-controls="folder-menu">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.25" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="12.75" cy="8" r="1.15" fill="currentColor" stroke="none" /></svg>
+              </button>
+              <div id="folder-menu" class="chariox-menu hidden" role="menu" aria-labelledby="btn-folder-menu">
+                <div class="chariox-menu-heading" role="presentation">Sort by</div>
+                <button type="button" class="chariox-menu-item selected" role="menuitemradio" aria-checked="true" data-list-sort="date">
+                  <span class="chariox-menu-label">Date</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="arrival">
+                  <span class="chariox-menu-label">Arrival</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="subject">
+                  <span class="chariox-menu-label">Subject</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="sender">
+                  <span class="chariox-menu-label">Sender</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="starred">
+                  <span class="chariox-menu-label">Starred</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="unread">
+                  <span class="chariox-menu-label">Unread</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-sort="attachment">
+                  <span class="chariox-menu-label">Attachment</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitem" data-list-sort-dir="toggle">
+                  <span class="chariox-menu-label">Order: Newest first</span>
+                </button>
+                <div class="chariox-menu-sep" role="separator"></div>
+                <div class="chariox-menu-heading" role="presentation">Density</div>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-density="compact">
+                  <span class="chariox-menu-label">Compact</span>
+                </button>
+                <button type="button" class="chariox-menu-item selected" role="menuitemradio" aria-checked="true" data-list-density="comfortable">
+                  <span class="chariox-menu-label">Comfortable</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitemradio" aria-checked="false" data-list-density="relaxed">
+                  <span class="chariox-menu-label">Relaxed</span>
+                </button>
+                <button type="button" class="chariox-menu-item selected" role="menuitemcheckbox" aria-checked="true" data-list-toggle="threaded">
+                  <span class="chariox-menu-label">Group by thread</span>
+                </button>
+                <div class="chariox-menu-sep" role="separator"></div>
+                <div class="chariox-menu-heading" role="presentation">Folder</div>
+                <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="mark_all_read">
+                  <span class="chariox-menu-label">Mark all read</span>
+                </button>
+                <button type="button" class="chariox-menu-item" role="menuitem" data-folder-action="send_queued">
+                  <span class="chariox-menu-label">Send queued (Outbox)</span>
+                </button>
+                <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_spam">
+                  <span class="chariox-menu-label">Empty Spam</span>
+                </button>
+                <button type="button" class="chariox-menu-item danger" role="menuitem" data-folder-action="empty_trash">
+                  <span class="chariox-menu-label">Empty Trash</span>
+                </button>
               </div>
             </div>
           </div>
@@ -169,7 +211,7 @@
 
         <div class="list-status-strip">
           <span id="list-summary">Inbox</span>
-          <span id="status-pill" role="status">Ready</span>
+          <span id="status-pill" class="list-status-activity hidden" role="status" aria-live="polite"></span>
         </div>
 
         <div id="phone-offline-bar" class="phone-offline-bar hidden" role="status" aria-live="polite"></div>
@@ -189,30 +231,81 @@
 
         <div id="reader-shell" class="reader-shell hidden">
           <div id="reader-toolbar" class="reader-toolbar" role="toolbar" aria-label="Message actions">
-            <div class="reader-toolbar-group">
-              <button id="btn-mobile-back" type="button" class="btn-ghost mobile-header-btn">← Back</button>
-              <button type="button" class="btn-secondary" data-reader-action="reply" title="Reply (r)">Reply</button>
-              <button type="button" class="btn-ghost" data-reader-action="reply_all" title="Reply All (a)">Reply all</button>
-              <button type="button" class="btn-ghost" data-reader-action="forward" title="Forward (f)">Forward</button>
-              <button type="button" class="btn-ghost" data-reader-action="edit_as_new">Edit as new</button>
+            <div class="reader-toolbar-nav">
+              <button id="btn-mobile-back" type="button" class="toolbar-icon-btn mobile-header-btn" aria-label="Back to messages" title="Back">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.25 5.25 8 10 12.75" /></svg>
+              </button>
             </div>
-            <div class="reader-toolbar-group">
-              <button type="button" class="btn-ghost" data-reader-action="archive" title="Archive (e)">Archive</button>
-              <button type="button" class="btn-ghost" data-reader-action="move">Move</button>
-              <button type="button" class="btn-ghost" data-reader-action="label">Label</button>
-              <button type="button" class="btn-ghost" data-reader-action="toggle-read">Mark unread</button>
-              <button type="button" class="btn-ghost" data-reader-action="star" title="Star (s)">☆ Star</button>
-              <button type="button" class="btn-danger-ghost" data-reader-action="delete" title="Delete (#)">Delete</button>
-              <button type="button" class="btn-danger-ghost" data-reader-action="delete_permanent">Purge</button>
-            </div>
-            <div class="reader-toolbar-group">
-              <button type="button" class="btn-ghost" data-reader-action="toggle-format">Plain text</button>
-              <button type="button" class="btn-ghost" data-reader-action="toggle-fixed-width" aria-pressed="false" title="Fixed-width font">Mono</button>
-              <button type="button" class="btn-ghost" data-reader-action="toggle-reader-theme" title="Toggle message light/dark">◐</button>
-              <button type="button" class="btn-ghost" data-reader-action="zoom-out" title="Zoom out">A−</button>
-              <button type="button" class="btn-ghost" data-reader-action="zoom-in" title="Zoom in">A+</button>
-              <button type="button" class="btn-ghost" data-reader-action="raw_headers">Headers</button>
-              <button type="button" class="btn-ghost" data-reader-action="print">Print</button>
+            <div class="reader-toolbar-actions">
+              <button type="button" class="toolbar-icon-btn" data-reader-action="reply" aria-label="Reply" title="Reply (r)">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 4.25 2.75 8 6.5 11.75" /><path d="M3 8h6.25a4 4 0 0 1 4 4v.75" /></svg>
+              </button>
+              <button type="button" class="toolbar-icon-btn" data-reader-action="archive" aria-label="Archive" title="Archive (e)">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.75" width="12" height="3" rx="0.75" /><path d="M3.25 5.75v6.75a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1V5.75" /><path d="M6.25 8.75h3.5" /></svg>
+              </button>
+              <button type="button" class="toolbar-icon-btn danger" data-reader-action="delete" aria-label="Delete" title="Delete (#)">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 4.5h10.5" /><path d="M6 4.5V3a.75.75 0 0 1 .75-.75h2.5A.75.75 0 0 1 10 3v1.5" /><path d="M4.25 4.5 4.9 12.6a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.65-8.1" /><path d="M6.75 7.25v3.75M9.25 7.25v3.75" /></svg>
+              </button>
+              <button type="button" class="toolbar-icon-btn" data-reader-action="move" aria-label="Move to folder" title="Move to folder">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.25 4.25A1 1 0 0 1 3.25 3.25h3l1.4 1.5h5.1a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z" /><path d="M8.5 7.25 10.5 9l-2 1.75M5.5 9h5" /></svg>
+              </button>
+              <div class="chariox-menu-wrap">
+                <button id="btn-reader-more" type="button" class="toolbar-icon-btn" aria-label="More actions" title="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="reader-more-menu">
+                  <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.25" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none" /><circle cx="12.75" cy="8" r="1.15" fill="currentColor" stroke="none" /></svg>
+                </button>
+                <div id="reader-more-menu" class="chariox-menu hidden" role="menu" aria-labelledby="btn-reader-more">
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="reply_all">
+                    <span class="chariox-menu-label">Reply all</span>
+                    <span class="chariox-menu-shortcut" aria-hidden="true">A</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="forward">
+                    <span class="chariox-menu-label">Forward</span>
+                    <span class="chariox-menu-shortcut" aria-hidden="true">F</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="edit_as_new">
+                    <span class="chariox-menu-label">Edit as new</span>
+                  </button>
+                  <div class="chariox-menu-sep" role="separator"></div>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="toggle-read">
+                    <span class="chariox-menu-label">Mark unread</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="star">
+                    <span class="chariox-menu-label">Star</span>
+                    <span class="chariox-menu-shortcut" aria-hidden="true">S</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="label">
+                    <span class="chariox-menu-label">Label…</span>
+                  </button>
+                  <div class="chariox-menu-sep" role="separator"></div>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="toggle-format">
+                    <span class="chariox-menu-label">View as plain text</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitemcheckbox" aria-checked="false" data-reader-action="toggle-fixed-width">
+                    <span class="chariox-menu-label">Fixed-width font</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="toggle-reader-theme">
+                    <span class="chariox-menu-label">Use light message background</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="zoom-out">
+                    <span class="chariox-menu-label">Decrease text size</span>
+                    <span class="chariox-menu-shortcut" aria-hidden="true">A−</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="zoom-in">
+                    <span class="chariox-menu-label">Increase text size</span>
+                    <span class="chariox-menu-shortcut" aria-hidden="true">A+</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="raw_headers">
+                    <span class="chariox-menu-label">Show headers</span>
+                  </button>
+                  <button type="button" class="chariox-menu-item" role="menuitem" data-reader-action="print">
+                    <span class="chariox-menu-label">Print</span>
+                  </button>
+                  <div class="chariox-menu-sep" role="separator"></div>
+                  <button type="button" class="chariox-menu-item danger" role="menuitem" data-reader-action="delete_permanent">
+                    <span class="chariox-menu-label">Delete permanently</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -228,7 +321,10 @@
     </div>
 
     <!-- Phone Compose FAB -->
-    <button id="btn-mobile-fab" type="button" class="mobile-fab" aria-label="Compose message">✎ Compose</button>
+    <button id="btn-mobile-fab" type="button" class="mobile-fab" aria-label="Compose message">
+      <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 2.5a1.5 1.5 0 0 1 2.12 2.12L6.4 11.84l-2.9.76.76-2.9Z" /><path d="M10.2 3.8 12.2 5.8" /></svg>
+      <span>Compose</span>
+    </button>
 
     <!-- Collapsible M5 Agent Triage & Standing Rules Drawer (fixed overlay, outside .mail-shell grid) -->
     <div id="triage-drawer-host" class="triage-drawer-host" aria-label="Agent triage and standing rules"></div>
@@ -241,20 +337,23 @@
         <h2 id="compose-title">New Message</h2>
         <div class="reader-toolbar-group">
           <span id="compose-autosave" class="compose-autosave"></span>
-          <button id="btn-compose-mode" type="button" class="btn-ghost">Switch to Rich HTML</button>
+          <button id="btn-compose-mode" type="button" class="btn-ghost">Rich text</button>
           <button id="btn-compose-close" type="button" class="btn-icon" aria-label="Close composer">×</button>
         </div>
       </div>
       <div class="modal-body">
         <datalist id="correspondent-list"></datalist>
-        <label class="field">
-          <span>From identity</span>
-          <select id="cmp-identity"></select>
-        </label>
+        <div class="field">
+          <span id="cmp-from">From</span>
+          <div class="chariox-menu-wrap">
+            <button type="button" class="btn-secondary" id="cmp-identity" aria-labelledby="cmp-from cmp-identity"></button>
+            <div class="chariox-menu hidden" id="cmp-identities"></div>
+          </div>
+        </div>
         <div class="field">
           <span>To</span>
           <div id="cmp-to-wrap" class="chip-input-wrap">
-            <input id="cmp-to-input" type="text" placeholder="recipient@example.com (Enter to add)" />
+            <input id="cmp-to-input" type="text" placeholder="Add recipient" />
           </div>
         </div>
         <div class="field-row">

@@ -272,7 +272,41 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
 /// Peer 460 (row 812): a peer agent's `turn_ended` outcome carries its `public_answer` to the kernel that created it.
 /// Peer 463 (row 989): relay subscriptions of the kernel owner carry `component_updates_changed`.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 463;
+/// Peer 464 (row 1176): `OnBehalfOf.assistant`, the origin's word that a forwarded request is one of
+/// the owner's assistants'.
+/// Peer 464 (local 1041, row 819): carries `CoverKernelAccessJob`, `KernelAccessJobCovered`, and `KernelAccessGrant.covered_jobs` in the local request/response unions.
+/// Peer 464 (local 1041, row 509): carries `KernelAccessStatus.kernels` in the local response union.
+/// Peer 464 (row 1223): the peer source list carries the `person_cards` source kind.
+/// Peer 464 (row 845): cross-machine room workflow start via relay peer request.
+/// Peer 464 (local 1041, row 1064): `VaultUseBinding.extra_targets` and `VaultUseTarget::HttpHeader` carried on home Vault requests.
+/// Peer 464 (row 1172, local 1041): generic plain-folder synchronization between paired kernels of
+/// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
+/// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
+/// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
+/// manifest between paired kernels of the same owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSyncManifestEntry {
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub deleted: bool,
+    pub rev_clock: u64,
+    pub last_writer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    /// When `deleted` is true, the SHA-256 of the file version that was deleted so a peer whose
+    /// baseline lagged behind a recent pull still distinguishes intentional delete from conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_sha256: Option<String>,
+    /// Bounded recent causal predecessor SHA-256 digests of this path before the current content,
+    /// so a peer whose baseline lagged behind a recent pull recognizes a clean fast-forward edit
+    /// instead of emitting a false conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_sha256s: Vec<String>,
+}
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -1119,6 +1153,17 @@ pub enum RelayPeerRequest {
         request_id: String,
         sender: PeerAgentStamp,
     },
+    /// A room agent on the sending kernel starts a workflow run in a room here.
+    StartRoomWorkflow {
+        protocol_version: u32,
+        request_id: String,
+        sender: PeerAgentStamp,
+        room: String,
+        workflow_ref: String,
+        endpoint_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
     /// A followed peer's event, or the reply to a message, back to the kernel that asked.
     DeliverPeerAgentOutcome {
         protocol_version: u32,
@@ -1326,6 +1371,26 @@ pub enum RelayPeerRequest {
     },
     CancelFileTransfer {
         job_id: String,
+    },
+    /// Protocol 1040 / Peer 463: enroll this machine's folder into a generic synced folder group
+    /// created on another kernel of the same owner.
+    JoinFolderSyncPeer {
+        sync_id: String,
+        name: String,
+        local_path: String,
+        peer_kernel_id: String,
+        peer_machine: String,
+        peer_path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore_patterns: Vec<String>,
+    },
+    /// Protocol 1040 / Peer 463: request the peer's current file/tombstone manifest for `sync_id`.
+    GetFolderSyncManifest {
+        sync_id: String,
+    },
+    /// Protocol 1040 / Peer 463: wake the peer's folder-sync reconciler after local changes.
+    FolderSyncNotify {
+        sync_id: String,
     },
     /// Drops what an unfinished `WriteLeasedAgentFile` staged for `path`.
     DiscardLeasedAgentFile {
@@ -1784,6 +1849,25 @@ pub enum RelayPeerResponse {
         protocol_version: u32,
         duplicate: bool,
     },
+    /// A peer-initiated workflow start in a room on this kernel.
+    RoomWorkflowStarted {
+        protocol_version: u32,
+        duplicate: bool,
+        disposition: String,
+        workflow_run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued_prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_id: Option<String>,
+        workflow_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_alias: Option<String>,
+        endpoint_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+    },
     PeerAgentOutcomeAck {
         protocol_version: u32,
         ack: PeerOutcomeAck,
@@ -1917,6 +2001,20 @@ pub enum RelayPeerResponse {
     FileTransfer {
         job: crate::local::FileTransferJob,
     },
+    /// Protocol 1040 / Peer 463: peer accepted enrollment into a synced folder group.
+    FolderSyncPeerJoined {
+        sync_id: String,
+        machine_name: String,
+        local_path: String,
+    },
+    /// Protocol 1040 / Peer 463: peer's current manifest for a synced folder.
+    FolderSyncManifest {
+        sync_id: String,
+        machine_name: String,
+        entries: Vec<FolderSyncManifestEntry>,
+    },
+    /// Protocol 1040 / Peer 463: peer acknowledged a folder-sync wakeup.
+    FolderSyncNotified,
     /// The other kernel will not do that to that path; repeating the request cannot change it.
     FileRefused {
         reason: String,
@@ -2411,7 +2509,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "74c43310ebe7ab5f6ca91bb2e26c8b31c913389f15402ed540f915d508fcd00f",
+            "2b3669ec4a6d3bfb642247296e6da4e095bf51afe7a7b0663b635ddf52394223",
         );
     }
 

@@ -57,3 +57,58 @@ test("broker rejects unregistered or malformed auth and login provider values", 
     assert.match(login.stderr, /CHARIOX_SLICE_LOGIN_PROVIDER is invalid/)
   }
 })
+
+test("broker accepts Antigravity credential inputs and auth inspection paths while rejecting traversal", () => {
+  const validate = (request) => spawnSync(process.execPath, [broker, "--validate-request"], {
+    encoding: "utf8",
+    input: JSON.stringify(request),
+  })
+
+  const importReq = validate({
+    kind: "provisioner",
+    action: "import-provider-auth",
+    environment: {
+      CHARIOX_SLICE_ID: "slice-dev",
+      CHARIOX_SLICE_NAME: "chariox-slice-dev",
+      CHARIOX_SLICE_HOME_VOLUME: "chariox-slice-dev-home",
+      CHARIOX_SLICE_AUTH_PROVIDER: "antigravity",
+      CHARIOX_SLICE_ACCOUNT_OWNER: "owner-1",
+      CHARIOX_SLICE_ACCOUNT_PROFILE: "work-1",
+    },
+    files: [
+      {
+        environment: "CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN",
+        name: "antigravity-oauth-token.txt",
+        contentsBase64: Buffer.from("synthetic-oauth").toString("base64"),
+      },
+      {
+        environment: "CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE",
+        name: "antigravity-jetski-state.txt",
+        contentsBase64: Buffer.from("tier: \"pro\"\n").toString("base64"),
+      },
+    ],
+  })
+  assert.equal(importReq.status, 0, `broker rejected Antigravity import: ${importReq.stderr}`)
+
+  for (const validPath of [
+    "/home/slice/.chariox/daemon/provider-accounts/owner-1/antigravity/work-1/antigravity/antigravity-acp/antigravity-oauth-token",
+    "/var/lib/chariox/slice-private/provider-accounts/owner-1/antigravity/work-1/antigravity/antigravity-acp/antigravity-oauth-token",
+  ]) {
+    const inspect = validate({
+      kind: "docker",
+      args: ["exec", "-u", "slice", "chariox-slice-dev", "test", "-s", validPath],
+    })
+    assert.equal(inspect.status, 0, `broker rejected Antigravity inspect path ${validPath}: ${inspect.stderr}`)
+  }
+
+  for (const invalidPath of [
+    "/home/slice/.chariox/daemon/provider-accounts/owner-1/antigravity/../codex/default/codex/auth.json",
+    "/var/lib/chariox/slice-private/provider-accounts/owner-1/antigravity/work-1/antigravity/antigravity-acp/jetski_state.pbtxt",
+  ]) {
+    const inspect = validate({
+      kind: "docker",
+      args: ["exec", "-u", "slice", "chariox-slice-dev", "test", "-s", invalidPath],
+    })
+    assert.notEqual(inspect.status, 0, `broker should reject ${invalidPath}`)
+  }
+})

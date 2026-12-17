@@ -492,3 +492,54 @@ fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
     assert_eq!(aborted.payload["response"]["type"], "AgentMoveAborted");
     assert_eq!(aborted.payload["response"]["status"], "aborted");
 }
+
+/// Row 55: an agent names the prompt queue a run waits in, and raises a waiting invocation by
+/// moving it to another queue; nothing is cancelled and its prompt is left alone.
+#[test]
+fn workflow_run_names_its_queue_and_a_queued_invocation_moves_without_its_prompt() {
+    let a = agent("a", None);
+    let request = |line: &[&str]| {
+        super::request::meta_workflow_request(
+            &session(),
+            &a,
+            &line.iter().map(|part| part.to_string()).collect::<Vec<_>>(),
+            &[],
+            true,
+        )
+    };
+    match request(&[
+        "run", "reviewer", "entry", "--queue", "urgent", "Review", "#55",
+    ])
+    .unwrap()
+    {
+        crate::local::LocalDaemonRequest::InvokeWorkflowEndpoint(invoke) => {
+            assert_eq!(invoke.queue_ref.as_deref(), Some("urgent"));
+            assert_eq!(invoke.prompt.as_deref(), Some("Review #55"));
+        }
+        other => panic!("unexpected request {other:?}"),
+    }
+    match request(&["run", "reviewer", "entry", "Review", "#55"]).unwrap() {
+        crate::local::LocalDaemonRequest::InvokeWorkflowEndpoint(invoke) => {
+            assert_eq!(
+                invoke.queue_ref, None,
+                "without --queue the run waits in the default queue"
+            );
+            assert_eq!(invoke.prompt.as_deref(), Some("Review #55"));
+        }
+        other => panic!("unexpected request {other:?}"),
+    }
+    assert!(request(&["run", "reviewer", "entry", "--queue"]).is_err());
+    match request(&["queue", "move", "01a2723c", "urgent"]).unwrap() {
+        crate::local::LocalDaemonRequest::UpdateQueuedWorkflowPrompt(update) => {
+            assert_eq!(update.queue_item_ref, "01a2723c");
+            assert_eq!(update.queue_ref.as_deref(), Some("urgent"));
+            assert_eq!(update.prompt, None, "a move never rewrites the prompt");
+        }
+        other => panic!("unexpected request {other:?}"),
+    }
+    assert!(matches!(
+        request(&["queue", "list"]).unwrap(),
+        crate::local::LocalDaemonRequest::ListQueuedWorkflowPrompts(_)
+    ));
+    assert!(request(&["queue", "move", "01a2723c"]).is_err());
+}

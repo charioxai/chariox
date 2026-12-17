@@ -340,16 +340,16 @@ export class DisplayStream {
   // `reencode` false: the frame in hand is itself an independent key, so the producer's chain already restarts with it.
   // `reason` labels the key this forces (frame_out timing).
   invalidate(reencode=true,reason='invalidated') { if(this.leased||this.leaseTimer)this.endLease();this.motionActive=false;this.shiftHold=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.previous = null; this.exact = false; this.repair = null;this.repairSerial=null; this.capture?.invalidate();this.refiner?.invalidate();if(reencode){this.producer?.invalidate();this.keyReason=reason;} }
-  async frame(source, documentId, afterSequence, validate = async () => true, currentBinding = () => true) {
+  async frame(source, documentId, afterSequence, validate = async () => true, currentBinding = () => true, leaseCurrent = currentBinding) {
     const codec={};
     const epoch=this.deliveryEpoch??0;
     const active=()=>!this.suspended&&(this.deliveryEpoch??0)===epoch;
-    try{return await this.buildFrame(source,documentId,afterSequence,async()=>active()&&await validate(),()=>active()&&currentBinding(),codec)}
+    try{return await this.buildFrame(source,documentId,afterSequence,async()=>active()&&await validate(),()=>active()&&currentBinding(),codec,()=>active()&&leaseCurrent())}
     // MP-11: a taken or fresh codec packet advanced the reference chain that
     // the client never receives; the next video frame must be independent.
     catch(error){if(source.encoded||codec.used)this.invalidate(true,'error');this.discardSource(source);throw error}
   }
-  async buildFrame(source, documentId, afterSequence, validate, currentBinding, codec) {
+  async buildFrame(source, documentId, afterSequence, validate, currentBinding, codec, leaseCurrent = currentBinding) {
     let at = timestamp();
     this.adoptLease(afterSequence);
     const current = source.motion || source.native_tiles || source.native_exact ? {width:source.width,height:source.height,signature:source.data_base64,pixels:null}
@@ -424,7 +424,22 @@ export class DisplayStream {
     else if (this.codec === 'png'||source.force_lossless) payload = full();
     else {
       codec.used = true;
-      const encoded = source.encoded ?? await this.encoder.encode(png(), this.whole_page ? areaBitrate(this.bitrate, current.width, current.height) : this.bitrate, !this.dependencies || !bound || !this.previous || this.exact || Boolean(this.repair),this.codec,source[displayMaskRegions]??[],source.crop?{crop:source.crop}:{});
+      let encoded = source.encoded;
+      if (!encoded) {
+        try {
+          encoded = await this.encoder.encode(png(), this.whole_page ? areaBitrate(this.bitrate, current.width, current.height) : this.bitrate, !this.dependencies || !bound || !this.previous || this.exact || Boolean(this.repair),this.codec,source[displayMaskRegions]??[],source.crop?{crop:source.crop}:{});
+        } catch (error) {
+          if (error?.busy) {
+            // Row 1218: transient BrowserEncoder busy/retry on macOS/no-PyAV must not retire the display stream.
+            // Motion frames drop cleanly; PNG captures fall back to lossless full() (bounded by tile bootstrap).
+            this.timing('display_key busy', timestamp());
+            if (source.motion || !png()) { this.discardSource(source); return null; }
+            encoded = { dropped: true };
+          } else {
+            throw error;
+          }
+        }
+      }
       offer=encoded.lease??null;
       if(encoded.dropped)payload=full();
       else if(encoded.stripes){payload={kind:'stripes',base_sequence:this.sequence,stripes:encoded.stripes,...(encoded.packet?{native_packet:encoded.packet}:{})};}
@@ -494,7 +509,7 @@ export class DisplayStream {
     this.tokens = Math.min(16*1024, this.tokens + Math.max(0,this.now()-this.refillAt)*this.bitrate/8000)-(unpaced?0:bytes);
     this.tokens = Math.max(urgent?-32768:0,this.tokens); this.refillAt = this.now();
     this.timing('pacing', at);
-    if (!await validate() || !currentBinding()) { if(['video','stripes'].includes(payload.kind))this.invalidate(true,'refused');else{this.capture?.invalidate();this.refiner?.invalidate();this.repair=null;}this.discardSource(source);return null; }
+    if (!await validate() || !leaseCurrent()) { if(['video','stripes'].includes(payload.kind))this.invalidate(true,'refused');else{this.capture?.invalidate();this.refiner?.invalidate();this.repair=null;}this.discardSource(source);return null; }
     if(bootstrap){
       this.producer?.retireUnsent(undefined,'bootstrap');this.refiner?.invalidate();
       this.encoder.retire?.();
@@ -519,9 +534,9 @@ export class DisplayStream {
     if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window','region'].includes(this.regionTarget.kind))){
       const {key,sequence,native_packet,...template}=packet;
       packet[directLease]=()=>{
-        if(!offer.current()||!currentBinding())return null;
+        if(!offer.current()||!leaseCurrent())return null;
         const lease=offer.grant({generation:offer.generation,sequence,chain:offer.chain,template});
-        if(lease){this.leased=true;this.renewLease(offer,currentBinding);}
+        if(lease){this.leased=true;this.renewLease(offer,leaseCurrent);}
         return lease;
       };
     }

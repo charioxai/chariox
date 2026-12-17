@@ -776,6 +776,7 @@ fn room_list_snapshot(
     RoomListSnapshot {
         provider_accounts: Vec::new(),
         git_credentials: Vec::new(),
+        assistants: Vec::new(),
         schema_version: 11,
         inventory_version: inventory_version.to_string(),
         structural_version: format!("structural-{inventory_version}"),
@@ -1529,4 +1530,102 @@ fn a_cloud_refusal_is_retryable_only_when_cloud_calls_it_transient() {
     assert!(!map_kernel_error(&refused("budget_exceeded")).retryable);
     assert!(!map_kernel_error(&refused("invalid_request")).retryable);
     assert!(map_kernel_error(&refused("capacity_exceeded")).retryable);
+}
+
+/// Row 1134: clients follow assistants on the Room list's row deltas: one that appears or changes is
+/// sent whole, one that goes is named, and an unchanged list sends nothing.
+#[test]
+fn room_list_row_deltas_carry_assistants() {
+    let assistant = |id: &str, name: &str| crate::local::AssistantView {
+        assistant_id: id.into(),
+        name: name.into(),
+        provider: "claude".into(),
+        model: None,
+        account_profile: None,
+        effort: None,
+        is_default: true,
+        default_since_ms: Some(1),
+        thread: crate::local::AssistantThread {
+            session_id: format!("room-{id}"),
+            agent_id: format!("agent-{id}"),
+        },
+        machine_alias: "studio".into(),
+        activity: crate::local::AssistantActivity::Idle,
+        created_at_ms: 1,
+    };
+    let with = |inventory: &str, assistants: Vec<crate::local::AssistantView>| {
+        let mut snapshot = room_list_snapshot(inventory, vec![session_summary("session-a", 1)]);
+        snapshot.assistants = assistants;
+        snapshot
+    };
+    let none = with("inventory-a", vec![]);
+    let one = with("inventory-b", vec![assistant("assistant-a", "Assistant")]);
+    let Some(KernelEvent::RoomListRowsChanged {
+        assistants,
+        removed_assistant_ids,
+        sessions,
+        ..
+    }) = room_list_rows_changed_event(one.clone(), Some(&none))
+    else {
+        panic!("a new assistant is a change")
+    };
+    assert_eq!(
+        assistants
+            .iter()
+            .map(|a| a.assistant_id.as_str())
+            .collect::<Vec<_>>(),
+        ["assistant-a"]
+    );
+    assert!(
+        removed_assistant_ids.is_empty() && sessions.is_empty(),
+        "only the assistant moved"
+    );
+
+    let renamed = with("inventory-c", vec![assistant("assistant-a", "Research")]);
+    let Some(KernelEvent::RoomListRowsChanged { assistants, .. }) =
+        room_list_rows_changed_event(renamed.clone(), Some(&one))
+    else {
+        panic!("a renamed assistant is a change")
+    };
+    assert_eq!(assistants[0].name, "Research");
+
+    let Some(KernelEvent::RoomListRowsChanged {
+        assistants,
+        removed_assistant_ids,
+        ..
+    }) = room_list_rows_changed_event(with("inventory-d", vec![]), Some(&renamed))
+    else {
+        panic!("a deleted assistant is a change")
+    };
+    assert!(assistants.is_empty());
+    assert_eq!(removed_assistant_ids, ["assistant-a"]);
+
+    assert!(
+        room_list_rows_changed_event(one.clone(), Some(&one)).is_none(),
+        "nothing changed, nothing sent"
+    );
+}
+
+#[test]
+fn managed_context_errors_preserve_their_failure_code_and_retryability() {
+    let limit = DaemonError::ManagedContext {
+        code: "managed_context_copy_limit_reached",
+        operation: "manage outbound transfer",
+        message: "managed-context transfer concurrency limit is reached".to_string(),
+        retryable: true,
+    };
+    let mapped = map_kernel_error(&limit);
+    assert_eq!(mapped.code, "managed_context_copy_limit_reached");
+    assert!(mapped.retryable);
+
+    let creds = DaemonError::ManagedContext {
+        code: "credential_free_refused",
+        operation: "owner-managed context transfer",
+        message: "credential-free context contains credential-bearing or unclassifiable material"
+            .to_string(),
+        retryable: false,
+    };
+    let mapped = map_kernel_error(&creds);
+    assert_eq!(mapped.code, "credential_free_refused");
+    assert!(!mapped.retryable);
 }

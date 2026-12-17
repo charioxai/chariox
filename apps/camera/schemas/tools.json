@@ -1,0 +1,188 @@
+{
+  "tools": [
+    {
+      "name": "view_actions",
+      "description": "List registered UI actions for Camera",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "view_state",
+      "description": "Read current Camera state snapshot",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "view_changes",
+      "description": "Wait for the next Camera revision change from UI or agents",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "since": { "type": "integer", "minimum": 0 },
+          "waitMs": { "type": "integer", "minimum": 0, "maximum": 30000 }
+        }
+      }
+    },
+    {
+      "name": "camera_status",
+      "description": "Read available cameras, current settings, active indicator, policy and gallery",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "camera_list",
+      "description": "List available cameras on this machine",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "camera_set_settings",
+      "description": "Change camera settings (lens, resolution, flash, timer, zoom, mode)",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "camera_id": { "type": "string" },
+          "lens": { "type": "string", "enum": ["back", "front", "external"] },
+          "resolution": {
+            "type": "object",
+            "required": ["width", "height"],
+            "additionalProperties": false,
+            "properties": {
+              "width": { "type": "integer", "minimum": 1 },
+              "height": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "flash": { "type": "string", "enum": ["off", "auto", "on", "torch"] },
+          "timer_seconds": { "type": "integer", "minimum": 0, "maximum": 10 },
+          "zoom_tenths": { "type": "integer", "minimum": 10, "maximum": 100 },
+          "mode": { "type": "string", "enum": ["photo", "video"] }
+        }
+      }
+    },
+    {
+      "name": "camera_viewfinder_start",
+      "description": "Open the camera viewfinder and activate the in-use indicator",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "camera_id": { "type": "string" },
+          "lens": { "type": "string", "enum": ["back", "front", "external"] }
+        }
+      }
+    },
+    {
+      "name": "camera_viewfinder_stop",
+      "description": "Close the camera viewfinder and release the in-use indicator when idle",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "camera_preview_frame",
+      "description": "Read one live viewfinder preview frame",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
+      "name": "camera_capture_photo",
+      "description": "Take a still photo saved to Files (Pictures/Camera)",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "camera_id": { "type": "string" },
+          "lens": { "type": "string", "enum": ["back", "front", "external"] },
+          "resolution": {
+            "type": "object",
+            "required": ["width", "height"],
+            "additionalProperties": false,
+            "properties": {
+              "width": { "type": "integer", "minimum": 1 },
+              "height": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "flash": { "type": "string", "enum": ["off", "auto", "on", "torch"] },
+          "timer_seconds": { "type": "integer", "minimum": 0, "maximum": 10 },
+          "zoom_tenths": { "type": "integer", "minimum": 10, "maximum": 100 }
+        }
+      }
+    },
+    {
+      "name": "camera_capture_video",
+      "description": "Record a short video clip saved to Files (Pictures/Camera)",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "duration_seconds": { "type": "integer", "minimum": 1, "maximum": 30 },
+          "camera_id": { "type": "string" },
+          "lens": { "type": "string", "enum": ["back", "front", "external"] },
+          "resolution": {
+            "type": "object",
+            "required": ["width", "height"],
+            "additionalProperties": false,
+            "properties": {
+              "width": { "type": "integer", "minimum": 1 },
+              "height": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "flash": { "type": "string", "enum": ["off", "auto", "on", "torch"] },
+          "zoom_tenths": { "type": "integer", "minimum": 10, "maximum": 100 }
+        }
+      }
+    },
+    {
+      "name": "camera_gallery",
+      "description": "List photos and videos saved in the camera folder",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    },
+    {
+      "name": "camera_open_view",
+      "description": "Show the viewfinder or the album (saved photos and videos) in the open Camera window",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["view"],
+        "properties": { "view": { "type": "string", "enum": ["viewfinder", "album"] } }
+      }
+    },
+    {
+      "name": "camera_read_media",
+      "description": "Read a captured photo or video from the camera folder",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "name": "camera_delete_media",
+      "description": "Delete a captured photo or video from the camera folder",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "name": "camera_set_policy",
+      "description": "Update agent camera access rule (allow, ask, deny)",
+      "inputSchema": {
+        "type": "object",
+        "required": ["allow_agents"],
+        "additionalProperties": false,
+        "properties": {
+          "allow_agents": { "type": "string", "enum": ["allow", "ask", "deny"] }
+        }
+      }
+    }
+  ]
+}

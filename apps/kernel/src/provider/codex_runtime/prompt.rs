@@ -26,6 +26,18 @@ mod compaction_tests;
 const CODEX_MCP_THREAD_INIT_RETRY_TIMEOUT: Duration = Duration::from_secs(150);
 const CODEX_MCP_THREAD_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Row 1274: the running turn's whole hidden context, kept so a compaction during the turn can
+/// re-deliver it. A steer continues the same turn and keeps its ids; a new turn replaces them.
+fn remember_running_turn_context(state: &mut CodexRuntimeState, envelope: &PromptEnvelope) {
+    if envelope.steering {
+        return;
+    }
+    let full = envelope.hidden_system_context.trim();
+    state.running_turn_hidden_context =
+        (!full.is_empty()).then(|| (envelope.hidden_base.clone(), full.to_string()));
+    state.running_turn_context_redelivery_due = false;
+}
+
 pub fn submit_codex_prompt(
     run: &RuntimeProviderRun,
     state: &mut CodexRuntimeState,
@@ -51,6 +63,9 @@ pub fn submit_codex_prompt(
             "continuing a handed-over Codex turn",
             serde_json::json!({ "provider_run_id": run.id(), "thread_id": state.thread_id() }),
         );
+        // Row 1274: the continued turn is this prompt's, so its context is the one a compaction
+        // after the swap re-delivers. The handover then restores whether it is still owed.
+        remember_running_turn_context(state, envelope);
         super::handover::continue_turn(state, turn);
         return Ok(());
     }
@@ -155,6 +170,7 @@ pub fn submit_codex_prompt(
     // Turn-specific origins, grants and selected instructions still go every time.
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
+    remember_running_turn_context(state, envelope);
     // The private directory the attachments were materialized in (o#2053 keeps it 0700).
     let attachment_root = run
         .agent_instance_id()

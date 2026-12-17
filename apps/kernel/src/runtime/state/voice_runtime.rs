@@ -102,6 +102,12 @@ impl KernelRuntimeState {
             VoiceCommand::SetVoice { voice } => Ok(VoiceResult::Status {
                 status: self.owned.voice.set_voice(owner, voice, Some(&config))?,
             }),
+            VoiceCommand::SetLiveVoice { live_voice } => Ok(VoiceResult::Status {
+                status: self
+                    .owned
+                    .voice
+                    .set_live_voice(owner, live_voice, Some(&config))?,
+            }),
             VoiceCommand::SetLanguage { language } => Ok(VoiceResult::Status {
                 status: self
                     .owned
@@ -190,7 +196,11 @@ impl KernelRuntimeState {
                                 &dictation,
                                 &config,
                             );
-                            VoiceCapabilityProvider::from_descriptor(descriptor, configured)
+                            VoiceCapabilityProvider::from_descriptor(
+                                descriptor,
+                                &owner_owned,
+                                configured,
+                            )
                         })
                         .collect()
                 })
@@ -268,6 +278,97 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Where a prompt the person submitted stands: still queued or running, answered, or ended with no answer.
+    pub(crate) fn completed_prompt_answer(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<PromptAnswer, DaemonError> {
+        let events = self
+            .owned
+            .operational_history_store
+            .completed_prompt_output(session_id, agent_id, Some(prompt_id))?;
+        if let Some(text) = extract_latest_provider_output(&events) {
+            return Ok(PromptAnswer::Answered(text));
+        }
+        let session = self.owned.session_store.get_session(session_id)?;
+        let pending = session
+            .active_prompt_for_agent(agent_id)
+            .is_some_and(|prompt| prompt.id() == prompt_id)
+            || session
+                .queued_prompts_for_agent(agent_id)
+                .is_some_and(|queue| queue.iter().any(|prompt| prompt.id() == prompt_id));
+        if pending {
+            return Ok(PromptAnswer::Pending);
+        }
+        // The turn ended without completing (stopped, refused, out of usage): what it wrote says why.
+        let written = self
+            .owned
+            .operational_history_store
+            .prompt_output(session_id, agent_id, prompt_id)?;
+        Ok(PromptAnswer::EndedWithoutAnswer {
+            last_words: extract_latest_provider_output(&written),
+        })
+    }
+
+    /// The name of the agent a person wants to talk with, once the Room is known to be theirs.
+    pub(crate) fn voice_conversation_agent_name(
+        &self,
+        owner: &str,
+        target: &crate::local::VoiceConversationTarget,
+    ) -> Result<String, DaemonError> {
+        use crate::voice::conversation::conversation_error;
+        let session = self.owned.session_store.get_session(&target.session_id)?;
+        if !self.acts_for_room_owner(&session, owner) {
+            return Err(conversation_error(
+                "voice_conversation_not_yours",
+                "You can only talk with agents in your own Rooms.",
+            ));
+        }
+        self.voice_agent_name(target).ok_or_else(|| {
+            conversation_error(
+                "voice_conversation_agent_missing",
+                "That agent is no longer in the Room. Choose another agent and press Talk again.",
+            )
+        })
+    }
+
+    /// The name of `target`'s agent when it is in that Room.
+    pub(crate) fn voice_agent_name(
+        &self,
+        target: &crate::local::VoiceConversationTarget,
+    ) -> Option<String> {
+        self.owned
+            .agent_store
+            .get_agent(&target.agent_id)
+            .ok()
+            .filter(|agent| agent.session_id() == target.session_id)
+            .map(|agent| agent.alias().unwrap_or(agent.agent_ref()).to_owned())
+    }
+
+    pub(crate) fn voice_conversations(
+        &self,
+    ) -> &Arc<crate::voice::conversation::VoiceConversations> {
+        &self.owned.voice_conversations
+    }
+
+    pub(crate) fn dictation_dir(&self) -> &std::path::Path {
+        self.owned.dictation.dir()
+    }
+
+    pub(crate) fn voice_service(&self) -> Arc<crate::voice::VoiceService> {
+        Arc::clone(&self.owned.voice)
+    }
+
+    pub(crate) fn credential_vault_config(&self) -> crate::config::UserCredentialVaultConfig {
+        self.owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault
+    }
+
     fn latest_agent_answer_text(
         &self,
         session_id: &str,
@@ -285,6 +386,13 @@ impl KernelRuntimeState {
             retryable: false,
         })
     }
+}
+
+/// Where one submitted prompt stands.
+pub(crate) enum PromptAnswer {
+    Pending,
+    Answered(String),
+    EndedWithoutAnswer { last_words: Option<String> },
 }
 
 fn extract_latest_provider_output(events: &[HistoryEvent]) -> Option<String> {

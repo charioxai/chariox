@@ -149,7 +149,15 @@ fn run_serve_command(workspace_root: &Path, args: &[String]) -> Result<ExitCode,
         return Err("agent HTTP triggers bind to loopback only (127.0.0.1 or ::1)".into());
     }
     ensure_server_built(workspace_root)?;
-    let node = env::var("NODE_BIN").unwrap_or_else(|_| "node".to_string());
+    let node = env::var("NODE_BIN")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            env::var("CHARIOX_NODE_BIN")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "node".to_string());
     let server_entry =
         workspace_root.join(if matches!(&target, ServeTarget::AgentTrigger { .. }) {
             "apps/server/dist/agent-trigger-main.js"

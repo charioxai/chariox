@@ -738,7 +738,7 @@ mod tests {
                 },
                 OpenCodeProviderInfo {
                     id: "claude-headless".into(),
-                    name: "Claude headless".into(),
+                    name: "Claude interactive".into(),
                     remote_machine_aliases: vec![],
                     models: claude_models,
                 },

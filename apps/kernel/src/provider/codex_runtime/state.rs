@@ -71,6 +71,11 @@ pub struct CodexRuntimeState {
     pub(super) usage_tracker: super::model_usage::CodexUsageTracker,
     pub(super) selected_model: Option<String>,
     pub(super) delivered_hidden_base: Option<String>,
+    /// Row 1274: the running turn's whole hidden context (base, full text). A compaction during
+    /// the turn drops the developer item that named its ids; the kernel delivers this again.
+    pub(super) running_turn_hidden_context: Option<(String, String)>,
+    /// A compaction of the running turn was seen and its context is not delivered again yet.
+    pub(super) running_turn_context_redelivery_due: bool,
     pub(super) authoritative_backfill_gate: CodexAuthoritativeBackfillGate,
     pub(super) text_items: BTreeMap<String, CodexTextTranscriptState>,
     pub(super) tool_items: BTreeMap<String, CodexToolTranscriptState>,
@@ -153,6 +158,8 @@ impl CodexRuntimeState {
             usage_tracker: Default::default(),
             selected_model: None,
             delivered_hidden_base: None,
+            running_turn_hidden_context: None,
+            running_turn_context_redelivery_due: false,
             authoritative_backfill_gate: CodexAuthoritativeBackfillGate::default(),
             text_items: BTreeMap::new(),
             tool_items: BTreeMap::new(),
@@ -273,6 +280,12 @@ impl CodexRuntimeState {
         });
         if compacted {
             self.delivered_hidden_base = None;
+            // Row 1274: a submission (a steer, or a prompt queued behind the running turn) read
+            // the compaction, so the drain never sees it. The running turn's context is owed; a
+            // new turn's own delivery clears this when it is remembered.
+            if self.active_turn_id.is_some() {
+                self.running_turn_context_redelivery_due = true;
+            }
         }
         // These events affect the cache only; an idle cleanup must not replay
         // an old compaction after a later prompt delivered a fresh base.

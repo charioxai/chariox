@@ -263,3 +263,242 @@ fn an_installed_execution_id_names_its_provider_kernel_and_project() {
     );
     assert!(parse_installed_execution_id("kernel-1:run-1", "kernel-1").is_none());
 }
+
+#[test]
+fn row413_native_details_batch_matches_per_skill_and_paginates_with_stale_cursor_rejection() {
+    crate::test_support::isolated_env_test!();
+    let project = Installed::new("default");
+    let home = project._worktree.path().join("home");
+    for idx in 0..5 {
+        let dir = home.join(format!(".claude/skills/audit-skill-{idx:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: audit-skill-{idx:02}\ndescription: Audit skill {idx}\n---\nBody for skill {idx}.\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("helper.txt"), format!("helper-{idx}")).unwrap();
+    }
+
+    let (catalog_native, _) = project.catalog(None, OWNER);
+    assert_eq!(catalog_native.len(), 6); // release-notes + 5 audit skills
+
+    let expected: Vec<crate::skill::v2::NativeSkillDetails> = catalog_native
+        .iter()
+        .map(|entry| {
+            match project
+                .request(
+                    SkillsV2Request::NativeDetails {
+                        agent_id: None,
+                        selection: entry.selection.clone(),
+                    },
+                    OWNER,
+                )
+                .unwrap()
+            {
+                SkillsV2Response::NativeDetails { details } => details,
+                other => panic!("expected NativeDetails: {other:?}"),
+            }
+        })
+        .collect();
+
+    // 1. Single unpaged batch returns every skill of the Project identically.
+    let SkillsV2Response::NativeDetailsBatch {
+        details: all_batch,
+        next_cursor,
+        ..
+    } = project
+        .request(
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some(project.project_id.clone()),
+                agent_id: None,
+                cursor: None,
+                limit: None,
+            },
+            OWNER,
+        )
+        .unwrap()
+    else {
+        panic!("expected NativeDetailsBatch");
+    };
+    assert_eq!(next_cursor, None);
+    assert_eq!(all_batch, expected);
+
+    // 2. Paged batch (limit = 2) reassembles the exact same ordered results.
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    let mut saved_mid_cursor = None;
+    loop {
+        let SkillsV2Response::NativeDetailsBatch {
+            details,
+            next_cursor,
+            ..
+        } = project
+            .request(
+                SkillsV2Request::NativeDetailsBatch {
+                    project_id: Some(project.project_id.clone()),
+                    agent_id: None,
+                    cursor: cursor.clone(),
+                    limit: Some(2),
+                },
+                OWNER,
+            )
+            .unwrap()
+        else {
+            panic!("expected NativeDetailsBatch");
+        };
+        pages += 1;
+        paged.extend(details);
+        if pages == 1 {
+            saved_mid_cursor = next_cursor.clone();
+        }
+        match next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(paged, expected);
+
+    // 3. Invalid cursor syntax fails cleanly.
+    assert!(project
+        .request(
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some(project.project_id.clone()),
+                agent_id: None,
+                cursor: Some("not-a-cursor".into()),
+                limit: Some(2),
+            },
+            OWNER,
+        )
+        .is_err());
+
+    // 4. Changing a skill on disk invalidates the previous cursor cleanly.
+    std::fs::write(
+        home.join(".claude/skills/audit-skill-00/SKILL.md"),
+        "---\nname: audit-skill-00\ndescription: Audit skill 0 updated\n---\nUpdated body.\n",
+    )
+    .unwrap();
+    let err = project
+        .request(
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some(project.project_id.clone()),
+                agent_id: None,
+                cursor: saved_mid_cursor,
+                limit: Some(2),
+            },
+            OWNER,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("changed"),
+        "expected stale cursor error, got: {err}"
+    );
+}
+
+#[test]
+fn row413_native_details_batch_preserves_owner_boundary_and_isolates_corrupt_skill() {
+    crate::test_support::isolated_env_test!();
+    let project = Installed::new("default");
+    let home = project._worktree.path().join("home");
+    let bad_dir = home.join(".claude/skills/broken-frontmatter");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    // Invalid YAML frontmatter (unterminated) so discovery or frontmatter parsing records an issue.
+    std::fs::write(
+        bad_dir.join("SKILL.md"),
+        "---\nname: broken-frontmatter\ndescription: Broken\nno-closing-fence\n",
+    )
+    .unwrap();
+
+    // Owner still receives the valid `release-notes` skill even if another skill is broken.
+    let SkillsV2Response::NativeDetailsBatch {
+        details,
+        next_cursor,
+        ..
+    } = project
+        .request(
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some(project.project_id.clone()),
+                agent_id: None,
+                cursor: None,
+                limit: None,
+            },
+            OWNER,
+        )
+        .unwrap()
+    else {
+        panic!("expected NativeDetailsBatch");
+    };
+    assert_eq!(next_cursor, None);
+    let valid = details
+        .iter()
+        .find(|d| matches!(&d.entry.selection, SkillSelection::Native { name, .. } if name == "release-notes"))
+        .expect("valid release-notes skill must still be returned");
+    assert_eq!(
+        valid.body.as_deref(),
+        Some(
+            "---\nname: release-notes\ndescription: Write release notes\n---\nList the changes.\n"
+        )
+    );
+    assert!(valid.unavailable_reason.is_none());
+
+    // Non-member is refused; a Room/Project member sees zero host-owner account skills.
+    let outsider_err = project
+        .request(
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some(project.project_id.clone()),
+                agent_id: None,
+                cursor: None,
+                limit: None,
+            },
+            "outsider",
+        )
+        .unwrap_err();
+    assert!(
+        outsider_err
+            .to_string()
+            .contains("Project skills require membership in that Project"),
+        "unexpected error: {outsider_err}"
+    );
+
+    let mut room = project
+        .state
+        .owned
+        .session_store
+        .get_session(&project.session_id)
+        .unwrap();
+    room.add_member(
+        "guest",
+        Some(OWNER.into()),
+        crate::session::CollaborationLevel::Full,
+    );
+    project
+        .state
+        .owned
+        .session_store
+        .write()
+        .restore_session(room);
+    let SkillsV2Response::NativeDetailsBatch {
+        details: member_details,
+        next_cursor: member_cursor,
+        ..
+    } = project
+        .request(
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some(project.project_id.clone()),
+                agent_id: None,
+                cursor: None,
+                limit: None,
+            },
+            "guest",
+        )
+        .unwrap()
+    else {
+        panic!("expected NativeDetailsBatch for room member");
+    };
+    assert!(member_details.is_empty());
+    assert_eq!(member_cursor, None);
+}

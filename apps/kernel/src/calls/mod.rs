@@ -8,15 +8,17 @@ mod book;
 pub mod bridge;
 pub mod callaudiod;
 pub mod dsp_bridge;
-pub mod duplex_call;
 pub mod emergency;
+pub mod live_voice;
 pub mod mixer;
 pub mod modem;
 pub mod piper_worker;
 pub mod policy;
 pub mod remote_audio;
 pub mod speaker_profile;
+pub mod turn_timing;
 mod voice_driver;
+mod voice_stream;
 pub mod watcher;
 
 #[cfg(test)]
@@ -28,7 +30,7 @@ mod book_tests;
 #[cfg(test)]
 mod dsp_bridge_tests;
 #[cfg(test)]
-mod duplex_call_tests;
+mod live_voice_tests;
 #[cfg(test)]
 mod remote_audio_tests;
 #[cfg(test)]
@@ -65,11 +67,6 @@ pub use bridge::{
     DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 pub use dsp_bridge::DspCallBridge;
-pub use duplex_call::{
-    build_call_voice_instructions, DuplexCallAudit, DuplexCallConfig, DuplexCallEvent,
-    DuplexCallHandle, DuplexCallState, DuplexCallTranscriptLine, DuplexCallTranscriptSpeaker,
-    CALL_DISCLOSURE_INCOMING, CALL_DISCLOSURE_OUTGOING, DEFAULT_DUPLEX_LATENCY_TARGET_MS,
-};
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
     validate_call_id, validate_dtmf_tones, validate_modem_id, MmcliModemBackend, MockModemBackend,
@@ -78,10 +75,9 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, CallVoiceEngineMode, InboundCallMode,
-    InboundDecision, OutboundDecision, QuietHours, ResolvedCallVoiceEngine,
-    DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
-    POLICY_FILE_NAME,
+    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
+    OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 pub use remote_audio::{
     decode_remote_uplink_pcm, AlsaRemoteAudioFactory, AttachedRemoteAudio,
@@ -140,6 +136,19 @@ pub enum OutboundCallOutcome {
     },
 }
 
+/// What stopped the call agent from starting. Each has its own next step for the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallAgentStartBlock {
+    VaultLocked,
+    AccountGone,
+    AccountUnverified,
+    SignInExpired,
+    UsageExhausted,
+    /// The provider runs but never offered the phone's call tools.
+    NoPhoneControls,
+    Failed,
+}
+
 struct CallServiceState {
     policy: CallPolicy,
     policy_warning: Option<&'static str>,
@@ -147,30 +156,14 @@ struct CallServiceState {
     call_agent: Option<CallAgentRef>,
     /// MCP discovery belongs to this process and run, never the saved Phone Room.
     discovered_run: Option<String>,
+    /// Why the call agent could not start, until it connects or the person chooses again.
+    start_block: Option<CallAgentStartBlock>,
     /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
     /// The voice-capable modem the kernel watches.
     modem: Option<ModemInfo>,
     /// Open calls by kernel call id.
     calls: BTreeMap<String, book::TrackedCall>,
-}
-
-/// Cascade (STT -> agent responder -> TTS) components used when `CallVoiceEngineMode::Auto`
-/// falls back from duplex or when `CallVoiceEngineMode::Cascade` is configured.
-pub struct CascadeCallParts {
-    pub transcriber: Arc<dyn CallTranscriber>,
-    pub responder: Arc<dyn CallAgentResponder>,
-    pub tts_engine: Arc<dyn crate::voice::engine::TtsEngine>,
-    pub voice_dir: PathBuf,
-}
-
-/// Live voice engine started for an active agent-handled call.
-pub enum StartedCallVoice {
-    Duplex(Box<DuplexCallHandle>),
-    Cascade {
-        session: Box<CallAgentSession>,
-        fallback_reason: Option<String>,
-    },
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
@@ -183,6 +176,8 @@ pub struct CallService {
     changes: Arc<crate::runtime::state::RuntimeChangeSignal>,
     /// The voice an agent talks through on a call.
     voice_kit: Arc<dyn agent_call::CallVoiceKit>,
+    /// The live voice models an agent call can talk through instead (row 1053).
+    live_voice: live_voice::LiveVoiceKit,
     /// This service, for work that outlives a request (an agent's voice that stops by itself).
     me: std::sync::Weak<CallService>,
     /// Calls the kernel ended by itself (an agent's voice stopped), for the next publish to store and show.
@@ -209,7 +204,10 @@ pub struct CallService {
 }
 
 impl CallService {
-    pub fn new_with_mmcli(dir: PathBuf) -> Arc<Self> {
+    pub fn new_with_mmcli(
+        dir: PathBuf,
+        vault: crate::config::UserCredentialVaultConfig,
+    ) -> Arc<Self> {
         let state_root = dir
             .parent()
             .map(PathBuf::from)
@@ -220,8 +218,14 @@ impl CallService {
             Arc::new(DspCallBridge::new()),
         );
         service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root));
+        service.live_voice.vault = Some(vault);
         service.follows_modem_manager = true;
         service.into_arc()
+    }
+
+    /// The live voice engine; agent calls and the person's voice conversations share it (row 1248).
+    pub fn live_voice_sessions(&self) -> &Arc<crate::voice_capabilities::DuplexSessionManager> {
+        &self.live_voice.sessions
     }
 
     pub fn follows_modem_manager(&self) -> bool {
@@ -231,6 +235,15 @@ impl CallService {
     /// The calls service of a test kernel: a simulated voice modem `0` and the loopback audio bridge.
     #[cfg(test)]
     pub fn with_test_modem(dir: PathBuf) -> Arc<Self> {
+        Self::with_test_live_voice(dir, crate::voice_capabilities::DuplexSessionManager::new())
+    }
+
+    /// A test kernel's calls whose live voice sessions the test configures (keys, a loopback voice service).
+    #[cfg(test)]
+    pub fn with_test_live_voice(
+        dir: PathBuf,
+        sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
+    ) -> Arc<Self> {
         let backend = Arc::new(MockModemBackend::new());
         let bridge = Arc::new(LoopbackCallBridge::new());
         let voice = Arc::new(voice_fixture::ScriptedVoiceKit::default());
@@ -241,6 +254,7 @@ impl CallService {
         service.test_parts = Some((backend, bridge));
         service.voice_kit = voice.clone();
         service.test_voice = Some(voice);
+        service.live_voice.sessions = sessions;
         service.into_arc()
     }
 
@@ -337,12 +351,17 @@ impl CallService {
                 policy_warning,
                 call_agent,
                 discovered_run: None,
+                start_block: None,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
             }),
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),
+            live_voice: live_voice::LiveVoiceKit {
+                sessions: crate::voice_capabilities::DuplexSessionManager::new(),
+                vault: None,
+            },
             agent_calls: Mutex::new(BTreeMap::new()),
             remote_audio_factory: Arc::new(remote_audio::AlsaRemoteAudioFactory),
             remote_audio: Mutex::new(BTreeMap::new()),
@@ -392,8 +411,22 @@ impl CallService {
 
     pub(crate) fn record_call_tools(&self, run: &str) {
         let mut state = self.lock();
-        if state.discovered_run.as_deref() != Some(run) {
+        if state.discovered_run.as_deref() != Some(run) || state.start_block.is_some() {
             state.discovered_run = Some(run.to_owned());
+            state.start_block = None;
+            drop(state);
+            self.changes.record_change();
+        }
+    }
+
+    pub(crate) fn start_block(&self) -> Option<CallAgentStartBlock> {
+        self.lock().start_block
+    }
+
+    pub(crate) fn set_start_block(&self, block: Option<CallAgentStartBlock>) {
+        let mut state = self.lock();
+        if state.start_block != block {
+            state.start_block = block;
             drop(state);
             self.changes.record_change();
         }
@@ -409,6 +442,7 @@ impl CallService {
         policy::save_call_agent_ref(&self.dir, call_agent.as_ref())?;
         if state.call_agent != call_agent || state.policy.call_agent != policy.call_agent {
             state.discovered_run = None;
+            state.start_block = None;
         }
         state.call_agent = call_agent;
         let saved = policy::save_policy(&self.dir, &policy)?;
@@ -649,9 +683,43 @@ impl CallService {
     }
 
     /// Waits until no call audio start or stop runs.
-    #[cfg(test)]
-    pub async fn audio_settled(&self) {
+    pub(crate) async fn audio_settled(&self) {
         drop(self.audio_ops.lock().await);
+    }
+
+    async fn dial(&self, modem_id: &str, number: &str) -> Result<ModemCall, DaemonError> {
+        // A SIM swap can leave the watched modem voice-capable but unregistered.
+        // Never delay an emergency dial on an ordinary service check.
+        if !emergency::is_emergency_number(number, &[]) {
+            let modems = self.backend.list_modems().await.map_err(|_| {
+                refuse(
+                    "call_service_unavailable",
+                    "Could not check mobile service. Try again in a moment.",
+                    true,
+                )
+            })?;
+            let modem = modems
+                .iter()
+                .find(|modem| modem.id == modem_id && modem.voice_capable)
+                .ok_or_else(|| {
+                    refuse(
+                        "call_service_unavailable",
+                        "The phone is not ready. Wait for mobile service, then try again.",
+                        true,
+                    )
+                })?;
+            if !matches!(
+                modem.state.as_str(),
+                "registered" | "connecting" | "connected" | "disconnecting"
+            ) {
+                return Err(refuse(
+                    "call_service_unavailable",
+                    "Only emergency numbers are available. Wait for mobile service, then try again.",
+                    true,
+                ));
+            }
+        }
+        self.backend.create_and_start_call(modem_id, number).await
     }
 
     /// Places an outbound call after enforcing call policy and optional owner confirmation.
@@ -676,10 +744,7 @@ impl CallService {
                         false,
                     )
                 })?;
-                let mut call = self
-                    .backend
-                    .create_and_start_call(modem_id, &normalized)
-                    .await?;
+                let mut call = self.dial(modem_id, &normalized).await?;
                 let bridge = match self
                     .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
                     .await
@@ -757,174 +822,28 @@ impl CallService {
             })
     }
 
-    async fn resolve_call_voice_for_active_call(
+    /// The voice an agent call starts with, decided before the call is answered or placed: the person's live voice
+    /// when it is on and its key is saved, else the step-by-step voices with the reason.
+    pub(super) async fn plan_call_voice(
         &self,
-        duplex_sessions: &crate::voice_capabilities::DuplexSessionManager,
-        config: &mut DuplexCallConfig,
-    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
-        validate_modem_id(&config.modem_id)?;
-        validate_call_id(&config.call_id)?;
-        let active_key = (config.modem_id.clone(), config.call_id.clone());
-        let policy = {
-            let guard = self.lock();
-            if !guard.active_calls.contains_key(&active_key) {
-                return Err(refuse(
-                    "calls_not_active",
-                    format!(
-                        "Call `{}` on modem `{}` is not active; answer or place the call first.",
-                        config.call_id, config.modem_id
-                    ),
-                    false,
-                ));
-            }
-            guard.policy.clone()
-        };
-        config.max_call_duration_secs = policy.max_call_duration_secs;
-
-        let Some(agent) = policy.call_agent.as_ref() else {
-            return Ok(ResolvedCallVoiceEngine::Duplex {
-                provider_id: config.voice_provider.clone(),
-                voice: config.voice.clone(),
-            });
-        };
-
-        let requested = config.voice_provider.trim().to_ascii_lowercase();
-        let mut effective_policy = policy.clone();
-        if let Some(effective_agent) = effective_policy.call_agent.as_mut() {
-            if effective_agent.duplex_provider.is_none() && !requested.is_empty() {
-                effective_agent.duplex_provider = Some(requested.clone());
-            }
+        owner_id: &str,
+        live_voice: &crate::voice_capabilities::LiveVoiceSettings,
+    ) -> Result<crate::voice_capabilities::LiveVoicePick, DaemonError> {
+        use crate::voice_capabilities::{LiveVoiceMode, LiveVoicePick};
+        if live_voice.mode == LiveVoiceMode::Off {
+            return Ok(live_voice.pick(&[]));
         }
-
-        // Check provider-type compatibility first so a mismatched explicit Duplex policy
-        // reports `calls_duplex_agent_mismatch` even if the Vault is currently locked.
-        let all_duplex: Vec<&str> = crate::voice_capabilities::providers_matching_capabilities(&[
-            crate::voice_capabilities::VoiceCapability::Duplex,
-        ])
-        .into_iter()
-        .map(|provider| provider.id)
-        .collect();
-        let structural = effective_policy.resolve_call_voice_engine(&all_duplex)?;
-        if let ResolvedCallVoiceEngine::Cascade { fallback_reason } = structural {
-            return Ok(ResolvedCallVoiceEngine::Cascade { fallback_reason });
-        }
-
-        let availability = duplex_sessions
-            .configured_duplex_providers(&config.owner_id, config.vault.clone())
+        let keys = self
+            .live_voice
+            .sessions
+            .configured_duplex_providers(owner_id, self.live_voice.vault.clone())
             .await?;
-        if availability.vault_locked {
-            return match agent.voice_engine {
-                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: Some(
-                        "Unlock your kernel's Vault to enable full-duplex voice; falling back to cascade."
-                            .to_owned(),
-                    ),
-                }),
-                CallVoiceEngineMode::Duplex => {
-                    Err(crate::voice_capabilities::duplex::duplex_error(
-                        "voice_vault_locked",
-                        "Unlock your kernel's Vault, then try duplex voice again.",
-                        false,
-                    ))
-                }
-                CallVoiceEngineMode::Cascade => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: None,
-                }),
-            };
+        if keys.vault_locked {
+            return Ok(LiveVoicePick::StepByStep {
+                reason: Some("Unlock this phone's Vault to use live voice on calls.".to_owned()),
+            });
         }
-
-        let resolved = effective_policy.resolve_call_voice_engine(&availability.provider_ids)?;
-        if let ResolvedCallVoiceEngine::Duplex {
-            ref provider_id,
-            ref voice,
-        } = resolved
-        {
-            config.voice_provider = provider_id.clone();
-            if config.voice.is_none() {
-                config.voice = voice.clone();
-            }
-            config.agent_provider = agent.provider.clone();
-        }
-        Ok(resolved)
-    }
-
-    /// Starts the appropriate voice engine for an active agent-handled call:
-    /// full-duplex when configured and permitted by policy, or the local cascade
-    /// [`CallAgentSession`] when `CallVoiceEngineMode::Auto` falls back or
-    /// `CallVoiceEngineMode::Cascade` is configured. Explicit `Duplex` still
-    /// returns actionable refusals when the key is missing/locked or mismatched.
-    pub async fn start_call_voice(
-        self: &Arc<Self>,
-        duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
-        mut config: DuplexCallConfig,
-        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-        cascade: CascadeCallParts,
-        sink: Arc<dyn CallAudioSink>,
-    ) -> Result<StartedCallVoice, DaemonError> {
-        match self
-            .resolve_call_voice_for_active_call(&duplex_sessions, &mut config)
-            .await?
-        {
-            ResolvedCallVoiceEngine::Duplex { .. } => {
-                let handle = DuplexCallHandle::start(
-                    Arc::clone(self),
-                    duplex_sessions,
-                    config,
-                    invoker,
-                    sink,
-                )
-                .await?;
-                Ok(StartedCallVoice::Duplex(Box::new(handle)))
-            }
-            ResolvedCallVoiceEngine::Cascade { fallback_reason } => {
-                let mut agent_cfg = CallAgentConfig::new(
-                    config.call_id,
-                    config.modem_id,
-                    config.caller_number,
-                    config.direction,
-                    cascade.voice_dir,
-                );
-                agent_cfg.max_call_duration_secs = config.max_call_duration_secs;
-                let session = CallAgentSession::new(
-                    agent_cfg,
-                    cascade.transcriber,
-                    cascade.responder,
-                    cascade.tts_engine,
-                    sink,
-                );
-                Ok(StartedCallVoice::Cascade {
-                    session: Box::new(session),
-                    fallback_reason,
-                })
-            }
-        }
-    }
-
-    /// Starts the full-duplex live voice engine for an already-active call under the
-    /// designated call agent, refusing if call policy selects cascade instead.
-    pub async fn start_duplex_call(
-        self: &Arc<Self>,
-        duplex_sessions: Arc<crate::voice_capabilities::DuplexSessionManager>,
-        mut config: DuplexCallConfig,
-        invoker: Arc<dyn crate::voice_capabilities::duplex::AgentToolInvoker>,
-        sink: Arc<dyn CallAudioSink>,
-    ) -> Result<DuplexCallHandle, DaemonError> {
-        match self
-            .resolve_call_voice_for_active_call(&duplex_sessions, &mut config)
-            .await?
-        {
-            ResolvedCallVoiceEngine::Duplex { .. } => {
-                DuplexCallHandle::start(Arc::clone(self), duplex_sessions, config, invoker, sink)
-                    .await
-            }
-            ResolvedCallVoiceEngine::Cascade { fallback_reason } => Err(refuse(
-                "calls_duplex_not_selected",
-                fallback_reason.unwrap_or_else(|| {
-                    "Call policy selected cascade voice instead of full-duplex voice.".to_owned()
-                }),
-                false,
-            )),
-        }
+        Ok(live_voice.pick(&keys.provider_ids))
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.

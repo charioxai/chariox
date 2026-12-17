@@ -439,14 +439,35 @@ export type AgentUsageSnapshot = {
   alert?: UsageAlertRule
 }
 
-/** A kernel-owned Inbox action. Start the existing sign-in flow on kernel_id. */
-export type PersonInboxNoticeAction = {
-  kind: "provider_sign_in"
-  kernel_id: string
-  provider: string
-  account_profile: string
-  label: string
-}
+/** A kernel-owned Inbox action. */
+export type PersonInboxNoticeAction =
+  | {
+      kind: "provider_sign_in"
+      kernel_id: string
+      provider: string
+      account_profile: string
+      label: string
+    }
+  | {
+      kind: "open_messages"
+      kernel_id: string
+      thread_id: string
+      label: string
+    }
+  | {
+      kind: "open_phone"
+      kernel_id: string
+      call_id: string
+      label: string
+    }
+  | {
+      kind: "open_app"
+      kernel_id: string
+      app_id: string
+      item_id?: string | null
+      item_data?: unknown
+      label: string
+    }
 
 // MP-08 / MP-10 / MP-11, allocated local448 / peer91.
 export type ProviderTokenAccounting = {

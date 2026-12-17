@@ -32,6 +32,7 @@ use chariox_relay::protocol::ClientTarget;
 
 mod agent_auth;
 mod agent_result;
+pub(crate) mod service_parity_tools;
 mod workspace_live_sync;
 use workspace_live_sync::*;
 mod workspace_live_sync_workspace_context;
@@ -115,6 +116,7 @@ mod critical_approval_passkey;
 pub(in crate::runtime) mod kernel_access;
 #[cfg(test)]
 pub(crate) use kernel_access::force_open_access_decision_error_for_test;
+pub(crate) use kernel_access::is_agent_messages_write;
 pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
 mod outside_events;
@@ -126,6 +128,9 @@ mod file_watch_runtime;
 mod job_compute;
 #[cfg(test)]
 pub(super) use job_compute::stand_in_kernel;
+mod archived_rooms;
+pub(crate) mod archived_rooms_tools;
+mod card_call;
 mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;
@@ -133,9 +138,10 @@ mod leased_agent_file_serve;
 pub(crate) mod machine_acquisition;
 mod owner_wait;
 pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
+mod folder_sync_runtime;
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
-mod machine_files_tools;
+pub(crate) mod machine_files_tools;
 mod messages_runtime;
 mod slice_home_pin;
 pub(super) use slice_home_pin::provisioned_slice_home;
@@ -144,7 +150,8 @@ mod remote_jobs;
 mod sudo;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod user_app_view_runtime;
-mod vault_command;
+pub(crate) use user_app_view_runtime::assistant_app_view_request;
+pub(crate) mod vault_command;
 pub(crate) use vault_command::HomeVaultCaptureAnswer;
 mod vault_generate;
 mod vault_use;
@@ -288,6 +295,8 @@ pub(crate) struct KernelRuntimeState {
     spawned_worktree_bases: spawned_agent_facts::SpawnedWorktreeBases,
     /// File transfers whose destination is this kernel.
     file_transfers: Arc<crate::machine_files::TransferJobs>,
+    /// Generic synced folders maintained by this kernel across paired owner machines.
+    folder_syncs: Arc<crate::folder_sync::FolderSyncService>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
@@ -355,6 +364,8 @@ type DeadlineWarningsSent =
 #[derive(Clone)]
 struct KernelRuntimeOwnedState {
     agent_deadline_edit: Arc<tokio::sync::Mutex<()>>,
+    /// The person's cards that opened or ended, in order, until their source is told (row 1223).
+    person_card_changes: person_card_notifications::PersonCardChanges,
     /// Held across the worker requests of a rearm pass, and by every deadline edit before
     /// `agent_deadline_edit`, so a worker never ends on the older of two values.
     agent_deadline_rearm: Arc<tokio::sync::Mutex<()>>,
@@ -371,8 +382,8 @@ struct KernelRuntimeOwnedState {
     agent_auth_registrations: agent_auth::RegistrationClaims,
     /// Window timer proof of life: entry -> (armed revision, alerted revision).
     sudo_timers: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
-    /// The purpose an agent gave with its machine request, by the service request id, while the owner's card is open.
-    acquire_purposes: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    /// Pending machine-acquisition correlation tags, purposes, and anonymous-request dedup state.
+    pending_machine_acquires: Arc<machine_acquisition::pending::PendingAcquires>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -425,6 +436,7 @@ struct KernelRuntimeOwnedState {
     messages: Arc<std::sync::RwLock<Arc<crate::messages::MessagesService>>>,
     messages_changes: Arc<RuntimeChangeSignal>,
     voice: Arc<crate::voice::VoiceService>,
+    voice_conversations: Arc<crate::voice::conversation::VoiceConversations>,
     leased_computer_changes: Arc<std::sync::Mutex<()>>,
     leased_computer_grants: Arc<
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
@@ -437,6 +449,9 @@ struct KernelRuntimeOwnedState {
     uncertain_leased_tasks: UncertainLeasedTasks,
     /// Running provider runs whose working directory the sweep has seen as a git worktree.
     git_workspaces_seen: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Recently forgotten remote machine registrations kept in memory for undo-forget parity.
+    forgotten_remote_machines:
+        Arc<std::sync::Mutex<BTreeMap<String, crate::config::PersistedMachineRegistration>>>,
     room_display_leases: room_shared_display::RoomDisplayLeases,
     room_secret_observations: room_secret_observation::RoomSecretObservations,
     kernel_browser_secret_observations: room_secret_observation::RoomSecretObservations,
@@ -690,6 +705,7 @@ mod kernel_presence_notifications;
 mod notification_pane_status;
 mod notification_subscriptions;
 mod owner_action_notifications;
+mod person_card_notifications;
 mod run_finished_notifications;
 mod usage_limit_interactions;
 mod usage_limit_runtime;
@@ -735,6 +751,7 @@ mod external_command_authority;
 mod gateway_requester;
 mod project_runtime_state;
 pub(crate) use project_runtime_state::{ManagedContextRegistrationFailure, RetainedProjects};
+mod assistants;
 mod prompt;
 mod prompt_abort_settlement_runtime;
 mod prompt_activity_owned_state;
@@ -743,6 +760,7 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;
 use external_command_authority::ExternalCommandAuthority;
@@ -819,6 +837,8 @@ mod claude_token_checks;
 mod claude_token_first_use;
 mod provider_login_workflow;
 mod runtime_interaction_owned_state;
+#[cfg(test)]
+pub(crate) use runtime_interaction_owned_state::access_popup_copy_for_tests;
 pub(crate) use runtime_interaction_owned_state::interaction_waits;
 pub(crate) use runtime_interaction_owned_state::{
     antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
@@ -885,6 +905,8 @@ pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGA
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
+// Device events come only from the Linux device services.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device_events;
 #[cfg(test)]
 mod device_events_tests;
@@ -909,6 +931,7 @@ mod provider_turn_adoption;
 mod skills_catalog_runtime;
 mod voice_runtime;
 pub(crate) use skills_catalog_runtime::control_capabilities;
+pub(crate) use voice_runtime::PromptAnswer;
 mod skills_dispatch;
 mod skills_installed_inventory;
 mod skills_native_inventory;
@@ -1373,6 +1396,7 @@ impl KernelRuntimeState {
             peer_spawns_in_flight: Default::default(),
             spawned_worktree_bases: Default::default(),
             file_transfers: Default::default(),
+            folder_syncs: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,
@@ -1399,6 +1423,7 @@ impl KernelRuntimeState {
             managed_work_activity: None,
             owned: KernelRuntimeOwnedState {
                 agent_deadline_edit: Arc::new(tokio::sync::Mutex::new(())),
+                person_card_changes: Default::default(),
                 agent_deadline_rearm: Arc::new(tokio::sync::Mutex::new(())),
                 deadline_warnings_sent: Arc::default(),
                 deadline_work_found: Arc::default(),
@@ -1435,9 +1460,10 @@ impl KernelRuntimeState {
                 )),
                 outside_waits: Default::default(),
                 sudo_turns: sudo_windows.store(),
+                forgotten_remote_machines: Default::default(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
-                acquire_purposes: Default::default(),
+                pending_machine_acquires: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),
@@ -1476,6 +1502,10 @@ impl KernelRuntimeState {
                 kernel_browser_host,
                 dictation,
                 device,
+                // Conversations talk on the same live voice engine as calls.
+                voice_conversations: crate::voice::conversation::VoiceConversations::new(Arc::clone(
+                    calls.live_voice_sessions(),
+                )),
                 calls,
                 messages: Arc::new(std::sync::RwLock::new(Arc::new(
                     crate::messages::MessagesService::new(
@@ -2061,6 +2091,7 @@ mod agent_leased_process_home;
 mod agent_leased_process_receipts;
 mod agent_leased_process_worker;
 mod agent_lifecycle_runtime;
+pub(crate) use agent_lifecycle_runtime::earlier_turn_id_refusal;
 #[cfg(test)]
 mod agent_membership_read_tests;
 mod agent_parent_runtime;
@@ -2079,6 +2110,7 @@ mod background_answer_turn;
 mod background_hold;
 mod child_finish_window;
 mod child_finished_event;
+mod failed_turn_told;
 
 mod adopted_process_wake;
 mod agent_blocked_task;

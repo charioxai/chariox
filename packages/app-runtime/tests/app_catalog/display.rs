@@ -29,14 +29,16 @@ fn wasm_package(fixture: &Package, presentation: Value) -> v2::VerifiedPackageV2
         .unwrap()
         .extend(presentation.as_object().unwrap().clone());
     let manifest: v2::ManifestV2 = serde_json::from_value(manifest).unwrap();
-    let files = BTreeMap::from([
+    let mut files = BTreeMap::from([
         ("runtime/app.wasm".into(), super::ui_actions::component()),
-        (
-            "ui/index.html".into(),
-            b"<!doctype html><title>x</title>".to_vec(),
-        ),
         ("ui/icon.png".into(), png()),
     ]);
+    if manifest.ui.is_some() {
+        files.insert(
+            "ui/index.html".into(),
+            b"<!doctype html><title>x</title>".to_vec(),
+        );
+    }
     let bytes = v2::pack(&manifest, &files, &fixture.key, &[], &Limits::default()).unwrap();
     let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
     let policy = v2::PolicyV2::new(
@@ -84,6 +86,7 @@ fn a_release_without_presentation_has_neither_field() {
     let verified = wasm_package(&fixture, json!({}));
     let release = candidate_release(&verified, &fixture);
     assert!(release.display_name.is_none() && release.icon.is_none());
+    assert!(release.has_view);
     let bytes = fixture.bytes();
     let node = verify(
         &bytes,
@@ -92,6 +95,19 @@ fn a_release_without_presentation_has_neither_field() {
     .unwrap();
     let release = candidate_release(&node, &fixture);
     assert!(release.display_name.is_none() && release.icon.is_none());
+    assert!(release.has_view);
+}
+
+#[test]
+fn a_headless_v2_release_sets_has_view_false() {
+    let fixture = Package::new();
+    let verified = wasm_package(
+        &fixture,
+        json!({"displayName": "GitHub Events", "ui": null}),
+    );
+    let release = candidate_release(&verified, &fixture);
+    assert!(!release.has_view);
+    assert_eq!(release.display_name.as_deref(), Some("GitHub Events"));
 }
 
 #[test]

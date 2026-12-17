@@ -13,17 +13,25 @@ impl KernelRuntimeState {
     ) -> Result<JobResult, DaemonError> {
         let active = self.track_job().await;
         record.placement = JobPlacement::Local;
-        let session = self.owned.session_store.get_session(&record.room_id)?;
+        let (owner, agent) = if record.is_owners() {
+            (self.kernel_owner_user_id(), None)
+        } else {
+            let session = self.owned.session_store.get_session(&record.room_id)?;
+            (
+                session.owner_user_id().to_owned(),
+                Some(record.agent_id.clone()),
+            )
+        };
         let execs = &self.owned.room_execs;
         let input = command_input(&record.request, environment, &record.job_id)?;
         let exec_id = execs.open_enveloped_job_as(
             &record.room_id,
-            session.owner_user_id(),
+            &owner,
             &record.cwd,
             &validate(&record.request)?,
             &record.request.needs,
             Some(self.clone()),
-            Some(record.agent_id.clone()),
+            agent,
             record.agent_run_id.clone(),
             Some(input.as_bytes().to_vec()),
         )?;

@@ -1,6 +1,7 @@
 // The owner, or an agent acting for them, acquires and releases a machine from a shell, through the
 // kernel's own acquisition request: the same options, choices and refusals as chariox.machines.*.
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { test } from "node:test"
 import { runMachineCommand } from "./machine-command.js"
 import { replyWith, startFakeKernel, type FakeKernelFrame } from "./fake-unix-kernel.test-support.js"
@@ -8,7 +9,22 @@ import type { WebSocket } from "ws"
 
 const machine = { kind: "machine", allocation_ref: "alloc-1", revision: 1, state: "creating", available_actions: [], kernel_target: null, access_state: "pending", access_reason: null }
 const rented = { allocation: machine, option: { class_id: "agent-small", region: "fsn1", available: true }, estimate: { kind: "unknown", reason: "x" } }
-const card = { session_id: undefined, interaction_id: "machine-acquisition-abc", title: "t", message: "Acquire agent-small?", choices: [{ id: "approve", label: "Approve" }] }
+const shortHash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16)
+const taggedRequestCard = (requestId: string, suffix: string, message = "Acquire agent-small in fsn1?") => ({
+  session_id: undefined,
+  interaction_id: `machine-acquisition-r${shortHash(`request\0${requestId}`)}-${suffix}`,
+  title: "An agent asks for a machine and gave no purpose.",
+  message,
+  choices: [{ id: "approve", label: "Approve" }],
+})
+const taggedAnonymousCard = (classId: string, region: string | undefined, suffix: string, message = `Acquire ${classId}?`) => ({
+  session_id: undefined,
+  interaction_id: `machine-acquisition-a${shortHash(`anonymous\0${classId}\0${region ?? ""}`)}-${suffix}`,
+  title: "An agent asks for a machine and gave no purpose.",
+  message,
+  choices: [{ id: "approve", label: "Approve" }],
+})
+const card = taggedAnonymousCard("agent-small", undefined, "abc")
 
 type Handler = (socket: WebSocket, frame: FakeKernelFrame) => void
 
@@ -63,7 +79,7 @@ test("machine acquire says it waits for the owner's card, then prints the alloca
       setTimeout(() => rentFrame && replyWith(socket, rentFrame, { response: { MachineAcquisition: { result: rented } } }), 100)
     } else rentFrame = frame
   })
-  assert.match(result.err, /Waiting for the owner to approve this machine \(card machine-acquisition-abc\)/)
+  assert.ok(result.err.includes(`Waiting for the owner to approve this machine (card ${card.interaction_id})`), result.err)
   assert.equal(JSON.parse(result.out).allocation.allocation_ref, "alloc-1")
 })
 
@@ -136,8 +152,87 @@ test("machine limits reports the exact owner step without polling for a new card
 })
 
 test("machine status without an allocation ref asks for the owner's allocations with no allocation_ref and prints them", async () => {
-  const listed = { kind: "machines", machines: [{ allocation_ref: "alloc-1", name: "Cloud 1", state: "ready", revision: 1, since: "2026-11-26T00:00:00Z", kernel_id: null, machine_id: null, available_actions: ["delete"], class_id: "agent-small", region: "fsn1", created_at: "2026-11-26T00:00:00Z" }], saved_states: [] }
+  const listed = { kind: "machines", machines: [{ allocation_ref: "alloc-1", name: "Cloud 1", state: "ready", revision: 1, since: "2026-11-26T00:00:00Z", kernel_id: null, machine_id: null, available_actions: ["delete"], class_id: "agent-small", region: "fsn1", created_at: "2026-11-26T00:00:00Z", billed_cost: { amount_micros: 120_000, currency: "EUR", measurement: "provider", final: false } }], saved_states: [] }
   const result = await run(["machine", "status"], answer(listed))
   assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "status" } }])
-  assert.equal(JSON.parse(result.out).machines[0].class_id, "agent-small")
+  const parsed = JSON.parse(result.out)
+  assert.equal(parsed.machines[0].class_id, "agent-small")
+  assert.deepEqual(parsed.machines[0].billed_cost, { amount_micros: 120_000, currency: "EUR", measurement: "provider", final: false })
+})
+
+test("machine status preserves billed_cost for both running and released allocations", async () => {
+  const runningCost = { amount_micros: 120_000, currency: "EUR", measurement: "provider", final: false }
+  const finalCost = { amount_micros: 345_000, currency: "EUR", measurement: "provider", final: true }
+  const running = await run(["machine", "status", "alloc-1"], answer({ ...machine, state: "ready", billed_cost: runningCost }))
+  assert.deepEqual(JSON.parse(running.out).billed_cost, runningCost)
+  const released = await run(["machine", "status", "alloc-1"], answer({ ...machine, state: "deleted", billed_cost: finalCost }))
+  assert.equal(JSON.parse(released.out).state, "deleted")
+  assert.deepEqual(JSON.parse(released.out).billed_cost, finalCost)
+})
+
+test("concurrent machine acquire calls with distinct request ids print each call's own card id", async () => {
+  const cards = [
+    taggedRequestCard("req-1", "1111"),
+    taggedRequestCard("req-2", "2222"),
+    taggedRequestCard("req-3", "3333"),
+  ]
+  for (const [index, requestId] of ["req-1", "req-2", "req-3"].entries()) {
+    let rentFrame: FakeKernelFrame | undefined
+    const result = await run(["machine", "acquire", "agent-small", "--request-id", requestId], (socket, frame) => {
+      if ("ListOwnerInteractions" in frame.request) {
+        replyWith(socket, frame, { response: { OwnerInteractionsListed: { interactions: cards } } })
+        setTimeout(() => rentFrame && replyWith(socket, rentFrame, { response: { MachineAcquisition: { result: rented } } }), 50)
+      } else rentFrame = frame
+    })
+    const expectedCard = cards[index]!
+    assert.ok(result.err.includes(`(card ${expectedCard.interaction_id})`), `expected ${expectedCard.interaction_id}, got: ${result.err}`)
+    for (const [otherIndex, otherCard] of cards.entries()) {
+      if (otherIndex !== index) {
+        assert.ok(!result.err.includes(otherCard.interaction_id), `printed another call's card ${otherCard.interaction_id}: ${result.err}`)
+      }
+    }
+  }
+})
+
+test("machine acquire ignores another concurrent call's tagged card until its own card appears", async () => {
+  const otherCard = taggedRequestCard("req-1", "1111")
+  const ownCard = taggedRequestCard("req-2", "2222")
+  let rentFrame: FakeKernelFrame | undefined
+  let polls = 0
+  let fallback: NodeJS.Timeout | undefined
+  const result = await run(["machine", "acquire", "agent-small", "--request-id", "req-2"], (socket, frame) => {
+    if ("ListOwnerInteractions" in frame.request) {
+      polls += 1
+      const interactions = polls === 1 ? [otherCard] : [otherCard, ownCard]
+      replyWith(socket, frame, { response: { OwnerInteractionsListed: { interactions } } })
+      if (polls === 1) {
+        fallback = setTimeout(() => rentFrame && replyWith(socket, rentFrame, { response: { MachineAcquisition: { result: rented } } }), 3500)
+      } else if (polls >= 2) {
+        clearTimeout(fallback)
+        setTimeout(() => rentFrame && replyWith(socket, rentFrame, { response: { MachineAcquisition: { result: rented } } }), 50)
+      }
+    } else rentFrame = frame
+  })
+  clearTimeout(fallback)
+  assert.ok(polls >= 2, `expected at least 2 polls, got ${polls}`)
+  assert.ok(result.err.includes(`(card ${ownCard.interaction_id})`), `expected ${ownCard.interaction_id}, got: ${result.err}`)
+  assert.ok(!result.err.includes(otherCard.interaction_id), `printed other card ${otherCard.interaction_id}: ${result.err}`)
+})
+
+test("machine acquire without request id ignores other classes and explicit-request cards", async () => {
+  const explicitSameClass = taggedRequestCard("req-explicit", "aaaa", "Acquire agent-medium?")
+  const anonOtherClass = taggedAnonymousCard("agent-small", undefined, "bbbb", "Acquire agent-small?")
+  const anonOwnClass = taggedAnonymousCard("agent-medium", undefined, "cccc", "Acquire agent-medium?")
+  let rentFrame: FakeKernelFrame | undefined
+  const result = await run(["machine", "acquire", "agent-medium"], (socket, frame) => {
+    if ("ListOwnerInteractions" in frame.request) {
+      replyWith(socket, frame, {
+        response: { OwnerInteractionsListed: { interactions: [explicitSameClass, anonOtherClass, anonOwnClass] } },
+      })
+      setTimeout(() => rentFrame && replyWith(socket, rentFrame, { response: { MachineAcquisition: { result: rented } } }), 50)
+    } else rentFrame = frame
+  })
+  assert.ok(result.err.includes(`(card ${anonOwnClass.interaction_id})`), `expected ${anonOwnClass.interaction_id}, got: ${result.err}`)
+  assert.ok(!result.err.includes(explicitSameClass.interaction_id), result.err)
+  assert.ok(!result.err.includes(anonOtherClass.interaction_id), result.err)
 })

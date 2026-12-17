@@ -66,8 +66,8 @@ test("protected default provider accounts stay in the private root, outside the 
   const runtimeSource = await readFile(runtime, "utf8")
 
   assert.match(runtimeSource, /DEFAULT_PROVIDER_ROOT="\$CHARIOX_SLICE_PRIVATE_ROOT\/provider-default"/)
-  assert.match(runtimeSource, /CODEX_HOME="\$DEFAULT_PROVIDER_ROOT\/codex" CLAUDE_CONFIG_DIR="\$DEFAULT_PROVIDER_ROOT\/claude"/)
-  assert.doesNotMatch(runtimeSource, /(?:CODEX_HOME|CLAUDE_CONFIG_DIR)="\$PROVIDER_HOME/)
+  assert.match(runtimeSource, /CODEX_HOME="\$DEFAULT_PROVIDER_ROOT\/codex" CLAUDE_CONFIG_DIR="\$DEFAULT_PROVIDER_ROOT\/claude" CHARIOX_ANTIGRAVITY_GEMINI_DIR="\$DEFAULT_PROVIDER_ROOT\/antigravity"/)
+  assert.doesNotMatch(runtimeSource, /(?:CODEX_HOME|CLAUDE_CONFIG_DIR|CHARIOX_ANTIGRAVITY_GEMINI_DIR)="\$PROVIDER_HOME/)
   assert.match(runtimeSource, /screen -L -Logfile "\$LOGS\/kernel\.log" -dmS chariox-slice-kernel env \\\n(?:\s+[A-Z_]+=\S+ \\\n)*\s+"\$\{default_provider_env\[@\]\}"/)
 })
 
