@@ -1099,6 +1099,7 @@ async fn answer_card(
             Some(crate::local::KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
 }
 
 /// The owner's pending payment decision in the asking agent's Room, once a fill raised it.
@@ -1953,6 +1954,7 @@ async fn allow_card(
             Some(class),
         )
         .await
+        .map(|_| ())
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11 PAYMENT PASSPHRASE RULE (owner, 11-09): a card payment is made only

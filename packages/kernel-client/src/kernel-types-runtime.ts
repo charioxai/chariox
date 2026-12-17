@@ -338,6 +338,17 @@ export type RuntimeInteractionChoice = {
   requires_passkey?: boolean
 }
 
+/** Protocol 1040: what an accepted RespondToInteraction choice did. */
+export type InteractionOutcome = "answered" | "dismissed"
+
+export type InteractionRespondedResponse = {
+  InteractionResponded: {
+    interaction_id: string
+    choice_id: string
+    outcome: InteractionOutcome
+  }
+}
+
 /** Protocol 403: a kernel-owned pending interaction that needs the Chariox
  * passkey, projected as a popup to every terminal connected as its owner.
  * Every field is what the kernel established. It is answered with

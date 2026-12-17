@@ -1034,10 +1034,20 @@ impl CommandRouter {
                     &args[1..].join(" "),
                 );
                 return Ok(match result {
-                    Ok(status) => RuntimeToolResult {
-                        ok: status == ChildDecisionStatus::Answered,
-                        payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":{"type":"ChildDecision","status":status}}),
-                    },
+                    Ok(status) => {
+                        let mut response =
+                            serde_json::json!({"type": "ChildDecision", "status": status});
+                        if status == ChildDecisionStatus::Dismissed {
+                            response["agent_waiting"] = true.into();
+                        }
+                        RuntimeToolResult {
+                            ok: matches!(
+                                status,
+                                ChildDecisionStatus::Answered | ChildDecisionStatus::Dismissed
+                            ),
+                            payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":response}),
+                        }
+                    }
                     Err(error) => meta_command_failure_result(command, error),
                 });
             }
@@ -1088,14 +1098,20 @@ impl CommandRouter {
                 ));
             }
         };
+        let mut response = serde_json::json!({"type": "ChildDecision", "status": status});
+        if status == ChildDecisionStatus::Dismissed {
+            response["agent_waiting"] = true.into();
+        }
         Ok(RuntimeToolResult {
             ok: matches!(
                 status,
-                ChildDecisionStatus::Answered | ChildDecisionStatus::Passed
+                ChildDecisionStatus::Answered
+                    | ChildDecisionStatus::Dismissed
+                    | ChildDecisionStatus::Passed
             ),
             payload: serde_json::json!({
                 "command": super::result::redacted_meta_command_for_payload(command),
-                "response": {"type": "ChildDecision", "status": status},
+                "response": response,
             }),
         })
     }

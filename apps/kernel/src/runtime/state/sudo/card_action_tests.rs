@@ -60,6 +60,7 @@ async fn answer(
             Some(KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
 }
 
 fn alias(f: &Fixture) -> Option<String> {

@@ -67,6 +67,19 @@ fn an_interaction_answer_is_acknowledged_without_the_room_state() {
         serde_json::from_value::<LocalDaemonResponse>(wire).unwrap(),
         ack
     );
+    let dismissed = LocalDaemonResponse::InteractionResponded {
+        interaction_id: "work-blocked-t-1".into(),
+        choice_id: "dismiss".into(),
+        outcome: crate::local::InteractionOutcome::Dismissed,
+    };
+    let dismissed_wire = serde_json::json!({"InteractionResponded":{
+        "interaction_id":"work-blocked-t-1","choice_id":"dismiss","outcome":"dismissed",
+    }});
+    assert_eq!(serde_json::to_value(&dismissed).unwrap(), dismissed_wire);
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(dismissed_wire).unwrap(),
+        dismissed
+    );
     // The reply that carried the whole session is gone: it no longer parses.
     assert!(
         serde_json::from_value::<LocalDaemonResponse>(serde_json::json!({

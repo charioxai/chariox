@@ -1828,7 +1828,7 @@ async fn an_agents_question_card_is_answered_by_the_room_owner_and_the_agent_own
         let answered = f.state.owned.resolve_runtime_interaction(
             &f.session,
             &card,
-            "cancel",
+            "dismiss",
             None,
             Some(answerer),
             false,
@@ -1840,7 +1840,9 @@ async fn an_agents_question_card_is_answered_by_the_room_owner_and_the_agent_own
                 "{refused}"
             );
         } else {
-            answered.unwrap_or_else(|error| panic!("{answerer} must answer: {error}"));
+            let outcome =
+                answered.unwrap_or_else(|error| panic!("{answerer} must answer: {error}"));
+            assert_eq!(outcome, crate::local::InteractionOutcome::Dismissed);
         }
     }
 }

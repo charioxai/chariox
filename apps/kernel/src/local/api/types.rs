@@ -889,4 +889,6 @@ pub use workspace::*;
 /// `SetFolderSyncPaused`, `RemoveFolderSync`) and the `folder_syncs` live kernel resource.
 /// Local 1041 (row 526, relay peer unchanged): adds optional `ExecOutcome::TimedOut.phase`
 /// (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`) on `RunCommand` `exec_output`.
+/// Local 1041 (row 788): `InteractionOutcome` adds `dismissed` for waiting-card dismissal (card hidden while
+/// the agent keeps waiting), and waiting Question cards use choice id `dismiss` for Dismiss instead of `cancel`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
