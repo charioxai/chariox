@@ -1908,3 +1908,52 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         Err(AppRequestErrorCode::NotFound)
     ));
 }
+
+/// Row 1176 live finding: a view an assistant opened has no client renewing its 60 s lease, so
+/// it closed while the person's confirmation card waited and the Confirm met "unknown_view".
+/// While the call waits on the person, it keeps the view it is bound to leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waiting_on_the_persons_card_keeps_its_view_open() {
+    let mut rig = rig();
+    rig.grant().await;
+    let mut context = backend_context(&rig);
+    let views = rig.runtime.app_control().user_views();
+    let view = views
+        .open("alice", context.binding.clone(), "campaign")
+        .unwrap();
+    let started = tokio::time::Instant::now() - std::time::Duration::from_secs(50);
+    assert!(views.lease("alice", &view.view_id, started));
+    let lapses = views.lease_deadline(&view.view_id).unwrap();
+    context.user_view = Some(BoundUserView {
+        owner: "alice".into(),
+        view_id: view.view_id.clone(),
+        retained: Box::new((context.binding.clone(), view.clone())),
+    });
+    let input = json!({"amount": 1200});
+    let ask = rig.runtime.ask_person_to_confirm(
+        rig.run.id(),
+        &rig.agent,
+        &context,
+        frame_with_rows(),
+        &input,
+    );
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = pending_confirmation(&rig).await;
+        let mut renewed = false;
+        for _ in 0..80 {
+            renewed = views.lease_deadline(&view.view_id).unwrap()
+                > lapses + std::time::Duration::from_secs(30);
+            if renewed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(renewed, "the waiting call renewed the view's lease");
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "cancel", None)
+            .await
+            .unwrap();
+    });
+    assert_eq!(outcome.unwrap_err().code, "confirmation_declined");
+    assert!(views.get("alice", &view.view_id).is_some());
+}

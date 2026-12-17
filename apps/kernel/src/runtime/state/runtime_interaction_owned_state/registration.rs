@@ -152,6 +152,18 @@ impl KernelRuntimeOwnedState {
                     terminal_credential_owner,
                 );
             }
+            if interaction.kernel_operation_id().is_some_and(|id| {
+                id.starts_with(crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_OPERATION)
+            }) {
+                return self.register_kernel_wide_app_interaction(
+                    kind,
+                    interaction,
+                    responder,
+                    kernel_operation_owner,
+                    forwarding,
+                    terminal_credential_owner,
+                );
+            }
             if interaction
                 .kernel_operation_id()
                 .is_some_and(|id| id.starts_with(crate::runtime::state::VAULT_SECRET_OPERATION))

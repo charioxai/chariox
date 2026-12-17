@@ -9,7 +9,14 @@
   },
   {
     "type": "provider_native_permission",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "remote_assistant_app_title": "Approve {action} in {app}?",
+      "remote_assistant_app_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\nWhy it needs approval: {reason}\nInput: {input}",
+      "remote_assistant_app_reason": "the App marked it as needing approval",
+      "allow_once": "Allow once",
+      "deny": "Deny"
+    }
   },
   {
     "type": "opencode_permission",
@@ -130,7 +137,7 @@
       "unknown_caller": "Unknown caller",
       "answer": "Answer",
       "decline": "Decline",
-      "agent_answers": "Agent answers",
+      "agent_answers": "Let agent answer",
       "instruction_label": "Instruction for the agent",
       "instruction_placeholder": "Screen it, Take a message, Say I'm busy, or your own words",
       "chip_screen": "Screen it",
@@ -175,11 +182,21 @@
   },
   {
     "type": "app_install",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "install_heading": "Install {name}?",
+      "update_heading": "Update {name}?",
+      "reinstall_heading": "Reinstall {name}?",
+      "machine_subtitle": "on {machine}"
+    }
   },
   {
     "type": "app_update",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "heading": "Update {name}?",
+      "machine_subtitle": "on {machine}"
+    }
   },
   {
     "type": "app_publisher_enroll",
@@ -217,7 +234,11 @@
     "type": "app_view_confirmation",
     "class": "person action or answer",
     "copy": {
-      "inspect_full_input": "Inspect full input"
+      "inspect_full_input": "Inspect full input",
+      "remote_assistant_title": "Confirm {action}",
+      "remote_assistant_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\n{app} by {publisher} asks you to confirm {action}.\nInput:\n{input}",
+      "confirm": "Confirm",
+      "cancel": "Cancel"
     }
   },
   {

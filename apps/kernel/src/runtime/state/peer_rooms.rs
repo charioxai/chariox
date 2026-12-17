@@ -104,10 +104,7 @@ impl KernelRuntimeState {
             ));
         }
         let room = self
-            .owned
-            .session_store
-            .read()
-            .resolve_session_ref(room, None)
+            .room_for_messages(room)
             .map_err(|_| unavailable())?
             .id()
             .to_owned();

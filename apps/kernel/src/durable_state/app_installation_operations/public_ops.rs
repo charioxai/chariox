@@ -315,7 +315,12 @@ pub(super) fn apply(connection: &mut Connection, command: PublicCommand) -> Resu
         } => {
             identity(&owner)?;
             identity(&request_id)?;
-            identity(&input.session_id)?;
+            let roomless_library = input.session_id.is_empty()
+                && input.source
+                    == chariox_app_runtime::installation::channel::AcquisitionSource::Library;
+            if !roomless_library {
+                identity(&input.session_id)?;
+            }
             let source_valid = match &input.deployment {
                 // A deployment copy installs a stored release; it updates
                 // only an installation of its own deployment (below).

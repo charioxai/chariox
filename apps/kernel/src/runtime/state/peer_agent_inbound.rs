@@ -274,18 +274,15 @@ impl KernelRuntimeState {
             .map_err(|_| PeerAgentRefusal::AgentUnavailable)
     }
 
-    /// A room of `owner` named by its id or alias on this kernel, through the visible, non-ended
-    /// room resolver a spawn on this kernel uses.
+    /// A room of `owner` named by its id or alias on this kernel: a visible, non-ended room, or an
+    /// assistant's thread Room by its id (`room_for_messages`).
     pub(super) fn peer_room(
         &self,
         owner: &str,
         room: &str,
     ) -> Result<crate::session::RuntimeSession, PeerAgentRefusal> {
         let room = self
-            .owned
-            .session_store
-            .read()
-            .resolve_session_ref(room, None)
+            .room_for_messages(room)
             .map_err(|_| PeerAgentRefusal::RoomUnavailable)?;
         if !self.acts_for_room_owner(&room, owner) {
             return Err(PeerAgentRefusal::RoomUnavailable);

@@ -986,6 +986,13 @@ impl RuntimeInteraction {
         }
     }
 
+    /// A kernel decision the person answers by picking a choice, like a Room's App
+    /// confirmation, rather than allowing or denying a permission.
+    pub(crate) fn as_choice(mut self) -> Self {
+        self.kind = RuntimeInteractionKind::Choice;
+        self
+    }
+
     /// A kernel decision that must close before its subject expires.
     pub(crate) fn with_timeout_sec(mut self, seconds: u64) -> Self {
         self.timeout_sec = Some(seconds);
@@ -1063,6 +1070,10 @@ impl RuntimeInteraction {
 
     pub fn choices(&self) -> &[RuntimeInteractionChoice] {
         &self.choices
+    }
+
+    pub(crate) fn retain_choices(&mut self, keep: impl FnMut(&RuntimeInteractionChoice) -> bool) {
+        self.choices.retain(keep);
     }
 
     pub fn custom_choice(&self) -> Option<&RuntimeInteractionCustomChoice> {

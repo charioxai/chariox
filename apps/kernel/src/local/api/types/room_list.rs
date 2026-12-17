@@ -76,6 +76,9 @@ pub struct RoomListSnapshot {
     pub provider_accounts: Vec<crate::account_profile::ProviderAccountProfile>,
     #[serde(default)]
     pub git_credentials: Vec<RoomListGitCredentialSummary>,
+    /// Row 1134: the person's assistants on this machine. Their threads' Rooms are never in `sessions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistants: Vec<AssistantView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

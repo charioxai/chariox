@@ -447,6 +447,7 @@ export type RoomListSnapshot = {
   external_provider_sessions?: ExternalProviderSessionRecord[]
   external_provider_sessions_has_more?: boolean
   external_provider_sessions_next_cursor?: string | null
+  assistants?: readonly import("./kernel-types-assistants.js").AssistantView[]
 }
 
 export type WorkspaceWorktreeRecord = {

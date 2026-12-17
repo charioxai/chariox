@@ -14,6 +14,7 @@ mod claude_executable;
 #[cfg(unix)]
 mod detached_job;
 mod environment;
+pub(crate) mod localhost_tls;
 #[cfg(unix)]
 pub(crate) use claude_executable::TestClaudeExecutable;
 #[cfg(unix)]
