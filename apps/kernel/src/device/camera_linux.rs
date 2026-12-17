@@ -43,6 +43,8 @@ pub(crate) struct LinuxCameraNode {
     pub(crate) device: CameraDevice,
     pipewire_serial: Option<u64>,
     v4l2_device: Option<PathBuf>,
+    /// libcamera's own name of the camera (its device-tree path), for GStreamer's `libcamerasrc`.
+    libcamera_name: Option<String>,
 }
 
 pub(crate) struct LinuxCameraBackend {
@@ -57,6 +59,9 @@ pub(crate) struct LinuxCameraBackend {
     last_pipewire_nodes: Mutex<Option<(Instant, Vec<LinuxCameraNode>)>>,
     /// Brightness files of the torch LEDs.
     flash_leds: Vec<PathBuf>,
+    /// Whether GStreamer's `libcamerasrc` is installed, asked once. With it libcamera runs inside the capture
+    /// process: a stall that makes libcamera abort ends that process, not PipeWire and the call audio with it.
+    libcamerasrc: std::sync::OnceLock<bool>,
 }
 
 impl LinuxCameraBackend {
@@ -72,6 +77,7 @@ impl LinuxCameraBackend {
             stalled: Mutex::new(HashMap::new()),
             last_pipewire_nodes: Mutex::new(None),
             flash_leds: FLASH_LED_CANDIDATES.iter().map(PathBuf::from).collect(),
+            libcamerasrc: std::sync::OnceLock::new(),
         }
     }
 
@@ -206,6 +212,14 @@ impl LinuxCameraBackend {
         }
     }
 
+    fn libcamerasrc_installed(&self) -> bool {
+        *self.libcamerasrc.get_or_init(|| {
+            let mut cmd = self.command("gst-inspect-1.0");
+            cmd.arg("libcamerasrc");
+            run_command_bounded(cmd, Duration::from_secs(5)).is_ok_and(|out| out.status.success())
+        })
+    }
+
     fn pipewire_running(&self) -> bool {
         self.effective_runtime_dir()
             .is_some_and(|dir| dir.join("pipewire-0").exists())
@@ -248,7 +262,7 @@ impl LinuxCameraBackend {
         output_path: &Path,
         timeout: Duration,
     ) -> Result<Vec<u8>, DaemonError> {
-        let mut args = build_source_args(node, 4)?;
+        let mut args = build_source_args(node, 4, self.libcamerasrc_installed())?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
             resolution,
@@ -297,7 +311,7 @@ impl LinuxCameraBackend {
         output_path: &Path,
     ) -> Result<Vec<u8>, DaemonError> {
         let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
-        let mut args = build_source_args(node, frames)?;
+        let mut args = build_source_args(node, frames, self.libcamerasrc_installed())?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
             resolution,
@@ -573,6 +587,10 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             },
             pipewire_serial: Some(serial),
             v4l2_device: None,
+            libcamera_name: props
+                .get("api.libcamera.path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
         });
     }
     // Prefer Back main camera first, then Front, then External.
@@ -619,6 +637,7 @@ fn discover_v4l2_nodes(has_flash: bool) -> Vec<LinuxCameraNode> {
             },
             pipewire_serial: None,
             v4l2_device: Some(dev),
+            libcamera_name: None,
         });
     }
     nodes
@@ -641,7 +660,18 @@ fn standard_resolutions() -> Vec<CameraResolution> {
     ]
 }
 
-fn build_source_args(node: &LinuxCameraNode, num_buffers: u32) -> Result<Vec<String>, DaemonError> {
+fn build_source_args(
+    node: &LinuxCameraNode,
+    num_buffers: u32,
+    libcamerasrc: bool,
+) -> Result<Vec<String>, DaemonError> {
+    if let (true, Some(name)) = (libcamerasrc, &node.libcamera_name) {
+        return Ok(vec![
+            "libcamerasrc".into(),
+            format!("camera-name={name}"),
+            format!("num-buffers={num_buffers}"),
+        ]);
+    }
     if let Some(serial) = node.pipewire_serial {
         return Ok(vec![
             "pipewiresrc".into(),

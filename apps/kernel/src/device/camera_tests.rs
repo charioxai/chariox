@@ -800,3 +800,76 @@ fn the_camera_list_is_read_once_and_reused_for_every_viewfinder_picture() {
         "five viewfinder pictures started `pw-dump` {starts} times"
     );
 }
+
+#[test]
+fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    // The same fake tools as the flash test, plus a `gst-inspect-1.0` (the element exists) and a capture tool that
+    // writes its own arguments down.
+    for (installed, wanted, unwanted) in [
+        (true, "libcamerasrc", "pipewiresrc"),
+        (false, "pipewiresrc", "libcamerasrc"),
+    ] {
+        let temp = TestTempDir::new("camera-source-element");
+        let led = temp.path().join("led");
+        std::fs::write(&led, "0").unwrap();
+        let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+        let bin = std::path::PathBuf::from(&tools);
+        if installed {
+            let inspect = bin.join("gst-inspect-1.0");
+            std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            let inspect = bin.join("gst-inspect-1.0");
+            std::fs::write(&inspect, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let args_file = temp.path().join("capture-args.txt");
+        let capture = bin.join("gst-launch-1.0");
+        std::fs::write(
+            &capture,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(tools),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(Vec::new());
+        let camera = backend
+            .discover_cameras()
+            .unwrap()
+            .into_iter()
+            .find(|camera| camera.name == "Back Camera (imx376)")
+            .unwrap();
+        backend
+            .capture_photo(
+                &camera,
+                CameraResolution {
+                    width: 640,
+                    height: 480,
+                },
+                10,
+                CameraFlashMode::Off,
+                &temp.path().join("photo.jpg"),
+            )
+            .unwrap();
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains(wanted), "installed={installed}: {args}");
+        assert!(!args.contains(unwanted), "installed={installed}: {args}");
+        if installed {
+            assert!(
+                args.contains("camera-name=/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10"),
+                "{args}"
+            );
+        }
+    }
+}
