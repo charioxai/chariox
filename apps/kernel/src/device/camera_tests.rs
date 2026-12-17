@@ -1118,7 +1118,8 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .find(|camera| camera.name == "Front Camera (imx371)")
         .unwrap();
 
-    // Default 1280x720 on a 270-deg portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    // Default 1280x720 on a 270-deg CCW portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    // `api.libcamera.rotation` is CCW correction degrees: 270° CCW -> clockwise, 90° CCW -> counterclockwise.
     let preview = backend
         .preview_frame(
             back,
@@ -1139,7 +1140,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .find("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360")
         .expect(&preview_args);
     let flip_pos = preview_args
-        .find("videoflip method=counterclockwise")
+        .find("videoflip method=clockwise")
         .expect(&preview_args);
     assert!(
         crop_pos < scale_pos && scale_pos < flip_pos,
@@ -1161,7 +1162,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
     assert_eq!((photo.width, photo.height), (720, 1280));
     let photo_args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
-        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
+        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
         "{photo_args}"
     );
 
@@ -1181,7 +1182,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
     let zoom_args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
         zoom_args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videocrop")
-            && zoom_args.contains("videoscale method=1 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
+            && zoom_args.contains("videoscale method=1 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
         "{zoom_args}"
     );
 }
@@ -1748,16 +1749,19 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
     )
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
-    let camera = backend
-        .discover_cameras()
-        .unwrap()
-        .into_iter()
+    let cameras = backend.discover_cameras().unwrap();
+    let back = cameras
+        .iter()
         .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let front = cameras
+        .iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
         .unwrap();
 
     let out = backend
         .preview_frame(
-            &camera,
+            back,
             CameraResolution {
                 width: 1280,
                 height: 720,
@@ -1777,7 +1781,7 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
     );
     assert!(args.contains("videoconvert n-threads=4"), "{args}");
     assert!(
-        args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360"),
+        args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360 ! videoflip method=clockwise"),
         "{args}"
     );
     assert!(
@@ -1787,5 +1791,25 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
     assert!(
         !args.contains("multifilesink"),
         "stream_preview must not write frames to disk: {args}"
+    );
+
+    // Front camera (imx371, 90° CCW) rotates counterclockwise so the live selfie preview is upright.
+    let front_out = backend
+        .preview_frame(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    backend.stop_preview();
+    assert_eq!((front_out.width, front_out.height), (360, 640));
+    let front_args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        front_args.contains("videoflip method=counterclockwise"),
+        "{front_args}"
     );
 }

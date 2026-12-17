@@ -939,10 +939,13 @@ fn build_transform_args(
         ]);
     }
     args.extend(colour.transform_elements());
+    // `api.libcamera.rotation` (V4L2_CID_CAMERA_SENSOR_ROTATION) is the counter-clockwise
+    // correction in degrees needed to bring captured images upright: 90° CCW -> counterclockwise,
+    // 270° CCW (= 90° CW) -> clockwise.
     if let Some(method) = match rotation_degrees % 360 {
-        90 => Some("clockwise"),
+        90 => Some("counterclockwise"),
         180 => Some("rotate-180"),
-        270 => Some("counterclockwise"),
+        270 => Some("clockwise"),
         _ => None,
     } {
         args.extend(["!".into(), "videoflip".into(), format!("method={method}")]);
