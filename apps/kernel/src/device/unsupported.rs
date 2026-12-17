@@ -44,6 +44,14 @@ impl DeviceServices {
     pub(crate) async fn do_not_disturb(&self) -> bool {
         false
     }
+    pub(crate) async fn shell_notification_ids(&self) -> std::collections::BTreeMap<String, u32> {
+        std::collections::BTreeMap::new()
+    }
+    pub(crate) async fn save_shell_notification_ids(
+        &self,
+        _ids: &std::collections::BTreeMap<String, u32>,
+    ) {
+    }
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
             lock: lock::LockController::new(environment.lock_state_path),

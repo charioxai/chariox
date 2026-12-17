@@ -3,6 +3,7 @@ use super::{DaemonError, DeviceResult, DeviceServices};
 use crate::local::{NotificationsCommand, NotificationsState};
 use crate::session::unix_epoch_ms;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tokio::fs;
 
 fn unavailable(error: impl std::fmt::Display) -> DaemonError {
@@ -17,6 +18,8 @@ fn unavailable(error: impl std::fmt::Display) -> DaemonError {
                 .into(),
     }
 }
+
+const SHELL_NOTIFICATION_IDS: &str = "shell-notifications.json";
 
 #[derive(Default, Deserialize, Serialize)]
 struct Quiet {
@@ -84,6 +87,21 @@ impl DeviceServices {
             Ok(quiet) => quiet.started_at_ms.is_some(),
             Err(_) => true,
         }
+    }
+
+    /// The shell's notification id of each card it shows, kept across kernel restarts so the
+    /// next kernel replaces or closes what this one showed instead of posting it again. Card
+    /// ids and shell ids only, never a card's words. Unreadable means none is known.
+    pub(crate) async fn shell_notification_ids(&self) -> BTreeMap<String, u32> {
+        self.setting(SHELL_NOTIFICATION_IDS)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Only the shell task writes these ids. A failed save is logged, and the next change
+    /// saves again.
+    pub(crate) async fn save_shell_notification_ids(&self, ids: &BTreeMap<String, u32>) {
+        let _ = self.save_setting(SHELL_NOTIFICATION_IDS, ids).await;
     }
 
     /// Keep periods that could still cover an Inbox card, including a snoozed one.

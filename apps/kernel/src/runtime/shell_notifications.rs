@@ -61,7 +61,9 @@ fn steps(
     let mut steps = Vec::new();
     for (card_id, text, alert) in waiting {
         match shown.get(card_id) {
-            Some(card) if card.text == *text => {}
+            // The shell has no notification of this card (it refused it, it waited quietly,
+            // or it waited when the kernel started): new words do not make it a new arrival.
+            Some(card) if card.text == *text || card.id.is_none() => {}
             card => steps.push(Step::Show {
                 card_id: card_id.clone(),
                 replaces: card.and_then(|card| card.id),
@@ -268,9 +270,12 @@ async fn show_waiting(
             } => {
                 // A card the shell did not take is not offered again: the Inbox has it,
                 // and a shell that does not answer would be asked forever.
-                // Remember quiet cards too, so ending Do not disturb never replays them.
-                let id = if quiet.contains(card_id.as_str()) {
-                    replaces
+                // Remember quiet cards too, so ending Do not disturb never replays them. A
+                // quiet card the shell already shows still gets its new words (locking must
+                // take a card's words off the lock screen): only an alert is held back, and a
+                // replacement never alerts.
+                let id = if quiet.contains(card_id.as_str()) && replaces.is_none() {
+                    None
                 } else {
                     let id = shell.show(replaces, &text.summary, &text.body, alert).await;
                     if replaces.is_none() && id.is_some() {
@@ -288,6 +293,14 @@ async fn show_waiting(
             }
         }
     }
+}
+
+/// The shell id of each card the shell shows, as the next kernel needs them.
+fn shell_ids(shown: &BTreeMap<String, Shown>) -> BTreeMap<String, u32> {
+    shown
+        .iter()
+        .filter_map(|(card_id, card)| Some((card_id.clone(), card.id?)))
+        .collect()
 }
 
 /// A shell and what it shows of the owner's Inbox.
@@ -343,7 +356,7 @@ impl KernelRuntimeState {
     /// a machine without one.
     pub(crate) async fn run_shell_notifications(&self) {
         match self.device_services().shell().await {
-            Some(shell) => self.keep_showing(self.inbox_on_shell(shell)).await,
+            Some(shell) => self.keep_showing(self.inbox_on_shell(shell).await).await,
             None => crate::logging::debug_with_fields(
                 LOG_COMPONENT,
                 "no session bus: the Inbox is not shown by a shell",
@@ -352,21 +365,33 @@ impl KernelRuntimeState {
         }
     }
 
-    /// A kernel that starts under a running shell shows what arrives from now on: the shell may
-    /// still show the cards the kernel before it sent, so the cards that wait now count as
-    /// shown. A shell that starts later has nothing, and is shown everything that waits then.
-    pub(crate) fn inbox_on_shell(&self, shell: Shell) -> InboxOnShell {
-        let shown = if shell.present() {
-            waiting(
-                &self.owner_inbox_cards().unwrap_or_default(),
-                self.device_services().is_locked(),
-            )
-            .into_iter()
-            .map(|(card_id, text, _)| (card_id, Shown { id: None, text }))
-            .collect()
-        } else {
-            BTreeMap::new()
-        };
+    /// A kernel that starts under a running shell shows what arrives from now on. The shell may
+    /// still show what the kernel before it sent: each card whose shell id that kernel kept is
+    /// replaced in place with the words for now (its words then are not known) or closed when
+    /// it no longer waits, and the other cards that wait count as shown. A shell that starts
+    /// later has nothing, and is shown everything that waits then.
+    pub(crate) async fn inbox_on_shell(&self, shell: Shell) -> InboxOnShell {
+        let mut shown = BTreeMap::new();
+        if shell.present() {
+            let kept = self.device_services().shell_notification_ids().await;
+            let cards = self.owner_inbox_cards().unwrap_or_default();
+            for (card_id, text, _) in waiting(&cards, self.device_services().is_locked()) {
+                shown.insert(card_id, Shown { id: None, text });
+            }
+            for (card_id, id) in kept {
+                let unknown = ShellText {
+                    summary: String::new(),
+                    body: String::new(),
+                };
+                shown.insert(
+                    card_id,
+                    Shown {
+                        id: Some(id),
+                        text: unknown,
+                    },
+                );
+            }
+        }
         InboxOnShell { shell, shown }
     }
 
@@ -378,7 +403,9 @@ impl KernelRuntimeState {
         } = view;
         // Locking and unlocking change the words the shell may show, so they read again.
         let mut lock_changes = self.device_services().subscribe_lock_changes();
+        let mut kept = shell_ids(&shown);
         loop {
+            self.keep_shell_ids(&shown, &mut kept).await;
             if !shell.present() {
                 // Nothing is read for a shell that is not there.
                 if shell.presence_changed().await.is_none() {
@@ -406,6 +433,7 @@ impl KernelRuntimeState {
                     .collect();
                 let locked = self.device_services().is_locked();
                 show_waiting(&mut shell, &mut shown, waiting(cards, locked), &quiet).await;
+                self.keep_shell_ids(&shown, &mut kept).await;
             }
             let snooze_ends = cards
                 .iter()
@@ -432,6 +460,21 @@ impl KernelRuntimeState {
                 }
             }
             tokio::time::sleep(SETTLE).await;
+        }
+    }
+
+    /// Saves the shell ids of `shown` when they changed since `kept`.
+    async fn keep_shell_ids(
+        &self,
+        shown: &BTreeMap<String, Shown>,
+        kept: &mut BTreeMap<String, u32>,
+    ) {
+        let ids = shell_ids(shown);
+        if ids != *kept {
+            self.device_services()
+                .save_shell_notification_ids(&ids)
+                .await;
+            *kept = ids;
         }
     }
 

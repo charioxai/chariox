@@ -38,7 +38,7 @@ impl Phone {
     async fn start_showing(&self) -> tokio::task::JoinHandle<()> {
         let shell = self.services.shell().await.unwrap();
         let state = self.room.router.runtime_state.clone();
-        let view = state.inbox_on_shell(shell);
+        let view = state.inbox_on_shell(shell).await;
         tokio::spawn(async move { state.keep_showing(view).await })
     }
 }
@@ -402,5 +402,175 @@ async fn a_locked_device_shows_the_shell_only_each_cards_kind() {
     assert_eq!(world.get().sent.len(), 5);
     assert_eq!(world.get().screen_wakes, 2);
     assert_eq!(world.get().feedback.len(), 2);
+    task.abort();
+}
+
+impl Phone {
+    async fn device(&self, command: serde_json::Value) {
+        self.room
+            .router
+            .runtime_state
+            .device_request(serde_json::from_value(command).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// The kernel's shell task ends and starts again, as at a kernel restart: only what the
+    /// kernel kept on disk carries over.
+    async fn restart_showing(
+        &self,
+        task: tokio::task::JoinHandle<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        task.abort();
+        let _ = task.await;
+        self.start_showing().await
+    }
+}
+
+/// Row 1303: Do Not Disturb holds back alerts, never the words a lock takes off the screen. A
+/// card the shell shows in full is replaced by its kind when the device locks with Do Not
+/// Disturb on, ending Do Not Disturb while locked sends nothing, and unlocking restores it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locking_with_do_not_disturb_on_still_takes_the_words_off_the_shell() {
+    use serde_json::json;
+    let phone = phone("shell-dnd-lock");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    phone
+        .room
+        .notify(
+            json!({"title": "DND_PRIVATE_TITLE", "body": "DND_PRIVATE_BODY", "priority": "high"}),
+        )
+        .await
+        .unwrap();
+    let shown = world.sent(1).await[0].id;
+    assert_eq!(world.screen_wakes(1).await, 1);
+
+    phone
+        .device(json!({"op":"notifications","action":"set_do_not_disturb","enabled":true}))
+        .await;
+    phone
+        .device(json!({"op": "lock", "action": "set_pin", "new_pin": "2580"}))
+        .await;
+    phone.device(json!({"op": "lock", "action": "lock"})).await;
+    let sent = world.sent(2).await;
+    assert_eq!(sent[1].replaces_id, shown);
+    assert_eq!(
+        (sent[1].summary.as_str(), sent[1].body.as_str()),
+        ("Notification", "Unlock to view")
+    );
+
+    phone
+        .device(json!({"op":"notifications","action":"set_do_not_disturb","enabled":false}))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(
+        world.get().sent.len(),
+        2,
+        "ending Do not disturb while locked sends nothing"
+    );
+
+    phone
+        .device(json!({"op": "lock", "action": "unlock", "pin": "2580"}))
+        .await;
+    let sent = world.sent(3).await;
+    assert_eq!(sent[2].replaces_id, shown);
+    assert_eq!(sent[2].summary, "DND_PRIVATE_TITLE");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(world.get().sent.len(), 3);
+    assert_eq!(world.get().screen_wakes, 1);
+    assert_eq!(world.get().feedback.len(), 1);
+    task.abort();
+}
+
+/// Row 1303: a kernel that restarts while the device is locked replaces in place what the one
+/// before it showed when the device unlocks: no second notification, no second alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_while_locked_then_unlock_replaces_in_place_without_alerting_again() {
+    use serde_json::json;
+    let phone = phone("shell-restart-locked");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    phone
+        .device(json!({"op": "lock", "action": "set_pin", "new_pin": "2580"}))
+        .await;
+    phone.device(json!({"op": "lock", "action": "lock"})).await;
+    let task = phone.start_showing().await;
+    phone
+        .room
+        .notify(json!({"title": "RESTART_PRIVATE_TITLE", "body": "RESTART_PRIVATE_BODY", "priority": "high"}))
+        .await
+        .unwrap();
+    let sent = world.sent(1).await;
+    assert_eq!(sent[0].summary, "Notification");
+    let shown = sent[0].id;
+    assert_eq!(world.screen_wakes(1).await, 1);
+
+    let task = phone.restart_showing(task).await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    phone
+        .device(json!({"op": "lock", "action": "unlock", "pin": "2580"}))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let sent = world.get().sent.clone();
+    assert!(
+        sent[1..].iter().all(|later| later.replaces_id == shown),
+        "after a restart the kernel only replaces what it showed: {sent:?}"
+    );
+    let last = sent.last().unwrap();
+    assert_eq!(
+        (last.summary.as_str(), last.body.as_str()),
+        ("RESTART_PRIVATE_TITLE", "RESTART_PRIVATE_BODY")
+    );
+    assert_eq!(
+        world.get().screen_wakes,
+        1,
+        "unlock after a restart wakes nothing"
+    );
+    assert_eq!(
+        world.get().feedback.len(),
+        1,
+        "unlock after a restart sounds nothing"
+    );
+    task.abort();
+}
+
+/// Row 1303: a kernel that restarts while the device is unlocked takes the words of what the
+/// one before it showed off the shell when the device locks, in place and without alerting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_while_unlocked_then_lock_replaces_the_shown_words_in_place() {
+    use serde_json::json;
+    let phone = phone("shell-restart-unlocked");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    phone
+        .room
+        .notify(json!({"title": "BEFORE_PRIVATE_TITLE", "body": "BEFORE_PRIVATE_BODY", "priority": "high"}))
+        .await
+        .unwrap();
+    let shown = world.sent(1).await[0].id;
+    assert_eq!(world.screen_wakes(1).await, 1);
+
+    let task = phone.restart_showing(task).await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    phone
+        .device(json!({"op": "lock", "action": "set_pin", "new_pin": "2580"}))
+        .await;
+    phone.device(json!({"op": "lock", "action": "lock"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let sent = world.get().sent.clone();
+    assert!(
+        sent[1..].iter().all(|later| later.replaces_id == shown),
+        "after a restart the kernel only replaces what it showed: {sent:?}"
+    );
+    let last = sent.last().unwrap();
+    assert_eq!(
+        (last.summary.as_str(), last.body.as_str()),
+        ("Notification", "Unlock to view")
+    );
+    assert_eq!(world.get().screen_wakes, 1);
+    assert_eq!(world.get().feedback.len(), 1);
     task.abort();
 }
