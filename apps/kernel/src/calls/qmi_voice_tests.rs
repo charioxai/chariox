@@ -73,6 +73,7 @@ impl SimCall {
 }
 
 type GetInfoOverride = Box<dyn Fn(u16, usize, &mut Vec<SimCall>) -> Option<Vec<u8>> + Send>;
+type ManageCallsHook = Box<dyn Fn(&mut Vec<SimCall>, usize) + Send>;
 
 struct ServerState {
     calls: Vec<SimCall>,
@@ -85,7 +86,7 @@ struct ServerState {
     manage_calls_qmi_error: Option<u16>,
     end_call_qmi_error: Option<u16>,
     /// Optional hook mutating the server's call table right after a MANAGE_CALLS response.
-    on_manage_calls: Option<Box<dyn Fn(&mut Vec<SimCall>, usize) + Send>>,
+    on_manage_calls: Option<ManageCallsHook>,
     manage_calls_seen: usize,
 }
 
@@ -297,13 +298,11 @@ impl QmiVoiceTransport for FakeQmiVoice {
                             }
                         }
                     }
-                    Some(0x09) => {
-                        if !server.stick_incoming {
-                            if let Some(cid) = call_id {
-                                for c in &mut server.calls {
-                                    if c.id == cid {
-                                        c.state = 0x09;
-                                    }
+                    Some(0x09) if !server.stick_incoming => {
+                        if let Some(cid) = call_id {
+                            for c in &mut server.calls {
+                                if c.id == cid {
+                                    c.state = 0x09;
                                 }
                             }
                         }
