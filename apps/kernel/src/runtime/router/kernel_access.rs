@@ -49,10 +49,14 @@ impl CommandRouter {
                 LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
             ) || matches!(
                 request,
-                LocalDaemonRequest::Dictation(dictation) if !dictation.open_to_agents()
+                // Rows 1142–1143: only the owner's own agent (`dispatch_as_owner_agent`) changes the
+                // person's non-secret voice settings; every other caller stays refused.
+                LocalDaemonRequest::Dictation(dictation)
+                    if !(dictation.open_to_agents() && self.is_owner_agent_reach(command))
             ) || matches!(
                 request,
-                LocalDaemonRequest::Voice(voice) if !voice.open_to_agents()
+                LocalDaemonRequest::Voice(voice)
+                    if !(voice.open_to_agents() && self.is_owner_agent_reach(command))
             ) || matches!(
                 request,
                 LocalDaemonRequest::Call(call) if !call.open_to_agents()
