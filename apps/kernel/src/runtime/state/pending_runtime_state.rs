@@ -180,6 +180,8 @@ impl PendingInteraction {
             Some("it needs the passkey")
         } else if super::agent_deadline_status::is_deadline_status(interaction.id()) {
             Some("it changes the agent’s time limit")
+        } else if super::messages_runtime::is_sms_send_preview_decision(interaction) {
+            Some("it confirms sending a text message")
         } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
             && !super::provider_stall::is_provider_stall_decision(interaction)
         {

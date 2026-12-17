@@ -279,6 +279,12 @@
   },
   {
     "type": "sms_reply_approval",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title_new": "Send text to {recipient}?",
+      "title_reply": "Send reply to {recipient}?",
+      "send": "Send",
+      "cancel": "Cancel"
+    }
   }
 ]

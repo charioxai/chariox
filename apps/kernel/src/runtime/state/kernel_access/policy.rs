@@ -339,6 +339,8 @@ impl KernelRuntimeState {
     pub(crate) fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
         crate::runtime::state::machine_acquisition::is_machine_acquisition_decision(
             &answer.interaction_id,
+        ) || crate::runtime::state::messages_runtime::is_sms_send_preview_interaction_id(
+            &answer.interaction_id,
         ) || self.interaction_person_only(answer)
     }
 

@@ -258,7 +258,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                     MESSAGES_SET_RULES,
                     serde_json::json!({
                         "default_rule": { "mode": "ask_me", "instruction": "Say I am busy" },
-                        "contact_rules": [{ "peer": "+15550000202", "mode": "auto_reply", "instruction": "Say yes" }],
+                        "contact_rules": [{ "peer": "+15550000202", "mode": "ask_me", "instruction": "Say yes" }],
                         "default_agent": { "session_id": session.id(), "agent_id": owner_agent.id() }
                     }),
                 )
@@ -291,7 +291,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
             },
             contact_rules: vec![SmsContactRule {
                 peer: "+15550000202".into(),
-                mode: SmsAutoReplyMode::AutoReply,
+                mode: SmsAutoReplyMode::AskMe,
                 instruction: "Say yes".into(),
             }],
             default_agent: Some(MessagesAgentRef {
@@ -299,6 +299,15 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                 agent_id: owner_agent.id().into(),
             }),
         }
+    );
+
+    // Standing send for this contact is the person's to grant (row 1336).
+    let mut granted = saved_rules;
+    granted.contact_rules[0].mode = SmsAutoReplyMode::AutoReply;
+    let _ = messages(
+        &harness,
+        "alice",
+        MessagesCommand::SetRules { rules: granted },
     );
 
     let send_res = harness
@@ -622,6 +631,40 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     crate::runtime::external_response::project_response_value(&mut reply)
         .expect("the CLI must return the authorized Messages reply");
     assert_eq!(reply["Messages"]["result"]["status"]["sms_capable"], true);
+    // Without standing send the agent's text waits on the person's card (row 1336).
+    let LocalDaemonResponse::Messages {
+        result: MessagesResult::ApprovalRequested { .. },
+    } = dispatch(
+        &run,
+        owner,
+        MessagesCommand::Send {
+            to: "+15550000101".into(),
+            body: "On my way".into(),
+        },
+    )
+    .expect("the send waits for the person")
+    else {
+        panic!("expected a send-preview card")
+    };
+    assert!(backend.sent_messages().is_empty());
+    let _ = messages(
+        &harness,
+        owner,
+        MessagesCommand::SetRules {
+            rules: MessagesRules {
+                default_rule: SmsRule::default(),
+                contact_rules: vec![SmsContactRule {
+                    peer: "+15550000101".into(),
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                }],
+                default_agent: Some(MessagesAgentRef {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                }),
+            },
+        },
+    );
     let LocalDaemonResponse::Messages {
         result: MessagesResult::Sent { message, .. },
     } = dispatch(
@@ -632,7 +675,7 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
             body: "On my way".into(),
         },
     )
-    .expect("live owner can send")
+    .expect("standing send goes out at once")
     else {
         panic!("expected an outgoing message")
     };
@@ -640,4 +683,715 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     assert_eq!(message.agent_id.as_deref(), Some(agent.id()));
     assert_eq!(message.session_id.as_deref(), Some(session.id()));
     assert_eq!(backend.sent_messages().len(), 1);
+}
+
+struct SendPreviewRig {
+    harness: LocalRouterTestHarness,
+    backend: Arc<MockSmsBackend>,
+    owner: String,
+    session: String,
+    agent: String,
+}
+
+impl SendPreviewRig {
+    fn new() -> Self {
+        Self::for_owner("alice")
+    }
+
+    fn new_local() -> Self {
+        Self::for_owner(crate::session::DEFAULT_LOCAL_USER_ID)
+    }
+
+    fn for_owner(owner: &str) -> Self {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let harness = LocalRouterTestHarness::with_config(config);
+        let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+        harness
+            .runtime_state()
+            .set_messages_backend(Arc::clone(&backend) as _);
+        let request = harness
+            .fixture_session_request("messages-send-preview")
+            .with_owner_user_id(owner);
+        let (session, agent) = harness.with_app_mut(|app| {
+            crate::app::KernelSessionService::new(app)
+                .create_session(request)
+                .unwrap()
+        });
+        Self {
+            harness,
+            backend,
+            owner: owner.to_string(),
+            session: session.id().to_string(),
+            agent: agent.id().to_string(),
+        }
+    }
+
+    fn tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, crate::error::DaemonError> {
+        self.harness.block_on_test_task(async {
+            self.harness
+                .runtime_state()
+                .dispatch_meta_runtime_tool_call_for_agent(
+                    &self.session,
+                    &self.agent,
+                    name,
+                    arguments,
+                )
+                .await
+        })
+    }
+
+    fn card(&self, card_id: &str) -> crate::session::RuntimeInteraction {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = self
+            .harness
+            .dispatch_as_user(
+                &self.owner,
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .expect("get person inbox")
+        else {
+            panic!("expected PersonInbox response");
+        };
+        let card = cards
+            .into_iter()
+            .find(|card| card.card_id == card_id)
+            .expect("the send-preview card is in the person's inbox");
+        let PersonInboxCardBody::NeedsYou { interaction } = card.body else {
+            panic!("expected a NeedsYou card");
+        };
+        *interaction
+    }
+
+    fn answer(&self, card_id: &str, choice: &str) {
+        self.harness
+            .dispatch_as_user(
+                &self.owner,
+                LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                    session_id: self.session.clone(),
+                    interaction_id: card_id.to_string(),
+                    choice_id: choice.into(),
+                    custom_reply: None,
+                    passkey: None,
+                    passkey_remember_minutes: None,
+                }),
+            )
+            .expect("answer the send-preview card");
+    }
+
+    fn settled_event(&self, card_id: &str) -> crate::durable_state::agent_lifecycle::InboxEvent {
+        let state = self.harness.runtime_state();
+        let store = state.durable_state_store();
+        self.harness.block_on_test_task(async {
+            for _ in 0..80 {
+                if let Some(event) = store
+                    .agent_inbox(&self.session, &self.agent, 0)
+                    .unwrap()
+                    .into_iter()
+                    .find(|event| {
+                        event.kind == "sms_send_answered" && event.payload["card_id"] == card_id
+                    })
+                {
+                    return event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("the agent was never told how its send-preview card ended");
+        })
+    }
+
+    /// The agent's inbox event that settles `card_id`, once the card's settlement task wrote it.
+    fn settled(&self, card_id: &str) -> serde_json::Value {
+        self.settled_event(card_id).payload
+    }
+
+    fn launch_agent(&self, agent_id: &str) -> (String, String) {
+        self.harness
+            .launch_workflow_test_provider(&self.session, agent_id);
+        self.harness.with_app(|app| {
+            let run = app
+                .providers()
+                .get_run_for_agent(&self.session, agent_id)
+                .expect("launched provider run");
+            (
+                run.id().to_string(),
+                run.runtime_mcp_auth_token()
+                    .expect("runtime mcp auth token")
+                    .to_string(),
+            )
+        })
+    }
+
+    fn room_command(
+        &self,
+        auth_token: &str,
+        command: &str,
+    ) -> crate::transport::runtime_tools::RuntimeToolResult {
+        self.harness
+            .dispatch_runtime_tool(
+                auth_token,
+                "chariox.room.run_command",
+                serde_json::json!({ "command": command }),
+            )
+            .expect("room.run_command tool response")
+    }
+}
+
+#[test]
+fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send() {
+    let rig = SendPreviewRig::new();
+
+    // An agent's text to a number nobody texted yet raises the person's card and sends nothing.
+    let waiting = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000303", "body": "Hi, this is Alice's agent." }),
+        )
+        .expect("the send is held for the person");
+    assert_eq!(waiting.payload["kind"], "approval_requested");
+    let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+    assert!(
+        waiting.payload["status"]
+            .as_str()
+            .is_some_and(|status| status.contains("Waiting for the person")),
+        "{}",
+        waiting.payload
+    );
+    assert!(
+        rig.backend.sent_messages().is_empty(),
+        "nothing sent before Send"
+    );
+    let card = rig.card(&card_id);
+    assert!(
+        card.title()
+            .is_some_and(|title| title.contains("+15550000303")),
+        "{:?}",
+        card.title()
+    );
+    assert_eq!(card.message(), "Hi, this is Alice's agent.");
+    let choices: Vec<&str> = card.choices().iter().map(|c| c.id()).collect();
+    assert_eq!(choices, ["send", "cancel"]);
+    assert_eq!(card.related_agent_id(), Some(rig.agent.as_str()));
+
+    // Send: the text goes out exactly once, with agent attribution, and the agent is told.
+    rig.answer(&card_id, "send");
+    let told = rig.settled(&card_id);
+    assert_eq!(told["status"], "sent", "{told}");
+    let sent = rig.backend.sent_messages();
+    assert_eq!(sent.len(), 1);
+    let (_, msgs) = rig
+        .harness
+        .runtime_state()
+        .messages_service()
+        .get_thread("alice", told["thread_id"].as_str().unwrap(), None, None)
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].body, "Hi, this is Alice's agent.");
+    assert_eq!(msgs[0].sent_by, SmsSenderKind::Agent);
+    assert_eq!(msgs[0].agent_id.as_deref(), Some(rig.agent.as_str()));
+
+    // Cancel: nothing goes out, also to the now existing thread, and the agent is told.
+    let waiting = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000303", "body": "Second thoughts" }),
+        )
+        .expect("the reply is held for the person too");
+    let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+    assert!(rig
+        .card(&card_id)
+        .title()
+        .is_some_and(|title| title.contains("+15550000303")));
+    rig.answer(&card_id, "cancel");
+    let told = rig.settled(&card_id);
+    assert_eq!(told["status"], "cancelled", "{told}");
+    assert!(
+        told["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("not sent")),
+        "{told}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1, "Cancel sends nothing");
+
+    // Standing send the person granted for this contact (contact rule auto_reply): sent at once.
+    let _ = messages(
+        &rig.harness,
+        "alice",
+        MessagesCommand::SetRules {
+            rules: MessagesRules {
+                default_rule: SmsRule::default(),
+                contact_rules: vec![SmsContactRule {
+                    peer: "+15550000404".into(),
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                }],
+                default_agent: Some(MessagesAgentRef {
+                    session_id: rig.session.clone(),
+                    agent_id: rig.agent.clone(),
+                }),
+            },
+        },
+    );
+    let sent = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000404", "body": "Standing send" }),
+        )
+        .expect("standing send goes out");
+    assert_eq!(sent.payload["kind"], "sent");
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // The person's own text from Messages is unchanged: sent at once.
+    let MessagesResult::Sent { message, .. } = messages(
+        &rig.harness,
+        "alice",
+        MessagesCommand::Send {
+            to: "+15550000505".into(),
+            body: "From me".into(),
+        },
+    ) else {
+        panic!("the person's own send goes out at once");
+    };
+    assert_eq!(message.sent_by, SmsSenderKind::Person);
+    assert_eq!(rig.backend.sent_messages().len(), 3);
+}
+
+#[test]
+fn messages_agent_cannot_grant_itself_standing_send() {
+    let rig = SendPreviewRig::new();
+    let refused = rig
+        .tool(
+            MESSAGES_SET_RULES,
+            serde_json::json!({
+                "default_rule": { "mode": "off" },
+                "contact_rules": [{ "peer": "+15550000606", "mode": "auto_reply" }],
+                "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
+            }),
+        )
+        .expect_err("only the person grants standing send");
+    let text = refused.to_string();
+    assert!(
+        text.contains("set auto_reply for +15550000606 in Messages rules"),
+        "{text}"
+    );
+
+    // The refused rule did not take effect: the agent's text still waits for the person.
+    let waiting = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000606", "body": "Hello" }),
+        )
+        .expect("held for the person");
+    assert_eq!(waiting.payload["kind"], "approval_requested");
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // Lowering or keeping rules below auto_reply stays the agent's to change.
+    let kept = rig
+        .tool(
+            MESSAGES_SET_RULES,
+            serde_json::json!({
+                "default_rule": { "mode": "ask_me", "instruction": "Say I am busy" },
+                "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
+            }),
+        )
+        .expect("ask_me needs no grant");
+    assert!(kept.ok);
+}
+
+#[test]
+fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
+    use crate::local::KernelConnectionClass;
+    use crate::runtime::command::KernelCaller;
+
+    let rig = SendPreviewRig::new_local();
+    let sibling = rig.harness.with_app_mut(|app| {
+        let spawned = crate::app::KernelSessionService::new(app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&rig.session, "dev-stub")
+                    .with_owner_user_id(&rig.owner)
+                    .with_alias("sibling"),
+            )
+            .unwrap()
+            .id()
+            .to_string();
+        for agent_id in [rig.agent.as_str(), spawned.as_str()] {
+            app.agents()
+                .update_agent_config(
+                    agent_id,
+                    None,
+                    Some(Some(crate::provider::AgentPermissionLevel::Yolo)),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        spawned
+    });
+    let (asker_run, asker_token) = rig.launch_agent(&rig.agent);
+    let (_sibling_run, sibling_token) = rig.launch_agent(&sibling);
+
+    let waiting = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000701", "body": "Only the person may send this." }),
+        )
+        .expect("held on send-preview card");
+    assert_eq!(waiting.payload["kind"], "approval_requested");
+    let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // Path 1: Room agents (asking agent and sibling) see answerable=false and cannot answer it.
+    for (who, token) in [("asker", &asker_token), ("sibling", &sibling_token)] {
+        let listed = rig.room_command(token, &format!("room cards {}", rig.session));
+        assert!(listed.ok, "{who} room cards: {listed:?}");
+        let card_row = listed.payload["response"]["cards"]
+            .as_array()
+            .expect("cards array")
+            .iter()
+            .find(|row| row["id"] == card_id)
+            .unwrap_or_else(|| panic!("{who} should see card {card_id}: {listed:?}"));
+        assert_eq!(
+            card_row["answerable"], false,
+            "{who} must not see sms_reply_approval as answerable: {card_row}"
+        );
+
+        let answered = rig.room_command(
+            token,
+            &format!("agent answer {card_id} send --room {}", rig.session),
+        );
+        assert!(
+            !answered.ok,
+            "{who} must not approve sms_reply_approval via room command: {answered:?}"
+        );
+    }
+    assert!(rig.backend.sent_messages().is_empty());
+
+    let answer_request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+        session_id: rig.session.clone(),
+        interaction_id: card_id.clone(),
+        choice_id: "send".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    });
+
+    // Path 2: Owner Room reach RespondToInteraction is refused.
+    let mut reach_caller =
+        KernelCaller::default().with_connection_class(KernelConnectionClass::KernelAgent);
+    reach_caller.caller_id = format!("reach:{asker_run}");
+    reach_caller.user_id = Some(rig.owner.clone());
+    assert!(
+        rig.harness
+            .dispatch_with_caller(answer_request.clone(), reach_caller)
+            .is_err(),
+        "owner reach must not approve sms_reply_approval"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // Path 3: ExternalAgent with a local access grant is refused.
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+    let mut external_caller =
+        KernelCaller::default().with_connection_class(KernelConnectionClass::ExternalAgent);
+    external_caller.caller_id = grant;
+    external_caller.user_id = Some(rig.owner.clone());
+    assert!(
+        rig.harness
+            .dispatch_with_caller(answer_request.clone(), external_caller)
+            .is_err(),
+        "ExternalAgent must not approve sms_reply_approval"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // Non-terminal Host connection class is also refused.
+    let mut host_caller =
+        KernelCaller::default().with_connection_class(KernelConnectionClass::Host);
+    host_caller.user_id = Some(rig.owner.clone());
+    assert!(
+        rig.harness
+            .dispatch_with_caller(answer_request.clone(), host_caller)
+            .is_err(),
+        "Host connection class must not approve sms_reply_approval"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // Only the person (Terminal caller) can approve; retrying Send fails with no duplicate SMS.
+    rig.answer(&card_id, "send");
+    let told = rig.settled(&card_id);
+    assert_eq!(told["status"], "sent", "{told}");
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    assert!(
+        rig.harness
+            .dispatch_as_user(&rig.owner, answer_request)
+            .is_err(),
+        "duplicate RespondToInteraction must fail"
+    );
+    assert_eq!(
+        rig.backend.sent_messages().len(),
+        1,
+        "retry must not send a duplicate SMS"
+    );
+}
+
+#[test]
+fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
+    let rig = SendPreviewRig::new();
+    // Create existing threads with two opted-out numbers and one non-opted-out number.
+    for number in ["+15550000707", "+15550000708", "+15550000710"] {
+        let _ = messages(
+            &rig.harness,
+            "alice",
+            MessagesCommand::Send {
+                to: number.into(),
+                body: "Seed thread".into(),
+            },
+        );
+    }
+    assert_eq!(rig.backend.sent_messages().len(), 3);
+
+    // Person grants AutoReply default (existing threads) with Off and AskMe opt-outs.
+    let _ = messages(
+        &rig.harness,
+        "alice",
+        MessagesCommand::SetRules {
+            rules: MessagesRules {
+                default_rule: SmsRule {
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                },
+                contact_rules: vec![
+                    SmsContactRule {
+                        peer: "+15550000707".into(),
+                        mode: SmsAutoReplyMode::Off,
+                        instruction: String::new(),
+                    },
+                    SmsContactRule {
+                        peer: "+15550000708".into(),
+                        mode: SmsAutoReplyMode::AskMe,
+                        instruction: String::new(),
+                    },
+                ],
+                default_agent: Some(MessagesAgentRef {
+                    session_id: rig.session.clone(),
+                    agent_id: rig.agent.clone(),
+                }),
+            },
+        },
+    );
+
+    // Agent cannot omit the Off opt-out while keeping default_rule = AutoReply.
+    let drop_off = rig
+        .tool(
+            MESSAGES_SET_RULES,
+            serde_json::json!({
+                "default_rule": { "mode": "auto_reply" },
+                "contact_rules": [{ "peer": "+15550000708", "mode": "ask_me" }],
+                "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
+            }),
+        )
+        .expect_err("deleting Off opt-out under AutoReply default must be refused");
+    assert!(drop_off.to_string().contains("+15550000707"), "{drop_off}");
+
+    // Agent cannot omit the AskMe opt-out while keeping default_rule = AutoReply.
+    let drop_ask = rig
+        .tool(
+            MESSAGES_SET_RULES,
+            serde_json::json!({
+                "default_rule": { "mode": "auto_reply" },
+                "contact_rules": [{ "peer": "+15550000707", "mode": "off" }],
+                "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
+            }),
+        )
+        .expect_err("deleting AskMe opt-out under AutoReply default must be refused");
+    assert!(drop_ask.to_string().contains("+15550000708"), "{drop_ask}");
+
+    // Opted-out contact still waits for confirmation; non-opted-out existing thread sends; new number waits.
+    let held_opt_out = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000707", "body": "Still opted out" }),
+        )
+        .expect("opted-out contact waits");
+    assert_eq!(held_opt_out.payload["kind"], "approval_requested");
+
+    let held_new = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000709", "body": "Brand new number" }),
+        )
+        .expect("new number waits even under AutoReply default");
+    assert_eq!(held_new.payload["kind"], "approval_requested");
+
+    let sent_existing = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000710", "body": "Existing thread under default" }),
+        )
+        .expect("existing non-opted-out thread sends");
+    assert_eq!(sent_existing.payload["kind"], "sent");
+    assert_eq!(rig.backend.sent_messages().len(), 4);
+
+    // Agent may still edit instructions while preserving the opt-out, or lower default_rule.
+    let edited = rig
+        .tool(
+            MESSAGES_SET_RULES,
+            serde_json::json!({
+                "default_rule": { "mode": "auto_reply" },
+                "contact_rules": [
+                    { "peer": "+15550000707", "mode": "off", "instruction": "Never auto-reply" },
+                    { "peer": "+15550000708", "mode": "ask_me", "instruction": "Always confirm" }
+                ],
+                "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
+            }),
+        )
+        .expect("editing instructions while keeping opt-outs stays allowed");
+    assert!(edited.ok);
+
+    let lowered = rig
+        .tool(
+            MESSAGES_SET_RULES,
+            serde_json::json!({
+                "default_rule": { "mode": "off" },
+                "contact_rules": [],
+                "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
+            }),
+        )
+        .expect("lowering default_rule allows clearing contact rules");
+    assert!(lowered.ok);
+}
+
+#[test]
+fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
+    fn wait_woken(
+        rig: &SendPreviewRig,
+        card_id: &str,
+    ) -> crate::durable_state::agent_lifecycle::InboxEvent {
+        let state = rig.harness.runtime_state();
+        let store = state.durable_state_store();
+        rig.harness.block_on_test_task(async {
+            for _ in 0..80 {
+                if let Some(event) = store
+                    .agent_inbox(&rig.session, &rig.agent, 0)
+                    .unwrap()
+                    .into_iter()
+                    .find(|event| {
+                        event.kind == "sms_send_answered"
+                            && event.payload["card_id"] == card_id
+                            && event.attempted_at_ms.is_some()
+                    })
+                {
+                    return event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let current = store
+                .agent_inbox(&rig.session, &rig.agent, 0)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.payload["card_id"] == card_id);
+            panic!("idle agent was not woken immediately for {card_id}: {current:?}");
+        })
+    }
+
+    // 1. Send wakes the idle agent immediately (no 30s sweep).
+    {
+        let rig = SendPreviewRig::new_local();
+        let _ = rig.launch_agent(&rig.agent);
+        let waiting = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": "+15550000801", "body": "Immediate wake on send" }),
+            )
+            .expect("held");
+        let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+        let started = std::time::Instant::now();
+        rig.answer(&card_id, "send");
+        let event = wait_woken(&rig, &card_id);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(event.payload["status"], "sent");
+        assert!(event.prompt_id.is_some(), "{event:?}");
+        assert_eq!(rig.backend.sent_messages().len(), 1);
+    }
+
+    // 2. Cancel wakes the idle agent immediately with 0 sends.
+    {
+        let rig = SendPreviewRig::new_local();
+        let _ = rig.launch_agent(&rig.agent);
+        let waiting = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": "+15550000802", "body": "Immediate wake on cancel" }),
+            )
+            .expect("held");
+        let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+        let started = std::time::Instant::now();
+        rig.answer(&card_id, "cancel");
+        let event = wait_woken(&rig, &card_id);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(event.payload["status"], "cancelled");
+        assert!(event.prompt_id.is_some(), "{event:?}");
+        assert!(rig.backend.sent_messages().is_empty());
+    }
+
+    // 3. Modem failure wakes the idle agent immediately with status=failed.
+    {
+        let rig = SendPreviewRig::new_local();
+        let _ = rig.launch_agent(&rig.agent);
+        rig.backend.fail_next_send("modem rejected test");
+        let waiting = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": "+15550000803", "body": "Immediate wake on fail" }),
+            )
+            .expect("held");
+        let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+        let started = std::time::Instant::now();
+        rig.answer(&card_id, "send");
+        let event = wait_woken(&rig, &card_id);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(event.payload["status"], "failed");
+        assert!(event.prompt_id.is_some(), "{event:?}");
+        assert!(rig.backend.sent_messages().is_empty());
+    }
+
+    // 4. Deleting the existing thread before tapping Send still sends cleanly to the peer.
+    {
+        let rig = SendPreviewRig::new_local();
+        let _ = rig.launch_agent(&rig.agent);
+        let MessagesResult::Sent { thread, .. } = messages(
+            &rig.harness,
+            &rig.owner,
+            MessagesCommand::Send {
+                to: "+15550000804".into(),
+                body: "Seed thread".into(),
+            },
+        ) else {
+            panic!("seed send");
+        };
+        let waiting = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": thread.thread_id, "body": "Send after thread deleted" }),
+            )
+            .expect("held");
+        let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+        let _ = messages(
+            &rig.harness,
+            &rig.owner,
+            MessagesCommand::DeleteThread {
+                thread_id: thread.thread_id,
+            },
+        );
+        rig.answer(&card_id, "send");
+        let event = wait_woken(&rig, &card_id);
+        assert_eq!(event.payload["status"], "sent");
+        assert!(event.prompt_id.is_some(), "{event:?}");
+        assert_eq!(rig.backend.sent_messages().len(), 2);
+    }
 }
