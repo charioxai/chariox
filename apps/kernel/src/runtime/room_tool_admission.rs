@@ -243,6 +243,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
+        Some("camera") => Ok(()),
         Some("slice") if tokens.len() == 2 && matches!(tokens[1].as_str(), "list" | "ls") => Ok(()),
         _ => Err(denied("command is outside the regular room surface")),
     }
@@ -279,6 +280,8 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
             } else if matches!(tokens.as_slice(), [a, b, c] if a == "agent" && b == "settings" && c == "set")
             {
                 "the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)"
+            } else if tokens.first().map(String::as_str) == Some("camera") {
+                "the owner's machines, governed by Settings > Camera agent access rules"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {

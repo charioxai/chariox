@@ -144,6 +144,7 @@ mod remote_jobs;
 mod sudo;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod user_app_view_runtime;
+pub(crate) use user_app_view_runtime::assistant_app_view_request;
 mod vault_command;
 pub(crate) use vault_command::HomeVaultCaptureAnswer;
 mod vault_generate;
@@ -735,6 +736,7 @@ mod external_command_authority;
 mod gateway_requester;
 mod project_runtime_state;
 pub(crate) use project_runtime_state::{ManagedContextRegistrationFailure, RetainedProjects};
+mod assistants;
 mod prompt;
 mod prompt_abort_settlement_runtime;
 mod prompt_activity_owned_state;
@@ -743,6 +745,7 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;
 use external_command_authority::ExternalCommandAuthority;

@@ -9692,3 +9692,19 @@ release.
 `chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
 `unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
 Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.
+
+## Assistants (local 1041, rows 1134 and 1162)
+
+`docs/ASSISTANTS.md` is the design. One request keeps the person's assistants on a machine:
+`Assistants { action: list | create | ensure_default | set_default | rename | delete, ... }`, answered by
+`Assistants { result: { kind: listed | created | ensured | updated | deleted, ... } }`. Only the machine's owner, or an
+agent acting as the owner (an assistant included, itself too), may send it (`assistant_refused` otherwise).
+`ensure_default` is atomic: it returns the machine's default assistant, or makes one with the given choices and makes it
+the default, so two clients sending a first prompt at once get the same assistant.
+
+`AssistantView` names the assistant, its provider, model, account and effort, whether it is this machine's default and
+since when (`default_since_ms`; the person's default is the newest across machines), the machine's name, its activity
+(`idle | working | waiting`) and its `thread { session_id, agent_id }`. The thread is a hidden Room: prompt it and read
+it with the Room requests (`AttachToSession`, `SubmitPrompt`, history). It never appears in Room lists; owner clients
+see the machine's assistants in `RoomListSnapshot.assistants`, and a change to one changes the snapshot's versions, so
+every client following the Room list hears of it. In that Room `SpawnAgent` and workflow creation are refused.

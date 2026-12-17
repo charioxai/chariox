@@ -27,10 +27,12 @@ pub enum DeviceArea {
     Lock,
     Airplane,
     Notifications,
+    /// Phone and machine cameras (PipeWire/libcamera/V4L2 and flash LEDs).
+    Camera,
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 10] = [
+    pub const ALL: [DeviceArea; 11] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
@@ -41,6 +43,7 @@ impl DeviceArea {
         DeviceArea::Lock,
         DeviceArea::Airplane,
         DeviceArea::Notifications,
+        DeviceArea::Camera,
     ];
 }
 
@@ -67,7 +70,12 @@ pub enum DeviceCommand {
     Lock(LockCommand),
     Airplane(AirplaneCommand),
     Notifications(NotificationsCommand),
+    /// Camera listing, settings, viewfinder, photo/video capture, gallery and agent rules.
+    Camera(CameraCommand),
 }
+
+/// Capturing a photo or short video may wait for sensor warm-up, countdown timer, and encoding.
+pub const CAMERA_CAPTURE_WAIT: Duration = Duration::from_secs(45);
 
 /// A Wi-Fi join answers once the network has accepted or refused the phone, at most this long
 /// after NetworkManager was asked.
@@ -93,6 +101,12 @@ impl DeviceCommand {
                 | Self::Notifications(NotificationsCommand::Status)
                 | Self::Contacts(ContactsCommand::List { .. } | ContactsCommand::Get { .. })
                 | Self::Lock(LockCommand::Status)
+                | Self::Camera(
+                    CameraCommand::Status {}
+                        | CameraCommand::List {}
+                        | CameraCommand::Gallery { .. }
+                        | CameraCommand::ReadMedia { .. }
+                )
         )
     }
 
@@ -110,6 +124,7 @@ impl DeviceCommand {
             Self::Lock(_) => DeviceArea::Lock,
             Self::Airplane(_) => DeviceArea::Airplane,
             Self::Notifications(_) => DeviceArea::Notifications,
+            Self::Camera(_) => DeviceArea::Camera,
         })
     }
 
@@ -127,6 +142,7 @@ impl DeviceCommand {
             DeviceArea::Lock => Self::Lock(LockCommand::Status),
             DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
             DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
+            DeviceArea::Camera => Self::Camera(CameraCommand::Status {}),
         })
     }
 
@@ -138,6 +154,9 @@ impl DeviceCommand {
             Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
                 BLUETOOTH_LINK_WAIT
             }
+            Self::Camera(
+                CameraCommand::CapturePhoto { .. } | CameraCommand::CaptureVideo { .. },
+            ) => CAMERA_CAPTURE_WAIT,
             _ => Duration::ZERO,
         }
     }
@@ -566,6 +585,10 @@ pub enum DeviceResult {
     Notifications {
         notifications: NotificationsState,
     },
+    /// The camera state, capture result, preview frame or gallery output.
+    Camera {
+        camera: Box<CameraResult>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,11 +866,34 @@ impl fmt::Debug for Contact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockNotificationKind {
+    Messages,
+    MissedCalls,
+    Notifications,
+}
+
+/// Privacy-safe lock-screen notification count. Never carries sender names, message bodies,
+/// room titles, or card details while the device is locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockNotificationSummary {
+    pub kind: LockNotificationKind,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
     /// Whether a Chariox screen-lock PIN is configured on this machine.
     pub pin_configured: bool,
+    /// Configured PIN digit length (4..=12) when a PIN is set, used by the lock screen to
+    /// auto-submit 4-digit passcodes and show an OK key for longer passcodes. Never the PIN itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_length: Option<u8>,
     /// True when either Chariox's PIN lock or the desktop shell lock is active.
     pub locked: bool,
     /// True when Chariox's own PIN lock is active (unlocks with `LockCommand::Unlock`).
@@ -869,6 +915,9 @@ pub struct LockState {
     /// lock overlay while `locked` is true. Remote owner clients receive `false`.
     #[serde(default)]
     pub enforced_for_client: bool,
+    /// Privacy-safe notification counts shown on the lock screen without content until unlocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<LockNotificationSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,4 +948,257 @@ pub enum NotificationsCommand {
 #[serde(deny_unknown_fields)]
 pub struct NotificationsState {
     pub do_not_disturb: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraFacing {
+    Back,
+    Front,
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraFlashMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+    Torch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraCaptureMode {
+    #[default]
+    Photo,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraAgentPolicy {
+    #[default]
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraResolution {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraDevice {
+    pub id: String,
+    pub name: String,
+    pub facing: CameraFacing,
+    pub resolutions: Vec<CameraResolution>,
+    pub has_flash: bool,
+    /// Minimum zoom factor in tenths (10 = 1.0x).
+    pub min_zoom_tenths: u16,
+    /// Maximum zoom factor in tenths (40 = 4.0x).
+    pub max_zoom_tenths: u16,
+    /// Sensor mount rotation in degrees (0, 90, 180, 270).
+    pub rotation_degrees: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<CameraResolution>,
+    pub flash: CameraFlashMode,
+    /// Countdown timer in seconds (0, 3, or 10; bounded 0..=10).
+    pub timer_seconds: u8,
+    /// Digital zoom factor in tenths (10 = 1.0x).
+    pub zoom_tenths: u16,
+    pub mode: CameraCaptureMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraActivity {
+    pub in_use: bool,
+    pub recording: bool,
+    pub viewfinder_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_camera_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMediaKind {
+    Photo,
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraMediaItem {
+    pub path: String,
+    pub name: String,
+    pub kind: CameraMediaKind,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub created_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<CameraFacing>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraPolicy {
+    pub allow_agents: CameraAgentPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraState {
+    pub revision: u64,
+    pub cameras: Vec<CameraDevice>,
+    pub settings: CameraSettings,
+    pub active: CameraActivity,
+    pub policy: CameraPolicy,
+    pub save_dir: String,
+    pub gallery: Vec<CameraMediaItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraPreviewFrame {
+    pub camera_id: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_ms: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CameraCommand {
+    /// Full camera state: available lenses, current settings, live in-use indicator, policy and gallery.
+    Status {},
+    /// List available cameras on this machine.
+    List {},
+    /// Update active camera settings (lens, resolution, flash, timer, zoom, photo/video mode).
+    SetSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lens: Option<CameraFacing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<CameraResolution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flash: Option<CameraFlashMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timer_seconds: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom_tenths: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<CameraCaptureMode>,
+    },
+    /// Open the viewfinder and activate the visible in-use indicator.
+    StartViewfinder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lens: Option<CameraFacing>,
+    },
+    /// Close the viewfinder and clear the in-use indicator when idle.
+    StopViewfinder {},
+    /// Read one live viewfinder preview frame.
+    PreviewFrame {},
+    /// Take a still photo and save it to the machine's Files (`Pictures/Camera`).
+    CapturePhoto {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lens: Option<CameraFacing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<CameraResolution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flash: Option<CameraFlashMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timer_seconds: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom_tenths: Option<u16>,
+    },
+    /// Record a short video clip (1..=30s) and save it to the machine's Files (`Pictures/Camera`).
+    CaptureVideo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lens: Option<CameraFacing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<CameraResolution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flash: Option<CameraFlashMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom_tenths: Option<u16>,
+    },
+    /// List captured photos and videos saved in the camera folder.
+    Gallery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Read one captured file from the camera folder as base64 for previewing in the gallery.
+    ReadMedia { path: String },
+    /// Remove one captured file from the camera folder.
+    DeleteMedia { path: String },
+    /// Owner-only: update the person's rule for agent camera access.
+    SetPolicy { allow_agents: CameraAgentPolicy },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CameraResult {
+    State {
+        state: CameraState,
+    },
+    Cameras {
+        cameras: Vec<CameraDevice>,
+    },
+    Preview {
+        frame: CameraPreviewFrame,
+        state: CameraState,
+    },
+    Captured {
+        item: CameraMediaItem,
+        state: CameraState,
+    },
+    Gallery {
+        items: Vec<CameraMediaItem>,
+        save_dir: String,
+        revision: u64,
+    },
+    Media {
+        item: CameraMediaItem,
+        data_base64: String,
+    },
+    Deleted {
+        path: String,
+        state: CameraState,
+    },
 }

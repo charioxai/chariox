@@ -1,0 +1,48 @@
+{
+  "schema": "chariox.app.v2",
+  "appId": "com.chariox.camera",
+  "version": "0.1.0",
+  "displayName": "Camera",
+  "icon": "ui/icon.svg",
+  "publisher": {
+    "id": "com.chariox",
+    "keyId": "builtin-1",
+    "name": "Chariox"
+  },
+  "appContractVersion": 2,
+  "resourcePolicy": "chariox.app.resources.v1",
+  "brokerContract": "1.2.0",
+  "requiredFeatures": [
+    "node-v8",
+    "ui-actions",
+    "directed-events"
+  ],
+  "runtime": {
+    "engine": "node",
+    "entry": "runtime/index.mjs"
+  },
+  "build": {
+    "language": "javascript",
+    "toolchain": "node-lts@24",
+    "sdkVersion": "0.1.0"
+  },
+  "ui": {
+    "entry": "ui/index.html"
+  },
+  "tools": "schemas/tools.json",
+  "events": "schemas/events.json",
+  "uiActions": "schemas/ui-actions.json",
+  "capabilities": {
+    "deviceCamera": true
+  },
+  "idempotentTools": [
+    "camera_gallery",
+    "camera_list",
+    "camera_preview_frame",
+    "camera_read_media",
+    "camera_status",
+    "view_actions",
+    "view_changes",
+    "view_state"
+  ]
+}

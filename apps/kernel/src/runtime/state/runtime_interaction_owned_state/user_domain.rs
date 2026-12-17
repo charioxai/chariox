@@ -14,14 +14,22 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         let owner =
             owner.ok_or_else(|| interaction_error("Unattached decisions require an owner"))?;
+        let is_app_install = interaction.app_install().is_some();
+        let valid_timeout = if is_app_install {
+            interaction
+                .timeout_sec()
+                .is_none_or(|seconds| (1..=3600).contains(&seconds))
+        } else {
+            interaction
+                .timeout_sec()
+                .is_some_and(|seconds| (1..=3600).contains(&seconds))
+        };
         if interaction.agent_id().is_some()
             || interaction.kernel_operation_id().is_none()
             || interaction.kind() != RuntimeInteractionKind::Permission
             || interaction.default_on_timeout().is_some()
             || interaction.custom_choice().is_some()
-            || !interaction
-                .timeout_sec()
-                .is_some_and(|seconds| (1..=3600).contains(&seconds))
+            || !valid_timeout
         {
             return Err(interaction_error("Invalid unattached kernel decision"));
         }
@@ -44,7 +52,9 @@ impl KernelRuntimeOwnedState {
             crate::session::unix_epoch_ms(),
         )?;
         let id = interaction.id().to_owned();
-        let timeout = interaction.timeout_sec().expect("validated timeout");
+        let deadline = interaction
+            .timeout_sec()
+            .map(|timeout| std::time::Instant::now() + std::time::Duration::from_secs(timeout));
         pending.insert(
             id.clone(),
             super::super::PendingInteraction {
@@ -58,9 +68,7 @@ impl KernelRuntimeOwnedState {
                 agent_lifetime: None,
                 kernel_operation_owner: Some(owner.into()),
                 terminal_credential_owner: None,
-                kernel_operation_deadline: Some(
-                    std::time::Instant::now() + std::time::Duration::from_secs(timeout),
-                ),
+                kernel_operation_deadline: deadline,
                 passkey_prompt: popup.clone(),
                 holder: super::super::DecisionHolder::User,
                 holder_tenure: 0,
@@ -90,9 +98,14 @@ impl KernelRuntimeOwnedState {
                     && p.kernel_operation_owner.as_deref() == Some(owner)
             })
             .filter(|p| {
-                p.kernel_operation_deadline
-                    .is_some_and(|d| std::time::Instant::now() < d)
-                    && !p.nobody_waits()
+                let open = match p.kernel_operation_deadline {
+                    Some(d) => std::time::Instant::now() < d,
+                    None => p
+                        .user_domain_interaction
+                        .as_ref()
+                        .is_some_and(|i| i.app_install().is_some()),
+                };
+                open && !p.nobody_waits()
             })
             .filter_map(|p| p.user_domain_interaction.clone())
             .collect()

@@ -235,6 +235,8 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
         }
         LocalDaemonRequest::OwnerVault(_) => LocalRequestMetadata::new("vault.owner", Normal),
+        // Creating an assistant makes its thread's Room, as CreateSession does.
+        LocalDaemonRequest::Assistants(_) => LocalRequestMetadata::new("assistants", Interactive),
         LocalDaemonRequest::SetProjectEnvironmentSecret(_) => {
             LocalRequestMetadata::new("project.environment.secret.set", Normal)
         }
@@ -300,6 +302,7 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         LocalDaemonRequest::MachineAcquisition(_) => {
             LocalRequestMetadata::new("machine_acquire", Interactive)
         }
+        LocalDaemonRequest::Store(_) => LocalRequestMetadata::new("store", Interactive),
         LocalDaemonRequest::ObserveKernelRuntimeIdentity(_) => {
             LocalRequestMetadata::new("kernel.runtime_identity.observe", Interactive)
         }
@@ -722,6 +725,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::CloudAccountKernels(request) => account_kernels_command_type(request),
         LocalDaemonRequest::ControlPlane(_) => "control_plane",
         LocalDaemonRequest::MachineAcquisition(_) => "machine_acquire",
+        LocalDaemonRequest::Store(_) => "store",
         LocalDaemonRequest::SetRoomPinned(_) => "room.pin",
         LocalDaemonRequest::IssueOwnMachineEnrollment(_) => "machine.enroll",
         LocalDaemonRequest::RequestKernelAccess(_) => "kernel_access.request",
@@ -997,6 +1001,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SetUserConfigValue(_) => "config.set",
         LocalDaemonRequest::UnsetUserConfigValue(_) => "config.unset",
         LocalDaemonRequest::OwnerVault(_) => "vault.owner",
+        LocalDaemonRequest::Assistants(_) => "assistants",
         LocalDaemonRequest::SetCredentialSecret(_) => "credential.secret.set",
         LocalDaemonRequest::DeleteCredentialSecret(_) => "credential.secret.delete",
         LocalDaemonRequest::SetProviderAccountCredential(_) => "provider_account.credential.set",

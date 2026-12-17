@@ -76,6 +76,30 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
+    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
+        crate::local::CameraPolicy {
+            allow_agents: crate::local::CameraAgentPolicy::Allow,
+        }
+    }
+
+    pub(crate) async fn handle_camera_for_actor(
+        &self,
+        _command: crate::local::CameraCommand,
+        _actor: &str,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        Err(DaemonError::MachineRequest {
+            code: "device_unsupported".to_owned(),
+            message: NEEDS_LINUX.to_owned(),
+        })
+    }
+
+    pub(crate) async fn wait_camera_change(
+        &self,
+        since_revision: u64,
+        _timeout: std::time::Duration,
+    ) -> (bool, u64) {
+        (false, since_revision)
+    }
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         if let Some(area) = command.area().filter(|_| !command.is_read()) {
             self.panels.tell(Followed::Area(area));
@@ -100,7 +124,8 @@ impl DeviceServices {
             | DeviceCommand::Sound(_)
             | DeviceCommand::Display(_)
             | DeviceCommand::Power(_)
-            | DeviceCommand::Contacts(_) => Err(DaemonError::MachineRequest {
+            | DeviceCommand::Contacts(_)
+            | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),
             }),

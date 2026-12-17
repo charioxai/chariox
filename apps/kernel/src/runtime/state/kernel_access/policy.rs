@@ -118,6 +118,17 @@ impl KernelRuntimeState {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::HumanOnly.error());
         }
+        // A time-limit card is any of the owner's agents' to answer, except the agent's own: like
+        // `SetAgentDeadline`, no agent extends itself.
+        if let LocalDaemonRequest::RespondToInteraction(answer) = request {
+            if super::super::agent_deadline_status::deadline_card_agent(&answer.interaction_id)
+                == Some(caller.agent_id.as_str())
+            {
+                return Err(error(
+                    "an agent does not answer its own time limit: the person or another agent does",
+                ));
+            }
+        }
         // No session has an empty id, so the request cannot work as written.
         if matches!(
             crate::runtime::session_membership::scope::request_session_scope(request),
@@ -428,6 +439,9 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                             | crate::local::LockCommand::SetPin { .. }
                             | crate::local::LockCommand::ClearPin { .. }
                     )
+                        | crate::local::DeviceCommand::Camera(
+                            crate::local::CameraCommand::SetPolicy { .. }
+                        )
                 })
                 | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
                 // Single-entry credential fetches can carry literal injection headers; listing

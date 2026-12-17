@@ -1091,6 +1091,17 @@ fn every_user_only_kind_is_the_users() {
     ];
     for (name, pending, interaction, expected) in table {
         assert_eq!(user_only(&pending, &interaction), expected, "{name}");
+        // Row 1177: an agent answering through its reach tools meets the same person-only cards
+        // (secrets, payments, App confirmations) as one answering a Room's card.
+        if matches!(
+            expected,
+            Some(UserOnly::Secret | UserOnly::Payment | UserOnly::AppConfirmation)
+        ) {
+            assert!(
+                pending.person_only(&interaction).is_some(),
+                "{name}: the reach path lets an agent answer it"
+            );
+        }
     }
 }
 

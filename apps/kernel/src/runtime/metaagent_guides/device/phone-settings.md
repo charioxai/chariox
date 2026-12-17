@@ -32,9 +32,22 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`, read only |
+| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
 | `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |
+| `lock` | Chariox PIN & shell lock | `op: "lock"` (`status` and `lock` only for agents) |
+
+## Screen lock (`op: "lock"`)
+
+- `{"op": "lock", "action": "status"}`: whether a PIN is set (`pin_configured`), whether the device
+  is currently locked (`locked`, `chariox_locked`, `shell_locked`), `screen_blanked`, and the
+  `auto_lock_secs` timeout.
+- `{"op": "lock", "action": "lock"}`: locks the device immediately (requires a configured PIN or a
+  running desktop shell lock).
+
+Agents may read lock status and lock the device, and can never unlock it or change/clear the PIN
+(`unlock`, `set_pin`, and `clear_pin` are human-only).
 
 ## Airplane mode and Do not disturb
 

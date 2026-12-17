@@ -286,6 +286,8 @@ pub enum LocalDaemonRequest {
     SetWorkspaceLiveSyncMode(SetWorkspaceLiveSyncModeRequest),
     UnsetUserConfigValue(UnsetUserConfigValueRequest),
     OwnerVault(OwnerVaultRequest),
+    /// Row 1134: the person's assistants on this machine (`docs/ASSISTANTS.md`).
+    Assistants(AssistantsRequest),
     SetCredentialSecret(SetCredentialSecretRequest),
     DeleteCredentialSecret(DeleteCredentialSecretRequest),
     GetCredentialVaultStatus(GetCredentialVaultStatusRequest),
@@ -299,6 +301,7 @@ pub enum LocalDaemonRequest {
     CloudAccountKernels(AccountKernelsRequest),
     ControlPlane(ControlPlaneRequest),
     MachineAcquisition(MachineAcquisitionRequest),
+    Store(StoreRequest),
     ObserveKernelRuntimeIdentity(ObserveKernelRuntimeIdentityRequest),
     StartManagedContextTransfer(Box<StartManagedContextTransferRequest>),
     GetManagedContextTransferStatus(GetManagedContextTransferStatusRequest),

@@ -90,9 +90,10 @@ pub use api::{
     AppendNativeProviderOutputBatchItem, AppendNativeProviderOutputBatchRequest,
     AppendNativeProviderOutputRequest, ApplyWorkflowCodeArtifactRequest, ApplyWorkflowCodeRequest,
     ApplyWorkflowDesignOpRequest, ApprovalPasskey, ApproveRemoteMachineRequest,
-    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AttachSessionViewRequest,
-    AttachToSessionRequest, AttachWorkspaceLinkRequest, BatchOperationFailure,
-    BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
+    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AssistantActivity,
+    AssistantChoices, AssistantThread, AssistantView, AssistantsRequest, AssistantsResult,
+    AttachSessionViewRequest, AttachToSessionRequest, AttachWorkspaceLinkRequest,
+    BatchOperationFailure, BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
     BindWorkflowPublicationDeploymentRequest, BrowseEventGeneratorCategoryRequest,
     BrowseEventGeneratorEventsRequest, CancelActivePromptRequest, CancelAgentTaskRequest,
     CancelAgentWaitRequest, CancelAgentWakeRequest, CancelProviderLoginRequest,
@@ -339,14 +340,17 @@ pub use api::{
 };
 pub use api::{
     AirplaneCommand, AirplaneState, BatteryState, BatteryWarning, BluetoothCommand,
-    BluetoothDevice, BluetoothDeviceKind, BluetoothState, Contact, ContactEmail, ContactEmailLabel,
-    ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand, ContactsResult, DeviceArea,
+    BluetoothDevice, BluetoothDeviceKind, BluetoothState, CameraActivity, CameraAgentPolicy,
+    CameraCaptureMode, CameraCommand, CameraDevice, CameraFacing, CameraFlashMode, CameraMediaItem,
+    CameraMediaKind, CameraPolicy, CameraPreviewFrame, CameraResolution, CameraResult,
+    CameraSettings, CameraState, Contact, ContactEmail, ContactEmailLabel, ContactPhone,
+    ContactPhoneLabel, ContactSummary, ContactsCommand, ContactsResult, DeviceArea,
     DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
     DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
     MobileState, NotificationsCommand, NotificationsState, PowerCommand, PowerState, SimPin,
     SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
-    WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
-    CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
+    WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CAMERA_CAPTURE_WAIT,
+    CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,
@@ -393,7 +397,7 @@ pub use api::{
     VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
     KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
-pub use api::{DevicePin, LockCommand, LockState};
+pub use api::{DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockState};
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, VoiceCapabilityProvider, VoiceCommand,
@@ -448,6 +452,11 @@ pub use api::{
 pub use api::{
     AccountLimitValues, AccountLimitsReading, AccountMachines, AccountSpend, LimitApproval,
     LimitApprovalKind, LimitScope, MachineLimitsReading, NoAskLimitsReading,
+};
+
+pub use api::{
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
+    StoreResponse,
 };
 
 pub use api::{

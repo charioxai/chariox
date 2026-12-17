@@ -6,6 +6,14 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 const PREFIX: &str = "agent-deadline-ended-";
 const EXTEND_MS: u64 = 3_600_000;
 
+/// The agent whose ended time limit the card `interaction_id` is about.
+pub(crate) fn deadline_card_agent(interaction_id: &str) -> Option<&str> {
+    interaction_id
+        .strip_prefix(PREFIX)?
+        .rsplit_once('-')
+        .map(|(agent, _)| agent)
+}
+
 pub(super) fn is_deadline_status(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
