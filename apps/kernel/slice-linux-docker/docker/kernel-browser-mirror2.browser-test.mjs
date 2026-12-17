@@ -4128,8 +4128,12 @@ test('row 1218 fix 6: blurred pointer-events:none ambient canvases stay out of r
     const sg = src.getContext('2d'); sg.fillStyle = '#08c'; sg.fillRect(0, 0, 400, 226);
     const v = document.getElementById('v'); v.srcObject = src.captureStream(30); v.play().catch(() => {});
   </script>`,
-  async ({ host, stream, tab, evaluate }) => {
+  async ({ next, host, subscription_id, tab_id, evaluate }) => {
+    await next();
     await settle(200);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
     const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
       const obs = ${stream.world.ref};
       return {
@@ -4165,5 +4169,5 @@ test('row 1218 fix 6: blurred pointer-events:none ambient canvases stay out of r
     assert.equal(gone?.box, undefined, 'regionBox must report missing when <video> becomes opacity:0');
     assert.equal(gone?.missing, 'invisible');
   },
-  { viewport: { width: 800, height: 600, device_scale_factor: 1 } },
+  {},
 ));
