@@ -118,12 +118,16 @@ export async function resizeBrowserPage(host,tab,command,signal){
  void rebindResizedDisplays(host);
  // A headed Chrome reports the new window and page sizes at once, but routes input by the last frame it drew: until it
  // draws one at the new size, a click or wheel in the newly exposed area is dropped or reaches the frame that was there
- // before (real Chromium: 200-500 ms). A one-pixel capture of the shown Tab draws that frame before the answer. A hidden
- // or minimized Tab, or a renderer too busy to say, draws nothing to wait for; a frame not drawn within a second leaves the
- // applied resize answered and names the wait.
+ // before (real Chromium: 200-500 ms). A capture of the shown Tab's viewport (unclipped: a clip is in document
+ // coordinates and would move a scrolled page) draws that frame before the answer. A hidden or minimized Tab, or a
+ // renderer too busy to say, draws nothing to wait for. The wait is bounded as a whole, the presentation fence's restore
+ // included: a frame not drawn within a second leaves the applied resize answered and names the wait.
  if(headed&&await browser.inputCapture?.visibility?.(connection,sessionId,true)===true){
-  try{await connection.send('Page.captureScreenshot',{format:'png',clip:{x:0,y:0,width:1,height:1,scale:1},captureBeyondViewport:false},sessionId,{timeoutMs:RESIZE_FRAME_TIMEOUT_MS});}
-  catch(error){if(error?.code!=='browser_cdp_timeout')throw error;host.timing?.('resize_frame_timeout',performance.timeOrigin+performance.now());}
+  const frame=connection.send('Page.captureScreenshot',{format:'jpeg',quality:1,optimizeForSpeed:true,captureBeyondViewport:false},sessionId,{timeoutMs:RESIZE_FRAME_TIMEOUT_MS}).then(()=>null,error=>error);
+  let timer;
+  const outcome=await Promise.race([frame,new Promise(resolve=>{timer=setTimeout(resolve,RESIZE_FRAME_TIMEOUT_MS,'timeout');})]).finally(()=>clearTimeout(timer));
+  if(outcome==='timeout'||outcome?.code==='browser_cdp_timeout')host.timing?.('resize_frame_timeout',performance.timeOrigin+performance.now());
+  else if(outcome)throw outcome;
   current();
  }
  host.resizeSettled=layout;
