@@ -164,11 +164,26 @@ async function freshContext() {
     if (existsSync(responseFile)) {
       const context = readFileSync(responseFile, "utf8")
       unlinkSync(responseFile)
+      if (dispatchedContext) rememberTurnIds(context)
       return context
     }
     await sleep(25)
   }
   throw new Error("context response timed out")
+}
+
+// Row 1274: the kernel answered this turn's context itself (an adopted notification turn), so
+// the kernel's submit never wrote its ids. The compaction hook must name this turn's ids, never
+// the previous turn's: keep exactly the blocks this answer carries, or none.
+function rememberTurnIds(context) {
+  const blocks = ["chariox-work-context", "chariox-agent-message-origin"].map(tag => {
+    const open = `<${tag}>`
+    const close = `</${tag}>`
+    const start = context.indexOf(open)
+    const end = start < 0 ? -1 : context.indexOf(close, start)
+    return end < 0 ? null : context.slice(start, end + close.length)
+  }).filter(Boolean)
+  writeFileSync(`${process.env.CHARIOX_CLAUDE_NATIVE_CONTEXT}.turn-ids`, blocks.join("\n"))
 }
 
 // Claude runs the eight chunk hooks in parallel and waits for all of them.
@@ -325,6 +340,19 @@ if (eventName === "UserPromptSubmit") {
     reportContextFailure()
     process.stderr.write((error.message || "Chariox could not prepare current prompt context. Retry after the kernel is ready.") + "\n")
     process.exit(2)
+  }
+} else if (eventName === "SessionStart" && input.source === "compact" && dispatchedContext && !contextOnlyHook) {
+  // Row 1274: a compaction during a turn can drop the prompt hook's context that named the
+  // running turn's work_id and origin_prompt_id. Claude adds this after the compacted summary.
+  let ids = ""
+  try { ids = readFileSync(`${process.env.CHARIOX_CLAUDE_NATIVE_CONTEXT}.turn-ids`, "utf8").trim() } catch {}
+  if (ids) {
+    await new Promise(resolve => process.stdout.write(JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "SessionStart",
+        additionalContext: `Your conversation was compacted. This turn's ids are unchanged:\n${ids}`,
+      },
+    }), () => resolve()))
   }
 } else if (eventName === "PreToolUse" || eventName === "PermissionRequest") {
   // A question always needs a person, in every permission mode: allowing it

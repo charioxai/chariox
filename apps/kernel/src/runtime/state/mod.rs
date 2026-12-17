@@ -2072,6 +2072,7 @@ mod agent_leased_process_home;
 mod agent_leased_process_receipts;
 mod agent_leased_process_worker;
 mod agent_lifecycle_runtime;
+pub(crate) use agent_lifecycle_runtime::earlier_turn_id_refusal;
 #[cfg(test)]
 mod agent_membership_read_tests;
 mod agent_parent_runtime;

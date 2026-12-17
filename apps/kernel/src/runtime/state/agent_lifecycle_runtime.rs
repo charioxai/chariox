@@ -2411,6 +2411,13 @@ impl KernelRuntimeState {
     }
 }
 
+/// Row 1274: a runtime tool called with an earlier turn's origin_prompt_id by an agent whose
+/// own turn `current` is running (a provider compaction can drop the turn's ids). The call
+/// is still refused; the refusal names the caller's own running turn so it can retry.
+pub(crate) fn earlier_turn_id_refusal(what: &str, current: &str) -> String {
+    format!("{what}. This turn's origin_prompt_id is `{current}`. Retry with origin_prompt_id `{current}`; never reuse ids from an earlier turn.")
+}
+
 /// Row 30: why an agent message from a turn that is not its sender's running one was not sent,
 /// and how to send it. `current_running_turn` is the sender's running turn, if it has one.
 pub(super) fn sender_turn_refusal(current_running_turn: Option<&str>) -> String {

@@ -179,18 +179,22 @@ impl KernelRuntimeState {
         origin_prompt_id: &str,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
-        self.owned
+        let running = self
+            .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
-            .filter(|prompt| {
-                prompt.id() == origin_prompt_id
-                    && prompt.status() == crate::session::PromptStatus::Running
-            })
-            .ok_or_else(|| {
-                failure(
-                    "skill tool belongs to a different or finished turn; use the current prompt_id",
-                )
-            })
+            .filter(|prompt| prompt.status() == crate::session::PromptStatus::Running);
+        match running {
+            Some(prompt) if prompt.id() == origin_prompt_id => Ok(prompt),
+            // Row 1274: only the calling agent's own running turn is named.
+            Some(prompt) => Err(failure(&crate::runtime::state::earlier_turn_id_refusal(
+                "skill tool belongs to an earlier turn",
+                prompt.id(),
+            ))),
+            None => Err(failure(
+                "skill tool belongs to a different or finished turn; use the current prompt_id",
+            )),
+        }
     }
 
     async fn approve_skill_mutation(
