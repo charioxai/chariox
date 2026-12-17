@@ -3933,3 +3933,237 @@ test("Row 745: sign_out_site removes a site's partitioned (CHIPS) cookie in real
     await rm(apps, { recursive: true, force: true });
   }
 });
+
+
+test('row 1218 fix 4: regionBoxes excludes invisible, fullscreen-occluded, opaque-covered, and duplicate stacked canvas regions', () => mirrored(
+  `<style>html,body{margin:0;padding:0;background:#000}
+    #cin1,#cin2{position:fixed;left:0;top:0;width:400px;height:300px}
+    #hid{position:fixed;left:420px;top:0;width:200px;height:150px;opacity:0}
+    #hud{position:fixed;left:640px;top:0;width:120px;height:80px;pointer-events:none;z-index:10}
+    #player{position:fixed;left:0;top:0;width:400px;height:300px;background:#000;z-index:5}
+    #v{width:400px;height:300px;display:block}
+    #bgv{position:fixed;left:420px;top:200px;width:200px;height:120px}
+  </style>
+  <canvas id="cin1" width="400" height="300"></canvas>
+  <canvas id="cin2" width="400" height="300"></canvas>
+  <canvas id="hid" width="200" height="150"></canvas>
+  <canvas id="hud" width="120" height="80"></canvas>
+  <div id="player"><video id="v"></video></div>
+  <video id="bgv"></video>`,
+  async ({ next, host, subscription_id, evaluate }) => {
+    const first = await next();
+    assert(!first.fallback);
+    const idOf = domId => {
+      let id = 0;
+      for (const row of first.nodes) {
+        id += row[0];
+        if (row.some(v => v && typeof v === 'object' && !Array.isArray(v) && v.id === domId)) return `n${id}`;
+      }
+      return null;
+    };
+    const ids = {
+      cin1: idOf('cin1'), cin2: idOf('cin2'), hid: idOf('hid'),
+      hud: idOf('hud'), v: idOf('v'), bgv: idOf('bgv'),
+    };
+    for (const [k, val] of Object.entries(ids)) assert.ok(val, `missing mirrored id for ${k}`);
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = [...host.tabs.values()][0];
+
+    // 1) Before fullscreen:
+    //    - #hid (opacity:0) excluded by invisible()
+    //    - #cin1 & #cin2 behind opaque #player (#000) excluded by occludedByOpaqueElement()
+    //    - #hud (pointer-events:none on top of #000 body) MUST STAY INCLUDED!
+    //    - #v and #bgv visible
+    const boxes1 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(boxes1.includes(ids.hid), false, 'opacity:0 canvas must be excluded from regionBoxes');
+    assert.equal(boxes1.includes(ids.cin1), false, 'canvas occluded behind opaque #player must be excluded');
+    assert.equal(boxes1.includes(ids.cin2), false, 'second canvas occluded behind opaque #player must be excluded');
+    assert.equal(boxes1.includes(ids.hud), true, 'pointer-events:none overlay canvas above dark body must NOT be excluded');
+    assert.equal(boxes1.includes(ids.v), true, 'visible player video must stay included');
+    assert.equal(boxes1.includes(ids.bgv), true, 'visible second video must stay included before fullscreen');
+
+    // 2) Uncover #cin1 & #cin2 (hide #player): stacked identical-clip canvases must deduplicate to ONE region!
+    await evaluate("document.getElementById('player').style.display='none';true");
+    const boxes2 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    const cinCount = [ids.cin1, ids.cin2].filter(id => boxes2.includes(id)).length;
+    assert.equal(cinCount, 1, `two identical-clip stacked canvases must deduplicate to 1 region, got ${cinCount}`);
+    assert.equal(boxes2.includes(ids.cin2), true, 'topmost stacked canvas (#cin2) must win deduplication');
+
+    // 3) Enter REAL Chromium fullscreen on #player (via userGesture) with #player visible again:
+    //    EVERY tile outside #player (#cin1, #cin2, #hud, #bgv) must be excluded, leaving ONLY #v!
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    await connection.send('Runtime.evaluate', {
+      expression: "(async()=>{const p=document.getElementById('player');p.style.display='block';await p.requestFullscreen();return Boolean(document.fullscreenElement===p);})()",
+      awaitPromise: true,
+      userGesture: true,
+      returnByValue: true,
+    }, sessionId);
+    const boxes3 = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.deepEqual(boxes3, [ids.v], `fullscreenElement must leave only the fullscreen subtree's region (${ids.v}), got ${JSON.stringify(boxes3)}`);
+  }));
+
+test('row 1218 fix 5: replaceState, pushState, hashchange, subframe navigation, and input type mutation keep DirectVideoCapture region alive; real cross-document navigation retires it', async () => {
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, 'fix5-samedoc-'));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, 'fix5-apps-'));
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/sub')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><p>sub ' + req.url + '</p>');
+      return;
+    }
+    if (req.url?.startsWith('/other')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><p>other document</p>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><html><body style="margin:0;background:#000">
+      <video id="v" muted autoplay playsinline style="position:fixed;left:0;top:0;width:320px;height:180px;display:block"></video>
+      <iframe id="ad" src="/sub?0" style="position:fixed;left:0;top:200px;width:80px;height:30px"></iframe>
+      <input id="inp" type="text" style="position:fixed;left:100px;top:200px">
+      <script>
+        const c = document.createElement('canvas'); c.width = 320; c.height = 180;
+        const ctx = c.getContext('2d'); let n = 0;
+        setInterval(() => { n++; ctx.fillStyle = n % 2 ? '#c00' : '#00c'; ctx.fillRect(0, 0, 320, 180); }, 33);
+        const v = document.getElementById('v');
+        v.srcObject = c.captureStream(30);
+        v.play().catch(() => {});
+      </script></body></html>`);
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const prevSw = process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+  process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE = '1';
+  const host = new KernelBrowserHost(dir, { chromium: new HostChromium(dir, { appStorageRoot: apps }) });
+  try {
+    const started = await host.request({ op: 'start', observed_by: 'test', viewport: { width: 800, height: 600, device_scale_factor: 1 } });
+    delete host.chromium.display;
+    host.chromeWindows = { current: () => null };
+    const gen = started.generation;
+    const opened = await host.request({ op: 'open', url: `http://127.0.0.1:${port}/watch?v=1`, generation: gen, observed_by: 'test' });
+    const tabId = opened.tab_id;
+    await settle(600);
+    const msub = await host.request({ op: 'mirror_subscribe', tab_id: tabId, generation: gen, wire: 2, device_scale_factor: 1, observed_by: 'test' });
+    const stream = host.mirror.streams.get(msub.subscription_id);
+    await host.request({ op: 'mirror_next', subscription_id: msub.subscription_id, generation: gen, after_sequence: 0, observed_by: 'test' });
+    const tab = await host.displayTarget({ tab_id: tabId, generation: gen });
+    const boxes = await host.mirror.v2.regionBoxes(stream, tab);
+    const vidBox = boxes.find(b => b.media);
+    assert.ok(vidBox, 'expected playing <video> region box');
+
+    const sub = await host.request({
+      op: 'display_subscribe', tab_id: tabId, generation: gen, device_scale_factor: 1,
+      codecs: ['png', 'avc1.420033'], bitrate: 2_000_000,
+      target: { kind: 'region', mirror_subscription_id: msub.subscription_id, document_id: stream.document_id, sequence: stream.issued, region_id: vidBox.id },
+      observed_by: 'test',
+    });
+    const display = host.displays.get(sub.subscription_id);
+    assert.ok(display?.regionSource, 'region display must be active');
+    const sourceBefore = display.regionSource;
+
+    // Trigger same-document SPA URL updates, hash change, subframe navigation, and input type mutation during playback.
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    await connection.send('Runtime.evaluate', {
+      expression: `(() => {
+        history.replaceState({ s: 1 }, '', '/watch?v=1&t=5');
+        history.pushState({ s: 2 }, '', '/watch?v=1&t=10');
+        location.hash = 't=15';
+        document.getElementById('ad').src = '/sub?1';
+        document.getElementById('inp').setAttribute('type', 'search');
+        return location.href;
+      })()`,
+      returnByValue: true,
+    }, sessionId);
+    await settle(400);
+
+    // Region must remain alive on the exact same subscription and source — no retirement!
+    assert.equal(host.displays.get(sub.subscription_id), display, 'same-document URL/subframe/input events must keep the exact same region display');
+    assert.equal(display.regionSource, sourceBefore, 'same-document events must not recreate the region source');
+    assert.equal(display.regionSource.valid(), true, 'region source must remain valid across replaceState, pushState, hashchange, subframe nav, and input type change');
+    assert.equal(await display.regionLease.isCurrent(), true, 'region lease must remain current');
+    const credit = await host.request({ op: 'screenshot', display_subscription_id: sub.subscription_id, generation: gen, after_sequence: 0, observed_by: 'test' });
+    assert.equal(credit.generation, gen);
+
+    // Now perform a REAL cross-document navigation: region MUST retire!
+    await host.request({ op: 'navigate', tab_id: tabId, generation: gen, url: `http://127.0.0.1:${port}/other`, observed_by: 'test' });
+    await settle(250);
+    assert.equal(display.regionSource.valid(), false, 'real cross-document navigation must invalidate the region source');
+    await assert.rejects(
+      host.request({ op: 'screenshot', display_subscription_id: sub.subscription_id, generation: gen, after_sequence: 0, observed_by: 'test' }),
+      err => err?.code === 'user_domain_stale_reference',
+    );
+  } finally {
+    if (prevSw === undefined) delete process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
+    else process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE = prevSw;
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
+
+test('row 1218 fix 6: blurred pointer-events:none ambient canvases stay out of regionBoxes and sameClip crossfade never evicts active canvas or video', () => mirrored(
+  `<style>
+    body{margin:0;background:#0f0f0f}
+    #cinematics{position:fixed;left:40px;top:40px;width:480px;height:280px;pointer-events:none;filter:blur(40px);opacity:.45;z-index:1}
+    #cinematics canvas{position:absolute;inset:0;width:100%;height:100%}
+    #player{position:fixed;left:80px;top:60px;width:400px;height:226px;background:#000;z-index:2}
+    #v{width:400px;height:226px;display:block}
+    #stackWrap{position:fixed;left:560px;top:60px;width:120px;height:80px;pointer-events:none;z-index:2}
+    #stackWrap canvas{position:absolute;inset:0;width:100%;height:100%}
+  </style>
+  <div id="cinematics">
+    <canvas id="cin1" width="160" height="90" style="opacity:1"></canvas>
+    <canvas id="cin2" width="160" height="90" style="opacity:0"></canvas>
+  </div>
+  <div id="player"><video id="v" muted autoplay playsinline></video></div>
+  <div id="stackWrap">
+    <canvas id="s1" width="120" height="80" style="opacity:1"></canvas>
+    <canvas id="s2" width="120" height="80" style="opacity:0.25"></canvas>
+  </div>
+  <script>
+    const draw = (id, color) => { const c = document.getElementById(id), g = c.getContext('2d'); g.fillStyle = color; g.fillRect(0, 0, c.width, c.height); };
+    draw('cin1', '#402060'); draw('cin2', '#204060'); draw('s1', '#11aa44'); draw('s2', '#aa4411');
+    const src = document.createElement('canvas'); src.width = 400; src.height = 226;
+    const sg = src.getContext('2d'); sg.fillStyle = '#08c'; sg.fillRect(0, 0, 400, 226);
+    const v = document.getElementById('v'); v.srcObject = src.captureStream(30); v.play().catch(() => {});
+  </script>`,
+  async ({ host, stream, tab, evaluate }) => {
+    await settle(200);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        v: obs.idOfNode.call(document.getElementById('v')),
+        cin1: obs.idOfNode.call(document.getElementById('cin1')),
+        cin2: obs.idOfNode.call(document.getElementById('cin2')),
+        s1: obs.idOfNode.call(document.getElementById('s1')),
+        s2: obs.idOfNode.call(document.getElementById('s2')),
+      };
+    })()`);
+    assert.ok(ids.v && ids.cin1 && ids.cin2 && ids.s1 && ids.s2);
+
+    // 1) Blurred pointer-events:none #cinematics ambient canvases (larger than #player!) must NOT enter regionBoxes,
+    //    while staying in opaqueBoxes so Mirror2's 1 Hz stills still render the ambient glow behind #player.
+    const boxes = await host.mirror.v2.regionBoxes(stream, tab);
+    const boxIds = boxes.map(b => b.id);
+    assert.equal(boxIds.includes(ids.v), true, 'playing <video> must remain in regionBoxes');
+    assert.equal(boxIds.includes(ids.cin1), false, 'blurred pointer-events:none #cinematics canvas must be excluded from regionBoxes');
+    assert.equal(boxIds.includes(ids.cin2), false, 'hidden #cinematics canvas must be excluded from regionBoxes');
+    const opaqueIds = (await host.mirror.v2.opaqueBoxes(stream.world, stream)).map(b => b.id);
+    assert.equal(opaqueIds.includes(ids.cin1), true, 'visible #cinematics canvas must stay in opaqueBoxes for lossless stills');
+
+    // 2) On non-blurred stacked pointer-events:none canvases, the higher-opacity canvas (s1=1 vs s2=0.25) must win
+    //    instead of blindly evicting s1 in favor of later DOM sibling s2.
+    assert.equal(boxIds.includes(ids.s1), true, 'higher-opacity stacked canvas s1 must stay in regionBoxes');
+    assert.equal(boxIds.includes(ids.s2), false, 'lower-opacity duplicate canvas s2 must be deduplicated');
+
+    // 3) Targeted regionBox measures the active <video> directly and reports missing when genuinely hidden.
+    const hit = await host.mirror.v2.regionBox(stream, tab, ids.v);
+    assert.equal(hit?.box?.id, ids.v, 'regionBox must return the live <video> geometry directly');
+    await evaluate(`document.getElementById('v').style.opacity = '0'; true`);
+    const gone = await host.mirror.v2.regionBox(stream, tab, ids.v);
+    assert.equal(gone?.box, undefined, 'regionBox must report missing when <video> becomes opacity:0');
+    assert.equal(gone?.missing, 'invisible');
+  },
+  { viewport: { width: 800, height: 600, device_scale_factor: 1 } },
+));
