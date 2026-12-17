@@ -1,6 +1,6 @@
 mod agent_config;
 mod assistant;
-pub use assistant::SessionAssistant;
+pub use assistant::{SessionAssistant, ASSISTANT_ID_PREFIX};
 mod agent_trigger_http_options;
 mod agent_triggers;
 mod internal_prompts;

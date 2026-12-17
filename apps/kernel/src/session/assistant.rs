@@ -12,10 +12,13 @@ pub struct SessionAssistant {
     pub default_since_ms: Option<u64>,
 }
 
+/// How every assistant id starts; its folder under the Chariox home is named by its id.
+pub const ASSISTANT_ID_PREFIX: &str = "assistant-";
+
 impl SessionAssistant {
     pub fn new(name: String) -> Self {
         Self {
-            assistant_id: format!("assistant-{:032x}", rand::random::<u128>()),
+            assistant_id: format!("{ASSISTANT_ID_PREFIX}{:032x}", rand::random::<u128>()),
             name,
             default_since_ms: None,
         }
