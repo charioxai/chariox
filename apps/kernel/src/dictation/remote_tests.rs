@@ -352,3 +352,408 @@ fn dictation_live_kernel_with_fake_speech_service() {
     assert!(bytes.starts_with(b"POST "));
     assert!(bytes.windows(4).any(|window| window == b"RIFF"));
 }
+
+fn store_voice_key(
+    vault: &UserCredentialVaultConfig,
+    owner: &str,
+    provider: crate::voice::VoiceProvider,
+    value: &str,
+) {
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), vault)
+        .unwrap()
+        .set_vault_secret(&crate::voice::vault_key(owner, provider).unwrap(), value)
+        .unwrap();
+}
+
+fn service_with_local(
+    name: &str,
+    url: String,
+    local_text: &str,
+    install_model: bool,
+) -> (
+    PathBuf,
+    Arc<DictationService>,
+    Arc<ScriptedEngine>,
+    UserCredentialVaultConfig,
+) {
+    let dir = scratch(name);
+    let spec = spec_for("unused".into(), MODEL_BYTES);
+    let engine = Arc::new(ScriptedEngine {
+        heard: Mutex::default(),
+        text: local_text.into(),
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+    std::fs::create_dir_all(&dir).unwrap();
+    if install_model {
+        std::fs::write(spec.path(&dir), MODEL_BYTES).unwrap();
+    }
+    let mut service = DictationService::with_parts(dir.clone(), spec, engine.clone());
+    Arc::get_mut(&mut service).unwrap().services = remote::SpeechServices::for_test(url);
+    let vault = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: format!("dictation-r1360-{name}"),
+        path: dir.join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    (dir, service, engine, vault)
+}
+
+fn fake_service_bounded(
+    status: u16,
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<Option<Vec<u8>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+    let task = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let size = String::from_utf8_lossy(&head)
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|value| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut bytes = vec![0; size];
+        stream.read_exact(&mut bytes).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        head.extend(bytes);
+        Some(head)
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn row1360_shared_voice_vault_key_powers_dictation_and_isolates_owners() {
+    let (url, request) = fake_service_bounded(200, r#"{"text":"hola from shared voice key"}"#);
+    let (dir, svc, vault) = service("r1360-shared-key", url);
+    choose(&svc, DictationProvider::Openai).await;
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+
+    let DictationResult::Status {
+        status: owner_status,
+    } = svc
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert_eq!(owner_status.key_state, DictationKeyState::Saved);
+    assert!(!serde_json::to_string(&owner_status)
+        .unwrap()
+        .contains("synthetic-shared-voice-key"));
+
+    let DictationResult::Status {
+        status: other_status,
+    } = svc
+        .handle_with_vault("other-user", DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert_eq!(other_status.key_state, DictationKeyState::Missing);
+
+    speech(&svc, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc, OWNER, &vault).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "hola from shared voice key"
+    ));
+    let bytes = request
+        .join()
+        .unwrap()
+        .expect("expected OpenAI transcription request");
+    let req_text = String::from_utf8_lossy(&bytes);
+    assert!(req_text.contains("Authorization: Bearer synthetic-shared-voice-key\r\n"));
+
+    // Dictation-specific key takes precedence over the shared Voice key when both exist.
+    let (url2, request2) = fake_service_bounded(200, r#"{"text":"dictation override"}"#);
+    let (dir2, svc2, vault2) = service("r1360-override-key", url2);
+    choose(&svc2, DictationProvider::Openai).await;
+    store_voice_key(
+        &vault2,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+    store(
+        &vault2,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-dictation-key",
+    );
+    speech(&svc2, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc2, OWNER, &vault2).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "dictation override"
+    ));
+    let bytes2 = request2
+        .join()
+        .unwrap()
+        .expect("expected override OpenAI transcription request");
+    assert!(String::from_utf8_lossy(&bytes2)
+        .contains("Authorization: Bearer synthetic-dictation-key\r\n"));
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let DictationResult::Status { status: locked } = svc
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert_eq!(locked.key_state, DictationKeyState::Locked);
+
+    crate::secret::lock_chariox_encrypted_vault(&vault2.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[tokio::test]
+async fn row1360_quality_first_auto_selects_openai_with_bilingual_en_es_and_respects_overrides() {
+    let (url, request) = fake_service_bounded(200, r#"{"text":"Hello y hola mundo"}"#);
+    let (dir, service, engine, vault) =
+        service_with_local("r1360-quality-first", url, "local fallback words", true);
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+    service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::SetLanguages {
+                languages: vec!["en".into(), "es".into()],
+                auto_detect: false,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+
+    // Without SetService, OWNER gets quality-first OpenAI; another user without a key stays Local.
+    let DictationResult::Status {
+        status: owner_status,
+    } = service
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert_eq!(owner_status.service, DictationProvider::Openai);
+    assert!(owner_status.configured);
+    assert_eq!(owner_status.key_state, DictationKeyState::Saved);
+
+    let DictationResult::Status {
+        status: other_status,
+    } = service
+        .handle_with_vault("other-user", DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert_eq!(other_status.service, DictationProvider::Local);
+
+    speech(&service, OWNER).await;
+    assert!(matches!(
+        transcribe(&service, OWNER, &vault).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "Hello y hola mundo"
+    ));
+    let bytes = request
+        .join()
+        .unwrap()
+        .expect("expected quality-first OpenAI request");
+    let req_text = String::from_utf8_lossy(&bytes);
+    assert!(req_text.contains("name=\"model\"\r\n\r\ngpt-transcribe\r\n"));
+    assert!(
+        !req_text.contains("name=\"language\""),
+        "bilingual EN+ES must omit OpenAI single-language override"
+    );
+    assert!(
+        engine.heard.lock().unwrap().is_empty(),
+        "local engine must not run when OpenAI succeeds"
+    );
+
+    // Explicit Local choice overrides quality-first OpenAI.
+    choose(&service, DictationProvider::Local).await;
+    let DictationResult::Status {
+        status: local_status,
+    } = service
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert_eq!(local_status.service, DictationProvider::Local);
+    speech(&service, OWNER).await;
+    assert!(matches!(
+        transcribe(&service, OWNER, &vault).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "local fallback words"
+    ));
+    assert_eq!(engine.heard.lock().unwrap().len(), 1);
+
+    // ClearService keeps dictation unconfigured even when a Voice OpenAI key exists.
+    service
+        .handle_with_vault(OWNER, DictationCommand::ClearService, Some(vault.clone()))
+        .await
+        .unwrap();
+    let DictationResult::Status { status: cleared } = service
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert!(!cleared.configured);
+    assert_eq!(cleared.service, DictationProvider::Local);
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn row1360_quality_first_falls_back_to_local_and_surfaces_typed_errors() {
+    // 1. Auto-selected OpenAI hitting quota with local model Ready falls back cleanly to local.
+    let (url, req1) = fake_service_bounded(
+        429,
+        r#"{"error":{"type":"insufficient_quota","message":"synthetic-secret"}}"#,
+    );
+    let (dir1, svc1, eng1, vault1) =
+        service_with_local("r1360-fb-quota", url, "[BLANK_AUDIO] hola local", true);
+    store_voice_key(
+        &vault1,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+    speech(&svc1, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc1, OWNER, &vault1).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "hola local"
+    ));
+    assert_eq!(eng1.heard.lock().unwrap().len(), 1);
+    assert!(
+        req1.join().unwrap().is_some(),
+        "quality-first must attempt OpenAI before falling back to local"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault1.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir1);
+
+    // 2. Auto-selected OpenAI hitting network 503 with local model Ready falls back cleanly.
+    let (url2, req2) = fake_service_bounded(503, "upstream down");
+    let (dir2, svc2, eng2, vault2) =
+        service_with_local("r1360-fb-net", url2, "offline fallback", true);
+    store_voice_key(
+        &vault2,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+    speech(&svc2, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc2, OWNER, &vault2).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "offline fallback"
+    ));
+    assert_eq!(eng2.heard.lock().unwrap().len(), 1);
+    assert!(
+        req2.join().unwrap().is_some(),
+        "quality-first must attempt OpenAI before offline fallback"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault2.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir2);
+
+    // 3. Auto-selected OpenAI hitting quota with NO local model surfaces dictation_quota (including /error/type).
+    let (url3, req3) = fake_service_bounded(
+        400,
+        r#"{"error":{"type":"insufficient_quota","code":null,"message":"synthetic-secret"}}"#,
+    );
+    let (dir3, svc3, _, vault3) = service_with_local("r1360-nolocal-quota", url3, "unused", false);
+    store_voice_key(
+        &vault3,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+    speech(&svc3, OWNER).await;
+    let err3 = transcribe(&svc3, OWNER, &vault3).await.unwrap_err();
+    assert!(
+        matches!(&err3, DaemonError::RelayTransport { code, .. } if code == "dictation_quota"),
+        "expected dictation_quota, got {err3:?}"
+    );
+    assert!(req3.join().unwrap().is_some());
+    crate::secret::lock_chariox_encrypted_vault(&vault3.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir3);
+
+    // 4. Explicitly selected OpenAI hitting quota surfaces dictation_quota even when local is Ready.
+    let (url4, req4) = fake_service_bounded(429, r#"{"error":{"code":"insufficient_quota"}}"#);
+    let (dir4, svc4, eng4, vault4) =
+        service_with_local("r1360-explicit-quota", url4, "must not fallback", true);
+    choose(&svc4, DictationProvider::Openai).await;
+    store_voice_key(
+        &vault4,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+    speech(&svc4, OWNER).await;
+    let err4 = transcribe(&svc4, OWNER, &vault4).await.unwrap_err();
+    assert!(
+        matches!(&err4, DaemonError::RelayTransport { code, .. } if code == "dictation_quota"),
+        "expected dictation_quota, got {err4:?}"
+    );
+    assert!(eng4.heard.lock().unwrap().is_empty());
+    assert!(req4.join().unwrap().is_some());
+    crate::secret::lock_chariox_encrypted_vault(&vault4.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir4);
+}

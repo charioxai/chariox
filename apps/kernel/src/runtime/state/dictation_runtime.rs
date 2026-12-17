@@ -9,10 +9,19 @@ impl KernelRuntimeState {
         owner: &str,
         command: DictationCommand,
     ) -> Result<DictationResult, DaemonError> {
-        let provider = self.owned.dictation.selected_service();
+        let initial_vault = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        let (provider, auto_selected) = self
+            .owned
+            .dictation
+            .resolved_service(owner, Some(&initial_vault));
         let remote = provider != crate::local::DictationProvider::Local;
         let _vault_unlock = if let DictationCommand::Transcribe { context, .. } = &command {
-            if remote {
+            if remote && !auto_selected {
                 if let Some(context) = context {
                     let session = self.owned.session_store.get_session(&context.session_id)?;
                     if !self.acts_for_room_owner(&session, owner) {
@@ -55,7 +64,7 @@ impl KernelRuntimeState {
             .credential_vault;
         self.owned
             .dictation
-            .handle_with_provider(owner, command, Some(config), provider)
+            .handle_with_resolution(owner, command, Some(config), provider, auto_selected)
             .await
     }
 }
@@ -215,5 +224,64 @@ mod tests {
                 },
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn row1360_dictation_request_auto_selects_openai_from_shared_voice_vault_key() {
+        let root = crate::test_support::TestWorktree::new("dictation-r1360-runtime");
+        let path = root.path().join("vault.json");
+        crate::secret::create_chariox_encrypted_vault_for_test(&path, "synthetic-passphrase")
+            .unwrap();
+        crate::secret::unlock_chariox_encrypted_vault(
+            &path.display().to_string(),
+            "synthetic-passphrase",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.path = path.display().to_string();
+        config.user_config.credential_vault.unlock_policy =
+            crate::config::CredentialVaultUnlockPolicy::KernelInit;
+        crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap()
+        .set_vault_secret(
+            &crate::voice::vault_key("alice", crate::voice::VoiceProvider::Openai).unwrap(),
+            "synthetic-openai-voice-key",
+        )
+        .unwrap();
+        let harness = crate::local::test_support::LocalRouterTestHarness::with_config(config);
+        let state = harness.runtime_state();
+        let command = DictationCommand::Status;
+        let request = LocalDaemonRequest::Dictation(DictationRequest {
+            command: command.clone(),
+        });
+        let caller = crate::runtime::command::KernelCommand::from_local_request(
+            "dictation-r1360-status",
+            None,
+            None,
+            &request,
+        );
+        let DictationResult::Status { status: alice } = harness
+            .block_on_test_task(state.dictation_request(&caller, "alice", command.clone()))
+            .unwrap()
+        else {
+            panic!("alice status")
+        };
+        assert_eq!(alice.service, DictationProvider::Openai);
+        assert!(alice.configured);
+        assert_eq!(alice.key_state, crate::local::DictationKeyState::Saved);
+        let DictationResult::Status { status: bob } = harness
+            .block_on_test_task(state.dictation_request(&caller, "bob", command))
+            .unwrap()
+        else {
+            panic!("bob status")
+        };
+        assert_eq!(bob.service, DictationProvider::Local);
+        let _ = crate::secret::lock_chariox_encrypted_vault(&path.display().to_string());
     }
 }

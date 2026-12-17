@@ -89,10 +89,9 @@ impl SpeechServices {
                 let mut bytes = Vec::new();
                 let _ = response.into_reader().take(65_536).read_to_end(&mut bytes);
                 let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-                let code = json
-                    .pointer("/detail/status")
-                    .or_else(|| json.pointer("/error/code"))
-                    .and_then(|code| code.as_str())
+                let code = ["/detail/status", "/error/code", "/error/type"]
+                    .into_iter()
+                    .find_map(|ptr| json.pointer(ptr).and_then(|value| value.as_str()))
                     .unwrap_or("");
                 return Err(
                     if status == 429
