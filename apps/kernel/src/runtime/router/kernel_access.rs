@@ -33,8 +33,6 @@ impl CommandRouter {
                     | LocalDaemonRequest::KernelBrowser(_)
                     | LocalDaemonRequest::RespondToHandoff(_)
                     | LocalDaemonRequest::Notes(_)
-                    | LocalDaemonRequest::Dictation(_)
-                    | LocalDaemonRequest::Voice(_)
                     | LocalDaemonRequest::CaptureVisibleRegion(_)
                     | LocalDaemonRequest::ClientAppView(_)
                     | LocalDaemonRequest::OpenUserAppView(_)
@@ -49,6 +47,12 @@ impl CommandRouter {
             ) || matches!(
                 request,
                 LocalDaemonRequest::InspectAppView(req) if req.session_id.is_empty()
+            ) || matches!(
+                request,
+                LocalDaemonRequest::Dictation(dictation) if !dictation.open_to_agents()
+            ) || matches!(
+                request,
+                LocalDaemonRequest::Voice(voice) if !voice.open_to_agents()
             ) || matches!(
                 request,
                 LocalDaemonRequest::Call(call) if !call.open_to_agents()

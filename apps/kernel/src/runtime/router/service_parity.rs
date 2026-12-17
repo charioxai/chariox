@@ -22,16 +22,17 @@ use crate::runtime::state::service_parity_tools::{
     CardsArgs, FilesCommand, MachinesCommand, NotificationsCommand, ProcessArgs, SubscriptionArgs,
     TrashSelection, FILES, MACHINES, NOTIFICATIONS,
 };
+use crate::runtime::state::voice_slices_tools::{SLICES, VOICE};
 use crate::transport::runtime_tools::RuntimeToolResult;
 
-fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
+pub(super) fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
     DaemonError::LocalTransport {
         operation: tool,
         message: format!("invalid arguments: {detail}"),
     }
 }
 
-fn require_non_empty(
+pub(super) fn require_non_empty(
     tool: &'static str,
     field: &str,
     value: Option<String>,
@@ -122,6 +123,14 @@ impl CommandRouter {
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
             MACHINES => self
                 .parity_machines_manage(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
+            VOICE => self
+                .voice_command(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
+            SLICES => self
+                .slices_command(&reach, arguments)
                 .await
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
             _ => Err(bad_args(canonical_tool, "unknown service command")),

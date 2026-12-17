@@ -190,6 +190,29 @@ async fn service_commands_add_no_tool_to_any_provider_catalog() {
     }
 }
 
+/// Rows 1142–1143: Voice/Dictation settings and Slices are the `voice` and `slices` room commands,
+/// so no provider's catalog lists a tool for them.
+#[tokio::test]
+async fn voice_and_slices_commands_add_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| {
+                ["chariox.voice.settings", "chariox.slices"]
+                    .iter()
+                    .any(|tool| name == tool || *name == tool.replace('.', "_"))
+            })
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+}
+
 /// Budget for what a Claude agent's context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]

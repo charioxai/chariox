@@ -16,6 +16,8 @@ pub(crate) fn service_family(first: &str) -> Option<&'static str> {
         "files" => FILES,
         "notifications" => NOTIFICATIONS,
         "machines" => MACHINES,
+        "voice" => super::voice_slices_tools::VOICE,
+        "slices" => super::voice_slices_tools::SLICES,
         _ => return None,
     })
 }

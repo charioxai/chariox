@@ -1,0 +1,154 @@
+//! The `voice` (Row 1142) and `slices` (Row 1143) room commands, run by the service command
+//! executor. Each executes the same `LocalDaemonRequest` the person's UI uses, on this kernel or
+//! another kernel of the owner (`dispatch_owner_parity_request`).
+use super::service_parity::{bad_args, require_non_empty};
+use super::*;
+use crate::error::DaemonError;
+use crate::local::{
+    DictationCommand, DictationProvider, DictationRequest, ListSlicesRequest, LocalDaemonRequest,
+    SliceRefRequest, VoiceCommand, VoiceRequest,
+};
+use crate::runtime::state::reach::ReachCaller;
+use crate::runtime::state::voice_slices_tools::{
+    SliceRef, SlicesCommandArgs, VoiceCommandArgs, VoiceTarget, SLICES, VOICE,
+};
+use crate::voice::VoiceProvider;
+
+fn to_voice_provider(service: DictationProvider) -> VoiceProvider {
+    match service {
+        DictationProvider::Local => VoiceProvider::Local,
+        DictationProvider::Openai => VoiceProvider::Openai,
+        DictationProvider::Elevenlabs => VoiceProvider::Elevenlabs,
+    }
+}
+
+impl CommandRouter {
+    pub(super) async fn voice_command(
+        &self,
+        reach: &ReachCaller,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let args: VoiceCommandArgs =
+            serde_json::from_value(arguments).map_err(|e| bad_args(VOICE, e))?;
+        // Each action names the Dictation and the Voice request it sends; `None` skips that side.
+        let (target, machine, dictation, voice) = match args {
+            VoiceCommandArgs::Get { target, machine } => (
+                target,
+                machine,
+                Some(DictationCommand::Status),
+                Some(VoiceCommand::Status),
+            ),
+            VoiceCommandArgs::SetService {
+                service,
+                target,
+                machine,
+            } => (
+                target,
+                machine,
+                Some(DictationCommand::SetService { service }),
+                Some(VoiceCommand::SetService {
+                    service: to_voice_provider(service),
+                }),
+            ),
+            VoiceCommandArgs::ClearService { target, machine } => (
+                target,
+                machine,
+                Some(DictationCommand::ClearService),
+                Some(VoiceCommand::ClearService),
+            ),
+            VoiceCommandArgs::SetLanguage {
+                language,
+                target,
+                machine,
+            } => (
+                target,
+                machine,
+                Some(DictationCommand::SetLanguage {
+                    language: language.clone(),
+                }),
+                Some(VoiceCommand::SetLanguage { language }),
+            ),
+            VoiceCommandArgs::SetVoice { voice, machine } => (
+                VoiceTarget::Voice,
+                machine,
+                None,
+                Some(VoiceCommand::SetVoice { voice }),
+            ),
+            VoiceCommandArgs::DownloadModel { target, machine } => (
+                target,
+                machine,
+                Some(DictationCommand::DownloadModel),
+                Some(VoiceCommand::DownloadModel),
+            ),
+        };
+        let mut out = serde_json::Map::new();
+        if let Some(command) =
+            dictation.filter(|_| matches!(target, VoiceTarget::Dictation | VoiceTarget::Both))
+        {
+            let reply = self
+                .dispatch_owner_parity_request(
+                    reach,
+                    VOICE,
+                    machine.as_deref(),
+                    LocalDaemonRequest::Dictation(DictationRequest { command }),
+                )
+                .await?;
+            out.insert("dictation".into(), reply);
+        }
+        if let Some(command) =
+            voice.filter(|_| matches!(target, VoiceTarget::Voice | VoiceTarget::Both))
+        {
+            let reply = self
+                .dispatch_owner_parity_request(
+                    reach,
+                    VOICE,
+                    machine.as_deref(),
+                    LocalDaemonRequest::Voice(VoiceRequest { command }),
+                )
+                .await?;
+            out.insert("voice".into(), reply);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    pub(super) async fn slices_command(
+        &self,
+        reach: &ReachCaller,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let args: SlicesCommandArgs =
+            serde_json::from_value(arguments).map_err(|e| bad_args(SLICES, e))?;
+        let slice = |slice: SliceRef| -> Result<(SliceRefRequest, Option<String>), DaemonError> {
+            Ok((
+                SliceRefRequest {
+                    slice_ref: require_non_empty(SLICES, "slice_ref", Some(slice.slice_ref))?,
+                    interactive: false,
+                },
+                slice.machine,
+            ))
+        };
+        let (request, machine) = match args {
+            SlicesCommandArgs::List { machine } => {
+                (LocalDaemonRequest::ListSlices(ListSlicesRequest), machine)
+            }
+            SlicesCommandArgs::Inspect(target) => {
+                let (target, machine) = slice(target)?;
+                (LocalDaemonRequest::GetSlice(target), machine)
+            }
+            SlicesCommandArgs::Start(target) => {
+                let (target, machine) = slice(target)?;
+                (LocalDaemonRequest::StartSlice(target), machine)
+            }
+            SlicesCommandArgs::Stop(target) => {
+                let (target, machine) = slice(target)?;
+                (LocalDaemonRequest::StopSlice(target), machine)
+            }
+            SlicesCommandArgs::Delete(target) => {
+                let (target, machine) = slice(target)?;
+                (LocalDaemonRequest::DeleteSlice(target), machine)
+            }
+        };
+        self.dispatch_owner_parity_request(reach, SLICES, machine.as_deref(), request)
+            .await
+    }
+}

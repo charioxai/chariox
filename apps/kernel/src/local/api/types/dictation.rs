@@ -55,6 +55,21 @@ pub struct DictationRequest {
     pub command: DictationCommand,
 }
 
+impl DictationRequest {
+    /// Non-secret dictation settings commands an agent may execute through the owner's tool seam.
+    /// Audio capture, transcription, and Vault secret operations stay with the person.
+    pub fn open_to_agents(&self) -> bool {
+        matches!(
+            self.command,
+            DictationCommand::Status
+                | DictationCommand::DownloadModel
+                | DictationCommand::SetService { .. }
+                | DictationCommand::ClearService
+                | DictationCommand::SetLanguage { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DictationModelState {
