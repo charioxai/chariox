@@ -2,6 +2,7 @@
 //! Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
 use super::camera::{CameraBackend, CaptureOutput};
+use super::camera_colour::SensorColourProfile;
 use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
@@ -19,11 +20,13 @@ const TIMED_OUT: &str = "Camera operation timed out.";
 /// gave their first picture in 0.4-0.5 s (imx376 and imx371, 12-17, the first captures after a PipeWire restart),
 /// so this is twenty times the measured time; the tool is stopped with an interrupt first (`STOP_GRACE`).
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Sensors that are not offered. On the OnePlus 6 the rear imx519 never delivers a frame through libcamera
-/// 0.4.0's PipeWire node (rc 124 after 20 s, in the plain and the product pipeline), and stopping it with requests
-/// still queued aborts PipeWire (`pipeline_handler.cpp:375 queuedRequests_.empty()`), which takes the phone's call
-/// audio with it. Nothing may start it until its stall is understood.
-const STALL_PRONE_SENSORS: [&str; 1] = ["imx519"];
+/// Known stall-prone `(node.nick, api.libcamera.path)` pairs excluded from discovery. On the OnePlus 6 (`sdm845`),
+/// the rear `imx519` at `/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a` never delivers a frame through libcamera
+/// 0.4.0's PipeWire node and stopping it with requests still queued aborts PipeWire (`pipeline_handler.cpp:375`),
+/// taking the phone's call audio with it. Scoping to both `device.api == "libcamera"` and the OnePlus 6 device-tree
+/// path keeps working IMX519 cameras on other Linux hardware (e.g. Raspberry Pi) available.
+const STALL_PRONE_LIBCAMERA_SENSORS: [(&str, &str); 1] =
+    [("imx519", "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a")];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Pictures a `libcamerasrc` stream has to pass before ending (`identity eos-after` stops on the Nth buffer,
@@ -51,6 +54,7 @@ const FLASH_LED_CANDIDATES: [&str; 2] = [
 #[derive(Debug, Clone)]
 pub(crate) struct LinuxCameraNode {
     pub(crate) device: CameraDevice,
+    nick: String,
     pipewire_serial: Option<u64>,
     v4l2_device: Option<PathBuf>,
     /// libcamera's own name of the camera (its device-tree path), for GStreamer's `libcamerasrc`.
@@ -228,14 +232,21 @@ impl LinuxCameraBackend {
         }
     }
 
-    /// After a failed capture the node serials may be old (PipeWire restarted): read the list again next time, and
-    /// keep the old one only as the answer for a `pw-dump` that fails.
+    /// After a failed capture the node serials may be old (PipeWire restarted): mark the cached list past
+    /// `NODE_LIST_TTL` so the next request re-runs `pw-dump`, without moving an older timestamp forward (so
+    /// `NODE_LIST_FALLBACK` still expires on schedule). If monotonic uptime is shorter than `NODE_LIST_TTL`, drop
+    /// the cached list outright.
     pub(crate) fn expire_node_list(&self) {
         if let Ok(mut last) = self.last_pipewire_nodes.lock() {
-            if let Some((at, _)) = last.as_mut() {
-                *at = Instant::now()
-                    .checked_sub(NODE_LIST_TTL)
-                    .unwrap_or_else(Instant::now);
+            match Instant::now().checked_sub(NODE_LIST_TTL) {
+                Some(expired) => {
+                    if let Some((at, _)) = last.as_mut() {
+                        if *at > expired {
+                            *at = expired;
+                        }
+                    }
+                }
+                None => *last = None,
             }
         }
     }
@@ -248,8 +259,8 @@ impl LinuxCameraBackend {
         })
     }
 
-    /// A viewfinder picture from the session's `libcamerasrc` pipeline, which is started when none runs for this
-    /// camera, size and zoom.
+    /// A viewfinder picture from the session's `libcamerasrc` pipeline, streaming JPEGs over stdout (`fdsink fd=1`)
+    /// with zero disk I/O. Started when none runs for this camera, size, and zoom.
     fn stream_preview(
         &self,
         node: &LinuxCameraNode,
@@ -257,35 +268,44 @@ impl LinuxCameraBackend {
         resolution: CameraResolution,
         zoom_tenths: u16,
     ) -> Result<CaptureOutput, DaemonError> {
+        let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
         let key = format!(
             "{libcamera_name}|{}x{}|{zoom_tenths}",
             resolution.width, resolution.height
         );
-        let build_cmd = |dir: &Path| {
+        let build_cmd = || {
             let mut args = vec![
                 "libcamerasrc".to_owned(),
                 format!("camera-name={libcamera_name}"),
+            ];
+            args.extend(colour.source_properties().iter().cloned());
+            args.extend([
                 "!".into(),
                 "identity".into(),
                 format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
-            ];
+                "!".into(),
+                "queue".into(),
+                "max-size-buffers=2".into(),
+                "leaky=downstream".into(),
+            ]);
             args.extend(build_transform_args(
                 node.device.rotation_degrees,
                 resolution,
                 zoom_tenths,
+                &colour,
             ));
             args.extend([
                 "!".into(),
                 "jpegenc".into(),
-                "quality=80".into(),
+                "quality=72".into(),
                 "!".into(),
-                "multifilesink".into(),
-                format!("location={}/f%06d.jpg", dir.display()),
-                "max-files=4".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+                "sync=false".into(),
             ]);
             let mut cmd = self.command("gst-launch-1.0");
+            colour.apply_to_command(&mut cmd);
             cmd.arg("-q").arg("-e").args(&args);
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
             cmd
         };
         match self
@@ -358,11 +378,13 @@ impl LinuxCameraBackend {
         output_path: &Path,
         timeout: Duration,
     ) -> Result<Vec<u8>, DaemonError> {
-        let mut args = build_source_args(node, 4, self.libcamerasrc_installed())?;
+        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let mut args = build_source_args(node, 4, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
             resolution,
             zoom_tenths,
+            &colour,
         ));
         args.extend([
             "!".into(),
@@ -374,6 +396,7 @@ impl LinuxCameraBackend {
             "max-files=1".into(),
         ]);
         let mut cmd = self.command("gst-launch-1.0");
+        colour.apply_to_command(&mut cmd);
         // -e: an interrupt ends the stream with EOS, so a stopped capture closes its camera stream cleanly.
         cmd.arg("-q").arg("-e").args(&args);
         let out = match run_command_bounded(cmd, timeout) {
@@ -406,12 +429,14 @@ impl LinuxCameraBackend {
         duration_seconds: u8,
         output_path: &Path,
     ) -> Result<Vec<u8>, DaemonError> {
+        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
         let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
-        let mut args = build_source_args(node, frames, self.libcamerasrc_installed())?;
+        let mut args = build_source_args(node, frames, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
             resolution,
             zoom_tenths,
+            &colour,
         ));
         args.extend([
             "!".into(),
@@ -425,6 +450,7 @@ impl LinuxCameraBackend {
             format!("location={}", output_path.display()),
         ]);
         let mut cmd = self.command("gst-launch-1.0");
+        colour.apply_to_command(&mut cmd);
         cmd.arg("-q").arg("-e").args(&args);
         let timeout = self
             .capture_timeout
@@ -649,12 +675,14 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             .and_then(Value::as_str)
             .or_else(|| props.get("device.product.name").and_then(Value::as_str))
             .unwrap_or("camera");
-        if STALL_PRONE_SENSORS.contains(&nick) {
+        let libcamera_path = props.get("api.libcamera.path").and_then(Value::as_str);
+        if api == "libcamera"
+            && libcamera_path
+                .is_some_and(|path| STALL_PRONE_LIBCAMERA_SENSORS.contains(&(nick, path)))
+        {
             continue;
         }
-        let id = props
-            .get("api.libcamera.path")
-            .and_then(Value::as_str)
+        let id = libcamera_path
             .or_else(|| props.get("node.name").and_then(Value::as_str))
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("pw-camera-{serial}"));
@@ -692,6 +720,7 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
                 max_zoom_tenths: if facing == CameraFacing::Back { 40 } else { 20 },
                 rotation_degrees: rotation,
             },
+            nick: nick.to_owned(),
             pipewire_serial: Some(serial),
             v4l2_device: None,
             libcamera_name: props
@@ -732,10 +761,15 @@ fn discover_v4l2_nodes(has_flash: bool) -> Vec<LinuxCameraNode> {
         if !dev.exists() {
             continue;
         }
+        let display_name = if label.is_empty() {
+            name.clone()
+        } else {
+            label
+        };
         nodes.push(LinuxCameraNode {
             device: CameraDevice {
                 id: format!("v4l2:{name}"),
-                name: if label.is_empty() { name } else { label },
+                name: display_name.clone(),
                 facing: CameraFacing::External,
                 resolutions: standard_resolutions(),
                 has_flash,
@@ -743,6 +777,7 @@ fn discover_v4l2_nodes(has_flash: bool) -> Vec<LinuxCameraNode> {
                 max_zoom_tenths: 30,
                 rotation_degrees: 0,
             },
+            nick: display_name,
             pipewire_serial: None,
             v4l2_device: Some(dev),
             libcamera_name: None,
@@ -772,17 +807,19 @@ fn build_source_args(
     node: &LinuxCameraNode,
     num_buffers: u32,
     libcamerasrc: bool,
+    colour: &SensorColourProfile,
 ) -> Result<Vec<String>, DaemonError> {
     if let (true, Some(name)) = (libcamerasrc, &node.libcamera_name) {
         // `libcamerasrc` has no `num-buffers`; `identity eos-after` ends the stream. The first pictures after a
         // start are black until auto exposure has settled (OnePlus 6: 4 were black, 8 matched 40; 12 keeps margin).
-        return Ok(vec![
-            "libcamerasrc".into(),
-            format!("camera-name={name}"),
+        let mut args = vec!["libcamerasrc".into(), format!("camera-name={name}")];
+        args.extend(colour.source_properties().iter().cloned());
+        args.extend([
             "!".into(),
             "identity".into(),
             format!("eos-after={}", num_buffers.max(LIBCAMERA_SETTLE_FRAMES)),
         ]);
+        return Ok(args);
     }
     if let Some(serial) = node.pipewire_serial {
         return Ok(vec![
@@ -850,6 +887,7 @@ fn build_transform_args(
     rotation_degrees: u16,
     output_resolution: CameraResolution,
     zoom_tenths: u16,
+    colour: &SensorColourProfile,
 ) -> Vec<String> {
     // Crop and scale in the sensor's native orientation first, then rotate the small output frame:
     // rotating a 4096x2160 frame before scaling adds ~600 ms per capture on the OnePlus 6.
@@ -862,45 +900,52 @@ fn build_transform_args(
     let mut args = vec![
         "!".into(),
         "videoconvert".into(),
+        "n-threads=4".into(),
         "!".into(),
         "aspectratiocrop".into(),
         format!("aspect-ratio={aspect_w}/{aspect_h}"),
+        "!".into(),
+        "videoscale".into(),
+        "method=3".into(),
+        "n-threads=4".into(),
+        "!".into(),
+        format!(
+            "video/x-raw,width={},height={}",
+            scale_res.width, scale_res.height
+        ),
     ];
     if zoom_tenths > 10 {
         let zoom = f64::from(zoom_tenths) / 10.0;
         let crop_x = ((f64::from(scale_res.width) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
         let crop_y = ((f64::from(scale_res.height) * (1.0 - 1.0 / zoom)) / 2.0) as u32;
+        // The Bayer checker pattern is already removed by the Lanczos downscale above, so the small digital-zoom
+        // upscale uses fast bilinear (`method=1`) instead of paying for a second 8-tap Lanczos pass.
         args.extend([
-            "!".into(),
-            "videoscale".into(),
-            "method=3".into(),
-            "!".into(),
-            format!(
-                "video/x-raw,width={},height={}",
-                scale_res.width, scale_res.height
-            ),
             "!".into(),
             "videocrop".into(),
             format!("left={crop_x}"),
             format!("right={crop_x}"),
             format!("top={crop_y}"),
             format!("bottom={crop_y}"),
+            "!".into(),
+            "videoscale".into(),
+            "method=1".into(),
+            "n-threads=4".into(),
+            "!".into(),
+            format!(
+                "video/x-raw,width={},height={}",
+                scale_res.width, scale_res.height
+            ),
         ]);
     }
-    args.extend([
-        "!".into(),
-        "videoscale".into(),
-        "method=3".into(),
-        "!".into(),
-        format!(
-            "video/x-raw,width={},height={}",
-            scale_res.width, scale_res.height
-        ),
-    ]);
+    args.extend(colour.transform_elements());
+    // `api.libcamera.rotation` (V4L2_CID_CAMERA_SENSOR_ROTATION) is the counter-clockwise
+    // correction in degrees needed to bring captured images upright: 90° CCW -> counterclockwise,
+    // 270° CCW (= 90° CW) -> clockwise.
     if let Some(method) = match rotation_degrees % 360 {
-        90 => Some("clockwise"),
+        90 => Some("counterclockwise"),
         180 => Some("rotate-180"),
-        270 => Some("counterclockwise"),
+        270 => Some("clockwise"),
         _ => None,
     } {
         args.extend(["!".into(), "videoflip".into(), format!("method={method}")]);
@@ -1002,6 +1047,9 @@ pub(crate) fn stop_gracefully(child: &mut std::process::Child) {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(25));
+                }
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
                 }
             }
         }

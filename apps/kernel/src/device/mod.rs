@@ -22,7 +22,9 @@ mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
 pub(crate) mod camera;
+mod camera_colour;
 mod camera_linux;
+mod camera_media;
 mod camera_mock;
 #[cfg(test)]
 mod camera_tests;
@@ -235,10 +237,33 @@ impl DeviceServices {
     #[cfg(test)]
     pub(crate) fn with_mock_camera(environment: DeviceEnvironment, save_dir: PathBuf) -> Self {
         let lock = lock::LockController::new(environment.lock_state_path.clone());
-        let camera = std::sync::Arc::new(camera::CameraController::with_mock_backend(
-            &environment.settings_dir,
-            save_dir,
-        ));
+        let camera = std::sync::Arc::new(
+            camera::CameraController::with_mock_backend(&environment.settings_dir, save_dir)
+                .with_tool_path(environment.tool_path.clone()),
+        );
+        Self {
+            bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            contacts_undo: contacts::ImportUndoStore::new(),
+            lock,
+            camera,
+            environment,
+            panels: Panels::new(),
+            radio_lock: tokio::sync::Mutex::new(()),
+            notification_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_camera_idle_timeout(
+        environment: DeviceEnvironment,
+        save_dir: PathBuf,
+        idle_timeout: Duration,
+    ) -> Self {
+        let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let camera = std::sync::Arc::new(
+            camera::CameraController::with_mock_backend(&environment.settings_dir, save_dir)
+                .with_viewfinder_idle_timeout(idle_timeout),
+        );
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
@@ -265,6 +290,34 @@ impl DeviceServices {
         actor: &str,
     ) -> Result<crate::local::CameraResult, DaemonError> {
         let result = self.camera.run(command, actor, &self.panels).await;
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn(
+                "Device camera request refused",
+                serde_json::json!({"code": code}),
+            );
+        }
+        result
+    }
+
+    pub(crate) async fn preview_camera_frame_only(
+        &self,
+    ) -> Result<crate::local::CameraPreviewFrame, DaemonError> {
+        let result = self.camera.preview_frame_only().await;
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn(
+                "Device camera request refused",
+                serde_json::json!({"code": code}),
+            );
+        }
+        result
+    }
+
+    pub(crate) async fn read_camera_media_preview(
+        &self,
+        path: &str,
+        max_dimension: Option<u32>,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        let result = self.camera.read_media_preview(path, max_dimension).await;
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn(
                 "Device camera request refused",
@@ -379,8 +432,9 @@ impl DeviceServices {
     pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
         let environment = self.environment.clone();
         let lock = self.lock.clone();
+        let camera = self.camera.clone();
         self.panels.follow(followed, move |tell| async move {
-            follow_source(&environment, &lock, followed, &tell).await
+            follow_source(&environment, &lock, &camera, followed, &tell).await
         })
     }
 
@@ -628,6 +682,7 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 async fn follow_source(
     environment: &DeviceEnvironment,
     lock: &lock::LockController,
+    camera: &std::sync::Arc<camera::CameraController>,
     followed: Followed,
     tell: &Tell,
 ) {
@@ -665,7 +720,12 @@ async fn follow_source(
         Followed::Area(DeviceArea::Lock) => {
             lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
         }
-        Followed::Area(DeviceArea::Camera) => {}
+        Followed::Area(DeviceArea::Camera) => {
+            let mut rx = camera.subscribe();
+            while rx.changed().await.is_ok() {
+                tell.changed();
+            }
+        }
     }
 }
 

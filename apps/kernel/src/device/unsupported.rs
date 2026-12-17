@@ -119,6 +119,26 @@ impl DeviceServices {
         })
     }
 
+    pub(crate) async fn preview_camera_frame_only(
+        &self,
+    ) -> Result<crate::local::CameraPreviewFrame, DaemonError> {
+        Err(DaemonError::MachineRequest {
+            code: "device_unsupported".to_owned(),
+            message: NEEDS_LINUX.to_owned(),
+        })
+    }
+
+    pub(crate) async fn read_camera_media_preview(
+        &self,
+        _path: &str,
+        _max_dimension: Option<u32>,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        Err(DaemonError::MachineRequest {
+            code: "device_unsupported".to_owned(),
+            message: NEEDS_LINUX.to_owned(),
+        })
+    }
+
     pub(crate) async fn wait_camera_change(
         &self,
         since_revision: u64,

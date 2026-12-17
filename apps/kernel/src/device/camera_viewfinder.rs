@@ -1,30 +1,48 @@
-//! One capture pipeline per viewing session. Every start of a `libcamerasrc` stream makes auto exposure begin from
-//! dark (the first pictures are black), so a viewfinder that started a pipeline for each picture showed a slide show
-//! of 2-3 s pictures. The pipeline runs while pictures are asked for and writes its pictures to a folder; each
-//! request is answered with the newest finished one. It stops when nobody asked for `idle`, when the person stops
-//! the viewfinder, before a photo or a video takes the camera, or when the kernel shuts down or crashes.
+//! One capture pipeline per viewing session, streaming JPEGs in memory over stdout (`fdsink fd=1`).
+//! Every start of a `libcamerasrc` stream makes auto exposure begin from dark (the first pictures are black), so a
+//! viewfinder that started a pipeline for each picture showed a slide show of 2-3 s pictures. Keeping one pipeline
+//! running and parsing its stdout JPEG stream into a 1-slot latest-frame `Condvar` buffer eliminates disk I/O, temp
+//! folders, and 50 ms polling sleeps while preserving serialized teardown, idle reaping, mid-stream stall detection,
+//! and Linux `PR_SET_PDEATHSIG(SIGINT)` orphan protection.
 use super::camera_linux::{stop_gracefully, LIBCAMERA_SETTLE_FRAMES};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Upper bound on a single viewfinder JPEG frame (2 MiB) so malformed stdout cannot grow memory unboundedly.
+const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct FrameSlot {
+    /// Total JPEGs parsed since stream start; frames 1..=LIBCAMERA_SETTLE_FRAMES are skipped.
+    total_frames: u64,
+    /// Monotonic sequence number of the latest settled JPEG (`>= 1` once settled).
+    settled_seq: u64,
+    /// Latest settled JPEG bytes.
+    bytes: Option<Arc<Vec<u8>>>,
+    /// True once stdout reaches EOF or the session shuts down.
+    closed: bool,
+}
+
+type SharedFrameBuffer = Arc<(Mutex<FrameSlot>, Condvar)>;
 
 struct Session {
     id: u64,
     key: String,
-    dir: PathBuf,
+    frames: SharedFrameBuffer,
     last_asked: Arc<Mutex<Instant>>,
     exited: Arc<AtomicBool>,
-    last_picture_number: Option<u64>,
+    last_delivered_seq: u64,
     stop_tx: mpsc::SyncSender<()>,
     owner: Option<JoinHandle<()>>,
 }
 
 impl Session {
-    /// Signal the session owner thread to stop the pipeline (interrupt first, kill after grace), remove its
-    /// pictures, and wait until teardown completes so the sensor is free before any caller proceeds.
+    /// Signal the session owner thread to stop the pipeline (interrupt first, kill after grace) and wait until
+    /// teardown completes so the sensor is free before any caller proceeds.
     fn shut_down(mut self) {
         let _ = self.stop_tx.try_send(());
         if let Some(owner) = self.owner.take() {
@@ -56,15 +74,15 @@ impl ViewfinderStream {
         }
     }
 
-    /// The newest settled picture newer than the last one delivered by this session, starting a session
-    /// (`build_command` receives the folder to write `f000000.jpg`, `f000001.jpg`, ... into) when none runs for `key`.
+    /// The newest settled JPEG frame newer than the last one delivered by this session, starting a session
+    /// (`build_command` returns the `gst-launch-1.0` command writing JPEGs to stdout) when none runs for `key`.
     pub(crate) fn latest_picture(
         &self,
         key: &str,
-        build_command: impl FnOnce(&Path) -> Command,
+        build_command: impl FnOnce() -> Command,
         timeout: Duration,
     ) -> Result<Vec<u8>, StreamFailure> {
-        let (session_id, dir, last_asked, exited, prev_picture) = {
+        let (session_id, frames, last_asked, prev_seq) = {
             let mut slot = self
                 .slot
                 .lock()
@@ -77,44 +95,32 @@ impl ViewfinderStream {
                     old.shut_down();
                 }
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let dir = std::env::temp_dir().join(format!(
-                    "chariox-camera-view-{}-{id}-{}",
-                    std::process::id(),
-                    crate::session::unix_epoch_ms()
-                ));
-                std::fs::create_dir_all(&dir)
-                    .map_err(|error| StreamFailure::Failed(error.to_string()))?;
-                let mut cmd = build_command(&dir);
+                let mut cmd = build_command();
+                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
                 configure_pdeathsig(&mut cmd);
+                let frames: SharedFrameBuffer =
+                    Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
                 let last_asked = Arc::new(Mutex::new(Instant::now()));
                 let exited = Arc::new(AtomicBool::new(false));
                 let (stop_tx, stop_rx) = mpsc::sync_channel(1);
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-                let owner = match spawn_session_owner(
+                let owner = spawn_session_owner(
                     cmd,
-                    dir.clone(),
+                    Arc::clone(&frames),
                     Arc::clone(&last_asked),
                     Arc::clone(&exited),
                     self.idle,
                     stop_rx,
                     ready_tx,
-                ) {
-                    Ok(owner) => owner,
-                    Err(failure) => {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        return Err(failure);
-                    }
-                };
+                )?;
                 match ready_rx.recv() {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         let _ = owner.join();
-                        let _ = std::fs::remove_dir_all(&dir);
                         return Err(StreamFailure::Failed(error.to_string()));
                     }
                     Err(_) => {
                         let _ = owner.join();
-                        let _ = std::fs::remove_dir_all(&dir);
                         return Err(StreamFailure::Failed(
                             "viewfinder owner thread exited before spawn".into(),
                         ));
@@ -123,10 +129,10 @@ impl ViewfinderStream {
                 *slot = Some(Session {
                     id,
                     key: key.to_owned(),
-                    dir,
+                    frames,
                     last_asked,
                     exited,
-                    last_picture_number: None,
+                    last_delivered_seq: 0,
                     stop_tx,
                     owner: Some(owner),
                 });
@@ -135,36 +141,51 @@ impl ViewfinderStream {
             touch_asked(&session.last_asked);
             (
                 session.id,
-                session.dir.clone(),
+                Arc::clone(&session.frames),
                 Arc::clone(&session.last_asked),
-                Arc::clone(&session.exited),
-                session.last_picture_number,
+                session.last_delivered_seq,
             )
         };
+
         let deadline = Instant::now() + timeout;
+        let (lock, condvar) = &*frames;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| StreamFailure::Failed("viewfinder frame lock poisoned".into()))?;
         loop {
             touch_asked(&last_asked);
-            if let Some((number, bytes)) = newest_settled_picture(&dir) {
-                if prev_picture.is_none_or(|prev| number > prev) {
+            if guard.settled_seq > prev_seq {
+                if let Some(bytes) = guard.bytes.as_ref().map(Arc::clone) {
+                    let seq = guard.settled_seq;
+                    drop(guard);
                     if let Ok(mut slot) = self.slot.lock() {
                         if let Some(session) = slot.as_mut().filter(|s| s.id == session_id) {
-                            session.last_picture_number = Some(number);
+                            session.last_delivered_seq = seq;
                         }
                     }
-                    return Ok(bytes);
+                    return Ok(bytes.as_ref().clone());
                 }
             }
-            if exited.load(Ordering::Acquire) {
+            if guard.closed {
+                drop(guard);
                 self.stop_session(session_id);
                 return Err(StreamFailure::Failed(
                     "the capture pipeline ended without a picture".into(),
                 ));
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                drop(guard);
                 self.stop_session(session_id);
                 return Err(StreamFailure::Stalled);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            // Wake periodically (up to 250 ms) to refresh `last_asked` so a long startup/stall wait is never
+            // preempted by the 5 s idle reaper before `deadline`.
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            let (next_guard, _) = condvar
+                .wait_timeout(guard, wait)
+                .map_err(|_| StreamFailure::Failed("viewfinder frame lock poisoned".into()))?;
+            guard = next_guard;
         }
     }
 
@@ -206,6 +227,14 @@ fn touch_asked(last_asked: &Mutex<Instant>) {
     }
 }
 
+fn mark_frames_closed(frames: &SharedFrameBuffer) {
+    let (lock, condvar) = &**frames;
+    if let Ok(mut guard) = lock.lock() {
+        guard.closed = true;
+    }
+    condvar.notify_all();
+}
+
 /// Bind `PR_SET_PDEATHSIG(SIGINT)` on Linux so a kernel crash (`SIGKILL`/OOM/panic) or unexpected exec ends the
 /// persistent `gst-launch-1.0` child cleanly instead of leaving it holding libcamera. Must be spawned from the
 /// dedicated session-lived thread (never a transient Tokio `spawn_blocking` worker).
@@ -231,11 +260,11 @@ fn configure_pdeathsig(cmd: &mut Command) {
     let _ = cmd;
 }
 
-/// Spawn a session-lived owner thread that spawns `cmd`, monitors it for stop requests, idle timeout, or early exit,
-/// and owns both `stop_gracefully` and temp-directory removal. Only this thread ever touches `Child`.
+/// Spawn a session-lived owner thread that spawns `cmd`, feeds its stdout JPEG stream into `frames`, monitors it
+/// for stop requests, idle timeout, or early exit, and owns `stop_gracefully`. Only this thread ever touches `Child`.
 fn spawn_session_owner(
     mut cmd: Command,
-    dir: PathBuf,
+    frames: SharedFrameBuffer,
     last_asked: Arc<Mutex<Instant>>,
     exited: Arc<AtomicBool>,
     idle: Duration,
@@ -251,11 +280,19 @@ fn spawn_session_owner(
                     child
                 }
                 Err(error) => {
+                    mark_frames_closed(&frames);
                     exited.store(true, Ordering::Release);
                     let _ = ready_tx.send(Err(error));
                     return;
                 }
             };
+            let reader = child.stdout.take().map(|stdout| {
+                let reader_frames = Arc::clone(&frames);
+                std::thread::Builder::new()
+                    .name("camera-viewfinder-reader".into())
+                    .spawn(move || pump_jpeg_stdout(stdout, reader_frames))
+                    .ok()
+            });
             let mut already_exited = false;
             loop {
                 match stop_rx.recv_timeout(Duration::from_millis(50)) {
@@ -278,30 +315,221 @@ fn spawn_session_owner(
             if !already_exited {
                 stop_gracefully(&mut child);
             }
-            let _ = std::fs::remove_dir_all(&dir);
+            if let Some(Some(handle)) = reader {
+                let _ = handle.join();
+            }
+            // Fallback in case the reader thread failed to spawn; normal EOF already marks frames closed.
+            mark_frames_closed(&frames);
             exited.store(true, Ordering::Release);
         })
         .map_err(|error| StreamFailure::Failed(error.to_string()))
 }
 
-/// The second newest picture `(number, bytes)`, once the newest is the settled one or later. The newest may still
-/// be written.
-fn newest_settled_picture(dir: &Path) -> Option<(u64, Vec<u8>)> {
-    let mut pictures: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let number = name.strip_prefix('f')?.strip_suffix(".jpg")?.parse().ok()?;
-            Some((number, entry.path()))
-        })
-        .collect();
-    pictures.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
-    let (newest, _) = pictures.first()?;
-    if *newest < u64::from(LIBCAMERA_SETTLE_FRAMES) {
-        return None;
+fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
+    let mut extractor = JpegFrameExtractor::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                extractor.push(&chunk[..n], |jpeg| {
+                    let (lock, condvar) = &*frames;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.total_frames = guard.total_frames.saturating_add(1);
+                        if guard.total_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES) {
+                            guard.settled_seq = guard.settled_seq.saturating_add(1);
+                            guard.bytes = Some(Arc::new(jpeg));
+                            condvar.notify_all();
+                        }
+                    }
+                });
+            }
+        }
     }
-    let (number, path) = pictures.get(1)?;
-    let bytes = std::fs::read(path).ok()?;
-    Some((*number, bytes))
+    mark_frames_closed(&frames);
+}
+
+/// Incremental ITU-T T.81 JPEG frame extractor over an unframed byte stream (`jpegenc ! fdsink fd=1`).
+/// Walks marker segment lengths before `SOS` (`0xFF 0xDA`) so `0xFF 0xD9` inside APP/EXIF segments never splits a
+/// frame prematurely, and respects `0xFF 0x00` byte-stuffing inside entropy-coded scan data until real `EOI`.
+pub(crate) struct JpegFrameExtractor {
+    buf: Vec<u8>,
+    cursor: usize,
+    in_scan: bool,
+}
+
+impl JpegFrameExtractor {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            cursor: 0,
+            in_scan: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8], mut on_frame: impl FnMut(Vec<u8>)) {
+        self.buf.extend_from_slice(data);
+        loop {
+            if self.buf.len() > MAX_FRAME_BYTES {
+                // Drop corrupt/oversized stream data and resync on the next SOI.
+                self.buf.clear();
+                self.cursor = 0;
+                self.in_scan = false;
+                return;
+            }
+            // Locate SOI (0xFF 0xD8) when starting a frame.
+            if self.cursor == 0 {
+                let Some(soi) = self.buf.windows(2).position(|w| w == [0xFF, 0xD8]) else {
+                    if self.buf.last() == Some(&0xFF) {
+                        self.buf.drain(..self.buf.len().saturating_sub(1));
+                    } else {
+                        self.buf.clear();
+                    }
+                    return;
+                };
+                if soi > 0 {
+                    self.buf.drain(..soi);
+                }
+                self.cursor = 2;
+                self.in_scan = false;
+            }
+
+            if !self.in_scan {
+                // Skip any fill 0xFF bytes and parse the next marker.
+                while self.cursor < self.buf.len() && self.buf[self.cursor] != 0xFF {
+                    self.cursor += 1;
+                }
+                while self.cursor + 1 < self.buf.len()
+                    && self.buf[self.cursor] == 0xFF
+                    && self.buf[self.cursor + 1] == 0xFF
+                {
+                    self.cursor += 1;
+                }
+                if self.cursor + 1 >= self.buf.len() {
+                    return;
+                }
+                let marker = self.buf[self.cursor + 1];
+                match marker {
+                    // EOI: emit complete JPEG frame.
+                    0xD9 => {
+                        let end = self.cursor + 2;
+                        let frame: Vec<u8> = self.buf.drain(..end).collect();
+                        self.cursor = 0;
+                        self.in_scan = false;
+                        on_frame(frame);
+                    }
+                    // Standalone markers without length field (TEM, RST0..7, SOI, stuffed 0x00).
+                    0x00 | 0x01 | 0xD0..=0xD8 => {
+                        self.cursor += 2;
+                    }
+                    // Start of Scan: skip header, then enter entropy-coded scan mode.
+                    0xDA => {
+                        if self.cursor + 3 >= self.buf.len() {
+                            return;
+                        }
+                        let len = u16::from_be_bytes([
+                            self.buf[self.cursor + 2],
+                            self.buf[self.cursor + 3],
+                        ]) as usize;
+                        if len < 2 {
+                            self.buf.drain(..2);
+                            self.cursor = 0;
+                            continue;
+                        }
+                        if self.cursor + 2 + len > self.buf.len() {
+                            return;
+                        }
+                        self.cursor += 2 + len;
+                        self.in_scan = true;
+                    }
+                    // All other markers carry a 2-byte big-endian length (including the length bytes).
+                    _ => {
+                        if self.cursor + 3 >= self.buf.len() {
+                            return;
+                        }
+                        let len = u16::from_be_bytes([
+                            self.buf[self.cursor + 2],
+                            self.buf[self.cursor + 3],
+                        ]) as usize;
+                        if len < 2 {
+                            self.buf.drain(..2);
+                            self.cursor = 0;
+                            continue;
+                        }
+                        if self.cursor + 2 + len > self.buf.len() {
+                            return;
+                        }
+                        self.cursor += 2 + len;
+                    }
+                }
+            } else {
+                // Inside entropy-coded scan data: scan for 0xFF followed by a non-zero, non-RST marker.
+                let mut found_marker = false;
+                while self.cursor + 1 < self.buf.len() {
+                    if self.buf[self.cursor] != 0xFF {
+                        self.cursor += 1;
+                        continue;
+                    }
+                    let next = self.buf[self.cursor + 1];
+                    match next {
+                        // Stuffed 0xFF byte or restart marker: stays inside scan data.
+                        0x00 | 0xD0..=0xD7 => {
+                            self.cursor += 2;
+                        }
+                        // Fill 0xFF byte: advance by 1 and re-check.
+                        0xFF => {
+                            self.cursor += 1;
+                        }
+                        // Real marker (EOI or another scan/header): exit scan mode and let marker parser handle it.
+                        _ => {
+                            self.in_scan = false;
+                            found_marker = true;
+                            break;
+                        }
+                    }
+                }
+                if !found_marker {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_jpeg_with_app_and_scan(app_payload: &[u8], scan_payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8]; // SOI
+                                        // APP1 segment
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        let app_len = (app_payload.len() + 2) as u16;
+        out.extend_from_slice(&app_len.to_be_bytes());
+        out.extend_from_slice(app_payload);
+        // SOS segment (minimal 2-byte length)
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02]);
+        out.extend_from_slice(scan_payload);
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    #[test]
+    fn extractor_handles_chunked_jpegs_embedded_eoi_in_exif_and_byte_stuffing() {
+        // Embed literal 0xFF 0xD9 inside APP1 (EXIF) and stuffed 0xFF 0x00 inside scan data.
+        let frame1 =
+            make_jpeg_with_app_and_scan(&[0x11, 0xFF, 0xD9, 0x22], &[0xAA, 0xFF, 0x00, 0xBB]);
+        let frame2 = make_jpeg_with_app_and_scan(&[0x33], &[0xCC, 0xFF, 0xD0, 0xDD]);
+        let mut stream = vec![0x00, 0x99, 0xFF]; // leading garbage
+        stream.extend_from_slice(&frame1);
+        stream.extend_from_slice(&frame2);
+
+        // Feed 3 bytes at a time to exercise every boundary condition.
+        let mut extractor = JpegFrameExtractor::new();
+        let mut got = Vec::new();
+        for chunk in stream.chunks(3) {
+            extractor.push(chunk, |f| got.push(f));
+        }
+        assert_eq!(got, vec![frame1, frame2]);
+    }
 }
