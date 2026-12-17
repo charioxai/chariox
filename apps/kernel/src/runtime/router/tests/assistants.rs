@@ -354,6 +354,25 @@ fn the_requests_in_an_assistants_instructions_are_real_requests() {
     }
 }
 
+/// Natural-words App prompts ("Open the Camera app") must route through Chariox UI/App tools
+/// (discovered via `chariox.tools.find`) rather than OS desktop binaries via shell.
+#[test]
+fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
+    let instructions = include_str!("../../../provider/assistant_runtime_instructions.md");
+    assert!(
+        instructions.contains("chariox.tools.find"),
+        "assistant instructions must point to chariox.tools.find for UI/App tool discovery"
+    );
+    assert!(
+        instructions.contains("OS desktop binaries"),
+        "assistant instructions must steer away from launching OS desktop binaries"
+    );
+    assert!(
+        !instructions.contains("Apps of your own"),
+        "assistant instructions must not say the assistant has no Apps of its own"
+    );
+}
+
 /// Row 1162: an assistant has the owner's reach. Through its own run it does what Room agents are
 /// fenced from (another Room's workflows, deleting a Room it did not make), and
 /// changes its own standing as the person would; what the person's own client is refused stays
