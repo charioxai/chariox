@@ -385,18 +385,32 @@ fn canonical_path_is_within(path: &Path, root: &Path) -> bool {
 }
 
 /// `<Chariox home>/assistants/<assistant id>`, an assistant's own folder and working directory. An installed kernel's
-/// home is `~/.chariox`, which is protected whole; only each assistant's own folder is authorized, nothing else
-/// under `assistants/`.
-fn kernel_owned_assistant_folder(
+/// home is `~/.chariox`, which is protected whole; only each assistant's own folder (`assistant-<32 lowercase hex>`)
+/// is authorized, nothing else under `assistants/`.
+fn is_assistant_id(name: &str) -> bool {
+    name.strip_prefix(ASSISTANT_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn kernel_owned_assistant_folder(
     canonical_path: &Path,
     operation: &'static str,
 ) -> Result<Option<PathBuf>, DaemonError> {
-    let home = std::env::var_os("CHARIOX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".chariox")));
-    let Some(home) = home else {
-        return Ok(None);
+    let home = match std::env::var_os("CHARIOX_HOME") {
+        Some(raw) if raw.is_empty() => return Ok(None),
+        Some(raw) => PathBuf::from(raw),
+        None => match std::env::var_os("HOME") {
+            Some(raw) if !raw.is_empty() => PathBuf::from(raw).join(".chariox"),
+            _ => return Ok(None),
+        },
     };
+    if !home.is_absolute() {
+        return Ok(None);
+    }
     let assistants = canonical_or_lexical_path(&home.join("assistants"), operation)?;
     let Ok(relative) = canonical_path.strip_prefix(&assistants) else {
         return Ok(None);
@@ -404,7 +418,7 @@ fn kernel_owned_assistant_folder(
     let Some(std::path::Component::Normal(name)) = relative.components().next() else {
         return Ok(None);
     };
-    if !name.to_string_lossy().starts_with(ASSISTANT_ID_PREFIX) {
+    if !name.to_str().is_some_and(is_assistant_id) {
         return Ok(None);
     }
     Ok(Some(assistants.join(name)))
@@ -1459,8 +1473,18 @@ mod tests {
         let assistant = assistants.join(format!("assistant-{:032x}", 7_u128));
         let nested = assistant.join("notes");
         let not_an_assistant = assistants.join("shared");
+        let empty_suffix = assistants.join("assistant-");
+        let bogus_prefix = assistants.join("assistant-not-an-id");
+        let uppercase_hex = assistants.join(format!("assistant-{:032X}", 0xab_u128));
         let state = home.join("state");
-        for directory in [&nested, &not_an_assistant, &state] {
+        for directory in [
+            &nested,
+            &not_an_assistant,
+            &empty_suffix,
+            &bogus_prefix,
+            &uppercase_hex,
+            &state,
+        ] {
             std::fs::create_dir_all(directory).expect("fixture directory should exist");
         }
         let previous_home = std::env::var_os("CHARIOX_HOME");
@@ -1470,7 +1494,15 @@ mod tests {
             .expect("an assistant's own folder in a ~/.chariox home is its working directory");
         preflight_working_directory(&nested, "assistant.nested.cwd", false, &[])
             .expect("a folder inside the assistant's own folder is usable");
-        for protected in [&assistants, &not_an_assistant, &state, &home] {
+        for protected in [
+            &assistants,
+            &not_an_assistant,
+            &empty_suffix,
+            &bogus_prefix,
+            &uppercase_hex,
+            &state,
+            &home,
+        ] {
             let error = preflight_working_directory(protected, "assistant.other.cwd", false, &[])
                 .expect_err("the rest of the Chariox home stays protected");
             assert!(
