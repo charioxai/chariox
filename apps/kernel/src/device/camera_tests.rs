@@ -1514,3 +1514,137 @@ async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_
     assert_eq!(state.active.active_camera_id, None);
     assert_eq!(state.active.actor, None);
 }
+
+#[tokio::test]
+async fn slow_failing_preview_frame_refreshes_activity_and_keeps_viewfinder_open() {
+    use super::camera::{CameraBackend, CameraController, CaptureOutput};
+    use super::panel::Panels;
+    use std::sync::Arc;
+
+    struct SlowFailingPreviewBackend {
+        delay: Duration,
+    }
+
+    impl CameraBackend for SlowFailingPreviewBackend {
+        fn service_name(&self) -> &'static str {
+            "Test"
+        }
+        fn discover_cameras(
+            &self,
+        ) -> Result<Vec<crate::local::CameraDevice>, crate::error::DaemonError> {
+            Ok(vec![crate::local::CameraDevice {
+                id: "test-back".into(),
+                name: "Test Back".into(),
+                facing: CameraFacing::Back,
+                resolutions: vec![CameraResolution {
+                    width: 640,
+                    height: 480,
+                }],
+                has_flash: false,
+                min_zoom_tenths: 10,
+                max_zoom_tenths: 20,
+                rotation_degrees: 0,
+            }])
+        }
+        fn set_torch(&self, _enabled: bool) -> Result<(), crate::error::DaemonError> {
+            Ok(())
+        }
+        fn preview_frame(
+            &self,
+            _camera: &crate::local::CameraDevice,
+            _resolution: CameraResolution,
+            _zoom_tenths: u16,
+            _flash: CameraFlashMode,
+        ) -> Result<CaptureOutput, crate::error::DaemonError> {
+            std::thread::sleep(self.delay);
+            Err(crate::error::DaemonError::MachineRequest {
+                code: "camera_capture_failed".into(),
+                message: "The back camera did not respond.".into(),
+            })
+        }
+        fn capture_photo(
+            &self,
+            _camera: &crate::local::CameraDevice,
+            _resolution: CameraResolution,
+            _zoom_tenths: u16,
+            _flash: CameraFlashMode,
+            _output_path: &Path,
+        ) -> Result<CaptureOutput, crate::error::DaemonError> {
+            unreachable!()
+        }
+        fn capture_video(
+            &self,
+            _camera: &crate::local::CameraDevice,
+            _resolution: CameraResolution,
+            _zoom_tenths: u16,
+            _flash: CameraFlashMode,
+            _duration_seconds: u8,
+            _output_path: &Path,
+        ) -> Result<CaptureOutput, crate::error::DaemonError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TestTempDir::new("camera-slow-failing-preview");
+    let controller = Arc::new(
+        CameraController::with_backend(
+            Arc::new(SlowFailingPreviewBackend {
+                delay: Duration::from_millis(220),
+            }),
+            temp.path().join("camera.json"),
+            temp.path().join("Pictures/Camera"),
+        )
+        .with_viewfinder_idle_timeout(Duration::from_millis(120)),
+    );
+    let panels = Panels::new();
+
+    controller
+        .run(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap();
+
+    // Failing preview lasts longer than idle_timeout (220 ms > 120 ms), so the watchdog wakes
+    // while preview holds capture_lock. Unconditional refresh must keep viewfinder_open true.
+    let err = controller
+        .run(CameraCommand::PreviewFrame {}, "ui", &panels)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("did not respond"), "{err}");
+
+    // Yield briefly so the woken watchdog acquires capture_lock and re-checks activity.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(
+        state.active.viewfinder_open && state.active.in_use,
+        "slow failing preview must not let watchdog close the viewfinder immediately: {:?}",
+        state.active
+    );
+
+    // After another idle period with no polls, the watchdog still cleans up.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(
+        !state.active.viewfinder_open && !state.active.in_use,
+        "watchdog must still close viewfinder after subsequent idle period: {:?}",
+        state.active
+    );
+}

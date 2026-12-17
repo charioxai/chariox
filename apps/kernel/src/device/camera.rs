@@ -543,19 +543,23 @@ impl CameraController {
                 }
                 let backend = self.backend.clone();
                 let cam_clone = selected.clone();
-                let output = tokio::task::spawn_blocking(move || {
+                let preview_result = tokio::task::spawn_blocking(move || {
                     backend.preview_frame(&cam_clone, resolution, zoom_tenths, flash)
                 })
                 .await
                 .map_err(|_| DaemonError::MachineRequest {
                     code: "camera_capture_failed".into(),
                     message: "Camera preview failed unexpectedly.".into(),
-                })??;
+                });
+                // Refresh activity unconditionally (both Ok and Err) before dropping capture_lock so a slow
+                // failing preview (e.g. a 10 s sensor stall) does not let the 6 s idle watchdog close the
+                // viewfinder before the next poll can recover.
                 if let Ok(mut guard) = self.inner.lock() {
                     if guard.active.viewfinder_open {
                         guard.viewfinder_last_activity = Some(Instant::now());
                     }
                 }
+                let output = preview_result??;
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 let frame = CameraPreviewFrame {
                     camera_id: selected.id,
