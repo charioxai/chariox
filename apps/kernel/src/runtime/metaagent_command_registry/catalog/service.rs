@@ -1,0 +1,42 @@
+use super::super::{MetaCommandDoc, MetaCommandPolicy};
+
+/// Rows 1139–1141: the person's Files, Notifications and Machines buttons as room commands. The
+/// JSON object holds the fields an action uses; `machine` names another machine of the owner.
+pub(super) const COMMANDS: &[MetaCommandDoc] = &[
+    MetaCommandDoc {
+        name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash> '<json>'",
+        examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files empty_trash '{"all":true}'"#],
+        tags: &["files", "folder", "move", "rename", "trash"], intents: &["create a folder", "move or rename a file", "empty the trash"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths} on this machine, or {all: true} for the whole Trash. Fields of other actions are refused.",
+    },
+    MetaCommandDoc {
+        name: "notifications", aliases: &[], usage: "notifications <action> ['<json>']",
+        examples: &["notifications list_inbox", r#"notifications snooze '{"card_ids":["c1"],"until_ms":1800000000000}'"#],
+        tags: &["notifications", "inbox", "snooze", "mute", "subscription"], intents: &["read notifications", "snooze or dismiss a notification", "manage notification subscriptions"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "list_inbox; mark_read|mark_unread|dismiss {card_ids}; snooze {card_ids, until_ms?}; mute|unmute {agent_id} of your own Room; list_subscriptions; set_mode {subscription_id, mode: queue|steer}; pause|resume|test|trace|remove {subscription_id}; set_subscriber {subscription_id, agent_id}. All but mute take machine?.",
+    },
+    MetaCommandDoc {
+        name: "machines", aliases: &[], usage: "machines <action> ['<json>']",
+        examples: &["machines list_processes", r#"machines forget '{"machine_ref":"old-laptop"}'"#],
+        tags: &["machines", "processes", "context", "forget"], intents: &["list or stop machine processes", "copy context to a machine", "forget an offline machine"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "list_processes {session_id?, provider?}; stop_processes {session_id, process_id or agent_id}; start_process_now {session_id, process_id}; run_process_remotely {session_id, process_id, destination_machine?}; teardown_providers {provider?, force?} (every provider process, or one provider's); copy_context {ticket or owner_managed, launch_id?}; copy_context_status {context_id}; copy_context_target {context_id, plan_digest}; list_remote; forget {machine_ref}; undo_forget {machine_ref} (forgotten here, by id or a unique name); forget_gateway {name}. All but undo_forget take machine?.",
+    },
+    // Rows 1142–1143: the person's Voice/Dictation settings and Slices page.
+    MetaCommandDoc {
+        name: "voice", aliases: &[], usage: "voice <action> ['<json>']",
+        examples: &["voice get", r#"voice set_language '{"target":"dictation","language":"fr"}'"#],
+        tags: &["voice", "dictation", "speech", "language", "settings"], intents: &["change the dictation or speech language", "choose the voice service", "read voice settings"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "get|clear_service|download_model {target?}; set_service {service: local|openai|elevenlabs, target?}; set_language {language: code or null, target?}; set_voice {voice} (speech only). target: dictation|voice|both (default both). Each takes machine?. API keys stay with the person.",
+    },
+    MetaCommandDoc {
+        name: "slices", aliases: &[], usage: "slices <action> ['<json>']",
+        examples: &["slices list", r#"slices stop '{"slice_ref":"dev"}'"#],
+        tags: &["slices", "slice", "start", "stop", "delete"], intents: &["list saved slices", "start or stop a slice", "delete a slice"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "The person's Slices page: list; inspect|start|stop|delete {slice_ref}. Each takes machine?.",
+    },
+];

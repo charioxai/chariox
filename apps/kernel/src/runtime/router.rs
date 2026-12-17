@@ -53,6 +53,7 @@ mod relay_collaborator_gate;
 mod relay_peer_bridge;
 mod room_exec_place;
 mod runtime_tool_bridge;
+mod service_parity;
 mod skills_v2_dispatch;
 mod slice_relay_token_bridge;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
@@ -63,6 +64,7 @@ mod provider_discovery;
 mod provider_updates;
 mod status_projection_bridge;
 mod transport_bridge;
+mod voice_slices;
 
 pub(crate) const INTERACTIVE_COMMAND_QUEUE_LIMIT: usize = 128;
 
@@ -307,6 +309,7 @@ mod tests {
     #[cfg(unix)]
     mod room_terminal;
     mod runtime_persistence;
+    mod service_parity;
     mod session_actor_projection;
     mod session_lifecycle_projection;
     mod session_read_projection;
@@ -316,6 +319,7 @@ mod tests {
     mod terminal_output_projection;
     mod terminal_tools;
     mod voice;
+    mod voice_slices;
     mod workflow_revision;
 
     fn attach_request(session_id: &str, client_id: &str) -> LocalDaemonRequest {
