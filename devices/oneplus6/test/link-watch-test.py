@@ -346,11 +346,79 @@ class ParseTest(unittest.TestCase):
         saved = os.environ["PATH"]
         os.environ["PATH"] = f"{bin_dir}:{saved}"
         try:
-            self.assertEqual(mod.NmSystem().call_states(), ["ringing-in", "terminated"])
+            self.assertEqual(mod.NmSystem().call_states(), ["terminated", "ringing-in"], "newest call first")
             os.environ["PATH"] = "/nonexistent"
             self.assertEqual(mod.NmSystem().call_states(), [])
         finally:
             os.environ["PATH"] = saved
+
+    def fake_mmcli(self, list_output, details, list_rc=0, list_err=""):
+        """A stand-in mmcli: `details` maps a call id to (stdout, stderr, rc)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = pathlib.Path(tmp.name)
+        (bin_dir / "list.out").write_text(list_output)
+        (bin_dir / "list.err").write_text(list_err)
+        lines = ["#!/bin/sh", 'case "$*" in',
+                 f'  "-J -m any --voice-list-calls") cat {bin_dir}/list.out; cat {bin_dir}/list.err >&2; exit {list_rc} ;;']
+        for call, (out, err, rc) in details.items():
+            (bin_dir / f"{call}.out").write_text(out)
+            (bin_dir / f"{call}.err").write_text(err)
+            lines.append(f'  "-J -o {call}") cat {bin_dir}/{call}.out; cat {bin_dir}/{call}.err >&2; exit {rc} ;;')
+        lines += ['  *) echo "unexpected: $*" >&2; exit 2 ;;', "esac", ""]
+        script = bin_dir / "mmcli"
+        script.write_text("\n".join(lines))
+        script.chmod(0o755)
+        saved = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        os.environ["PATH"] = f"{bin_dir}:{saved}"
+
+    def detail(self, number, state):
+        return self.RINGING.replace("ringing-in", state).replace("Call/3", f"Call/{number}")
+
+    def listing(self, *numbers):
+        return json.dumps({"modem.voice.call": [f"/org/freedesktop/ModemManager1/Call/{n}" for n in numbers]})
+
+    def test_the_live_call_is_found_when_the_phone_has_made_many_calls(self):
+        # ModemManager lists the newest call first: Call/7 is ringing, 6 to 3 ended earlier.
+        details = {n: (self.detail(n, "terminated"), "", 0) for n in (6, 5, 4, 3)}
+        details[7] = (self.detail(7, "ringing-in"), "", 0)
+        self.fake_mmcli(self.listing(7, 6, 5, 4, 3), details)
+        states = mod.NmSystem().call_states()
+        self.assertIn("ringing-in", states)
+        seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+        self.assertTrue(seen.call_active)
+
+    def test_the_newest_calls_are_chosen_by_index_not_by_list_order(self):
+        self.fake_mmcli(self.listing(3, 4, 5, 6, 7), {n: (self.detail(n, "terminated" if n < 7 else "active"), "", 0) for n in (3, 4, 5, 6, 7)})
+        self.assertIn("active", mod.NmSystem().call_states())
+
+    def test_a_call_whose_detail_cannot_be_read_counts_as_in_progress(self):
+        self.fake_mmcli(self.listing(3), {3: ("", "error: timeout waiting for the reply", 1)})
+        states = mod.NmSystem().call_states()
+        self.assertEqual(states, ["unreadable"])
+        seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+        self.assertTrue(seen.call_active)
+
+    def test_a_call_that_ended_between_the_list_and_the_read_is_not_in_progress(self):
+        self.fake_mmcli(self.listing(3), {3: ("", "error: couldn't find call at '/org/freedesktop/ModemManager1/Call/3': 'not found in any modem'", 1)})
+        self.assertEqual(mod.NmSystem().call_states(), ["gone"])
+
+    def test_no_modem_means_no_call_is_possible(self):
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: couldn't find modem")
+        self.assertEqual(mod.NmSystem().call_states(), [])
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: no modems were found")
+        self.assertEqual(mod.NmSystem().call_states(), [])
+
+    def test_a_missing_mmcli_means_no_call_is_possible(self):
+        saved = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        os.environ["PATH"] = "/nonexistent"
+        self.assertEqual(mod.NmSystem().call_states(), [])
+
+    def test_a_list_that_cannot_be_read_counts_as_in_progress(self):
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: something unexpected happened")
+        self.assertEqual(mod.NmSystem().call_states(), ["unreadable"])
 
     def test_a_ringing_or_active_call_blocks_wifi_steps_and_an_ended_one_does_not(self):
         for state in ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting"):

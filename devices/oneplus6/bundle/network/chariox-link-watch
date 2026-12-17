@@ -103,6 +103,11 @@ def split_terse(line: str) -> list[str]:
 
 
 ACTIVE_CALL_STATES = ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting")
+# A call whose state cannot be read is treated as in progress: a Wi-Fi repair must never cut a call.
+UNREADABLE_CALL = "unreadable"
+GONE_CALL = "gone"  # ended between the list and its read
+NO_MODEM_MESSAGES = ("couldn't find modem", "no modems were found", "no modem")
+MAX_CALLS_READ = 8
 
 
 def parse_call_ids(listing: str) -> list[str]:
@@ -113,7 +118,9 @@ def parse_call_ids(listing: str) -> list[str]:
         paths = json.loads(listing).get("modem.voice.call", [])
     except (ValueError, AttributeError):
         return []
-    return [path.rsplit("/", 1)[-1] for path in paths if isinstance(path, str) and path.rsplit("/", 1)[-1].isdigit()]
+    ids = [path.rsplit("/", 1)[-1] for path in paths if isinstance(path, str) and path.rsplit("/", 1)[-1].isdigit()]
+    # ModemManager lists the newest call first and its indexes only grow: order by index, not by list position.
+    return sorted(ids, key=int)
 
 
 def parse_call_state(detail: str) -> str:
@@ -157,7 +164,7 @@ def parse_observation(
         mobile_profile=mobile_profile,
         mobile_data_on=data_on,
         mobile_active=active,
-        call_active=any(state in ACTIVE_CALL_STATES for state in call_states),
+        call_active=any(state in ACTIVE_CALL_STATES or state == UNREADABLE_CALL for state in call_states),
     )
 
 
@@ -304,16 +311,35 @@ class NmSystem:
             return subprocess.run(
                 argv, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECS, check=check
             )
+        except FileNotFoundError as error:
+            return subprocess.CompletedProcess(argv, 127, "", str(error))
+        except subprocess.TimeoutExpired as error:
+            logging.warning("link-watch: %s timed out", " ".join(argv))
+            return subprocess.CompletedProcess(argv, 124, "", str(error))
         except (subprocess.SubprocessError, OSError) as error:
             logging.warning("link-watch: %s failed: %s", " ".join(argv), error)
             return subprocess.CompletedProcess(argv, 1, "", str(error))
 
     def call_states(self) -> list[str]:
-        """The state of each call ModemManager lists (the newest few: ended calls stay listed)."""
+        """The state of each recent call ModemManager lists, newest first. Ended calls stay listed.
+
+        No modem (or no mmcli) means no call is possible, so Wi-Fi repair may run. Anything else that cannot be
+        read, the list or a call, counts as a call in progress."""
         listing = self._run("mmcli", "-J", "-m", "any", "--voice-list-calls")
-        if listing.returncode:
+        if listing.returncode == 127 or any(text in listing.stderr.lower() for text in NO_MODEM_MESSAGES):
             return []
-        return [parse_call_state(self._run("mmcli", "-J", "-o", call).stdout) for call in parse_call_ids(listing.stdout)[-4:]]
+        if listing.returncode:
+            return [UNREADABLE_CALL]
+        states = []
+        for call in reversed(parse_call_ids(listing.stdout)[-MAX_CALLS_READ:]):
+            detail = self._run("mmcli", "-J", "-o", call)
+            if detail.returncode == 0:
+                states.append(parse_call_state(detail.stdout))
+            elif "couldn't find call" in detail.stderr.lower() or "not found" in detail.stderr.lower():
+                states.append(GONE_CALL)
+            else:
+                states.append(UNREADABLE_CALL)
+        return states
 
     def observe(self) -> Observation:
         connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
