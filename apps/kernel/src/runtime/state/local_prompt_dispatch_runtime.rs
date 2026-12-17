@@ -1303,7 +1303,7 @@ impl KernelRuntimeState {
         Ok(PromptDispatchAcceptance::Submitted)
     }
 
-    pub(super) async fn fail_prompt_dispatch(
+    pub(crate) async fn fail_prompt_dispatch(
         &self,
         dispatch: crate::app::KernelPromptDispatch,
         error: DaemonError,
@@ -1636,6 +1636,23 @@ impl KernelRuntimeState {
                     failure.as_ref(),
                 );
             }
+            if should_advance && failed_prompt_matches {
+                if let Ok(run) = owned.provider_store.get_run(&dispatch.provider_run_id) {
+                    let call_failure = failure.clone().unwrap_or_else(|| {
+                        let scrubbed = owned.scrub_room_provider_diagnostic(
+                            &dispatch.session_id,
+                            error.to_string(),
+                        );
+                        crate::provider::TurnOutcome::classify(run.adapter_key(), &scrubbed)
+                    });
+                    self.call_agent_turn_failed(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        &call_failure,
+                        &run,
+                    );
+                }
+            }
             advance_queued_prompt_after_failure = should_advance;
             let _ = owned.session_snapshot(&dispatch.session_id);
             let recipients = owned
@@ -1685,6 +1702,14 @@ impl KernelRuntimeState {
     }
 
     pub(super) fn spawn_workflow_prompt_dispatches(&self, dispatches: WorkflowPromptDispatches) {
+        for call_failure in dispatches.call_agent_turn_failures {
+            self.call_agent_turn_failed(
+                &call_failure.session_id,
+                &call_failure.agent_id,
+                &call_failure.failure,
+                &call_failure.provider_run,
+            );
+        }
         self.spawn_retired_workflow_provider_cleanup(dispatches.retired_provider_runs);
         if self
             .owned
@@ -2239,7 +2264,7 @@ impl KernelRuntimeState {
     }
 
     /// Reaps finished structured prompt jobs through the shared follow-up dispatcher.
-    pub(super) fn reap_structured_prompt_jobs_and_dispatch(&self) {
+    pub(crate) fn reap_structured_prompt_jobs_and_dispatch(&self) {
         self.spawn_workflow_prompt_dispatches(self.owned.reap_structured_prompt_jobs());
     }
 

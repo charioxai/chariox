@@ -555,6 +555,23 @@ impl KernelRuntimeOwnedState {
                     &failed_prompt,
                     failure.as_ref(),
                 );
+                if let Some(run) = provider_run {
+                    let call_failure = failure.unwrap_or_else(|| {
+                        let scrubbed = self.scrub_room_provider_diagnostic(
+                            &finished.session_id,
+                            error.to_string(),
+                        );
+                        crate::provider::TurnOutcome::classify(run.adapter_key(), &scrubbed)
+                    });
+                    follow_ups.call_agent_turn_failures.push(
+                        super::workflow_prompt_dispatches::CallAgentTurnFailure {
+                            session_id: finished.session_id.clone(),
+                            agent_id: finished.agent_id.clone(),
+                            failure: call_failure,
+                            provider_run: run,
+                        },
+                    );
+                }
                 // MP-08/MP-10: the retired run cannot deliver the accepted
                 // backlog. Re-enter the normal Vault-aware queue path.
                 follow_ups
@@ -595,6 +612,23 @@ impl KernelRuntimeOwnedState {
                         &failed_prompt,
                         failure.as_ref(),
                     );
+                    if let Some(run) = provider_run {
+                        let call_failure = failure.unwrap_or_else(|| {
+                            let scrubbed = self.scrub_room_provider_diagnostic(
+                                &finished.session_id,
+                                error.to_string(),
+                            );
+                            crate::provider::TurnOutcome::classify(run.adapter_key(), &scrubbed)
+                        });
+                        follow_ups.call_agent_turn_failures.push(
+                            super::workflow_prompt_dispatches::CallAgentTurnFailure {
+                                session_id: finished.session_id.clone(),
+                                agent_id: finished.agent_id.clone(),
+                                failure: call_failure,
+                                provider_run: run,
+                            },
+                        );
+                    }
                 } else if crate::durable_state::is_retryable_durable_write_error(&settlement_error)
                 {
                     self.provider_store

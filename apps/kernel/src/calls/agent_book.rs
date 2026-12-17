@@ -445,6 +445,7 @@ impl CallService {
         snapshot.audit.disclosure_played = true;
         bind(&mut snapshot, &binding);
         voice_audit.apply(&mut snapshot);
+        self.prune_ended_agent_calls_for(&binding.session_id, &binding.agent_id);
         self.agent_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -523,6 +524,7 @@ impl CallService {
             VoiceAudit::cascade(fallback_reason.clone()).apply(&mut snapshot);
         }
         let conversation = self.new_conversation(&snapshot.call_id, &binding, &plan);
+        self.prune_ended_agent_calls_for(&binding.session_id, &binding.agent_id);
         self.agent_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -617,8 +619,29 @@ impl CallService {
         }
     }
 
-    /// The agent call bound to this agent: its call id and conversation, open or ended without its summary yet.
+    /// The agent call bound to this agent: its call id and conversation, preferring a live call
+    /// over any ended one awaiting its summary.
     pub fn agent_call_of(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<(String, Arc<AgentConversation>)> {
+        let calls = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = |call: &&AgentCall| {
+            call.conversation.session_id == session_id && call.conversation.agent_id == agent_id
+        };
+        calls
+            .iter()
+            .find(|(_, call)| matches(call) && call.conversation.ended().is_none())
+            .or_else(|| calls.iter().find(|(_, call)| matches(call)))
+            .map(|(call_id, call)| (call_id.clone(), call.conversation.clone()))
+    }
+
+    /// The live (not yet ended) agent call bound to this agent.
+    pub fn active_agent_call_of(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -628,9 +651,46 @@ impl CallService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .find(|(_, call)| {
-                call.conversation.session_id == session_id && call.conversation.agent_id == agent_id
+                call.conversation.session_id == session_id
+                    && call.conversation.agent_id == agent_id
+                    && call.conversation.ended().is_none()
             })
             .map(|(call_id, call)| (call_id.clone(), call.conversation.clone()))
+    }
+
+    fn prune_ended_agent_calls_for(&self, session_id: &str, agent_id: &str) {
+        let open: std::collections::BTreeSet<String> = self.lock().calls.keys().cloned().collect();
+        self.agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|call_id, call| {
+                !(call.conversation.session_id == session_id
+                    && call.conversation.agent_id == agent_id
+                    && call.conversation.ended().is_some()
+                    && !open.contains(call_id))
+            });
+    }
+
+    /// Drops an ended call whose agent will never call `chariox.call.hang_up` (taken over by the
+    /// person or handed over after a failure), once its final snapshot and transcript are stored.
+    pub(crate) async fn drop_ended_agent_call(&self, call_id: &str) {
+        let drop_it = {
+            let calls = self
+                .agent_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            calls.get(call_id).is_some_and(|call| {
+                call.conversation.ended() == Some(ConversationEnd::PersonTookOver)
+                    || (call.conversation.ended().is_some() && call.conversation.has_agent_failed())
+            })
+        };
+        if drop_it {
+            self.join_voice(call_id).await;
+            self.agent_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(call_id);
+        }
     }
 
     pub fn conversation(&self, call_id: &str) -> Option<Arc<AgentConversation>> {

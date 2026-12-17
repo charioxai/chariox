@@ -10,6 +10,7 @@ use crate::local::{
 };
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
+use std::borrow::Cow;
 
 /// A ringing call's card closes with the call; this only bounds a card whose call end was never seen.
 const RING_CARD_SECONDS: u64 = 180;
@@ -229,15 +230,15 @@ fn call_reply(call: CallSnapshot, lines: Vec<CallTranscriptLine>) -> CallResult 
 struct CallAgentNow {
     name: String,
     bound: Option<crate::calls::CallAgentRef>,
-    refusal: Option<&'static str>,
+    refusal: Option<Cow<'static, str>>,
 }
 
 impl CallAgentNow {
-    fn refused(name: String, reason: &'static str) -> Self {
+    fn refused(name: String, reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
             name,
             bound: None,
-            refusal: Some(reason),
+            refusal: Some(reason.into()),
         }
     }
 }
@@ -567,8 +568,8 @@ impl KernelRuntimeState {
                 });
             }
         };
-        self.publish_calls(vec![changed.clone()]).await;
         let lines = calls.lines(&changed.call_id, 0);
+        self.publish_calls(vec![changed.clone()]).await;
         Ok(call_reply(changed, lines))
     }
 
@@ -582,7 +583,7 @@ impl KernelRuntimeState {
             model: choice.model,
             account_id: choice.account_id,
             name: now.name,
-            state: match now.refusal {
+            state: match now.refusal.as_deref() {
                 None => crate::local::CallAgentState::Ready,
                 Some(CALL_AGENT_ON_CALL | CALL_AGENT_WORKING) => crate::local::CallAgentState::Busy,
                 Some(reason) => crate::local::CallAgentState::Unavailable {
@@ -629,6 +630,10 @@ impl KernelRuntimeState {
     fn call_agent_now(&self) -> CallAgentNow {
         let now = self.idle_call_agent();
         if let Some(bound) = &now.bound {
+            // An account at its limit is the reason to show, even while the failed run is restarting.
+            if let Some(reason) = self.call_agent_account_refusal(bound) {
+                return CallAgentNow::refused(now.name, reason);
+            }
             let ready = self
                 .owned
                 .provider_store
@@ -650,6 +655,86 @@ impl KernelRuntimeState {
             }
         }
         now
+    }
+
+    /// Ready includes a model that can answer (row 1273): the call agent's account must be signed in
+    /// and must not be at its usage limit.
+    fn call_agent_account_refusal(&self, bound: &crate::calls::CallAgentRef) -> Option<String> {
+        let agent = self.bound_call_agent(bound)?;
+        let profile = agent.provider_account_profile();
+        let now = crate::session::unix_epoch_ms();
+        let usage = self.owned.usage_limit_profile(&agent, profile);
+        if let Some(account) = usage.as_ref().filter(|account| {
+            let auth_state = if account.provider == "opencode" {
+                if !crate::account_profile::is_opencode_go_model(agent.model()) {
+                    return false;
+                }
+                account
+                    .services
+                    .iter()
+                    .find(|service| service.service_id == "opencode-go")
+                    .map_or(
+                        crate::account_profile::ProviderAccountAuthState::NotConfigured,
+                        |service| service.auth_state,
+                    )
+            } else {
+                account.auth_state
+            };
+            matches!(
+                auth_state,
+                crate::account_profile::ProviderAccountAuthState::Expired
+                    | crate::account_profile::ProviderAccountAuthState::NotConfigured
+            )
+        }) {
+            return Some(format!(
+                "Its account {} needs sign-in. Sign in to it or choose another account for the call agent in Phone settings.",
+                account.label
+            ));
+        }
+        let model = agent.model().unwrap_or("default");
+        let capacity_back = |stopped_at_ms: u64| {
+            usage.as_ref().is_some_and(|profile| {
+                !profile.has_confirmed_exhaustion(model, now)
+                    && profile.usage_capacity_observed_after(agent.model(), stopped_at_ms, now)
+            })
+        };
+        let matches_account = |provider: &str, account_profile: &str| {
+            agent.matches_usage_limit_profile(provider, account_profile)
+                && (account_profile == "default"
+                    || usage
+                        .as_ref()
+                        .is_none_or(|resolved| resolved.profile_id == account_profile))
+        };
+        let call_limit = self.owned.calls.call_agent_usage_limit().filter(|limit| {
+            matches_account(&limit.provider, &limit.account_profile)
+                && limit.reset_at_ms.is_none_or(|reset| reset > now)
+                && !capacity_back(limit.stopped_at_ms)
+        });
+        let stop = agent.usage_limit_wait().filter(|stop| {
+            !stop.reset_reached(now)
+                && matches_account(&stop.provider, &stop.account_profile)
+                && !self.owned.usage_limit_capacity_is_back(&agent, stop, now)
+        });
+        let exhausted = call_limit.is_some()
+            || stop.is_some()
+            || usage
+                .as_ref()
+                .is_some_and(|usage| usage.has_confirmed_exhaustion(model, now));
+        if !exhausted {
+            return None;
+        }
+        // The call limit / stop holds the reset the provider named for this agent's turn; the account's meter may not know it.
+        let back = call_limit
+            .as_ref()
+            .and_then(|limit| limit.reset_at_ms.filter(|&at| at > now))
+            .or_else(|| stop.and_then(|stop| stop.resumes_at_ms.filter(|&at| at > now)))
+            .or_else(|| usage.and_then(|usage| usage.usage_limit_reset_at_ms(agent.model(), now)))
+            .map(|at| format!(" until {}", super::usage_limit_runtime::clock(at)))
+            .unwrap_or_default();
+        Some(format!(
+            "Its account {} reached its usage limit{back}. Choose another account for the call agent in Phone settings.",
+            self.owned.account_label(&agent, profile)
+        ))
     }
 
     fn idle_call_agent(&self) -> CallAgentNow {
@@ -695,7 +780,7 @@ impl KernelRuntimeState {
         &self,
         instruction: &str,
         opening: Option<String>,
-    ) -> Result<AgentBinding, &'static str> {
+    ) -> Result<AgentBinding, Cow<'static, str>> {
         let now = self.call_agent_now();
         match (now.bound, now.refusal) {
             (Some(bound), None) => {
@@ -715,7 +800,7 @@ impl KernelRuntimeState {
                     opening,
                 })
             }
-            (_, refusal) => Err(refusal.unwrap_or(CALL_AGENT_NOT_SET_UP)),
+            (_, refusal) => Err(refusal.unwrap_or(Cow::Borrowed(CALL_AGENT_NOT_SET_UP))),
         }
     }
 
@@ -728,7 +813,7 @@ impl KernelRuntimeState {
             ));
         }
         self.call_agent_binding(instruction, None)
-            .map_err(|reason| call_error("call_agent_unavailable", reason))
+            .map_err(|reason| call_error("call_agent_unavailable", &reason))
     }
 
     /// `set_policy`: saves the person's call rules. A chosen call agent is checked against this phone's provider
@@ -806,6 +891,7 @@ impl KernelRuntimeState {
                             "This phone could not update the call agent. Try again when the agent is free.",
                         )
                     })?;
+                    self.owned.calls.clear_call_agent_usage_limit();
                 }
                 return Ok(bound);
             }
@@ -928,7 +1014,7 @@ impl KernelRuntimeState {
         };
         let binding = self
             .call_agent_binding(&format!("{asked_by} to call {dial}: {}", goal.trim()), None)
-            .map_err(|reason| call_error("call_agent_unavailable", reason))?;
+            .map_err(|reason| call_error("call_agent_unavailable", &reason))?;
         let call = match self
             .owned
             .calls
@@ -1071,6 +1157,9 @@ impl KernelRuntimeState {
                 call.audit.voice_timing = self.owned.calls.agent_voice_timing(&call.call_id);
             }
             self.store_call(&call, &self.owned.calls.lines(&call.call_id, 0));
+            if matches!(call.state, CallState::Ended { .. }) {
+                self.owned.calls.drop_ended_agent_call(&call.call_id).await;
+            }
             if call.state == CallState::RingingIn {
                 self.ring(&call);
             } else {
@@ -1288,7 +1377,7 @@ impl KernelRuntimeState {
         };
         let binding = match self.call_agent_binding(&instruction, opening) {
             Ok(binding) => binding,
-            Err(reason) => return unavailable(reason),
+            Err(reason) => return unavailable(&reason),
         };
         match self
             .owned

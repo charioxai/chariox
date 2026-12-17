@@ -634,6 +634,1306 @@ fn policy_without_an_agent_keeps_the_call_ringing_for_the_owner() {
     });
 }
 
+/// Row 1273: the call agent's provider turn fails mid-call (an account at its usage limit, as on the OnePlus at 17:01Z).
+/// The caller hears at once that someone is coming, the person gets the hand-over card on every client with the
+/// account and when it is back, and taking it gives them the call. Nothing goes silent.
+fn call_agent_stops_on_a_usage_limit(rig: &Rig) -> String {
+    let ringing = rig.ring("+12025550123");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    state
+        .calls()
+        .test_voice()
+        .caller_says("Can you understand me?");
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    let failed_at = std::time::Instant::now();
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "You've hit your usage limit · resets 9pm (UTC)",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("the failed turn settles");
+    rig.until("the caller hears someone is coming", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    assert!(
+        failed_at.elapsed() < Duration::from_secs(2),
+        "handed over within 2 s"
+    );
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert!(
+        card.message().contains("reached its usage limit until"),
+        "{}",
+        card.message()
+    );
+    assert!(rig.notices().iter().any(|(title, body)| title
+        == "Your call assistant stopped during a call"
+        && body.as_deref().is_some_and(|body| {
+            body.contains("reached its usage limit") && body.contains("is being handed to you")
+        })));
+    ringing.call_id
+}
+
+#[test]
+fn call_agent_out_of_usage_mid_call_hands_the_call_to_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-take-over");
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until("the person has the call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_id && call.handler == CallHandler::Person)
+    });
+    // Ready means a model that can answer: until the account is back, the call agent is not Ready,
+    // and no automatic UsageLimitStop continuation is armed on a dead phone call (no redial later).
+    assert!(
+        rig.harness.with_app(|app| {
+            app.agents()
+                .get_agent(&rig.agent_id)
+                .unwrap()
+                .usage_limit_stop()
+                .is_none()
+        }),
+        "a phone-call turn must not arm an auto-resume UsageLimitStop"
+    );
+    let status = rig.status().call_agent.expect("the call agent");
+    assert!(
+        matches!(&status.state, crate::local::CallAgentState::Unavailable { reason } if reason.contains("reached its usage limit until")),
+        "{:?}",
+        status.state
+    );
+}
+
+#[test]
+fn call_agent_out_of_usage_mid_call_says_goodbye_when_nobody_takes_it() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-nobody");
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("the caller hears goodbye", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("nobody can take your call right now"))
+    });
+    rig.until("the call ended", || {
+        !rig.open_calls().iter().any(|call| call.call_id == call_id)
+    });
+    rig.until("the person reads why", || {
+        rig.notices().iter().any(|(_, body)| {
+            body.as_deref()
+                .is_some_and(|body| body.contains("nobody took the call"))
+        })
+    });
+}
+
+/// Row 1273: Ready means a model that can answer. When the call agent's account is at its usage limit, Voice says
+/// which account is out and until when, and an incoming call rings the person instead of reaching a silent agent.
+#[test]
+fn call_agent_out_of_usage_is_not_ready_and_an_incoming_call_rings_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-readiness");
+    let caller = allow_automatic_answer(&rig, true);
+    let ready = rig.status().call_agent.expect("the call agent");
+    assert!(
+        matches!(ready.state, crate::local::CallAgentState::Ready),
+        "{:?}",
+        ready.state
+    );
+    rig.person_prompt("Get ready for calls.");
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    let state = rig.harness.runtime_state();
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "dev-stub",
+                "You've hit your usage limit · resets 9pm (UTC)",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("the failed turn settles");
+    let reason = unavailable_reason(&rig.status());
+    assert!(
+        reason.contains("reached its usage limit until") && reason.contains("UTC"),
+        "{reason}"
+    );
+    assert!(reason.contains("Phone settings"), "{reason}");
+    let ringing = rig.ring(&caller);
+    assert_eq!(ringing.state, CallState::RingingIn);
+    assert!(
+        ringing
+            .agent_unavailable
+            .as_deref()
+            .is_some_and(|why| why.contains("usage limit")),
+        "{:?}",
+        ringing.agent_unavailable
+    );
+    assert!(rig.spoken().is_empty());
+}
+
+/// Row 1273: once the person switches the call agent to another account (or changes the default
+/// account) or the stopped account's reset time has passed, Voice must not stay Unavailable on a
+/// stale stop.
+#[test]
+fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-recover");
+    let state = rig.harness.runtime_state();
+    let warm_and_discover = || {
+        rig.harness
+            .block_on_test_task(state.warm_call_agent(None))
+            .unwrap();
+        let token = rig.harness.with_app(|app| {
+            app.providers()
+                .get_run_for_agent(&rig.session_id, &rig.agent_id)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_string()
+        });
+        rig.harness.list_mcp_tools(&token);
+    };
+
+    // 1. Fail a turn on dev-stub so the real failure path records a usage-limit stop.
+    rig.person_prompt("Get ready for calls.");
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "dev-stub",
+                "You've hit your usage limit · resets 9pm (UTC)",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("the failed turn settles");
+    warm_and_discover();
+    assert!(unavailable_reason(&rig.status()).contains("reached its usage limit until"));
+
+    // A Declined stop whose reset time has passed must not keep Voice Unavailable forever.
+    let now = crate::session::unix_epoch_ms();
+    rig.harness.with_app(|app| {
+        app.agents()
+            .change_usage_limit_stop(&rig.agent_id, |held| {
+                let mut stop = held.cloned().expect("recorded stop");
+                stop.state = crate::agent::UsageLimitStopState::Declined;
+                stop.resumes_at_ms = Some(now.saturating_sub(1_000));
+                stop.refused = 0;
+                Some(Some(stop))
+            })
+            .unwrap();
+    });
+    assert!(
+        matches!(
+            rig.status().call_agent.expect("the call agent").state,
+            crate::local::CallAgentState::Ready
+        ),
+        "{:?}",
+        rig.status().call_agent
+    );
+
+    // 2. Switching to another account of the same provider (or switching the default account)
+    // must ignore a stop belonging to the old account and become Ready when warmed.
+    let account_owner = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner)
+    });
+    let registry = state.provider_account_profile_registry();
+    let primary = registry
+        .create_managed(&account_owner, "claude", "Primary")
+        .unwrap();
+    let spare = registry
+        .create_managed(&account_owner, "claude", "Spare")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &primary.profile_id,
+    )
+    .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &spare.profile_id,
+    )
+    .unwrap();
+    registry
+        .set_default(&account_owner, "claude", &primary.profile_id)
+        .unwrap();
+
+    let claude_choice = |account_id: Option<String>| crate::calls::CallAgentChoice {
+        provider: "claude-p".into(),
+        model: "claude-haiku-5-5".into(),
+        account_id,
+        ..stub_choice()
+    };
+    rig.call(policy_with(claude_choice(Some(primary.profile_id.clone()))));
+    let primary_stop = crate::agent::UsageLimitStop {
+        prompt_id: "prompt-primary".into(),
+        provider: "claude-p".into(),
+        account_profile: primary.profile_id.clone(),
+        account_label: primary.label.clone(),
+        stopped_at_ms: now.saturating_sub(5_000),
+        resumes_at_ms: Some(now + 3_600_000),
+        refused: 0,
+        state: crate::agent::UsageLimitStopState::Asking,
+    };
+    let attach_primary_stop = || {
+        rig.harness.with_app(|app| {
+            app.agents()
+                .change_usage_limit_stop(&rig.agent_id, |_| Some(Some(primary_stop.clone())))
+                .unwrap();
+        });
+    };
+    attach_primary_stop();
+    let primary_reason = unavailable_reason(&rig.status());
+    assert!(
+        primary_reason.contains("reached its usage limit until")
+            && primary_reason.contains("Primary"),
+        "{primary_reason}"
+    );
+
+    // Choose another named account in Phone settings.
+    rig.call(policy_with(claude_choice(Some(spare.profile_id.clone()))));
+    attach_primary_stop();
+    let spare_reason = unavailable_reason(&rig.status());
+    assert!(
+        spare_reason.contains("getting ready") && !spare_reason.contains("usage limit"),
+        "{spare_reason}"
+    );
+
+    // An agent kept on the `"default"` selector follows changes to the provider's default account.
+    rig.harness.with_app(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude-p",
+                Some("claude-haiku-5-5".into()),
+                None,
+                Some("default".into()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    });
+    attach_primary_stop();
+    assert!(unavailable_reason(&rig.status()).contains("reached its usage limit until"));
+    registry
+        .set_default(&account_owner, "claude", &spare.profile_id)
+        .unwrap();
+    let default_spare_reason = unavailable_reason(&rig.status());
+    assert!(
+        default_spare_reason.contains("getting ready")
+            && !default_spare_reason.contains("usage limit"),
+        "{default_spare_reason}"
+    );
+
+    // Switch back to a runnable provider, warm it, and assert Ready even if the old stop lingered.
+    rig.call(policy_with(stub_choice()));
+    warm_and_discover();
+    attach_primary_stop();
+    assert!(
+        matches!(
+            rig.status().call_agent.expect("the call agent").state,
+            crate::local::CallAgentState::Ready
+        ),
+        "{:?}",
+        rig.status().call_agent
+    );
+
+    // 3. An unauthenticated / expired account must not be reported Ready.
+    let unauthenticated = registry
+        .create_managed(&account_owner, "claude", "LoggedOut")
+        .unwrap();
+    registry
+        .update_observation(
+            &account_owner,
+            "claude",
+            &unauthenticated.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    rig.call(policy_with(claude_choice(Some(
+        unauthenticated.profile_id.clone(),
+    ))));
+    let sign_in_reason = unavailable_reason(&rig.status());
+    assert!(
+        sign_in_reason.contains("LoggedOut") && sign_in_reason.contains("needs sign-in"),
+        "{sign_in_reason}"
+    );
+    registry
+        .update_observation(
+            &account_owner,
+            "claude",
+            &spare.profile_id,
+            crate::account_profile::ProviderAccountAuthState::Expired,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    rig.call(policy_with(claude_choice(Some(spare.profile_id.clone()))));
+    let expired_reason = unavailable_reason(&rig.status());
+    assert!(
+        expired_reason.contains("Spare") && expired_reason.contains("needs sign-in"),
+        "{expired_reason}"
+    );
+}
+
+/// Row 1273 (P1-1): after a mid-call failure + take_over + hangup, no stale ended AgentCall stays
+/// in `CallService::agent_calls` to hijack subsequent recovered calls (regardless of random call IDs).
+#[test]
+fn call_agent_recovers_after_take_over_and_handles_subsequent_calls_cleanly() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-post-takeover");
+    let state = rig.harness.runtime_state();
+    let warm_and_discover = || {
+        rig.harness
+            .block_on_test_task(state.warm_call_agent(None))
+            .unwrap();
+        let token = rig.harness.with_app(|app| {
+            app.providers()
+                .get_run_for_agent(&rig.session_id, &rig.agent_id)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_string()
+        });
+        rig.harness.list_mcp_tools(&token);
+        token
+    };
+
+    // Call #1 fails mid-call -> person takes over -> person hangs up -> stale entry is dropped.
+    let call_1 = call_agent_stops_on_a_usage_limit(&rig);
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until("the person has call 1", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_1 && call.handler == CallHandler::Person)
+    });
+    let hung_up = rig.call(CallCommand::Hangup {
+        call_id: call_1.clone(),
+    });
+    assert!(
+        matches!(hung_up, CallResult::Call { ref lines, .. } if !lines.is_empty()),
+        "Hangup reply keeps the call transcript lines: {hung_up:?}"
+    );
+    assert!(
+        state
+            .calls()
+            .agent_call_of(&rig.session_id, &rig.agent_id)
+            .is_none(),
+        "taken-over ended call must be removed from agent_calls once published"
+    );
+
+    // Account recovers (simulated by switching settings and switching back); repeat across
+    // multiple calls so both lower and higher random call IDs run.
+    let account_owner = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner)
+    });
+    let spare = state
+        .provider_account_profile_registry()
+        .create_managed(&account_owner, "claude", "Spare")
+        .unwrap();
+    let claude_spare = crate::calls::CallAgentChoice {
+        provider: "claude-p".into(),
+        model: "claude-haiku-5-5".into(),
+        account_id: Some(spare.profile_id),
+        ..stub_choice()
+    };
+    for round in 0..4 {
+        rig.call(policy_with(claude_spare.clone()));
+        rig.call(policy_with(stub_choice()));
+        let token = warm_and_discover();
+        let ringing = rig.ring(&format!("+120255501{round:02}"));
+        rig.call(CallCommand::Answer {
+            call_id: ringing.call_id.clone(),
+            handler: CallHandlerChoice::Agent {
+                instruction: "Take a message.".into(),
+            },
+        });
+        let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+        rig.until("end of disclosure on recovered call", || {
+            !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+        });
+        // Live call must bind to `chariox.call.speak`, never a dead `person_took_over` entry.
+        state
+            .calls()
+            .test_voice()
+            .caller_says(&format!("Caller round {round}."));
+        let heard = rig
+            .tool_as(
+                &token,
+                "chariox.call.speak",
+                serde_json::json!({ "text": "", "wait": true }),
+            )
+            .expect("listen on recovered call");
+        assert_eq!(heard["event"], "reply", "round {round}: {heard}");
+        let reply = rig
+            .tool_as(
+                &token,
+                "chariox.call.speak",
+                serde_json::json!({ "text": format!("Recovered round {round}."), "wait": false }),
+            )
+            .expect("speak on recovered call");
+        assert_eq!(reply["event"], "queued", "round {round}: {reply}");
+        if round % 2 == 0 {
+            // Fail mid-call again -> must hand over this live call, not match a dead entry.
+            let run_id = rig.harness.with_app(|app| {
+                app.providers()
+                    .get_run_for_agent(&rig.session_id, &rig.agent_id)
+                    .unwrap()
+                    .id()
+                    .to_string()
+            });
+            rig.harness
+                .block_on_test_task(state.fail_provider_run_for_test(
+                    &rig.session_id,
+                    &run_id,
+                    crate::provider::ProviderRunTermination::explicit_provider_error(
+                        "claude",
+                        "You've hit your usage limit · resets 9pm (UTC)",
+                        crate::session::unix_epoch_ms(),
+                    ),
+                ))
+                .expect("the failed turn settles");
+            rig.until("call_hand_over on recovered call", || {
+                rig.card("call_hand_over").is_some()
+            });
+            rig.answer_card("call_hand_over", "take_over");
+            rig.until("the person took over recovered call", || {
+                rig.open_calls().iter().any(|call| {
+                    call.call_id == ringing.call_id && call.handler == CallHandler::Person
+                })
+            });
+            rig.call(CallCommand::Hangup {
+                call_id: ringing.call_id.clone(),
+            });
+        } else {
+            let (modem_id, modem_call_id) = state
+                .calls()
+                .modem_identity(&ringing.call_id)
+                .expect("active modem call");
+            let (modem, _) = state.calls().test_parts();
+            modem.remote_hangup(&modem_id, &modem_call_id).unwrap();
+            rig.signal(ModemSignal::Calls);
+            rig.until("call ended after remote hangup", || {
+                rig.open_calls().is_empty()
+            });
+            // End the agent's call turn without calling hang_up so the ended entry stays until the next call.
+            let run_id = rig.harness.with_app(|app| {
+                app.providers()
+                    .get_run_for_agent(&rig.session_id, &rig.agent_id)
+                    .unwrap()
+                    .id()
+                    .to_string()
+            });
+            rig.harness
+                .block_on_test_task(state.fail_provider_run_for_test(
+                    &rig.session_id,
+                    &run_id,
+                    crate::provider::ProviderRunTermination::explicit_provider_error(
+                        "dev-stub",
+                        "connection closed",
+                        crate::session::unix_epoch_ms(),
+                    ),
+                ))
+                .expect("settle ended call turn");
+        }
+    }
+}
+
+/// Row 1273 (P1-2): a mid-call authentication/renewal failure must hand the call to the person
+/// immediately instead of sitting in silence behind a 600 s interactive `provider_auth_recovery`.
+#[test]
+fn call_agent_mid_call_auth_failure_hands_over_immediately_without_waiting_for_login_recovery() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-auth-failure");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550142");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    // Replace the active provider run entry (same run_id) with a managed Claude account so
+    // `try_provider_auth_recovery` sees a real renewable auth failure mid-call.
+    let (account_owner, run_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        (account_owner, run_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let primary = registry
+        .create_managed(&account_owner, "claude", "Primary")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &primary.profile_id,
+    )
+    .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        &rig.session_id,
+        "claude",
+        "claude",
+        &primary.profile_id,
+        "claude-sonnet-4-6",
+    )
+    .with_agent_id(&rig.agent_id);
+    let mut claude_run = crate::provider::RuntimeProviderRun::new(
+        run_id.clone(),
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-claude-call".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-claude-call-runtime".into()),
+        },
+    );
+    claude_run.mark_running();
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude",
+                Some("claude-sonnet-4-6".into()),
+                None,
+                Some(primary.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut().insert_run_for_test(claude_run);
+    });
+
+    let failed_at = std::time::Instant::now();
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "API Error: 401 refresh_token_expired",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("the auth failure settles without blocking on login recovery");
+
+    rig.until("caller hears someone is coming on auth failure", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    rig.until("call_hand_over on auth failure", || {
+        rig.card("call_hand_over").is_some()
+    });
+    assert!(
+        failed_at.elapsed() < Duration::from_secs(2),
+        "auth failure handed over within 2 s"
+    );
+    assert!(
+        rig.card("provider_auth_recovery").is_none(),
+        "must not block the live call behind an interactive login recovery card"
+    );
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until("the person has the call after auth failure", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == ringing.call_id && call.handler == CallHandler::Person)
+    });
+    // Account is marked Expired and Voice immediately refuses Ready with sign-in guidance.
+    let reason = unavailable_reason(&rig.status());
+    assert!(
+        reason.contains("Primary") && reason.contains("needs sign-in"),
+        "{reason}"
+    );
+}
+
+/// Row 1273 (P1-3): an asynchronous prompt dispatch runtime error (`fail_prompt_dispatch`) on an
+/// active agent call must hand the call over instead of leaving the answered line in silence.
+#[test]
+fn call_agent_prompt_dispatch_failure_hands_over_the_call_instead_of_going_silent() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-dispatch-fail");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550143");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let (run_id, prompt) = rig.harness.with_app(|app| {
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        let prompt = session
+            .active_prompt_for_agent(&rig.agent_id)
+            .cloned()
+            .expect("active call prompt");
+        (run_id, prompt)
+    });
+    let dispatch = crate::app::KernelPromptDispatch {
+        session_id: rig.session_id.clone(),
+        provider_run_id: run_id.clone(),
+        agent_id: rig.agent_id.clone(),
+        prompt_id: prompt.id().to_string(),
+        target_active_prompt_id: None,
+        source_attachment_id: prompt.source_attachment_id().to_string(),
+        prompt: prompt.prompt().to_string(),
+        hidden_system_context: String::new(),
+        attachments: Vec::new(),
+        prompt_origin: prompt.prompt_origin(),
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        steering: false,
+    };
+    let failed_at = std::time::Instant::now();
+    let _ = rig.harness.block_on_test_task(state.fail_prompt_dispatch(
+        dispatch,
+        crate::error::DaemonError::ProviderProtocol {
+            provider_run_id: run_id,
+            operation: "session_prompt",
+            message: "provider stdin closed unexpectedly".into(),
+        },
+    ));
+    rig.until("caller hears someone is coming on dispatch error", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    rig.until("call_hand_over on dispatch error", || {
+        rig.card("call_hand_over").is_some()
+    });
+    assert!(
+        failed_at.elapsed() < Duration::from_secs(2),
+        "dispatch error handed over within 2 s"
+    );
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until("the person has the call after dispatch error", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == ringing.call_id && call.handler == CallHandler::Person)
+    });
+}
+
+/// Row 1273 (P2-2): once `agent_failed` has fired during the 20 s hand-over window, late agent
+/// tool calls (`speak`, `send_dtmf`, `hang_up`, `hand_over`) cannot talk over or mutate the call.
+#[test]
+fn call_agent_rejects_late_speech_and_dtmf_after_mid_call_failure() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-no-late-speech");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550144");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    // Simulate the racing window after `agent_failed` fires while the agent's MCP run is still live.
+    assert!(conversation.agent_failed("the Claude account claude-1 reached its usage limit"));
+    rig.until("the caller hears someone is coming", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+
+    let speak = rig
+        .tool_as(
+            &rig.token,
+            "chariox.call.speak",
+            serde_json::json!({ "text": "Late agent words must never play.", "wait": false }),
+        )
+        .expect("speak returns ended payload");
+    assert_eq!(speak["event"], "ended", "{speak}");
+    assert_eq!(speak["spoken_chars"], 0, "{speak}");
+    assert!(
+        !rig.spoken()
+            .iter()
+            .any(|line| line.contains("Late agent words")),
+        "{:?}",
+        rig.spoken()
+    );
+    assert!(
+        rig.tool_as(
+            &rig.token,
+            "chariox.call.send_dtmf",
+            serde_json::json!({ "tones": "123" }),
+        )
+        .is_err(),
+        "DTMF must be rejected once agent_failed has fired"
+    );
+    assert!(
+        rig.tool_as(
+            &rig.token,
+            "chariox.call.hang_up",
+            serde_json::json!({ "summary": "late hangup" }),
+        )
+        .is_err(),
+        "agent hang_up must be rejected once kernel hand-over started"
+    );
+    assert!(
+        rig.tool_as(
+            &rig.token,
+            "chariox.call.hand_over",
+            serde_json::json!({ "reason": "late hand_over" }),
+        )
+        .is_err(),
+        "agent hand_over must be rejected once kernel hand-over started"
+    );
+
+    // Person can still take over cleanly.
+    rig.call(CallCommand::TakeOver {
+        call_id: ringing.call_id.clone(),
+    });
+    rig.until("the person has the call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == ringing.call_id && call.handler == CallHandler::Person)
+    });
+}
+
+/// Row 1273 (`rev-o2423b` P1): a non-auth failure returned from the structured prompt submit
+/// worker (`FinishedProviderPromptSubmitJob`) must hand the live call over via
+/// `WorkflowPromptDispatches` instead of leaving the caller in silence.
+#[test]
+fn call_agent_structured_submit_failure_hands_over_the_call_on_non_auth_error() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-structured-non-auth");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550145");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let (run_id, prompt_id) = rig.harness.with_app(|app| {
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        let prompt_id = session
+            .active_prompt_for_agent(&rig.agent_id)
+            .expect("active call prompt")
+            .id()
+            .to_string();
+        (run_id, prompt_id)
+    });
+    rig.harness.with_app_mut(|app| {
+        app.mark_active_prompt_delivery(
+            &rig.session_id,
+            &rig.agent_id,
+            &prompt_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+            Some(run_id.clone()),
+            None,
+        )
+        .unwrap();
+        app.providers()
+            .push_finished_structured_prompt_submit_for_test(
+                rig.session_id.clone(),
+                run_id.clone(),
+                rig.agent_id.clone(),
+                prompt_id,
+                Err(crate::error::DaemonError::ProviderProtocol {
+                    provider_run_id: run_id.clone(),
+                    operation: "session_prompt",
+                    message: "You've hit your usage limit · resets 9pm (UTC)".into(),
+                }),
+            );
+    });
+    let failed_at = std::time::Instant::now();
+    rig.harness.block_on_test_task(async {
+        state.reap_structured_prompt_jobs_and_dispatch();
+    });
+    rig.until(
+        "caller hears someone is coming on structured submit error",
+        || {
+            rig.spoken()
+                .iter()
+                .any(|said| said == "One moment, please.")
+        },
+    );
+    rig.until("call_hand_over on structured submit error", || {
+        rig.card("call_hand_over").is_some()
+    });
+    assert!(
+        failed_at.elapsed() < Duration::from_secs(2),
+        "structured submit error handed over within 2 s"
+    );
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert!(
+        card.message().contains("reached its usage limit until"),
+        "{}",
+        card.message()
+    );
+    assert!(rig.notices().iter().any(|(title, body)| title
+        == "Your call assistant stopped during a call"
+        && body.as_deref().is_some_and(|body| {
+            body.contains("reached its usage limit") && body.contains("is being handed to you")
+        })));
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until(
+        "the person has the call after structured submit error",
+        || {
+            rig.open_calls()
+                .iter()
+                .any(|call| call.call_id == ringing.call_id && call.handler == CallHandler::Person)
+        },
+    );
+    assert!(unavailable_reason(&rig.status()).contains("reached its usage limit until"));
+    assert!(rig.harness.with_app(|app| {
+        app.agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .usage_limit_stop()
+            .is_none()
+    }));
+}
+
+/// Row 1273 (`rev-o2423b` P1): an auth failure returned from the structured prompt submit worker
+/// (`FinishedProviderPromptSubmitJob` -> `spawn_structured_prompt_auth_recovery` ->
+/// `settle_failed_structured_prompt_submit`) must hand the live call over immediately instead of
+/// leaving the caller in silence.
+#[test]
+fn call_agent_structured_submit_auth_failure_hands_over_immediately_without_waiting_for_login_recovery(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-structured-auth");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550146");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let (account_owner, run_id, prompt_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        let prompt_id = session
+            .active_prompt_for_agent(&rig.agent_id)
+            .expect("active call prompt")
+            .id()
+            .to_string();
+        (account_owner, run_id, prompt_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let primary = registry
+        .create_managed(&account_owner, "claude", "Primary")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &primary.profile_id,
+    )
+    .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        &rig.session_id,
+        "claude",
+        "claude",
+        &primary.profile_id,
+        "claude-sonnet-4-6",
+    )
+    .with_agent_id(&rig.agent_id);
+    let mut claude_run = crate::provider::RuntimeProviderRun::new(
+        run_id.clone(),
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-claude-structured".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-claude-structured-runtime".into()),
+        },
+    );
+    claude_run.mark_running();
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude",
+                Some("claude-sonnet-4-6".into()),
+                None,
+                Some(primary.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut().insert_run_for_test(claude_run);
+        app.mark_active_prompt_delivery(
+            &rig.session_id,
+            &rig.agent_id,
+            &prompt_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+            Some(run_id.clone()),
+            None,
+        )
+        .unwrap();
+        app.providers()
+            .push_finished_structured_prompt_submit_for_test(
+                rig.session_id.clone(),
+                run_id.clone(),
+                rig.agent_id.clone(),
+                prompt_id,
+                Err(crate::error::DaemonError::ProviderProtocol {
+                    provider_run_id: run_id.clone(),
+                    operation: "session_prompt",
+                    message: "API Error: 401 refresh_token_expired".into(),
+                }),
+            );
+    });
+    let failed_at = std::time::Instant::now();
+    rig.harness.block_on_test_task(async {
+        state.reap_structured_prompt_jobs_and_dispatch();
+    });
+    rig.until(
+        "caller hears someone is coming on structured auth failure",
+        || {
+            rig.spoken()
+                .iter()
+                .any(|said| said == "One moment, please.")
+        },
+    );
+    rig.until("call_hand_over on structured auth failure", || {
+        rig.card("call_hand_over").is_some()
+    });
+    assert!(
+        failed_at.elapsed() < Duration::from_secs(2),
+        "structured auth failure handed over within 2 s"
+    );
+    assert!(
+        rig.card("provider_auth_recovery").is_none(),
+        "must not block the live call behind an interactive login recovery card"
+    );
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until(
+        "the person has the call after structured auth failure",
+        || {
+            rig.open_calls()
+                .iter()
+                .any(|call| call.call_id == ringing.call_id && call.handler == CallHandler::Person)
+        },
+    );
+    let reason = unavailable_reason(&rig.status());
+    assert!(
+        reason.contains("Primary") && reason.contains("needs sign-in"),
+        "{reason}"
+    );
+}
+
+/// Row 1273 (`chariox-reviewer` P2): `call_agent_account_refusal` must mirror OpenCode's launch
+/// auth admission (`provider_launch_request` / `require_authenticated`):
+/// - a signed-out (`NotConfigured`) OpenCode profile on a non-Go model stays `Ready`;
+/// - an `opencode-go/...` model checks the `"opencode-go"` service entry instead of top-level
+///   `profile.auth_state`.
+#[test]
+fn call_agent_opencode_readiness_matches_launch_auth_admission() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-opencode-auth");
+    let state = rig.harness.runtime_state();
+    let (account_owner, run_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        (account_owner, run_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let profile = registry
+        .create_managed(&account_owner, "opencode", "OpenCodeMain")
+        .unwrap();
+    registry
+        .update_observation(
+            &account_owner,
+            "opencode",
+            &profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        &rig.session_id,
+        "opencode",
+        "opencode",
+        &profile.profile_id,
+        "opencode/big-pickle",
+    )
+    .with_agent_id(&rig.agent_id);
+    let mut opencode_run = crate::provider::RuntimeProviderRun::new(
+        run_id.clone(),
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-opencode-call".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-opencode-call-runtime".into()),
+        },
+    );
+    opencode_run.mark_running();
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "opencode",
+                Some("opencode/big-pickle".into()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut().insert_run_for_test(opencode_run);
+    });
+    state.calls().record_call_tools(&run_id);
+
+    // 1. Signed-out OpenCode profile on a non-Go model is allowed to launch -> Ready.
+    assert!(
+        matches!(
+            rig.status().call_agent.expect("the call agent").state,
+            crate::local::CallAgentState::Ready
+        ),
+        "signed-out OpenCode profile on non-Go model must be Ready: {:?}",
+        rig.status().call_agent
+    );
+
+    // 2. Top-level Authenticated (via another service) with missing/expired `opencode-go` service
+    // must be Unavailable when the call agent uses an `opencode-go/...` model.
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "opencode",
+        &profile.profile_id,
+    )
+    .unwrap();
+    registry
+        .update_services(
+            &account_owner,
+            "opencode",
+            &profile.profile_id,
+            vec![crate::account_profile::ProviderAccountService {
+                service_id: "anthropic".into(),
+                label: "Anthropic".into(),
+                auth_state: crate::account_profile::ProviderAccountAuthState::Authenticated,
+                credential_type:
+                    crate::account_profile::ProviderAccountServiceCredentialType::ApiKey,
+                billing_kind: None,
+            }],
+        )
+        .unwrap();
+    rig.harness.with_app(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "opencode",
+                Some("opencode-go/minimax-m2.5".into()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    });
+    let missing_go_reason = unavailable_reason(&rig.status());
+    assert!(
+        missing_go_reason.contains("OpenCodeMain") && missing_go_reason.contains("needs sign-in"),
+        "{missing_go_reason}"
+    );
+    registry
+        .update_services(
+            &account_owner,
+            "opencode",
+            &profile.profile_id,
+            vec![
+                crate::account_profile::ProviderAccountService {
+                    service_id: "anthropic".into(),
+                    label: "Anthropic".into(),
+                    auth_state: crate::account_profile::ProviderAccountAuthState::Authenticated,
+                    credential_type:
+                        crate::account_profile::ProviderAccountServiceCredentialType::ApiKey,
+                    billing_kind: None,
+                },
+                crate::account_profile::ProviderAccountService {
+                    service_id: "opencode-go".into(),
+                    label: "OpenCode Go".into(),
+                    auth_state: crate::account_profile::ProviderAccountAuthState::Expired,
+                    credential_type:
+                        crate::account_profile::ProviderAccountServiceCredentialType::ApiKey,
+                    billing_kind: None,
+                },
+            ],
+        )
+        .unwrap();
+    let expired_go_reason = unavailable_reason(&rig.status());
+    assert!(
+        expired_go_reason.contains("OpenCodeMain") && expired_go_reason.contains("needs sign-in"),
+        "{expired_go_reason}"
+    );
+
+    // 3. Once `opencode-go` itself is Authenticated, Voice is Ready.
+    registry
+        .update_services(
+            &account_owner,
+            "opencode",
+            &profile.profile_id,
+            vec![crate::account_profile::ProviderAccountService {
+                service_id: "opencode-go".into(),
+                label: "OpenCode Go".into(),
+                auth_state: crate::account_profile::ProviderAccountAuthState::Authenticated,
+                credential_type:
+                    crate::account_profile::ProviderAccountServiceCredentialType::ApiKey,
+                billing_kind: None,
+            }],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            rig.status().call_agent.expect("the call agent").state,
+            crate::local::CallAgentState::Ready
+        ),
+        "authenticated opencode-go service must be Ready: {:?}",
+        rig.status().call_agent
+    );
+}
+
 #[test]
 fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
     crate::test_support::isolated_env_test!();

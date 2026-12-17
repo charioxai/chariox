@@ -402,6 +402,27 @@ microphone and speaker.
   on-device Snapdragon 845 TTS speed, `AP-13` kiosk mic) stay marked
   `BLOCKED: device` until the OnePlus 6 arrives.
 
+### When the call agent cannot go on (row 1273)
+
+A turn of the call agent that ends in failure while it is on a call — including a
+usage limit, mid-call auth failure (without waiting for interactive sign-in
+recovery), prompt dispatch runtime error, provider error or missing model — goes to
+`call_agent_turn_failed` (`runtime/state/call_agent_failure.rs`). A completed,
+answered-elsewhere or cancelled turn does not count. `AgentConversation::agent_failed`
+clears any queued agent speech, makes the voice say "One moment, please." at once,
+notes the reason in the transcript, and stops late agent speech/DTMF/hang-up/hand-over
+tool calls from talking over the hand-over. The kernel then raises the same
+`call_hand_over` card the agent's `hand_over` uses, so the phone and the desktop
+banner can take the call. The card names the account and, for a limit, when it is
+back. While the card waits, the caller hears a hold line every 8 s. The person also
+gets a high-priority inbox notice. If nobody takes the call, the kernel says goodbye,
+ends the call, and the post-call notice says why. Phone-call turns never arm an
+automatic `UsageLimitStop` continuation (so finished calls cannot redial hours later).
+The call agent is Ready only while its account is signed in and not at its usage
+limit; otherwise it is `unavailable` with the account (and reset time for a limit),
+and incoming calls ring the person. Once the account recovers, resets, or is switched
+in Phone settings, Voice is Ready again.
+
 ## Protocol shapes (proposed; awaiting allocated local version > 1032)
 
 Relay peer protocol stays unchanged (`460`) for P1 and P2.

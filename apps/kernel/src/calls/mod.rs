@@ -150,6 +150,16 @@ pub(crate) enum CallAgentStartBlock {
     Failed,
 }
 
+/// Account exhaustion observed on a call-agent turn (row 1273), kept on the call service instead
+/// of arming a `UsageLimitStop` continuation that could redial a finished phone call hours later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallAgentUsageLimit {
+    pub provider: String,
+    pub account_profile: String,
+    pub stopped_at_ms: u64,
+    pub reset_at_ms: Option<u64>,
+}
+
 struct CallServiceState {
     policy: CallPolicy,
     policy_warning: Option<&'static str>,
@@ -159,6 +169,8 @@ struct CallServiceState {
     discovered_run: Option<String>,
     /// Why the call agent could not start, until it connects or the person chooses again.
     start_block: Option<CallAgentStartBlock>,
+    /// Account limit hit on a call turn; clears at reset, on capacity recovery, or account switch.
+    call_agent_usage_limit: Option<CallAgentUsageLimit>,
     /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
     /// The voice-capable modem the kernel watches.
@@ -354,6 +366,7 @@ impl CallService {
                 call_agent,
                 discovered_run: None,
                 start_block: None,
+                call_agent_usage_limit: None,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
@@ -429,6 +442,23 @@ impl CallService {
         let mut state = self.lock();
         if state.start_block != block {
             state.start_block = block;
+            drop(state);
+            self.changes.record_change();
+        }
+    }
+
+    pub(crate) fn call_agent_usage_limit(&self) -> Option<CallAgentUsageLimit> {
+        self.lock().call_agent_usage_limit.clone()
+    }
+
+    pub(crate) fn record_call_agent_usage_limit(&self, limit: CallAgentUsageLimit) {
+        self.lock().call_agent_usage_limit = Some(limit);
+        self.changes.record_change();
+    }
+
+    pub(crate) fn clear_call_agent_usage_limit(&self) {
+        let mut state = self.lock();
+        if state.call_agent_usage_limit.take().is_some() {
             drop(state);
             self.changes.record_change();
         }

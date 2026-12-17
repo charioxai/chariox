@@ -48,6 +48,8 @@ pub const HOLD_FOR_CALLER: Duration = Duration::from_secs(5);
 pub const QUESTION_WAIT: Duration = Duration::from_secs(45);
 /// What the cascade says first when the live voice failed during the call.
 pub const VOICE_RESUMED: &str = "Sorry, the line dropped for a moment. Please go on.";
+/// What the caller hears at once when the agent cannot go on (row 1273).
+pub const AGENT_FAILED_LINE: &str = "One moment, please.";
 /// The rules of every agent call, for the agent and for a live voice that talks for it.
 pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. Do not \
      agree to any amount, contract, payment or cancellation. Do not give card, bank, ID, address, location, schedule \
@@ -190,6 +192,8 @@ struct ConversationState {
     farewell: bool,
     /// Why the live voice could not start or stopped, as the person reads it.
     live_failure: Option<String>,
+    /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
+    agent_failed: Option<String>,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -321,6 +325,10 @@ impl AgentConversation {
         self.lock().ended
     }
 
+    pub fn has_agent_failed(&self) -> bool {
+        self.lock().agent_failed.is_some()
+    }
+
     pub fn is_agent_speaking(&self) -> bool {
         let state = self.lock();
         state.agent_speaking || !state.speech.is_empty()
@@ -341,6 +349,9 @@ impl AgentConversation {
             let mut state = self.lock();
             if let Some(end) = state.ended {
                 return (Heard::Ended(end), 0);
+            }
+            if state.agent_failed.is_some() {
+                return (Heard::Ended(ConversationEnd::CallEnded), 0);
             }
             // Words while the live voice waits on a question are its answer, not guidance. Listening (no words)
             // leaves the question open for the agent's next words.
@@ -404,15 +415,18 @@ impl AgentConversation {
             let notified = self.changed.notified();
             let deadline = {
                 let mut state = self.lock();
-                if let Some(heard) = state.heard.pop_front() {
-                    state.reply = ReplyWindow::Ready;
-                    return (heard, spoken);
-                }
                 if let Some(end) = state.ended {
                     return (
                         Heard::Ended(end),
                         if state.ended_unsaid { 0 } else { spoken },
                     );
+                }
+                if state.agent_failed.is_some() {
+                    return (Heard::Ended(ConversationEnd::CallEnded), spoken);
+                }
+                if let Some(heard) = state.heard.pop_front() {
+                    state.reply = ReplyWindow::Ready;
+                    return (heard, spoken);
                 }
                 if state.agent_speaking || !state.speech.is_empty() || state.caller_speaking {
                     None
@@ -453,6 +467,34 @@ impl AgentConversation {
 
     pub(super) fn farewell_queued(&self) -> bool {
         self.lock().farewell
+    }
+
+    /// The agent cannot go on (row 1273): the caller hears at once that someone is coming and the transcript says why.
+    /// False when it was already known, so the kernel hands the call over once.
+    pub fn agent_failed(&self, reason: &str) -> bool {
+        {
+            let mut state = self.lock();
+            if state.ended.is_some() || state.agent_failed.is_some() {
+                return false;
+            }
+            state.agent_failed = Some(reason.trim().to_string());
+            state.speech.clear();
+            state.speech.push_back(AGENT_FAILED_LINE.to_string());
+        }
+        self.push_line(
+            LineSpeaker::Note,
+            &format!("The assistant cannot go on: {}", reason.trim()),
+        );
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// The kernel's own words while it holds the line for the person, after the agent could not go on.
+    pub fn say_for_kernel(&self, text: &str) {
+        let mut state = self.lock();
+        if state.ended.is_none() {
+            state.speech.push_back(text.trim().to_string());
+        }
     }
 
     /// Waits until the agent's queued words have been played (or the call ended), at most `within`.
