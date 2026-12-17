@@ -1175,7 +1175,8 @@ test('MP-08/MP-10/MP-11 band dispatch announces the person selection before Chro
 test("row 1341: a window the window manager placed away from Chrome's own position still binds", async t => {
   const placed = { id: 0x40000b, x: 10, y: 10, width: 1280, height: 887, visible: true, focused: true, override_redirect: false, transient_for: 0, frame_insets: [4, 4, 0, 4] };
   const helper = { id: 0x400007, x: 0, y: 0, width: 162, height: 64, visible: false, focused: false, override_redirect: false, transient_for: 0 };
-  const { host, windows } = fake({ rows: [placed, helper], bounds: { left: 0, top: 0, width: 1280, height: 887, windowState: "normal" }, viewport: { width: 1272, height: 796 } });
+  const sibling = { id: 0x400008, x: 0, y: 0, width: 200, height: 100, visible: true, focused: false, override_redirect: false, transient_for: 0 };
+  const { host, windows } = fake({ rows: [sibling, placed, helper], bounds: { left: 0, top: 0, width: 1280, height: 887, windowState: "normal" }, viewport: { width: 1272, height: 796 } });
   const real = new OwnedDisplay((await import("node:os")).tmpdir());
   try { await real.start(); } catch { return t.skip("no Xvfb"); }
   try {

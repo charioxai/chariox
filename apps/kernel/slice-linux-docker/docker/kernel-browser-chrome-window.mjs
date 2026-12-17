@@ -117,8 +117,13 @@ export class ChromeWindows {
     // (with or without its GTK shadow insets) identifies the window; the position only tells apart two of that size.
     const sized = rows.filter(r => r.visible && !r.override_redirect && r.transient_for === 0 && (
       r.width === physical.width && r.height === physical.height ||
-      r.width - r.frame_insets[0] - r.frame_insets[1] === physical.width && r.height - r.frame_insets[2] - r.frame_insets[3] === physical.height));
-    const placed = sized.filter(r => r.x === physical.x && r.y === physical.y);
+      Array.isArray(r.frame_insets) && r.frame_insets.length === 4 &&
+        r.width - r.frame_insets[0] - r.frame_insets[1] === physical.width &&
+        r.height - r.frame_insets[2] - r.frame_insets[3] === physical.height));
+    const placed = sized.filter(r =>
+      r.x === physical.x && r.y === physical.y ||
+      Array.isArray(r.frame_insets) && r.frame_insets.length === 4 &&
+        r.x + r.frame_insets[0] === physical.x && r.y + r.frame_insets[2] === physical.y);
     const tabbed = placed.length === 1 ? placed : sized;
     // Exactly one match or no binding: never the "closest" window.
     if (tabbed.length !== 1 || !live()) throw new UserDomainRefusal('stale_reference');

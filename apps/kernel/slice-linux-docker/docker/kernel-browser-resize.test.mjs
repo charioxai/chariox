@@ -379,3 +379,74 @@ test('row 634: spoofed plain Error cannot impersonate ResizeRefusal through host
  assert(!reply.error.message.includes('private-canary'),reply.error.message);
  assert.match(reply.error.message,/MD-2: host browser operation failed/);
 });
+
+// Row 1341: candidate 0 arm64 ran headed Chromium on a kernel-owned Xvfb desktop without --features native-display,
+// so CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER was unset and every resize failed with native_window_inventory_retired.
+// Chrome on headed Linux also clamps narrow phone windows to a 500 px page width (508 px outer with 4+4 GTK insets).
+test('row 1341: headed owned desktop without native-display worker resizes phone viewports cleanly across OS min-width clamps',async()=>{
+ const savedWorker=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ try{
+  const tab={tab_id:'t',target_id:'T'};
+  const bounds={left:0,top:0,width:1280,height:887,windowState:'normal'};
+  const native={target_id:'T',width:1272,height:796};
+  const layouts=[];
+  const stream={tab_id:'t',parked:false,invalidate(){}};
+  let inventoryCalls=0;
+  const host={
+   generation:1,
+   tabs:new Map([['t',tab]]),
+   displays:new Map([['s',stream]]),
+   pageSize:()=>layouts.at(-1)??{width:1280,height:800},
+   browser:{
+    nativeViewport:async()=>({...native}),
+    resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p)=>{
+     if(m==='Browser.setWindowBounds'){
+      bounds.width=Math.max(508,p.bounds.width);
+      bounds.height=p.bounds.height;
+      native.width=bounds.width-8;
+      native.height=bounds.height-91;
+     }
+     return {windowId:7,bounds:{...bounds}};
+    }}}),
+   },
+   chromium:{desktop:{binding:()=>({})},display:{owned:true}},
+   chromeWindows:{
+    resolve:async()=>{inventoryCalls++;throw Error('MP-11: native window inventory lease');},
+    current:()=>{throw Error('MP-11: native window inventory lease');},
+    retire(){},
+   },
+   nativeWindowInventoryAvailable:KernelBrowserHost.prototype.nativeWindowInventoryAvailable,
+   rebindWindows:KernelBrowserHost.prototype.rebindWindows,
+   closeCompositors:async()=>{},
+   setLayout:async(_t,_owner,size)=>{layouts.push(size);},
+   stateSignal:{notify(){}},
+  };
+  assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:390,height:704}),{width:390,height:704});
+  assert.equal(bounds.width,508,'Chromium clamps narrow headed windows to 508 px outer');
+  assert.equal(bounds.height,795,'height keeps exact 91 px window inset');
+  // Second phone resize and desktop restore must keep exact 8x91 insets despite the prior 508 px clamp.
+  assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:390,height:660}),{width:390,height:660});
+  assert.equal(bounds.height,751);
+  assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1280,height:800}),{width:1280,height:800});
+  assert.equal(bounds.width,1288);
+  assert.equal(bounds.height,891);
+  assert.deepEqual(layouts,[{width:390,height:704},{width:390,height:660},{width:1280,height:800}]);
+  assert.equal(inventoryCalls,0,'must not attempt native X11 window inventory without a native-display worker');
+ }finally{
+  if(savedWorker!==undefined)process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=savedWorker;
+ }
+});
+
+test('row 1341: headed owned desktop without native-display refuses clearly when tab viewport is unavailable',async()=>{
+ const savedWorker=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ try{
+  const {host,tab}=fixture();
+  host.nativeWindowInventoryAvailable=KernelBrowserHost.prototype.nativeWindowInventoryAvailable;
+  host.browser.nativeViewport=async()=>null;
+  await assert.rejects(resizeBrowserPage(host,tab,{...command,width:390,height:704}),error=>error.reason==='geometry_unavailable');
+ }finally{
+  if(savedWorker!==undefined)process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=savedWorker;
+ }
+});

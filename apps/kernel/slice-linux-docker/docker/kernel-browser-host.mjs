@@ -501,9 +501,12 @@ export class KernelBrowserHost {
       this.stateSignal.notify();
     } catch (error) { await this.stopNow({ recovering: true, preserveDesktop }); throw error; }
   }
+  nativeWindowInventoryAvailable() {
+    return Boolean(process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER);
+  }
   // MP-08/MP-10/MP-11: native binding changes stay on the host mutation lane.
   async rebindWindows({ rethrow = false } = {}) {
-    if (!this.chromium.display) return;
+    if (!this.chromium.display || (this.nativeWindowInventoryAvailable && !this.nativeWindowInventoryAvailable())) return;
     try { await this.chromeWindows.resolve(); }
     catch (error) {
       this.chromeWindows.retire('window_changed');
