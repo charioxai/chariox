@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use futures_util::{stream, StreamExt as _};
+use futures_util::{StreamExt as _, stream};
 use http_body_util::StreamBody;
 use hyper::body::Frame;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -95,7 +95,11 @@ impl CatalogMonitor {
             .into_iter()
             .map(|token| {
                 let listing = router.runtime_catalog_listing(&token);
-                (token, listing)
+                let provider = router
+                    .runtime_mcp_provider_run(&token)
+                    .map(|run| run.provider().to_owned())
+                    .unwrap_or_default();
+                (token, listing, provider)
             })
             .collect::<Vec<_>>();
         // Read after computing, so a run seeded meanwhile is not dropped.
@@ -109,7 +113,7 @@ impl CatalogMonitor {
             catalogs.retain(|token, _| running.contains(token));
             router.lean_loads().retain_runs(&running);
             router.retain_sticky_conditional_tools(&running);
-            for (token, listing) in next {
+            for (token, listing, provider) in next {
                 if !running.contains(&token) {
                     continue;
                 }
@@ -118,7 +122,9 @@ impl CatalogMonitor {
                         if current.listing == listing {
                             continue;
                         }
-                        if !reload_view(&current.listing).eq(reload_view(&listing)) {
+                        if !reload_view(&current.listing, &provider)
+                            .eq(reload_view(&listing, &provider))
+                        {
                             changed.push(token);
                         }
                         current.listing = listing;
@@ -150,10 +156,13 @@ impl CatalogMonitor {
     }
 }
 
-fn reload_view(listing: &Listing) -> impl Iterator<Item = &(String, String, Value)> {
+fn reload_view<'a>(
+    listing: &'a Listing,
+    provider: &'a str,
+) -> impl Iterator<Item = &'a (String, String, Value)> {
     listing
         .iter()
-        .filter(|tool| crate::runtime::state::arms_catalog_reload(&tool.0))
+        .filter(move |tool| crate::runtime::state::arms_catalog_reload(&tool.0, provider))
 }
 
 fn changes() -> &'static broadcast::Sender<()> {

@@ -146,11 +146,11 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         "instructions should point Antigravity at underscore wire names: {instructions}"
     );
 
-    let agy_tools = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await
-        ["result"]["tools"]
-        .as_array()
-        .expect("antigravity tools should be an array")
-        .clone();
+    let agy_tools =
+        rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]["tools"]
+            .as_array()
+            .expect("antigravity tools should be an array")
+            .clone();
     let codex_tools = rpc(
         &codex_router,
         CODEX_TOKEN,
@@ -210,9 +210,12 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         .iter()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
+    // Antigravity can always find the Room-state tools; Codex lists them only once its Room has a wait or sub-agent.
+    let room_state_tools =
+        crate::transport::runtime_tools::on_demand_agent_event_tool_specs().len();
     assert_eq!(
         (agy_tools.len() - 1) + available.len(),
-        codex_tools.len(),
+        codex_tools.len() + room_state_tools,
         "antigravity upfront + discoverable tools should cover the full Chariox runtime catalog"
     );
 
@@ -1001,8 +1004,11 @@ async fn antigravity_tools_list_normalizes_schemas_and_fits_agy_wire_budget() {
         .expect("codex tools should be an array")
         .clone();
 
-    // Codex lists the whole catalog; Antigravity's loaded catalog adds its `chariox_tools_find`.
-    assert_eq!(agy_tools.len(), codex_tools.len() + 1);
+    // Antigravity's loaded catalog adds its `chariox_tools_find` and the Room-state tools Codex lists only once its
+    // Room has a wait or sub-agent.
+    let room_state_tools =
+        crate::transport::runtime_tools::on_demand_agent_event_tool_specs().len();
+    assert_eq!(agy_tools.len(), codex_tools.len() + 1 + room_state_tools);
 
     let mut total_agy_wire_bytes = 0usize;
     for tool in &agy_tools {

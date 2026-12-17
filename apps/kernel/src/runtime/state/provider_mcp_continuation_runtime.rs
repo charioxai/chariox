@@ -42,8 +42,12 @@ impl KernelRuntimeState {
         &self,
         token: &str,
     ) -> Vec<(String, String, serde_json::Value)> {
+        let provider = self
+            .provider_run_for_auth_token(token)
+            .map(|run| run.provider().to_owned())
+            .unwrap_or_default();
         let mut tools = self.runtime_catalog_listing(token);
-        tools.retain(|tool| arms_catalog_reload(&tool.0));
+        tools.retain(|tool| arms_catalog_reload(&tool.0, &provider));
         tools
     }
 
@@ -539,13 +543,29 @@ pub(super) fn catalog_continuation_context(mcp_name: &str) -> Result<String, Dae
     let (hidden_system_context, _manifest) =
         crate::prompt_assembly::PromptAssemblyService::from_env()?
             .assemble_mcp_skill_continuation_context(mcp_name)?;
-    Ok(format!("{hidden_system_context}\nContinue the original request directly. Keep runtime setup, tool loading and snapshots out of visible replies. Tell the person only what they need to do or what result changed."))
+    Ok(format!(
+        "{hidden_system_context}\nContinue the original request directly. Keep runtime setup, tool loading and snapshots out of visible replies. Tell the person only what they need to do or what result changed."
+    ))
 }
 
 /// MP-08/MP-10/MP-11 A04/A06: a sudo window lists its tools only while live
 /// and reloads the provider itself before its first turn. Counting them would
 /// let a later unrelated change arm a continuation that replays whichever
 /// ordinary prompt is active.
-pub(crate) fn arms_catalog_reload(tool: &str) -> bool {
-    tool != sudo::SUDO_TOOL
+///
+/// The Room-state tools appear for every run in a Room the moment any agent
+/// there waits or gets a sub-agent. A provider that consumes tools/list_changed
+/// sees them in place; only one that cannot (Codex) needs the reload.
+pub(crate) fn arms_catalog_reload(tool: &str, provider: &str) -> bool {
+    if tool == sudo::SUDO_TOOL {
+        return false;
+    }
+    if tool == "chariox.events.cancel_wait" || tool == "chariox.agents.hide_sub_agents" {
+        return !crate::provider::provider_descriptor(provider).is_some_and(|descriptor| {
+            descriptor
+                .capabilities
+                .refreshes_mcp_catalog_by_notification
+        });
+    }
+    true
 }

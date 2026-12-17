@@ -250,7 +250,9 @@ async fn every_provider_lists_each_runtime_tool_once_by_its_canonical_name() {
                 "STARTUP {provider} sub_agent={sub_agent} tools={} json_bytes={} instructions_bytes={}",
                 tools.len(),
                 tools.iter().map(model_visible_bytes).sum::<usize>(),
-                initialize["result"]["instructions"].as_str().map_or(0, str::len),
+                initialize["result"]["instructions"]
+                    .as_str()
+                    .map_or(0, str::len),
             );
             if !sub_agent {
                 let mut sizes: Vec<(usize, &str)> = tools
@@ -676,10 +678,7 @@ async fn row1256_wait_and_sub_agent_tools_stay_out_of_initial_catalog_and_load_o
         .runtime_mcp_provider_run(claude_token)
         .expect("claude run should exist");
     let room_id = run.session_id().to_owned();
-    let root_agent_id = run
-        .agent_instance_id()
-        .expect("root agent id")
-        .to_owned();
+    let root_agent_id = run.agent_instance_id().expect("root agent id").to_owned();
     let child = claude_router
         .runtime_state()
         .spawn_agent_for_test(crate::agent::CreateAgentRequest::new(&room_id, "claude"))
@@ -802,10 +801,7 @@ async fn row1256_codex_mid_session_sub_agent_and_wait_arm_one_sticky_catalog_rel
         .runtime_mcp_provider_run(codex_token)
         .expect("codex run should exist");
     let room_id = run.session_id().to_owned();
-    let root_agent_id = run
-        .agent_instance_id()
-        .expect("root agent id")
-        .to_owned();
+    let root_agent_id = run.agent_instance_id().expect("root agent id").to_owned();
 
     // 1. Mid-session sub-agent spawn arms ONE catalog reload for Codex and sticks.
     let child = codex_router
@@ -931,5 +927,165 @@ async fn row1256_codex_mid_session_sub_agent_and_wait_arm_one_sticky_catalog_rel
     assert!(
         listed_names(&after_cancel).contains(&"chariox.events.cancel_wait".to_owned()),
         "chariox.events.cancel_wait stays sticky until the run ends"
+    );
+}
+
+/// One Room with one running agent per provider; returns the router and each
+/// provider's runtime MCP token.
+fn mixed_provider_room_router(providers: &[(&str, &str)]) -> (Arc<CommandRouter>, Vec<String>) {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-tool-loading-room-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).expect("test root should be created");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let (session, first_agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            root.to_string_lossy(),
+            root.to_string_lossy(),
+        ))
+        .expect("session should be created");
+    let mut tokens = Vec::new();
+    for (index, &(provider, model)) in providers.iter().enumerate() {
+        let agent_id = if index == 0 {
+            first_agent.id().to_owned()
+        } else {
+            app.spawn_agent(crate::agent::CreateAgentRequest::new(
+                session.id(),
+                provider,
+            ))
+            .expect("agent should spawn")
+            .id()
+            .to_owned()
+        };
+        let token = format!("row1256-room-{provider}");
+        let request = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            provider,
+            provider,
+            "default",
+            model,
+        )
+        .with_agent_id(&agent_id)
+        .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+        .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+            "http://127.0.0.1:1/mcp",
+            &token,
+        ));
+        insert_run_for_request(&mut app, &format!("provider-run-room-{provider}"), &request);
+        tokens.push(token);
+    }
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    (router, tokens)
+}
+
+#[tokio::test]
+async fn row1256_room_wait_and_sub_agent_arm_a_reload_only_for_the_codex_run() {
+    let (router, tokens) = mixed_provider_room_router(&[
+        ("codex", "gpt-5.4"),
+        ("claude", "claude-sonnet-5-5"),
+        ("opencode", "opencode/glm-5.3-flash"),
+        ("antigravity", "gemini-3-pro"),
+    ]);
+    let monitor = super::super::catalog::CatalogMonitor::new();
+    assert_eq!(
+        monitor.refresh(&router),
+        0,
+        "the first refresh records the baseline"
+    );
+
+    let codex = router
+        .runtime_mcp_provider_run(&tokens[0])
+        .expect("codex run should exist");
+    let room_id = codex.session_id().to_owned();
+    let root_agent_id = codex.agent_instance_id().expect("root agent id").to_owned();
+
+    // A sub-agent appears in the Room.
+    let child = router
+        .runtime_state()
+        .spawn_agent_for_test(crate::agent::CreateAgentRequest::new(&room_id, "codex"))
+        .expect("sub-agent should spawn");
+    router
+        .runtime_state()
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: room_id.clone(),
+                agent_id: child.id().to_owned(),
+                parent_agent_id: Some(root_agent_id.clone()),
+            },
+        )
+        .await
+        .expect("sub-agent parent should be set");
+    assert_eq!(
+        monitor.refresh(&router),
+        1,
+        "a sub-agent arms a reload only for the Codex run"
+    );
+
+    // A wait starts in the Room.
+    let runtime = router.runtime_state();
+    let store = runtime.durable_state_store();
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            room: room_id.clone(),
+            agent: root_agent_id.clone(),
+            prompt: "row1256-room-wait-work".into(),
+            run: Some(codex.id().into()),
+            now,
+        })
+        .expect("task should begin");
+    let wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(serde_json::json!({
+            "id": "row1256-room-timer",
+            "task_id": "row1256-room-wait-work",
+            "room_id": room_id,
+            "agent_id": root_agent_id,
+            "registration_id": "completion-row1256-room-timer",
+            "kind": "timer",
+            "label": "row1256 room wait",
+            "detail": { "declared": true },
+            "state": "scheduled",
+            "created_at_ms": now,
+            "verified_at_ms": null,
+            "next_due_ms": now + 60_000,
+            "interval_ms": null,
+            "command": [],
+            "match_text": null,
+            "matched_at_ms": null,
+            "pid": null,
+            "exit_code": null,
+            "fire_count": 0,
+            "missed_fires": 0,
+            "last_fired_at_ms": null,
+            "last_sequence": null,
+            "last_delivery": null,
+            "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null,
+            "alerted_sequence": null
+        }))
+        .expect("wake json should parse");
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::CreateWake {
+                task: "row1256-room-wait-work".into(),
+                prompt: "row1256-room-wait-work".into(),
+                wake,
+            },
+        )
+        .expect("wake should be created");
+    assert_eq!(
+        monitor.refresh(&router),
+        1,
+        "a wait arms a reload only for the Codex run"
     );
 }
