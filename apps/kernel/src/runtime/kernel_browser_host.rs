@@ -4,7 +4,9 @@ use super::browser_controller_process::{
     RetireLane,
 };
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
-use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
+use super::kernel_browser_actors::{
+    HandoffTabReservation, KernelBrowserActors, DESKTOP_VIEWER_LEASE,
+};
 use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
@@ -29,6 +31,10 @@ pub(crate) struct KernelBrowserHost {
     terminal_leases: terminal_lease::TerminalLeases,
     person_inputs: Arc<person_input::PersonInputs>,
 }
+/// Stop an idle kernel browser (node controller + Chromium) after this long with 0 open tabs
+/// and no active browser/desktop viewer.
+pub(crate) const IDLE_BROWSER_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct HostState {
     browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
@@ -48,8 +54,72 @@ struct HostState {
     actors: BTreeMap<String, Arc<Mutex<KernelBrowserActors>>>,
     loaded: BTreeSet<(String, String, KernelBrowserCapability)>,
     download_sessions: BTreeMap<String, BTreeSet<String>>,
+    /// Last non-passive activity per user browser, used to reap idle 0-tab controllers.
+    last_activity: BTreeMap<String, std::time::Instant>,
+    /// Active browser/mirror display subscriptions per user: subscription_id -> (actor_id, expiry).
+    display_subscriptions: BTreeMap<String, BTreeMap<String, (String, std::time::Instant)>>,
+    idle_reap_in_flight: bool,
 }
 impl HostState {
+    fn touch_activity(&mut self, user: &str, now: std::time::Instant) {
+        self.last_activity.insert(user.into(), now);
+    }
+
+    fn record_display_subscription(
+        &mut self,
+        user: &str,
+        subscription_id: &str,
+        actor_id: &str,
+        now: std::time::Instant,
+    ) {
+        let subscriptions = self.display_subscriptions.entry(user.into()).or_default();
+        subscriptions.retain(|_, (_, expiry)| *expiry > now);
+        subscriptions.insert(
+            subscription_id.into(),
+            (actor_id.into(), now + DESKTOP_VIEWER_LEASE),
+        );
+    }
+
+    fn renew_display_subscription(
+        &mut self,
+        user: &str,
+        subscription_id: &str,
+        now: std::time::Instant,
+    ) {
+        if let Some(subscriptions) = self.display_subscriptions.get_mut(user) {
+            if let Some((_, expiry)) = subscriptions.get_mut(subscription_id) {
+                *expiry = now + DESKTOP_VIEWER_LEASE;
+            }
+        }
+    }
+
+    fn remove_display_subscription(&mut self, user: &str, subscription_id: &str) {
+        if let Some(subscriptions) = self.display_subscriptions.get_mut(user) {
+            subscriptions.remove(subscription_id);
+            if subscriptions.is_empty() {
+                self.display_subscriptions.remove(user);
+            }
+        }
+    }
+
+    fn has_active_display_subscription(&mut self, user: &str, now: std::time::Instant) -> bool {
+        let Some(subscriptions) = self.display_subscriptions.get_mut(user) else {
+            return false;
+        };
+        subscriptions.retain(|_, (_, expiry)| *expiry > now);
+        if subscriptions.is_empty() {
+            self.display_subscriptions.remove(user);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn clear_idle_tracking(&mut self, user: &str) {
+        self.last_activity.remove(user);
+        self.display_subscriptions.remove(user);
+    }
+
     fn check_open(&self) -> Result<(), String> {
         if self.stopped {
             return Err("MD integration: browser host is shut down".into());
@@ -202,16 +272,26 @@ impl KernelBrowserHost {
                 .get(session)
                 .into_iter()
                 .flatten()
-                .filter_map(|user| state.browsers.get(user).cloned())
+                .filter_map(|user| {
+                    state
+                        .browsers
+                        .get(user)
+                        .cloned()
+                        .map(|backend| (user.clone(), backend))
+                })
                 .collect()
         };
-        for backend in backends {
+        for (user, backend) in backends {
             let mut backend = backend
                 .lock()
                 .map_err(|_| "browser backend lock poisoned")?;
             if !backend.host_is_live()? {
                 // The controller retires its stopped predecessor's artifacts without launching Chrome.
                 backend.start()?;
+                self.inner
+                    .lock()
+                    .map_err(|_| "browser host lock poisoned")?
+                    .touch_activity(&user, std::time::Instant::now());
             }
             backend
                 .host_request_classified(
@@ -564,18 +644,20 @@ impl KernelBrowserHost {
             result.map_err(crate::error::HostFailure::Other)?;
             self.check_admission(admission)?;
             if restart {
-                self.inner
+                let mut state = self
+                    .inner
                     .lock()
-                    .map_err(|_| "MD-2: browser host lock poisoned")?
-                    .stopped_by_request
-                    .remove(user);
+                    .map_err(|_| "MD-2: browser host lock poisoned")?;
+                state.stopped_by_request.remove(user);
+                state.clear_idle_tracking(user);
                 params["op"] = "start".into();
             } else {
-                self.inner
+                let mut state = self
+                    .inner
                     .lock()
-                    .map_err(|_| "MD-2: browser host lock poisoned")?
-                    .stopped_by_request
-                    .insert(user.into());
+                    .map_err(|_| "MD-2: browser host lock poisoned")?;
+                state.stopped_by_request.insert(user.into());
+                state.clear_idle_tracking(user);
                 return Ok(serde_json::json!({ "state": "stopped", "tabs": [] }));
             }
         }
@@ -660,11 +742,12 @@ impl KernelBrowserHost {
             self.check_admission(admission)?;
             backend.start().map_err(crate::error::HostFailure::Other)?;
             self.check_admission(admission)?;
-            self.inner
+            let mut state = self
+                .inner
                 .lock()
-                .map_err(|_| "MD-2: browser host lock poisoned")?
-                .stopped_by_request
-                .remove(user);
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            state.stopped_by_request.remove(user);
+            state.touch_activity(user, std::time::Instant::now());
         }
         // Host-side intent only: the controller never sees it.
         if let Some(request) = params.as_object_mut() {
@@ -701,8 +784,8 @@ impl KernelBrowserHost {
             let subscription = params["display_subscription_id"]
                 .as_str()
                 .or_else(|| params["subscription_id"].as_str());
+            let now = std::time::Instant::now();
             if let Some(subscription) = subscription {
-                let now = std::time::Instant::now();
                 let mut model = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 match params["op"].as_str() {
                     Some("unsubscribe") => model.end_desktop_viewer(subscription, now),
@@ -711,7 +794,35 @@ impl KernelBrowserHost {
                     }
                     _ => {}
                 }
+                drop(model);
+                let mut state = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "MD-2: browser host lock poisoned")?;
+                match params["op"].as_str() {
+                    Some("unsubscribe" | "mirror_close") => {
+                        state.remove_display_subscription(user, subscription);
+                    }
+                    Some("screenshot" | "display_attach" | "mirror_next") => {
+                        state.renew_display_subscription(user, subscription, now);
+                        state.touch_activity(user, now);
+                    }
+                    _ => {}
+                }
+            } else if !matches!(
+                params["op"].as_str(),
+                Some("state" | "unsubscribe" | "mirror_close" | "stop")
+            ) {
+                self.inner
+                    .lock()
+                    .map_err(|_| "MD-2: browser host lock poisoned")?
+                    .touch_activity(user, now);
             }
+        } else {
+            self.inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?
+                .touch_activity(user, std::time::Instant::now());
         }
         let mut native_chrome_input = false;
         if method == "host.browser" && params["op"] == "input" && params["binding_id"].is_string() {
@@ -1028,6 +1139,7 @@ impl KernelBrowserHost {
                 state.remove("_observation");
             }
         }
+        let mut recorded_subscription: Option<(String, String)> = None;
         if let Ok(payload) = &mut result {
             let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
             if admission.is_some_and(|a| a.revoked_in_actor_lock()) {
@@ -1074,11 +1186,24 @@ impl KernelBrowserHost {
                     request_params["op"].as_str(),
                     Some("mirror_subscribe" | "display_subscribe")
                 )
-                && request_params["target"]["kind"] != "browser_window"
             {
                 let viewer = browser_actor(admission, &request_params);
-                ledger.viewer_shows_tab(&viewer.actor_id);
+                if request_params["target"]["kind"] != "browser_window" {
+                    ledger.viewer_shows_tab(&viewer.actor_id);
+                }
+                if let Some(subscription_id) = payload["subscription_id"].as_str() {
+                    recorded_subscription = Some((subscription_id.to_owned(), viewer.actor_id));
+                }
             }
+        }
+        if let Some((subscription_id, actor_id)) = recorded_subscription {
+            let now = std::time::Instant::now();
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            state.record_display_subscription(user, &subscription_id, &actor_id, now);
+            state.touch_activity(user, now);
         }
         self.check_admission(admission)?;
         result
@@ -1325,6 +1450,132 @@ impl KernelBrowserHost {
     pub(crate) fn reclaim_idle_takeovers(&self) -> bool {
         self.reclaim_idle_takeovers_at(std::time::Instant::now())
     }
+    /// Non-blocking maintenance trigger: schedules an off-reactor idle browser reap only when
+    /// at least one live user browser has exceeded `IDLE_BROWSER_TIMEOUT` with no active viewers.
+    pub(crate) fn schedule_idle_browser_reap(&self) {
+        let now = std::time::Instant::now();
+        let should_spawn = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped || state.purges > 0 || state.idle_reap_in_flight {
+                false
+            } else {
+                let users = state.browsers.keys().cloned().collect::<Vec<_>>();
+                let has_candidate = users.iter().any(|user| {
+                    state.last_activity.get(user).is_some_and(|at| {
+                        now.saturating_duration_since(*at) >= IDLE_BROWSER_TIMEOUT
+                    }) && !state.has_active_display_subscription(user, now)
+                });
+                if has_candidate {
+                    state.idle_reap_in_flight = true;
+                }
+                has_candidate
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let host = self.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            struct ResetGuard(KernelBrowserHost);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .idle_reap_in_flight = false;
+                }
+            }
+            let _guard = ResetGuard(host.clone());
+            host.reap_idle_browsers_at(std::time::Instant::now(), IDLE_BROWSER_TIMEOUT);
+        }));
+    }
+
+    pub(crate) fn reap_idle_browsers_at(
+        &self,
+        now: std::time::Instant,
+        idle_timeout: Duration,
+    ) -> usize {
+        let candidates = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped || state.purges > 0 {
+                return 0;
+            }
+            let users = state.browsers.keys().cloned().collect::<Vec<_>>();
+            let mut list = Vec::new();
+            for user in users {
+                let idle_enough = state
+                    .last_activity
+                    .get(&user)
+                    .is_some_and(|at| now.saturating_duration_since(*at) >= idle_timeout);
+                if !idle_enough || state.has_active_display_subscription(&user, now) {
+                    continue;
+                }
+                let Some(backend) = state.browsers.get(&user).cloned() else {
+                    continue;
+                };
+                let lane = state
+                    .mutation_lanes
+                    .entry(user.clone())
+                    .or_default()
+                    .clone();
+                let model = state.actors.get(&user).cloned();
+                list.push((user, backend, lane, model));
+            }
+            list
+        };
+        let mut reaped = 0;
+        for (user, backend, lane, model) in candidates {
+            let Ok(_lane_guard) = lane.try_lock() else {
+                continue;
+            };
+            let Ok(mut backend_guard) = backend.try_lock() else {
+                continue;
+            };
+            if !matches!(backend_guard.host_is_live(), Ok(true)) {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear_idle_tracking(&user);
+                continue;
+            }
+            if let Some(model) = &model {
+                let is_empty = model
+                    .lock()
+                    .map(|mut ledger| ledger.is_idle_empty(now))
+                    .unwrap_or(false);
+                if !is_empty {
+                    continue;
+                }
+            }
+            let still_idle = {
+                let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+                !state.stopped
+                    && state.purges == 0
+                    && state
+                        .last_activity
+                        .get(&user)
+                        .is_some_and(|at| now.saturating_duration_since(*at) >= idle_timeout)
+                    && !state.has_active_display_subscription(&user, now)
+            };
+            if !still_idle {
+                continue;
+            }
+            if backend_guard.stop().is_ok() {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear_idle_tracking(&user);
+                crate::logging::info_with_fields(
+                    "daemon.kernel_browser",
+                    "stopped idle kernel browser with no open tabs",
+                    serde_json::json!({ "idle_timeout_secs": idle_timeout.as_secs() }),
+                );
+                reaped += 1;
+            }
+        }
+        reaped
+    }
     fn reclaim_idle_takeovers_at(&self, now: std::time::Instant) -> bool {
         let models = self
             .inner
@@ -1344,13 +1595,16 @@ impl KernelBrowserHost {
     }
 
     pub(crate) fn disconnect_terminal(&self, user: &str, actor: &str) {
-        let model = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .actors
-            .get(user)
-            .cloned();
+        let model = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(subscriptions) = state.display_subscriptions.get_mut(user) {
+                subscriptions.retain(|_, (owner, _)| owner != actor);
+                if subscriptions.is_empty() {
+                    state.display_subscriptions.remove(user);
+                }
+            }
+            state.actors.get(user).cloned()
+        };
         if let Some(model) = model {
             model
                 .lock()

@@ -589,6 +589,130 @@ async fn the_sound_panel_hears_pipewire_through_one_monitor_that_runs_only_while
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_1362_sound_monitor_ignores_client_and_non_audio_churn_without_looping() {
+    let temp = TestTempDir::new("device-panel-sound-filter");
+    let state = temp.path().join("state");
+    let runtime = temp.path().join("runtime");
+    let tools = temp.path().join("bin");
+    for dir in [&state, &runtime, &tools] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let _pipewire = std::os::unix::net::UnixListener::bind(runtime.join("pipewire-0")).unwrap();
+    std::fs::write(
+        state.join("changes"),
+        concat!(
+            r#"[{"id":10,"type":"PipeWire:Interface:Client","info":{}},"#,
+            r#"{"id":36,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"key":"default.audio.sink","value":{"name":"speaker"}}]},"#,
+            r#"{"id":47,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"media.class":"Audio/Sink","node.name":"speaker","node.description":"Speaker"},"params":{"Props":[{"volume":0.5,"mute":false}]}}}]"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    for (tool, script) in [("pw-dump", PW_DUMP), ("wpctl", "#!/bin/sh\nexit 1\n")] {
+        let file = tools.join(tool);
+        std::fs::write(&file, script.replace("STATE", state.to_str().unwrap())).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let services = DeviceServices::new(DeviceEnvironment {
+        runtime_dir: Some(runtime),
+        tool_path: Some(tools.into_os_string()),
+        ..DeviceEnvironment::without_buses(temp.path())
+    });
+    let append = |line: &'static str| {
+        use std::io::Write as _;
+        let mut changes = std::fs::OpenOptions::new()
+            .append(true)
+            .open(state.join("changes"))
+            .unwrap();
+        writeln!(changes, "{line}").unwrap();
+    };
+
+    let mut watch = services.follow(Followed::Area(DeviceArea::Sound));
+    assert!(hears(&mut watch).await, "initial dump notifies once");
+    tokio::time::sleep(SETTLED).await;
+    while tokio::time::timeout(Duration::from_millis(50), watch.changed())
+        .await
+        .is_ok()
+    {}
+
+    // Simulate `pw-dump` and `wpctl get-volume` connecting/disconnecting as PipeWire clients,
+    // libcamera touching a Video/Source node, and an Audio/Sink flipping state without changing
+    // volume, mute, name, or default device.
+    append(
+        r#"[{"id":99,"type":"PipeWire:Interface:Client","info":{"props":{"application.name":"wpctl"}}}]"#,
+    );
+    append(
+        r#"[{"id":60,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Video/Source","node.name":"imx519"}}}]"#,
+    );
+    append(r#"[{"id":99,"info":null}]"#);
+    append(
+        r#"[{"id":47,"type":"PipeWire:Interface:Node","info":{"state":"suspended","props":{"media.class":"Audio/Sink","node.name":"speaker","node.description":"Speaker"},"params":{"Props":[{"volume":0.5,"mute":false}]}}}]"#,
+    );
+    quiet(&mut watch).await;
+
+    // Real volume change on the Audio/Sink is heard immediately.
+    append(
+        r#"[{"id":47,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Audio/Sink","node.name":"speaker","node.description":"Speaker"},"params":{"Props":[{"volume":0.75,"mute":false}]}}}]"#,
+    );
+    assert!(hears(&mut watch).await, "real volume change must notify");
+    tokio::time::sleep(SETTLED).await;
+
+    // Default sink change in `default` metadata is heard immediately.
+    append(
+        r#"[{"id":36,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"key":"default.audio.sink","value":{"name":"headphones"}}]}]"#,
+    );
+    assert!(
+        hears(&mut watch).await,
+        "default audio sink metadata change must notify"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_1362_sound_monitor_backs_off_when_pw_dump_exits_repeatedly() {
+    let temp = TestTempDir::new("device-panel-sound-backoff");
+    let state = temp.path().join("state");
+    let runtime = temp.path().join("runtime");
+    let tools = temp.path().join("bin");
+    for dir in [&state, &runtime, &tools] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let socket = runtime.join("pipewire-0");
+    std::fs::write(&socket, b"").unwrap();
+    let pw_dump = tools.join("pw-dump");
+    std::fs::write(
+        &pw_dump,
+        format!(
+            "#!/bin/sh\nprintf 'start\\n' >> '{}/starts'\nexit 1\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pw_dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wpctl = tools.join("wpctl");
+    std::fs::write(&wpctl, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&wpctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let services = DeviceServices::new(DeviceEnvironment {
+        runtime_dir: Some(runtime),
+        tool_path: Some(tools.into_os_string()),
+        ..DeviceEnvironment::without_buses(temp.path())
+    });
+    let _watch = services.follow(Followed::Area(DeviceArea::Sound));
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        std::fs::write(&socket, b"x").unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let starts = std::fs::read_to_string(state.join("starts"))
+        .map(|text| text.lines().count())
+        .unwrap_or(0);
+    assert!(
+        starts <= 2,
+        "rapidly exiting pw-dump --monitor must back off instead of respawning in a tight loop (starts={starts})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
     let temp = TestTempDir::new("device-panel-display");
     let panel = temp.path().join("backlight").join("ae94000.dsi.0");
