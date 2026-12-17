@@ -14,7 +14,9 @@ use crate::runtime::state::KernelRuntimeState;
 use crate::transport::relay_client::RelayClientState;
 
 use super::display_endpoint::revoke_display_tunnels_for_slice;
-use super::provider_auth::merge_detected_provider_auth;
+use super::provider_auth::{
+    install_owner_provider_accounts_on_local_docker_slice, merge_detected_provider_auth,
+};
 use super::worker_discovery::{
     discover_started_slice_worker, provision_and_prepare_worker_discovery,
 };
@@ -111,6 +113,7 @@ pub(super) async fn execute_save_slice_state_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
     relay_state: Option<Arc<RwLock<RelayClientState>>>,
+    owner_user_id: &str,
     request: SliceStateSaveRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let slice = runtime_state.resolve_slice(&request.slice_ref)?;
@@ -216,9 +219,10 @@ pub(super) async fn execute_save_slice_state_request(
                     runtime_state,
                     config_projection,
                     relay_state,
+                    owner_user_id,
                     SliceRefRequest {
                         slice_ref: slice.id.clone(),
- interactive: false,
+                        interactive: false,
                     },
                     Some(relaunch_manifests),
                     SliceStartMode::RecoverExistingContainer,
@@ -264,6 +268,7 @@ pub(super) async fn execute_save_slice_state_request(
             runtime_state,
             config_projection,
             relay_state,
+            owner_user_id,
             SliceRefRequest {
                 slice_ref: saved_slice.id.clone(),
                 interactive: false,
@@ -563,6 +568,7 @@ pub(super) async fn execute_start_slice_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
     relay_state: Option<Arc<RwLock<RelayClientState>>>,
+    owner_user_id: &str,
     request: SliceRefRequest,
     inherit_managed_git_credentials: bool,
 ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -571,6 +577,7 @@ pub(super) async fn execute_start_slice_request(
         runtime_state,
         config_projection,
         relay_state,
+        owner_user_id,
         request,
         None,
         SliceStartMode::RestoreSavedState,
@@ -588,6 +595,7 @@ async fn execute_start_slice_request_with_relaunch_manifests(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
     relay_state: Option<Arc<RwLock<RelayClientState>>>,
+    owner_user_id: &str,
     request: SliceRefRequest,
     prepared_relaunch_manifests: Option<Vec<super::super::state::SliceAgentRelaunchManifest>>,
     start_mode: SliceStartMode,
@@ -794,6 +802,57 @@ async fn execute_start_slice_request_with_relaunch_manifests(
             }),
         };
         if let Err(error) = activation_result {
+            let _ = runtime_state.mark_slice_operation_failed(&request.slice_ref, "start", &error);
+            let _ = runtime_state.record_slice_audit_event(
+                &initial_record,
+                "start",
+                "failed",
+                None,
+                Some(&error.to_string()),
+            );
+            return Err(error);
+        }
+    }
+    if initial_slice.backend == crate::slice::SliceBackendKind::LocalDocker
+        && !crate::managed_bootstrap::offload_worker_vault_default_enabled()
+        && start_mode != SliceStartMode::RecoverExistingContainer
+    {
+        if initial_slice.worker_kernel_id.is_none() {
+            if let Err(error) = runtime_state.claim_slice_starting_worker_identity(
+                &initial_slice.id,
+                &discovered.kernel_id,
+                &discovered.machine_id,
+            ) {
+                if relay.uses_private_relay() {
+                    runtime_state
+                        .stop_slice_private_relay_home_connection(&initial_slice.id)
+                        .await;
+                }
+                let _ =
+                    runtime_state.mark_slice_operation_failed(&request.slice_ref, "start", &error);
+                let _ = runtime_state.record_slice_audit_event(
+                    &initial_record,
+                    "start",
+                    "failed",
+                    None,
+                    Some(&error.to_string()),
+                );
+                return Err(error);
+            }
+        }
+        if let Err(error) = install_owner_provider_accounts_on_local_docker_slice(
+            runtime_state,
+            owner_user_id,
+            &initial_slice,
+            &discovered,
+        )
+        .await
+        {
+            if relay.uses_private_relay() {
+                runtime_state
+                    .stop_slice_private_relay_home_connection(&initial_slice.id)
+                    .await;
+            }
             let _ = runtime_state.mark_slice_operation_failed(&request.slice_ref, "start", &error);
             let _ = runtime_state.record_slice_audit_event(
                 &initial_record,
