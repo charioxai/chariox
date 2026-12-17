@@ -9,16 +9,23 @@ impl KernelRuntimeState {
         owner: &str,
         command: DictationCommand,
     ) -> Result<DictationResult, DaemonError> {
-        let initial_vault = self
-            .owned
-            .config_projection
-            .snapshot()
-            .user_config
-            .credential_vault;
-        let (provider, auto_selected) = self
-            .owned
-            .dictation
-            .resolved_service(owner, Some(&initial_vault));
+        let needs_resolution = matches!(
+            command,
+            DictationCommand::Transcribe { .. } | DictationCommand::TranscribePartial { .. }
+        );
+        let (provider, auto_selected) = if needs_resolution {
+            let initial_vault = self
+                .owned
+                .config_projection
+                .snapshot()
+                .user_config
+                .credential_vault;
+            self.owned
+                .dictation
+                .resolved_service(owner, Some(&initial_vault))
+        } else {
+            (self.owned.dictation.selected_service(), false)
+        };
         let remote = provider != crate::local::DictationProvider::Local;
         let _vault_unlock = if let DictationCommand::Transcribe { context, .. } = &command {
             if remote && !auto_selected {

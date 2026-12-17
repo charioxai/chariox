@@ -713,27 +713,31 @@ async fn row1360_quality_first_falls_back_to_local_and_surfaces_typed_errors() {
     crate::secret::lock_chariox_encrypted_vault(&vault2.path).unwrap();
     let _ = std::fs::remove_dir_all(dir2);
 
-    // 3. Auto-selected OpenAI hitting quota with NO local model surfaces dictation_quota (including /error/type).
-    let (url3, req3) = fake_service_bounded(
-        400,
+    // 3. Auto-selected OpenAI hitting quota with NO local model surfaces dictation_quota
+    // even when /error/code is a non-quota string or null shadowing /error/type.
+    for body in [
         r#"{"error":{"type":"insufficient_quota","code":null,"message":"synthetic-secret"}}"#,
-    );
-    let (dir3, svc3, _, vault3) = service_with_local("r1360-nolocal-quota", url3, "unused", false);
-    store_voice_key(
-        &vault3,
-        OWNER,
-        crate::voice::VoiceProvider::Openai,
-        "synthetic-shared-voice-key",
-    );
-    speech(&svc3, OWNER).await;
-    let err3 = transcribe(&svc3, OWNER, &vault3).await.unwrap_err();
-    assert!(
-        matches!(&err3, DaemonError::RelayTransport { code, .. } if code == "dictation_quota"),
-        "expected dictation_quota, got {err3:?}"
-    );
-    assert!(req3.join().unwrap().is_some());
-    crate::secret::lock_chariox_encrypted_vault(&vault3.path).unwrap();
-    let _ = std::fs::remove_dir_all(dir3);
+        r#"{"error":{"type":"insufficient_quota","code":"billing_error","message":"synthetic-secret"}}"#,
+    ] {
+        let (url3, req3) = fake_service_bounded(400, body);
+        let (dir3, svc3, _, vault3) =
+            service_with_local("r1360-nolocal-quota", url3, "unused", false);
+        store_voice_key(
+            &vault3,
+            OWNER,
+            crate::voice::VoiceProvider::Openai,
+            "synthetic-shared-voice-key",
+        );
+        speech(&svc3, OWNER).await;
+        let err3 = transcribe(&svc3, OWNER, &vault3).await.unwrap_err();
+        assert!(
+            matches!(&err3, DaemonError::RelayTransport { code, .. } if code == "dictation_quota"),
+            "expected dictation_quota for {body}, got {err3:?}"
+        );
+        assert!(req3.join().unwrap().is_some());
+        crate::secret::lock_chariox_encrypted_vault(&vault3.path).unwrap();
+        let _ = std::fs::remove_dir_all(dir3);
+    }
 
     // 4. Explicitly selected OpenAI hitting quota surfaces dictation_quota even when local is Ready.
     let (url4, req4) = fake_service_bounded(429, r#"{"error":{"code":"insufficient_quota"}}"#);
@@ -756,4 +760,79 @@ async fn row1360_quality_first_falls_back_to_local_and_surfaces_typed_errors() {
     assert!(req4.join().unwrap().is_some());
     crate::secret::lock_chariox_encrypted_vault(&vault4.path).unwrap();
     let _ = std::fs::remove_dir_all(dir4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn row1360_fallback_local_failure_releases_model_and_logs_local_provider_with_fallback_reason(
+) {
+    let logs = crate::logging::capture::start();
+    let (url, req) = fake_service_bounded(429, r#"{"error":{"code":"insufficient_quota"}}"#);
+    let dir = scratch("r1360-fb-fail-release");
+    let spec = spec_for("unused".into(), MODEL_BYTES);
+    let engine = Arc::new(ScriptedEngine {
+        heard: Mutex::default(),
+        text: "unused".into(),
+        fail: true,
+        released: AtomicUsize::new(0),
+    });
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(spec.path(&dir), MODEL_BYTES).unwrap();
+    let mut svc = DictationService::with_parts(dir.clone(), spec, engine.clone());
+    Arc::get_mut(&mut svc).unwrap().services = remote::SpeechServices::for_test(url);
+    let vault = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: "dictation-r1360-fb-fail-release".into(),
+        path: dir.join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-shared-voice-key",
+    );
+
+    speech(&svc, OWNER).await;
+    let err = transcribe(&svc, OWNER, &vault).await.unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::RelayTransport { code, .. } if code == "dictation_transcription_failed"),
+        "expected local fallback failure, got {err:?}"
+    );
+    assert!(req.join().unwrap().is_some());
+
+    // Local model must still be released after the idle timeout even when fallback fails.
+    tokio::time::sleep(RELEASE_MODEL_AFTER - Duration::from_secs(1)).await;
+    assert_eq!(engine.released.load(Ordering::SeqCst), 0, "not yet idle");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(engine.released.load(Ordering::SeqCst), 1);
+
+    let matching: Vec<String> = logs
+        .records()
+        .into_iter()
+        .filter(|line| {
+            line.starts_with("dictation ")
+                && line.contains("\"provider\":\"local\"")
+                && line.contains("\"fallback_reason\":\"dictation_quota\"")
+                && line.contains("\"error_code\":\"dictation_transcription_failed\"")
+        })
+        .collect();
+    assert!(
+        !matching.is_empty(),
+        "expected dictation log with local provider and fallback_reason: {:?}",
+        logs.records()
+    );
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

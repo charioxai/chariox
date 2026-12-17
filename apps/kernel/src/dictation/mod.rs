@@ -499,11 +499,17 @@ impl DictationService {
                 true,
             )
         })?;
+        let local_attempted = Arc::new(std::sync::atomic::AtomicBool::new(
+            provider == DictationProvider::Local,
+        ));
+        let fallback_reason_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
         }
         let service = self.clone();
         let owner_owned = owner.to_owned();
+        let local_attempted_inner = local_attempted.clone();
+        let fallback_reason_inner = fallback_reason_slot.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
                 let heard = service
@@ -514,27 +520,27 @@ impl DictationService {
                         &language,
                     )
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
-                return Ok((heard, true, None));
+                return Ok(heard);
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
             match service
                 .services
                 .transcribe(provider, &key, &pcm, language.forced())
             {
-                Ok(text) => Ok((
-                    Transcription {
-                        text,
-                        language: language.label(),
-                    },
-                    false,
-                    None,
-                )),
+                Ok(text) => Ok(Transcription {
+                    text,
+                    language: language.label(),
+                }),
                 Err(remote_err)
                     if auto_selected
                         && service.model_ready()
                         && fallback_error_code(&remote_err).is_some() =>
                 {
-                    let reason = fallback_error_code(&remote_err).map(str::to_owned);
+                    *fallback_reason_inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        fallback_error_code(&remote_err).map(str::to_owned);
+                    local_attempted_inner.store(true, Ordering::SeqCst);
                     service.model_use.fetch_add(1, Ordering::SeqCst);
                     let heard = service
                         .engine
@@ -546,28 +552,34 @@ impl DictationService {
                         .map_err(|message| {
                             refuse("dictation_transcription_failed", &message, true)
                         })?;
-                    Ok((heard, true, reason))
+                    Ok(heard)
                 }
                 Err(remote_err) => Err(remote_err),
             }
         })
         .await;
+        let used_local = local_attempted.load(Ordering::SeqCst);
+        if used_local {
+            self.release_model_when_idle();
+        }
+        let fallback_reason = fallback_reason_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let actual_provider = if used_local {
+            "local"
+        } else {
+            provider_label(provider)
+        };
         let outcome = match attempt {
-            Ok(Ok((heard, used_local, fallback_reason))) => {
-                if used_local {
-                    self.release_model_when_idle();
-                }
+            Ok(Ok(heard)) => {
                 let text = if used_local {
                     spoken_text(&heard.text)
                 } else {
                     heard.text
                 };
                 log_dictation_outcome(
-                    if used_local {
-                        "local"
-                    } else {
-                        provider_label(provider)
-                    },
+                    actual_provider,
                     auto_selected,
                     fallback_reason.as_deref(),
                     pcm_bytes,
@@ -583,13 +595,10 @@ impl DictationService {
                 })
             }
             Ok(Err(error)) => {
-                if provider == DictationProvider::Local {
-                    self.release_model_when_idle();
-                }
                 log_dictation_outcome(
-                    provider_label(provider),
+                    actual_provider,
                     auto_selected,
-                    None,
+                    fallback_reason.as_deref(),
                     pcm_bytes,
                     duration_ms,
                     rms_dbfs,
@@ -600,13 +609,10 @@ impl DictationService {
                 Err(error)
             }
             Err(_) => {
-                if provider == DictationProvider::Local {
-                    self.release_model_when_idle();
-                }
                 log_dictation_outcome(
-                    provider_label(provider),
+                    actual_provider,
                     auto_selected,
-                    None,
+                    fallback_reason.as_deref(),
                     pcm_bytes,
                     duration_ms,
                     rms_dbfs,
