@@ -41,6 +41,13 @@ impl DeviceServices {
     pub(crate) async fn quiet_periods_ms(&self, _oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {
         Vec::new()
     }
+    pub(crate) async fn do_not_disturb(&self) -> bool {
+        false
+    }
+    pub(crate) async fn shell_notification_ids<T>(&self) -> Option<Result<T, String>> {
+        None
+    }
+    pub(crate) async fn save_shell_notification_ids(&self, _ids: &impl serde::Serialize) {}
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
             lock: lock::LockController::new(environment.lock_state_path),
@@ -120,6 +127,9 @@ impl DeviceServices {
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         if let Some(area) = command.area().filter(|_| !command.is_read()) {
             self.panels.tell(Followed::Area(area));
+            if area == DeviceArea::Notifications {
+                self.panels.tell(Followed::Area(DeviceArea::Lock));
+            }
         }
         match command {
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
@@ -170,6 +180,55 @@ impl DeviceServices {
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
 }
 
+/// Freedesktop notification urgency level (mirror of `device::shell` on non-Linux targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellAlertUrgency {
+    Normal,
+    Critical,
+}
+
+/// Delivery metadata for a banner-worthy card (mirror of `device::shell` on non-Linux targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShellAlert {
+    pub(crate) urgency: ShellAlertUrgency,
+    pub(crate) category: &'static str,
+    pub(crate) feedback_event: &'static str,
+}
+
+impl ShellAlert {
+    pub(crate) const fn notice() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Normal,
+            category: "x-chariox.notice",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn needs_you() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "x-chariox.needs-you",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn message() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "im.received",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn incoming_call() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "x-chariox.call",
+            feedback_event: "phone-incoming-call",
+        }
+    }
+}
+
 /// A shell's notification service is reached over D-Bus, which only Linux device services use:
 /// off Linux there is never one, so no value of this type exists.
 pub(crate) enum Shell {}
@@ -194,11 +253,20 @@ impl Shell {
         _replaces: Option<u32>,
         _summary: &str,
         _body: &str,
+        _alert: ShellAlert,
     ) -> Option<u32> {
         match *self {}
     }
 
+    pub(crate) async fn alert_locked_device(&self, _alert: ShellAlert) {
+        match *self {}
+    }
+
     pub(crate) async fn close(&self, _id: u32) {
+        match *self {}
+    }
+
+    pub(crate) async fn service_instance(&self) -> Option<String> {
         match *self {}
     }
 }

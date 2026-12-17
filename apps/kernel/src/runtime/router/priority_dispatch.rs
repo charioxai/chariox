@@ -145,6 +145,13 @@ impl CommandRouter {
                                 locked_since_ms,
                             );
                     }
+                    let is_owner_terminal = matches!(
+                        command.caller.connection_class,
+                        None | Some(crate::local::KernelConnectionClass::Terminal)
+                    );
+                    self.runtime_state
+                        .populate_lock_screen_cards(lock, is_owner_terminal)
+                        .await;
                 }
                 Ok(LocalDaemonResponse::Device { result })
             }),

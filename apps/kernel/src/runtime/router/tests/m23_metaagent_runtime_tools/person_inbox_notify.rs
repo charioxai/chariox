@@ -340,3 +340,86 @@ async fn an_agent_that_sends_fourteen_notices_leaves_five_cards_and_one_noisy_ca
         "a new folded notice makes the card unread again"
     );
 }
+
+/// Row 1226 under the row 1156 locked-privacy rule: a locked device's lock cards name only
+/// each card's kind, never a notice's or a question's own words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_device_shows_high_notices_and_needs_you_cards_only_by_kind() {
+    let room = room("lock-cards-by-kind");
+    room.notify(serde_json::json!({
+        "title": "LOCK_SECRET_NOTICE_TITLE",
+        "body": "LOCK_SECRET_NOTICE_BODY",
+        "priority": "high",
+    }))
+    .await
+    .unwrap();
+    let _pending = room
+        .router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &room.session_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            RuntimeInteraction::for_kernel_operation(
+                "lock-secret-question",
+                "operation-lock-secret",
+                "LOCK_SECRET_QUESTION_TITLE",
+                "LOCK_SECRET_QUESTION_MESSAGE",
+                vec![RuntimeInteractionChoice::new(
+                    "allow", "Allow", "allow", None,
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+    lock(
+        &room,
+        crate::local::LockCommand::SetPin {
+            current_pin: None,
+            new_pin: crate::local::DevicePin::new("2580"),
+        },
+    )
+    .await;
+    let locked = lock(&room, crate::local::LockCommand::Lock).await;
+    assert!(locked.locked);
+
+    let raw = serde_json::to_string(&locked).unwrap();
+    assert!(
+        !raw.contains("LOCK_SECRET"),
+        "a locked device's lock cards carry no card's own words: {raw}"
+    );
+    let mut shown: Vec<_> = locked
+        .cards
+        .iter()
+        .map(|card| (card.kind, card.title.as_str(), card.body.as_str()))
+        .collect();
+    shown.sort_by_key(|(_, title, _)| *title);
+    assert_eq!(
+        shown,
+        [
+            (
+                crate::local::LockScreenCardKind::NeedsYou,
+                "Needs you",
+                "Unlock to review"
+            ),
+            (
+                crate::local::LockScreenCardKind::Notice,
+                "Notification",
+                "Unlock to view"
+            ),
+        ]
+    );
+}
+
+async fn lock(room: &Room, command: crate::local::LockCommand) -> crate::local::LockState {
+    let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+        command: crate::local::DeviceCommand::Lock(command),
+    });
+    let command = KernelCommand::from_local_request("lock", None, None, &request);
+    match room.router.dispatch(command, request).await.unwrap() {
+        LocalDaemonResponse::Device {
+            result: crate::local::DeviceResult::Lock { lock },
+        } => lock,
+        other => panic!("expected the lock state, got {other:?}"),
+    }
+}

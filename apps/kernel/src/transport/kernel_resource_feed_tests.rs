@@ -1655,6 +1655,405 @@ mod device {
         }
         assert!(saw_lock && saw_inbox);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_device_area_lock_projects_redacted_sms_and_high_notices_and_respects_dnd() {
+        let kernel = Kernel::new();
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint("phone-lock-notif-thumbprint");
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("phone-lock-notif-thumbprint".into()),
+            }));
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+
+        let dispatch_local = |id: &str, request: LocalDaemonRequest, caller: KernelCaller| {
+            let router = Arc::clone(&kernel.router);
+            let cmd = KernelCommand::from_local_request_with_caller(
+                id,
+                KernelCommandSource::LocalCli,
+                caller,
+                None,
+                None,
+                &request,
+            );
+            async move { router.dispatch(cmd, request).await }
+        };
+
+        dispatch_local(
+            "set-pin",
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("2580"),
+                }),
+            }),
+            terminal.clone(),
+        )
+        .await
+        .unwrap();
+        dispatch_local(
+            "lock-now",
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+            }),
+            terminal.clone(),
+        )
+        .await
+        .unwrap();
+
+        // The locked device screen follows device_area(lock); its scrubbed Inbox and Messages watches
+        // are row 1156's (`locked_feed_scrubs_inbox_and_messages_and_pushes_notification_counts_only`).
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None)],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, initial_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            initial_body["snapshot"]["data"]["result"]["lock"]["locked"],
+            true
+        );
+        assert_eq!(
+            initial_body["snapshot"]["data"]["result"]["lock"]["do_not_disturb"],
+            false
+        );
+        assert!(
+            initial_body["snapshot"]["data"]["result"]["lock"]["cards"].is_null(),
+            "empty cards list is omitted"
+        );
+
+        // Incoming private SMS arrives: device_area(lock) pushes redacted generic notice with opaque card_id and zero sender/body leak.
+        // An incoming text is stored before its notice is raised.
+        kernel
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .record_sms_message(crate::durable_state::StoredSmsRecord {
+                message_id: "sms-msg-1".into(),
+                thread_id: "thread-1".into(),
+                owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                peer: "Mom".into(),
+                can_reply: true,
+                direction: crate::local::SmsDirection::Inbound,
+                state: crate::local::SmsDeliveryState::Received,
+                body: "Secret gate code 9988".into(),
+                timestamp_ms: crate::session::unix_epoch_ms(),
+                read_at_ms: None,
+                sent_by: crate::local::SmsSenderKind::Peer,
+                agent_id: None,
+                session_id: None,
+                modem_sms_path: None,
+                error_code: None,
+                error_message: None,
+            })
+            .unwrap();
+        kernel
+            .router
+            .runtime_state()
+            .notify_incoming_sms(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "thread-1",
+                "sms-msg-1",
+                "Mom",
+                "Secret gate code 9988",
+            )
+            .await
+            .unwrap();
+        let (_, sms_body) = next_change(&mut phone_events).await;
+        let sms_json = sms_body.to_string();
+        assert!(
+            !sms_json.contains("Mom")
+                && !sms_json.contains("9988")
+                && !sms_json.contains("thread-1")
+                && !sms_json.contains(crate::session::DEFAULT_LOCAL_USER_ID),
+            "locked screen feed must never leak private SMS sender, body, owner, or thread id: {sms_json}"
+        );
+        let cards = sms_body["snapshot"]["data"]["result"]["lock"]["cards"]
+            .as_array()
+            .expect("cards array present");
+        assert_eq!(cards.len(), 1);
+        let card_id = cards[0]["card_id"].as_str().expect("opaque card_id");
+        assert_eq!(card_id.len(), 32);
+        assert_eq!(cards[0]["kind"], "message");
+        assert_eq!(cards[0]["title"], "New message");
+        assert_eq!(cards[0]["body"], "Unlock to view");
+
+        // Remote DND suppresses cards on device_area(lock) immediately.
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-thumbprint".into()),
+            }));
+        let dnd_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Notifications(
+                crate::local::NotificationsCommand::SetDoNotDisturb { enabled: true },
+            ),
+        });
+        let dnd_cmd = KernelCommand::from_local_request_with_caller(
+            "dnd-on",
+            KernelCommandSource::RelayClient,
+            remote_owner.clone(),
+            None,
+            None,
+            &dnd_req,
+        );
+        kernel.router.dispatch(dnd_cmd, dnd_req).await.unwrap();
+        let (_, dnd_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            dnd_body["snapshot"]["data"]["result"]["lock"]["do_not_disturb"],
+            true
+        );
+        assert!(
+            dnd_body["snapshot"]["data"]["result"]["lock"]["cards"].is_null(),
+            "DND hides lock-screen cards"
+        );
+
+        // Turning DND off restores visibility; remote read clearance removes the SMS card.
+        let dnd_off_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Notifications(
+                crate::local::NotificationsCommand::SetDoNotDisturb { enabled: false },
+            ),
+        });
+        let dnd_off_cmd = KernelCommand::from_local_request_with_caller(
+            "dnd-off",
+            KernelCommandSource::RelayClient,
+            remote_owner,
+            None,
+            None,
+            &dnd_off_req,
+        );
+        kernel
+            .router
+            .dispatch(dnd_off_cmd, dnd_off_req)
+            .await
+            .unwrap();
+        let (_, restored_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            restored_body["snapshot"]["data"]["result"]["lock"]["cards"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Another client reads the thread: no unread text is left, so the notice clears.
+        kernel
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .mark_sms_thread_read(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "thread-1",
+                None,
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
+        kernel
+            .router
+            .runtime_state()
+            .clear_thread_sms_notice(crate::session::DEFAULT_LOCAL_USER_ID, "thread-1")
+            .unwrap();
+        let (_, cleared_body) = next_change(&mut phone_events).await;
+        assert!(
+            cleared_body["snapshot"]["data"]["result"]["lock"]["cards"].is_null(),
+            "remote read clearance removes SMS card from device_area(lock)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_device_screen_gets_redacted_sms_until_another_client_reads_it() {
+        let kernel = Kernel::new();
+        let phone_thumbprint = "phone-browser-thumbprint-sms-lock-test";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-browser-thumbprint".into()),
+            }));
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+
+        let set_pin = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "set-pin-sms",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &set_pin,
+                ),
+                set_pin,
+            )
+            .await
+            .unwrap();
+        let lock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "lock-sms",
+                    KernelCommandSource::LocalCli,
+                    terminal,
+                    None,
+                    None,
+                    &lock_req,
+                ),
+                lock_req,
+            )
+            .await
+            .unwrap();
+
+        // The locked device screen follows device_area(lock) (its scrubbed Inbox and Messages
+        // watches are row 1156's).
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None)],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, body) = next_change(&mut phone_events).await;
+        assert_eq!(body["snapshot"]["data"]["result"]["lock"]["locked"], true);
+
+        let state = kernel.router.runtime_state();
+        let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+            "private-modem",
+        ));
+        state.set_messages_backend(backend.clone());
+        let peer = "PrivateSender";
+        let item = backend.push_incoming(peer, "private text", 1_700_000_010_000);
+        let incoming = state
+            .messages_service()
+            .ingest_modem_sms(&state.kernel_owner_user_id(), item)
+            .await
+            .unwrap()
+            .unwrap();
+        let thread_id = incoming.thread.thread_id.clone();
+        state.handle_incoming_sms_event(incoming).await;
+
+        // Only the generic indicator may change. The normal Messages feed stays refused.
+        let (_, notice) = next_change(&mut phone_events).await;
+        let cards = notice["snapshot"]["data"]["result"]["lock"]["cards"]
+            .as_array()
+            .expect("lock cards");
+        assert_eq!(cards.len(), 1);
+        let id = cards[0]["card_id"].as_str().expect("opaque card id");
+        assert!(
+            !id.is_empty()
+                && !id.contains(&thread_id)
+                && !id.contains(&state.kernel_owner_user_id())
+        );
+        let created = cards[0]["created_at_ms"]
+            .as_u64()
+            .expect("notification time");
+        let mut expected = body.clone();
+        expected["snapshot"]["data"]["result"]["lock"]["cards"] = json!([{
+            "card_id": id,
+            "kind": "message",
+            "title": "New message",
+            "body": "Unlock to view",
+            "created_at_ms": created,
+        }]);
+        // Row 1156's counts come with it: a count, a kind and a time, never words.
+        let counts = notice["snapshot"]["data"]["result"]["lock"]["notifications"].clone();
+        assert!(counts
+            .as_array()
+            .is_some_and(
+                |counts| counts
+                    .iter()
+                    .all(|count| count.as_object().is_some_and(|fields| fields
+                        .keys()
+                        .all(|key| ["kind", "count", "latest_at_ms"].contains(&key.as_str()))))
+            ));
+        expected["snapshot"]["data"]["result"]["lock"]["notifications"] = counts;
+        assert_eq!(notice, expected);
+        assert!(!notice.to_string().contains(peer));
+        assert!(!notice.to_string().contains("private text"));
+
+        let (reconnected, mut resumed) = kernel.feed();
+        assert!(submit_watch_set(
+            &reconnected,
+            vec![area("lock", None)],
+            device_screen.clone()
+        )
+        .await
+        .unwrap()
+        .is_empty());
+        assert_eq!(next_change(&mut resumed).await.1, expected);
+
+        let read = LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::MarkRead {
+                thread_id,
+                up_to_seq: None,
+            },
+        });
+        let mut command = KernelCommand::from_local_request_with_caller(
+            "read-on-desktop",
+            KernelCommandSource::RelayClient,
+            remote_owner,
+            None,
+            None,
+            &read,
+        );
+        command.same_computer = false;
+        kernel.router.dispatch(command, read).await.unwrap();
+        assert_eq!(next_change(&mut phone_events).await.1, body);
+        assert_eq!(next_change(&mut resumed).await.1, body);
+    }
 }
 
 #[tokio::test]

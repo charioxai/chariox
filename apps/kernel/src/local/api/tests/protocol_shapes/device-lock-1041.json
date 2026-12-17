@@ -29,7 +29,8 @@
               "count": 3,
               "latest_at_ms": 1797260100000
             }
-          ]
+          ],
+          "do_not_disturb": false
         }
       }
     }

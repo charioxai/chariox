@@ -404,7 +404,10 @@ pub use api::{
     TrashKernelFilesRequest, TrashedKernelFile, VaultPaymentApproval, VaultPaymentClaim,
     VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
-pub use api::{DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockState};
+pub use api::{
+    DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockScreenCard,
+    LockScreenCardKind, LockState,
+};
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, VoiceCapabilityProvider, VoiceCommand,

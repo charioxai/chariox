@@ -1101,6 +1101,29 @@ pub struct LockNotificationSummary {
     pub latest_at_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockScreenCardKind {
+    NeedsYou,
+    Message,
+    Call,
+    Notice,
+}
+
+/// A banner-worthy Inbox card on a locked device screen, named only by its kind: under the row
+/// 1156 locked-privacy rule `title` and `body` are generic kernel text, never the card's own
+/// words, and `card_id` is an opaque hash (never raw user/thread ids).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockScreenCard {
+    pub card_id: String,
+    pub kind: LockScreenCardKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
@@ -1134,6 +1157,13 @@ pub struct LockState {
     /// Privacy-safe notification counts shown on the lock screen without content until unlocked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notifications: Vec<LockNotificationSummary>,
+    /// True when Do Not Disturb is active on this device, suppressing lock-screen cards.
+    #[serde(default)]
+    pub do_not_disturb: bool,
+    /// Redacted summaries of banner-worthy Inbox cards for the lock screen. Populated only for
+    /// owner terminals while `locked && !do_not_disturb`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<LockScreenCard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

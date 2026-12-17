@@ -891,4 +891,6 @@ pub use workspace::*;
 /// (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`) on `RunCommand` `exec_output`.
 /// Local 1041 (row 788): `InteractionOutcome` adds `dismissed` for waiting-card dismissal (card hidden while
 /// the agent keeps waiting), and waiting Question cards use choice id `dismiss` for Dismiss instead of `cancel`.
+/// Local 1041 (row 1226): kind-only lock-screen cards (`LockState.cards`, `LockScreenCard`,
+/// `LockScreenCardKind`) beside the row 1156 counts, and `LockState.do_not_disturb`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
