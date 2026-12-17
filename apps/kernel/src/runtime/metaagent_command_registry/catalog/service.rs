@@ -4,11 +4,11 @@ use super::super::{MetaCommandDoc, MetaCommandPolicy};
 /// JSON object holds the fields an action uses; `machine` names another machine of the owner.
 pub(super) const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
-        name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash> '<json>'",
-        examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files move '{"source":"~/a.txt","destination_folder":"~/b","conflict":"keep_both"}'"#],
-        tags: &["files", "folder", "move", "rename", "trash"], intents: &["create a folder", "move or rename a file", "empty the trash"],
+        name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash|sync_create|sync_list|sync_status|sync_pause|sync_resume|sync_remove> ['<json>']",
+        examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files move '{"source":"~/a.txt","destination_folder":"~/b","conflict":"keep_both"}'"#, "files sync_list", r#"files sync_create '{"path":"~/docs","machines":[{"machine":"laptop","path":"~/docs"}]}'"#],
+        tags: &["files", "folder", "move", "rename", "trash", "sync"], intents: &["create a folder", "move or rename a file", "empty the trash", "sync a folder between machines"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths?, machine?}.",
+        description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths?, machine?}; sync_create {path, machines:[{machine,path}], name?, ignore_patterns?, machine?}; sync_list {machine?}; sync_status|sync_pause|sync_resume|sync_remove {sync_id, machine?}.",
     },
     MetaCommandDoc {
         name: "notifications", aliases: &[], usage: "notifications <action> ['<json>']",

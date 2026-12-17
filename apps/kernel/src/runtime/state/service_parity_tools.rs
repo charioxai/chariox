@@ -59,6 +59,12 @@ pub(crate) enum FilesManageAction {
     Mkdir,
     Move,
     EmptyTrash,
+    SyncCreate,
+    SyncList,
+    SyncStatus,
+    SyncPause,
+    SyncResume,
+    SyncRemove,
 }
 
 #[derive(serde::Deserialize)]
@@ -85,6 +91,12 @@ pub(crate) struct FilesManageArgs {
     pub trash_paths: Option<Vec<String>>,
     #[serde(default)]
     pub wait_seconds: Option<u64>,
+    #[serde(default)]
+    pub sync_id: Option<String>,
+    #[serde(default)]
+    pub machines: Option<Vec<crate::local::FolderSyncMachineTarget>>,
+    #[serde(default)]
+    pub ignore_patterns: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]

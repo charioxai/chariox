@@ -16,7 +16,6 @@ pub(crate) const FILES_COPY: &str = "chariox.files.copy";
 pub(crate) const FILES_TRANSFER: &str = "chariox.files.transfer";
 pub(crate) const FILES_TRASH: &str = "chariox.files.trash";
 pub(crate) const FILES_RESTORE: &str = "chariox.files.restore";
-pub(crate) const FILES_SYNC: &str = "chariox.files.sync";
 
 const SLICE_TIMEOUT: Duration = Duration::from_secs(90);
 const READ_DEFAULT_BYTES: u64 = 16 * 1024;
@@ -34,7 +33,6 @@ pub(crate) fn is_files_tool(tool_name: &str) -> bool {
             | "chariox.files.transfer"
             | "chariox.files.trash"
             | "chariox.files.restore"
-            | "chariox.files.sync"
     )
 }
 
@@ -95,18 +93,6 @@ pub(crate) fn files_tool_specs() -> Vec<RuntimeToolSpec> {
             input_schema: serde_json::json!({"type":"object","required":["items"],"properties":{
                 "machine": machine,
                 "items":{"type":"array","minItems":1,"items":{"type":"object","required":["path","trash_path"],"properties":{"path":{"type":"string"},"trash_path":{"type":"string"}},"additionalProperties":false}}},
-                "additionalProperties":false}),
-        },
-        RuntimeToolSpec {
-            name: FILES_SYNC.into(),
-            description: "Sync a plain folder between your paired machines over encrypted relay_peer (zero Cloud bytes). Actions: create (requires path and machines[{machine,path}]), list, status (sync_id), pause (sync_id), resume (sync_id), remove (sync_id; keeps files on disk).".into(),
-            input_schema: serde_json::json!({"type":"object","required":["action"],"properties":{
-                "action":{"type":"string","enum":["create","list","status","pause","resume","remove"]},
-                "sync_id":{"type":"string"},
-                "name":{"type":"string"},
-                "path":{"type":"string"},
-                "machines":{"type":"array","minItems":1,"items":{"type":"object","required":["machine","path"],"properties":{"machine":{"type":"string"},"path":{"type":"string"}},"additionalProperties":false}},
-                "ignore_patterns":{"type":"array","items":{"type":"string"}}},
                 "additionalProperties":false}),
         },
     ]
@@ -200,22 +186,6 @@ struct TransferArgs {
     wait_seconds: Option<u64>,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SyncArgs {
-    action: String,
-    #[serde(default)]
-    sync_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    machines: Option<Vec<crate::local::FolderSyncMachineTarget>>,
-    #[serde(default)]
-    ignore_patterns: Vec<String>,
-}
-
 /// A machine an agent named: this kernel, or another kernel of its owner.
 enum Target {
     Here,
@@ -273,11 +243,6 @@ impl KernelRuntimeState {
                 let args: RestoreArgs = serde_json::from_value(arguments)
                     .map_err(|e| bad_arguments(FILES_RESTORE, e))?;
                 self.files_restore(&agent, args).await
-            }
-            FILES_SYNC => {
-                let args: SyncArgs =
-                    serde_json::from_value(arguments).map_err(|e| bad_arguments(FILES_SYNC, e))?;
-                self.files_sync(args).await
             }
             _ => {
                 let args: TransferArgs = serde_json::from_value(arguments)
@@ -675,67 +640,6 @@ impl KernelRuntimeState {
         let wait = args.wait_seconds.unwrap_or(0).min(WAIT_MAX_SECONDS);
         let job = self.await_transfer(agent, &machine, job, wait).await?;
         Ok(transfer_result(&machine, &job))
-    }
-
-    async fn files_sync(&self, args: SyncArgs) -> Result<RuntimeToolResult, String> {
-        let payload = match args.action.as_str() {
-            "create" => {
-                let path = args
-                    .path
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "`path` is required for action `create`".to_owned())?;
-                let machines = args.machines.filter(|m| !m.is_empty()).ok_or_else(|| {
-                    "`machines` must name at least one peer machine and path".to_owned()
-                })?;
-                let sync = self
-                    .create_folder_sync(crate::local::CreateFolderSyncRequest {
-                        name: args.name,
-                        path,
-                        machines,
-                        ignore_patterns: args.ignore_patterns,
-                    })
-                    .await
-                    .map_err(super::machine_files_runtime::error_text)?;
-                serde_json::json!({ "sync": sync })
-            }
-            "list" => serde_json::json!({ "syncs": self.list_folder_syncs() }),
-            "status" => {
-                let sync_id = args
-                    .sync_id
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "`sync_id` is required for action `status`".to_owned())?;
-                let sync = self
-                    .get_folder_sync_status(&crate::local::GetFolderSyncStatusRequest { sync_id })
-                    .map_err(super::machine_files_runtime::error_text)?;
-                serde_json::json!({ "sync": sync })
-            }
-            "pause" | "resume" => {
-                let sync_id = args
-                    .sync_id
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| format!("`sync_id` is required for action `{}`", args.action))?;
-                let paused = args.action == "pause";
-                let sync = self
-                    .set_folder_sync_paused(&crate::local::SetFolderSyncPausedRequest {
-                        sync_id,
-                        paused,
-                    })
-                    .map_err(super::machine_files_runtime::error_text)?;
-                serde_json::json!({ "sync": sync })
-            }
-            "remove" => {
-                let sync_id = args
-                    .sync_id
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "`sync_id` is required for action `remove`".to_owned())?;
-                let removed = self
-                    .remove_folder_sync(&crate::local::RemoveFolderSyncRequest { sync_id })
-                    .map_err(super::machine_files_runtime::error_text)?;
-                serde_json::json!({ "sync_id": removed, "removed": true })
-            }
-            other => return Err(format!("unknown folder sync action `{other}`")),
-        };
-        Ok(RuntimeToolResult { ok: true, payload })
     }
 
     /// The job as it stands once it ends or `wait_seconds` pass.
