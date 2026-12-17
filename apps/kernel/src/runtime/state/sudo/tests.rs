@@ -1488,6 +1488,28 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
 }
 
 #[tokio::test]
+async fn row_1092_sudo_approval_card_names_target_machine_when_configured() {
+    let f = fixture();
+    let mut cfg = f.state.owned.config_projection.snapshot();
+    cfg.machine_name_for_tests = Some("b3".into());
+    f.state.owned.config_projection.update(cfg);
+    let grant_id = f.state.insert_access_grant_for_test(&f.request.session_id);
+    let request = external_request(&f);
+    let state = f.state.clone();
+    let task = tokio::spawn(async move { state.request_kernel_sudo(&grant_id, request).await });
+    let prompt = popup(&f.state).await;
+    assert!(
+        prompt.title.ends_with("run one request with sudo on b3"),
+        "{}",
+        prompt.title
+    );
+    let (scope, details) = prompt.message.split_once("\n\n").unwrap();
+    assert!(scope.contains("run privileged commands on b3 "), "{scope}");
+    assert!(details.starts_with("Machine: b3\nAgent: "), "{details}");
+    task.abort();
+}
+
+#[tokio::test]
 async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt() {
     let f = fixture();
     let grant_id = f.state.insert_access_grant_for_test(&f.request.session_id);

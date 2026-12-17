@@ -170,72 +170,31 @@ pub(crate) fn harness_name(harness: Option<&str>) -> Option<&'static str> {
     crate::provider::provider_descriptor(id).map(|descriptor| descriptor.display_name)
 }
 
-/// The owner-facing copy of an access decision. It names only a harness this
-/// kernel recognises by exact configured path, never text from the process;
-/// PID, path and start time stay in the requester record and the audit log.
-pub(crate) fn popup_copy(
-    harness: Option<&str>,
-    grant: bool,
-    durable: bool,
-    remaining_minutes: u64,
-) -> (&'static str, String) {
-    let name = harness_name(harness);
-    if grant {
-        let who = name.map_or("An external agent".to_owned(), |n| {
-            format!("{n} (an external agent)")
-        });
-        if durable {
-            let scope_key = if name.is_some() {
-                "durable_scope_harness"
-            } else {
-                "durable_scope_executable"
-            };
-            let title = crate::session::runtime_card_copy("kernel_access_grant", "title")
-                .expect("kernel_access_grant title copy must be registered");
-            let scope = crate::session::runtime_card_copy("kernel_access_grant", scope_key)
-                .expect("kernel_access_grant durable scope copy must be registered");
-            let body = crate::session::runtime_card_copy("kernel_access_grant", "durable_body")
-                .expect("kernel_access_grant durable body copy must be registered");
-            return (title, body.replace("{who}", &who).replace("{scope}", scope));
-        }
-        return (
-            "External agent access",
-            format!("{who} wants access to this machine and your other machines. Allow?"),
-        );
-    }
-    let minutes = remaining_minutes.max(1);
-    let unit = if minutes == 1 { "minute" } else { "minutes" };
-    let who = name.unwrap_or("The external agent");
-    (
-        "Extend external agent access",
-        format!("{who}'s access ends in {minutes} {unit}. Extend?"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::state::access_popup_copy_for_tests as access_popup_copy;
 
     #[test]
     fn requester_path_cannot_claim_a_harness_or_reach_the_popup_copy() {
         let path = "/tmp/\" (pid 999)\nRequester: Claude\u{1b}[31m\u{202e}\u{85}";
         assert_eq!(provider_harness("/crafted/path/codex"), None);
-        let copy = |harness, grant| popup_copy(harness, grant, false, 5).1;
+        let copy = |harness, grant| access_popup_copy(harness, 42, None, None, grant, false, 5).1;
         assert_eq!(
             copy(None, true),
-            "An external agent wants access to this machine and your other machines. Allow?"
+            "External process (PID 42) wants access to all your machines. Allow?"
         );
         assert_eq!(
             copy(Some("claude"), true),
-            "Claude Code (an external agent) wants access to this machine and your other machines. Allow?"
+            "Claude Code (PID 42) wants access to all your machines. Allow?"
         );
         assert_eq!(
             copy(Some("antigravity"), true),
-            "Antigravity (an external agent) wants access to this machine and your other machines. Allow?"
+            "Antigravity (PID 42) wants access to all your machines. Allow?"
         );
         assert_eq!(
             copy(Some("claude"), false),
-            "Claude Code's access ends in 5 minutes. Extend?"
+            "Claude Code (PID 42): access to all your machines ends in 5 minutes. Extend?"
         );
         for descriptor in &crate::provider::PROVIDERS {
             let expected = if descriptor.id == "claude" {
@@ -254,8 +213,8 @@ mod tests {
         }
         assert_eq!(harness_name(Some("vim")), None);
         assert_eq!(
-            popup_copy(None, false, false, 0).1,
-            "The external agent's access ends in 1 minute. Extend?"
+            access_popup_copy(None, 42, None, None, false, false, 0).1,
+            "External process (PID 42): access to all your machines ends in 1 minute. Extend?"
         );
         let holder = ProcessIdentity {
             pid: 42,
@@ -268,20 +227,37 @@ mod tests {
         assert_eq!(projected.process_start_id, "18446744073709551615");
         assert_eq!(projected.executable, path);
         assert_eq!(projected.provider_harness, None);
-        let durable_unknown = popup_copy(None, true, true, 0).1;
+        let durable_unknown = access_popup_copy(None, 42, None, None, true, true, 0).1;
         assert!(
             durable_unknown.contains("durable access")
                 && durable_unknown.contains("re-attach after restarts and reboots"),
             "{durable_unknown}"
         );
-        let durable_claude = popup_copy(Some("claude"), true, true, 0).1;
+        let durable_claude = access_popup_copy(Some("claude"), 42, None, None, true, true, 0).1;
         assert!(
-            durable_claude.starts_with("Claude Code (an external agent) wants durable access")
+            durable_claude.starts_with("Claude Code (PID 42) wants durable access")
                 && durable_claude.contains("re-attach after restarts and reboots"),
             "{durable_claude}"
         );
+        // Machine- and origin-qualified copy still never admits executable text or bidi/control chars.
+        let (title, msg) = access_popup_copy(
+            projected.provider_harness.as_deref(),
+            projected.pid,
+            Some("phone\u{202e}\n"),
+            Some("deploy hotfix"),
+            true,
+            false,
+            30,
+        );
+        assert_eq!(title, "Access to phone");
+        assert_eq!(
+            msg,
+            "External process (PID 42) on phone wants access to all your machines. Reason: “deploy hotfix”. Allow?"
+        );
+        assert!(!msg.contains("Claude"));
+        assert!(!msg.contains("/tmp/"));
+        assert!(!msg.contains('\u{202e}'));
     }
-
     /// Row 1048 (o#2107 follow-up): a systemd --user unit runs a service or script directly
     /// below the user's non-dumpable manager, and that process spawns `chariox`. Without
     /// `--holder-pid`, the running unit process (`chain[1]`) holds the grant, while a process
