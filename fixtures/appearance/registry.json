@@ -130,6 +130,46 @@
       "description": "Errors and destructive actions"
     },
     {
+      "name": "call-accept-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#18834b",
+      "description": "Solid fill for answering or placing a phone call"
+    },
+    {
+      "name": "call-decline-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#bf4038",
+      "description": "Solid fill for declining or ending a phone call"
+    },
+    {
+      "name": "call-action-label",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#ffffff",
+      "description": "Label colour on solid call Answer and Decline buttons"
+    },
+    {
+      "name": "danger-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#bf4038",
+      "description": "Solid fill for destructive confirmation buttons"
+    },
+    {
+      "name": "danger-label",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#ffffff",
+      "description": "Label colour on solid destructive buttons"
+    },
+    {
       "name": "terminal-prompt",
       "layer": "global",
       "service": null,
