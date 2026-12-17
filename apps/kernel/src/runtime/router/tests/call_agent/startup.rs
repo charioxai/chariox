@@ -3,13 +3,14 @@ use super::*;
 use crate::account_profile::ProviderAccountAuthState;
 
 const OWNER: &str = crate::session::DEFAULT_LOCAL_USER_ID;
+const CLAUDE: (&str, &str) = ("claude", "claude-fable-5");
 
-fn select(harness: &LocalRouterTestHarness, profile: String) {
+fn select(harness: &LocalRouterTestHarness, provider: &str, model: &str, profile: String) {
     harness
         .dispatch(LocalDaemonRequest::Call(CallRequest {
             command: policy_with(crate::calls::CallAgentChoice {
-                provider: "claude".into(),
-                model: "claude-fable-5".into(),
+                provider: provider.into(),
+                model: model.into(),
                 account_id: Some(profile),
                 ..stub_choice()
             }),
@@ -69,7 +70,7 @@ fn locked_start_names_the_phone_and_keeps_the_existing_unlock_action() {
         &profile.profile_id,
     )
     .unwrap();
-    select(&harness, profile.profile_id);
+    select(&harness, "claude", "claude-fable-5", profile.profile_id);
     crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
     crate::secret::clear_vault_secret_process_cache().unwrap();
 
@@ -121,22 +122,26 @@ fn locked_start_names_the_phone_and_keeps_the_existing_unlock_action() {
     );
 }
 
-fn failed_start(auth: Option<ProviderAccountAuthState>, expected: &str) {
+fn failed_start(
+    (provider, model): (&str, &str),
+    auth: Option<ProviderAccountAuthState>,
+    expected: &str,
+) {
     let harness = LocalRouterTestHarness::with_config(phone_config());
     let registry = harness.with_app(|app| app.provider_account_profile_registry());
-    let profile = registry.create_managed(OWNER, "claude", "Private").unwrap();
+    let profile = registry.create_managed(OWNER, provider, "Private").unwrap();
     let id = &profile.profile_id;
-    crate::test_support::authenticate_provider_account(&registry, OWNER, "claude", id).unwrap();
-    select(&harness, id.clone());
+    crate::test_support::authenticate_provider_account(&registry, OWNER, provider, id).unwrap();
+    select(&harness, provider, model, id.clone());
     match auth {
         None => {
-            registry.remove_registration(OWNER, "claude", id).unwrap();
+            registry.remove_registration(OWNER, provider, id).unwrap();
         }
         Some(ProviderAccountAuthState::Authenticated) => {
             crate::test_support::exhaust_provider_account(
                 &registry,
                 OWNER,
-                "claude",
+                provider,
                 id,
                 crate::session::unix_epoch_ms() + 600_000,
             )
@@ -144,7 +149,7 @@ fn failed_start(auth: Option<ProviderAccountAuthState>, expected: &str) {
         }
         Some(state) => {
             registry
-                .update_observation(OWNER, "claude", id, state, None, None, None, None)
+                .update_observation(OWNER, provider, id, state, None, None, None, None)
                 .unwrap();
         }
     }
@@ -167,6 +172,7 @@ fn failed_start(auth: Option<ProviderAccountAuthState>, expected: &str) {
 fn removed_account() {
     crate::test_support::isolated_env_test!();
     failed_start(
+        CLAUDE,
         None,
         "The selected account is unavailable. Choose another account in Phone settings.",
     );
@@ -176,6 +182,7 @@ fn removed_account() {
 fn unverified_account() {
     crate::test_support::isolated_env_test!();
     failed_start(
+        CLAUDE,
         Some(ProviderAccountAuthState::Unknown),
         "The selected account hasn’t been verified. Check it in Accounts.",
     );
@@ -185,6 +192,7 @@ fn unverified_account() {
 fn expired_sign_in() {
     crate::test_support::isolated_env_test!();
     failed_start(
+        CLAUDE,
         Some(ProviderAccountAuthState::Expired),
         "Sign in again to the selected account in Accounts.",
     );
@@ -193,7 +201,8 @@ fn expired_sign_in() {
 #[test]
 fn exhausted_allowance() {
     crate::test_support::isolated_env_test!();
-    failed_start(Some(ProviderAccountAuthState::Authenticated), "The selected account has reached its usage limit. Choose another account in Phone settings.");
+    // Claude also draws credits, so only Codex is blocked by the one exhausted allowance the fixture sets.
+    failed_start(("codex", "gpt-6.1-sol"), Some(ProviderAccountAuthState::Authenticated), "The selected account has reached its usage limit. Choose another account in Phone settings.");
 }
 
 #[test]
