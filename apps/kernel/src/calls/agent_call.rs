@@ -9,16 +9,16 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::DaemonError;
-use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker};
+use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker, CallVoiceStage};
 use crate::voice::engine::TtsEngine;
 
 use super::agent_loop::{
     CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
-    CallTranscriptSpeaker, DuplexConversation,
+    CallTranscriptSpeaker, DuplexConversation, LoopStage,
 };
 use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
 use super::bridge::BridgeHandle;
@@ -304,6 +304,9 @@ impl AgentConversation {
                 if waiting || state.caller_speaking || text.is_empty() {
                     0
                 } else {
+                    state
+                        .timer
+                        .mark(CallVoiceStage::ModelFirstToken, Instant::now());
                     state.speech.push_back(text.to_string());
                     state.reply = ReplyWindow::Playing;
                     text.chars().count()
@@ -612,6 +615,9 @@ struct ToConversation(Arc<AgentConversation>);
 
 impl CallAgentResponder for ToConversation {
     fn reply(&self, turn: CallAgentTurn) -> CallFuture<'_, String> {
+        let now = Instant::now();
+        self.0
+            .time(|timer| timer.mark(CallVoiceStage::Delivered, now));
         self.0.caller_said(turn.caller_transcript);
         Box::pin(async { Ok(String::new()) })
     }
@@ -637,6 +643,35 @@ impl DuplexConversation for LoopHook {
         self.0.take_speech()
     }
 
+    fn on_stage(&mut self, stage: LoopStage) {
+        let now = Instant::now();
+        match stage {
+            LoopStage::CallerFrame { voiced } => {
+                self.0.time(|timer| timer.caller_frame(voiced, now))
+            }
+            LoopStage::Endpoint => self.0.time(|timer| timer.endpoint(now)),
+            LoopStage::Recognized => self
+                .0
+                .time(|timer| timer.mark(CallVoiceStage::Recognized, now)),
+            LoopStage::SynthFirstAudio => self
+                .0
+                .time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, now)),
+            LoopStage::AudioOut => {
+                // The first frame of a reply on the line logs its stage times once.
+                let first = {
+                    let mut state = self.0.lock();
+                    let first = !state.timer.on_line();
+                    state.timer.mark(CallVoiceStage::FirstAudioOut, now);
+                    first
+                };
+                if first {
+                    self.0.log_reply_timing();
+                }
+            }
+            LoopStage::ReplyFinished => self.0.time(|timer| timer.reply_finished()),
+        }
+    }
+
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool) {
         let caller_speaking = matches!(
             event,
@@ -644,6 +679,12 @@ impl DuplexConversation for LoopHook {
                 | CallLoopEvent::Listening
                 | CallLoopEvent::BargeInInterrupted
         );
+        if matches!(
+            event,
+            CallLoopEvent::SpeechStarted | CallLoopEvent::BargeInInterrupted
+        ) {
+            self.0.time(TurnTimer::caller_started);
+        }
         match event {
             CallLoopEvent::BargeInInterrupted => self.0.barged_in(),
             CallLoopEvent::EmptyTranscript => self.0.lock().barged_in = false,

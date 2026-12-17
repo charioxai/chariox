@@ -112,6 +112,11 @@ impl TurnTimer {
         self.current = Some(turn);
     }
 
+    /// The open turn's audio has reached the line.
+    pub fn on_line(&self) -> bool {
+        self.current.as_ref().is_some_and(Turn::on_line)
+    }
+
     /// Marks a later stage of the open turn, once. Voice output with no caller turn before it is a greeting (counted,
     /// never timed).
     pub fn mark(&mut self, stage: CallVoiceStage, at: Instant) {
