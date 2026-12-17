@@ -1378,3 +1378,78 @@ async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
         "{err}"
     );
 }
+
+#[test]
+fn imx519_exclusion_is_scoped_to_oneplus6_sdm845_path_only() {
+    use super::camera_linux::parse_pipewire_camera_nodes;
+
+    let mut dump = oneplus6_pipewire_dump();
+    // Add a working Raspberry Pi IMX519 camera on a different libcamera device-tree path.
+    dump.as_array_mut().unwrap().push(json!({
+        "id": 90,
+        "type": "PipeWire:Interface:Node",
+        "info": { "props": {
+            "api.libcamera.location": "back",
+            "api.libcamera.path": "/base/soc/i2c0mux/i2c@1/imx519@1a",
+            "api.libcamera.rotation": 0,
+            "device.api": "libcamera",
+            "media.class": "Video/Source",
+            "media.role": "Camera",
+            "node.nick": "imx519",
+            "object.serial": 120
+        } }
+    }));
+
+    let nodes = parse_pipewire_camera_nodes(&dump, false);
+    let ids: Vec<&str> = nodes.iter().map(|n| n.device.id.as_str()).collect();
+    assert!(
+        !ids.contains(&"/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a"),
+        "OnePlus 6 sdm845 imx519 must stay excluded: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"/base/soc/i2c0mux/i2c@1/imx519@1a"),
+        "non-OnePlus imx519 must be retained: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10"),
+        "OnePlus 6 imx376 must remain available: {ids:?}"
+    );
+}
+
+#[test]
+fn expire_node_list_does_not_rejuvenate_stale_cache_past_fallback_deadline() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-expire-node-list");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    std::fs::write(temp.path().join("pipewire-0"), "").unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools.clone()),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+
+    // Populate the cache with a successful pw-dump.
+    assert!(!backend.discover_cameras().unwrap().is_empty());
+
+    // Make pw-dump fail so discovery depends on the 120 s fallback window.
+    let pw_dump = std::path::PathBuf::from(&tools).join("pw-dump");
+    std::fs::write(&pw_dump, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&pw_dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Age the cache past NODE_LIST_FALLBACK (120 s), then call expire_node_list():
+    // it must NOT move the timestamp forward back to 30 s.
+    backend.age_node_list(Duration::from_secs(130));
+    backend.expire_node_list();
+    let err = backend.discover_cameras().unwrap_err();
+    assert!(
+        err.to_string().contains("camera service is busy"),
+        "expired fallback cache must not be rejuvenated by expire_node_list(): {err}"
+    );
+}
