@@ -374,7 +374,7 @@ impl Refusal {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
-            Self::PersonCard => "The person keeps this card: it asks for a secret, the Vault, a payment, a passkey or an App action, or it is a critical decision. `chariox interaction list` shows its person_only reason. Ask the person to answer it in a Chariox client.",
+            Self::PersonCard => "The person keeps this card: it asks for a secret, unlocks the Vault, approves a payment, needs the passkey, changes the agent’s time limit, or is a critical decision. `chariox interaction list` shows its person_only reason. Ask the person to answer it in a Chariox client.",
             Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedExpired => "Access expired. Run `chariox access request --no-wait` to continue.",
@@ -512,6 +512,18 @@ mod tests {
         let message = Refusal::PersonCard.message();
         assert!(message.contains("person_only"), "{message}");
         assert!(message.contains("chariox interaction list"), "{message}");
+        // Every reason `person_only` can give, so the list in the text is the kernel's own.
+        for reason in [
+            "secret",
+            "Vault",
+            "payment",
+            "passkey",
+            "time limit",
+            "critical decision",
+        ] {
+            assert!(message.contains(reason), "{reason}: {message}");
+        }
+        assert!(!message.contains("App action"), "{message}");
         assert_ne!(message, Refusal::HumanOnly.message());
     }
 
