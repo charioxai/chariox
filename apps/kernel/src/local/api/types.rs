@@ -862,4 +862,6 @@ pub use workspace::*;
 /// gateway-reachable owner/paired/rented kernels) already covered by an active grant or owner-agent reach,
 /// with why each is covered; absent when access is not granted. `RequestKernelAccess` naming an already-covered
 /// kernel returns `kernel_access_already_granted` without raising a card.
+/// Local 1041 (row 239): the owner's jobs on the agents' job driver, `RunCommand` `JobRun`, `JobList` and `JobShow`
+/// answered by `JobStarted`, `JobsListed` and `JobShown` (`chariox jobs run|list|show`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

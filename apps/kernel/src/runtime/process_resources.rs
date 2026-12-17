@@ -467,6 +467,11 @@ impl Run {
         self.0.poll_end()
     }
 
+    /// As `RunRecord::others_alive`.
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        self.0.others_alive(leader)
+    }
+
     /// Whether the leader's owner may reap it (`RunRecord::may_reap`).
     pub(crate) fn may_reap(&self) -> bool {
         self.0.may_reap()
@@ -2110,6 +2115,11 @@ impl ProcessDomain {
     /// only its own process, which its owner ends.
     pub(crate) fn end_processes(&self) -> bool {
         self.run.as_ref().is_none_or(Run::end)
+    }
+
+    /// The workload's processes still alive besides `leader` (`Run::others_alive`).
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        self.run.as_ref().map_or(0, |run| run.others_alive(leader))
     }
 
     pub(crate) fn run(&self) -> Option<Run> {

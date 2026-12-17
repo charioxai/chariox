@@ -273,10 +273,10 @@ pub(super) fn selected_environment(
     state: &KernelRuntimeState,
     record: &Record,
 ) -> Result<BTreeMap<String, Zeroizing<String>>, DaemonError> {
-    let session = state.owned.session_store.get_session(&record.room_id)?;
     if record.request.env.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let session = state.owned.session_store.get_session(&record.room_id)?;
     let project = state
         .owned
         .session_store
@@ -370,10 +370,10 @@ impl KernelRuntimeState {
         } else {
             match selected_environment(self, &record) {
                 Err(error) => Err(error),
-                Ok(_) if record.runs_for_lease(&wake) && *cancelled.borrow() => {
+                Ok(_) if record.saved_only(&wake) && *cancelled.borrow() => {
                     Ok(cancelled_result(&record))
                 }
-                Ok(environment) if record.runs_for_lease(&wake) => {
+                Ok(environment) if record.saved_only(&wake) => {
                     self.run_local_job(&mut record, &environment, &mut output, &mut cancelled)
                         .await
                 }
@@ -419,7 +419,7 @@ impl KernelRuntimeState {
                 source_kind: "job_output".into(),
                 media_type: Some("text/plain".into()),
                 enqueue_archive: false,
-                session_id: Some(record.room_id.clone()),
+                session_id: (!record.is_owners()).then(|| record.room_id.clone()),
                 attachment_id: None,
                 workspace_id: None,
                 worktree_path: Some(record.workspace.to_string_lossy().into_owned()),

@@ -290,6 +290,32 @@ async fn exec_cleanup_ends_a_job_that_left_the_tree_before_any_snapshot() {
     }
 }
 
+/// Row 514: a command that exits while a process it started still runs says, on stderr, that the
+/// process was ended with it; a command that leaves nothing running says nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exec_says_when_it_ends_what_the_command_left_running() {
+    let service = RoomExecService::default();
+    let id = open(&service, "sleep 600 & echo started");
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(20), collect(&service, &id))
+            .await
+            .expect("the command ends when its leader exits, not after the sleeper");
+    assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "started");
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("left 1 process it started still running; it was ended with it"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("chariox exec --detach"), "{stderr}");
+
+    let quiet = open(&service, "echo alone");
+    let (_, stderr, outcome) = collect(&service, &quiet).await;
+    assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+    assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+}
+
 #[cfg(target_os = "linux")]
 async fn ends_with_its_command(script: &str) {
     let service = RoomExecService::default();

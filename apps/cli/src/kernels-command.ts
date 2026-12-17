@@ -1,6 +1,6 @@
 import { LocalIpcError, type LocalIpcClient as KernelClient } from "@chariox/kernel-client/ipc"
 import type { KernelTarget } from "@chariox/kernel-client/kernel-transport-requests"
-import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
+import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, helpOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
 import { kernelUnixClient } from "./kernel-unix-client.js"
@@ -11,6 +11,7 @@ import { runTerminalVerb, TERMINAL_ATTACH_USAGE, TERMINAL_VERBS, waitMsOf, type 
 import { runExec } from "./exec-command.js"
 import { EXEC_REQUEST_MARGIN_SECONDS, LATE_STDIN_NOTICE, lateStdin, ownStdin, readExecInput, runKernelExec, stdinIsRegularFile } from "./kernel-exec.js"
 import { runExecPlace } from "./exec-place-command.js"
+import { JOBS_VERBS, runJobsVerb, type JobsOptions } from "./jobs-command.js"
 
 import { EVENT_VERBS, eventTimeoutSeconds, runEventsVerb } from "./events-command.js"
 import { runEventsMcp, type KernelRoutes } from "./events-mcp.js"
@@ -255,7 +256,7 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
   const terminalVerb = command === "terminal" ? TERMINAL_VERBS.find(name => name === rest[0]) : undefined
   // A bare `chariox terminal` is the attach to the kernel's own terminal (terminal-command.ts); only --help prints the usage.
   const terminalFamily = command === "terminal" && rest[0] === "--help"
-  if (command !== "whats-new" && command !== "guide" && command !== "kernels" && command !== "request" && command !== "watch" && command !== "files" && command !== "events" && command !== "exec" && !terminalVerb && !terminalFamily) return false
+  if (command !== "whats-new" && command !== "guide" && command !== "kernels" && command !== "request" && command !== "watch" && command !== "files" && command !== "events" && command !== "exec" && command !== "jobs" && !terminalVerb && !terminalFamily) return false
   if (terminalFamily) {
     console.log(`${TERMINAL_ATTACH_USAGE}\n${familyUsageOf("terminal", TERMINAL_VERBS)}`)
     return true
@@ -265,9 +266,9 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
   const KERNELS_VERBS = ["list", "unlink", "undo-unlink", "restart"] as const
   const kernelsVerb = command === "kernels" ? KERNELS_VERBS.find(name => name === rest[0]) : undefined
   if (wantsHelp(rest)) {
-    const family = command === "events" ? EVENT_VERBS : command === "files" ? FILES_VERBS : undefined
+    const family = command === "events" ? EVENT_VERBS : command === "files" ? FILES_VERBS : command === "jobs" ? JOBS_VERBS : undefined
     const verb = family?.find(name => name === rest[0])
-    console.log(family && !verb ? familyUsageOf(command, family) : usageOf(kernelsVerb ? `kernels ${kernelsVerb}` : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
+    console.log(family && !verb ? familyUsageOf(command, family) : helpOf(kernelsVerb ? `kernels ${kernelsVerb}` : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
     return true
   }
   let kernel: string | null = null
@@ -283,6 +284,25 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
         return true
       }
       process.exitCode = await withKernel({ socket, timeoutSeconds: eventTimeoutSeconds(verb, flags) + DEFAULT_TIMEOUT_SECONDS }, send => runEventsVerb(verb, flags, positionals, send, value => console.log(JSON.stringify(value))))
+      return true
+    }
+    if (command === "jobs") {
+      const verb = JOBS_VERBS.find(name => name === rest[0])
+      if (!verb) throw new CommandFailure("usage", familyUsageOf("jobs", JOBS_VERBS))
+      // What follows `--` of `jobs run` is the program to run, not options.
+      const split = verb === "run" ? rest.indexOf("--") : -1
+      const program = split < 0 ? [] : rest.slice(split + 1)
+      const { flags, positionals } = parseArguments(`jobs ${verb}`, (split < 0 ? rest : rest.slice(0, split)).slice(1))
+      kernel = (flags.get("--kernel") as string | undefined) ?? null
+      const options: JobsOptions | undefined = verb === "run"
+        ? positionals.length === 0 && program.length > 0
+          ? { verb, command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds: flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined }
+          : undefined
+        : verb === "list" ? positionals.length === 0 ? { verb } : undefined
+        : positionals.length === 1 ? { verb, jobId: positionals[0]! } : undefined
+      if (!options) throw new CommandFailure("usage", `${usageOf(`jobs ${verb}`)}${verb === "run" ? " -- argv..." : ""}`)
+      const answer = await withKernel({ socket: flags.get("--socket") as string | undefined, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }, send => runJobsVerb(options, send))
+      console.log(JSON.stringify(answer))
       return true
     }
     // `files` is a command family: the verb is part of the table name.
@@ -304,6 +324,18 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       console.log(JSON.stringify(placed))
     } else if (command === "exec") {
       const inRoom = flags.has("--session") || flags.has("--workspace")
+      if (flags.has("--detach")) {
+        if (positionals.length || program.length === 0 || inRoom || flags.has("--host-agent") || flags.has("--stdin") || flags.has("--stdin-file")) {
+          throw new CommandFailure("usage", "Usage: chariox exec --detach [--kernel NAME] [--directory PATH] [--timeout SECONDS] -- argv...   (your job on the kernel: no Room, no stdin)")
+        }
+        kernel = (flags.get("--kernel") as string | undefined) ?? null
+        const options: JobsOptions = { verb: "run", command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds: flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined }
+        const answer = await withKernel({ socket, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }, send => runJobsVerb(options, send))
+        console.log(JSON.stringify(answer))
+        const id = (answer.job as { job_id: string }).job_id
+        process.stderr.write(`chariox: started job ${id}; it runs on after this call. Read it with chariox jobs show ${id}${kernel ? ` --kernel ${kernel}` : ""}\n`)
+        return true
+      }
       if (positionals.length || program.length === 0 || (flags.has("--session") && flags.has("--workspace")) || (flags.has("--host-agent") && !flags.has("--session")) || (inRoom && flags.has("--directory"))) {
         throw new CommandFailure("usage", "Usage: chariox exec [--kernel NAME] [--directory PATH] -- argv...   (a command on the kernel, no Room)\n       chariox exec [--kernel NAME] (--session ROOM | --workspace PATH) [--host-agent AGENT] -- argv...")
       }

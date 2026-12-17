@@ -337,6 +337,33 @@ pub(super) fn name_the_kill(
     outcome
 }
 
+/// A command that exited while processes it started were still running says so in its own
+/// output: they end with it, which is otherwise silent (a `&` server, a `nohup` worker).
+pub(super) fn name_what_was_left_running(record: &Record, left_running: usize) {
+    if left_running == 0 {
+        return;
+    }
+    let ended = if left_running == 1 {
+        "1 process it started still running; it was".to_string()
+    } else {
+        format!("{left_running} processes it started still running; they were")
+    };
+    // A job's own output only says what happened; a plain command also says how to keep work running.
+    let keep = if record.job {
+        ""
+    } else {
+        " To keep work running after the command, start it as a job: chariox exec --detach, or chariox.jobs.run from an agent."
+    };
+    let line = format!(
+        "chariox: the command exited and left {ended} ended with it. Everything a command starts ends when the command does.{keep}"
+    );
+    record
+        .output
+        .lock()
+        .expect("exec output poisoned")
+        .push(ExecStream::Stderr, format!("\n{line}\n").as_bytes());
+}
+
 pub(super) fn run(
     mut process: Process,
     record: Arc<Record>,
@@ -394,7 +421,8 @@ pub(super) fn run(
     };
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
-        let outcome = supervise(&mut process, &mut cancel, &mut permit, deadline).await;
+        let (outcome, left_running) =
+            supervise(&mut process, &mut cancel, &mut permit, deadline).await;
         // The run's processes are gone or killed and its leader has exited:
         // its output ends at EOF or after the grace (`output_end`).
         end_run.send_replace(true);
@@ -433,6 +461,7 @@ pub(super) fn run(
             Some(limit_bytes) => ExecOutcome::MemoryLimit { limit_bytes },
             None => name_the_kill(&record, outcome, process.domain.oom_kill()),
         };
+        name_what_was_left_running(&record, left_running);
         // Only the exited process and settled pipes publish the final
         // outcome. Settle the leader outside the async executor: a watch that
         // stops joins its thread.
@@ -467,9 +496,11 @@ async fn supervise(
     cancel: &mut watch::Receiver<Option<CancelReason>>,
     permit: &mut Option<crate::runtime::process_resources::LaunchPermit>,
     deadline: Option<(tokio::time::Instant, u64)>,
-) -> ExecOutcome {
+) -> (ExecOutcome, usize) {
     // Observe exit without reaping first: the root's birth still witnesses its
     // complete private session when descendants must be cleaned up.
+    let leader = process.child.id();
+    let mut exited_by_itself = false;
     let mut sampled = std::time::Instant::now();
     let deadline = async {
         match deadline {
@@ -513,10 +544,18 @@ async fn supervise(
             sampled = std::time::Instant::now();
         }
         match exited(&process.child) {
-            Ok(true) => break None,
+            Ok(true) => {
+                exited_by_itself = true;
+                break None;
+            }
             Ok(false) => {}
             Err(failure) => break Some(failure.to_string()),
         }
+    };
+    // What the command left running when it exited by itself: the reader is told it ended.
+    let left_running = match (exited_by_itself, leader) {
+        (true, Some(leader)) => process.domain.others_alive(leader),
+        _ => 0,
     };
     // Whatever the command started, in any session, ends with its run.
     let cleanup = if process.domain.end_processes() {
@@ -531,11 +570,14 @@ async fn supervise(
     }
     let status = process.exit_status().await;
     if let Some(message) = failure.or_else(|| cleanup.err().map(|error| error.to_string())) {
-        return ExecOutcome::Failed {
-            message: format!("command cleanup failed: {message}"),
-        };
+        return (
+            ExecOutcome::Failed {
+                message: format!("command cleanup failed: {message}"),
+            },
+            left_running,
+        );
     }
-    match (timed_out, exit_outcome(status)) {
+    let outcome = match (timed_out, exit_outcome(status)) {
         (Some(timeout_ms), ExecOutcome::Exited { code }) => ExecOutcome::TimedOut {
             timeout_ms,
             exit: CommandExit::Exited { code },
@@ -545,7 +587,8 @@ async fn supervise(
             exit: CommandExit::Signaled { signal },
         },
         (_, outcome) => outcome,
-    }
+    };
+    (outcome, left_running)
 }
 
 pub(super) fn exit_outcome(status: io::Result<std::process::ExitStatus>) -> ExecOutcome {
