@@ -224,6 +224,7 @@ response_policies! {
         Dictation,
         Call,
         Voice,
+        VoiceConversation,
         VisibleRegionCaptured,
     ],
     Public => [

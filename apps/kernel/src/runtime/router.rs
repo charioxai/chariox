@@ -64,6 +64,7 @@ mod provider_discovery;
 mod provider_updates;
 mod status_projection_bridge;
 mod transport_bridge;
+mod voice_conversation;
 
 pub(crate) const INTERACTIVE_COMMAND_QUEUE_LIMIT: usize = 128;
 
@@ -318,6 +319,7 @@ mod tests {
     mod terminal_output_projection;
     mod terminal_tools;
     mod voice;
+    mod voice_conversation;
     mod workflow_revision;
 
     fn attach_request(session_id: &str, client_id: &str) -> LocalDaemonRequest {

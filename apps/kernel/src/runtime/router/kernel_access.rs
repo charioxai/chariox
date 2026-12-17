@@ -571,6 +571,7 @@ pub(crate) fn is_human_frontend_request(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::Notes(_)
             | LocalDaemonRequest::Dictation(_)
             | LocalDaemonRequest::Voice(_)
+            | LocalDaemonRequest::VoiceConversation(_)
             | LocalDaemonRequest::CaptureVisibleRegion(_)
             | LocalDaemonRequest::ClientAppView(_)
             | LocalDaemonRequest::OpenUserAppView(_)
