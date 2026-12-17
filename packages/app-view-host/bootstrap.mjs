@@ -289,6 +289,39 @@ export function bootstrap() {
   const navigateListeners = new Set();
   const bufferedNavigations = [];
   const beforeUpdateHandlers = new Set();
+  let unsavedChanges = false;
+  const beforeCloseHandlers = new Set();
+  const activeCloseControllers = new Map();
+  const disconnectedCloseIds = new Set();
+  const markCloseDisconnected = id => {
+    if (disconnectedCloseIds.size >= 64) {
+      const oldest = disconnectedCloseIds.values().next().value;
+      if (oldest !== undefined) disconnectedCloseIds.delete(oldest);
+    }
+    disconnectedCloseIds.add(id);
+  };
+  const makeCloseSignal = () => {
+    if (typeof AbortController === 'function') {
+      const ac = new AbortController();
+      return { signal: ac.signal, abort: reason => ac.abort(reason) };
+    }
+    const listeners = new Set();
+    const signal = {
+      aborted: false,
+      reason: undefined,
+      addEventListener: (type, fn) => { if (type === 'abort' && typeof fn === 'function') listeners.add(fn); },
+      removeEventListener: (type, fn) => { if (type === 'abort') listeners.delete(fn); },
+    };
+    return {
+      signal,
+      abort: reason => {
+        if (signal.aborted) return;
+        signal.aborted = true;
+        signal.reason = reason;
+        for (const fn of [...listeners]) { try { fn(); } catch {} }
+      },
+    };
+  };
   const handoffListeners = new Set();
   const handoffInputListeners = new Set();
   const handoffAbortListeners = new Set();
@@ -736,7 +769,26 @@ export function bootstrap() {
   };
 
   addEventListener('message', event => {
-    if (port || event.source !== parent || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
+    if (event.source !== parent) return;
+    if (event.data?.type === 'chariox.app-view.host-disconnected') {
+      const disconnectReason = coded('VIEW_DISCONNECTED', 'Connection to the view was lost');
+      if (Number.isSafeInteger(event.data.id) && event.data.id >= 0) {
+        markCloseDisconnected(event.data.id);
+        const ctrl = activeCloseControllers.get(event.data.id);
+        if (ctrl) {
+          activeCloseControllers.delete(event.data.id);
+          ctrl.abort(disconnectReason);
+        }
+      } else {
+        for (const [id, ctrl] of [...activeCloseControllers.entries()]) {
+          markCloseDisconnected(id);
+          activeCloseControllers.delete(id);
+          ctrl.abort(disconnectReason);
+        }
+      }
+      return;
+    }
+    if (port || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
     port = event.ports[0];
     port.onmessage = message => {
       const { data } = message;
@@ -802,6 +854,120 @@ export function bootstrap() {
       }
       if (data.type === 'chariox.app-view.handoff-draft-chunk') {
         pushIncomingChunk(data);
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-close-cancel') {
+        // Phase 1 of Stay: acknowledge reachability idempotently while keeping editing paused
+        // until the client commits Stay via before-close-resume (or marks terminal disconnect).
+        if (Number.isSafeInteger(data.id) && data.id >= 0
+            && activeCloseControllers.has(data.id) && !disconnectedCloseIds.has(data.id)) {
+          try {
+            port?.postMessage({ type: 'chariox.app-view.before-close-cancelled', id: data.id });
+          } catch {}
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-close-resume') {
+        // Phase 2 of Stay: client confirmed receipt and committed Stay.
+        if (Number.isSafeInteger(data.id) && data.id >= 0 && !disconnectedCloseIds.has(data.id)) {
+          const ctrl = activeCloseControllers.get(data.id);
+          if (ctrl) {
+            activeCloseControllers.delete(data.id);
+            ctrl.abort();
+          }
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-close') {
+        const closeId = Number.isSafeInteger(data.id) && data.id >= 0 ? data.id : undefined;
+        if (closeId === undefined) {
+          // Reject unnumbered close requests before invoking guest handlers; close() always assigns an ID.
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok: false,
+              dirty: unsavedChanges,
+              reason: 'Close request requires a numeric id',
+            });
+          } catch {}
+          return;
+        }
+        if (activeCloseControllers.has(closeId) || activeCloseControllers.size >= 16) {
+          // Never evict an accepted close controller without aborting it: reject excess or
+          // duplicate overlapping close requests before invoking any guest handler.
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok: false,
+              dirty: unsavedChanges,
+              id: closeId,
+              reason: 'Too many concurrent close requests',
+            });
+          } catch {}
+          return;
+        }
+        const ctrl = makeCloseSignal();
+        activeCloseControllers.set(closeId, ctrl);
+        const context = Object.freeze({ signal: ctrl.signal });
+        void (async () => {
+          let ok = true;
+          let reason;
+          let recoveryDraft;
+          for (const handler of [...beforeCloseHandlers]) {
+            if (ctrl.signal.aborted) {
+              ok = false;
+              reason = 'Saving did not finish before closing';
+              break;
+            }
+            try {
+              const outcome = await handler(context);
+              if (ctrl.signal.aborted) {
+                ok = false;
+                reason = 'Saving did not finish before closing';
+                break;
+              }
+              if (outcome === false || (plain(outcome) && outcome.ok === false)) {
+                ok = false;
+                reason = typeof outcome?.reason === 'string' && outcome.reason
+                  ? outcome.reason.slice(0, 512)
+                  : 'Unsaved changes could not be saved before closing';
+                if (typeof outcome?.draft === 'string' && utf8Encode(outcome.draft).length <= MAX_HOST_DRAFT_BYTES) {
+                  recoveryDraft = outcome.draft;
+                }
+                break;
+              }
+            } catch (error) {
+              ok = false;
+              reason = typeof error?.message === 'string' && error.message
+                ? error.message.slice(0, 512)
+                : 'Unsaved changes could not be saved before closing';
+              break;
+            }
+          }
+          if (ctrl.signal.aborted) {
+            if (activeCloseControllers.get(closeId) === ctrl) {
+              activeCloseControllers.delete(closeId);
+            }
+            return;
+          }
+          if (ok && unsavedChanges) {
+            ok = false;
+            reason = 'You have unsaved changes';
+          }
+          // Always retain the controller—even when ok === true—because only the host knows
+          // whether it already timed out and opened a Stay/Leave prompt before this reply arrived.
+          // It is removed on before-close-cancel (Stay) or on teardown (Leave).
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok,
+              dirty: unsavedChanges,
+              id: closeId,
+              ...(reason !== undefined ? { reason } : {}),
+              ...(recoveryDraft !== undefined ? { draft: recoveryDraft } : {}),
+            });
+          } catch {}
+        })();
         return;
       }
       if (data.type === 'chariox.app-view.before-update') {
@@ -910,6 +1076,14 @@ export function bootstrap() {
     beforeUpdateHandlers.add(fn);
     return () => { beforeUpdateHandlers.delete(fn); };
   };
+  const beforeClose = fn => {
+    if (typeof fn !== 'function') throw new TypeError('beforeClose requires a callback function');
+    if (!beforeCloseHandlers.has(fn) && beforeCloseHandlers.size >= MAX_BEFORE_UPDATE_HANDLERS) {
+      throw coded('TOO_MANY_HANDLERS', `At most ${MAX_BEFORE_UPDATE_HANDLERS} beforeClose handlers may be registered`);
+    }
+    beforeCloseHandlers.add(fn);
+    return () => { beforeCloseHandlers.delete(fn); };
+  };
   const onHandoff = fn => {
     if (typeof fn !== 'function') throw new TypeError('onHandoff requires a callback function');
     const wasEmpty = handoffListeners.size === 0;
@@ -975,9 +1149,15 @@ export function bootstrap() {
     if (!plain(detail)) throw coded('INVALID_HANDOFF', 'draftConflict requires an object');
     return call('chariox.view.draftConflict', detail);
   };
+  const setUnsavedChanges = dirty => {
+    unsavedChanges = Boolean(dirty);
+    void postToPort({ type: 'chariox.app-view.unsaved-state', dirty: unsavedChanges }).catch(() => {});
+  };
   const view = Object.freeze({
     get initialDraft() { return currentInitialDraft; },
     beforeUpdate,
+    beforeClose,
+    setUnsavedChanges,
     onHandoff,
     onHandoffRestore: onHandoff,
     onHandoffInput,

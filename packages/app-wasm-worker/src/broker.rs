@@ -87,6 +87,21 @@ impl<T: Send> state::HostWithStore<T> for HasSelf<Host> {
         accessor: &Accessor<T, Self>,
         tx: state::Transaction,
     ) -> Result<state::Committed, types::AppError> {
+        Self::transact_bounded(
+            accessor,
+            tx,
+            state::CommitWindow {
+                not_before_ms: None,
+                before_ms: None,
+            },
+        )
+        .await
+    }
+    async fn transact_bounded(
+        accessor: &Accessor<T, Self>,
+        tx: state::Transaction,
+        window: state::CommitWindow,
+    ) -> Result<state::Committed, types::AppError> {
         let checks: Vec<_> = tx
             .checks
             .into_iter()
@@ -117,7 +132,14 @@ impl<T: Send> state::HostWithStore<T> for HasSelf<Host> {
                 state::WakeChange::Cancel(id) => json!({"op":"cancel","id":id}),
             })
             .collect();
-        let value = call(accessor,"state.transaction",json!({"schemaVersion":tx.schema_version,"checks":checks,"writes":writes,"occurrences":occurrences,"wakes":wakes})).await?;
+        let mut params = json!({"schemaVersion":tx.schema_version,"checks":checks,"writes":writes,"occurrences":occurrences,"wakes":wakes});
+        if let Some(lo) = window.not_before_ms {
+            params["commitNotBeforeMs"] = json!(lo);
+        }
+        if let Some(hi) = window.before_ms {
+            params["commitBeforeMs"] = json!(hi);
+        }
+        let value = call(accessor, "state.transaction", params).await?;
         let receipts = value["receipts"]
             .as_array()
             .ok_or_else(invalid)?

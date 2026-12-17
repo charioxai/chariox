@@ -1290,10 +1290,8 @@ test("MP-10: review #941-4 a CDP-read cross-origin sheet keeps its declared laye
   }));
 
 test("MP-10: review #941-5 CSSOM sheet.disabled toggles of unreadable cross-origin sheets reach the viewer (disable and enable)", () => mirrored(
-  '<link id="a" rel="stylesheet" href="http://localhost:PORT/a.css"><link id="b" rel="stylesheet" href="http://localhost:PORT/b.css"><p>t</p>', async ({ next, evaluate }) => {
-    for (let i = 0; i < 40 && !await evaluate("[...document.styleSheets].length === 2"); i++) await new Promise(resolve => setTimeout(resolve, 50));
-    await evaluate("document.getElementById('b').sheet.disabled=true;true");
-    await new Promise(resolve => setTimeout(resolve, 300));
+  '<link id="a" rel="stylesheet" href="http://localhost:PORT/a.css"><link id="b" rel="stylesheet" href="http://localhost:PORT/b.css" onload="this.sheet.disabled=true"><p>t</p>', async ({ next, evaluate }) => {
+    // The sheet disables itself on load, before the stream subscribes and takes its snapshot.
     const snapshot = await next(); let id = 0; const styles = [];
     for (const row of snapshot.nodes) { id += row[0]; if (row[2] === "style") styles.push([`n${id}`, row[3]?.media ?? null]); }
     assert.deepEqual(styles.map(([, media]) => media), [null, "not all"], "MP-10: the snapshot carries the disabled sheet as media=not all");
@@ -2112,13 +2110,17 @@ test("MP-10: linked lossy CSS read as source keeps an at-rule whose prelude has 
 test("MP-10: a stylesheet the mirror cannot copy whole selects the whole-page video", () => mirrored(
   '<link rel="stylesheet" href="/gh.css"><p class="tail">fixture</p>', async ({ next, evaluate, host, subscription_id }) => {
     assert.equal((await next()).fallback, undefined, "MP-10: the complete sheet is mirrored");
-    // Fault injection in the observer's world: one rule serializes as nothing; a page edit makes the observer copy the sheet again.
-    await host.mirror.v2.evaluate(host.mirror.streams.get(subscription_id).world, `(()=>{
+    // Fault injection in the observer's world and in the keepalive blank page, where a linked sheet's source parses aside
+    // (Landing 14): one rule serializes as nothing; a page edit makes the observer copy the sheet again.
+    const fault = `(()=>{
       let prototype=CSSStyleRule.prototype,descriptor;
       while(prototype&&!descriptor){descriptor=Object.getOwnPropertyDescriptor(prototype,'cssText');prototype=Object.getPrototypeOf(prototype)}
       Object.defineProperty(CSSStyleRule.prototype,'cssText',{configurable:true,enumerable:descriptor.enumerable,get(){return this.selectorText==='.tail'?'':descriptor.get.call(this)}});
       return true;
-    })()`);
+    })()`;
+    await host.mirror.v2.evaluate(host.mirror.streams.get(subscription_id).world, fault);
+    const aside = await host.browser.resolvePageTarget(host.keepaliveTarget);
+    await aside.connection.send("Runtime.evaluate", { expression: fault, returnByValue: true }, aside.sessionId);
     await evaluate("document.styleSheets[0].insertRule('b{color:green}', 0), true");
     const packets = [];
     for (let i = 0; i < 6 && !packets.at(-1)?.fallback; i++) packets.push(await next(500));
@@ -3041,12 +3043,16 @@ test("MIRROR-P2: a cross-origin sheet's source is parsed once for its normalized
   '<link rel="stylesheet" href="http://localhost:PORT/p.css"><p class="used">text</p>', async ({ next, evaluate, host, subscription_id }) => {
     await next();
     const world = host.mirror.streams.get(subscription_id).world;
-    await host.mirror.v2.evaluate(world, "(()=>{const replace=CSSStyleSheet.prototype.replaceSync;globalThis.parses=0;CSSStyleSheet.prototype.replaceSync=function(...args){globalThis.parses++;return replace.apply(this,args)};return true})()");
+    const count = "(()=>{const replace=CSSStyleSheet.prototype.replaceSync;globalThis.parses=0;CSSStyleSheet.prototype.replaceSync=function(...args){globalThis.parses++;return replace.apply(this,args)};return true})()";
+    // Since Landing 14 a sheet's source parses aside, in the browser's keepalive blank page, so count parses there too.
+    const aside = await host.browser.resolvePageTarget(host.keepaliveTarget);
+    const inAside = async expression => (await aside.connection.send("Runtime.evaluate", { expression, returnByValue: true }, aside.sessionId)).result.value;
+    await host.mirror.v2.evaluate(world, count); await inAside(count);
     host.mirror.v2.parsedSheets.bodies.clear();
     await evaluate("document.body.append(document.createElement('i'));true"); await next(300);
     assert(JSON.stringify(await next(0, true)).includes("rgb(1, 2, 3)"), "the sheet reaches the reset");
-    const parses = await host.mirror.v2.evaluate(world, "globalThis.parses");
-    assert.equal(parses, 2, `${parses} parses of a small sheet`);
+    const parses = [await host.mirror.v2.evaluate(world, "globalThis.parses"), await inAside("globalThis.parses")];
+    assert.equal(parses[0] + parses[1], 2, `${parses} parses of a small sheet`);
   }, { "/p.css": { type: "text/css", body: "p.used{color:rgb(1, 2, 3)}" } }));
 
 // Review #1016 @c5dfd2e31 item 3: a published node moved into a parent the continuation has not reached yet.
