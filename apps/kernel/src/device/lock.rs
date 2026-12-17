@@ -128,7 +128,12 @@ impl LockController {
         self.lock_runtime().persisted.pin_configured()
     }
 
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_screen_blanked(&self) -> bool {
+        self.lock_runtime().screen_blanked
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn auto_lock_secs(&self) -> Option<u64> {
         let guard = self.lock_runtime();
         guard
@@ -238,9 +243,9 @@ impl LockController {
         true
     }
 
-    /// Engages Chariox's PIN lock immediately on a hardware power-button press or logind
+    /// Engages Chariox's PIN lock immediately on a hardware power-button short press or logind
     /// `PrepareForSleep(true)` transition. No-op when no PIN is configured or already locked.
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(target_os = "linux")]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
@@ -787,10 +792,39 @@ pub(super) mod linux {
         own_fallback.or(seat_active)
     }
 
+    const KIOSK_SCREEN_STATE_FILE: &str = "chariox-kiosk-screen.json";
+
+    #[derive(serde::Deserialize)]
+    struct KioskScreenStateFile {
+        #[serde(default)]
+        screen_blanked: bool,
+        #[serde(default)]
+        pid: Option<u32>,
+    }
+
+    pub(crate) fn read_kiosk_screen_blanked(runtime_dir: Option<&Path>) -> bool {
+        let Some(dir) = runtime_dir else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(KIOSK_SCREEN_STATE_FILE)) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_slice::<KioskScreenStateFile>(&bytes) else {
+            return false;
+        };
+        if let Some(pid) = parsed.pid {
+            if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
+                return false;
+            }
+        }
+        parsed.screen_blanked
+    }
+
     pub(in crate::device) async fn probe_shell_and_screen(
         system: Option<&Connection>,
         session: Option<&Connection>,
         backlight_dir: &Path,
+        runtime_dir: Option<&Path>,
     ) -> (bool, bool) {
         let mut shell_locked = false;
         if let Some(system) = system {
@@ -812,10 +846,12 @@ pub(super) mod linux {
             }
         }
         let backlight_path = backlight_dir.to_path_buf();
+        let runtime_path = runtime_dir.map(Path::to_path_buf);
         let screen_blanked = tokio::task::spawn_blocking(move || {
-            display::Panel::find(&backlight_path)
+            let panel_off = display::Panel::find(&backlight_path)
                 .map(|panel| panel.is_screen_off())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            panel_off || read_kiosk_screen_blanked(runtime_path.as_deref())
         })
         .await
         .unwrap_or(false);
@@ -849,6 +885,44 @@ pub(super) mod linux {
 
     const EV_KEY: u16 = 1;
     const KEY_POWER: u16 = 116;
+    pub(crate) const POWER_SHORT_PRESS_MAX: std::time::Duration =
+        std::time::Duration::from_millis(1500);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PowerKeyEvent {
+        Press,
+        Release,
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct PowerKeyTracker {
+        pressed_at: Option<(std::time::Instant, bool)>,
+    }
+
+    impl PowerKeyTracker {
+        /// Records a `KEY_POWER` press or release alongside whether the screen was already blanked.
+        /// Returns `true` when a short press (< 1.5 s) completes from an awake screen so long-press
+        /// poweroff holds and wake-from-black presses do not trigger an unwanted lock transition.
+        pub(crate) fn on_event(
+            &mut self,
+            event: PowerKeyEvent,
+            at: std::time::Instant,
+            screen_blanked: bool,
+        ) -> bool {
+            match event {
+                PowerKeyEvent::Press => {
+                    self.pressed_at = Some((at, screen_blanked));
+                    false
+                }
+                PowerKeyEvent::Release => {
+                    let Some((down_at, was_blanked)) = self.pressed_at.take() else {
+                        return false;
+                    };
+                    !was_blanked && at.saturating_duration_since(down_at) < POWER_SHORT_PRESS_MAX
+                }
+            }
+        }
+    }
 
     /// Parses a Linux sysfs `/sys/class/input/eventN/device/capabilities/key` bitmask line and
     /// reports whether bit `KEY_POWER` (116) is advertised.
@@ -869,13 +943,12 @@ pub(super) mod linux {
         ((word >> bit_in_word) & 1) == 1
     }
 
-    /// Parses one raw Linux `struct input_event` buffer and returns `true` when it represents a
-    /// `KEY_POWER` press (`type == EV_KEY && code == KEY_POWER && value == 1`).
-    pub(crate) fn parse_input_event_power_press(bytes: &[u8]) -> bool {
+    /// Parses one raw Linux `struct input_event` buffer and returns a `KEY_POWER` press or release.
+    pub(crate) fn parse_input_event_power_key(bytes: &[u8]) -> Option<PowerKeyEvent> {
         let timeval_len = std::mem::size_of::<libc::timeval>();
         let event_len = std::mem::size_of::<libc::input_event>();
         if bytes.len() < event_len || timeval_len + 8 > bytes.len() {
-            return false;
+            return None;
         }
         let ev_type = u16::from_ne_bytes([bytes[timeval_len], bytes[timeval_len + 1]]);
         let code = u16::from_ne_bytes([bytes[timeval_len + 2], bytes[timeval_len + 3]]);
@@ -885,7 +958,14 @@ pub(super) mod linux {
             bytes[timeval_len + 6],
             bytes[timeval_len + 7],
         ]);
-        ev_type == EV_KEY && code == KEY_POWER && value == 1
+        if ev_type != EV_KEY || code != KEY_POWER {
+            return None;
+        }
+        match value {
+            1 => Some(PowerKeyEvent::Press),
+            0 => Some(PowerKeyEvent::Release),
+            _ => None,
+        }
     }
 
     fn discover_power_key_devices() -> Vec<std::path::PathBuf> {
@@ -921,53 +1001,95 @@ pub(super) mod linux {
         path: std::path::PathBuf,
         controller: LockController,
         tell: Tell,
+        mut retry_rx: tokio::sync::watch::Receiver<u64>,
     ) {
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
+        use std::time::Duration;
         use tokio::io::unix::AsyncFd;
 
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-        else {
-            return;
-        };
-        let Ok(async_fd) = AsyncFd::new(file) else {
-            return;
-        };
-        let event_len = std::mem::size_of::<libc::input_event>();
-        let mut buf = vec![0u8; event_len];
-        let mut filled = 0usize;
+        const INITIAL_RETRY: Duration = Duration::from_millis(500);
+        const MAX_RETRY: Duration = Duration::from_secs(10);
+
+        let mut retry_delay = INITIAL_RETRY;
         loop {
-            let Ok(mut guard) = async_fd.readable().await else {
-                return;
-            };
-            match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
-                Ok(Ok(0)) => return,
-                Ok(Ok(n)) => {
-                    filled += n;
-                    if filled == event_len {
-                        filled = 0;
-                        if parse_input_event_power_press(&buf)
-                            && controller.lock_from_power_or_sleep().await
-                        {
-                            log_debug(
-                                "device locked by power button",
-                                serde_json::json!({ "device": path.display().to_string() }),
-                            );
-                            tell.changed();
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => {
+                    retry_delay = INITIAL_RETRY;
+                    file
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry_delay) => {
+                            retry_delay = (retry_delay * 2).min(MAX_RETRY);
+                        }
+                        changed = retry_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            retry_delay = INITIAL_RETRY;
                         }
                     }
+                    continue;
                 }
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(Err(_)) => return,
-                Err(_would_block) => continue,
+                Err(_) => return,
+            };
+            let Ok(async_fd) = AsyncFd::new(file) else {
+                return;
+            };
+            let event_len = std::mem::size_of::<libc::input_event>();
+            let mut buf = vec![0u8; event_len];
+            let mut filled = 0usize;
+            let mut tracker = PowerKeyTracker::default();
+            loop {
+                let Ok(mut guard) = async_fd.readable().await else {
+                    break;
+                };
+                match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        filled += n;
+                        if filled == event_len {
+                            filled = 0;
+                            if let Some(ev) = parse_input_event_power_key(&buf) {
+                                let should_lock = tracker.on_event(
+                                    ev,
+                                    std::time::Instant::now(),
+                                    controller.is_screen_blanked(),
+                                );
+                                if should_lock && controller.lock_from_power_or_sleep().await {
+                                    log_debug(
+                                        "device locked by power button",
+                                        serde_json::json!({ "device": path.display().to_string() }),
+                                    );
+                                    tell.changed();
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Err(_)) => break,
+                    Err(_would_block) => continue,
+                }
             }
+            tokio::time::sleep(INITIAL_RETRY).await;
         }
     }
 
-    async fn watch_power_key(controller: &LockController, tell: Tell) {
+    async fn watch_power_key(
+        controller: &LockController,
+        tell: Tell,
+        retry_rx: tokio::sync::watch::Receiver<u64>,
+    ) {
         let devices = tokio::task::spawn_blocking(discover_power_key_devices)
             .await
             .unwrap_or_default();
@@ -975,15 +1097,12 @@ pub(super) mod linux {
             std::future::pending::<()>().await;
             return;
         }
-        let mut handles = Vec::with_capacity(devices.len());
-        for path in devices {
-            handles.push(tokio::spawn(watch_power_key_device(
-                path,
-                controller.clone(),
-                tell.clone(),
-            )));
-        }
-        let _ = futures_util::future::join_all(handles).await;
+        // Drive device watchers directly without detached spawns so aborting
+        // watch_shell_lock on unfollow cancels every watcher and closes every fd.
+        let _ = futures_util::future::join_all(devices.into_iter().map(|path| {
+            watch_power_key_device(path, controller.clone(), tell.clone(), retry_rx.clone())
+        }))
+        .await;
     }
 
     async fn watch_prepare_for_sleep(
@@ -1024,15 +1143,49 @@ pub(super) mod linux {
         }
     }
 
+    async fn watch_kiosk_screen_state(runtime_dir: Option<&Path>, tell: &Tell) {
+        use notify::{EventKind, RecursiveMode, Watcher as _};
+        let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
+            return;
+        };
+        let said = tell.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let relevant = match event {
+                Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => false,
+                Ok(ev) => {
+                    ev.paths.is_empty()
+                        || ev.paths.iter().any(|path| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name == KIOSK_SCREEN_STATE_FILE)
+                        })
+                }
+                Err(_) => true,
+            };
+            if relevant {
+                said.changed();
+            }
+        });
+        let watching = watcher.and_then(|mut watcher| {
+            watcher.watch(dir, RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        });
+        if let Ok(_watcher) = watching {
+            tell.changed();
+            std::future::pending::<()>().await;
+        }
+    }
     pub(in crate::device) async fn watch_shell_lock(
         environment: &DeviceEnvironment,
         controller: &LockController,
         tell: Tell,
     ) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (power_retry_tx, power_retry_rx) = tokio::sync::watch::channel(0u64);
         let notify_logind = Tell::from_sender(tx.clone());
         let notify_screensaver = Tell::from_sender(tx.clone());
-        let notify_backlight = Tell::from_sender(tx);
+        let notify_backlight = Tell::from_sender(tx.clone());
+        let notify_kiosk_screen = Tell::from_sender(tx);
         let power_tell = tell.clone();
         let sleep_tell = tell.clone();
         let logind_watch = async move {
@@ -1050,7 +1203,11 @@ pub(super) mod linux {
         let backlight_watch = async move {
             display::follow(&environment.backlight_dir, &notify_backlight).await;
         };
-        let power_key_watch = watch_power_key(controller, power_tell);
+        let kiosk_screen_watch = async move {
+            watch_kiosk_screen_state(environment.runtime_dir.as_deref(), &notify_kiosk_screen)
+                .await;
+        };
+        let power_key_watch = watch_power_key(controller, power_tell, power_retry_rx);
         let sleep_watch = watch_prepare_for_sleep(environment, controller, sleep_tell);
 
         let react = async move {
@@ -1077,6 +1234,7 @@ pub(super) mod linux {
                                     if msg.is_none() {
                                         break;
                                     }
+                                    power_retry_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                                 }
                                 changed = policy_rx.changed() => {
                                     if changed.is_err() {
@@ -1092,6 +1250,7 @@ pub(super) mod linux {
                                     if msg.is_none() {
                                         break;
                                     }
+                                    power_retry_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                                 }
                                 changed = policy_rx.changed() => {
                                     if changed.is_err() {
@@ -1116,6 +1275,7 @@ pub(super) mod linux {
                         system.as_ref(),
                         session.as_ref(),
                         &environment.backlight_dir,
+                        environment.runtime_dir.as_deref(),
                     )
                     .await;
                     if controller.set_shell_observation(Some(shell_locked), Some(screen_blanked)) {
@@ -1148,6 +1308,7 @@ pub(super) mod linux {
             logind_watch,
             screensaver_watch,
             backlight_watch,
+            kiosk_screen_watch,
             power_key_watch,
             sleep_watch,
             react

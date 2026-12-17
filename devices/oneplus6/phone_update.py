@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, replace
 
 
-KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_wifi.py")
+KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_wifi.py")
 
 
 @dataclass(frozen=True)

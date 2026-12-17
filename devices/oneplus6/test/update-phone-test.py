@@ -129,18 +129,20 @@ class PhoneUpdate(unittest.TestCase):
 
     def test_imported_kiosk_modules_install_and_roll_back_together(self):
         lockdown = self.bundle / "lockdown"
-        (lockdown / "kiosk-start").write_text("from kiosk_proximity import Proximity\nimport kiosk_wifi\n")
-        for name in ("kiosk_wifi.py", "kiosk_proximity.py"):
+        (lockdown / "kiosk-start").write_text(
+            "from kiosk_proximity import Proximity\nfrom kiosk_screen import ScreenGuard\nimport kiosk_wifi\n"
+        )
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py", "kiosk_screen.py"):
             (lockdown / name).write_bytes(b"first")
         self.manifest()
         self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
         self.apply()
-        for name in ("kiosk_wifi.py", "kiosk_proximity.py"):
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py", "kiosk_screen.py"):
             installed = self.helper.parent / name
             self.assertEqual(installed.read_bytes(), b"first")
             self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
-        installed = self.helper.parent / "kiosk_proximity.py"
-        (lockdown / "kiosk_proximity.py").write_bytes(b"next")
+        installed = self.helper.parent / "kiosk_screen.py"
+        (lockdown / "kiosk_screen.py").write_bytes(b"next")
         self.manifest()
         self.system.failure = ("chariox-kiosk", "restart")
         with self.assertRaisesRegex(RuntimeError, "unit failed"):
@@ -154,6 +156,7 @@ class PhoneUpdate(unittest.TestCase):
     def test_missing_kiosk_import_stops_before_staging(self):
         lockdown = self.bundle / "lockdown"
         for statement, name in (("from kiosk_proximity import Proximity", "kiosk_proximity.py"),
+                                ("from kiosk_screen import ScreenGuard", "kiosk_screen.py"),
                                 ("import kiosk_wifi as wifi", "kiosk_wifi.py")):
             with self.subTest(statement=statement):
                 (lockdown / "kiosk-start").write_text(statement)
@@ -238,6 +241,7 @@ class PhoneUpdate(unittest.TestCase):
             dest.write_bytes((PHONE / "bundle/app" / name).read_bytes())
         (self.bundle / "lockdown/kiosk_wifi.py").touch()
         (self.bundle / "lockdown/kiosk_proximity.py").touch()
+        (self.bundle / "lockdown/kiosk_screen.py").touch()
         self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=False, bundle=self.bundle)
         self.manifest()
         self.apply()
@@ -248,6 +252,7 @@ class PhoneUpdate(unittest.TestCase):
         self.assertFalse((self.unit.parent / "chariox-kiosk.service").exists())
         self.assertFalse((self.helper.parent / "kiosk_wifi.py").exists())
         self.assertFalse((self.helper.parent / "kiosk_proximity.py").exists())
+        self.assertFalse((self.helper.parent / "kiosk_screen.py").exists())
 
     def test_existing_phone_missing_helper_is_repaired_and_idempotent(self):
         self.apply()
