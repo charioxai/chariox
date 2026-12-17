@@ -593,6 +593,7 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             libcamera_name: props
                 .get("api.libcamera.path")
                 .and_then(Value::as_str)
+                .filter(|name| is_plain_libcamera_name(name))
                 .map(ToOwned::to_owned),
         });
     }
@@ -743,6 +744,18 @@ fn build_transform_args(
         ),
     ]);
     args
+}
+
+/// A libcamera camera name that can go into a GStreamer pipeline description as it is: device-tree paths
+/// (`/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10`) and USB ids qualify. A name with a space, a quote, a backslash (ACPI
+/// paths), a `!`, a control character or nothing at all would change the pipeline `gst-launch-1.0` parses, so such a
+/// camera keeps using PipeWire.
+pub(crate) fn is_plain_libcamera_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/@._:+-".contains(c))
 }
 
 /// A capture that failed, as the person reads it: one plain sentence. What the tool said goes to the log only.

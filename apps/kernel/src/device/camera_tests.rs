@@ -877,3 +877,89 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
         }
     }
 }
+
+#[test]
+fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::{is_plain_libcamera_name, LinuxCameraBackend};
+    use std::os::unix::fs::PermissionsExt;
+
+    for good in [
+        "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+        "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
+        "\\_SB_.PCI0.I2C2.CAM0".trim_start_matches('\\'),
+        "usb-0000:00:14.0-1",
+    ] {
+        assert!(is_plain_libcamera_name(good), "{good}");
+    }
+    for bad in [
+        "",
+        " ",
+        "a b",
+        "a\tb",
+        "a\nb",
+        "a\"b",
+        "a'b",
+        "a!b",
+        "a;b",
+        "\\_SB_.PCI0.I2C2.CAM0",
+        "cam=1 ! fakesink",
+        "name\u{0}",
+    ] {
+        assert!(!is_plain_libcamera_name(bad), "{bad:?}");
+    }
+
+    // A camera whose libcamera name is not plain keeps PipeWire as its source, even with libcamerasrc installed.
+    let temp = TestTempDir::new("camera-unplain-name");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let mut dump = oneplus6_pipewire_dump();
+    dump[0]["info"]["props"]["api.libcamera.path"] = json!("cam=1 ! fakesink");
+    std::fs::write(temp.path().join("pw-dump.json"), dump.to_string()).unwrap();
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args_file = temp.path().join("capture-args.txt");
+    let capture = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &capture,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+    let camera = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    backend
+        .capture_photo(
+            &camera,
+            CameraResolution {
+                width: 640,
+                height: 480,
+            },
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("photo.jpg"),
+        )
+        .unwrap();
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(args.contains("pipewiresrc"), "{args}");
+    assert!(
+        !args.contains("libcamerasrc") && !args.contains("fakesink"),
+        "{args}"
+    );
+}
