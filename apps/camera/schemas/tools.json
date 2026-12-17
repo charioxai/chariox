@@ -156,7 +156,8 @@
         "required": ["path"],
         "additionalProperties": false,
         "properties": {
-          "path": { "type": "string", "minLength": 1 }
+          "path": { "type": "string", "minLength": 1 },
+          "max_dimension": { "type": "integer", "minimum": 64, "maximum": 2048 }
         }
       }
     },

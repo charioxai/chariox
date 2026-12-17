@@ -3,6 +3,8 @@
  * Talks exclusively through the built-in App runtime -> kernel Camera service
  * (`DeviceCommand::Camera`) so the UI and agents always share one source of truth.
  */
+import { createPreviewLoop, gallerySignature, zoomBarSignature } from './preview-loop.mjs';
+import { createThumbLoader } from './thumb-loader.mjs';
 import { createViewRequestFollower } from './view-request.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -13,14 +15,23 @@ const ZOOM_PRESETS = [10, 15, 20, 30, 40];
 
 const state = {
   revision: 0,
+  gallerySignature: null,
+  galleryRenderToken: 0,
+  zoomBarSignature: null,
   cameraState: null,
   capturing: false,
   grid: false,
-  previewTimer: null,
-  previewBusy: false,
-  thumbCache: new Map(), // path -> dataUrl
   selectedMedia: null,
 };
+
+const THUMB_MAX_DIMENSION = 360;
+const LIGHTBOX_MAX_DIMENSION = 1280;
+
+const thumbLoader = createThumbLoader({
+  readMedia: (mediaPath) =>
+    call('camera_read_media', { path: mediaPath, max_dimension: THUMB_MAX_DIMENSION }),
+  maxConcurrency: 2,
+});
 
 function call(tool, input = {}) {
   if (!window.chariox?.call) {
@@ -117,9 +128,11 @@ function showPicker(label, choices) {
 
 function applyCameraState(camState) {
   if (!camState) return;
-  state.cameraState = camState;
   followViewRequest(camState.view_request);
-  state.revision = Math.max(state.revision, Number(camState.revision || 0));
+  const rev = Number(camState.revision || 0);
+  state.revision = Math.max(state.revision, rev);
+  previewLoop.noteStateRevision(rev);
+  state.cameraState = camState;
 
   const app = el('camera-app');
   const cam = activeCamera(camState);
@@ -179,25 +192,29 @@ function applyCameraState(camState) {
   // Flip button (enabled only when >= 2 cameras)
   el('btn-flip').disabled = (camState.cameras?.length || 0) < 2;
 
-  // Zoom pills
-  const zoomBar = el('zoom-bar');
-  zoomBar.innerHTML = '';
+  // Zoom pills (rebuild DOM only when camera or zoom range/selection changes)
   const minZ = cam?.min_zoom_tenths ?? 10;
   const maxZ = cam?.max_zoom_tenths ?? 10;
-  const presets = ZOOM_PRESETS.filter((z) => z >= minZ && z <= maxZ);
   const currentZ = Number(settings.zoom_tenths || 10);
-  if (!presets.includes(currentZ) && currentZ >= minZ && currentZ <= maxZ) {
-    presets.push(currentZ);
-    presets.sort((a, b) => a - b);
-  }
-  for (const z of presets) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'zoom-pill' + (z === currentZ ? ' active' : '');
-    b.dataset.zoomTenths = String(z);
-    b.textContent = formatZoom(z);
-    b.addEventListener('click', () => updateSettings({ zoom_tenths: z }));
-    zoomBar.appendChild(b);
+  const nextZoomSig = zoomBarSignature(cam, currentZ);
+  if (nextZoomSig !== state.zoomBarSignature) {
+    state.zoomBarSignature = nextZoomSig;
+    const zoomBar = el('zoom-bar');
+    zoomBar.innerHTML = '';
+    const presets = ZOOM_PRESETS.filter((z) => z >= minZ && z <= maxZ);
+    if (!presets.includes(currentZ) && currentZ >= minZ && currentZ <= maxZ) {
+      presets.push(currentZ);
+      presets.sort((a, b) => a - b);
+    }
+    for (const z of presets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'zoom-pill' + (z === currentZ ? ' active' : '');
+      b.dataset.zoomTenths = String(z);
+      b.textContent = formatZoom(z);
+      b.addEventListener('click', () => updateSettings({ zoom_tenths: z }));
+      zoomBar.appendChild(b);
+    }
   }
 
   el('camera-choice').textContent = cam?.name || 'No camera';
@@ -219,23 +236,34 @@ function applyCameraState(camState) {
   renderGallery(camState.gallery || []);
 }
 
-async function ensureThumb(item) {
-  if (item.kind !== 'photo') return null;
-  if (state.thumbCache.has(item.path)) return state.thumbCache.get(item.path);
-  try {
-    const res = await call('camera_read_media', { path: item.path });
-    if (res?.data_base64) {
-      const url = `data:${res.item?.mime_type || item.mime_type};base64,${res.data_base64}`;
-      state.thumbCache.set(item.path, url);
-      return url;
-    }
-  } catch {
-    return null;
+function makeCardPlaceholder(label) {
+  const placeholder = document.createElement('div');
+  placeholder.className = 'gallery-card-placeholder';
+  placeholder.textContent = label;
+  return placeholder;
+}
+
+function mountPhotoTile(mediaSlot, item, url) {
+  if (!url) {
+    mediaSlot.replaceChildren(makeCardPlaceholder('Open in Files'));
+    return;
   }
-  return null;
+  const img = document.createElement('img');
+  img.alt = item.name;
+  img.addEventListener('error', () => {
+    thumbLoader.evict(item.path);
+    mediaSlot.replaceChildren(makeCardPlaceholder('Open in Files'));
+  }, { once: true });
+  img.src = url;
+  mediaSlot.replaceChildren(img);
 }
 
 function renderGallery(items) {
+  const sig = gallerySignature(items);
+  if (sig === state.gallerySignature) return;
+  state.gallerySignature = sig;
+  const renderToken = ++state.galleryRenderToken;
+
   const count = items.length;
   const countBadge = el('gallery-count');
   countBadge.textContent = String(count);
@@ -247,7 +275,8 @@ function renderGallery(items) {
 
   const latestPhoto = items.find((i) => i.kind === 'photo');
   if (latestPhoto) {
-    ensureThumb(latestPhoto).then((url) => {
+    thumbLoader.load(latestPhoto).then((url) => {
+      if (renderToken !== state.galleryRenderToken) return;
       if (url) {
         el('gallery-thumb-img').src = url;
         el('gallery-thumb-img').classList.remove('hidden');
@@ -267,17 +296,19 @@ function renderGallery(items) {
     card.setAttribute('aria-label', item.name);
 
     if (item.kind === 'photo') {
-      const img = document.createElement('img');
-      img.alt = item.name;
-      const cached = state.thumbCache.get(item.path);
+      const mediaSlot = document.createElement('div');
+      mediaSlot.className = 'gallery-card-media';
+      card.appendChild(mediaSlot);
+      const cached = thumbLoader.getCached(item.path);
       if (cached) {
-        img.src = cached;
+        mountPhotoTile(mediaSlot, item, cached);
       } else {
-        ensureThumb(item).then((url) => {
-          if (url) img.src = url;
+        mediaSlot.appendChild(makeCardPlaceholder('Loading…'));
+        thumbLoader.load(item).then((url) => {
+          if (renderToken !== state.galleryRenderToken) return;
+          mountPhotoTile(mediaSlot, item, url);
         });
       }
-      card.appendChild(img);
     } else {
       const tile = document.createElement('div');
       tile.className = 'gallery-video-tile';
@@ -301,11 +332,38 @@ async function openLightbox(item) {
   el('lightbox').classList.remove('hidden');
 
   if (item.kind === 'photo') {
-    const img = document.createElement('img');
-    img.alt = item.name;
-    const url = await ensureThumb(item);
-    if (url) img.src = url;
-    body.appendChild(img);
+    let url = null;
+    try {
+      const full = await call('camera_read_media', {
+        path: item.path,
+        max_dimension: LIGHTBOX_MAX_DIMENSION,
+      });
+      if (full?.data_base64) {
+        const mime = full.item?.mime_type || full.mime_type || item.mime_type || 'image/jpeg';
+        url = `data:${mime};base64,${full.data_base64}`;
+      }
+    } catch {
+      url = null;
+    }
+    if (!url) {
+      url = await thumbLoader.load(item);
+    }
+    if (state.selectedMedia !== item) return;
+    if (url) {
+      const img = document.createElement('img');
+      img.alt = item.name;
+      img.src = url;
+      body.appendChild(img);
+    } else {
+      const box = document.createElement('div');
+      box.className = 'lightbox-video-box';
+      const title = document.createElement('strong');
+      title.textContent = 'Photo saved to Files';
+      const sub = document.createElement('span');
+      sub.textContent = item.name;
+      box.append(title, sub);
+      body.appendChild(box);
+    }
   } else {
     const box = document.createElement('div');
     box.className = 'lightbox-video-box';
@@ -320,65 +378,73 @@ function closeLightbox() {
   el('lightbox').classList.add('hidden');
 }
 
+function ensureViewfinderOpenAndKick() {
+  if (state.cameraState?.viewfinder_open === false) {
+    call('camera_viewfinder_start', {})
+      .then((res) => {
+        if (res?.state) applyCameraState(res.state);
+        previewLoop.resetPaintedFrame();
+        previewLoop.kick();
+      })
+      .catch(() => {
+        previewLoop.kick();
+      });
+    return;
+  }
+  previewLoop.kick();
+}
+
 /** The window the person sees: the viewfinder ('viewfinder') or the album ('album'), by a tap or by an agent's camera_open_view. */
 function showView(view) {
   if (view === 'album') {
     el('camera-app').dataset.view = 'gallery';
+    previewLoop.kick();
   } else {
     closeLightbox();
     el('camera-app').dataset.view = 'capture';
+    ensureViewfinderOpenAndKick();
   }
 }
 
 const followViewRequest = createViewRequestFollower(showView);
+
+async function paintPreviewFrame(frame) {
+  const img = el('viewfinder-img');
+  img.src = `data:${frame.mime_type};base64,${frame.data_base64}`;
+  if (typeof img.decode === 'function') {
+    try {
+      await img.decode();
+    } catch {
+      // Ignore decode abort if a newer frame superseded this one or image decode is unavailable.
+    }
+  }
+  el('viewfinder-empty').classList.add('hidden');
+}
+
+const previewLoop = createPreviewLoop({
+  fetchFrame: () => call('camera_preview_frame', {}),
+  fetchStatus: () => call('camera_status', {}),
+  restartViewfinder: () => call('camera_viewfinder_start', {}),
+  onFrame: paintPreviewFrame,
+  onState: applyCameraState,
+  onViewRequest: followViewRequest,
+  onError: (err) => {
+    el('viewfinder-empty-text').textContent = err?.message || 'Camera preview unavailable.';
+    el('viewfinder-empty').classList.remove('hidden');
+  },
+  isPaused: () => document.hidden || state.capturing,
+  isGalleryView: () => el('camera-app').dataset.view === 'gallery',
+});
 
 async function updateSettings(patch) {
   hideBanner();
   try {
     const res = await call('camera_set_settings', patch);
     if (res?.state) applyCameraState(res.state);
-    await fetchPreviewFrame();
+    previewLoop.resetPaintedFrame();
+    previewLoop.kick();
   } catch (err) {
     showBanner(err?.message || 'Could not update camera setting.');
-  }
-}
-
-async function fetchPreviewFrame() {
-  if (state.previewBusy || state.capturing) return;
-  state.previewBusy = true;
-  try {
-    const res = await call('camera_preview_frame', {});
-    if (res?.state) applyCameraState(res.state);
-    if (res?.frame?.data_base64) {
-      el('viewfinder-img').src = `data:${res.frame.mime_type};base64,${res.frame.data_base64}`;
-      el('viewfinder-empty').classList.add('hidden');
-    }
-  } catch (err) {
-    el('viewfinder-empty-text').textContent = err?.message || 'Camera preview unavailable.';
-    el('viewfinder-empty').classList.remove('hidden');
-  } finally {
-    state.previewBusy = false;
-  }
-}
-
-function startPreviewLoop() {
-  stopPreviewLoop();
-  state.previewTimer = window.setInterval(() => {
-    if (document.hidden || state.capturing) return;
-    if (el('camera-app').dataset.view === 'gallery') {
-      call('camera_status', {})
-        .then((res) => { if (res?.state) applyCameraState(res.state); })
-        .catch(() => {});
-    } else {
-      fetchPreviewFrame();
-    }
-  }, 1000);
-}
-
-function stopPreviewLoop() {
-  if (state.previewTimer != null) {
-    window.clearInterval(state.previewTimer);
-    state.previewTimer = null;
   }
 }
 
@@ -426,7 +492,8 @@ async function handleShutter() {
     el('countdown-overlay').classList.add('hidden');
     state.capturing = false;
     el('btn-shutter').disabled = false;
-    await fetchPreviewFrame();
+    previewLoop.resetPaintedFrame();
+    previewLoop.kick();
   }
 }
 
@@ -443,6 +510,25 @@ async function handleFlipCamera() {
   }
 }
 
+async function startChangeFeedLoop() {
+  if (!window.chariox?.changes) return;
+  for (;;) {
+    try {
+      const feed = await window.chariox.changes(state.revision, 25000);
+      if (feed?.latest) {
+        state.revision = Math.max(state.revision, Number(feed.latest));
+      }
+      if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
+        const res = await call('camera_status', {});
+        if (res?.state) applyCameraState(res.state);
+        previewLoop.resetPaintedFrame();
+        previewLoop.kick();
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+  }
+}
 function wireEvents() {
   el('btn-flash').addEventListener('click', () => {
     const cur = state.cameraState?.settings?.flash || 'off';
@@ -522,7 +608,7 @@ function wireEvents() {
     try {
       const path = item.path;
       const res = await call('camera_delete_media', { path });
-      state.thumbCache.delete(path);
+      thumbLoader.evict(path);
       if (state.selectedMedia === item) closeLightbox();
       if (res?.state) applyCameraState(res.state);
     } catch {
@@ -534,8 +620,18 @@ function wireEvents() {
 
   el('btn-banner-close').addEventListener('click', hideBanner);
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      if (el('camera-app').dataset.view === 'capture') {
+        ensureViewfinderOpenAndKick();
+      } else {
+        previewLoop.kick();
+      }
+    }
+  });
+
   window.addEventListener('pagehide', () => {
-    stopPreviewLoop();
+    previewLoop.stop();
     call('camera_viewfinder_stop', {}).catch(() => {});
   });
 }
@@ -545,8 +641,8 @@ async function boot() {
   try {
     const res = await call('camera_viewfinder_start', {});
     if (res?.state) applyCameraState(res.state);
-    await fetchPreviewFrame();
-    startPreviewLoop();
+    previewLoop.start();
+    startChangeFeedLoop();
   } catch (err) {
     el('viewfinder-empty-text').textContent = err?.message || 'No camera available on this machine.';
     showBanner(err?.message || 'Could not start camera.');
