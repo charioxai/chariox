@@ -368,9 +368,7 @@ async fn async_main(
     );
 
     chariox_kernel::logging::info("daemon.main", app.startup_message());
-    let result = app
-        .run_on_listeners(boot_listener.into_listener()?, unix_listener)
-        .await;
+    let result = app.run_on_boot_listener(boot_listener, unix_listener).await;
     #[cfg(unix)]
     if let Some(error) = chariox_kernel::hot_reload::finish() {
         // Everything already stopped as for a restart: exit as failed, so the

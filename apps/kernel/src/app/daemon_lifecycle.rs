@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -214,30 +215,18 @@ impl DaemonApp {
     }
 
     pub async fn run(self) -> Result<(), DaemonError> {
-        self.run_with_listener(None, None).await
-    }
-
-    pub async fn run_on_listener(self, listener: TcpListener) -> Result<(), DaemonError> {
-        self.run_with_listener(Some(listener), None).await
-    }
-
-    pub async fn run_on_listeners(
-        self,
-        listener: TcpListener,
-        unix_listener: crate::local::LocalIpcListener,
-    ) -> Result<(), DaemonError> {
-        self.run_with_listener(Some(listener), Some(unix_listener))
+        self.run_inner(None, None, None::<std::future::Pending<()>>, |_| {})
             .await
     }
 
-    async fn run_with_listener(
+    pub async fn run_on_boot_listener(
         self,
-        listener: Option<TcpListener>,
-        unix_listener: Option<crate::local::LocalIpcListener>,
+        boot_listener: crate::runtime_transport::KernelBootListener,
+        unix_listener: crate::local::LocalIpcListener,
     ) -> Result<(), DaemonError> {
         self.run_inner(
-            listener,
-            unix_listener,
+            Some(boot_listener),
+            Some(unix_listener),
             None::<std::future::Pending<()>>,
             |_| {},
         )
@@ -252,12 +241,16 @@ impl DaemonApp {
         stop: impl std::future::Future<Output = ()>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
     ) -> Result<(), DaemonError> {
-        self.run_inner(listener, None, Some(stop), started).await
+        let boot_listener = listener
+            .map(crate::runtime_transport::KernelBootListener::from_std_listener)
+            .transpose()?;
+        self.run_inner(boot_listener, None, Some(stop), started)
+            .await
     }
 
     async fn run_inner(
         self,
-        listener: Option<TcpListener>,
+        boot_listener: Option<crate::runtime_transport::KernelBootListener>,
         unix_listener: Option<crate::local::LocalIpcListener>,
         stop: Option<impl std::future::Future<Output = ()>>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
@@ -442,11 +435,11 @@ impl DaemonApp {
             runtime_state.begin_shutdown().await;
             let _ = shutdown_tx.send(true);
         };
-        let result = match listener {
-            Some(listener) => {
-                crate::runtime_transport::run_kernel_websocket_server_with_router_on_listeners(
+        let result = match boot_listener {
+            Some(boot_listener) => {
+                crate::runtime_transport::run_kernel_websocket_server_with_router_on_boot_listener(
                     router,
-                    listener,
+                    boot_listener,
                     unix_listener,
                     shutdown,
                 )
