@@ -1114,6 +1114,22 @@ export class MailActions {
     return await discoverMailConfig(email, { fetchFn: this.fetchFn, dns: this.dns });
   }
 
+  /**
+   * Asks the open Mail window to show Settings > Add Account with this address filled in and its servers
+   * discovered. The person taps "Sign in with Google" (or the provider's own button) themselves: no sign-in
+   * starts here, and nothing is stored.
+   */
+  mailOpenAddAccount({ email } = {}) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      const err = new Error('mail_open_add_account needs one email address');
+      err.code = 'INVALID_INPUT';
+      throw err;
+    }
+    this.recordChange('open_add_account', { email: address });
+    return { ok: true, email: address };
+  }
+
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {
     const plan = await mailSetupPlan(email, {
       preferredAuth: preferredRoute,
