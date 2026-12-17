@@ -431,7 +431,7 @@ fn carries_passkey(request: &LocalDaemonRequest) -> bool {
 /// Outbound SMS writes an agent cannot execute through a gateway or external-agent grant:
 /// only a human terminal (or a local Room agent through its own send-preview gate) may send
 /// or alter standing-send rules (row 1336).
-fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
+pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
         LocalDaemonRequest::Messages(crate::local::MessagesRequest {

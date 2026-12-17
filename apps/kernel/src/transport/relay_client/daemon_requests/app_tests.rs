@@ -1844,10 +1844,10 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
     let root = TestRoot::new();
     let workspace = crate::test_support::TestWorktree::new("gateway-messages-human-only");
     let mut app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(workspace.session_request())
+        .create_session(workspace.session_request().with_owner_user_id(&owner))
         .unwrap();
-    let owner = session.owner_user_id().to_string();
     let router =
         CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
     let state = router.runtime_state();
@@ -1940,6 +1940,70 @@ async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
     let saved_rules = state.messages_service().get_rules(&owner).unwrap();
     assert_eq!(saved_rules.default_rule.mode, SmsAutoReplyMode::Off);
     assert!(saved_rules.contact_rules.is_empty());
+
+    // Gateway-forwarded agent Messages reads (Status, ListThreads) succeed while writes stay refused.
+    for grant_id in ["reach:remote-run-1", "grant-that-lives-at-the-origin"] {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+        };
+        let status_outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            LocalDaemonRequest::Messages(MessagesRequest {
+                command: MessagesCommand::Status,
+            }),
+            Some(format!("gw-{grant_id}-status")),
+            &CommandResultCache::default(),
+            &on_behalf_of,
+            "paired-gateway-key",
+        )
+        .await;
+        match status_outcome {
+            RelayDispatchOutcome::Response(value) => {
+                assert_eq!(
+                    value["Messages"]["result"]["status"]["sms_capable"], true,
+                    "{grant_id} status response: {value}"
+                );
+            }
+            RelayDispatchOutcome::RelayError(error) => {
+                panic!("{grant_id} Status read must succeed, got error: {error:?}");
+            }
+        }
+
+        let list_outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            LocalDaemonRequest::Messages(MessagesRequest {
+                command: MessagesCommand::ListThreads {
+                    limit: None,
+                    before_ms: None,
+                },
+            }),
+            Some(format!("gw-{grant_id}-list")),
+            &CommandResultCache::default(),
+            &on_behalf_of,
+            "paired-gateway-key",
+        )
+        .await;
+        match list_outcome {
+            RelayDispatchOutcome::Response(value) => {
+                assert!(
+                    value["Messages"]["result"]["threads"].is_array(),
+                    "{grant_id} ListThreads response: {value}"
+                );
+            }
+            RelayDispatchOutcome::RelayError(error) => {
+                panic!("{grant_id} ListThreads read must succeed, got error: {error:?}");
+            }
+        }
+    }
 
     // Origin half (authorize_gateway_request): ExternalAgent grant is refused, while owner: stays allowed.
     let grant = state.insert_access_grant_for_test(session.id());
