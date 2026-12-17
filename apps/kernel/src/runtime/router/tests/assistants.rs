@@ -354,23 +354,114 @@ fn the_requests_in_an_assistants_instructions_are_real_requests() {
     }
 }
 
-/// Natural-words App prompts ("Open the Camera app") must route through Chariox UI/App tools
-/// (discovered via `chariox.tools.find`) rather than OS desktop binaries via shell.
-#[test]
-fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
+/// Natural-words App and device prompts ("open the camera", "take a picture", "show me my photos")
+/// must route through Chariox UI/room/device tools rather than OS desktop binaries or shell hacks,
+/// and those tools must exist and be discoverable in a fresh assistant's MCP catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
     let instructions = include_str!("../../../provider/assistant_runtime_instructions.md");
-    assert!(
-        instructions.contains("chariox.tools.find"),
-        "assistant instructions must point to chariox.tools.find for UI/App tool discovery"
-    );
-    assert!(
-        instructions.contains("OS desktop binaries"),
-        "assistant instructions must steer away from launching OS desktop binaries"
-    );
+    for required in [
+        "ToolSearch",
+        "chariox.tools.find",
+        "chariox.ui_catalog",
+        "chariox.ui_invoke",
+        "app.open",
+        "app.open_installed",
+        "chariox.app_view_catalog",
+        "chariox.app_view_invoke",
+        "chariox.commands.docs",
+        "chariox.room.run_command",
+        "camera",
+        "chariox.notify_person",
+        "chariox.messages.",
+        "chariox.browser.",
+        "OS desktop binaries",
+    ] {
+        assert!(
+            instructions.contains(required),
+            "assistant instructions must include `{required}` for UI/App/device tool discovery"
+        );
+    }
     assert!(
         !instructions.contains("Apps of your own"),
         "assistant instructions must not say the assistant has no Apps of its own"
     );
+
+    let home = crate::test_support::TestWorktree::new("assistants_tool_catalog");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    config.room_agent_tools = true;
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::clone(&app),
+        4,
+    ));
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({ "action": "ensure_default", "provider": "dev-stub", "model": "model" }),
+    )
+    .await
+    else {
+        panic!("an assistant")
+    };
+    let assistant_token = {
+        let mut app = app.lock().await;
+        launch_test_provider(
+            &mut app,
+            &assistant.thread.session_id,
+            &assistant.thread.agent_id,
+            "dev-stub",
+            "dev-stub",
+            "model",
+        )
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_string()
+    };
+    let response = crate::transport::mcp_server::handle_json_rpc_value(
+        Arc::clone(&router),
+        &assistant_token,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await
+    .expect("tools/list should answer");
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .expect("tools/list body should collect")
+        .to_bytes();
+    let payload: serde_json::Value =
+        serde_json::from_slice(&body).expect("tools/list body should be JSON");
+    let tools = payload["result"]["tools"]
+        .as_array()
+        .expect("tools/list should return tools");
+    for tool_name in [
+        "chariox.ui_catalog",
+        "chariox.ui_invoke",
+        "chariox.commands.docs",
+        "chariox.room.run_command",
+        "chariox.notify_person",
+    ] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"].as_str() == Some(tool_name)),
+            "assistant MCP catalog must expose `{tool_name}`"
+        );
+    }
+    for ui_tool in ["chariox.ui_catalog", "chariox.ui_invoke"] {
+        let description = tools
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some(ui_tool))
+            .and_then(|tool| tool["description"].as_str())
+            .expect("ui tool should have description")
+            .to_ascii_lowercase();
+        for keyword in ["app", "camera", "open"] {
+            assert!(
+                description.contains(keyword),
+                "`{ui_tool}` description must match `{keyword}` for ToolSearch discovery: {description}"
+            );
+        }
+    }
 }
 
 /// Row 1162: an assistant has the owner's reach. Through its own run it does what Room agents are
