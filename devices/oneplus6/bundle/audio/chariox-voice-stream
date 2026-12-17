@@ -60,8 +60,13 @@ class VoiceStream:
 
     def reconcile(self):
         # A restart, or a ModemManager restart, misses state changes that already happened:
-        # read the calls that are live now instead of waiting for the next signal.
-        self.update(self.live_calls())
+        # read the calls that are live now instead of waiting for the next signal. An unreadable
+        # modem (None) is unknown, not "no calls": keep what we know and try again later.
+        lines = self.live_calls()
+        if lines is not None:
+            self.update(lines)
+        elif self.lines and not self.handles:
+            self.prepare()
 
     def missing(self):
         # A live call without its voice paths: the caller hears nothing until a retry succeeds.
@@ -82,7 +87,7 @@ class VoiceStream:
 
 
 def modem_calls(bus):
-    """Paths of the calls ModemManager has in a live state now."""
+    """Paths of the calls ModemManager has in a live state now, or None when it cannot be read."""
     from gi.repository import GLib
     try:
         objects = bus.call_sync(MM, ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
@@ -96,21 +101,28 @@ def modem_calls(bus):
             calls.extend(props)
         live = set()
         for call in calls:
-            state = bus.call_sync(MM, call, "org.freedesktop.DBus.Properties", "Get",
-                                  GLib.Variant("(ss)", (CALL, "State")),
-                                  GLib.VariantType("(v)"), 0, 5000, None).unpack()[0]
+            try:
+                state = bus.call_sync(MM, call, "org.freedesktop.DBus.Properties", "Get",
+                                      GLib.Variant("(ss)", (CALL, "State")),
+                                      GLib.VariantType("(v)"), 0, 5000, None).unpack()[0]
+            except GLib.Error as error:
+                # A call removed between the listing and this read is simply over.
+                if "UnknownObject" in error.message or "UnknownMethod" in error.message:
+                    continue
+                raise
             if state in LIVE:
                 live.add(call)
         return live
     except GLib.Error as error:
         print(f"Could not read the modem's calls: {error.message}", file=sys.stderr)
-        return set()
+        return None
 
 
 def idle():
-    """Exit 0 when no call is live, 3 when one is: provisioning never restarts us mid-call."""
+    """Exit 0 when no call is live, 3 when one is or the modem cannot be read: provisioning
+    never restarts us mid-call."""
     from gi.repository import Gio
-    sys.exit(3 if modem_calls(Gio.bus_get_sync(Gio.BusType.SYSTEM, None)) else 0)
+    sys.exit(0 if modem_calls(Gio.bus_get_sync(Gio.BusType.SYSTEM, None)) == set() else 3)
 
 
 def main():
@@ -165,9 +177,12 @@ def main():
                 client.settimeout(0.5)
                 request = client.makefile("r", encoding="ascii", errors="replace").readline(64)
                 voice.reopen(client, request)
-            settle()
         except OSError as error:
             print(f"Voice stream acknowledgement failed: {error}", file=sys.stderr)
+        finally:
+            # A reopen can fail after the kernel stopped waiting: the retry must not depend on
+            # the reply reaching it.
+            settle()
         return True
 
     with socket.socket(socket.AF_UNIX) as server:

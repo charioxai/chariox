@@ -81,7 +81,7 @@ reset
 mkdir -p "${bin%/*}"; echo old-owner > "$bin"; chmod 0755 "$bin"
 touch "$STATE/active" "$STATE/live-call"
 if run; then echo 'expected refusal'; exit 1; fi
-grep -q 'call is in progress' "$work/out"
+grep -q 'call may be in progress' "$work/out"
 [[ $(cat "$bin") == old-owner && ! -e $override && ! -f $STATE/log ]]
 echo 'PASS no replacement during a call'
 

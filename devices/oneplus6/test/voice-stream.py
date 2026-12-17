@@ -134,6 +134,18 @@ class VoiceTest(unittest.TestCase):
         self.assertFalse(self.voice.missing())
         self.assertFalse(self.card.open)
 
+    def test_an_unreadable_modem_keeps_the_known_call_and_its_retry(self):
+        # None means ModemManager could not be read: unknown, not "no calls".
+        self.modem = {"/one"}
+        self.voice.reconcile()
+        self.voice.live_calls = lambda: None
+        self.voice.reconcile()
+        self.assertEqual(self.voice.lines, {"/one"})
+        self.assertEqual(self.card.open, {0, 1})
+        self.voice.close()
+        self.voice.reconcile()
+        self.assertEqual(self.card.open, {0, 1})
+
 
 if __name__ == "__main__":
     unittest.main()

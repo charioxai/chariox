@@ -256,7 +256,7 @@ if [[ $model == "OnePlus 6" ]]; then
   if ! cmp -s "$voice_tmp/bin" "$voice_bin" || [[ ! -x $voice_bin ]] || ! cmp -s "$voice_tmp/override" "$voice_override"; then
     # The owner holds the call's voice paths: never replace it during a call.
     if (( ! DRY )) && systemctl is-active --quiet q6voiced.service && ! python3 -I "$voice_tmp/bin" --idle; then
-      die "a call is in progress; end it, then run provisioning again"
+      die "a call may be in progress (or the modem cannot be read); end any call, then run provisioning again"
     fi
     act "install voice stream owner and q6voiced override" install_voice_stream
   fi
