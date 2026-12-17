@@ -12,10 +12,14 @@ pub(crate) use account_models::{seed_account_models, seed_default_account_models
 #[cfg(unix)]
 mod claude_executable;
 #[cfg(unix)]
+mod codex_executable;
+#[cfg(unix)]
 mod detached_job;
 mod environment;
 #[cfg(unix)]
 pub(crate) use claude_executable::TestClaudeExecutable;
+#[cfg(unix)]
+pub(crate) use codex_executable::TestCodexExecutable;
 #[cfg(unix)]
 pub(crate) use detached_job::{detached_job, detached_sleeper_running, process_alive, session_job};
 #[cfg(unix)]
