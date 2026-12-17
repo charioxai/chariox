@@ -1603,6 +1603,7 @@ impl DurableKernelStateStore {
         self.writer.health_snapshot().queued
     }
 
+    #[cfg(test)]
     pub(crate) fn set_writer_fatal_for_test(&self, fatal: bool) {
         self.writer.health.fatal.store(fatal, Ordering::Release);
     }

@@ -127,7 +127,7 @@ async fn row780_ack_through_and_sequence_skip_settled_history_and_preserve_count
         &token,
         "chariox.events.timer",
         &task,
-        serde_json::json!({"duration_ms": 1_000, "label": "row780-plain-acked-timer"}),
+        serde_json::json!({"delay_ms": 1_000, "label": "row780-plain-acked-timer"}),
     )
     .await
     .unwrap()
