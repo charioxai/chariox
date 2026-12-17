@@ -699,7 +699,8 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         LiveVoiceSettings::default(),
     )
     .await;
-    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    let logs = crate::logging::capture::start();
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
     voice
         .until_received("conversation.item.create", |frame| {
             frame["item"]["role"] == "system"
@@ -735,6 +736,23 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         phone.voice.sink.pcm_bytes().len(),
         played,
         "the rest of the reply never reaches the line"
+    );
+    // The interruption is timed for the handset probe: the service's speech start to the reply leaving the line.
+    let barge_ins: Vec<String> = logs
+        .records()
+        .into_iter()
+        .filter(|record| record.starts_with("calls.voice.barge_in ") && record.contains(&call_id))
+        .collect();
+    assert_eq!(barge_ins.len(), 1, "{barge_ins:?}");
+    assert!(
+        barge_ins[0].contains("\"service_onset_to_stopped_ms\":"),
+        "{}",
+        barge_ins[0]
+    );
+    assert!(
+        !barge_ins[0].contains("\"service_onset_to_stopped_ms\":null"),
+        "{}",
+        barge_ins[0]
     );
 }
 
