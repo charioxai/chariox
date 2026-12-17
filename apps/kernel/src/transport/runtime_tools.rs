@@ -268,6 +268,7 @@ pub use notification_tools::{
 };
 
 mod messages_tools;
+pub(crate) mod phone_surfaces;
 pub use messages_tools::{
     is_messages_tool, messages_tool_specs, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS,
     MESSAGES_PROPOSE_REPLY, MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,

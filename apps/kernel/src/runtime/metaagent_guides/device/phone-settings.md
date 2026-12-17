@@ -2,9 +2,19 @@
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
 Bluetooth, mobile data, the SIM, the sound volume or the screen brightness, to read its battery,
-or to look up, add or change a contact in its address book. The kernel controls each one through
-the same Linux service the phone's own shell and apps use, so what you change shows up in the
-shell's quick settings and in the phone's contacts app too, and the other way around.
+to check recent calls or notifications, or to look up, add or change a contact in its address
+book. The kernel controls each one through the same Linux service the phone's own shell and apps
+use, so what you change shows up in the shell's quick settings and in the phone's contacts app
+too, and the other way around.
+
+For quick access through `chariox.room.run_command` (see `chariox.commands.docs`), use the
+contained commands `calls` (`calls history`, `calls read <id>`, `calls status`), `contacts`
+(`contacts search <query>`, `contacts list`, `contacts get <id>`, `contacts create`,
+`contacts update`, `contacts delete`), `notifications` (`notifications list`,
+`notifications mark_read <id>`, `notifications dismiss <id>`, `notifications snooze <id>`,
+`notifications mute`), and `settings` (`settings areas`, `settings power`, `settings sound`,
+`settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
+App with `chariox.list_extensions` and `chariox.request_extension`.
 
 Send one kernel request with `chariox.kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:
