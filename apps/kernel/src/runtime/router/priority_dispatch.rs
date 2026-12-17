@@ -306,6 +306,11 @@ impl CommandRouter {
                     Ok(LocalDaemonResponse::RoomEnvironmentScreenshotChunk { chunk })
                 })
             }
+            LocalDaemonRequest::ListArchivedSessions(_) => boxed_handler(|| async move {
+                let caller_user_id = command_caller_user_id(&command);
+                let sessions = self.runtime_state.list_archived_sessions(&caller_user_id)?;
+                Ok(LocalDaemonResponse::ArchivedSessionsListed { sessions })
+            }),
             request @ (LocalDaemonRequest::ListSessions(_)
             | LocalDaemonRequest::ResolveSession(_)
             | LocalDaemonRequest::GetSessionState(_)

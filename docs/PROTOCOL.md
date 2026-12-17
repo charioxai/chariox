@@ -9807,3 +9807,19 @@ currently reachable through the kernel gateway (omitting duplicate entries for t
 inventory. Sending `RequestKernelAccess` from an already-covered grant or owner-agent reach—whether locally
 (`kernel` absent) or naming a covered kernel (`kernel` matching this kernel or a non-`unpaired` gateway kernel by
 `kernel_id`, `name` or `machine_alias`)—returns `kernel_access_already_granted` without raising an approval card.
+
+### Headless Archived Rooms — local 1041
+
+Local 1041 adds headless archived Room listing and restoration (row 1144):
+
+- `ListArchivedSessions` (`{"ListArchivedSessions": null}`) → `ArchivedSessionsListed { sessions: ArchivedSessionSummary[] }`:
+  lists the caller's ended, non-hidden Rooms whose Project is not archived, newest archive first (`id`, optional `alias`,
+  `project_id`, optional `archived_at_ms`).
+- `RestoreSession { session_id }` → `SessionRestored { session }`: restores an ended Room owned by the caller with its
+  saved agents when its Project is not archived (a Room of an archived Project comes back with `RestoreProject` instead).
+- Kernel resource `archived_rooms` (`params: {}`) pushes `{"rooms": ArchivedSessionSummary[]}` whenever a Room or Project
+  is ended, archived, restored, or deleted.
+- Room command `archived-rooms list|restore ['{"session_id":…,"machine":…}']`, found through `chariox.commands.search`/`docs`
+  and run with `chariox.room.run_command` (not a listed tool), executes `ListArchivedSessions` and `RestoreSession`
+  through the same owner-agent request path.
+- `archived-rooms-1041.json` pins the request and summary shapes (`archived_rooms_1041_snapshot_and_hash`).

@@ -872,4 +872,7 @@ pub use workspace::*;
 /// Local 1041 (row 1223, relay peer 464): `NotificationSourceKind::PersonCards`, the kernel's source of the cards
 /// that need the person (`opened`, `answered`, `withdrawn`, `expired`; the card named, never its text), followed by
 /// outside agents (`SubscribeEvents{sources}`) and the owner's agents and workflows on any of the owner's kernels.
+/// Local 1041 (row 1144): headless archived Rooms. `ListArchivedSessions` -> `ArchivedSessionsListed`,
+/// `RestoreSession` -> `SessionRestored`, and the `archived_rooms` kernel resource list and restore
+/// the caller's ended Rooms outside archived Projects.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

@@ -3,6 +3,14 @@ use super::super::{MetaCommandDoc, MetaCommandPolicy};
 /// Rows 1139–1141: the person's Files, Notifications and Machines buttons as room commands. The
 /// JSON object holds the fields an action uses; `machine` names another machine of the owner.
 pub(super) const COMMANDS: &[MetaCommandDoc] = &[
+    // Row 1144: the person's Archived Rooms list and restore.
+    MetaCommandDoc {
+        name: "archived-rooms", aliases: &[], usage: "archived-rooms <list|restore> ['<json>']",
+        examples: &["archived-rooms list", r#"archived-rooms restore '{"session_id":"18f0aa"}'"#],
+        tags: &["rooms", "archived", "ended", "restore"], intents: &["list archived rooms", "restore an ended room"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "Ended Rooms outside archived Projects: list; restore {session_id} (a Room of an archived Project comes back with its Project). Each takes machine?.",
+    },
     MetaCommandDoc {
         name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash> '<json>'",
         examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files empty_trash '{"all":true}'"#],
