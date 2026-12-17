@@ -293,15 +293,42 @@ for spec in "${PROVIDERS[@]}"; do
   as_user rm -rf -- "${dest:?}"; as_user chmod 0755 "$new"; as_user mv -- "$new" "$dest"; rm -rf "${tmp:?}"
   say "installed $name $version: $(as_user "$dest/$binary" --version 2>&1 | head -1)"
 done
-# Only this script's own CHARIOX_<PROVIDER>_BIN lines are replaced (in place; a new one is added at the end).
+# The worker uses the system Python in isolated mode. Keep its three ARM64 wheels together
+# and separate from distro packages. The model itself downloads only after the person agrees.
+speech="$HOME_/.local/share/chariox/speech/sherpa-onnx-2.0.4-cp313"
+envlines+=("CHARIOX_PHONE_STT_RUNTIME=$speech")
+if (( DRY )); then
+  say "would: install the phone speech runtime under $speech"
+else
+  python3 -I -c 'import sys; sys.exit(sys.version_info[:2] != (3, 13))' || die "the phone speech runtime requires Python 3.13"
+  if [[ ! -d $speech ]]; then
+    as_user mkdir -p "$(dirname "$speech")"
+    new=$(as_user mktemp -d "$(dirname "$speech")/.staging.XXXXXX"); TMP_USER+=("$new")
+    tmp=$(mktemp -d); TMP_ROOT+=("$tmp"); chmod 0755 "$tmp"
+    while read -r name url sha; do
+      curl -fsSL --retry 3 -o "$tmp/$name.whl" "$url"
+      echo "$sha  $tmp/$name.whl" | sha256sum --check --status || die "$name package integrity mismatch"
+      chmod 0644 "$tmp/$name.whl"
+      as_user python3 -IB -m zipfile -e "$tmp/$name.whl" "$new"
+    done <<'WHEELS'
+sherpa-onnx https://files.pythonhosted.org/packages/1d/98/85fec18177d519e7a78f5dfea45455334785c65a99017c4231559c0aaac4/sherpa_onnx-2.0.4-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl e6d37cbc0c68f944e22dd920b26dcabf7a83c395ed05d99165c06ab8c1fc83e8
+sherpa-onnx-core https://files.pythonhosted.org/packages/5a/70/2f2e7e829a55e445dd63ab1833e4fdb7853f22eb35d165dff7175356ffec/sherpa_onnx_core-2.0.4-py3-none-manylinux2014_aarch64.whl a3660eb06de68740740877fc9362ef871f2ea37f9bc4b9daf1b6309f5ede54a0
+numpy https://files.pythonhosted.org/packages/57/06/de83b859944409bb9058bc6110581a3d7fc1f54d6df1222744911d7f6b19/numpy-2.5.5-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl ae2b8285d0b4eed24739c3ca9ec0fa424a0247489c01e1d5fe2815a599e11d33
+WHEELS
+    as_user env LD_LIBRARY_PATH="$new/sherpa_onnx/lib" python3 -ISB -c 'import sys; sys.path.insert(0,sys.argv[1]); import numpy,sherpa_onnx' "$new"
+    as_user mv -T -- "$new" "$speech"
+  fi
+  ok "phone speech runtime present"
+fi
+# Only this script's own provider and speech runtime paths are replaced.
 # Every other line of kernel.env is the owner's and stays as it is.
 old=$(as_user cat "$envfile" 2>/dev/null || true)
 want=$(printf '%s' "$old" | ENVLINES=$(printf '%s\n' "${envlines[@]}") awk '
   BEGIN { n = split(ENVIRON["ENVLINES"], l, "\n"); for (i = 1; i <= n; i++) { k = l[i]; sub(/=.*/, "", k); key[i] = k; new[k] = l[i] } }
   { k = $0; sub(/=.*/, "", k); if (k in new) { if (!(k in seen)) print new[k]; seen[k] = 1; next } print }
   END { for (i = 1; i <= n; i++) if (!(key[i] in seen)) print new[key[i]] }')
-if [[ $want == "$old" ]]; then ok "kernel.env names the provider CLIs"
-else act "write the provider CLI paths in $envfile" put_user "$want" "$envfile" 0600 0700; env_changed=1; fi
+if [[ $want == "$old" ]]; then ok "kernel.env names the provider CLIs and speech runtime"
+else act "write the provider CLI and speech runtime paths in $envfile" put_user "$want" "$envfile" 0600 0700; env_changed=1; fi
 
 # --- 5. Kernel: the product's systemd --user unit (Delegate + DelegateSubgroup=kernel) -------------
 stage="$HOME_/.cache/chariox-phone-bundle"

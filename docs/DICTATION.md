@@ -3,13 +3,23 @@
 Dictation turns speech into text on the kernel the person is connected to. Every kernel is the
 same: the feature is not "local" or "remote", it runs wherever the person's Prompt bar is
 connected. Audio goes from the browser to that kernel, end-to-end encrypted like every request, and
-is never stored. Local Whisper keeps it on that kernel; OpenAI or ElevenLabs sends it to the selected
+is never stored. Local recognition keeps it on that kernel; OpenAI or ElevenLabs sends it to the selected
 speech service with the authenticated person’s Vault key.
 
 ## Model
 
-The kernel binary contains the whisper.cpp engine (CPU, about 2.3 MB linked) but not a speech
-model. The model downloads on first use, after the person agreed in the client:
+The local model downloads on first use after the person agrees in the client.
+The phone image installs sherpa-onnx 2.0.4 for Python 3.13 and sets
+`CHARIOX_PHONE_STT_RUNTIME` to its isolated package directory. The kernel downloads
+the [sherpa-onnx int8 conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
+of [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+(CC BY 4.0, quantized to int8). The verified 488,251,891-byte archive expands to
+four files under `dictation/parakeet-tdt-0.6b-v3-int8`. Allow at least 1.2 GB free
+during installation. The same warm CPU worker handles dictation and phone conversations.
+It exchanges audio and text through private pipes and releases the model after five
+idle minutes. See [recognition quality](VOICE.md#recognition-quality-miguel-2026-12-16-row-1246) for languages and timing.
+
+On other machines the kernel contains the whisper.cpp engine and downloads:
 
 - `whisper-base-q5_1` (whisper.cpp `base`, multilingual, 5-bit quantized): 59,707,625 bytes
   (about 57 MiB), SHA-256 `422f1ae4…8898`, from an immutable revision of the upstream
@@ -25,7 +35,7 @@ model. The model downloads on first use, after the person agreed in the client:
 
 ## Settings and first use
 
-Settings has a Dictation section for the selected kernel: Not set up, local Whisper, OpenAI or
+Settings has a Dictation section for the selected kernel: Not set up, local recognition, OpenAI or
 ElevenLabs. First use offers local download or a link to that section. Choosing either dismisses the
 menu for that kernel and browser; later changes go through Settings. Not now leaves setup available.
 The kernel persists explicit configuration independently of the downloaded model, so selecting Not

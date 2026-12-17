@@ -29,7 +29,14 @@ pub const DISCLOSURE_INCOMING: &str =
 pub const DISCLOSURE_OUTGOING: &str =
     "Hello, this is an automated assistant, calling for the person I work for.";
 /// The services a cascade call uses on the phone itself.
-pub const LOCAL_VOICE_SERVICES: [&str; 2] = ["whisper (on this phone)", "piper (on this phone)"];
+pub fn local_voice_services() -> [&'static str; 2] {
+    let recognizer = if crate::dictation::phone_runtime().is_some() {
+        "Parakeet (on this phone)"
+    } else {
+        "whisper (on this phone)"
+    };
+    [recognizer, "piper (on this phone)"]
+}
 /// A `speak` that waits gives up after this much caller silence.
 pub const SPEAK_WAIT: Duration = Duration::from_secs(20);
 
@@ -44,14 +51,14 @@ pub struct CallVoiceParts {
 
 /// Opens the voice of a call whose audio path the bridge holds.
 pub trait CallVoiceKit: Send + Sync {
-    fn open(&self, handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError>;
+    fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError>;
 }
 
 /// A machine without call audio: an agent cannot talk on its calls.
 pub struct NoCallVoice;
 
 impl CallVoiceKit for NoCallVoice {
-    fn open(&self, _handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+    fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
         Err(super::refuse(
             "calls_voice_unavailable",
             "This machine has no call voice for an agent.",
@@ -60,20 +67,23 @@ impl CallVoiceKit for NoCallVoice {
     }
 }
 
-/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local Whisper and the warm Piper worker.
+/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local recognition and the warm Piper worker.
 pub struct PhoneVoiceKit {
     streams: AlsaCallBridge,
-    dictation_dir: PathBuf,
+    dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
     tts: Arc<super::PersistentPiperEngine>,
 }
 
 impl PhoneVoiceKit {
     /// `state_root` is the kernel's private state, where dictation keeps its model and voice its voices.
-    pub fn new(state_root: &std::path::Path) -> Self {
+    pub fn new(
+        state_root: &std::path::Path,
+        dictation: Arc<crate::dictation::DictationService>,
+    ) -> Self {
         Self {
             streams: AlsaCallBridge::new(),
-            dictation_dir: state_root.join("dictation"),
+            dictation,
             voice_dir: state_root.join("voice"),
             tts: Arc::new(super::PersistentPiperEngine::new()),
         }
@@ -81,13 +91,13 @@ impl PhoneVoiceKit {
 }
 
 impl CallVoiceKit for PhoneVoiceKit {
-    fn open(&self, handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+    fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError> {
         Ok(CallVoiceParts {
             capture: Box::new(self.streams.open_capture(handle)?),
             sink: Arc::new(self.streams.open_sink(handle)?),
-            transcriber: Arc::new(super::LocalWhisperCallTranscriber::for_phone_call(
-                &self.dictation_dir,
-                None,
+            transcriber: Arc::new(super::LocalCallTranscriber::for_phone_call(
+                self.dictation.clone(),
+                owner,
             )),
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),
@@ -132,6 +142,9 @@ enum ReplyWindow {
 #[derive(Default)]
 struct ConversationState {
     lines: Vec<CallTranscriptLine>,
+    /// Reserved until the caller finishes, even if a note arrives in between.
+    partial: Option<CallTranscriptLine>,
+    next_seq: u64,
     speech: VecDeque<String>,
     heard: VecDeque<Heard>,
     /// The caller talked over the agent since the last utterance.
@@ -187,26 +200,75 @@ impl AgentConversation {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn caller_partial(&self, text: &str) {
+        self.transcript_line(LineSpeaker::Caller, text, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_partial(&self) {
+        let cleared = self.lock().partial.take().is_some();
+        if cleared {
+            (self.on_line)();
+        }
+    }
+
     fn push_line(&self, speaker: LineSpeaker, text: &str) {
+        self.transcript_line(speaker, text, true);
+    }
+
+    fn transcript_line(&self, speaker: LineSpeaker, text: &str, is_final: bool) {
         {
             let mut state = self.lock();
-            let seq = state.lines.len() as u64 + 1;
-            state.lines.push(CallTranscriptLine {
-                seq,
-                at_ms: crate::session::unix_epoch_ms(),
-                speaker,
-                text: crate::secret_redaction::redact_secrets(text.trim()).into_owned(),
-                is_final: true,
+            let pending = if speaker == LineSpeaker::Caller {
+                state.partial.take()
+            } else {
+                None
+            };
+            if !is_final && state.ended.is_some() {
+                return;
+            }
+            let mut line = pending.unwrap_or_else(|| {
+                state.next_seq += 1;
+                CallTranscriptLine {
+                    seq: state.next_seq,
+                    at_ms: crate::session::unix_epoch_ms(),
+                    speaker,
+                    text: String::new(),
+                    is_final,
+                }
             });
+            line.text = crate::secret_redaction::redact_secrets(text.trim()).into_owned();
+            line.is_final = is_final;
+            if is_final {
+                let index = state.lines.partition_point(|other| other.seq < line.seq);
+                state.lines.insert(index, line);
+            } else {
+                state.partial = Some(line);
+            }
         }
         (self.on_line)();
     }
 
+    /// Only the active phone view includes tentative captions. History and agent
+    /// reads use lines_after, which contains final text only and stops before a
+    /// pending caption, so a reader's cursor never passes the caption's number.
+    pub(crate) fn live_lines(&self) -> Vec<CallTranscriptLine> {
+        let state = self.lock();
+        let mut lines = state.lines.clone();
+        if let Some(line) = &state.partial {
+            let index = lines.partition_point(|other| other.seq < line.seq);
+            lines.insert(index, line.clone());
+        }
+        lines
+    }
+
     pub fn lines_after(&self, after_seq: u64) -> Vec<CallTranscriptLine> {
-        self.lock()
+        let state = self.lock();
+        let before = state.partial.as_ref().map_or(u64::MAX, |line| line.seq);
+        state
             .lines
             .iter()
-            .filter(|line| line.seq > after_seq)
+            .filter(|line| line.seq > after_seq && line.seq < before)
             .cloned()
             .collect()
     }
@@ -368,6 +430,7 @@ impl AgentConversation {
             }
             state.agent_speaking = false;
             state.speech.clear();
+            state.partial = None;
         }
         self.cancel.store(true, Ordering::Release);
         self.changed.notify_waiters();
@@ -401,6 +464,9 @@ impl CallAgentResponder for ToConversation {
 impl CallTranscriptObserver for ToConversation {
     fn on_transcript(&self, event: CallTranscriptEvent) {
         if !event.is_final {
+            if event.speaker == CallTranscriptSpeaker::Caller {
+                self.0.caller_partial(&event.text);
+            }
             return;
         }
         let speaker = match event.speaker {
@@ -431,11 +497,17 @@ impl DuplexConversation for LoopHook {
                 | CallLoopEvent::Listening
                 | CallLoopEvent::BargeInInterrupted
         );
-        match event {
-            CallLoopEvent::BargeInInterrupted => state.barged_in = true,
-            CallLoopEvent::EmptyTranscript => state.barged_in = false,
-            _ => {}
-        }
+        let cleared = match event {
+            CallLoopEvent::BargeInInterrupted => {
+                state.barged_in = true;
+                false
+            }
+            CallLoopEvent::EmptyTranscript => {
+                state.barged_in = false;
+                state.partial.take().is_some()
+            }
+            _ => false,
+        };
         if state.agent_speaking
             && !agent_speaking
             && matches!(state.reply, ReplyWindow::Playing)
@@ -443,11 +515,18 @@ impl DuplexConversation for LoopHook {
         {
             state.reply = ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
         }
-        if state.agent_speaking != agent_speaking || state.caller_speaking != caller_speaking {
+        let changed =
+            state.agent_speaking != agent_speaking || state.caller_speaking != caller_speaking;
+        if changed {
             state.agent_speaking = agent_speaking;
             state.caller_speaking = caller_speaking;
-            drop(state);
+        }
+        drop(state);
+        if changed {
             self.0.changed.notify_waiters();
+        }
+        if cleared {
+            (self.0.on_line)();
         }
     }
 }
@@ -488,6 +567,7 @@ pub fn start_voice(
                     return;
                 }
             };
+            parts.transcriber.warm();
             let to_conversation = Arc::new(ToConversation(conversation.clone()));
             let session = CallAgentSession::new(
                 config,

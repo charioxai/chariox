@@ -384,6 +384,7 @@ impl KernelRuntimeState {
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let binding = AgentBinding {
+            owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
             agent_id: agent.agent_id.clone(),
             instruction: goal,
@@ -441,6 +442,7 @@ impl KernelRuntimeState {
             ));
         }
         let binding = AgentBinding {
+            owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
             agent_id: agent.agent_id.clone(),
             instruction,

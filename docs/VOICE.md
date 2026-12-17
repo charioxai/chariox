@@ -213,10 +213,12 @@ auto_detect}` holds each person's languages (ISO 639-1, main first, 1 to 8) and,
 a separate explicit choice, detection of any language. Until the person chooses,
 status reports the phone's language (the kernel host's locale, else `en`) with
 `languages_chosen: false`. Recognition (`dictation/languages.rs`,
-`RecognitionLanguages`): with one language it is forced, with several Whisper detects
+`RecognitionLanguages`): Whisper forces one selected language, with several it detects
 among those only, and with `auto_detect` it detects any language. Remote speech
-services get the language only when there is exactly one. Dictation and the call
-recognizer (`LocalWhisperCallTranscriber::for_phone_call`) use the same choice.
+services get the language only when there is exactly one. The cascade reads the
+same choice once when the conversation opens (`LocalCallTranscriber::for_phone_call`).
+With Whisper it uses the primary language, or detects once on the first turn if the
+person chose automatic detection, and keeps that language until hangup.
 `DictationService::recognition_languages(owner)` is provided as the in-memory accessor
 for kernel callers that hold a `DictationService` (such as live voice once wired). The
 spoken output's `Voice set_language` is a separate setting.
@@ -232,8 +234,18 @@ after the endpoint):**
 | Parakeet TDT 0.6B v3 int8 | 3.2% | 5.8% | 2.6 / 3.1 s (0.31 x audio) |
 | Canary-180M-Flash int8 | 7.3% | 4.6% | 3.6 / 4.1 s |
 
-None of these is streaming. The model choice waits for the person's own EN/ES
-sample.
+The phone uses [Parakeet](DICTATION.md) for both local dictation and cascade
+recognition. It recognizes its 25 supported languages jointly. It cannot force
+a decoder language or identify the language of a result. The phone checks the
+selected languages for support and leaves the transcript language tag empty.
+The person's EN/ES replay still determines whether this choice meets the target.
+
+The cascade starts loading the model during the greeting. During speech Parakeet
+decodes one short caption at a time, at most once per second using the latest two
+seconds. Tentative caller text updates the same sequence in the active phone view.
+Only the full, final turn reaches the agent and history. After 160 ms of silence
+it starts decoding while the 760 ms endpoint timer continues. Resumed speech
+discards that hypothesis. Only a confirmed endpoint can deliver text.
 
 ## Phase 3: Duplex capability
 
@@ -295,7 +307,7 @@ sample.
   `agent {instruction}` handler, or the ringing card's Agent choices when `CallPolicy.call_agent` is set). The kernel answers
   with the call audio of `DspCallBridge` (microphone cut at the codec), opens the call's streams (`arecord`/`aplay`
   on the DSP PCMs), and runs row 1037's voice loop on its own thread (`run_call_voice_duplex`: voice detection and
-  barge-in, local Whisper, Piper). The kernel says the disclosure first ("Hello, this is the automated assistant of
+  barge-in, local recognition, Piper). The kernel says the disclosure first ("Hello, this is the automated assistant of
   the person you called."), then the card's line. One prompt starts the agent's turn; that turn is the call. The
   agent talks with `chariox.call.speak {text, wait}` (returns reply, interrupted, instruction, silence,
   person_took_over or ended). A caller who spoke first is heard before the proposed words are queued

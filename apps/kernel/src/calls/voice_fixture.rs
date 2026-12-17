@@ -91,7 +91,7 @@ impl ScriptedVoiceKit {
 }
 
 impl CallVoiceKit for ScriptedVoiceKit {
-    fn open(&self, _handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+    fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
         let (caller, frames) = std::sync::mpsc::channel();
         *self.caller.lock().unwrap() = Some(caller);
         *self.opened.lock().unwrap() += 1;
