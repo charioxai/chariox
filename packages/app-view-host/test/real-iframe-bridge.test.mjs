@@ -1185,7 +1185,8 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
     style: '',
   }, keyPair);
 
-  // 6) Slow-clean guest: beforeClose waits 350ms, listens for signal abort on Stay after timeout and notifies host.
+  // 6) Slow-clean guest: beforeClose waits 220ms, signals release_done when it resolves ok:true,
+  // and listens for signal abort on Stay after timeout (both before and after ok:true completes).
   const slowCleanPacked = await packView(manifest, {
     schema: 'chariox.app-view-source.v1',
     rootId: 'app',
@@ -1194,7 +1195,10 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
         ctx.signal.addEventListener('abort', () => {
           void window.chariox.call('resumed_after_stay', { ok: true });
         }, { once: true });
-        return new Promise(resolve => setTimeout(() => resolve({ ok: true }), 350));
+        return new Promise(resolve => setTimeout(() => {
+          void window.chariox.call('release_done', { ok: true });
+          resolve({ ok: true });
+        }, 220));
       });
       await window.chariox.call('guest_ready', { kind: 'slow-clean' });
     `,
@@ -1205,7 +1209,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1415,20 +1419,42 @@ async function run() {
   const v8bUpdatesAfterStay = backendCalls.filter(c => c.tag === 'v8b' && c.method === 'update_document').length;
   await v8b.close({ force: true });
 
-  // Case 9: Clean guest with slow beforeClose > timeout -> Stay fires signal.abort so guest recovers!
-  const v9 = mountAppView(document.getElementById('m9'), {
+  // Case 9a: Clean guest with slow beforeClose > timeout -> Stay BEFORE handler finishes fires signal.abort!
+  const v9a = mountAppView(document.getElementById('m9a'), {
     hostUrl: '/assets/app-view-host/host.html',
     bundle: packs.slowClean.bundle,
     trust: packs.slowClean.trust,
-    call: makeCall('v9'),
+    call: makeCall('v9a'),
     confirmLeave: () => false,
   });
-  await v9.ready;
-  await waitFor(() => backendCalls.some(c => c.tag === 'v9' && c.method === 'guest_ready'), 'v9 ready');
-  const v9TimeoutErr = await v9.close({ timeoutMs: 80 }).then(() => null, e => e.code);
-  await waitFor(() => backendCalls.some(c => c.tag === 'v9' && c.method === 'resumed_after_stay'), 'v9 resumed after timeout Stay');
-  const v9ResumedAfterStay = backendCalls.some(c => c.tag === 'v9' && c.method === 'resumed_after_stay');
-  await v9.close({ force: true });
+  await v9a.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v9a' && c.method === 'guest_ready'), 'v9a ready');
+  const v9aTimeoutErr = await v9a.close({ timeoutMs: 60 }).then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v9a' && c.method === 'resumed_after_stay'), 'v9a resumed after immediate Stay');
+  const v9aResumedAfterStay = backendCalls.some(c => c.tag === 'v9a' && c.method === 'resumed_after_stay');
+  await v9a.close({ force: true });
+
+  // Case 9b: Clean guest with slow beforeClose > timeout -> handler finishes ok:true DURING timeout prompt,
+  // THEN person chooses Stay -> signal.abort MUST STILL fire so guest recovers!
+  let v9bReleaseFinishedBeforeStay = false;
+  const v9b = mountAppView(document.getElementById('m9b'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.slowClean.bundle,
+    trust: packs.slowClean.trust,
+    call: makeCall('v9b'),
+    confirmLeave: async () => {
+      await waitFor(() => backendCalls.some(c => c.tag === 'v9b' && c.method === 'release_done'), 'v9b release_done during prompt');
+      await new Promise(r => setTimeout(r, 40));
+      v9bReleaseFinishedBeforeStay = true;
+      return false;
+    },
+  });
+  await v9b.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v9b' && c.method === 'guest_ready'), 'v9b ready');
+  const v9bTimeoutErr = await v9b.close({ timeoutMs: 60 }).then(() => null, e => e.code);
+  await waitFor(() => backendCalls.some(c => c.tag === 'v9b' && c.method === 'resumed_after_stay'), 'v9b resumed after delayed Stay');
+  const v9bResumedAfterStay = backendCalls.some(c => c.tag === 'v9b' && c.method === 'resumed_after_stay');
+  await v9b.close({ force: true });
 
   await fetch('/report', {
     method: 'POST',
@@ -1475,8 +1501,11 @@ async function run() {
       v8bUpdatesDuringDecision,
       v8bStayErr,
       v8bUpdatesAfterStay,
-      v9TimeoutErr,
-      v9ResumedAfterStay,
+      v9aTimeoutErr,
+      v9aResumedAfterStay,
+      v9bReleaseFinishedBeforeStay,
+      v9bTimeoutErr,
+      v9bResumedAfterStay,
     }),
   });
 }
@@ -1624,7 +1653,11 @@ run().catch(async error => {
   assert.equal(report.v8bUpdatesDuringDecision, 0);
   assert.equal(report.v8bStayErr, 'CLOSE_ABORTED');
   assert.equal(report.v8bUpdatesAfterStay, 1);
-  // 9. Clean slow beforeClose timeout -> Stay aborts signal so guest recovers
-  assert.equal(report.v9TimeoutErr, 'CLOSE_TIMEOUT');
-  assert.equal(report.v9ResumedAfterStay, true);
+  // 9a. Clean slow beforeClose timeout -> Stay BEFORE ok:true completes aborts signal so guest recovers
+  assert.equal(report.v9aTimeoutErr, 'CLOSE_TIMEOUT');
+  assert.equal(report.v9aResumedAfterStay, true);
+  // 9b. Clean slow beforeClose timeout -> ok:true completes DURING prompt, THEN Stay still aborts signal so guest recovers
+  assert.equal(report.v9bReleaseFinishedBeforeStay, true);
+  assert.equal(report.v9bTimeoutErr, 'CLOSE_TIMEOUT');
+  assert.equal(report.v9bResumedAfterStay, true);
 });

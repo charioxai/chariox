@@ -873,11 +873,9 @@ export function bootstrap() {
             ok = false;
             reason = 'You have unsaved changes';
           }
-          // When closing is clean (ok === true), no Stay/Leave decision follows so drop the controller now.
-          // When ok === false, retain the controller until the host sends before-close-cancel (Stay) or tears down (Leave).
-          if (ok && closeId !== undefined && activeCloseControllers.get(closeId) === ctrl) {
-            activeCloseControllers.delete(closeId);
-          }
+          // Always retain the controller—even when ok === true—because only the host knows
+          // whether it already timed out and opened a Stay/Leave prompt before this reply arrived.
+          // It is removed on before-close-cancel (Stay), on teardown (Leave), or by the 16-entry cap.
           try {
             port?.postMessage({
               type: 'chariox.app-view.before-close-done',
