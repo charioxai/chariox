@@ -11,6 +11,15 @@ pub use api::{
     MAX_AGENT_PEEK_ENTRIES, MAX_AGENT_PEEK_PAGE_CHARS,
 };
 pub use api::{
+    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardAction,
+    InboxCardActionRun, InboxCardChange, InboxCardEntry, InboxCardFilter, InboxSection,
+    ListInboxCardsRequest, PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo,
+    PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice,
+    PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority,
+    SetAppNotificationRuleRequest, SetInboxCardStateRequest, SetInboxMuteRequest,
+    BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID,
+};
+pub use api::{
     ApplyComponentUpdateRequest, ComponentId, ComponentUpdateEntry, ComponentUpdateStatus,
     InstallMethod, ListComponentUpdatesRequest, SkipComponentUpdateRequest,
 };
@@ -26,11 +35,6 @@ pub use api::{CreatedResource, CreatedResourceState, ResourceRevokeMethod};
 pub use api::{
     GetPaneFeedRequest, PaneCard, PaneCardChoice, PaneCardReply, PaneFeed, PaneIdentity,
     PaneNotice, PaneSettings, PaneState, PaneStripe, ReportPaneSettingsRequest,
-};
-pub use api::{
-    GetPersonInboxRequest, InboxCardChange, PersonInboxCard, PersonInboxCardBody,
-    PersonInboxNotice, PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxOrigin,
-    PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
 };
 pub use api::{
     GetRemoteJobPolicyRequest, JobCommand, JobMachineOffer, JobMachineRate, JobMachineTarget,
@@ -391,7 +395,7 @@ pub use api::{
     RestartKernelRequest, RestoreKernelTrashRequest, RevokeKernelAccessGrantRequest,
     StartFileTransferRequest, StatKernelFileRequest, TrashKernelFilesRequest, TrashedKernelFile,
     VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
-    KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
+    ALL_KERNELS, KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
 pub use api::{DevicePin, LockCommand, LockState};
 pub use api::{

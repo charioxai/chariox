@@ -585,6 +585,15 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::ListInboxCards(request) => boxed_handler(|| async move {
+                crate::runtime::person_inbox::listing::execute_list_inbox_cards(
+                    &self.runtime_state,
+                    request,
+                    &command.caller,
+                    self.local_daemon_id(),
+                    self.kernel_gateway.own_name(),
+                )
+            }),
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
             }
@@ -603,6 +612,13 @@ impl CommandRouter {
             }),
             LocalDaemonRequest::SetInboxMute(request) => boxed_handler(|| async move {
                 crate::runtime::person_inbox::execute_set_inbox_mute(
+                    &self.runtime_state,
+                    request,
+                    &command.caller,
+                )
+            }),
+            LocalDaemonRequest::SetAppNotificationRule(request) => boxed_handler(|| async move {
+                crate::runtime::person_inbox::execute_set_app_notification_rule(
                     &self.runtime_state,
                     request,
                     &command.caller,

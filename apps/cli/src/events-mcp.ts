@@ -8,12 +8,37 @@ import type { SendRequest } from "./kernel-files.js"
 import type { EventQuestion, EventsBatch, OutsideEvent } from "@chariox/kernel-client/kernel-types"
 import { respondToInteractionRequest } from "./ipc-requests.js"
 import { followSource, listSources, MAX_WAIT_SECONDS, unfollowSource } from "./events-command.js"
+import { runInbox, type InboxArguments, type InboxSend } from "./inbox-command.js"
+import type { InboxSection } from "./inbox-model.js"
 
 const TOOL = "chariox_next_choice"
 const NEXT_NOTIFICATION = "chariox_next_notification"
 const LIST_SOURCES = "chariox_notification_sources"
 const FOLLOW_SOURCE = "chariox_follow_notification_source"
 const UNFOLLOW_SOURCE = "chariox_unfollow_notification_source"
+// Row 1247: the person's Notification Center, the same as `chariox inbox`.
+const INBOX_LIST = "chariox_inbox_list"
+const INBOX_SHOW = "chariox_inbox_show"
+const INBOX_ACT = "chariox_inbox_act"
+const INBOX_CLEAR = "chariox_inbox_clear"
+const INBOX_TOOLS = [INBOX_LIST, INBOX_SHOW, INBOX_ACT, INBOX_CLEAR]
+const MACHINE = { type: "string", description: "One machine (as listed); every machine the person owns when absent" }
+
+/** The `runInbox` arguments of one inbox tool call, or what is wrong with them. */
+export function inboxArgumentsOf(tool: string, args: Json): InboxArguments | string {
+  const text = (name: string) => typeof args[name] === "string" && (args[name] as string).trim() !== "" ? args[name] as string : undefined
+  const machine = text("machine")
+  if (tool === INBOX_LIST) {
+    const section = text("section") as InboxSection | undefined
+    return { verb: "list", machine, filter: { ...text("origin") ? { origin: text("origin") } : {}, ...text("app_id") ? { app_id: text("app_id") } : {}, ...section ? { section } : {}, ...args.unread === true ? { unread: true as const } : {}, ...args.snoozed === true ? { snoozed: true as const } : {} } }
+  }
+  if (tool === INBOX_CLEAR) return text("group") ? { verb: "clear", group: text("group"), machine } : "group is the group exactly as chariox_inbox_list names it"
+  const cardId = text("card_id")
+  if (!cardId) return "card_id is a card_id from chariox_inbox_list"
+  if (tool === INBOX_SHOW) return { verb: "show", cardId, machine }
+  const action = text("action")
+  return action ? { verb: "act", cardId, choice: action, reply: text("reply"), machine } : "action is one of the card's actions as listed (Approve, read, dismiss, ...)"
+}
 const DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS
 const REPLY = "reply"
 const PAGE = 100
@@ -378,12 +403,47 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
         name: UNFOLLOW_SOURCE,
         description: "Stop following one notification source by source_id or display name, or all of them with \"all\".",
         inputSchema: { type: "object", properties: { source: { type: "string", description: "source_id, display name, or all" } }, required: ["source"] },
+      }, {
+        name: INBOX_LIST,
+        description: "The person's Notification Center on every machine they own, as they see it: what needs them first, then Apps, then For your information, newest first. Each card names its machine, group, origin, title, a preview and its actions.",
+        inputSchema: { type: "object", properties: {
+          origin: { type: "string", enum: ["room_agent", "assistant", "app", "chariox"] },
+          app_id: { type: "string" },
+          section: { type: "string", enum: ["needs_you", "apps", "information"] },
+          unread: { type: "boolean", description: "Only what waits for the person: needs-you cards and unread notices" },
+          snoozed: { type: "boolean", description: "Only the cards snoozed now, which the center hides until their time" },
+          machine: MACHINE,
+        } },
+      }, {
+        name: INBOX_SHOW,
+        description: "One Notification Center card in full, with the actions chariox_inbox_act takes.",
+        inputSchema: { type: "object", properties: { card_id: { type: "string" }, machine: MACHINE }, required: ["card_id"] },
+      }, {
+        name: INBOX_ACT,
+        description: "Run one of a card's own actions on the machine that holds it, as the person's button does: an answer such as Approve, or read, unread, dismiss. Every client shows the result.",
+        inputSchema: { type: "object", properties: { card_id: { type: "string" }, action: { type: "string" }, reply: { type: "string", description: "A typed answer, when the card takes one" }, machine: MACHINE }, required: ["card_id", "action"] },
+      }, {
+        name: INBOX_CLEAR,
+        description: "Clear one group of the Notification Center (its notices; what needs the person is never cleared), named as chariox_inbox_list shows it.",
+        inputSchema: { type: "object", properties: { group: { type: "string" }, machine: MACHINE }, required: ["group"] },
       }] } })
     }
     if (method === "tools/call") {
-      if (![TOOL, NEXT_NOTIFICATION, LIST_SOURCES, FOLLOW_SOURCE, UNFOLLOW_SOURCE].includes(body.name as string)) return fail(id, INVALID_PARAMS, `unknown tool ${String(body.name)}`)
+      if (![TOOL, NEXT_NOTIFICATION, LIST_SOURCES, FOLLOW_SOURCE, UNFOLLOW_SOURCE, ...INBOX_TOOLS].includes(body.name as string)) return fail(id, INVALID_PARAMS, `unknown tool ${String(body.name)}`)
       const args = body.arguments
       if (args !== undefined && (typeof args !== "object" || args === null || Array.isArray(args))) return fail(id, INVALID_PARAMS, "arguments is an object")
+      if (INBOX_TOOLS.includes(body.name as string)) {
+        const parsed = inboxArgumentsOf(body.name as string, (args ?? {}) as Json)
+        if (typeof parsed === "string") return write({ id, result: text({ error: "usage", message: parsed }, true) })
+        const inboxSend: InboxSend = (request, kernel) => kernel ? routes.sendTo(kernel, request) : send(request)
+        try {
+          // The Notification Center is not the event inbox: it never waits behind the event cursor's lock.
+          write({ id, result: text(await runInbox(parsed, inboxSend)) })
+        } catch (error) {
+          write({ id, result: text(error instanceof CommandFailure ? { error: error.code, message: error.message } : { error: "request_failed", message: error instanceof Error ? error.message : String(error) }, true) })
+        }
+        return
+      }
       if (body.name === LIST_SOURCES || body.name === FOLLOW_SOURCE || body.name === UNFOLLOW_SOURCE) {
         const source = (args as { source?: unknown } | undefined)?.source
         if (body.name !== LIST_SOURCES && (typeof source !== "string" || source === "")) return write({ id, result: text({ error: "invalid_source", message: "source is a source_id, a display name or all" }, true) })

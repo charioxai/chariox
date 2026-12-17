@@ -25,6 +25,7 @@ export class MailSyncEngine {
     db,
     tcp,
     events,
+    notifications = null,
     log,
     onChange,
     onMailReceived = null,
@@ -35,6 +36,7 @@ export class MailSyncEngine {
     this.db = db;
     this.tcp = tcp;
     this.events = events;
+    this.notifications = notifications;
     this.log = log;
     this.onChange = onChange ?? (() => {});
     this.onMailReceived = onMailReceived;
@@ -815,7 +817,35 @@ export class MailSyncEngine {
       if (typeof this.onMailReceived === 'function') {
         await this.onMailReceived(payload);
       }
-      if (!folder.notifyEnabled || !this.events) return;
+      if (!folder.notifyEnabled) return;
+      // 1b. Raise a Notification Center App card (default Center only; respects per-App rule).
+      // Keep notification formatting/raise errors isolated so existing events.publish and
+      // automation events.emit fanout still execute even for long or unusual subjects.
+      if (typeof this.notifications?.raise === 'function') {
+        try {
+          const sender = parsed.from?.name || fromAddr || 'New mail';
+          const subject = parsed.subject || '(no subject)';
+          const title = formatNotificationTitle(sender, subject);
+          await this.notifications.raise({
+            itemId: id,
+            title,
+            body: parsed.snippet || null,
+            itemData: {
+              accountId: account.id,
+              folder: folder.path,
+              messageId: id,
+              threadId,
+            },
+          });
+        } catch (notifyErr) {
+          this.log?.write?.(
+            'warn',
+            'mail notification raise failed',
+            JSON.stringify({ messageId: id, error: notifyErr?.message ?? String(notifyErr) }),
+          );
+        }
+      }
+      if (!this.events) return;
       // 2. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
       if (typeof this.events.publish === 'function') {
         await this.events.publish({
@@ -1374,4 +1404,28 @@ export class MailSyncEngine {
       }
     }
   }
+}
+
+const MAX_NOTIFICATION_TITLE_BYTES = 256;
+
+export function formatNotificationTitle(sender, subject) {
+  const clean = `${sender || 'New mail'}: ${subject || '(no subject)'}`
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = clean || 'New mail';
+  if (Buffer.byteLength(base, 'utf8') <= MAX_NOTIFICATION_TITLE_BYTES) {
+    return base;
+  }
+  const ellipsis = '…';
+  const budget = MAX_NOTIFICATION_TITLE_BYTES - Buffer.byteLength(ellipsis, 'utf8');
+  let out = '';
+  let used = 0;
+  for (const ch of base) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (used + len > budget) break;
+    out += ch;
+    used += len;
+  }
+  return `${out.trimEnd()}${ellipsis}`;
 }

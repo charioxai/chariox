@@ -72,6 +72,7 @@ impl KernelRuntimeState {
                 priority: PersonInboxPriority::High,
                 created_at_ms: now,
                 read: false,
+                seen_at_ms: None,
                 folded: 0,
             })?;
         } else {

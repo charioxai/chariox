@@ -116,6 +116,7 @@ pub(crate) fn plan(
             priority: PersonInboxPriority::High,
             created_at_ms: since,
             read: false,
+            seen_at_ms: None,
             folded: 0,
         });
     }

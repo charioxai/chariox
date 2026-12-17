@@ -70,9 +70,9 @@ mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use messages::StoredSmsRecord;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,
-    KERNEL_PRESENCE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX,
-    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX,
+    DEVICE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, RETENTION_MS,
+    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;

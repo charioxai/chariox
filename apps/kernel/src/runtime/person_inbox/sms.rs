@@ -38,6 +38,12 @@ impl KernelRuntimeState {
         sender_label: &str,
         preview: &str,
     ) -> Result<(), DaemonError> {
+        if self
+            .effective_app_notification_rule(owner_user_id, crate::local::BUILTIN_MESSAGES_APP_ID)
+            == crate::local::AppNotificationRule::Off
+        {
+            return Ok(());
+        }
         let config = self.config_snapshot().await;
         let action = PersonInboxNoticeAction::OpenMessages {
             kernel_id: config.daemon_id.clone(),
@@ -61,6 +67,7 @@ impl KernelRuntimeState {
                 priority: PersonInboxPriority::High,
                 created_at_ms: now,
                 read: false,
+                seen_at_ms: None,
                 folded: 0,
             })?;
         self.record_person_inbox_change();

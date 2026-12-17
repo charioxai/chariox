@@ -390,6 +390,17 @@ pub enum LocalDaemonResponse {
     PersonInbox {
         cards: Vec<PersonInboxCard>,
         mutes: Vec<PersonInboxOrigin>,
+        #[serde(default)]
+        app_rules: Vec<AppNotificationRuleEntry>,
+    },
+    /// Local 1041 (row 1247): this kernel's answer to `ListInboxCards`. `machine` is what the
+    /// owner calls this kernel; the entries keep the Inbox order (high priority, then newest).
+    InboxCards {
+        kernel_id: String,
+        machine: String,
+        entries: Vec<InboxCardEntry>,
+        /// The agents whose notices arrive read on this kernel, so an agent can unmute them.
+        mutes: Vec<PersonInboxOrigin>,
     },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
