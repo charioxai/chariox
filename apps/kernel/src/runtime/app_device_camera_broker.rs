@@ -22,6 +22,8 @@ struct CameraBrokerParams {
     #[serde(default)]
     command: Option<CameraCommand>,
     #[serde(default)]
+    preview_frame_only: bool,
+    #[serde(default)]
     wait_change_since: Option<u64>,
     #[serde(default)]
     timeout_ms: Option<u64>,
@@ -61,9 +63,25 @@ impl AppDeviceCameraBroker {
                 .await;
             return Ok(json!({ "changed": changed, "revision": revision }));
         }
+        if params.preview_frame_only {
+            let frame = host
+                .state
+                .device_services()
+                .preview_camera_frame_only()
+                .await
+                .map_err(|error| RemoteError {
+                    code: match &error {
+                        crate::error::DaemonError::MachineRequest { code, .. } => code.clone(),
+                        _ => "CAMERA_ERROR".into(),
+                    },
+                    message: error.to_string(),
+                    retryable: Some(false),
+                })?;
+            return Ok(json!({ "kind": "preview_frame", "frame": frame }));
+        }
         let command = params.command.ok_or_else(|| RemoteError {
             code: "INVALID_ARGUMENT".into(),
-            message: "Provide either command or waitChangeSince.".into(),
+            message: "Provide command, waitChangeSince, or previewFrameOnly.".into(),
             retryable: Some(false),
         })?;
         let result = host

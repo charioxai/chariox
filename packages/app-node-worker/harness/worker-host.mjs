@@ -1833,6 +1833,9 @@ const deviceCamera = Object.freeze({
   async call(command) {
     return brokerCall('device.camera', { command });
   },
+  async previewFrame() {
+    return brokerCall('device.camera', { previewFrameOnly: true });
+  },
   async waitChange(sinceRevision, timeoutMs = 25000) {
     return brokerCall('device.camera', {
       waitChangeSince: Number(sinceRevision) || 0,
@@ -1939,7 +1942,7 @@ const VIRTUAL_MODULES_1_2 = {
   },
   'chariox:app/device-camera@1.2.0': {
     prop: 'deviceCamera',
-    exports: ['call', 'waitChange'],
+    exports: ['call', 'previewFrame', 'waitChange'],
   },
 };
 

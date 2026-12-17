@@ -22,6 +22,7 @@ mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
 pub(crate) mod camera;
+mod camera_colour;
 mod camera_linux;
 mod camera_mock;
 #[cfg(test)]
@@ -284,6 +285,19 @@ impl DeviceServices {
         actor: &str,
     ) -> Result<crate::local::CameraResult, DaemonError> {
         let result = self.camera.run(command, actor, &self.panels).await;
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn(
+                "Device camera request refused",
+                serde_json::json!({"code": code}),
+            );
+        }
+        result
+    }
+
+    pub(crate) async fn preview_camera_frame_only(
+        &self,
+    ) -> Result<crate::local::CameraPreviewFrame, DaemonError> {
+        let result = self.camera.preview_frame_only().await;
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn(
                 "Device camera request refused",
