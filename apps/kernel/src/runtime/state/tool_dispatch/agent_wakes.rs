@@ -63,10 +63,20 @@ pub(in crate::runtime::state) fn new_wake(
 
 impl KernelRuntimeState {
     /// The agent's armed watch of exactly this command, label, match text and directory, if any.
+    #[cfg(test)]
     pub(in crate::runtime::state) fn process_already_watched(
         &self,
         task: &AgentTaskExecution,
         args: &serde_json::Value,
+    ) -> Result<Option<AgentWake>, DaemonError> {
+        self.process_already_watched_with_vault(task, args, None)
+    }
+
+    fn process_already_watched_with_vault(
+        &self,
+        task: &AgentTaskExecution,
+        args: &serde_json::Value,
+        vault_spec: Option<&super::super::vault_command::VaultCommandSpec>,
     ) -> Result<Option<AgentWake>, DaemonError> {
         let Ok(argv) = serde_json::from_value::<Vec<String>>(args["argv"].clone()) else {
             return Ok(None);
@@ -81,6 +91,7 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        let vault = vault_spec.map(|spec| spec.to_wake_detail());
         let store = &self.owned.durable_state_store;
         // Only a watch this task can wait on: its own, or one whose task has ended. An earlier
         // task that still waits keeps its watch (a later wait takes it over at its yield), so
@@ -107,6 +118,7 @@ impl KernelRuntimeState {
                     && super::super::agent_process_watch::ProcessConfinement::from_wake_detail(
                         &w.detail,
                     ) == confinement
+                    && w.detail.get("vault") == vault.as_ref()
             }))
     }
 
@@ -206,6 +218,14 @@ impl KernelRuntimeState {
                             "pass argv to start a command, or pid to hand over one you started, not both",
                         ));
                     }
+                    if args.get("origin").is_some_and(|v| !v.is_null())
+                        || args.get("env").is_some_and(|v| !v.is_null())
+                        || args.get("stdin").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(ledger::error(
+                            "Vault credentials (origin, env, stdin) require argv, not pid",
+                        ));
+                    }
                     let pid = pid
                         .as_u64()
                         .and_then(|pid| u32::try_from(pid).ok())
@@ -228,13 +248,29 @@ impl KernelRuntimeState {
                     }
                     return self.adopt_handed_over_process(task, run, pid, label(args)?);
                 }
-                // Row 470: a second watcher of the same command and label is the first one; its
-                // registration is the one to wait on, and a wait takes it over from its task.
-                if let Some(first) = self.process_already_watched(task, args)? {
+                let vault_spec =
+                    match super::super::vault_command::parse_optional_vault_command_spec(args)? {
+                        Some(spec) => Some(self.resolve_vault_command_spec(None, spec).await?),
+                        None => None,
+                    };
+                // Row 470: a second watcher of the same command, label and Vault handles is the
+                // first one; its registration is the one to wait on, and a wait takes it over from
+                // its task.
+                if let Some(first) =
+                    self.process_already_watched_with_vault(task, args, vault_spec.as_ref())?
+                {
                     return Ok(
                         serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true,"confinement":ProcessConfinement::from_wake_detail(&first.detail).as_str()}),
                     );
                 }
+                let make_detail = |cwd: Option<&str>, confinement: ProcessConfinement| {
+                    let mut detail =
+                        serde_json::json!({"cwd": cwd, "confinement": confinement.as_str()});
+                    if let Some(spec) = &vault_spec {
+                        detail["vault"] = spec.to_wake_detail();
+                    }
+                    detail
+                };
                 let agent = self.owned.agent_store.get_agent(&task.agent_id)?;
                 if agent.remote_execution().is_some() {
                     if confinement == ProcessConfinement::Unconfined {
@@ -262,10 +298,15 @@ impl KernelRuntimeState {
                     {
                         return Err(ledger::error("match_text of 1-200 bytes required"));
                     }
+                    if let Some(spec) = &vault_spec {
+                        for (id, target) in spec.uses() {
+                            self.preflight_workspace_vault_use(&task.agent_id, id, &target)?;
+                        }
+                    }
                     let mut wake = new_wake(task, "process", label(args)?, now);
                     wake.command = argv;
                     wake.match_text = pattern;
-                    wake.detail = serde_json::json!({"cwd": args["cwd"].as_str(), "confinement": ProcessConfinement::Confined.as_str()});
+                    wake.detail = make_detail(args["cwd"].as_str(), ProcessConfinement::Confined);
                     let wake = self
                         .start_home_leased_process(
                             wake,
@@ -325,7 +366,7 @@ impl KernelRuntimeState {
                 let mut wake = new_wake(task, "process", label(args)?, now);
                 wake.command = argv.clone();
                 wake.match_text = match_text;
-                wake.detail = serde_json::json!({"cwd": args["cwd"].as_str(), "confinement": confinement.as_str()});
+                wake.detail = make_detail(args["cwd"].as_str(), confinement);
                 self.approve_agent_process(&run, &wake, &cwd, &task.prompt_id)
                     .await?;
                 let run = self.watched_process_run(run.id())?;
@@ -338,8 +379,33 @@ impl KernelRuntimeState {
                     )?;
                 }
                 self.authorize_current_external_command()?;
+                let (run, vault) = match &vault_spec {
+                    Some(spec) => {
+                        let context = self.vault_agent_context_for_run(&run)?;
+                        let injection = self
+                            .read_vault_command_injection(&context, spec, "events_process")
+                            .await?;
+                        let run = self.watched_process_run(run.id())?;
+                        self.authorize_current_external_command()?;
+                        (run, injection)
+                    }
+                    None => (
+                        run,
+                        super::super::vault_command::VaultCommandInjection::default(),
+                    ),
+                };
                 let wake = self
-                    .start_agent_process(wake, argv, cwd, &task.task_id, &task.prompt_id, &run)
+                    .start_agent_process_with_vault(
+                        wake,
+                        &run,
+                        super::super::agent_process_watch::WatchedProcessStart {
+                            argv,
+                            cwd,
+                            task: &task.task_id,
+                            prompt: &task.prompt_id,
+                            vault,
+                        },
+                    )
                     .await?;
                 self.refresh_wake_projection(&task.room_id);
                 serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"confinement":confinement.as_str()})

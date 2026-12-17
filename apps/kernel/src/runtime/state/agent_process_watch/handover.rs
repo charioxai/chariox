@@ -22,6 +22,11 @@ pub(super) struct Origin {
     /// Whether the watched process runs confined (Bubblewrap/Seatbelt) or unconfined.
     #[serde(default)]
     pub confinement: ProcessConfinement,
+    /// Set across hot reload for processes that received Vault credentials: the
+    /// raw masks never cross exec/disk, so post-reload output is withheld while
+    /// exit supervision continues.
+    #[serde(default)]
+    pub vault_output_withheld: bool,
 }
 
 /// One watched process handed to the next kernel program.
@@ -98,12 +103,16 @@ impl WatchedProcesses {
                 }
                 let output = child.handed_over.take()?;
                 let pipes = std::mem::take(&mut child.pipes);
+                let mut origin = child.origin.clone();
+                if child.vault_masked {
+                    origin.vault_output_withheld = true;
+                }
                 let handover = WatchedHandover {
                     wake: child.wake.clone(),
                     pid: child.child.id(),
                     birth: child.birth,
                     fds: pipes.iter().map(AsRawFd::as_raw_fd).collect(),
-                    origin: child.origin.clone(),
+                    origin,
                     cgroup: child
                         .resources
                         .as_ref()
@@ -221,9 +230,16 @@ impl KernelRuntimeState {
             let _ = sender.send(Signal::Matched(line));
         }
         let output = Arc::new(Output::restored(output));
-        let readers =
-            self.drain_streams(streams, &origin, wake.match_text.clone(), &output, &sender);
+        let readers = self.drain_streams(
+            streams,
+            &origin,
+            wake.match_text.clone(),
+            &output,
+            &sender,
+            Arc::from([]),
+        );
         let mut child = OwnedChild::adopted(pid, birth, &wake.id, origin.clone(), kept);
+        child.vault_masked = origin.vault_output_withheld;
         child.resources = match crate::runtime::process_resources::PreparedDomain::adopted(
             &origin.unit,
             cgroup.as_deref(),

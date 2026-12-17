@@ -17,14 +17,7 @@ pub(super) fn masked(
         true => &raw[..before_cut_value(raw, masks)],
         false => raw,
     };
-    let mut bytes = Zeroizing::new(raw.to_vec());
-    for (id, value) in masks {
-        for value in [value.as_str(), value.trim()] {
-            if !value.is_empty() {
-                bytes = replaced(&bytes, value.as_bytes(), format!("[vault:{id}]").as_bytes());
-            }
-        }
-    }
+    let bytes = mask_bytes(raw, masks);
     let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
     let text = text
         .split('\n')
@@ -39,6 +32,46 @@ pub(super) fn masked(
         Some((start, _)) => (text[start..].to_string(), true),
         None => (text, false),
     }
+}
+
+/// Replaces every occurrence of each injected secret (raw and trimmed) with
+/// `[vault:<credential_id>]`, in the order given (callers sort longest-first).
+pub(in crate::runtime::state) fn mask_bytes(
+    raw: &[u8],
+    masks: &[(String, Zeroizing<String>)],
+) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(raw.to_vec());
+    for (id, value) in masks {
+        for value in [value.as_str(), value.trim()] {
+            if !value.is_empty() {
+                bytes = replaced(&bytes, value.as_bytes(), format!("[vault:{id}]").as_bytes());
+            }
+        }
+    }
+    bytes
+}
+
+/// Expands masks for line-by-line streams so multi-line secrets (such as PEM
+/// keys) are also masked on each individual line, sorted longest-first.
+pub(in crate::runtime::state) fn line_masks(
+    masks: &[(String, Zeroizing<String>)],
+) -> Vec<(String, Zeroizing<String>)> {
+    let mut expanded = Vec::with_capacity(masks.len());
+    for (id, value) in masks {
+        if !value.is_empty() {
+            expanded.push((id.clone(), value.clone()));
+        }
+        if value.contains('\n') {
+            for line in value.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    expanded.push((id.clone(), Zeroizing::new(trimmed.to_owned())));
+                }
+            }
+        }
+    }
+    expanded.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    expanded
 }
 
 /// `bytes` with every occurrence of `value` replaced, left to right.
