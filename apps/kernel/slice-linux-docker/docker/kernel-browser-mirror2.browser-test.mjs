@@ -1832,11 +1832,18 @@ test("MP-10: a canvas region is its own pixels: an overlay above it is not baked
   assert.deepEqual([tiles.get(scaled.id).width, tiles.get(scaled.id).height, b.red === b.width * b.height], [200, 100, true]);
 }));
 
+// Landing 18: a headed browser sends a reset's page copy first and captures its screenshot crops on the following credit.
+const cropPacket = async ({ next, host }) => {
+  const reset = await next();
+  if (!host.chromium.display) return reset;
+  assert.equal(reset.tiles.length, 0, "MP-10: headed, the reset packet carries the page copy before its crops");
+  return { ...reset, tiles: (await next(1000)).tiles };
+};
 test("MP-10: a tainted canvas falls back to a screenshot crop; under a filter (doubly applied) the page stays DOM and the region gets a video lease", () => mirrored(
   '<div id="wrap"><canvas id="c" width="120" height="60"></canvas></div><script>const i=new Image();i.onload=()=>{document.getElementById("c").getContext("2d").drawImage(i,0,0);window.drawn=true};i.src="http://localhost:PORT/tile.svg"</script>', async ctx => {
     const { next, evaluate } = ctx;
     for (let i = 0; i < 100 && await evaluate("window.drawn === true") !== true; i++) await new Promise(resolve => setTimeout(resolve, 20));
-    const plain = await next();
+    const plain = await cropPacket(ctx);
     assert.equal(plain.fallback, undefined); assert.equal(plain.tiles.length, 1, "MP-10: the tainted canvas still shows (screenshot crop)");
     await evaluate("document.getElementById('wrap').style.filter='grayscale(1)';true");
     await settle(1100);
@@ -2256,7 +2263,7 @@ test("MP-10: review #941@36a395b05-5 a screenshot-crop region under a size-prese
   '<div id="wrap"><canvas id="c" width="120" height="60"></canvas></div><script>const i=new Image();i.onload=()=>{document.getElementById("c").getContext("2d").drawImage(i,0,0);window.drawn=true};i.src="http://localhost:PORT/tile.svg"</script>', async ctx => {
     const { next, evaluate } = ctx;
     for (let i = 0; i < 100 && await evaluate("window.drawn === true") !== true; i++) await new Promise(resolve => setTimeout(resolve, 20));
-    const plain = await next();
+    const plain = await cropPacket(ctx);
     assert.equal(plain.fallback, undefined); assert.equal(plain.tiles.length, 1, "MP-10: the tainted canvas shows as a screenshot crop");
     for (const [element, style] of [["c", "transform:rotate(180deg)"], ["wrap", "transform:scaleX(-1)"], ["c", "rotate:180deg"], ["wrap", "opacity:0.5"], ["c", "transform:rotate(90deg)"]]) {
       await evaluate(`${element}.style.cssText=${JSON.stringify(style)};true`);
@@ -2384,7 +2391,7 @@ test("MP-10: review #941@f6fb77245-4 a screenshot-crop region inside a same-orig
   `<iframe id="f" width="200" height="100" srcdoc='<canvas id="c" width="120" height="60"></canvas><script>const i=new Image();i.onload=()=>{c.getContext("2d").drawImage(i,0,0);parent.drawn=true};i.src="http://localhost:PORT/tile.svg"</script>'></iframe>`, async ctx => {
     const { next, evaluate } = ctx;
     for (let i = 0; i < 100 && await evaluate("window.drawn === true") !== true; i++) await new Promise(resolve => setTimeout(resolve, 20));
-    const plain = await next();
+    const plain = await cropPacket(ctx);
     assert.equal(plain.fallback, undefined); assert.equal(plain.tiles.length, 1, "MP-10: the tainted canvas in the frame shows as a crop");
     for (const style of ["opacity:0.5", "transform:rotate(180deg)", "filter:grayscale(1);transform:rotate(180deg)"]) {
       await evaluate(`f.style.cssText=${JSON.stringify(style)};true`);
