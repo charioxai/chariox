@@ -26,7 +26,7 @@ async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
   for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
-  if (target === 'linux-x64') {
+  if (target.startsWith('linux-')) {
     for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'])
       await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
   }
@@ -370,7 +370,7 @@ test('release-bundle workflow isolates package installs and esbuild from release
   assert.match(workflow, /bundle-linux-arm64/);
 });
 
-test('a Linux arm64 bundle is assembled, signed and verified without desktop display codecs, and install.sh --check accepts it', async context => {
+test('a Linux arm64 bundle is assembled, signed and verified with its display codecs (row 1348), and install.sh --check accepts it', async context => {
   const { options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'linux-arm64' });
   await put(join(options.executables, 'bin/chariox-setup'), '#!/bin/sh\necho setup-arm64\n', 0o755);
   await assemble(options);
@@ -381,7 +381,7 @@ test('a Linux arm64 bundle is assembled, signed and verified without desktop dis
   assert.equal(manifest.platform, 'linux-arm64');
   assert.ok(manifest.files.some(entry => entry.path === 'install.sh'));
   assert.ok(manifest.files.some(entry => entry.path === 'bin/chariox-setup'));
-  assert.equal(manifest.files.some(entry => entry.path.startsWith('lib/chariox/display-codecs/')), false);
+  for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt']) assert.ok(manifest.files.some(entry => entry.path === `lib/chariox/display-codecs/${name}`), name);
   const check = spawnSync(join(options.output, 'install.sh'), ['--check', '--release-key', releasePublic], { encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
   assert.match(check.stdout, /signed by the release key/);

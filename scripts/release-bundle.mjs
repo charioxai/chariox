@@ -65,7 +65,7 @@ export const PLATFORMS = {
   'linux-arm64': {
     bin: ['chariox', ...rustBinaries],
     libexec: [],
-    lib: [],
+    lib: linuxDisplayCodecs,
     linuxInstaller: true,
   },
   'darwin-arm64': {

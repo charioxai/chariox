@@ -325,7 +325,10 @@ check_rpath_and_needed() {
   done <<< "$actual"
 }
 
-check_rpath_and_needed "$libdrm_soname" "libc.so.6" "libm.so.6"
+libdrm_needed=("libc.so.6" "libm.so.6")
+# Ubuntu arm64 builds with the stack protector reading __stack_chk_guard from the loader, so libdrm needs it there.
+if [[ $(uname -m) == aarch64 ]]; then libdrm_needed+=("ld-linux-aarch64.so.1"); fi
+check_rpath_and_needed "$libdrm_soname" "${libdrm_needed[@]}"
 check_rpath_and_needed "$libva_soname" "libc.so.6" "libdl.so.2"
 check_rpath_and_needed "$libva_drm_soname" "$libva_soname" "$libdrm_soname" "libc.so.6" "libdl.so.2"
 check_rpath_and_needed "$avutil_soname" "$libva_soname" "$libva_drm_soname" "$libdrm_soname" "libc.so.6" "libm.so.6" "libpthread.so.0" "libdl.so.2"
