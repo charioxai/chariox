@@ -121,3 +121,22 @@ test("an explicitly selected port finds the running kernel that serves it", () =
   process.env.CHARIOX_KERNEL_PORT = "55141"
   assert.equal(kernelUnixClient().socketPath, `ws+unix://${defaultKernelUnixSocketPath("kernel-md", kernelHome)}`)
 }))
+
+test("row 1340: explicit CHARIOX_HOME discovers its retained identity after a port change without shadowing explicit port mismatches", () => withBareHome(home => {
+  const kernelHome = join(home, "custom-home")
+  mkdirSync(join(kernelHome, "kernels"), { recursive: true })
+  writeFileSync(
+    join(kernelHome, "kernels/registry.json"),
+    JSON.stringify({ kernels: { "127.0.0.1:45119": { kernel_id: "kernel-moved" } } }),
+  )
+  process.env.CHARIOX_HOME = kernelHome
+  assert.equal(
+    kernelUnixClient().socketPath,
+    `ws+unix://${defaultKernelUnixSocketPath("kernel-moved", kernelHome)}`,
+  )
+  process.env.CHARIOX_KERNEL_PORT = "45120"
+  assert.throws(
+    () => kernelUnixClient(),
+    (error: unknown) => error instanceof CommandFailure && error.code === "kernel_unreachable" && error.message.includes("45120"),
+  )
+}))
