@@ -197,6 +197,7 @@ impl KernelRuntimeState {
                 VaultUseBinding {
                     target,
                     value_kind: Default::default(),
+                    extra_targets: Vec::new(),
                 },
             )?,
         };

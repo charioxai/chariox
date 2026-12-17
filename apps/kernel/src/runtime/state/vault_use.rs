@@ -62,6 +62,7 @@ pub(super) fn vault_use_destination(target: &VaultUseTarget) -> String {
         | VaultUseTarget::CommandStdin { origin }
         | VaultUseTarget::Totp { origin }
         | VaultUseTarget::WebAuthn { origin, .. } => origin.clone(),
+        VaultUseTarget::HttpHeader { origin, name, .. } => format!("{name} header for {origin}"),
         VaultUseTarget::CommandEnvironment { name, origin } => {
             format!("{name} for {origin}")
         }
@@ -123,8 +124,15 @@ impl KernelRuntimeState {
         token: &str,
     ) -> Result<VaultAgentContext, DaemonError> {
         let run = self.vault_run_for_token(token)?;
-        let home = self.remote_credential_context_for_provider_run(&run).await;
-        self.vault_run_context(&run, home)
+        self.vault_leased_context_for_run(&run).await
+    }
+
+    pub(super) async fn vault_leased_context_for_run(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<VaultAgentContext, DaemonError> {
+        let home = self.remote_credential_context_for_provider_run(run).await;
+        self.vault_run_context(run, home)
     }
 
     fn vault_run_for_token(

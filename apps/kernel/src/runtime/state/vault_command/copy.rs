@@ -32,7 +32,7 @@ pub(crate) fn copy_for_use_spec() -> RuntimeToolSpec {
         description: "Copy a Vault entry's value into a NEW entry for one other declared use, inside the Vault: the model sees only the new credential_id, never the value. use_binding declares the one destination of the copy: a site origin (an HTTPS API; the entry then sends `Authorization: Bearer <value>` to exactly that origin, for chariox.http_request_with_credential and App accounts), a command environment name and origin, a command stdin origin, or an absolute workspace file path. Payment cards, TOTP seeds and backup codes cannot be copied. Retrying with the same request_id returns the same credential.".into(),
         input_schema: serde_json::json!({"type":"object","required":["request_id","from","use_binding"],"properties":{
             "request_id":{"type":"string","minLength":1,"maxLength":128},
-            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-yahoo). An entry with that name is never replaced: your own earlier copy of the same source answers created:false; to put another value under that name, remove your copy first with chariox.vault.remove_capture; any other entry is refused"},
+            "name":{"type":"string","maxLength":128,"description":"Optional fixed App entry name (never replaced; own prior copy returns created:false, remove via chariox.vault.remove_capture)"},
             "from":{"type":"string","minLength":1,"maxLength":128,"description":"credential_id or unique description of the entry to copy"},
             "use_binding": copy_binding_schema(),
             "label":{"type":"string","maxLength":200}},
@@ -108,7 +108,7 @@ impl KernelRuntimeState {
         check_binding: BindingCheck<'_>,
         mut args: CopyArgs,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        args.use_binding.target.validate()?;
+        args.use_binding.validate()?;
         if let VaultUseTarget::Site { origin } = &args.use_binding.target {
             if !origin.starts_with("https://") {
                 return Err(error("a site copy needs an https origin"));
@@ -166,6 +166,18 @@ impl KernelRuntimeState {
         let now = crate::session::unix_epoch_ms();
         let (allowed_host, allowed_use, injection) = match &args.use_binding.target {
             VaultUseTarget::Site { origin } => site_bearer_use(origin)?,
+            VaultUseTarget::HttpHeader {
+                origin,
+                name,
+                value,
+            } => (
+                host_of(origin)?,
+                UserCredentialUse::Http,
+                UserCredentialInjectionConfig::Header {
+                    name: name.clone(),
+                    value: value.clone(),
+                },
+            ),
             VaultUseTarget::File { .. } => (
                 source.allowed_hosts.first().cloned().unwrap_or_default(),
                 UserCredentialUse::File,
@@ -179,6 +191,13 @@ impl KernelRuntimeState {
             ),
             _ => return Err(error("this copy destination is not supported")),
         };
+        let mut allowed_hosts = vec![allowed_host];
+        let mut allowed_uses = vec![allowed_use];
+        append_extra_target_permissions(
+            &mut allowed_hosts,
+            &mut allowed_uses,
+            &args.use_binding.extra_targets,
+        )?;
         let credential = UserCredentialConfig {
             id: handle.clone(),
             description: args.label.clone().or_else(|| {
@@ -191,8 +210,8 @@ impl KernelRuntimeState {
             source: UserCredentialSourceConfig::Vault {
                 key: handle.clone(),
             },
-            allowed_hosts: vec![allowed_host],
-            allowed_uses: vec![allowed_use],
+            allowed_hosts,
+            allowed_uses,
             injection,
             metadata: Some(UserCredentialMetadataConfig {
                 payment_card: None,
@@ -243,6 +262,7 @@ pub(in crate::runtime::state) fn site_bearer_use(
 fn destination_word(target: &VaultUseTarget) -> String {
     match target {
         VaultUseTarget::Site { origin }
+        | VaultUseTarget::HttpHeader { origin, .. }
         | VaultUseTarget::CommandStdin { origin }
         | VaultUseTarget::CommandEnvironment { origin, .. } => origin.clone(),
         VaultUseTarget::File { path } => path.clone(),
@@ -263,8 +283,20 @@ fn validate_copy_binding(
     run: &crate::provider::RuntimeProviderRun,
     binding: &crate::config::VaultUseBinding,
 ) -> Result<(), DaemonError> {
+    binding.validate()?;
     match &binding.target {
-        VaultUseTarget::Site { .. } => Ok(()),
+        VaultUseTarget::Site { .. } | VaultUseTarget::HttpHeader { .. } => {
+            for extra in &binding.extra_targets {
+                if let VaultUseTarget::File { path } = extra {
+                    if files::new_workspace_file(run, path)?.to_str() != Some(path.as_str()) {
+                        return Err(error(
+                            "copy file target must be a canonical absolute path inside your workspace",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => validate_capture_binding(run, binding),
     }
 }

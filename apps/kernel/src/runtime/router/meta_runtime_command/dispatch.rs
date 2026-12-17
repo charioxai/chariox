@@ -55,6 +55,7 @@ impl CommandRouter {
         let tokens = match crate::runtime::state::service_parity_tools::service_command_tokens(
             &args.command,
         )
+        .or_else(|| crate::runtime::state::vault_command::vault_uses_command_tokens(&args.command))
         .map(Ok)
         .unwrap_or_else(|| {
             crate::runtime::metaagent_command_registry::tokenize_command(&args.command)
@@ -128,6 +129,27 @@ impl CommandRouter {
                 &args.command,
                 "denied",
                 result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
+        if let Some(vault_uses) =
+            crate::runtime::state::vault_command::vault_uses_command(&args.command)
+        {
+            let result = match vault_uses {
+                Ok(arguments) => self
+                    .runtime_state
+                    .vault_uses_for_provider_run(&provider_run, arguments)
+                    .await
+                    .unwrap_or_else(|error| meta_command_failure_result(&args.command, error)),
+                Err(error) => meta_command_failure_result(&args.command, error),
+            };
+            self.audit_service_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                &result,
             )
             .await;
             return Ok(result);
@@ -385,6 +407,7 @@ impl CommandRouter {
         let tokens = match crate::runtime::state::service_parity_tools::service_command_tokens(
             &args.command,
         )
+        .or_else(|| crate::runtime::state::vault_command::vault_uses_command_tokens(&args.command))
         .map(Ok)
         .unwrap_or_else(|| {
             crate::runtime::metaagent_command_registry::tokenize_command(&args.command)
@@ -460,6 +483,35 @@ impl CommandRouter {
                 result.payload.clone(),
             )
             .await;
+            return Ok(result);
+        }
+        if let Some(vault_uses) =
+            crate::runtime::state::vault_command::vault_uses_command(&args.command)
+        {
+            let result = match vault_uses {
+                Ok(arguments) => {
+                    let home = crate::transport::relay_peer::RemoteExtensionInvocationContext {
+                        home_kernel_id: context.home_kernel_id.clone(),
+                        home_session_id: context.home_session_id.clone(),
+                        home_agent_id: context.home_agent_id.clone(),
+                        leased_agent_id: context.leased_agent_id.clone(),
+                        worker_provider_run_id: context.worker_provider_run_id.clone(),
+                        worker_kernel_id: Some(context.worker_kernel_id.clone()),
+                        worker_machine_id: Some(context.worker_machine_id.clone()),
+                    };
+                    self.runtime_state
+                        .dispatch_forwarded_home_vault_tool_call(
+                            home,
+                            crate::runtime::state::vault_command::VAULT_USES.to_string(),
+                            arguments,
+                        )
+                        .await
+                        .unwrap_or_else(|error| meta_command_failure_result(&args.command, error))
+                }
+                Err(error) => meta_command_failure_result(&args.command, error),
+            };
+            self.audit_service_command(None, &session, &metaagent, &args.command, &result)
+                .await;
             return Ok(result);
         }
         if let Some(service) =

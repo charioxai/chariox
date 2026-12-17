@@ -881,4 +881,5 @@ pub use workspace::*;
 /// 2.1/3.0/4.0 `preview_import`, `import_vcard`, `undo_import`, `export_vcard`).
 /// Local 1041 (row 871): Room Browser tab ownership (`owner_room_id` on tabs, `owner_scope` on `StateWait`,
 /// expanded `Room`-scoped browser commands) and `DisplaySubscribe.focused` + `DisplayFocus` for CPU-bound fallback.
+/// Local 1041 (row 1064, peer 464): `VaultUseBinding.extra_targets`, `VaultUseTarget::HttpHeader`, and `OwnerVaultRequest::{AddUse, RemoveUse}`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

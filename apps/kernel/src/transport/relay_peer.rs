@@ -278,6 +278,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 464 (local 1041, row 509): carries `KernelAccessStatus.kernels` in the local response union.
 /// Peer 464 (row 1223): the peer source list carries the `person_cards` source kind.
 /// Peer 464 (row 845): cross-machine room workflow start via relay peer request.
+/// Peer 464 (local 1041, row 1064): `VaultUseBinding.extra_targets` and `VaultUseTarget::HttpHeader` carried on home Vault requests.
 pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.

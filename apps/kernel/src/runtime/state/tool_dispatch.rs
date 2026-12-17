@@ -781,6 +781,26 @@ impl KernelRuntimeState {
             }
             if is_meta_tool {
                 let (provider_run, _, _) = self.metaagent_context_for_auth_token(auth_token)?;
+                if canonical_tool_name == crate::transport::runtime_tools::META_RUN_COMMAND_TOOL
+                    && self
+                        .remote_credential_context_for_provider_run(&provider_run)
+                        .await
+                        .is_some()
+                {
+                    if let Some(command) =
+                        arguments.get("command").and_then(serde_json::Value::as_str)
+                    {
+                        if let Some(Ok(vault_args)) =
+                            super::vault_command::vault_uses_command(command)
+                        {
+                            // Validate leased-worker workspace paths locally before forwarding to home.
+                            super::vault_command::validate_vault_uses_for_run(
+                                &provider_run,
+                                &vault_args,
+                            )?;
+                        }
+                    }
+                }
                 if let Some(result) = self
                     .try_dispatch_remote_meta_runtime_tool_call(
                         &provider_run,

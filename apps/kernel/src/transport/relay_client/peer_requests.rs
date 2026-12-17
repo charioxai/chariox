@@ -3471,6 +3471,7 @@ mod tests {
                             name: "TOKEN".into(),
                             origin: "https://example.com".into(),
                         },
+                        extra_targets: Vec::new(),
                         value_kind: crate::config::VaultValueKind::Secret,
                     },
                     env_uses: Vec::new(),

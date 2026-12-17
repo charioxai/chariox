@@ -44,6 +44,7 @@ async fn origin() -> Origin {
 fn site(origin: &str) -> VaultUseBinding {
     VaultUseBinding {
         target: VaultUseTarget::site(origin).unwrap(),
+        extra_targets: Vec::new(),
         value_kind: VaultValueKind::Secret,
     }
 }
@@ -236,6 +237,7 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
         "Payment card",
         crate::config::VaultUseBinding {
             target: VaultUseTarget::AnySite,
+            extra_targets: Vec::new(),
             value_kind: VaultValueKind::PaymentCard,
         },
         &json!({"number":"5555555555554444","expiry_month":11,"expiry_year":2098,"security_code":"9081","name":"Grace Hopper"}).to_string(),
@@ -255,6 +257,7 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
         "Payment card",
         VaultUseBinding {
             target: VaultUseTarget::AnySite,
+            extra_targets: Vec::new(),
             value_kind: VaultValueKind::PaymentCard,
         },
     )
@@ -272,6 +275,7 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
             target: VaultUseTarget::File {
                 path: "/work/x".into(),
             },
+            extra_targets: Vec::new(),
             value_kind: VaultValueKind::Secret,
         },
     )
@@ -306,6 +310,7 @@ async fn command_secret_bound_to_github_refuses_api_github_naming_both_and_allow
                 origin: "https://github.com".into(),
             },
             value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
         },
         secret,
     )

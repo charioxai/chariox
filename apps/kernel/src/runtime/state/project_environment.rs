@@ -458,7 +458,7 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The use the entry was made for, when that is a command's environment variable of this name.
+    /// The use the entry was made for, when any declared use is a command's environment variable of this name.
     fn environment_use_target(
         service: &crate::secret::RuntimeSecretService,
         credential_id: &str,
@@ -469,14 +469,18 @@ impl KernelRuntimeState {
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.use_binding.as_ref());
-        match binding.map(|binding| &binding.target) {
-            Some(target @ crate::config::VaultUseTarget::CommandEnvironment { name: bound, .. })
-                if bound == name =>
-            {
-                Ok(target.clone())
-            }
-            _ => Err(environment_error(format!(
-                "this Vault entry is not made for the environment variable {name}; capture it for {name}"
+        match binding.and_then(|binding| {
+            binding.all_targets().find(|target| {
+                matches!(
+                    target,
+                    crate::config::VaultUseTarget::CommandEnvironment { name: bound, .. }
+                        if bound == name
+                )
+            })
+        }) {
+            Some(target) => Ok(target.clone()),
+            None => Err(environment_error(format!(
+                "this Vault entry is not made for the environment variable {name}; add that use with `vault uses add` via chariox.room.run_command or capture it for {name}"
             ))),
         }
     }

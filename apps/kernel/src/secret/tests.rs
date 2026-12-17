@@ -1538,6 +1538,7 @@ fn wrong_origin_and_host_refusals_name_bound_and_requested_without_leaking_secre
             use_binding: Some(VaultUseBinding {
                 target: VaultUseTarget::site("https://github.com").unwrap(),
                 value_kind: VaultValueKind::Secret,
+                extra_targets: Vec::new(),
             }),
             created_by_kind: Some("owner_api_key".to_string()),
             ..Default::default()

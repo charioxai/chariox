@@ -45,6 +45,7 @@ fn entry() -> UserCredentialConfig {
         "Password",
         VaultUseBinding {
             target: VaultUseTarget::site("https://example.org").unwrap(),
+            extra_targets: Vec::new(),
             value_kind: Default::default(),
         },
     )
@@ -322,6 +323,7 @@ fn owner_factor_command_and_file_entries_use_the_real_injection_channels() {
             kind,
             VaultUseBinding {
                 target: target.clone(),
+                extra_targets: Vec::new(),
                 value_kind: Default::default(),
             },
         )
@@ -385,5 +387,185 @@ fn owner_factor_command_and_file_entries_use_the_real_injection_channels() {
             }
         )
         .is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn row_1064_one_secret_several_uses_enforces_channels_and_rotates_in_one_place() {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-owner-vault-multi-use-{:016x}",
+        rand::random::<u64>()
+    ));
+    let registry = CharioxCredentialRegistry::new(root.join("credentials"));
+    let store = Arc::new(Store::default());
+    let service = RuntimeSecretService::with_vault_store(Vec::new(), "owner-multi", store.clone());
+
+    let console_site = VaultUseTarget::Site {
+        origin: "https://console.twilio.test".into(),
+    };
+    let env_target = VaultUseTarget::CommandEnvironment {
+        name: "TWILIO_AUTH_TOKEN".into(),
+        origin: "https://api.twilio.test".into(),
+    };
+    let http_target = VaultUseTarget::HttpHeader {
+        origin: "https://api.twilio.test".into(),
+        name: "Authorization".into(),
+        value: "Bearer ${secret}".into(),
+    };
+
+    // Create one entry with a browser site primary use, then add env + HTTP header uses in place.
+    let initial = owner_credential(
+        "local".into(),
+        "twilio-test".into(),
+        "Password",
+        VaultUseBinding::single(console_site.clone()),
+    )
+    .unwrap();
+    let id = initial.id.clone();
+    commit_entry(
+        &service,
+        &registry,
+        None,
+        initial.clone(),
+        Some("sk-v1-original"),
+        "Created by owner",
+        BindingChange::Keep,
+    )
+    .unwrap();
+
+    let (with_env, added) = entry_with_added_use(&initial, env_target.clone()).unwrap();
+    assert!(added);
+    let (with_all, added) = entry_with_added_use(&with_env, http_target.clone()).unwrap();
+    assert!(added);
+    // Idempotent when adding the same target twice.
+    let (_, added_again) = entry_with_added_use(&with_all, env_target.clone()).unwrap();
+    assert!(!added_again);
+    commit_entry(
+        &service,
+        &registry,
+        Some(initial),
+        with_all.clone(),
+        Some("sk-v1-original"),
+        "Use added by owner",
+        BindingChange::Rebind,
+    )
+    .unwrap();
+
+    let resolver = RuntimeSecretService::with_vault_store(
+        registry.list().unwrap(),
+        "owner-multi",
+        store.clone(),
+    );
+    // Browser fill works on console origin and is refused on API-only origin.
+    assert_eq!(
+        resolver
+            .browser_secret_input_for_target_url(&id, "https://console.twilio.test/login")
+            .unwrap(),
+        "sk-v1-original"
+    );
+    assert!(resolver
+        .browser_secret_input_for_target_url(&id, "https://api.twilio.test/2010")
+        .is_err());
+    // Command env works for TWILIO_AUTH_TOKEN @ api.twilio.test and refuses wrong name or console origin.
+    assert_eq!(
+        resolver
+            .workspace_secret_input_for_target(&id, &env_target)
+            .unwrap(),
+        "sk-v1-original"
+    );
+    assert!(resolver
+        .workspace_secret_input_for_target(
+            &id,
+            &VaultUseTarget::CommandEnvironment {
+                name: "TWILIO_AUTH_TOKEN".into(),
+                origin: "https://console.twilio.test".into(),
+            }
+        )
+        .is_err());
+    // HTTP header works on api.twilio.test (and App account auth) and refuses browser-only console origin.
+    assert!(resolver
+        .validate_http_request_target(&id, "https://api.twilio.test/v1/calls")
+        .is_ok());
+    assert_eq!(
+        resolver
+            .app_account_authorization(&id, "https://api.twilio.test")
+            .unwrap()
+            .as_str(),
+        "Bearer sk-v1-original"
+    );
+    assert!(resolver
+        .validate_http_request_target(&id, "https://console.twilio.test/login")
+        .is_err());
+
+    // Rotate the value ONCE in place -> every use immediately observes the rotated value.
+    commit_entry(
+        &service,
+        &registry,
+        Some(with_all.clone()),
+        with_all.clone(),
+        Some("sk-v2-rotated"),
+        "Replaced by owner",
+        BindingChange::Keep,
+    )
+    .unwrap();
+    let rotated = RuntimeSecretService::with_vault_store(
+        registry.list().unwrap(),
+        "owner-multi",
+        store.clone(),
+    );
+    assert_eq!(
+        rotated
+            .browser_secret_input_for_target_url(&id, "https://console.twilio.test/login")
+            .unwrap(),
+        "sk-v2-rotated"
+    );
+    assert_eq!(
+        rotated
+            .workspace_secret_input_for_target(&id, &env_target)
+            .unwrap(),
+        "sk-v2-rotated"
+    );
+    assert_eq!(
+        rotated
+            .app_account_authorization(&id, "https://api.twilio.test")
+            .unwrap()
+            .as_str(),
+        "Bearer sk-v2-rotated"
+    );
+
+    // Removing primary promotes the next target and revokes browser fill immediately.
+    let without_console = entry_with_removed_use(&with_all, &console_site).unwrap();
+    commit_entry(
+        &service,
+        &registry,
+        Some(with_all),
+        without_console.clone(),
+        Some("sk-v2-rotated"),
+        "Use removed by owner",
+        BindingChange::Rebind,
+    )
+    .unwrap();
+    let narrowed =
+        RuntimeSecretService::with_vault_store(registry.list().unwrap(), "owner-multi", store);
+    assert!(narrowed
+        .browser_secret_input_for_target_url(&id, "https://console.twilio.test/login")
+        .is_err());
+    assert_eq!(
+        narrowed
+            .workspace_secret_input_for_target(&id, &env_target)
+            .unwrap(),
+        "sk-v2-rotated"
+    );
+    assert_eq!(
+        narrowed
+            .app_account_authorization(&id, "https://api.twilio.test")
+            .unwrap()
+            .as_str(),
+        "Bearer sk-v2-rotated"
+    );
+    // Removing down to 1 use succeeds; removing the last remaining use is refused.
+    let one_left = entry_with_removed_use(&without_console, &http_target).unwrap();
+    assert!(entry_with_removed_use(&one_left, &env_target).is_err());
+
     std::fs::remove_dir_all(root).unwrap();
 }

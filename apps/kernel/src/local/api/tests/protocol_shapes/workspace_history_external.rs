@@ -846,6 +846,7 @@ fn relay_home_credential_proxy_shape_is_versioned() {
             name: "DEPLOY_TOKEN".to_string(),
             origin: "https://deploy.example.com".to_string(),
         },
+        extra_targets: Vec::new(),
         value_kind: crate::config::VaultValueKind::Secret,
     };
     let capture_prepare_request =

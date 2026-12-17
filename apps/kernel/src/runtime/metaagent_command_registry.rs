@@ -643,6 +643,12 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
         }
         // Camera actions validate their action and JSON options in `camera::command_request` (Row 1157).
         "camera" => Some(MetaCommandExecutionPolicy::Routed),
+        "vault" => match tokens.get(1).map(String::as_str) {
+            Some("uses") => Some(MetaCommandExecutionPolicy::Routed),
+            _ => Some(MetaCommandExecutionPolicy::NotRouted {
+                message: "routed vault command: `vault uses <add|remove> '<json>'`".to_string(),
+            }),
+        },
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)

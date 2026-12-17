@@ -310,6 +310,7 @@ async fn wifi_agent_join_requires_the_owner_and_never_tries_an_ambiguous_entry()
                 ssid: "Neighbour".into(),
             },
             value_kind: Default::default(),
+            extra_targets: Vec::new(),
         },
     )
     .unwrap();
