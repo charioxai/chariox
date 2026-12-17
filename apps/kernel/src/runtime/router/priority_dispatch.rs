@@ -117,6 +117,13 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
+                    let is_owner_terminal = matches!(
+                        command.caller.connection_class,
+                        None | Some(crate::local::KernelConnectionClass::Terminal)
+                    );
+                    self.runtime_state
+                        .populate_lock_screen_cards(lock, is_owner_terminal)
+                        .await;
                 }
                 Ok(LocalDaemonResponse::Device { result })
             }),

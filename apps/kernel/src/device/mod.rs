@@ -69,7 +69,7 @@ mod vcard_tests;
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
-pub(crate) use shell::Shell;
+pub(crate) use shell::{Shell, ShellAlert};
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
@@ -281,6 +281,9 @@ impl DeviceServices {
                 ] {
                     self.panels.tell(Followed::Area(radio));
                 }
+            }
+            if area == DeviceArea::Notifications {
+                self.panels.tell(Followed::Area(DeviceArea::Lock));
             }
         }
         if changes_areas {

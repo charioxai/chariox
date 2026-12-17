@@ -7,11 +7,15 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::device::Shell;
-use crate::local::{LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody};
+use crate::device::{Shell, ShellAlert};
+use crate::local::{
+    LocalDaemonResponse, LockScreenCard, LockScreenCardKind, LockState, PersonInboxCard,
+    PersonInboxCardBody, PersonInboxNoticeAction, PersonInboxPriority,
+};
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::unix_epoch_ms;
+use sha2::{Digest as _, Sha256};
 
 /// The component of the shell's view of the Inbox in the kernel's log. A card's words are the
 /// person's and are never written there: a record tells ids and the code of a failure.
@@ -28,41 +32,71 @@ struct ShellText {
     body: String,
 }
 
-/// What the shell shows of one card: its notification id there, when the shell took it.
+/// What the shell shows of one card: its notification id there, when the shell took it, and
+/// when the card last arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     id: Option<u32>,
     text: ShellText,
+    arrived_ms: u64,
+}
+
+/// A banner-worthy card that waits now, in the words the shell may show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Waiting {
+    card_id: String,
+    text: ShellText,
+    alert: ShellAlert,
+    /// When the card last arrived: a newer arrival of the same card (a second text in a thread)
+    /// is a new message.
+    arrived_ms: u64,
+    /// The card folds repeats (a noisy agent's card, a repeated workflow refusal): its newer
+    /// arrivals are repeats, which never wake or sound, or the rate limit would mean nothing.
+    folds: bool,
 }
 
 /// What one read of the Inbox asks of the shell.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
-    /// A card the shell does not show yet, or shows with other text.
+    /// A card the shell does not show yet, shows with other text, or that arrived again.
+    /// `arrives` when it is new or arrived again: only then may it alert.
     Show {
         card_id: String,
         replaces: Option<u32>,
         text: ShellText,
+        alert: ShellAlert,
+        arrives: bool,
+        arrived_ms: u64,
     },
     /// A card that left the Inbox, was read or was snoozed.
     Close { card_id: String, id: Option<u32> },
 }
 
-/// The steps from what the shell shows to `waiting`, the cards that wait for the person now.
-fn steps(shown: &BTreeMap<String, Shown>, waiting: &[(String, ShellText)]) -> Vec<Step> {
+/// The steps from what the shell shows to `waiting`, the banner-worthy cards that wait now.
+fn steps(shown: &BTreeMap<String, Shown>, waiting: &[Waiting]) -> Vec<Step> {
     let mut steps = Vec::new();
-    for (card_id, text) in waiting {
-        match shown.get(card_id) {
-            Some(card) if card.text == *text => {}
-            card => steps.push(Step::Show {
-                card_id: card_id.clone(),
-                replaces: card.and_then(|card| card.id),
-                text: text.clone(),
-            }),
+    for card in waiting {
+        let step = match shown.get(&card.card_id) {
+            None => Some((None, true)),
+            Some(was) if card.arrived_ms > was.arrived_ms && !card.folds => Some((was.id, true)),
+            // The shell has no notification of this card (it refused it, it waited quietly,
+            // or it waited when the kernel started): new words do not make it a new arrival.
+            Some(was) if was.text == card.text || was.id.is_none() => None,
+            Some(was) => Some((was.id, false)),
+        };
+        if let Some((replaces, arrives)) = step {
+            steps.push(Step::Show {
+                card_id: card.card_id.clone(),
+                replaces,
+                text: card.text.clone(),
+                alert: card.alert,
+                arrives,
+                arrived_ms: card.arrived_ms,
+            });
         }
     }
     for (card_id, card) in shown {
-        if !waiting.iter().any(|(waiting_id, _)| waiting_id == card_id) {
+        if !waiting.iter().any(|waiting| &waiting.card_id == card_id) {
             steps.push(Step::Close {
                 card_id: card_id.clone(),
                 id: card.id,
@@ -117,24 +151,139 @@ fn shell_text(card: &PersonInboxCard) -> ShellText {
     }
 }
 
-/// The cards that wait for the person: every decision, every unread notice, none that is snoozed.
-fn waiting(cards: &[PersonInboxCard]) -> Vec<(String, ShellText)> {
+/// Whether an Inbox card is banner-worthy (docs/NOTIFICATION_CENTER_PLAN.md §17.5, Row 1226):
+/// needs-you cards, call/SMS cards (App rule Banner and sound), and unread high-priority notices.
+/// Normal notices, read notices, and snoozed cards stay in the center without raising a banner
+/// or waking a locked phone.
+pub(crate) fn is_banner_worthy(card: &PersonInboxCard) -> bool {
+    if card.snoozed_until_ms.is_some() {
+        return false;
+    }
+    match &card.body {
+        PersonInboxCardBody::NeedsYou { .. } => true,
+        PersonInboxCardBody::Notice(notice) => {
+            if notice.read {
+                return false;
+            }
+            notice.priority == PersonInboxPriority::High
+                || notice.card_type == "incoming_sms_notice_origin_kernel"
+                || matches!(
+                    notice.action,
+                    Some(PersonInboxNoticeAction::OpenMessages { .. })
+                )
+        }
+    }
+}
+
+fn shell_alert(card: &PersonInboxCard) -> ShellAlert {
+    match &card.body {
+        PersonInboxCardBody::NeedsYou { interaction } => {
+            if interaction.id().starts_with("call-ring-") {
+                ShellAlert::incoming_call()
+            } else {
+                ShellAlert::needs_you()
+            }
+        }
+        PersonInboxCardBody::Notice(notice)
+            if notice.card_type == "incoming_sms_notice_origin_kernel"
+                || matches!(
+                    notice.action,
+                    Some(PersonInboxNoticeAction::OpenMessages { .. })
+                ) =>
+        {
+            ShellAlert::message()
+        }
+        PersonInboxCardBody::Notice(_) => ShellAlert::notice(),
+    }
+}
+
+fn lock_screen_kind(card: &PersonInboxCard) -> LockScreenCardKind {
+    match &card.body {
+        PersonInboxCardBody::NeedsYou { interaction } => {
+            if interaction.id().starts_with("call-ring-") {
+                LockScreenCardKind::Call
+            } else {
+                LockScreenCardKind::NeedsYou
+            }
+        }
+        PersonInboxCardBody::Notice(notice)
+            if notice.card_type == "incoming_sms_notice_origin_kernel"
+                || matches!(
+                    notice.action,
+                    Some(PersonInboxNoticeAction::OpenMessages { .. })
+                ) =>
+        {
+            LockScreenCardKind::Message
+        }
+        PersonInboxCardBody::Notice(_) => LockScreenCardKind::Notice,
+    }
+}
+
+/// The words a locked screen shows for a card: only its kind. Row 1156 keeps sender names,
+/// bodies, room titles and card details off a locked device, and lock cards follow that rule.
+fn lock_screen_text(kind: LockScreenCardKind) -> (&'static str, &'static str) {
+    match kind {
+        LockScreenCardKind::NeedsYou => ("Needs you", "Unlock to review"),
+        LockScreenCardKind::Message => ("New message", "Unlock to view"),
+        LockScreenCardKind::Call => ("Incoming call", ""),
+        LockScreenCardKind::Notice => ("Notification", "Unlock to view"),
+    }
+}
+
+fn opaque_lock_card_id(raw_card_id: &str) -> String {
+    let digest = Sha256::digest(format!("lock-card:{raw_card_id}").as_bytes());
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn card_created_at_ms(card: &PersonInboxCard) -> u64 {
+    match &card.body {
+        PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
+        PersonInboxCardBody::NeedsYou { interaction } => interaction.requested_at_ms(),
+    }
+}
+
+/// The banner-worthy cards that wait for the person now: needs-you, call/SMS, and unread high
+/// notices, none that is snoozed. While the device is `locked` the shell is given only each
+/// card's kind, the words of its lock card (row 1303): a shell may show its notifications over
+/// its own lock screen.
+fn waiting(cards: &[PersonInboxCard], locked: bool) -> Vec<Waiting> {
     cards
         .iter()
-        .filter(|card| card.snoozed_until_ms.is_none())
-        .filter(|card| match &card.body {
-            PersonInboxCardBody::NeedsYou { .. } => true,
-            PersonInboxCardBody::Notice(notice) => !notice.read,
+        .filter(|card| is_banner_worthy(card))
+        .map(|card| {
+            let text = if locked {
+                kind_text(card)
+            } else {
+                shell_text(card)
+            };
+            Waiting {
+                card_id: card.card_id.clone(),
+                text,
+                alert: shell_alert(card),
+                arrived_ms: card_created_at_ms(card),
+                folds: matches!(&card.body, PersonInboxCardBody::Notice(notice) if notice.folded > 0),
+            }
         })
-        .map(|card| (card.card_id.clone(), shell_text(card)))
         .collect()
+}
+
+fn kind_text(card: &PersonInboxCard) -> ShellText {
+    let (summary, body) = lock_screen_text(lock_screen_kind(card));
+    ShellText {
+        summary: summary.to_owned(),
+        body: body.to_owned(),
+    }
 }
 
 /// Brings what `shell` shows to `waiting`.
 async fn show_waiting(
     shell: &mut Shell,
     shown: &mut BTreeMap<String, Shown>,
-    waiting: Vec<(String, ShellText)>,
+    waiting: Vec<Waiting>,
     quiet: &std::collections::BTreeSet<&str>,
 ) {
     for step in steps(shown, &waiting) {
@@ -143,16 +292,40 @@ async fn show_waiting(
                 card_id,
                 replaces,
                 text,
+                alert,
+                arrives,
+                arrived_ms,
             } => {
                 // A card the shell did not take is not offered again: the Inbox has it,
                 // and a shell that does not answer would be asked forever.
-                // Remember quiet cards too, so ending Do not disturb never replays them.
-                let id = if quiet.contains(card_id.as_str()) {
-                    replaces
+                // Remember quiet cards too, so ending Do not disturb never replays them. A
+                // quiet card the shell already shows still gets its new words (locking must
+                // take a card's words off the lock screen): only an alert is held back, and a
+                // replacement never alerts.
+                // A card that arrived again (a second text in a thread) wakes and sounds like a
+                // new one, in place of its notification; Do Not Disturb holds that back too.
+                let quiet = quiet.contains(card_id.as_str());
+                let id = if quiet && replaces.is_none() {
+                    None
                 } else {
-                    shell.show(replaces, &text.summary, &text.body).await
+                    let id = shell.show(replaces, &text.summary, &text.body, alert).await;
+                    if arrives && !quiet && id.is_some() {
+                        shell.alert_locked_device(alert).await;
+                    }
+                    id
                 };
-                shown.insert(card_id, Shown { id, text });
+                // A replacement the shell did not take leaves the card as it was shown, so the
+                // next change tries again (the old words may still be on a locked screen).
+                if id.is_some() || replaces.is_none() {
+                    shown.insert(
+                        card_id,
+                        Shown {
+                            id,
+                            text,
+                            arrived_ms,
+                        },
+                    );
+                }
             }
             Step::Close { card_id, id } => {
                 if let Some(id) = id {
@@ -164,18 +337,81 @@ async fn show_waiting(
     }
 }
 
+/// What a kernel keeps for the next one: the shell id of each card the shell shows, and the
+/// notification service that numbered them (another service numbers its own notifications, and
+/// its ids may be another app's).
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptIds {
+    service: String,
+    ids: BTreeMap<String, u32>,
+}
+
+/// The shell id of each card the shell shows, as the next kernel needs them.
+fn shell_ids(shown: &BTreeMap<String, Shown>) -> BTreeMap<String, u32> {
+    shown
+        .iter()
+        .filter_map(|(card_id, card)| Some((card_id.clone(), card.id?)))
+        .collect()
+}
+
 /// A shell and what it shows of the owner's Inbox.
 pub(crate) struct InboxOnShell {
     shell: Shell,
     shown: BTreeMap<String, Shown>,
+    /// The notification service the ids belong to; `None` when the bus does not say.
+    service: Option<String>,
+    kept: KeptIds,
 }
 
 impl KernelRuntimeState {
+    /// Populates `do_not_disturb` and (when locked, not in DND, and requested by an owner
+    /// terminal) generic summaries of banner-worthy Inbox cards onto `LockState.cards`: each card
+    /// carries its kind and time, never its own words, and its id is hashed so raw user/thread
+    /// ids never leak.
+    pub(crate) async fn populate_lock_screen_cards(
+        &self,
+        lock: &mut LockState,
+        include_cards: bool,
+    ) {
+        let do_not_disturb = self.device_services().do_not_disturb().await;
+        lock.do_not_disturb = do_not_disturb;
+        if !include_cards || !lock.locked || do_not_disturb {
+            lock.cards.clear();
+            return;
+        }
+        let Some(cards) = self.owner_inbox_cards() else {
+            lock.cards.clear();
+            return;
+        };
+        let mut projected: Vec<LockScreenCard> = cards
+            .iter()
+            .filter(|card| is_banner_worthy(card))
+            .map(|card| {
+                let kind = lock_screen_kind(card);
+                let (title, body) = lock_screen_text(kind);
+                LockScreenCard {
+                    card_id: opaque_lock_card_id(&card.card_id),
+                    kind,
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    created_at_ms: card_created_at_ms(card),
+                }
+            })
+            .collect();
+        projected.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.card_id.cmp(&b.card_id))
+        });
+        lock.cards = projected;
+    }
+
     /// Runs for as long as the kernel does on a machine with a session bus, and ends at once on
     /// a machine without one.
     pub(crate) async fn run_shell_notifications(&self) {
         match self.device_services().shell().await {
-            Some(shell) => self.keep_showing(self.inbox_on_shell(shell)).await,
+            Some(shell) => self.keep_showing(self.inbox_on_shell(shell).await).await,
             None => crate::logging::debug_with_fields(
                 LOG_COMPONENT,
                 "no session bus: the Inbox is not shown by a shell",
@@ -184,19 +420,82 @@ impl KernelRuntimeState {
         }
     }
 
-    /// A kernel that starts under a running shell shows what arrives from now on: the shell may
-    /// still show the cards the kernel before it sent, so the cards that wait now count as
-    /// shown. A shell that starts later has nothing, and is shown everything that waits then.
-    pub(crate) fn inbox_on_shell(&self, shell: Shell) -> InboxOnShell {
-        let shown = if shell.present() {
-            waiting(&self.owner_inbox_cards().unwrap_or_default())
-                .into_iter()
-                .map(|(card_id, text)| (card_id, Shown { id: None, text }))
-                .collect()
-        } else {
-            BTreeMap::new()
+    /// A kernel that starts under a running shell shows what arrives from now on. The shell may
+    /// still show what the kernel before it sent: when it is the same notification service, each
+    /// card whose shell id that kernel kept is replaced in place with the words for now (its
+    /// words then are not known) or closed when it no longer waits, and the other cards that wait
+    /// count as shown. When the ids are not this service's (another boot or shell, a service the
+    /// bus does not name, or a kept file that is not `{service, ids}`), they are dropped without
+    /// a close or a replace, and that shell, which never showed the waiting cards, is shown each
+    /// as a new arrival. A first start keeps nothing and counts the waiting cards as shown. A
+    /// shell that starts later has nothing, and is shown everything that waits then.
+    pub(crate) async fn inbox_on_shell(&self, shell: Shell) -> InboxOnShell {
+        let mut shown = BTreeMap::new();
+        let service = shell.service_instance().await;
+        let loaded = self
+            .device_services()
+            .shell_notification_ids::<KeptIds>()
+            .await;
+        let kept = match &loaded {
+            Some(Ok(kept)) => kept.clone(),
+            _ => KeptIds::default(),
         };
-        InboxOnShell { shell, shown }
+        let reused = match loaded {
+            None => Some(BTreeMap::new()),
+            Some(Ok(kept)) if service.as_deref() == Some(kept.service.as_str()) => Some(kept.ids),
+            Some(Ok(_)) => {
+                crate::logging::info_with_fields(
+                    LOG_COMPONENT,
+                    "kept shell notification ids belong to another notification service: dropped",
+                    serde_json::json!({}),
+                );
+                None
+            }
+            Some(Err(why)) => {
+                crate::logging::warn_with_fields(
+                    LOG_COMPONENT,
+                    "kept shell notification ids are not {service, ids}: dropped",
+                    serde_json::json!({"why": why}),
+                );
+                None
+            }
+        };
+        if shell.present() {
+            let cards = self.owner_inbox_cards().unwrap_or_default();
+            if let Some(ids) = reused {
+                for card in waiting(&cards, self.device_services().is_locked()) {
+                    let shown_card = Shown {
+                        id: None,
+                        text: card.text,
+                        arrived_ms: card.arrived_ms,
+                    };
+                    shown.insert(card.card_id, shown_card);
+                }
+                for (card_id, id) in ids {
+                    // Its words then are not known, so the first pass replaces them silently.
+                    // Its arrival is taken as the card's own now: only a later arrival alerts.
+                    let unknown = ShellText {
+                        summary: String::new(),
+                        body: String::new(),
+                    };
+                    let arrived_ms = shown.get(&card_id).map_or(0, |card| card.arrived_ms);
+                    shown.insert(
+                        card_id,
+                        Shown {
+                            id: Some(id),
+                            text: unknown,
+                            arrived_ms,
+                        },
+                    );
+                }
+            }
+        }
+        InboxOnShell {
+            shell,
+            shown,
+            service,
+            kept,
+        }
     }
 
     /// Keeps the shell showing the owner's waiting cards until the session bus is gone.
@@ -204,14 +503,20 @@ impl KernelRuntimeState {
         let InboxOnShell {
             mut shell,
             mut shown,
+            mut service,
+            mut kept,
         } = view;
+        // Locking and unlocking change the words the shell may show, so they read again.
+        let mut lock_changes = self.device_services().subscribe_lock_changes();
         loop {
+            self.keep_shell_ids(&service, &shown, &mut kept).await;
             if !shell.present() {
                 // Nothing is read for a shell that is not there.
                 if shell.presence_changed().await.is_none() {
                     return;
                 }
                 shown.clear();
+                service = shell.service_instance().await;
                 continue;
             }
             let inbox_seen = self.person_inbox_change_sequence();
@@ -231,7 +536,9 @@ impl KernelRuntimeState {
                     .filter(|card| periods.iter().any(|period| period.contains(&arrival(card))))
                     .map(|card| card.card_id.as_str())
                     .collect();
-                show_waiting(&mut shell, &mut shown, waiting(cards), &quiet).await;
+                let locked = self.device_services().is_locked();
+                show_waiting(&mut shell, &mut shown, waiting(cards, locked), &quiet).await;
+                self.keep_shell_ids(&service, &shown, &mut kept).await;
             }
             let snooze_ends = cards
                 .iter()
@@ -242,6 +549,7 @@ impl KernelRuntimeState {
             tokio::select! {
                 () = self.wait_for_person_inbox_change_after(inbox_seen) => {}
                 () = self.wait_for_session_projection_change_after(sessions_seen) => {}
+                Ok(()) = lock_changes.changed() => {}
                 () = async {
                     match snooze_ends {
                         Some(left) => tokio::time::sleep(left).await,
@@ -253,10 +561,31 @@ impl KernelRuntimeState {
                         return;
                     }
                     shown.clear();
+                    service = shell.service_instance().await;
                     continue;
                 }
             }
             tokio::time::sleep(SETTLE).await;
+        }
+    }
+
+    /// Saves the shell ids of `shown`, with the service they belong to, when they changed
+    /// since `kept`.
+    async fn keep_shell_ids(
+        &self,
+        service: &Option<String>,
+        shown: &BTreeMap<String, Shown>,
+        kept: &mut KeptIds,
+    ) {
+        let now = KeptIds {
+            service: service.clone().unwrap_or_default(),
+            ids: shell_ids(shown),
+        };
+        if now != *kept {
+            self.device_services()
+                .save_shell_notification_ids(&now)
+                .await;
+            *kept = now;
         }
     }
 
@@ -300,16 +629,73 @@ mod tests {
             .iter()
             .map(|(card_id, id, summary)| {
                 let text = text(summary);
-                ((*card_id).to_owned(), Shown { id: *id, text })
+                let card = Shown {
+                    id: *id,
+                    text,
+                    arrived_ms: 1,
+                };
+                ((*card_id).to_owned(), card)
             })
             .collect()
     }
 
-    fn waiting(cards: &[(&str, &str)]) -> Vec<(String, ShellText)> {
+    fn waiting(cards: &[(&str, &str)]) -> Vec<Waiting> {
         cards
             .iter()
-            .map(|(card_id, summary)| ((*card_id).to_owned(), text(summary)))
+            .map(|(card_id, summary)| Waiting {
+                card_id: (*card_id).to_owned(),
+                text: text(summary),
+                alert: ShellAlert::notice(),
+                arrived_ms: 1,
+                folds: false,
+            })
             .collect()
+    }
+
+    #[test]
+    fn a_card_that_arrives_again_replaces_its_notification_as_a_new_arrival() {
+        let mut again = waiting(&[("sms-thread", "New message")]);
+        again[0].arrived_ms = 2;
+        assert_eq!(
+            steps(&shown(&[("sms-thread", Some(7), "New message")]), &again),
+            vec![Step::Show {
+                card_id: "sms-thread".into(),
+                replaces: Some(7),
+                text: text("New message"),
+                alert: ShellAlert::notice(),
+                arrives: true,
+                arrived_ms: 2,
+            }]
+        );
+        assert!(
+            steps(
+                &shown(&[("sms-thread", Some(7), "New message")]),
+                &waiting(&[("sms-thread", "New message")])
+            )
+            .is_empty(),
+            "the same arrival in the same words asks nothing of the shell"
+        );
+    }
+
+    #[test]
+    fn a_folded_repeat_replaces_its_notification_silently() {
+        let mut fold = waiting(&[("noisy", "Reviewer sent 3 more notifications")]);
+        fold[0].arrived_ms = 2;
+        fold[0].folds = true;
+        assert_eq!(
+            steps(
+                &shown(&[("noisy", Some(9), "Reviewer sent 2 more notifications")]),
+                &fold
+            ),
+            vec![Step::Show {
+                card_id: "noisy".into(),
+                replaces: Some(9),
+                text: text("Reviewer sent 3 more notifications"),
+                alert: ShellAlert::notice(),
+                arrives: false,
+                arrived_ms: 2,
+            }]
+        );
     }
 
     #[test]
@@ -325,6 +711,9 @@ mod tests {
                 card_id: "new".into(),
                 replaces: None,
                 text: text("New"),
+                alert: ShellAlert::notice(),
+                arrives: true,
+                arrived_ms: 1,
             }]
         );
     }
@@ -342,8 +731,71 @@ mod tests {
                 card_id: "noisy".into(),
                 replaces: Some(9),
                 text: text("Reviewer sent 3 more notifications"),
+                alert: ShellAlert::notice(),
+                arrives: false,
+                arrived_ms: 1,
             }]
         );
+    }
+
+    #[test]
+    fn normal_notices_are_not_banner_worthy_while_needs_you_sms_and_high_notices_are() {
+        let mk_notice =
+            |priority: PersonInboxPriority, card_type: &str, read: bool| PersonInboxCard {
+                card_id: format!("n-{card_type}-{priority:?}-{read}"),
+                session_id: "sess-1".into(),
+                snoozed_until_ms: None,
+                body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
+                    card_type: card_type.into(),
+                    agent_id: "agent-1".into(),
+                    agent_name: Some("Helper".into()),
+                    title: "Update".into(),
+                    body: Some("Details".into()),
+                    link: None,
+                    origin: crate::local::PersonInboxNoticeOrigin::Agent,
+                    action: None,
+                    priority,
+                    created_at_ms: 1,
+                    read,
+                    folded: 0,
+                }),
+            };
+        assert!(!is_banner_worthy(&mk_notice(
+            PersonInboxPriority::Normal,
+            "agent_notice",
+            false
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            PersonInboxPriority::High,
+            "agent_notice",
+            false
+        )));
+        assert!(!is_banner_worthy(&mk_notice(
+            PersonInboxPriority::High,
+            "agent_notice",
+            true
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            PersonInboxPriority::Normal,
+            "incoming_sms_notice_origin_kernel",
+            false
+        )));
+        let needs_you = PersonInboxCard {
+            card_id: "need-1".into(),
+            session_id: "sess-1".into(),
+            snoozed_until_ms: None,
+            body: PersonInboxCardBody::NeedsYou {
+                interaction: Box::new(crate::session::RuntimeInteraction::for_kernel_operation(
+                    "need-1",
+                    "op-1",
+                    "Approve?",
+                    "Confirm action",
+                    Vec::new(),
+                )),
+            },
+        };
+        assert!(is_banner_worthy(&needs_you));
+        assert_eq!(shell_alert(&needs_you), ShellAlert::needs_you());
     }
 
     #[test]
