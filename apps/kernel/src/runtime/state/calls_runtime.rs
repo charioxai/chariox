@@ -23,8 +23,31 @@ const CALL_AGENT_OTHER_OWNER: &str = "The call agent belongs to this phone's pre
 const CALL_AGENT_GONE: &str =
     "The call agent was removed. Choose it again in Phone settings to set it up again.";
 const CALL_AGENT_ON_CALL: &str = "The call agent is already on a call.";
-pub(super) const CALL_AGENT_WARMING: &str =
-    "The call agent is getting ready. Try again in a moment.";
+fn registered_words(card: &str, key: &str) -> &'static str {
+    crate::session::runtime_card_copy(card, key)
+        .unwrap_or_else(|| panic!("card {card} has no registered copy `{key}`"))
+}
+
+/// A fresh start and the first discovery: progress, not a failure.
+pub(super) fn call_agent_warming() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_start_progress")
+}
+
+/// Why the call agent could not start, in the registered words (`docs/runtime-card-types.json`).
+fn start_block_reason(block: crate::calls::CallAgentStartBlock) -> &'static str {
+    use crate::calls::CallAgentStartBlock as Block;
+    let (card, key) = match block {
+        Block::VaultLocked => ("vault_unlock", "phone_start_locked"),
+        Block::AccountGone => (CALL_CARD_TYPE, "agent_start_account_gone"),
+        Block::AccountUnverified => (CALL_CARD_TYPE, "agent_start_account_unverified"),
+        Block::SignInExpired => (CALL_CARD_TYPE, "agent_start_sign_in_expired"),
+        Block::UsageExhausted => (CALL_CARD_TYPE, "agent_start_usage_exhausted"),
+        Block::NoPhoneControls => (CALL_CARD_TYPE, "agent_start_no_phone_controls"),
+        Block::Failed => (CALL_CARD_TYPE, "agent_start_failed"),
+    };
+    registered_words(card, key)
+}
+
 const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
 /// Every other agent that tries to answer or place a call (Miguel 12-11: one call agent per phone).
 pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
@@ -610,22 +633,11 @@ impl KernelRuntimeState {
                     ) && self.owned.calls.discovered_call_tools(run.id())
                 });
             if !ready {
-                // A Room's card can stay open between warm-up attempts.
-                let waiting = self
+                let reason = self
                     .owned
-                    .session_store
-                    .get_session(&bound.session_id)
-                    .is_ok_and(|session| {
-                        session.active_interactions().iter().any(|card| {
-                            card.card_type() == "vault_unlock"
-                                && card.agent_id() == Some(bound.agent_id.as_str())
-                        })
-                    });
-                let reason = if waiting {
-                    "Unlock the Vault to start the call agent."
-                } else {
-                    CALL_AGENT_WARMING
-                };
+                    .calls
+                    .start_block()
+                    .map_or_else(call_agent_warming, start_block_reason);
                 return CallAgentNow::refused(now.name, reason);
             }
         }
@@ -1346,6 +1358,62 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Records why the call agent could not start, for the status, and hands the error back.
+    fn blocked_start(
+        &self,
+        chosen: &Option<crate::calls::CallAgentChoice>,
+        error: DaemonError,
+    ) -> DaemonError {
+        use crate::calls::CallAgentStartBlock as Block;
+        use crate::error::ProviderProfileRefusal as Refusal;
+        let block = match &error {
+            DaemonError::ProviderProfileRefused { reason, .. } => match reason {
+                Refusal::Unavailable => Block::AccountGone,
+                Refusal::Unverified => Block::AccountUnverified,
+                Refusal::Unauthenticated => Block::SignInExpired,
+                Refusal::UsageExhausted => Block::UsageExhausted,
+            },
+            DaemonError::VaultUnlock { .. } => Block::VaultLocked,
+            error if crate::secret::is_chariox_vault_locked_error(error) => Block::VaultLocked,
+            _ if self.call_agent_account_removed() => Block::AccountGone,
+            _ => Block::Failed,
+        };
+        self.record_start_block(chosen, block);
+        error
+    }
+
+    /// A warm that was in flight when the person chose another call agent must not leave a cause
+    /// for the old choice.
+    fn record_start_block(
+        &self,
+        chosen: &Option<crate::calls::CallAgentChoice>,
+        block: crate::calls::CallAgentStartBlock,
+    ) {
+        if self.owned.calls.policy().call_agent == *chosen {
+            self.owned.calls.set_start_block(Some(block));
+        }
+    }
+
+    /// Whether the chosen named account is no longer one of this phone's accounts.
+    fn call_agent_account_removed(&self) -> bool {
+        let Some(choice) = self.owned.calls.policy().call_agent else {
+            return false;
+        };
+        let Some(account) = choice.account_id.as_deref() else {
+            return false;
+        };
+        let owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &self.owned.config_projection.snapshot(),
+            &self.owned.config_projection.local_owner_user_id(),
+        );
+        matches!(
+            self.owned
+                .provider_account_profiles
+                .find(&owner, &choice.provider, account),
+            Ok(None)
+        )
+    }
+
     pub(crate) async fn warm_call_agent(
         &self,
         previous: Option<&str>,
@@ -1353,6 +1421,7 @@ impl KernelRuntimeState {
         let Some(bound) = self.idle_call_agent().bound else {
             return Ok(None);
         };
+        let chosen = self.owned.calls.policy().call_agent;
         let room = &bound.session_id;
         let agent = &bound.agent_id;
         if let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) {
@@ -1363,13 +1432,22 @@ impl KernelRuntimeState {
             if previous == Some(run.id())
                 && run.state() != crate::provider::ProviderRunState::Starting
             {
+                self.record_start_block(
+                    &chosen,
+                    crate::calls::CallAgentStartBlock::NoPhoneControls,
+                );
                 self.reload_agent_provider_if_idle_for_reason(
                     room,
                     agent,
                     &super::provider_reload::ProviderReloadReason::RuntimeToolCatalog,
                 )
-                .await?;
+                .await
+                .map_err(|error| self.blocked_start(&chosen, error))?;
                 return Ok(None);
+            }
+            // A run that is still starting has not failed: an earlier cause no longer applies.
+            if run.state() == crate::provider::ProviderRunState::Starting {
+                self.owned.calls.set_start_block(None);
             }
             return Ok(Some(run.id().to_owned()));
         }
@@ -1378,16 +1456,23 @@ impl KernelRuntimeState {
         let launch = || self.agent_utility_provider_run(room, agent, "warm call agent");
         let (_, run) = match launch().await {
             Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => {
+                self.record_start_block(&chosen, crate::calls::CallAgentStartBlock::VaultLocked);
                 let _unlock = self
                     .ensure_vault_unlocked_for_agent(room, agent, "warm call agent")
-                    .await?;
+                    .await
+                    .map_err(|error| self.blocked_start(&chosen, error))?;
+                // Unlocked: the launch that follows is progress, not a locked Vault.
+                self.owned.calls.set_start_block(None);
                 if self.idle_call_agent().bound.as_ref() != Some(&bound) {
                     return Ok(None);
                 }
-                launch().await?
+                launch()
+                    .await
+                    .map_err(|error| self.blocked_start(&chosen, error))?
             }
-            result => result?,
+            result => result.map_err(|error| self.blocked_start(&chosen, error))?,
         };
+        self.owned.calls.set_start_block(None);
         Ok(Some(run.id().to_owned()))
     }
 }
@@ -1395,6 +1480,23 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod card_copy_tests {
     use super::*;
+
+    #[test]
+    fn every_start_block_has_registered_words() {
+        use crate::calls::CallAgentStartBlock as Block;
+        for block in [
+            Block::VaultLocked,
+            Block::AccountGone,
+            Block::AccountUnverified,
+            Block::SignInExpired,
+            Block::UsageExhausted,
+            Block::NoPhoneControls,
+            Block::Failed,
+        ] {
+            assert!(!start_block_reason(block).is_empty());
+        }
+        assert!(call_agent_warming().contains("getting ready"));
+    }
 
     #[test]
     fn every_call_card_word_comes_from_the_registry() {
