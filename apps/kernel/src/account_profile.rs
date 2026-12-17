@@ -8235,13 +8235,18 @@ mod tests {
         registry
             .migrate_effective_defaults("owner-a", &root.join("home"))
             .expect("defaults should migrate");
-        let claude_profile_id = registry
+        let claude_profile = registry
             .list("owner-a", Some("claude"))
             .expect("profiles should list")
             .into_iter()
             .find(|profile| profile.provider == "claude")
-            .expect("claude profile should migrate")
-            .profile_id;
+            .expect("claude profile should migrate");
+        let claude_profile_id = claude_profile.profile_id;
+        let expected_management_url = claude_profile.usage.management_url;
+        assert_eq!(
+            expected_management_url.as_deref(),
+            Some("https://claude.ai/settings/usage")
+        );
         let now_ms = crate::session::unix_epoch_ms();
         let aged_snapshot = ProviderAccountUsageSnapshot {
             profile_id: claude_profile_id.clone(),
@@ -8289,15 +8294,21 @@ mod tests {
             ProviderAccountUsageAvailability::Stale
         );
 
-        // Read-side projection must not rewrite the persisted document.
+        // Read-side projection must not rewrite the persisted document, and
+        // update_usage preserves the profile's existing management_url when an
+        // incoming snapshot omits it.
         let stored = ProviderAccountProfileRegistry::open(root.join("profiles.json"))
             .expect("registry should reopen");
+        let expected_stored = ProviderAccountUsageSnapshot {
+            management_url: expected_management_url,
+            ..aged_snapshot.clone()
+        };
         assert_eq!(
             stored
                 .get_raw_for_test("owner-a", "claude", &claude_profile_id)
                 .expect("stored profile should resolve")
                 .usage,
-            aged_snapshot.clone()
+            expected_stored
         );
 
         let fresh_snapshot = ProviderAccountUsageSnapshot {
