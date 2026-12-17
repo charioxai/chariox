@@ -68,8 +68,49 @@ function formatZoom(tenths) {
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function folderLabel(path) {
+  const relative = path?.replace(/^\/(?:home|Users)\/[^/]+|^\/root\b|^~/, '');
+  return relative?.split('/').filter(Boolean).slice(-2).join(' › ') || 'Files';
+}
+
+function captureTime(stamp, now = new Date()) {
+  const date = new Date(stamp);
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const day = date.toDateString() === now.toDateString() ? 'Today'
+    : date.toDateString() === yesterday.toDateString() ? 'Yesterday'
+    : date.toLocaleDateString(undefined, {
+      month: 'short', day: 'numeric', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+    });
+  const time = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return `${day} ${time}`;
+}
+
+function resolutionLabel(res) {
+  if (!res) return 'Auto';
+  return `${res.width} × ${res.height}`;
+}
+
+function showPicker(label, choices) {
+  const sheet = el('picker-sheet');
+  sheet.setAttribute('aria-label', label);
+  sheet.replaceChildren(...choices.map(({ text, selected, patch }) => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'sheet-choice';
+    row.textContent = text;
+    row.setAttribute('aria-pressed', String(selected));
+    row.addEventListener('click', () => {
+      sheet.close();
+      if (!selected) updateSettings(patch);
+    });
+    return row;
+  }));
+  sheet.showModal();
 }
 
 function applyCameraState(camState) {
@@ -156,45 +197,21 @@ function applyCameraState(camState) {
     zoomBar.appendChild(b);
   }
 
-  // Settings sheet selects
-  const camSel = el('select-camera');
-  camSel.innerHTML = '';
-  for (const c of camState.cameras || []) {
-    const opt = document.createElement('option');
-    opt.value = c.id;
-    opt.textContent = c.name;
-    opt.selected = cam && c.id === cam.id;
-    camSel.appendChild(opt);
-  }
-
-  const resSel = el('select-resolution');
-  resSel.innerHTML = '';
-  for (const r of cam?.resolutions || []) {
-    const opt = document.createElement('option');
-    opt.value = `${r.width}x${r.height}`;
-    opt.textContent = `${r.width} × ${r.height} (${formatResolutionShort(r)})`;
-    opt.selected =
-      settings.resolution &&
-      settings.resolution.width === r.width &&
-      settings.resolution.height === r.height;
-    resSel.appendChild(opt);
-  }
+  el('camera-choice').textContent = cam?.name || 'No camera';
+  el('select-camera').disabled = !cam;
+  el('resolution-choice').textContent = resolutionLabel(settings.resolution);
+  el('select-resolution').disabled = !cam?.resolutions?.length;
 
   for (const btn of el('policy-choices').querySelectorAll('[data-policy]')) {
-    btn.classList.toggle('active', btn.dataset.policy === policy.allow_agents);
+    const selected = btn.dataset.policy === policy.allow_agents;
+    btn.classList.toggle('active', selected);
+    btn.setAttribute('role', 'radio');
+    btn.setAttribute('aria-checked', String(selected));
   }
 
-  const shortDir = camState.save_dir
-    ? camState.save_dir.endsWith('/Pictures/Camera')
-      ? 'Files · Pictures/Camera'
-      : camState.save_dir
-    : 'Saved in Files';
-  el('save-dir-note').textContent = camState.save_dir
-    ? `Saved to ${shortDir}`
-    : '';
-  el('save-dir-note').title = camState.save_dir || '';
-  el('gallery-subtitle').textContent = shortDir;
-  el('gallery-subtitle').title = camState.save_dir || '';
+  const dir = folderLabel(camState.save_dir);
+  el('save-dir-note').textContent = `Saved to ${dir}`;
+  el('gallery-subtitle').textContent = dir;
 
   renderGallery(camState.gallery || []);
 }
@@ -244,7 +261,6 @@ function renderGallery(items) {
     card.type = 'button';
     card.className = 'gallery-card';
     card.setAttribute('role', 'listitem');
-    card.dataset.mediaPath = item.path;
     card.setAttribute('aria-label', item.name);
 
     if (item.kind === 'photo') {
@@ -267,15 +283,6 @@ function renderGallery(items) {
       card.appendChild(tile);
     }
 
-    const badge = document.createElement('span');
-    badge.className = 'gallery-card-badge';
-    badge.textContent =
-      item.kind === 'video'
-        ? `${Math.max(1, Math.round((item.duration_ms || 3000) / 1000))}s`
-        : item.facing === 'front'
-          ? 'Front'
-          : 'Back';
-    card.appendChild(badge);
     card.addEventListener('click', () => openLightbox(item));
     grid.appendChild(card);
   }
@@ -284,7 +291,8 @@ function renderGallery(items) {
 async function openLightbox(item) {
   state.selectedMedia = item;
   el('lightbox-name').textContent = item.name;
-  el('lightbox-meta').textContent = `${item.path} · ${item.width}×${item.height} · ${formatBytes(item.size_bytes)}`;
+  const folder = folderLabel(item.path.slice(0, item.path.lastIndexOf('/') + 1));
+  el('lightbox-meta').textContent = [folder, captureTime(item.created_at_ms), resolutionLabel(item), formatBytes(item.size_bytes)].join(' · ');
   const body = el('lightbox-body');
   body.innerHTML = '';
   el('lightbox').classList.remove('hidden');
@@ -441,24 +449,25 @@ function wireEvents() {
   });
 
   el('btn-settings').addEventListener('click', () => {
-    const sheet = el('settings-sheet');
-    const willOpen = sheet.classList.contains('hidden');
-    sheet.classList.toggle('hidden', !willOpen);
-    el('btn-settings').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    el('settings-sheet').showModal();
+    el('btn-settings').setAttribute('aria-expanded', 'true');
   });
-
-  el('btn-close-settings').addEventListener('click', () => {
-    el('settings-sheet').classList.add('hidden');
+  el('settings-sheet').addEventListener('close', () => {
     el('btn-settings').setAttribute('aria-expanded', 'false');
   });
-
-  el('select-camera').addEventListener('change', (e) => {
-    updateSettings({ camera_id: e.target.value });
+  el('select-camera').addEventListener('click', () => {
+    const current = activeCamera(state.cameraState);
+    showPicker('Camera', state.cameraState.cameras.map((camera) => ({
+      text: camera.name, selected: camera.id === current.id, patch: { camera_id: camera.id },
+    })));
   });
-
-  el('select-resolution').addEventListener('change', (e) => {
-    const [w, h] = String(e.target.value).split('x').map(Number);
-    if (w > 0 && h > 0) updateSettings({ resolution: { width: w, height: h } });
+  el('select-resolution').addEventListener('click', () => {
+    const current = state.cameraState.settings.resolution;
+    showPicker('Resolution', activeCamera(state.cameraState).resolutions.map(({ width, height }) => ({
+      text: resolutionLabel({ width, height }),
+      selected: current?.width === width && current?.height === height,
+      patch: { resolution: { width, height } },
+    })));
   });
 
   for (const btn of el('policy-choices').querySelectorAll('[data-policy]')) {
@@ -489,16 +498,27 @@ function wireEvents() {
 
   el('btn-lightbox-back').addEventListener('click', closeLightbox);
 
-  el('btn-lightbox-delete').addEventListener('click', async () => {
+  el('btn-lightbox-delete').addEventListener('click', () => {
     if (!state.selectedMedia) return;
+    el('delete-question').textContent = state.selectedMedia.kind === 'video' ? 'Delete this video?' : 'Delete this photo?';
+    el('delete-sheet').showModal();
+  });
+  el('cancel-delete').addEventListener('click', () => el('delete-sheet').close());
+  el('confirm-delete').addEventListener('click', async () => {
+    const item = state.selectedMedia;
+    if (!item) return;
+    el('delete-sheet').close();
+    el('btn-lightbox-delete').disabled = true;
     try {
-      const path = state.selectedMedia.path;
+      const path = item.path;
       const res = await call('camera_delete_media', { path });
       state.thumbCache.delete(path);
-      closeLightbox();
+      if (state.selectedMedia === item) closeLightbox();
       if (res?.state) applyCameraState(res.state);
-    } catch (err) {
-      showBanner(err?.message || 'Could not delete item.');
+    } catch {
+      showBanner('Could not delete this item. Try again.');
+    } finally {
+      el('btn-lightbox-delete').disabled = false;
     }
   });
 

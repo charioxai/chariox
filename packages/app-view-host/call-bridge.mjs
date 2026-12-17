@@ -30,6 +30,7 @@ export const APP_PUBLIC_THEME_TOKENS = Object.freeze([
 
 // Built-in App extension: shell surfaces, glass washes, rims, blur, and radii (never exposed to third-party Apps).
 const APP_BUILTIN_ONLY_THEME_TOKENS = Object.freeze([
+  'call-decline-fill', 'call-action-label',
   'chrome', 'frame-surface', 'window-header-surface',
   'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
   'mist', 'glass', 'lens', 'body-glass', 'card-glass',

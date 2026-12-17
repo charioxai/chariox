@@ -777,7 +777,8 @@ input[type="checkbox"]:checked {
   font-family: var(--font-display);
   font-size: var(--text-2xs);
   font-weight: 700;
-  color: #ffffff;
+  background: var(--button-bg);
+  color: var(--button-text);
   flex-shrink: 0;
   overflow: hidden;
   border: 1px solid rgb(255 255 255 / 12%);
@@ -1515,6 +1516,17 @@ input[type="checkbox"]:checked {
   font-size: var(--text-xs);
   color: var(--muted);
 }
+#cmp-identity {
+  width: 100%;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+#cmp-identity::after {
+  content: "⌄";
+}
+#cmp-identities .chariox-menu-item {
+  overflow-wrap: anywhere;
+}
 .field-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2007,20 +2019,6 @@ input[type="checkbox"]:checked {
   cursor: pointer;
 }
 
-.folder-menu-anchor {
-  position: relative;
-}
-
-.modal-card.narrow.folder-menu {
-  position: absolute;
-  right: 0;
-  top: 100%;
-  width: 190px;
-  z-index: var(--z-dropdown);
-  padding: 6px;
-  gap: 2px;
-}
-
 .reader-empty-hints {
   font-size: var(--text-xs);
 }
@@ -2098,11 +2096,15 @@ input[type="checkbox"]:checked {
 .toggle-row-plain { border: 0; padding: 2px 0; }
 .settings-panel-stack { display: flex; flex-direction: column; gap: 12px; }
 /* Chariox App Theme Contract opt-in: glass washes, rims, and radii over the blurred host window frame */
-:root[data-chariox-theme],
-:root[data-chariox-theme] body,
-:root[data-chariox-theme] .mail-shell {
+:root[data-chariox-theme] {
   background: var(--chariox-body-glass, var(--page));
 }
+:root[data-chariox-theme] body {
+  --muted: color-mix(in srgb, var(--chariox-muted) 68%, var(--chariox-ink));
+  --subtle: var(--muted);
+}
+:root[data-chariox-theme] body,
+:root[data-chariox-theme] .mail-shell,
 :root[data-chariox-theme] .mail-list-pane,
 :root[data-chariox-theme] .mail-reader-pane {
   background: transparent;
@@ -2171,4 +2173,8 @@ input[type="checkbox"]:checked {
 :root[data-chariox-theme] .rail-filter-input {
   background: var(--chariox-mist, var(--page-soft));
   border-color: var(--chariox-edge, var(--line));
+}
+:root[data-chariox-theme] :is(input, textarea)::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }

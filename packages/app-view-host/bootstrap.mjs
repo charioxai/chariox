@@ -73,6 +73,7 @@ export function bootstrap() {
     'accent', 'on-accent', 'action-fill', 'action-label',
     'surface-selected', 'surface-hover',
     'status-idle', 'status-unread', 'status-waiting', 'warning', 'danger',
+    'call-decline-fill', 'call-action-label',
     'chrome', 'frame-surface', 'window-header-surface',
     'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
     'mist', 'glass', 'lens', 'body-glass', 'card-glass',

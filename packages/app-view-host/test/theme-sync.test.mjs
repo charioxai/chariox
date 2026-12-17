@@ -34,6 +34,8 @@ const NORD_THEME = {
     'status-waiting': '#ebcb8b',
     warning: '#ebcb8b',
     danger: '#f5adb4',
+    'call-decline-fill': '#bf4038',
+    'call-action-label': '#ffffff',
     mist: 'color-mix(in srgb, #172a3d 70%, transparent)',
     glass: 'color-mix(in srgb, #172a3d 62%, transparent)',
     lens: 'color-mix(in srgb, #172a3d 94%, transparent)',
@@ -76,6 +78,8 @@ test('Row 1155: call-bridge validates Chariox palette, glass, and radii theme pa
   assert.equal(clean.tokens.paper, '#292f3a');
   assert.equal(clean.tokens['body-glass'], 'color-mix(in srgb, #292f3a 36%, transparent)');
   assert.equal(clean.tokens.frost, 'blur(12px)');
+  assert.equal(clean.tokens['call-decline-fill'], '#bf4038');
+  assert.equal(clean.tokens['call-action-label'], '#ffffff');
   assert.equal(clean.tokens['frame-curve'], '28px 4px');
   assert.deepEqual(readHostEvent(clean), clean);
 
@@ -268,6 +272,7 @@ test('Row 1155: third-party Apps receive only light/dark and public palette colo
   assert.equal('look' in scoped, false, 'third-party payload must omit look ID');
   assert.deepEqual(Object.keys(scoped.tokens).sort(), [...APP_PUBLIC_THEME_TOKENS].sort());
   for (const forbidden of [
+    'call-decline-fill', 'call-action-label',
     'chrome', 'frame-surface', 'pane-surface',
     'mist', 'glass', 'lens', 'body-glass', 'card-glass',
     'frost', 'edge', 'panel-edge', 'shine', 'lift',
