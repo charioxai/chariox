@@ -183,8 +183,11 @@ export function createSettingsController({
       formWrap.classList.remove('hidden');
       formWrap.replaceChildren();
 
-      // Discovery names the route the provider wants as `recommendedAuth` (Gmail: oauth2): start on it, so "Sign in with Google" shows without touching the method.
-      const authKind = cfg.authKind || cfg.recommendedAuth || (cfg.oauth ? 'oauth2' : 'app_password');
+      // Discovery names the route the provider wants as `recommendedAuth` (Gmail: oauth2): start on it when Mail can sign in
+      // to that provider, so "Sign in with Google" shows without touching the method. A provider Mail has no sign-in for
+      // (Exchange autodiscover, a custom domain's autoconfig) stays on App password: OAuth there would have no button.
+      const signInProvider = Boolean(OAUTH_PROVIDER_SCOPES[(cfg.providerId || '').toLowerCase()]);
+      const authKind = cfg.authKind || (cfg.recommendedAuth === 'oauth2' && signInProvider ? 'oauth2' : cfg.oauth ? 'oauth2' : 'app_password');
       const authNote = document.createElement('div');
       authNote.className = 'reader-banner info';
       authNote.textContent =

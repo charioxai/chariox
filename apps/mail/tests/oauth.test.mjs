@@ -566,6 +566,20 @@ describe('Add Account starts on the route discovery recommends', () => {
     );
   });
 
+  it('Exchange autodiscover and a custom domain that list OAuth2 stay on App password: Mail has no sign-in for them', async () => {
+    for (const discovery of [
+      { found: true, source: 'autodiscover', providerId: 'exchange', authModes: ['oauth2', 'app_password'], recommendedAuth: 'oauth2', imap: { host: 'outlook.example.com', port: 993 }, smtp: { host: 'smtp.example.com', port: 587 } },
+      { found: true, source: 'autoconfig', providerId: 'autoconfig', authModes: ['oauth2', 'app_password'], recommendedAuth: 'oauth2', imap: { host: 'imap.example.org', port: 993 }, smtp: { host: 'smtp.example.org', port: 465 } },
+    ]) {
+      await withSettingsForm(
+        async (method) => (method === 'mail_setup_discover' ? discovery : undefined),
+        async ({ setupPanel }) => {
+          assert.equal(walk(setupPanel, (n) => n.tagName === 'SELECT')[0].value, 'app_password', discovery.providerId);
+        },
+      );
+    }
+  });
+
   it('a provider that recommends an app password does not offer Google sign-in', async () => {
     await withSettingsForm(
       async (method) => (method === 'mail_setup_discover'
