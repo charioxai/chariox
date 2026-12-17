@@ -868,3 +868,126 @@ async fn set_auto_lock_notifies_policy_watchers_and_reconciles_armed_deadlines()
     lock_rx.changed().await.expect("Lock notifies lock watcher");
     assert!(*lock_rx.borrow());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn power_key_short_press_tracking_and_kiosk_screen_state_file() {
+    let dir = TestTempDir::new("chariox-lock-power");
+    let controller = LockController::new(dir.path().join("device-lock.json"));
+
+    assert!(crate::device::lock::linux::key_capabilities_has_power_key(
+        "10000000000000 0",
+        64
+    ));
+    assert!(!crate::device::lock::linux::key_capabilities_has_power_key(
+        "0 0", 64
+    ));
+    assert!(crate::device::lock::linux::key_capabilities_has_power_key(
+        "100000 0 0 0",
+        32
+    ));
+
+    let timeval_len = std::mem::size_of::<libc::timeval>();
+    let event_len = std::mem::size_of::<libc::input_event>();
+    let mut press = vec![0u8; event_len];
+    press[timeval_len..timeval_len + 2].copy_from_slice(&1u16.to_ne_bytes());
+    press[timeval_len + 2..timeval_len + 4].copy_from_slice(&116u16.to_ne_bytes());
+    press[timeval_len + 4..timeval_len + 8].copy_from_slice(&1i32.to_ne_bytes());
+    assert_eq!(
+        crate::device::lock::linux::parse_input_event_power_key(&press),
+        Some(crate::device::lock::linux::PowerKeyEvent::Press)
+    );
+
+    let mut release = press.clone();
+    release[timeval_len + 4..timeval_len + 8].copy_from_slice(&0i32.to_ne_bytes());
+    assert_eq!(
+        crate::device::lock::linux::parse_input_event_power_key(&release),
+        Some(crate::device::lock::linux::PowerKeyEvent::Release)
+    );
+
+    let mut volume = press.clone();
+    volume[timeval_len + 2..timeval_len + 4].copy_from_slice(&114u16.to_ne_bytes());
+    assert_eq!(
+        crate::device::lock::linux::parse_input_event_power_key(&volume),
+        None
+    );
+
+    // Short press (< 1.5s) from an awake screen locks; long press (>= 1.5s) and
+    // wake-from-blanked presses do not.
+    let mut tracker = crate::device::lock::linux::PowerKeyTracker::default();
+    let t0 = std::time::Instant::now();
+    assert!(!tracker.on_event(crate::device::lock::linux::PowerKeyEvent::Press, t0, false));
+    assert!(tracker.on_event(
+        crate::device::lock::linux::PowerKeyEvent::Release,
+        t0 + Duration::from_millis(180),
+        false
+    ));
+    assert!(!tracker.on_event(
+        crate::device::lock::linux::PowerKeyEvent::Press,
+        t0 + Duration::from_secs(2),
+        false
+    ));
+    assert!(!tracker.on_event(
+        crate::device::lock::linux::PowerKeyEvent::Release,
+        t0 + Duration::from_secs(4),
+        false
+    ));
+    assert!(!tracker.on_event(
+        crate::device::lock::linux::PowerKeyEvent::Press,
+        t0 + Duration::from_secs(5),
+        true
+    ));
+    assert!(!tracker.on_event(
+        crate::device::lock::linux::PowerKeyEvent::Release,
+        t0 + Duration::from_millis(5150),
+        false
+    ));
+
+    // Kiosk screen state file (Row 1387): observes screen_blanked and ignores stale dead PIDs.
+    let runtime_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let screen_file = runtime_dir.join("chariox-kiosk-screen.json");
+    assert!(!crate::device::lock::linux::read_kiosk_screen_blanked(
+        Some(&runtime_dir)
+    ));
+    std::fs::write(&screen_file, r#"{"screen_blanked":true}"#).unwrap();
+    assert!(crate::device::lock::linux::read_kiosk_screen_blanked(Some(
+        &runtime_dir
+    )));
+    std::fs::write(
+        &screen_file,
+        format!(r#"{{"screen_blanked":true,"pid":{}}}"#, std::process::id()),
+    )
+    .unwrap();
+    assert!(crate::device::lock::linux::read_kiosk_screen_blanked(Some(
+        &runtime_dir
+    )));
+    std::fs::write(&screen_file, r#"{"screen_blanked":true,"pid":999999999}"#).unwrap();
+    assert!(!crate::device::lock::linux::read_kiosk_screen_blanked(
+        Some(&runtime_dir)
+    ));
+    std::fs::write(&screen_file, r#"{"screen_blanked":false}"#).unwrap();
+    assert!(!crate::device::lock::linux::read_kiosk_screen_blanked(
+        Some(&runtime_dir)
+    ));
+
+    // Without PIN, power/sleep lock is a no-op; with PIN, it locks and notifies subscribers.
+    assert!(!controller.lock_from_power_or_sleep().await);
+    controller
+        .run_command(
+            LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("2580"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    let mut lock_rx = controller.subscribe_lock_changes();
+    assert!(controller.lock_from_power_or_sleep().await);
+    assert!(controller.is_locked());
+    lock_rx.changed().await.unwrap();
+    assert!(*lock_rx.borrow());
+    assert!(!controller.lock_from_power_or_sleep().await);
+}
