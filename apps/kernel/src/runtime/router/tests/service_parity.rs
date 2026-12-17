@@ -447,7 +447,7 @@ async fn row_1140_notifications_inbox_and_subscriptions() {
         .await
         .unwrap()
     {
-        LocalDaemonResponse::PersonInbox { cards, mutes } => {
+        LocalDaemonResponse::PersonInbox { cards, mutes, .. } => {
             assert!(cards.is_empty());
             assert!(mutes.is_empty());
         }
