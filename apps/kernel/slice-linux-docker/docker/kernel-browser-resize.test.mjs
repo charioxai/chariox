@@ -45,27 +45,36 @@ test('MP-08/MP-10 a headed resize of the shown Tab draws a frame at the new size
  assert.deepEqual(calls[at('Page.captureScreenshot')],['Page.captureScreenshot',{format:'jpeg',quality:1,optimizeForSpeed:true,captureBeyondViewport:false}]);
  assert(at('Page.captureScreenshot')>at('layout')&&at('layout')>at('Browser.setWindowBounds'),'the frame is drawn after the window and the page took the new size');
 });
-test('MP-08/MP-10 a headed resize frame wait is bounded: a frame not drawn in time leaves the resize answered and named',async()=>{
- const {host,tab,calls}=fixture(),timings=[],send=(await host.browser.resolvePageTarget()).connection.send;
+test('MP-08/MP-10 a headed resize frame wait is best-effort and bounded: a frame not drawn or a failed read leaves the resize answered and named',async()=>{
+ const {host,tab}=fixture(),timings=[],send=(await host.browser.resolvePageTarget()).connection.send;
  host.timing=name=>timings.push(name);host.browser.inputCapture={visibility:async(connection,sessionId,wake)=>{assert.equal(wake,true,'a busy renderer counts as hidden');return true;}};
- host.browser.resolvePageTarget=async()=>({sessionId:'s',connection:{send:async(m,p,sessionId,options)=>{if(m!=='Page.captureScreenshot')return send(m,p);assert.deepEqual(options,{timeoutMs:1000});throw Object.assign(Error('browser CDP method Page.captureScreenshot timed out after 1000ms'),{code:'browser_cdp_timeout'});}}});
+ host.browser.resolvePageTarget=async()=>({sessionId:'s',connection:{send:async(m,p,sessionId,options)=>{if(m!=='Page.captureScreenshot')return send(m,p);assert.deepEqual(options,{timeoutMs:1000,presentationUnchanged:true});throw Object.assign(Error('browser CDP method Page.captureScreenshot timed out after 1000ms'),{code:'browser_cdp_timeout'});}}});
  assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});assert.deepEqual(timings,['resize_frame_timeout']);assert.deepEqual(host.resizeSettled,{width:900,height:600});
- host.browser.resolvePageTarget=async()=>({sessionId:'s',connection:{send:async(m,p)=>{if(m==='Page.captureScreenshot')throw Object.assign(Error('target closed'),{code:'browser_cdp_disconnected'});return send(m,p);}}});
- await assert.rejects(resizeBrowserPage(host,tab,{...command,width:902}),/target closed/,'any other failure is the answer');
+ host.browser.inputCapture={visibility:async()=>{throw Error('Execution context was destroyed');}};
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:902}),{width:902,height:600},'a navigation during the read does not fail the applied resize');
+ assert.deepEqual(timings,['resize_frame_timeout','resize_frame_failed']);assert.deepEqual(host.resizeSettled,{width:902,height:600});
 });
-// Review o#2405: the bound covers the presentation fence a desktop-bound browser puts around every capture, its restore included.
-test('MP-08/MP-10 a headed resize answers within its frame bound when the presentation fence restore hangs',async()=>{
- const {host,tab,calls}=fixture(),timings=[],{fenceScreenshotPresentation}=await import('./browser-capture-presentation.mjs');
- const connection={send:async(m,p)=>{calls.push([m,p]);if(m==='Browser.setWindowBounds')return {};if(m==='Browser.getWindowForTarget')return {windowId:7,bounds:{width:1280,height:888,windowState:'normal'}};
-  if(m==='Page.getFrameTree')return {frameTree:{frame:{id:'F'}}};if(m==='Page.createIsolatedWorld')return {executionContextId:3};
-  if(m==='Runtime.evaluate')return new Promise(()=>{});return {};}};
- fenceScreenshotPresentation(connection);host.timing=name=>timings.push(name);
- host.browser={resolvePageTarget:async()=>({sessionId:'s',connection}),inputCapture:{visibility:async()=>true}};
- const started=performance.now();
- assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
- const waited=performance.now()-started;
- assert(waited>=990&&waited<1500,`answered at the bound, not after the restore: ${Math.round(waited)} ms`);
- assert.deepEqual(timings,['resize_frame_timeout']);assert.deepEqual(host.resizeSettled,{width:900,height:600});
+// Review o#2405: on a desktop-bound browser every capture goes through the presentation fence. The frame capture changes no
+// presentation and bypasses it, so a renderer too busy for the fence's restore proof cannot leave the live view frozen.
+test('MP-08/MP-10 a headed resize leaves the presentation fence clean, also when the renderer is too busy to draw in time',async()=>{
+ const {fenceScreenshotPresentation}=await import('./browser-capture-presentation.mjs');
+ for(const busy of [false,true]){
+  const {host,tab,calls}=fixture(),timings=[];
+  const connection={send:async(m,p)=>{calls.push([m,p]);if(m==='Browser.getWindowForTarget')return {windowId:7,bounds:{width:1280,height:888,windowState:'normal'}};
+   if(m==='Page.captureScreenshot'&&busy)return new Promise(()=>{});if(m==='Runtime.evaluate')return new Promise(()=>{});return {};}};
+  fenceScreenshotPresentation(connection);host.timing=name=>timings.push(name);
+  host.browser={resolvePageTarget:async()=>({sessionId:'s',connection}),inputCapture:{visibility:async()=>true}};
+  const started=performance.now();
+  assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+  const waited=performance.now()-started;
+  assert(busy?waited>=990&&waited<1500:waited<500,`answered ${busy?'at the bound':'once drawn'}: ${Math.round(waited)} ms`);
+  assert.deepEqual(timings,busy?['resize_frame_timeout']:[]);assert.deepEqual(host.resizeSettled,{width:900,height:600});
+  assert(calls.some(call=>call[0]==='Page.captureScreenshot'),'the frame was asked for');
+  assert(!calls.some(call=>call[0]==='Runtime.evaluate'),'no restore proof runs for it');
+  const fence=connection.presentationFence;
+  assert.equal(fence.intervals.length,0,'the fence opened no interval');assert(fence.stable(Date.now()),'later native frames stay admitted');
+  assert.equal(await new Promise(resolve=>{fence.whenStable(()=>resolve(true));setTimeout(resolve,200,false);}),true,'a source waiting on the fence resumes');
+ }
 });
 test('MP-08/MP-10 a hidden Tab or a headless browser draws no frame on resize',async()=>{
  {const {host,tab,calls}=fixture();host.browser.inputCapture={visibility:async()=>false};await resizeBrowserPage(host,tab,command);assert(!calls.some(call=>call[0]==='Page.captureScreenshot'),'hidden: nothing to draw');}
