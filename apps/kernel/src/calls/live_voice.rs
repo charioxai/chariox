@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::config::UserCredentialVaultConfig;
 use crate::dictation::streaming::{pcm16_rms_dbfs, DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES};
@@ -19,9 +19,11 @@ use crate::voice_capabilities::{
 };
 
 use super::agent_call::{AgentConversation, CALL_RULES};
-use super::agent_loop::{resample_pcm16_linear, CallAudioSink};
+use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
+use super::playback_pacer::PlaybackPacer;
+use super::resampler::Pcm16Resampler;
 
 const CAPTURE_CHANNEL_CAPACITY: usize = 128;
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -259,6 +261,30 @@ pub async fn run_live_voice(
     };
 
     let mut outbound: VecDeque<u8> = VecDeque::new();
+    let mut pacer = PlaybackPacer::new();
+    let mut uplink_resampler = Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
+    let mut downlink_resampler: Option<Pcm16Resampler> = None;
+    let mut uplink_dropped_frames = 0u64;
+    // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
+    let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
+    let (uplink_err_tx, uplink_err_rx) = oneshot::channel::<DaemonError>();
+    let mut uplink_err_rx = Some(uplink_err_rx);
+    let uplink_task = {
+        let sessions = Arc::clone(&live.sessions);
+        let owner_id = live.owner_id.clone();
+        let session_id = live.session_id.clone();
+        tokio::spawn(async move {
+            while let Some(pcm) = uplink_rx.recv().await {
+                if let Err(error) = sessions
+                    .send_audio_pcm16(&owner_id, &session_id, &pcm)
+                    .await
+                {
+                    let _ = uplink_err_tx.send(error);
+                    break;
+                }
+            }
+        })
+    };
     // The opening line is under way: `open` asked for it.
     let mut response_active = true;
     let mut reply_on_line = false;
@@ -272,12 +298,21 @@ pub async fn run_live_voice(
     let mut caller_turn_open = false;
     let mut line_quiet_since = Instant::now();
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let failure: Option<DaemonError> = loop {
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let failure: Option<DaemonError> = 'voice: loop {
         if conversation.cancelled() {
             break None;
         }
+        let has_uplink_err_rx = uplink_err_rx.is_some();
         tokio::select! {
+            uplink_err = async {
+                uplink_err_rx.as_mut().expect("guarded").await
+            }, if has_uplink_err_rx => {
+                uplink_err_rx = None;
+                if let Ok(error) = uplink_err {
+                    break Some(error);
+                }
+            }
             frame = frame_rx.recv() => {
                 // The call's audio ended or broke: the call service ends the call.
                 let Some(frame) = frame else { break None };
@@ -294,9 +329,11 @@ pub async fn run_live_voice(
                         }
                     }
                 }
-                let pcm = resample_pcm16_linear(&frame, DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
-                if let Err(error) = live.sessions.send_audio_pcm16(&live.owner_id, &live.session_id, &pcm).await {
-                    break Some(error);
+                let pcm = uplink_resampler.process(&frame);
+                if !pcm.is_empty() {
+                    if let Err(mpsc::error::TrySendError::Full(_)) = uplink_tx.try_send(pcm) {
+                        uplink_dropped_frames += 1;
+                    }
                 }
             }
             _ = tick.tick() => {
@@ -325,27 +362,49 @@ pub async fn run_live_voice(
                     }
                 }
                 if !outbound.is_empty() {
-                    let frame: Vec<u8> = outbound.drain(..VAD_FRAME_BYTES.min(outbound.len())).collect();
-                    if sink.write_16khz_pcm(&frame).is_err() {
-                        break None;
+                    let due = pacer.frames_due(Instant::now());
+                    for _ in 0..due {
+                        if outbound.is_empty() {
+                            break;
+                        }
+                        let frame: Vec<u8> = outbound.drain(..VAD_FRAME_BYTES.min(outbound.len())).collect();
+                        if sink.write_16khz_pcm(&frame).is_err() {
+                            break 'voice None;
+                        }
+                        pacer.record_frame_written();
+                        spoke = true;
+                        if !reply_on_line {
+                            reply_on_line = true;
+                            reply_playing = true;
+                            conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
+                            conversation.log_reply_timing();
+                        }
                     }
-                    spoke = true;
-                    if !reply_on_line {
-                        reply_on_line = true;
-                        reply_playing = true;
-                        conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
-                        conversation.log_reply_timing();
+                } else if !response_active {
+                    pacer.reset_burst();
+                    if reply_playing {
+                        reply_playing = false;
+                        conversation.time(|timer| timer.reply_finished());
                     }
-                } else if reply_playing && !response_active {
-                    reply_playing = false;
-                    conversation.time(|timer| timer.reply_finished());
+                } else {
+                    pacer.note_tick(Instant::now());
                 }
                 conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
                     conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
-                    outbound.extend(resample_pcm16_linear(&pcm, sample_rate_hz, DEFAULT_CALL_SAMPLE_RATE_HZ));
+                    let resampler = match downlink_resampler.as_mut() {
+                        Some(existing) if existing.from_hz() == sample_rate_hz => existing,
+                        _ => {
+                            downlink_resampler = Some(Pcm16Resampler::new(
+                                sample_rate_hz,
+                                DEFAULT_CALL_SAMPLE_RATE_HZ,
+                            ));
+                            downlink_resampler.as_mut().expect("just inserted")
+                        }
+                    };
+                    outbound.extend(resampler.process(&pcm));
                 }
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
@@ -354,6 +413,10 @@ pub async fn run_live_voice(
                         conversation.barged_in();
                     }
                     outbound.clear();
+                    pacer.reset_burst();
+                    if let Some(resampler) = downlink_resampler.as_mut() {
+                        resampler.reset();
+                    }
                     let _ = sink.stop_playback();
                     response_active = false;
                 }
@@ -383,7 +446,13 @@ pub async fn run_live_voice(
                             response_active = true;
                             reply_on_line = false;
                         }
-                        DuplexMark::ResponseFinished => response_active = false,
+                        DuplexMark::ResponseFinished => {
+                            response_active = false;
+                            if let Some(resampler) = downlink_resampler.as_mut() {
+                                outbound.extend(resampler.flush());
+                                resampler.reset();
+                            }
+                        }
                     }
                 }
                 Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
@@ -397,6 +466,15 @@ pub async fn run_live_voice(
             },
         }
     };
+
+    drop(uplink_tx);
+    uplink_task.abort();
+    pacer.log_call_summary(
+        &conversation.call_id,
+        "live",
+        sink.underrun_count(),
+        uplink_dropped_frames,
+    );
 
     let failure = failure.map(|error| live.failure(&error));
     let _ = sink.stop_playback();

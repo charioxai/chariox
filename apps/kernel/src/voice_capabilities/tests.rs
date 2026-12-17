@@ -137,8 +137,12 @@ fn openai_realtime_codec_builds_the_ga_session_update() {
     let pcm_24k = serde_json::json!({ "type": "audio/pcm", "rate": 24_000 });
     assert_eq!(session["audio"]["input"]["format"], pcm_24k);
     assert_eq!(
+        session["audio"]["input"]["noise_reduction"]["type"],
+        "near_field"
+    );
+    assert_eq!(
         session["audio"]["input"]["transcription"]["model"],
-        "gpt-4o-mini-transcribe"
+        "gpt-4o-transcribe"
     );
     assert_eq!(
         session["audio"]["input"]["turn_detection"]["type"],
