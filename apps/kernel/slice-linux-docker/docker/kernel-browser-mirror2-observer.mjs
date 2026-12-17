@@ -551,7 +551,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         listened.add(root);
         if (root.nodeType === 9) for (const type of ['loading', 'loadingdone', 'loadingerror']) root.fonts.addEventListener(type, wake, { signal: listening.signal });
         const listen = (type, fn) => root.addEventListener(type, fn, { capture: true, passive: true, signal: listening.signal });
-        if (root.nodeType === 9) listen('readystatechange', wake);
+        if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
         listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; dirty.scroll.add(target.nodeType === 9 ? target.documentElement : target); wake(); });
@@ -1676,12 +1676,34 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return grown ? [left, top, right - left, bottom - top] : null;
     };
+    // Row 1218 Fix 4: when a document has an active fullscreenElement (top layer), any opaque tile
+    // outside that fullscreen subtree (e.g. YouTube #cinematics ambient canvases or background inline
+    // players) is completely occluded and must not open/keep a live region video stream or still.
+    const inSubtree = (root, target) => {
+      for (let at = target, depth = 0; at && depth < DEPTH; depth++) {
+        if (at === root) return true;
+        at = at.parentElement ?? (at.parentNode instanceof ShadowRoot ? at.parentNode.host : null);
+      }
+      return false;
+    };
+    const fullscreenOccluded = node => {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++) {
+        const doc = at.ownerDocument;
+        const fs = doc?.fullscreenElement ?? doc?.webkitFullscreenElement ?? null;
+        if (fs && !inSubtree(fs, at)) return true;
+        const frame = doc?.defaultView?.frameElement;
+        if (!frame || doc === document) break;
+        at = frame;
+      }
+      return false;
+    };
     // Opaque regions visible now, in top-level viewport CSS pixels. A closed root's region also gives the box its content
     // paints (ink), which its still covers.
     const opaqueBoxes = () => {
       const out = [];
       for (const [id, node] of nodes) {
         if (kindOf.get(id) !== 'tile' && !foreign.has(id) || !node.isConnected) continue;
+        if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
         if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node); out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}) }); }
@@ -1693,6 +1715,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const regionShape = id => {
       const node = live(id), kind = kindOf.get(id);
       if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) throw new Error('mirror2 region required');
+      if (invisible(node) || fullscreenOccluded(node)) throw new Error('mirror2 region invisible');
       const intersect = (a,b) => { const x=Math.max(a[0],b[0]),y=Math.max(a[1],b[1]);return [x,y,Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-x),Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-y)]; };
       // Row 489: a closed root's content can paint outside its host's box (Chromium's PDF body is 0 high, its viewer
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
@@ -1720,12 +1743,136 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node=live(id);
       return kindOf.get(id)==='tile'&&node.namespaceURI===HTML&&['video','canvas','object','embed'].includes(node.localName)?node:null;
     };
+    const opaqueElementColor = color => {
+      if (!color || color === 'transparent') return false;
+      const rgba = /^rgba?\(\s*[\d.]+\s*[,\s]\s*[\d.]+\s*[,\s]\s*[\d.]+\s*(?:[,/]\s*([\d.]+%?)\s*)?\)$/.exec(color.trim());
+      if (!rgba) return false;
+      if (rgba[1] === undefined) return true;
+      const alpha = rgba[1].endsWith('%') ? parseFloat(rgba[1]) / 100 : parseFloat(rgba[1]);
+      return Number.isFinite(alpha) && alpha >= 0.999;
+    };
+    // Row 1218 Fix 4: detect when a background <canvas> (e.g. YouTube #cinematics ambient glow)
+    // is completely hidden behind an opaque solid-background container (e.g. #movie_player) at its
+    // center and four inset corners, so it does not open a wasted 60 fps region video stream.
+    const occludedByOpaqueElement = node => {
+      if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
+      const doc = node.ownerDocument, view = doc?.defaultView;
+      if (!view || typeof doc.elementsFromPoint !== 'function') return false;
+      const r = node.getBoundingClientRect();
+      if (!(r.width > 2 && r.height > 2)) return false;
+      const left = Math.max(r.left + 1, 0), top = Math.max(r.top + 1, 0), right = Math.min(r.right - 1, view.innerWidth - 1), bottom = Math.min(r.bottom - 1, view.innerHeight - 1);
+      if (right <= left || bottom <= top) return false;
+      let cover = null;
+      for (const [x, y] of [[(left + right) / 2, (top + bottom) / 2], [left, top], [right, top], [left, bottom], [right, bottom]]) {
+        const stack = doc.elementsFromPoint(x, y), at = stack.indexOf(node);
+        // Require `at > 0` so pointer-events:none overlay canvases (at < 0) are never mistaken as behind body/wrappers.
+        if (at <= 0) return false;
+        const above = stack.slice(0, at).find(e => {
+          if (e === node || e.contains(node) || node.contains(e)) return false;
+          const b = e.getBoundingClientRect();
+          if (b.left > r.left + 0.5 || b.top > r.top + 0.5 || b.right < r.right - 0.5 || b.bottom < r.bottom - 0.5) return false;
+          const st = getComputedStyle(e);
+          if (st.visibility !== 'visible' || st.opacity !== '1' || st.mixBlendMode !== 'normal' || st.clipPath !== 'none' || (st.maskImage ?? st.webkitMaskImage ?? 'none') !== 'none') return false;
+          if ([st.borderTopLeftRadius, st.borderTopRightRadius, st.borderBottomLeftRadius, st.borderBottomRightRadius].some(v => parseFloat(v) > 0)) return false;
+          return opaqueElementColor(st.backgroundColor);
+        });
+        if (!above || (cover && above !== cover)) return false;
+        cover = above;
+      }
+      if (!cover) return false;
+      for (let a = cover.parentElement, d = 0; a && d < DEPTH; d++, a = a.parentElement) {
+        if (a.contains(node)) break;
+        const st = getComputedStyle(a);
+        if (st.opacity !== '1' || st.mixBlendMode !== 'normal' || st.clipPath !== 'none') return false;
+      }
+      return true;
+    };
+    const effectiveOpacity = node => {
+      let op = 1;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const v = Number(getComputedStyle(at).opacity);
+        if (Number.isFinite(v)) op *= v;
+        if (op <= 0) return 0;
+      }
+      return op;
+    };
+    // Row 1218 Fix 6: a purely decorative non-interactive blurred <canvas> backdrop (e.g. YouTube
+    // #cinematics ambient glow, which crossfades two opacity-cycling canvases every 5 s behind the
+    // player) must not open a 60 fps region video overlay or churn leases on opacity swaps; Mirror2's
+    // opaqueBoxes() stills still paint it in its real CSS z-order behind the player.
+    const blurredAmbientCanvas = node => {
+      if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
+      if (getComputedStyle(node).pointerEvents !== 'none') return false;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const filter = getComputedStyle(at).filter;
+        if (filter && filter !== 'none' && /\bblur\(\s*(?:[1-9]\d*(?:\.\d+)?|0?\.[1-9]\d*)/i.test(filter)) return true;
+      }
+      return false;
+    };
+    const measureRegion = id => {
+      const node = nodes.get(id);
+      if (!node?.isConnected || node.nodeType !== 1 && node.nodeType !== 3) return { missing: 'stale' };
+      const kind = kindOf.get(id);
+      if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) return { missing: 'kind' };
+      if (fullscreenOccluded(node)) return { missing: 'fullscreen' };
+      if (invisible(node)) return { missing: 'invisible' };
+      try {
+        return { box: regionShape(id) };
+      } catch (error) {
+        const msg = String(error?.message ?? '');
+        if (msg.includes('offscreen')) return { missing: 'offscreen' };
+        if (msg.includes('transformed')) return { missing: 'transformed' };
+        if (msg.includes('frame unavailable')) return { missing: 'frame' };
+        return { missing: 'shape' };
+      }
+    };
     const regionBoxes = () => {
       const out=[];
       for(const [id] of nodes) if(kindOf.get(id)==='tile'||foreign.has(id)) {
-        try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped => no capability
+        const node = nodes.get(id);
+        if (node && blurredAmbientCanvas(node)) continue;
+        try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped/invisible => no capability
       }
-      return out;
+      if (out.length <= 1) return out;
+      const mainIds = out.filter(b => !foreign.has(b.id)).map(b => b.id);
+      const covers = mainIds.length > 1 ? coveredBy(mainIds) : {};
+      const visible = out.filter(b => {
+        if (covers[b.id]) return false;
+        const node = nodes.get(b.id);
+        if (node && occludedByOpaqueElement(node)) return false;
+        return true;
+      });
+      if (visible.length <= 1) return visible;
+      // Row 1218 Fix 4/6: deduplicate stacked composited <canvas> regions sharing the exact same
+      // viewport clip rect; break equal paintRank ties (e.g. pointer-events:none) by higher
+      // effective opacity and keep the existing earlier canvas on ties instead of flipping.
+      const sameClip = (a, b) => a.length === 4 && b.length === 4 && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2 && Math.abs(a[2] - b[2]) <= 2 && Math.abs(a[3] - b[3]) <= 2;
+      const paintRank = b => {
+        const node = nodes.get(b.id);
+        const doc = node?.ownerDocument;
+        if (!node || !doc || typeof doc.elementsFromPoint !== 'function') return Infinity;
+        const stack = doc.elementsFromPoint(b.clip[0] + b.clip[2] / 2, b.clip[1] + b.clip[3] / 2);
+        const idx = stack.indexOf(node);
+        return idx >= 0 ? idx : Infinity;
+      };
+      const kept = [];
+      for (const b of visible) {
+        const node = nodes.get(b.id);
+        const isCanvas = Boolean(node && node.namespaceURI === HTML && node.localName === 'canvas');
+        if (!isCanvas) { kept.push(b); continue; }
+        const dupIdx = kept.findIndex(other => {
+          const onode = nodes.get(other.id);
+          return onode && onode.namespaceURI === HTML && onode.localName === 'canvas' && sameClip(other.clip, b.clip);
+        });
+        if (dupIdx < 0) { kept.push(b); continue; }
+        const prevNode = nodes.get(kept[dupIdx].id);
+        const prevRank = paintRank(kept[dupIdx]), nextRank = paintRank(b);
+        const prevOp = prevNode ? effectiveOpacity(prevNode) : 0, nextOp = node ? effectiveOpacity(node) : 0;
+        if (nextRank < prevRank || (nextRank === prevRank && nextOp > prevOp)) kept[dupIdx] = b;
+      }
+      return kept;
     };
     // A viewport screenshot of a region already holds its compositing (any transform beyond a translation,
     // also size-preserving ones like rotate(180deg) or scaleX(-1); a filter; opacity or blending on it, an
@@ -1881,7 +2028,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (alphaKept(style) && aligned && style.visibility === 'visible') {
             // A video can carry transparency (VP9 with alpha): its current frame's alpha is proven like a canvas bitmap's.
             if (node.localName === 'video') {
-              if (node.readyState >= 2 && ['fill', 'cover'].includes(style.objectFit) && fillsBox(node, style, node.videoWidth, node.videoHeight)) {
+              if (node.readyState >= 2 && ['fill', 'cover', 'contain'].includes(style.objectFit) && fillsBox(node, style, node.videoWidth, node.videoHeight)) {
                 if (node.videoWidth * node.videoHeight > COVER_PROBE_PIXELS) throw Error('cover too large to prove');
                 const probe = new OffscreenCanvas(node.videoWidth, node.videoHeight), g = probe.getContext('2d');
                 g.drawImage(node, 0, 0); const data = g.getImageData(0, 0, node.videoWidth, node.videoHeight).data; let all = true;
@@ -2358,6 +2505,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
       return btoa(binary);
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
