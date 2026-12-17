@@ -2330,7 +2330,7 @@ mod no_wait_tests {
             }
         }
 
-        let (_temp, state) = test_runtime_state("no-wait-timeout-wrapper");
+        let (_temp, router, state) = test_runtime_state("no-wait-timeout-wrapper");
         let guard = crate::process_spawn::command("sh")
             .args([
                 "-c",
@@ -2404,7 +2404,7 @@ mod no_wait_tests {
                 durable: true,
                 reattach_only: false,
             };
-            let err = submit_without_waiting(&state, &subshell, &req)
+            let err = submit_without_waiting(&router, &state, &subshell, &req)
                 .await
                 .expect_err("transient timeout holder without ancestor must be refused");
             assert_eq!(err.code, "kernel_access_holder_unavailable", "{err:?}");
@@ -2417,7 +2417,7 @@ mod no_wait_tests {
                 holder_pid: Some(wrapper.pid),
                 ..req
             };
-            let explicit_err = submit_without_waiting(&state, &subshell, &explicit_req)
+            let explicit_err = submit_without_waiting(&router, &state, &subshell, &explicit_req)
                 .await
                 .expect_err("explicit --holder-pid pointing to timeout must be refused");
             assert_eq!(
@@ -2440,7 +2440,7 @@ mod no_wait_tests {
             durable: true,
             reattach_only: false,
         };
-        let response = submit_without_waiting(&state, &peer, &req)
+        let response = submit_without_waiting(&router, &state, &peer, &req)
             .await
             .expect("no-wait under timeout with long-lived ancestor should return pending");
         let status = match response {
