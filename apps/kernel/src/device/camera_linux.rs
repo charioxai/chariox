@@ -19,11 +19,13 @@ const TIMED_OUT: &str = "Camera operation timed out.";
 /// gave their first picture in 0.4-0.5 s (imx376 and imx371, 12-17, the first captures after a PipeWire restart),
 /// so this is twenty times the measured time; the tool is stopped with an interrupt first (`STOP_GRACE`).
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Sensors that are not offered. On the OnePlus 6 the rear imx519 never delivers a frame through libcamera
-/// 0.4.0's PipeWire node (rc 124 after 20 s, in the plain and the product pipeline), and stopping it with requests
-/// still queued aborts PipeWire (`pipeline_handler.cpp:375 queuedRequests_.empty()`), which takes the phone's call
-/// audio with it. Nothing may start it until its stall is understood.
-const STALL_PRONE_SENSORS: [&str; 1] = ["imx519"];
+/// Known stall-prone `(node.nick, api.libcamera.path)` pairs excluded from discovery. On the OnePlus 6 (`sdm845`),
+/// the rear `imx519` at `/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a` never delivers a frame through libcamera
+/// 0.4.0's PipeWire node and stopping it with requests still queued aborts PipeWire (`pipeline_handler.cpp:375`),
+/// taking the phone's call audio with it. Scoping to both `device.api == "libcamera"` and the OnePlus 6 device-tree
+/// path keeps working IMX519 cameras on other Linux hardware (e.g. Raspberry Pi) available.
+const STALL_PRONE_LIBCAMERA_SENSORS: [(&str, &str); 1] =
+    [("imx519", "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a")];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Pictures a `libcamerasrc` stream has to pass before ending (`identity eos-after` stops on the Nth buffer,
@@ -228,14 +230,21 @@ impl LinuxCameraBackend {
         }
     }
 
-    /// After a failed capture the node serials may be old (PipeWire restarted): read the list again next time, and
-    /// keep the old one only as the answer for a `pw-dump` that fails.
+    /// After a failed capture the node serials may be old (PipeWire restarted): mark the cached list past
+    /// `NODE_LIST_TTL` so the next request re-runs `pw-dump`, without moving an older timestamp forward (so
+    /// `NODE_LIST_FALLBACK` still expires on schedule). If monotonic uptime is shorter than `NODE_LIST_TTL`, drop
+    /// the cached list outright.
     pub(crate) fn expire_node_list(&self) {
         if let Ok(mut last) = self.last_pipewire_nodes.lock() {
-            if let Some((at, _)) = last.as_mut() {
-                *at = Instant::now()
-                    .checked_sub(NODE_LIST_TTL)
-                    .unwrap_or_else(Instant::now);
+            match Instant::now().checked_sub(NODE_LIST_TTL) {
+                Some(expired) => {
+                    if let Some((at, _)) = last.as_mut() {
+                        if *at > expired {
+                            *at = expired;
+                        }
+                    }
+                }
+                None => *last = None,
             }
         }
     }
@@ -649,12 +658,14 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             .and_then(Value::as_str)
             .or_else(|| props.get("device.product.name").and_then(Value::as_str))
             .unwrap_or("camera");
-        if STALL_PRONE_SENSORS.contains(&nick) {
+        let libcamera_path = props.get("api.libcamera.path").and_then(Value::as_str);
+        if api == "libcamera"
+            && libcamera_path
+                .is_some_and(|path| STALL_PRONE_LIBCAMERA_SENSORS.contains(&(nick, path)))
+        {
             continue;
         }
-        let id = props
-            .get("api.libcamera.path")
-            .and_then(Value::as_str)
+        let id = libcamera_path
             .or_else(|| props.get("node.name").and_then(Value::as_str))
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("pw-camera-{serial}"));
@@ -1002,6 +1013,9 @@ pub(crate) fn stop_gracefully(child: &mut std::process::Child) {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(25));
+                }
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
                 }
             }
         }

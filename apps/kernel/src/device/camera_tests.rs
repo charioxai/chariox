@@ -1378,3 +1378,273 @@ async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
         "{err}"
     );
 }
+
+#[test]
+fn imx519_exclusion_is_scoped_to_oneplus6_sdm845_path_only() {
+    use super::camera_linux::parse_pipewire_camera_nodes;
+
+    let mut dump = oneplus6_pipewire_dump();
+    // Add a working Raspberry Pi IMX519 camera on a different libcamera device-tree path.
+    dump.as_array_mut().unwrap().push(json!({
+        "id": 90,
+        "type": "PipeWire:Interface:Node",
+        "info": { "props": {
+            "api.libcamera.location": "back",
+            "api.libcamera.path": "/base/soc/i2c0mux/i2c@1/imx519@1a",
+            "api.libcamera.rotation": 0,
+            "device.api": "libcamera",
+            "media.class": "Video/Source",
+            "media.role": "Camera",
+            "node.nick": "imx519",
+            "object.serial": 120
+        } }
+    }));
+
+    let nodes = parse_pipewire_camera_nodes(&dump, false);
+    let ids: Vec<&str> = nodes.iter().map(|n| n.device.id.as_str()).collect();
+    assert!(
+        !ids.contains(&"/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a"),
+        "OnePlus 6 sdm845 imx519 must stay excluded: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"/base/soc/i2c0mux/i2c@1/imx519@1a"),
+        "non-OnePlus imx519 must be retained: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10"),
+        "OnePlus 6 imx376 must remain available: {ids:?}"
+    );
+}
+
+#[test]
+fn expire_node_list_does_not_rejuvenate_stale_cache_past_fallback_deadline() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-expire-node-list");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    std::fs::write(temp.path().join("pipewire-0"), "").unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools.clone()),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+
+    // Populate the cache with a successful pw-dump.
+    assert!(!backend.discover_cameras().unwrap().is_empty());
+
+    // Make pw-dump fail so discovery depends on the 120 s fallback window.
+    let pw_dump = std::path::PathBuf::from(&tools).join("pw-dump");
+    std::fs::write(&pw_dump, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&pw_dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Age the cache past NODE_LIST_FALLBACK (120 s), then call expire_node_list():
+    // it must NOT move the timestamp forward back to 30 s.
+    backend.age_node_list(Duration::from_secs(130));
+    backend.expire_node_list();
+    let err = backend.discover_cameras().unwrap_err();
+    assert!(
+        err.to_string().contains("camera service is busy"),
+        "expired fallback cache must not be rejuvenated by expire_node_list(): {err}"
+    );
+}
+
+#[tokio::test]
+async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_viewfinder() {
+    let temp = TestTempDir::new("camera-viewfinder-idle-indicator");
+    let save_dir = temp.path().join("Pictures/Camera");
+    let env = super::DeviceEnvironment {
+        settings_dir: temp.path().join("settings"),
+        system_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
+        session_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
+        backlight_dir: temp.path().join("backlight"),
+        runtime_dir: Some(temp.path().join("runtime")),
+        tool_path: None,
+        rfkill: temp.path().join("rfkill"),
+        rfkill_dir: temp.path().join("rfkill_dir"),
+        lock_state_path: temp.path().join("device-lock.json"),
+        waits: super::DeviceWaits::default(),
+    };
+    let services =
+        DeviceServices::with_mock_camera_idle_timeout(env, save_dir, Duration::from_millis(120));
+    let mut watch = services.follow(super::Followed::Area(DeviceArea::Camera));
+
+    let CameraResult::State { state } = services
+        .handle_camera_for_actor(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: None,
+            },
+            "ui",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(state.active.in_use);
+    assert!(state.active.viewfinder_open);
+    tokio::time::timeout(Duration::from_secs(1), watch.changed())
+        .await
+        .expect("panel notified on start");
+
+    // Simulate closing the Camera tab where pagehide drops StopViewfinder: after the idle timeout
+    // elapses with no PreviewFrame, the watchdog clears in_use and notifies the camera panel watch.
+    tokio::time::timeout(Duration::from_secs(2), watch.changed())
+        .await
+        .expect("panel notified when idle watchdog cleared in_use");
+
+    let CameraResult::State { state } = services
+        .handle_camera_for_actor(CameraCommand::Status {}, "ui")
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(
+        !state.active.in_use && !state.active.viewfinder_open,
+        "idle watchdog must clear in_use and viewfinder_open: {:?}",
+        state.active
+    );
+    assert_eq!(state.active.active_camera_id, None);
+    assert_eq!(state.active.actor, None);
+}
+
+#[tokio::test]
+async fn slow_failing_preview_frame_refreshes_activity_and_keeps_viewfinder_open() {
+    use super::camera::{CameraBackend, CameraController, CaptureOutput};
+    use super::panel::Panels;
+    use std::sync::Arc;
+
+    struct SlowFailingPreviewBackend {
+        delay: Duration,
+    }
+
+    impl CameraBackend for SlowFailingPreviewBackend {
+        fn service_name(&self) -> &'static str {
+            "Test"
+        }
+        fn discover_cameras(
+            &self,
+        ) -> Result<Vec<crate::local::CameraDevice>, crate::error::DaemonError> {
+            Ok(vec![crate::local::CameraDevice {
+                id: "test-back".into(),
+                name: "Test Back".into(),
+                facing: CameraFacing::Back,
+                resolutions: vec![CameraResolution {
+                    width: 640,
+                    height: 480,
+                }],
+                has_flash: false,
+                min_zoom_tenths: 10,
+                max_zoom_tenths: 20,
+                rotation_degrees: 0,
+            }])
+        }
+        fn set_torch(&self, _enabled: bool) -> Result<(), crate::error::DaemonError> {
+            Ok(())
+        }
+        fn preview_frame(
+            &self,
+            _camera: &crate::local::CameraDevice,
+            _resolution: CameraResolution,
+            _zoom_tenths: u16,
+            _flash: CameraFlashMode,
+        ) -> Result<CaptureOutput, crate::error::DaemonError> {
+            std::thread::sleep(self.delay);
+            Err(crate::error::DaemonError::MachineRequest {
+                code: "camera_capture_failed".into(),
+                message: "The back camera did not respond.".into(),
+            })
+        }
+        fn capture_photo(
+            &self,
+            _camera: &crate::local::CameraDevice,
+            _resolution: CameraResolution,
+            _zoom_tenths: u16,
+            _flash: CameraFlashMode,
+            _output_path: &Path,
+        ) -> Result<CaptureOutput, crate::error::DaemonError> {
+            unreachable!()
+        }
+        fn capture_video(
+            &self,
+            _camera: &crate::local::CameraDevice,
+            _resolution: CameraResolution,
+            _zoom_tenths: u16,
+            _flash: CameraFlashMode,
+            _duration_seconds: u8,
+            _output_path: &Path,
+        ) -> Result<CaptureOutput, crate::error::DaemonError> {
+            unreachable!()
+        }
+    }
+
+    let temp = TestTempDir::new("camera-slow-failing-preview");
+    let controller = Arc::new(
+        CameraController::with_backend(
+            Arc::new(SlowFailingPreviewBackend {
+                delay: Duration::from_millis(220),
+            }),
+            temp.path().join("camera.json"),
+            temp.path().join("Pictures/Camera"),
+        )
+        .with_viewfinder_idle_timeout(Duration::from_millis(120)),
+    );
+    let panels = Panels::new();
+
+    controller
+        .run(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap();
+
+    // Failing preview lasts longer than idle_timeout (220 ms > 120 ms), so the watchdog wakes
+    // while preview holds capture_lock. Unconditional refresh must keep viewfinder_open true.
+    let err = controller
+        .run(CameraCommand::PreviewFrame {}, "ui", &panels)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("did not respond"), "{err}");
+
+    // Yield briefly so the woken watchdog acquires capture_lock and re-checks activity.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(
+        state.active.viewfinder_open && state.active.in_use,
+        "slow failing preview must not let watchdog close the viewfinder immediately: {:?}",
+        state.active
+    );
+
+    // After another idle period with no polls, the watchdog still cleans up.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(
+        !state.active.viewfinder_open && !state.active.in_use,
+        "watchdog must still close viewfinder after subsequent idle period: {:?}",
+        state.active
+    );
+}

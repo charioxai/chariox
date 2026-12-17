@@ -248,6 +248,28 @@ impl DeviceServices {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_mock_camera_idle_timeout(
+        environment: DeviceEnvironment,
+        save_dir: PathBuf,
+        idle_timeout: Duration,
+    ) -> Self {
+        let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let camera = std::sync::Arc::new(
+            camera::CameraController::with_mock_backend(&environment.settings_dir, save_dir)
+                .with_viewfinder_idle_timeout(idle_timeout),
+        );
+        Self {
+            bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
+            lock,
+            camera,
+            environment,
+            panels: Panels::new(),
+            radio_lock: tokio::sync::Mutex::new(()),
+            notification_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
     pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
         self.camera.policy()
     }
@@ -361,8 +383,9 @@ impl DeviceServices {
     pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
         let environment = self.environment.clone();
         let lock = self.lock.clone();
+        let camera = self.camera.clone();
         self.panels.follow(followed, move |tell| async move {
-            follow_source(&environment, &lock, followed, &tell).await
+            follow_source(&environment, &lock, &camera, followed, &tell).await
         })
     }
 
@@ -600,6 +623,7 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 async fn follow_source(
     environment: &DeviceEnvironment,
     lock: &lock::LockController,
+    camera: &std::sync::Arc<camera::CameraController>,
     followed: Followed,
     tell: &Tell,
 ) {
@@ -637,7 +661,12 @@ async fn follow_source(
         Followed::Area(DeviceArea::Lock) => {
             lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
         }
-        Followed::Area(DeviceArea::Camera) => {}
+        Followed::Area(DeviceArea::Camera) => {
+            let mut rx = camera.subscribe();
+            while rx.changed().await.is_ok() {
+                tell.changed();
+            }
+        }
     }
 }
 

@@ -320,11 +320,33 @@ async function updateSettings(patch) {
   }
 }
 
+function isViewfinderClosedError(err) {
+  return (
+    err?.code === 'camera_viewfinder_closed' ||
+    String(err?.message || '').includes('Camera viewfinder closed')
+  );
+}
+
 async function fetchPreviewFrame() {
   if (state.previewBusy || state.capturing) return;
   state.previewBusy = true;
   try {
-    const res = await call('camera_preview_frame', {});
+    let res;
+    try {
+      res = await call('camera_preview_frame', {});
+    } catch (err) {
+      if (
+        !document.hidden &&
+        el('camera-app').dataset.view !== 'gallery' &&
+        isViewfinderClosedError(err)
+      ) {
+        const started = await call('camera_viewfinder_start', {});
+        if (started?.state) applyCameraState(started.state);
+        res = await call('camera_preview_frame', {});
+      } else {
+        throw err;
+      }
+    }
     if (res?.state) applyCameraState(res.state);
     if (res?.frame?.data_base64) {
       el('viewfinder-img').src = `data:${res.frame.mime_type};base64,${res.frame.data_base64}`;
@@ -482,9 +504,29 @@ function wireEvents() {
     el('camera-app').dataset.view = 'gallery';
   });
 
-  el('btn-close-gallery').addEventListener('click', () => {
+  el('btn-close-gallery').addEventListener('click', async () => {
     closeLightbox();
+    try {
+      const res = await call('camera_viewfinder_start', {});
+      if (res?.state) applyCameraState(res.state);
+    } catch (err) {
+      showBanner(err?.message || 'Could not restart camera viewfinder.');
+    }
     el('camera-app').dataset.view = 'capture';
+    await fetchPreviewFrame();
+  });
+
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden || state.capturing || el('camera-app').dataset.view === 'gallery') {
+      return;
+    }
+    try {
+      const res = await call('camera_viewfinder_start', {});
+      if (res?.state) applyCameraState(res.state);
+    } catch (err) {
+      showBanner(err?.message || 'Could not restart camera viewfinder.');
+    }
+    await fetchPreviewFrame();
   });
 
   el('btn-lightbox-back').addEventListener('click', closeLightbox);
