@@ -116,7 +116,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
-         network/nm-connectivity.sh network/nm-connectivity.conf; do
+         network/nm-connectivity.sh network/nm-connectivity.conf camera/camera-access.sh; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -139,6 +139,10 @@ for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | gr
 if (( ${#missing[@]} )); then
   act "apt-get install ${missing[*]}" bash -c "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ${missing[*]}"
 else ok "packages present: ${PACKAGES[*]}"; fi
+
+# --- 2b. Camera: the kernel's owner is in the groups that open the cameras and the torch (row 1157). Before step 3 starts
+# the owner's user manager (lingering), so a first provision's kernel starts holding them.
+if (( DRY )); then bash "$here/camera/camera-access.sh" --user "$U" --dry-run; else bash "$here/camera/camera-access.sh" --user "$U"; fi
 
 # --- 3. Owner's user manager: lingering, memory protection, bwrap ------------------------------
 if [[ -e /var/lib/systemd/linger/$U ]]; then ok "lingering on for $U"; else act "enable lingering for $U" loginctl enable-linger "$U"; fi
@@ -477,6 +481,12 @@ sub=$(cat "/sys/fs/cgroup$cg/cgroup.subtree_control")
 [[ $(stat -c %U "/sys/fs/cgroup$cg/cgroup.subtree_control") == "$U" ]] || die "kernel cgroup $cg is not delegated to $U"
 [[ -d /sys/fs/cgroup$cg/apps ]] || die "kernel cgroup has no apps subtree"
 ok "kernel active, cgroup $cg delegated to $U (subtree: $sub; apps: $(cat "/sys/fs/cgroup$cg/apps/cgroup.subtree_control"))"
+# The Camera needs the groups in the running kernel too. A kernel started before this run keeps the groups it had: that is
+# said, not failed, because this script never restarts the phone's session; a missing group is a failure.
+kernel_pid=$(as_user systemctl --user show -p MainPID --value chariox-kernel.service)
+cam_rc=0; bash "$here/camera/camera-access.sh" --user "$U" --check --pid "$kernel_pid" || cam_rc=$?
+(( cam_rc == 0 || cam_rc == 3 )) || die "camera access check failed (see above)"
+CAMERA=; (( cam_rc == 3 )) && CAMERA="restart $U's user manager once (reboot, or systemctl restart user@$UID_.service) so the running kernel holds the camera groups"
 for t in "${SLEEP_TARGETS[@]}"; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || die "$t is not masked: the phone can still suspend"; done
 ok "suspend off"
 if [[ -n $LOCKDOWN ]]; then
@@ -496,4 +506,5 @@ else
   fi
 fi
 [[ -n $CALL_AUDIO ]] && say "$CALL_AUDIO"
+[[ -n $CAMERA ]] && say "$CAMERA"
 [[ -n $ENROLL ]] && say "provisioned and enrolled." || say "provisioned. A kernel not linked to an owner account yet links with --enroll <Chariox web app address>; a linked one stays linked."
