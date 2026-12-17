@@ -1263,6 +1263,9 @@ async function startChangeFeedLoop() {
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         state.revision = feed.latest ?? state.revision;
         await refreshAll();
+        // An agent's mail_open_add_account: show Add Account with the address filled in; the person signs in.
+        const addAccount = Array.isArray(feed.changes) ? feed.changes.findLast((c) => c?.delta?.kind === 'open_add_account') : null;
+        if (addAccount) settings.open(state, 'setup', { email: addAccount.delta.detail?.email ?? null });
       }
     } catch {
       await new Promise((r) => setTimeout(r, 3000));

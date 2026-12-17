@@ -14,6 +14,7 @@ import {
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailSyncEngine } from '../runtime/sync-engine.mjs';
 import { MailActions } from '../runtime/actions.mjs';
+import { discoverMailConfig } from '../runtime/autoconfig.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -538,5 +539,136 @@ describe('classifyMailAuthError & MailSyncEngine error handling', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// The row that holds the "Sign in with <provider>" button hides itself when the form's method is not OAuth.
+const offlineDiscovery = (email) => discoverMailConfig(email, {
+  fetchFn: async () => { throw new Error('offline'); },
+  dns: { resolveMx: async () => [], resolveSrv: async () => [] },
+});
+const signInRowHidden = (setupPanel) => {
+  const row = walk(setupPanel, (n) => (n.children ?? []).some((c) => c.tagName === 'BUTTON' && c.textContent === 'Sign in with Google'))[0];
+  return row.classList.contains('hidden');
+};
+
+describe('Add Account starts on the route discovery recommends', () => {
+  it('a Gmail address shows "Sign in with Google" without touching the Authentication method', async () => {
+    const discovery = await offlineDiscovery('alice@gmail.com');
+    assert.equal(discovery.recommendedAuth, 'oauth2', 'the real Gmail record names OAuth as its route');
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover' ? discovery : undefined),
+      async ({ setupPanel }) => {
+        const method = walk(setupPanel, (n) => n.tagName === 'SELECT')[0];
+        assert.equal(method.value, 'oauth2');
+        assert.equal(signInRowHidden(setupPanel), false);
+      },
+    );
+  });
+
+  it('Exchange autodiscover and a custom domain that list OAuth2 stay on App password: Mail has no sign-in for them', async () => {
+    for (const discovery of [
+      { found: true, source: 'autodiscover', providerId: 'exchange', authModes: ['oauth2', 'app_password'], recommendedAuth: 'oauth2', imap: { host: 'outlook.example.com', port: 993 }, smtp: { host: 'smtp.example.com', port: 587 } },
+      { found: true, source: 'autoconfig', providerId: 'autoconfig', authModes: ['oauth2', 'app_password'], recommendedAuth: 'oauth2', imap: { host: 'imap.example.org', port: 993 }, smtp: { host: 'smtp.example.org', port: 465 } },
+    ]) {
+      await withSettingsForm(
+        async (method) => (method === 'mail_setup_discover' ? discovery : undefined),
+        async ({ setupPanel }) => {
+          assert.equal(walk(setupPanel, (n) => n.tagName === 'SELECT')[0].value, 'app_password', discovery.providerId);
+        },
+      );
+    }
+  });
+
+  it('a provider that recommends an app password does not offer Google sign-in', async () => {
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover'
+        ? { found: true, source: 'autoconfig', providerId: 'generic', recommendedAuth: 'app_password', imap: { host: 'imap.example.com', port: 993 }, smtp: { host: 'smtp.example.com', port: 465 } }
+        : undefined),
+      async ({ setupPanel }) => {
+        assert.equal(walk(setupPanel, (n) => n.tagName === 'SELECT')[0].value, 'app_password');
+      },
+    );
+  });
+});
+
+describe('mail_open_add_account (agent asks Mail to show Add Account)', () => {
+  it('records one open_add_account change with the address and nothing else', () => {
+    const dir = makeTempDir('chariox-mail-open-add-');
+    try {
+      const actions = new MailActions({ db: new MailDatabase(dir) });
+      assert.deepEqual(actions.mailOpenAddAccount({ email: ' Alice@Gmail.com ' }), { ok: true, email: 'Alice@Gmail.com' });
+      const { changes } = actions.viewChanges({ since: 0 });
+      assert.equal(changes.length, 1);
+      assert.equal(changes[0].delta.kind, 'open_add_account');
+      assert.deepEqual(changes[0].delta.detail, { email: 'Alice@Gmail.com' });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses anything that is not a single address, and records nothing', () => {
+    const dir = makeTempDir('chariox-mail-open-add-');
+    try {
+      const actions = new MailActions({ db: new MailDatabase(dir) });
+      for (const email of [undefined, '', 'alice', 'a@b', 'a b@c.d', 'a@b.c, d@e.f', 7, `${'x'.repeat(250)}@a.bc`]) {
+        assert.throws(() => actions.mailOpenAddAccount({ email }), (err) => err.code === 'INVALID_INPUT', String(email));
+      }
+      assert.deepEqual(actions.viewChanges({ since: 0 }).changes, []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is declared for agents and the person with the same input, and answered by the runtime', () => {
+    const root = path.join(import.meta.dirname, '..');
+    const tool = JSON.parse(fs.readFileSync(path.join(root, 'schemas/tools.json'), 'utf8')).tools.find((t) => t.name === 'mail_open_add_account');
+    const action = JSON.parse(fs.readFileSync(path.join(root, 'schemas/ui-actions.json'), 'utf8')).uiActions.find((a) => a.name === 'mail_open_add_account');
+    assert.ok(tool && action, 'declared in tools.json and ui-actions.json');
+    assert.deepEqual(action.inputSchema, tool.inputSchema);
+    assert.equal(action.effect, 'write');
+    assert.match(fs.readFileSync(path.join(root, 'runtime/index.mjs'), 'utf8'), /mail_open_add_account: \(input\) => actions\.mailOpenAddAccount\(input\)/);
+  });
+
+  it('Settings opened with an address fills it in and discovers its servers', async () => {
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover' ? await offlineDiscovery('carol@gmail.com') : undefined),
+      async ({ controller, setupPanel, calls }) => {
+        calls.length = 0;
+        controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup', { email: 'carol@gmail.com' });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value, 'carol@gmail.com');
+        assert.deepEqual(calls.filter((c) => c.method === 'mail_setup_discover').map((c) => c.input), [{ email: 'carol@gmail.com' }]);
+        assert.equal(signInRowHidden(setupPanel), false, 'Google route selected, Sign in with Google offered');
+      },
+    );
+  });
+});
+
+describe('Add Account on a phone: what the screen shows', () => {
+  it('the Settings tabs never shrink into each other (flex-shrink: 0 on .settings-tab)', () => {
+    const css = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
+    const block = /\.settings-tab \{([^}]*)\}/.exec(css)?.[1] ?? '';
+    assert.match(block, /flex-shrink:\s*0/, 'a tab keeps its own width; the row scrolls instead');
+    assert.match(block, /white-space:\s*nowrap/);
+  });
+
+  it('a provider with a Sign in button shows no CLI grant command; an app-password provider still shows it', async () => {
+    const statusOf = (setupPanel) => walk(setupPanel, (n) => typeof n.textContent === 'string' && n.textContent.startsWith('Found settings via'))[0]?.textContent ?? '';
+    const gmail = await offlineDiscovery('alice@gmail.com');
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover' ? gmail : undefined),
+      async ({ setupPanel }) => {
+        assert.match(statusOf(setupPanel), /^Found settings via ispdb \(google\)\.$/);
+      },
+    );
+    await withSettingsForm(
+      async (method) => (method === 'mail_setup_discover'
+        ? { found: true, source: 'autoconfig', providerId: 'generic', recommendedAuth: 'app_password', imap: { host: 'imap.example.com', port: 993 }, smtp: { host: 'smtp.example.com', port: 465 } }
+        : undefined),
+      async ({ setupPanel }) => {
+        assert.match(statusOf(setupPanel), /CLI grant: \/app account grant /);
+      },
+    );
   });
 });
