@@ -57,7 +57,9 @@ function waitOf(liveness: AgentLiveness): { readonly first: Wait; readonly more:
 function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
   const age = formatWaitAge(now - wait.since_ms)
   switch (wait.kind) {
-    case "background_command": return `${short(withoutNoun(wait.text, ["command", "terminal"]))} (${age})`
+    // A command or process the agent yielded on runs beside it, not in its turn: the person reads it as a wait in the
+    // background, never as the agent's own foreground command stuck for this long (row 1282).
+    case "background_command": return `${short(withoutNoun(wait.text, ["command", "terminal"]))}, in background (${age})`
     case "command_held": return `${short(wait.text)} held for ${wait.resource ?? "room"} (${age})`
     case "command_paused": return `${short(wait.text)} paused for ${wait.resource ?? "room"} (${age})`
     case "timer": {
