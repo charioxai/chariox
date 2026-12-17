@@ -56,7 +56,8 @@ pub(crate) use credential_environment::{
 };
 mod executable_resolution;
 pub(crate) use executable_resolution::{
-    provider_catalog_executables_revision, provider_executable_revision, ProviderCliEnvironment,
+    cached_provider_version_probe, provider_catalog_executables_revision,
+    provider_executable_revision, ProviderCliEnvironment,
 };
 mod external_observation;
 pub(crate) use account_handoff::encode_account_handoff;

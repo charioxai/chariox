@@ -664,6 +664,21 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.direct_frames(&user)
     }
 
+    /// L3: keeps a display subscription and browser activity fresh while direct frames stream
+    /// or hand over back to Node without crossing `protected_request_admitted`.
+    pub(crate) fn touch_kernel_browser_display_subscription(
+        &self,
+        caller: &crate::runtime::command::KernelCommand,
+        subscription_id: &str,
+    ) {
+        let user = self.provider_account_authority_owner_user_id(
+            &crate::runtime::command::command_caller_user_id(caller),
+        );
+        self.owned
+            .kernel_browser_host
+            .touch_display_subscription(&user, subscription_id);
+    }
+
     pub(crate) async fn kernel_browser_display_request(
         &self,
         caller: &crate::runtime::command::KernelCommand,

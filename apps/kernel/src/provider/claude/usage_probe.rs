@@ -28,28 +28,35 @@ pub(crate) fn probe_claude_skill_version(
     executable: &Path,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, DaemonError> {
-    let (status, bytes) = run_claude_capture(
+    crate::provider::cached_provider_version_probe(
+        "claude:skill-version",
         executable,
-        environment,
-        &["--version"],
-        None,
-        Duration::from_secs(8),
-        "Claude native skill version",
-    )?;
-    if !status.success() || bytes.len() > 512 {
-        return Err(probe_error(
-            "Claude did not report a bounded version identity".into(),
-        ));
-    }
-    let version = std::str::from_utf8(&bytes)
-        .map_err(|_| probe_error("Claude version is not UTF-8".into()))?
-        .trim();
-    if version.is_empty() || version.chars().any(char::is_control) {
-        return Err(probe_error(
-            "Claude did not report a valid version identity".into(),
-        ));
-    }
-    Ok(version.into())
+        || {
+            let (status, bytes) = run_claude_capture(
+                executable,
+                environment,
+                &["--version"],
+                None,
+                Duration::from_secs(8),
+                "Claude native skill version",
+            )?;
+            if !status.success() || bytes.len() > 512 {
+                return Err(probe_error(
+                    "Claude did not report a bounded version identity".into(),
+                ));
+            }
+            let version = std::str::from_utf8(&bytes)
+                .map_err(|_| probe_error("Claude version is not UTF-8".into()))?
+                .trim();
+            if version.is_empty() || version.chars().any(char::is_control) {
+                return Err(probe_error(
+                    "Claude did not report a valid version identity".into(),
+                ));
+            }
+            Ok(version.into())
+        },
+        probe_error,
+    )
 }
 
 /// Why Claude did not accept an account credential.

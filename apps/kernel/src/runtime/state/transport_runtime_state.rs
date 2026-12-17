@@ -93,6 +93,7 @@ impl KernelRuntimeState {
         if self.owned.kernel_browser_host.reclaim_idle_takeovers() {
             self.schedule_agent_lifecycle_sweep();
         }
+        self.owned.kernel_browser_host.schedule_idle_browser_reap();
         let now = crate::session::unix_epoch_ms();
         let next = self
             .owned

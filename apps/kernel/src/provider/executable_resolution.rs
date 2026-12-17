@@ -1,9 +1,83 @@
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const VERSION_PROBE_CACHE_MAX_ENTRIES: usize = 64;
+const VERSION_PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedVersionEntry {
+    value: Result<String, String>,
+    recorded_at: Instant,
+}
+
+static VERSION_PROBE_CACHE: OnceLock<Mutex<HashMap<(String, String), CachedVersionEntry>>> =
+    OnceLock::new();
+
+/// Runs a provider CLI `--version` probe at most once per `(namespace, binary_revision)`.
+/// `provider_executable_revision` fingerprints the canonical binary (`dev`, `ino`, `len`,
+/// `mtime`) and sibling `package.json`, so an in-place upgrade invalidates the cache
+/// immediately without restarting the kernel. Failed probes are cached briefly so a broken
+/// binary cannot hot-loop child spawns on idle polls.
+pub(crate) fn cached_provider_version_probe<E>(
+    namespace: &'static str,
+    executable: &Path,
+    probe: impl FnOnce() -> Result<String, E>,
+    from_cached_error: impl FnOnce(String) -> E,
+) -> Result<String, E>
+where
+    E: std::fmt::Display,
+{
+    let Some(revision) = provider_executable_revision(executable) else {
+        return probe();
+    };
+    let key = (namespace.to_owned(), revision);
+    let cache = VERSION_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let map = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = map.get(&key) {
+            match &entry.value {
+                Ok(version) => return Ok(version.clone()),
+                Err(message) if entry.recorded_at.elapsed() < VERSION_PROBE_NEGATIVE_TTL => {
+                    return Err(from_cached_error(message.clone()));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let result = probe();
+    let recorded_at = Instant::now();
+    let stored = match &result {
+        Ok(version) => Ok(version.clone()),
+        Err(error) => Err(error.to_string()),
+    };
+    let mut map = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if map.len() >= VERSION_PROBE_CACHE_MAX_ENTRIES && !map.contains_key(&key) {
+        map.retain(|_, entry| {
+            entry.value.is_ok() || entry.recorded_at.elapsed() < VERSION_PROBE_NEGATIVE_TTL
+        });
+        if map.len() >= VERSION_PROBE_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.recorded_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
+    map.insert(
+        key,
+        CachedVersionEntry {
+            value: stored,
+            recorded_at,
+        },
+    );
+    result
+}
 
 /// Fingerprint of an installed provider CLI on disk so long-lived catalog
 /// helpers and cached model lists notice an in-place upgrade without restarting
