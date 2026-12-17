@@ -1994,6 +1994,9 @@ test("MP-08/MP-10: a focus event that leaves the reported focus unchanged keeps 
     await evaluate("document.querySelector('#a').focus();true");
     const snapshot = await next(), ids = Object.fromEntries(elements(snapshot).filter(([, tag]) => tag === "input").map(([id, , attrs]) => [attrs.id, id]));
     assert.equal(snapshot.focused, ids.a);
+    // Landing 18: the font stacks re-scan after the snapshot wakes an armed poll once, about 400 ms later, with no ops.
+    // Take that packet before arming the poll this test counts.
+    await new Promise(resolve => setTimeout(resolve, 500)); await next();
     const connection = host.browser.connection, send = connection.send;
     let waits = 0;
     connection.send = (method, params, session) => { if (method === "Runtime.evaluate" && params?.expression?.includes(".waitDrain(")) waits++; return send.call(connection, method, params, session); };
