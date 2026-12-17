@@ -1651,3 +1651,187 @@ fn wrong_origin_and_host_refusals_name_bound_and_requested_without_leaking_secre
         "{err}"
     );
 }
+
+#[test]
+fn oauth_client_lookup_finds_vault_new_secret_by_description_and_parses_google_json() {
+    let google_json = r#"{"installed":{"client_id":"12345.apps.googleusercontent.com","client_secret":"GOCSPX-test-secret"}}"#;
+    let vault = Arc::new(MemoryVaultStore::default());
+    vault
+        .set_secret(
+            "oauth-test",
+            "owner-bd1d799ce6d4c3d165b2ebd630c982aa",
+            google_json,
+        )
+        .unwrap();
+    let credential = UserCredentialConfig {
+        id: "owner-bd1d799ce6d4c3d165b2ebd630c982aa".to_string(),
+        description: Some("oauth-client-google".to_string()),
+        source: UserCredentialSourceConfig::Vault {
+            key: "owner-bd1d799ce6d4c3d165b2ebd630c982aa".to_string(),
+        },
+        allowed_hosts: vec![],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: None,
+    };
+    assert_eq!(
+        vault
+            .find_secret("oauth-test", "oauth-client-google")
+            .unwrap(),
+        None,
+        "direct raw key is absent as in Vault -> New secret"
+    );
+    let service = RuntimeSecretService::with_vault_store(vec![credential], "oauth-test", vault);
+    let raw = service
+        .vault_secret_for_oauth_client("oauth-client-google")
+        .unwrap()
+        .expect("description-matched Vault entry must resolve");
+    let parsed = crate::runtime::app_oauth::OAuthClientVaultConfig::parse(raw.as_str())
+        .expect("Google installed JSON must parse");
+    assert_eq!(parsed.client_id, "12345.apps.googleusercontent.com");
+    assert_eq!(
+        parsed.client_secret.as_deref().map(String::as_str),
+        Some("GOCSPX-test-secret")
+    );
+}
+
+#[test]
+fn oauth_client_lookup_prefers_direct_key_then_id_then_exact_then_case_insensitive_description() {
+    let vault_entry = |id: &str, desc: Option<&str>, key: &str| UserCredentialConfig {
+        id: id.to_string(),
+        description: desc.map(str::to_string),
+        source: UserCredentialSourceConfig::Vault {
+            key: key.to_string(),
+        },
+        allowed_hosts: vec![],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: None,
+    };
+    let env_entry = UserCredentialConfig {
+        id: "env-google".to_string(),
+        description: Some("oauth-client-google".to_string()),
+        source: UserCredentialSourceConfig::Env {
+            name: "UNUSED_ENV".to_string(),
+        },
+        allowed_hosts: vec![],
+        allowed_uses: vec![UserCredentialUse::Env],
+        injection: UserCredentialInjectionConfig::Env,
+        metadata: None,
+    };
+
+    // Case-insensitive description matches when exact description is absent; env source is ignored.
+    let vault = Arc::new(MemoryVaultStore::default());
+    vault
+        .set_secret("oauth-test", "owner-ci", "secret-ci")
+        .unwrap();
+    let ci_service = RuntimeSecretService::with_vault_store(
+        vec![
+            env_entry.clone(),
+            vault_entry("owner-ci", Some("  OAuth-Client-Google  "), "owner-ci"),
+            // Dangling direct-key metadata must not shadow a valid description match.
+            vault_entry(
+                "oauth-client-google",
+                Some("dangling"),
+                "oauth-client-google",
+            ),
+        ],
+        "oauth-test",
+        vault.clone(),
+    );
+    assert_eq!(
+        ci_service
+            .vault_secret_for_oauth_client("oauth-client-google")
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("secret-ci")
+    );
+
+    // Exact trimmed description beats case-insensitive description.
+    vault
+        .set_secret("oauth-test", "owner-exact", "secret-exact")
+        .unwrap();
+    let exact_service = RuntimeSecretService::with_vault_store(
+        vec![
+            vault_entry("owner-ci", Some("OAuth-Client-Google"), "owner-ci"),
+            vault_entry("owner-exact", Some(" oauth-client-google "), "owner-exact"),
+        ],
+        "oauth-test",
+        vault.clone(),
+    );
+    assert_eq!(
+        exact_service
+            .vault_secret_for_oauth_client("oauth-client-google")
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("secret-exact")
+    );
+
+    // Exact id pointing to another Vault key beats description.
+    vault
+        .set_secret("oauth-test", "custom-key", "secret-by-id")
+        .unwrap();
+    let id_service = RuntimeSecretService::with_vault_store(
+        vec![
+            vault_entry("owner-exact", Some("oauth-client-google"), "owner-exact"),
+            vault_entry("oauth-client-google", Some("other"), "custom-key"),
+        ],
+        "oauth-test",
+        vault.clone(),
+    );
+    assert_eq!(
+        id_service
+            .vault_secret_for_oauth_client("oauth-client-google")
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("secret-by-id")
+    );
+
+    // Direct raw Vault key beats everything else.
+    vault
+        .set_secret("oauth-test", "oauth-client-google", "secret-direct")
+        .unwrap();
+    assert_eq!(
+        id_service
+            .vault_secret_for_oauth_client("oauth-client-google")
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("secret-direct")
+    );
+}
+
+#[test]
+fn oauth_client_lookup_refuses_ambiguous_description_matches_without_leaking_secret() {
+    let secret_a = "GOCSPX-secret-alpha-never-log";
+    let secret_b = "GOCSPX-secret-beta-never-log";
+    let vault = Arc::new(MemoryVaultStore::default());
+    vault.set_secret("oauth-test", "owner-a", secret_a).unwrap();
+    vault.set_secret("oauth-test", "owner-b", secret_b).unwrap();
+    let entry = |id: &str| UserCredentialConfig {
+        id: id.to_string(),
+        description: Some("oauth-client-google".to_string()),
+        source: UserCredentialSourceConfig::Vault {
+            key: id.to_string(),
+        },
+        allowed_hosts: vec![],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: None,
+    };
+    let service = RuntimeSecretService::with_vault_store(
+        vec![entry("owner-a"), entry("owner-b")],
+        "oauth-test",
+        vault,
+    );
+    let err = service
+        .vault_secret_for_oauth_client("oauth-client-google")
+        .expect_err("ambiguous description matches must be refused");
+    let message = err.to_string();
+    assert!(message.contains("multiple Vault entries match"));
+    assert!(!message.contains(secret_a));
+    assert!(!message.contains(secret_b));
+}

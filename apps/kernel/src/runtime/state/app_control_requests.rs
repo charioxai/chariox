@@ -1442,4 +1442,59 @@ mod tests {
             AppWorkerPhase::Stopped
         );
     }
+
+    #[test]
+    fn load_client_config_finds_vault_new_secret_entry_by_description() {
+        use crate::config::{
+            CredentialVaultBackend, UserCredentialConfig, UserCredentialInjectionConfig,
+            UserCredentialSourceConfig, UserCredentialUse, UserCredentialVaultConfig,
+        };
+        use crate::runtime::app_oauth::OAuthVaultFlowStore;
+
+        crate::test_support::isolated_env_test!();
+        let temp = crate::test_support::TestTempDir::new("r1358-oauth-vault");
+        let vault_path = temp.path().join("vault.enc");
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault_path,
+            "test-passkey-r1358",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let vault_config = UserCredentialVaultConfig {
+            backend: CredentialVaultBackend::CharioxEncrypted,
+            service: "chariox-r1358-test".to_string(),
+            path: vault_path.to_string_lossy().into_owned(),
+            ..UserCredentialVaultConfig::default()
+        };
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let service =
+            crate::secret::RuntimeSecretService::with_vault_config(vec![], &vault_config).unwrap();
+        let google_json = r#"{"installed":{"client_id":"r1358-client.apps.googleusercontent.com","client_secret":"GOCSPX-r1358-secret"}}"#;
+        let credential = UserCredentialConfig {
+            id: "owner-bd1d799ce6d4c3d165b2ebd630c982aa".to_string(),
+            description: Some("oauth-client-google".to_string()),
+            source: UserCredentialSourceConfig::Vault {
+                key: "owner-bd1d799ce6d4c3d165b2ebd630c982aa".to_string(),
+            },
+            allowed_hosts: vec![],
+            allowed_uses: vec![UserCredentialUse::Browser],
+            injection: UserCredentialInjectionConfig::Browser,
+            metadata: None,
+        };
+        service
+            .upsert_vault_backed_credential_with_secret(&registry, credential, google_json, true)
+            .unwrap();
+
+        let store = KernelVaultOAuthFlowStore { vault_config };
+        let loaded = store
+            .load_client_config("oauth-client-google")
+            .expect("load_client_config must resolve Vault -> New secret entry by description");
+        assert_eq!(loaded.client_id, "r1358-client.apps.googleusercontent.com");
+        assert_eq!(
+            loaded.client_secret.as_deref().map(String::as_str),
+            Some("GOCSPX-r1358-secret")
+        );
+
+        let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
+    }
 }
