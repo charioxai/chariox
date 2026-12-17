@@ -45,6 +45,8 @@ struct Settings {
     /// None migrates an already downloaded model or remote selection from earlier releases.
     configured: Option<bool>,
     service: DictationProvider,
+    /// True once the user explicitly selected a service via `SetService`.
+    service_explicit: bool,
     /// Each person's recognition languages; without an entry, the phone's language.
     recognition: HashMap<String, languages::LanguageChoice>,
 }
@@ -134,16 +136,18 @@ impl DictationService {
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
-        self.handle_with_provider(owner, command, vault, self.selected_service())
+        let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
+        self.handle_with_resolution(owner, command, vault, provider, auto_selected)
             .await
     }
 
-    pub(crate) async fn handle_with_provider(
+    pub(crate) async fn handle_with_resolution(
         self: &Arc<Self>,
         owner: &str,
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
     ) -> Result<DictationResult, DaemonError> {
         let result = match command {
             DictationCommand::Status => Ok(DictationResult::Status {
@@ -189,6 +193,13 @@ impl DictationService {
                 })
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
+                if provider != DictationProvider::Local {
+                    return Err(refuse(
+                        "dictation_partial_unsupported",
+                        "Streaming partial transcription is available with local Whisper.",
+                        false,
+                    ));
+                }
                 let partial = self.transcribe_partial(owner, &upload_id).await?;
                 Ok(DictationResult::PartialTranscript {
                     text: partial.text,
@@ -198,22 +209,35 @@ impl DictationService {
                 })
             }
             DictationCommand::Transcribe { upload_id, .. } => {
-                self.transcribe_with_provider(owner, &upload_id, vault.clone(), provider)
-                    .await
+                self.transcribe_with_resolution(
+                    owner,
+                    &upload_id,
+                    vault.clone(),
+                    provider,
+                    auto_selected,
+                )
+                .await
             }
         }?;
         Ok(match result {
             DictationResult::Status { mut status } => {
-                if let Some(key) = status.vault_key.as_deref() {
-                    status.key_state = match read_key(vault.as_ref(), key) {
-                        Ok(_) => DictationKeyState::Saved,
-                        Err(DaemonError::RelayTransport { code, .. })
-                            if code == "dictation_vault_locked" =>
-                        {
-                            DictationKeyState::Locked
-                        }
-                        Err(_) => DictationKeyState::Missing,
-                    };
+                let (effective, effective_auto) = self.resolved_service(owner, vault.as_ref());
+                if effective_auto {
+                    status.service = effective;
+                    status.configured = true;
+                    status.vault_key = vault_key(owner, effective);
+                    status.key_state = DictationKeyState::Saved;
+                } else if status.service != DictationProvider::Local {
+                    status.key_state =
+                        match read_provider_key(owner, status.service, vault.as_ref()) {
+                            Ok(_) => DictationKeyState::Saved,
+                            Err(DaemonError::RelayTransport { code, .. })
+                                if code == "dictation_vault_locked" =>
+                            {
+                                DictationKeyState::Locked
+                            }
+                            Err(_) => DictationKeyState::Missing,
+                        };
                 }
                 DictationResult::Status { status }
             }
@@ -223,6 +247,31 @@ impl DictationService {
 
     pub(crate) fn selected_service(&self) -> DictationProvider {
         self.lock().settings.service
+    }
+
+    /// Quality-first service resolution: when the owner has not explicitly pinned a service and
+    /// dictation has not been cleared, an unlocked OpenAI key in Vault (dictation or shared Voice)
+    /// promotes dictation to OpenAI (`gpt-transcribe`) with clean local fallback on transient failure.
+    pub(crate) fn resolved_service(
+        &self,
+        owner: &str,
+        vault: Option<&crate::config::UserCredentialVaultConfig>,
+    ) -> (DictationProvider, bool) {
+        let (configured, selected, explicit) = {
+            let inner = self.lock();
+            (
+                inner.settings.configured,
+                inner.settings.service,
+                inner.settings.service_explicit,
+            )
+        };
+        if configured == Some(false) || explicit || selected != DictationProvider::Local {
+            return (selected, false);
+        }
+        if read_provider_key(owner, DictationProvider::Openai, vault).is_ok() {
+            return (DictationProvider::Openai, true);
+        }
+        (DictationProvider::Local, false)
     }
 
     pub(crate) fn model_ready(&self) -> bool {
@@ -330,6 +379,7 @@ impl DictationService {
             next.configured = Some(configured);
             if !configured {
                 next.service = DictationProvider::Local;
+                next.service_explicit = false;
             }
             self.save_settings(&next)?;
             inner.settings = next;
@@ -349,6 +399,7 @@ impl DictationService {
             let mut next = inner.settings.clone();
             next.service = service;
             next.configured = Some(true);
+            next.service_explicit = true;
             self.save_settings(&next)?;
             inner.settings = next;
         }
@@ -377,18 +428,28 @@ impl DictationService {
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
-        self.transcribe_with_provider(owner, upload_id, vault, self.selected_service())
+        let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
+        self.transcribe_with_resolution(owner, upload_id, vault, provider, auto_selected)
             .await
     }
 
-    async fn transcribe_with_provider(
+    async fn transcribe_with_resolution(
         self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
     ) -> Result<DictationResult, DaemonError> {
-        if self.selected_service() != provider {
+        let service_changed = {
+            let inner = self.lock();
+            if auto_selected {
+                inner.settings.configured == Some(false) || inner.settings.service_explicit
+            } else {
+                inner.settings.service != provider
+            }
+        };
+        if service_changed {
             return Err(refuse("dictation_service_changed", "The dictation service changed while waiting for the Vault. Record again with the selected service.", true));
         }
 
@@ -410,7 +471,22 @@ impl DictationService {
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
             )
         };
+        let started = std::time::Instant::now();
+        let pcm_bytes = pcm.len();
+        let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
+        let rms_dbfs = (pcm16_rms_dbfs(&pcm) * 10.0).round() / 10.0;
         if pcm.len() < MIN_SPEECH_BYTES {
+            log_dictation_outcome(
+                provider_label(provider),
+                auto_selected,
+                None,
+                pcm_bytes,
+                duration_ms,
+                rms_dbfs,
+                started.elapsed().as_millis() as u64,
+                true,
+                Some("too_short"),
+            );
             return Ok(DictationResult::Transcript {
                 text: String::new(),
                 language: language.label(),
@@ -423,53 +499,135 @@ impl DictationService {
                 true,
             )
         })?;
+        let local_attempted = Arc::new(std::sync::atomic::AtomicBool::new(
+            provider == DictationProvider::Local,
+        ));
+        let fallback_reason_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
         }
         let service = self.clone();
-        let key = vault_key(owner, provider);
+        let owner_owned = owner.to_owned();
+        let local_attempted_inner = local_attempted.clone();
+        let fallback_reason_inner = fallback_reason_slot.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
-                return service
+                let heard = service
                     .engine
                     .transcribe(
                         &service.spec.path(&service.dir),
                         &pcm16_to_f32(&pcm),
                         &language,
                     )
-                    .map_err(|message| refuse("dictation_transcription_failed", &message, true));
+                    .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
+                return Ok(heard);
             }
-            let key = read_key(
-                vault.as_ref(),
-                key.as_deref().expect("remote service has a Vault handle"),
-            )?;
-            let text = service
+            let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
+            match service
                 .services
-                .transcribe(provider, &key, &pcm, language.forced())?;
-            Ok(Transcription {
-                text,
-                language: language.label(),
-            })
+                .transcribe(provider, &key, &pcm, language.forced())
+            {
+                Ok(text) => Ok(Transcription {
+                    text,
+                    language: language.label(),
+                }),
+                Err(remote_err)
+                    if auto_selected
+                        && service.model_ready()
+                        && fallback_error_code(&remote_err).is_some() =>
+                {
+                    *fallback_reason_inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        fallback_error_code(&remote_err).map(str::to_owned);
+                    local_attempted_inner.store(true, Ordering::SeqCst);
+                    service.model_use.fetch_add(1, Ordering::SeqCst);
+                    let heard = service
+                        .engine
+                        .transcribe(
+                            &service.spec.path(&service.dir),
+                            &pcm16_to_f32(&pcm),
+                            &language,
+                        )
+                        .map_err(|message| {
+                            refuse("dictation_transcription_failed", &message, true)
+                        })?;
+                    Ok(heard)
+                }
+                Err(remote_err) => Err(remote_err),
+            }
         })
         .await;
-        if provider == DictationProvider::Local {
+        let used_local = local_attempted.load(Ordering::SeqCst);
+        if used_local {
             self.release_model_when_idle();
         }
-        let heard = attempt.map_err(|_| {
-            refuse(
-                "dictation_transcription_failed",
-                "Transcription stopped unexpectedly. Try again.",
-                true,
-            )
-        })??;
-        Ok(DictationResult::Transcript {
-            text: if provider == DictationProvider::Local {
-                spoken_text(&heard.text)
-            } else {
-                heard.text
-            },
-            language: heard.language,
-        })
+        let fallback_reason = fallback_reason_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let actual_provider = if used_local {
+            "local"
+        } else {
+            provider_label(provider)
+        };
+        let outcome = match attempt {
+            Ok(Ok(heard)) => {
+                let text = if used_local {
+                    spoken_text(&heard.text)
+                } else {
+                    heard.text
+                };
+                log_dictation_outcome(
+                    actual_provider,
+                    auto_selected,
+                    fallback_reason.as_deref(),
+                    pcm_bytes,
+                    duration_ms,
+                    rms_dbfs,
+                    started.elapsed().as_millis() as u64,
+                    text.is_empty(),
+                    None,
+                );
+                Ok(DictationResult::Transcript {
+                    text,
+                    language: heard.language,
+                })
+            }
+            Ok(Err(error)) => {
+                log_dictation_outcome(
+                    actual_provider,
+                    auto_selected,
+                    fallback_reason.as_deref(),
+                    pcm_bytes,
+                    duration_ms,
+                    rms_dbfs,
+                    started.elapsed().as_millis() as u64,
+                    true,
+                    error_code_of(&error),
+                );
+                Err(error)
+            }
+            Err(_) => {
+                log_dictation_outcome(
+                    actual_provider,
+                    auto_selected,
+                    fallback_reason.as_deref(),
+                    pcm_bytes,
+                    duration_ms,
+                    rms_dbfs,
+                    started.elapsed().as_millis() as u64,
+                    true,
+                    Some("dictation_transcription_failed"),
+                );
+                Err(refuse(
+                    "dictation_transcription_failed",
+                    "Transcription stopped unexpectedly. Try again.",
+                    true,
+                ))
+            }
+        };
+        outcome
     }
 
     /// Runs a bounded streaming partial transcription on the current upload snapshot
@@ -633,6 +791,99 @@ fn vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     Some(format!("dictation-{owner}-{name}"))
+}
+
+/// Shared owner-scoped Voice Vault handle (`voice-<sha256(owner)>-<provider>`) so a key already
+/// saved in Settings → Voice also powers dictation without re-entry.
+fn shared_voice_vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
+    let voice_provider = match provider {
+        DictationProvider::Local => return None,
+        DictationProvider::Openai => crate::voice::VoiceProvider::Openai,
+        DictationProvider::Elevenlabs => crate::voice::VoiceProvider::Elevenlabs,
+    };
+    crate::voice::vault_key(owner, voice_provider)
+}
+
+fn read_provider_key(
+    owner: &str,
+    provider: DictationProvider,
+    vault: Option<&crate::config::UserCredentialVaultConfig>,
+) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+    let primary = vault_key(owner, provider).ok_or_else(|| {
+        refuse(
+            "dictation_no_key",
+            "Add your speech service API key in Settings → Dictation, then try again.",
+            false,
+        )
+    })?;
+    match read_key(vault, &primary) {
+        Ok(secret) => Ok(secret),
+        Err(error) if error_code_of(&error) == Some("dictation_vault_locked") => Err(error),
+        Err(primary_err) => {
+            if let Some(shared) = shared_voice_vault_key(owner, provider) {
+                read_key(vault, &shared)
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+fn provider_label(provider: DictationProvider) -> &'static str {
+    match provider {
+        DictationProvider::Local => "local",
+        DictationProvider::Openai => "openai",
+        DictationProvider::Elevenlabs => "elevenlabs",
+    }
+}
+
+fn error_code_of(error: &DaemonError) -> Option<&str> {
+    match error {
+        DaemonError::RelayTransport { code, .. } => Some(code.as_str()),
+        _ => None,
+    }
+}
+
+fn fallback_error_code(error: &DaemonError) -> Option<&str> {
+    match error_code_of(error) {
+        Some(
+            code @ ("dictation_quota"
+            | "dictation_network"
+            | "dictation_bad_key"
+            | "dictation_transcription_failed"),
+        ) => Some(code),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_dictation_outcome(
+    provider: &str,
+    auto_selected: bool,
+    fallback_reason: Option<&str>,
+    pcm_bytes: usize,
+    duration_ms: u64,
+    rms_dbfs: f32,
+    elapsed_ms: u64,
+    empty: bool,
+    error_code: Option<&str>,
+) {
+    // Metadata only: never log audio, transcript text, or credentials.
+    crate::logging::info_with_fields(
+        "dictation",
+        "transcribe",
+        serde_json::json!({
+            "provider": provider,
+            "auto_selected": auto_selected,
+            "fallback_reason": fallback_reason,
+            "pcm_bytes": pcm_bytes,
+            "duration_ms": duration_ms,
+            "rms_dbfs": rms_dbfs,
+            "elapsed_ms": elapsed_ms,
+            "empty": empty,
+            "error_code": error_code,
+        }),
+    );
 }
 
 fn read_key(
