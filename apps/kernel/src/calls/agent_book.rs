@@ -710,6 +710,10 @@ impl CallService {
         let result = if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
                 conversation.queue_farewell(farewell);
+            }
+            // Row 1297: words the agent queued are said before the line closes, never cut silently.
+            conversation.say_queued_before_hang_up();
+            if conversation.is_agent_speaking() {
                 conversation
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;
