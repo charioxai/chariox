@@ -10,17 +10,22 @@ pub(crate) const FILES: &str = "files";
 pub(crate) const NOTIFICATIONS: &str = "notifications";
 pub(crate) const MACHINES: &str = "machines";
 
-/// `<family> <action> [<args-json>]` as the executor's arguments: the JSON object plus `action`.
-/// `None` when the command is not one of the three families.
-pub(crate) fn service_command(
-    tokens: &[String],
-) -> Option<Result<(&'static str, serde_json::Value), DaemonError>> {
-    let family = match tokens.first()?.as_str() {
+/// The service command family a command starts with: the person's own buttons, run by one executor.
+pub(crate) fn service_family(first: &str) -> Option<&'static str> {
+    Some(match first {
         "files" => FILES,
         "notifications" => NOTIFICATIONS,
         "machines" => MACHINES,
         _ => return None,
-    };
+    })
+}
+
+/// `<family> <action> [<args-json>]` as the executor's arguments: the JSON object plus `action`.
+/// `None` when the command is not a service command.
+pub(crate) fn service_command(
+    tokens: &[String],
+) -> Option<Result<(&'static str, serde_json::Value), DaemonError>> {
+    let family = service_family(tokens.first()?)?;
     let usage = || DaemonError::LocalTransport {
         operation: family,
         message: format!(
