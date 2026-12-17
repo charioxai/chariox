@@ -1080,8 +1080,13 @@ test("row 1346: permissionRequests mode refuses agent microphone/camera grants a
   const oopifCalls = connection.calls.filter((call) => call.sessionId === "oopif-session-1");
   const shimIdx = oopifCalls.findIndex((call) => call.method === "Page.addScriptToEvaluateOnNewDocument");
   const releaseIdx = oopifCalls.findIndex((call) => call.method === "Runtime.runIfWaitingForDebugger");
-  assert.ok(shimIdx >= 0, "OOPIF session must install the page permission shim");
+  assert.ok(shimIdx >= 0, "OOPIF session must install the blocked-media-only permission shim");
   assert.ok(releaseIdx > shimIdx, "permission shim must be installed before releasing the paused OOPIF");
+  assert.equal(
+    oopifCalls.some((call) => call.method === "Runtime.enable" || call.method === "Runtime.addBinding"),
+    false,
+    "OOPIF blocked-media shim must not require Runtime.enable or Runtime.addBinding",
+  );
 });
 
 test("controller event polling uses the reconciliation cursor and persistent session mapping", async () => {

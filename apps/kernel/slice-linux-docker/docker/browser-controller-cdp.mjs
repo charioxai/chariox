@@ -148,11 +148,7 @@ export class BrowserCdpClient {
     this.frameSessions = new BrowserFrameSessions(
       this.targetsByFrame,
       (id) => this.targetsBySession.get(id),
-      async (connection, sessionId) => {
-        if (!this.pagePermissions) return;
-        await connection.send("Runtime.enable", {}, sessionId);
-        await this.pagePermissions.install(connection, sessionId);
-      },
+      (connection, sessionId) => this.pagePermissions?.installBlockedMediaOnly(connection, sessionId),
     );
     this.targetsByDownload = new Map();
     this.downloads = new Map();

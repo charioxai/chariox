@@ -91,6 +91,18 @@ test('row 1346: agent microphone grant is refused and cross-origin iframe getUse
     res.setHeader('Content-Type', 'text/html');
     res.end(`<!doctype html><script>
       window.addEventListener('message', async (event) => {
+        if (event.data === 'query-geo') {
+          const started = performance.now();
+          const status = await navigator.permissions.query({ name: 'geolocation' });
+          event.source.postMessage({ state: status.state, elapsedMs: performance.now() - started }, '*');
+          return;
+        }
+        if (event.data === 'query-mic') {
+          const started = performance.now();
+          const status = await navigator.permissions.query({ name: 'microphone' });
+          event.source.postMessage({ state: status.state, elapsedMs: performance.now() - started }, '*');
+          return;
+        }
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
           const labels = stream.getTracks().map(t => { const l = t.label; t.stop(); return l; });
@@ -110,12 +122,12 @@ test('row 1346: agent microphone grant is refused and cross-origin iframe getUse
     topServer = createServer((_req, res) => {
       res.setHeader('Content-Type', 'text/html');
       res.end(`<!doctype html>
-        <iframe id="child" allow="microphone; camera" src="${iframeOrigin}/"></iframe>
+        <iframe id="child" allow="microphone; camera; geolocation" onload="window.__childLoaded=true" src="${iframeOrigin}/"></iframe>
         <script>
-          window.askFrame = () => new Promise((resolve) => {
+          window.askFrame = (cmd = 'go') => new Promise((resolve) => {
             const onMsg = (e) => { window.removeEventListener('message', onMsg); resolve(e.data); };
             window.addEventListener('message', onMsg);
-            document.getElementById('child').contentWindow.postMessage('go', '*');
+            document.getElementById('child').contentWindow.postMessage(cmd, '*');
           });
         </script>`);
     });
@@ -145,8 +157,8 @@ test('row 1346: agent microphone grant is refused and cross-origin iframe getUse
       return response.result?.value;
     };
     for (let i = 0; i < 60; i++) {
-      const loaded = await evalTop(`new Promise(r => { const f = document.getElementById('child'); if (f && f.contentWindow) r(true); else r(false); })`);
-      if (loaded && browser.frameSessions.sessions.size > 0) break;
+      const loaded = await evalTop(`Boolean(window.__childLoaded)`);
+      if (loaded && browser.frameSessions.sessions.size > 0 && browser.frameSessions.pending.size === 0) break;
       await delay(50);
     }
     assert.ok(browser.frameSessions.sessions.size > 0, 'cross-origin iframe must attach as an OOPIF session');
@@ -171,6 +183,15 @@ test('row 1346: agent microphone grant is refused and cross-origin iframe getUse
     assert.equal(frameResult.ok, false, `cross-origin iframe must not capture audio: ${JSON.stringify(frameResult)}`);
     assert.equal(frameResult.name, 'NotAllowedError');
     assert.match(frameResult.message, /unavailable/i, `OOPIF permission shim must reject getUserMedia: ${JSON.stringify(frameResult)}`);
+
+    // Non-blocked permissions (e.g. geolocation) in a cross-origin OOPIF must resolve promptly
+    // natively without hitting the 5 s / 31 s page-shim timeout, while microphone stays denied.
+    const micQuery = await evalTop(`window.askFrame('query-mic')`);
+    assert.equal(micQuery.state, 'denied');
+    assert.ok(micQuery.elapsedMs < 1000, `OOPIF microphone query stalled (${micQuery.elapsedMs} ms)`);
+    const geoQuery = await evalTop(`window.askFrame('query-geo')`);
+    assert.ok(geoQuery.elapsedMs < 1000, `OOPIF geolocation query must not stall on page-shim timeout (${geoQuery.elapsedMs} ms)`);
+    assert.equal(geoQuery.state, 'denied');
   } finally {
     await connection?.close().catch(() => {});
     if (child && child.exitCode === null) { child.kill('SIGKILL'); await new Promise(r => child.once('exit', r)); }

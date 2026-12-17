@@ -28,6 +28,13 @@ export class BrowserPagePermissions {
       }, sessionId),
     ]);
   }
+  // Row 1346: OOPIF iframe sessions do not share pagePermissions binding dispatch; install only the
+  // blocked-media wrappers so getUserMedia stays denied without stalling geolocation/clipboard/notifications.
+  async installBlockedMediaOnly(connection, sessionId) {
+    await connection.send('Page.addScriptToEvaluateOnNewDocument', {
+      source:`(${installPagePermissionShim})(null,${JSON.stringify(responseSlot)})`, runImmediately:true,
+    }, sessionId);
+  }
   observe(message) {
     const {method, params = {}, sessionId} = message ?? {};
     const target = this.owner.targetsBySession.get(sessionId);
