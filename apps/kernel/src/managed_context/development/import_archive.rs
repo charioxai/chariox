@@ -199,6 +199,7 @@ fn validate_import_manifest(
                 || repository.branch.is_some()
                 || repository.upstream.is_some()
                 || repository.origin_url.is_some()
+                || repository.info_exclude.is_some()
                 || !repository.bundle_path.is_empty()
                 || !repository.bundle_sha256.is_empty()
                 || repository.bundle_size_bytes != 0
@@ -246,6 +247,7 @@ fn validate_import_manifest(
                 ));
             }
         }
+        validate_optional_info_exclude(repository.info_exclude.as_deref())?;
         budget.consume(
             repository
                 .logical_name
@@ -255,6 +257,7 @@ fn validate_import_manifest(
                 .saturating_add(repository.branch.as_ref().map_or(0, String::len))
                 .saturating_add(repository.upstream.as_ref().map_or(0, String::len))
                 .saturating_add(repository.origin_url.as_ref().map_or(0, String::len))
+                .saturating_add(repository.info_exclude.as_ref().map_or(0, String::len))
                 .saturating_add(2048),
         )?;
         if repository.workspace_kind.is_git() {

@@ -2845,3 +2845,259 @@ fn row284_development_export_and_import_preserve_and_validate_project_name() {
     );
     fs::remove_dir_all(root).expect("remove test root");
 }
+
+#[test]
+fn row285_development_export_and_import_preserve_git_info_exclude_and_linked_worktree() {
+    let root = test_root("row285-info-exclude");
+    let repository = root.join("path1-small");
+    init_repository(&repository, "README.md", "path1\n");
+
+    // 1. Default boilerplate `.git/info/exclude` (only comments & blank lines) produces None.
+    let default_export = export_development_context(DevelopmentContextExportRequest {
+        project_id: "proj-default-exclude".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "ws-default".to_string(),
+            worktree_id: None,
+            worktree_path: repository.clone(),
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: root.join("default.tar.gz"),
+    })
+    .expect("export repo with default info/exclude");
+    assert_eq!(default_export.manifest.repositories[0].info_exclude, None);
+
+    // 2. Custom `.git/info/exclude` rules (including common ignore patterns like `.env` and `*.pem`)
+    // travel through export -> credential-free admission -> import and keep `git status` clean.
+    fs::write(repository.join(".charioxignore"), "!.path1-note\n").expect("write .charioxignore");
+    git(&repository, &["add", ".charioxignore"]);
+    git(&repository, &["commit", "-m", "add charioxignore"]);
+    let exclude_rules = "# local excludes\n.path1-setup\n.path1-head\n.path1-note\n.env\n*.pem\n";
+    fs::write(repository.join(".git/info/exclude"), exclude_rules).expect("write info/exclude");
+    fs::write(repository.join(".path1-setup"), "setup\n").expect("write setup marker");
+    fs::write(repository.join(".path1-head"), "head\n").expect("write head marker");
+    fs::write(repository.join(".path1-note"), "note\n").expect("write note marker");
+    assert_eq!(git_text_test(&repository, &["status", "--porcelain"]), "");
+
+    let custom_export = export_development_context(DevelopmentContextExportRequest {
+        project_id: "proj-custom-exclude".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "ws-custom".to_string(),
+            worktree_id: None,
+            worktree_path: repository.clone(),
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: root.join("custom.tar.gz"),
+    })
+    .expect("export repo with custom info/exclude");
+    assert_eq!(
+        custom_export.manifest.repositories[0]
+            .info_exclude
+            .as_deref(),
+        Some(exclude_rules)
+    );
+    crate::managed_context::credential_free::validate_development_archive(
+        &custom_export.archive_path,
+        "proj-custom-exclude",
+        None,
+    )
+    .expect("clean git info/exclude rules pass credential-free scan");
+
+    let imported = import_development_context(DevelopmentContextImportRequest {
+        archive_path: custom_export.archive_path.clone(),
+        expected_archive_sha256: custom_export.archive_sha256.clone(),
+        expected_project_id: "proj-custom-exclude".to_string(),
+        expected_source_repositories: None,
+        destination_root: root.join("managed/custom"),
+    })
+    .expect("import repo with custom info/exclude");
+    let target_repo = &imported.repositories[0].destination_path;
+    assert_eq!(
+        fs::read_to_string(target_repo.join(".git/info/exclude")).expect("read target exclude"),
+        exclude_rules
+    );
+    assert!(target_repo.join(".path1-note").is_file());
+    fs::write(target_repo.join(".path1-setup"), "target setup\n").expect("write target setup");
+    fs::write(target_repo.join(".path1-head"), "target head\n").expect("write target head");
+    assert_eq!(git_text_test(target_repo, &["status", "--porcelain"]), "");
+    let ignored = git_text_test(
+        target_repo,
+        &[
+            "check-ignore",
+            "-v",
+            ".path1-setup",
+            ".path1-head",
+            ".path1-note",
+        ],
+    );
+    assert_eq!(ignored.lines().count(), 3);
+    assert!(
+        ignored
+            .lines()
+            .all(|line| line.contains(".git/info/exclude")),
+        "expected .git/info/exclude matches, got: {ignored}"
+    );
+
+    // 3. Linked git worktree resolves `<git-common-dir>/info/exclude` and preserves it.
+    let linked = root.join("linked-worktree");
+    git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked-branch",
+            linked.to_str().expect("utf8 linked path"),
+        ],
+    );
+    let linked_export = export_development_context(DevelopmentContextExportRequest {
+        project_id: "proj-linked-exclude".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "ws-linked".to_string(),
+            worktree_id: Some("wt-1".to_string()),
+            worktree_path: linked.clone(),
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: root.join("linked.tar.gz"),
+    })
+    .expect("export linked worktree with common info/exclude");
+    assert_eq!(
+        linked_export.manifest.repositories[0]
+            .info_exclude
+            .as_deref(),
+        Some(exclude_rules)
+    );
+    let linked_import = import_development_context(DevelopmentContextImportRequest {
+        archive_path: linked_export.archive_path.clone(),
+        expected_archive_sha256: linked_export.archive_sha256.clone(),
+        expected_project_id: "proj-linked-exclude".to_string(),
+        expected_source_repositories: None,
+        destination_root: root.join("managed/linked"),
+    })
+    .expect("import linked worktree with info/exclude");
+    assert_eq!(
+        fs::read_to_string(
+            linked_import.repositories[0]
+                .destination_path
+                .join(".git/info/exclude")
+        )
+        .expect("read linked target exclude"),
+        exclude_rules
+    );
+
+    // 4. Credential-bearing info/exclude is refused by credential-free admission.
+    let fake_token = format!("ghp_{}", "a".repeat(36));
+    let secret_exclude = format!("# leaked {fake_token}\n.path1-setup\n");
+    fs::write(repository.join(".git/info/exclude"), &secret_exclude)
+        .expect("write secret info/exclude");
+    let secret_export = export_development_context(DevelopmentContextExportRequest {
+        project_id: "proj-secret-exclude".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "ws-secret".to_string(),
+            worktree_id: None,
+            worktree_path: repository.clone(),
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: root.join("secret.tar.gz"),
+    })
+    .expect("export archive with secret in info/exclude");
+    crate::managed_context::credential_free::validate_development_archive(
+        &secret_export.archive_path,
+        "proj-secret-exclude",
+        None,
+    )
+    .expect_err("credential-bearing info/exclude must be refused by admission scan");
+
+    fs::remove_dir_all(root).expect("remove test root");
+}
+
+#[test]
+fn row285_git_info_exclude_validation_refuses_symlinks_oversize_nul_and_directory_metadata() {
+    let root = test_root("row285-info-exclude-validation");
+
+    // 1. Validation helper refuses oversized and NUL-containing excludes.
+    let oversized = "a".repeat(MAX_CONTEXT_IGNORE_BYTES as usize + 1);
+    validate_optional_info_exclude(Some(&oversized)).expect_err("oversized exclude must fail");
+    validate_optional_info_exclude(Some(".path1-setup\0.path1-head\n"))
+        .expect_err("NUL-containing exclude must fail");
+
+    // 2. Oversized `.git/info/exclude` on source is refused during export.
+    let repo = root.join("repo");
+    init_repository(&repo, "README.md", "hello\n");
+    fs::write(repo.join(".git/info/exclude"), oversized.as_bytes()).expect("write large exclude");
+    let err = export_development_context(DevelopmentContextExportRequest {
+        project_id: "proj-oversized".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "ws-oversized".to_string(),
+            worktree_id: None,
+            worktree_path: repo.clone(),
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: root.join("oversized.tar.gz"),
+    })
+    .expect_err("oversized .git/info/exclude must be refused");
+    assert!(err.to_string().contains("info/exclude"), "{err}");
+
+    // 3. Symlinked `.git/info/exclude` on source is refused during export.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = root.join("outside-exclude");
+        fs::write(&outside, ".path1-setup\n").expect("write outside exclude");
+        fs::remove_file(repo.join(".git/info/exclude")).expect("remove old exclude");
+        symlink(&outside, repo.join(".git/info/exclude")).expect("symlink exclude");
+        let err = export_development_context(DevelopmentContextExportRequest {
+            project_id: "proj-symlink".to_string(),
+            repositories: vec![DevelopmentRepositorySelection {
+                workspace_id: "ws-symlink".to_string(),
+                worktree_id: None,
+                worktree_path: repo.clone(),
+                role: DevelopmentRepositoryRole::Primary,
+            }],
+            archive_path: root.join("symlink.tar.gz"),
+        })
+        .expect_err("symlinked .git/info/exclude must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    // 4. Directory (non-Git) workspace archive tampered to declare `info_exclude` is refused on import.
+    let plain_dir = root.join("plain-dir");
+    fs::create_dir_all(&plain_dir).expect("create plain dir");
+    fs::write(plain_dir.join("notes.txt"), "plain\n").expect("write plain file");
+    let plain_export = export_development_context(DevelopmentContextExportRequest {
+        project_id: "proj-dir".to_string(),
+        repositories: vec![DevelopmentRepositorySelection {
+            workspace_id: "ws-dir".to_string(),
+            worktree_id: None,
+            worktree_path: plain_dir,
+            role: DevelopmentRepositoryRole::Primary,
+        }],
+        archive_path: root.join("dir.tar.gz"),
+    })
+    .expect("export directory workspace");
+    assert_eq!(plain_export.manifest.repositories[0].info_exclude, None);
+
+    let unpacked = root.join("unpacked-dir");
+    unpack_archive(&plain_export.archive_path, &unpacked);
+    fs::remove_file(unpacked.join("manifest.json")).expect("remove manifest");
+    let mut tampered = plain_export.manifest;
+    tampered.repositories[0].info_exclude = Some(".path1-setup\n".to_string());
+    let tampered_archive = root.join("tampered-dir.tar.gz");
+    let tampered_file = private_create_new(&tampered_archive).expect("create tampered archive");
+    write_archive(&tampered_archive, tampered_file, &unpacked, &tampered)
+        .expect("write tampered archive");
+    let err = import_development_context(DevelopmentContextImportRequest {
+        archive_path: tampered_archive.clone(),
+        expected_archive_sha256: sha256_file(&tampered_archive).expect("hash tampered archive"),
+        expected_project_id: tampered.project_id,
+        expected_source_repositories: None,
+        destination_root: root.join("managed/tampered-dir"),
+    })
+    .expect_err("directory workspace with info_exclude must be refused on import");
+    assert!(
+        err.to_string()
+            .contains("directory workspace contains Git metadata"),
+        "{err}"
+    );
+
+    fs::remove_dir_all(root).expect("remove test root");
+}
