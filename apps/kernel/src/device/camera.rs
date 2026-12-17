@@ -39,6 +39,8 @@ pub(crate) struct CaptureOutput {
 
 pub(crate) trait CameraBackend: Send + Sync {
     fn service_name(&self) -> &'static str;
+    /// Let go of the camera when the viewfinder closes (a backend that keeps a pipeline running closes it).
+    fn stop_preview(&self) {}
     fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError>;
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError>;
     fn preview_frame(
@@ -422,6 +424,10 @@ impl CameraController {
                 if disable_torch {
                     let backend = self.backend.clone();
                     let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
+                }
+                {
+                    let backend = self.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.stop_preview()).await;
                 }
                 self.bump_revision(panels);
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;

@@ -871,7 +871,7 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
                 "{args}"
             );
             // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and the
-            // first pictures are black: the stream ends after 12 pictures with `identity eos-after`.
+            // first pictures are black: the stream ends after 40 pictures with `identity eos-after`.
             assert!(!args.contains("num-buffers"), "{args}");
             assert!(args.contains("identity eos-after=12"), "{args}");
         }
@@ -962,6 +962,118 @@ fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
         !args.contains("libcamerasrc") && !args.contains("fakesink"),
         "{args}"
     );
+}
+
+#[test]
+fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_photo_needs_the_camera(
+) {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-viewfinder-session");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+    // A viewfinder pipeline writes numbered pictures until it is interrupted, and notes its start and its close;
+    // a photo pipeline (`identity eos-after`, one file) writes one picture.
+    let log = temp.path().join("pipeline.log");
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) printf 'PHOTO' > \"$loc\"; echo photo >> \"$LOG\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'picture%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            log.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_millis(1000));
+    let camera = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let res = CameraResolution {
+        width: 640,
+        height: 480,
+    };
+    let count = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == what)
+            .count()
+    };
+    let number = |bytes: &[u8]| -> u64 {
+        String::from_utf8_lossy(bytes)
+            .strip_prefix("picture")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    // Two pictures asked for in a row start one pipeline, and only settled pictures (12 and later) are given.
+    let first = backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    let second = backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert!(
+        number(&first.bytes) >= 11,
+        "a picture before auto exposure settled was shown"
+    );
+    assert!(number(&second.bytes) >= number(&first.bytes));
+    assert_eq!(
+        count("start"),
+        1,
+        "each viewfinder picture started its own pipeline"
+    );
+
+    // Nobody asks: the pipeline is closed with an interrupt (its own close note), not killed.
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(count("closed"), 1, "an idle viewfinder kept the camera");
+
+    // Asked again: a new session. A photo then takes the camera: the viewfinder is closed first.
+    backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!(count("start"), 2);
+    backend
+        .capture_photo(
+            &camera,
+            res,
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("photo.jpg"),
+        )
+        .unwrap();
+    assert_eq!(
+        count("closed"),
+        2,
+        "the photo ran while the viewfinder held the camera"
+    );
+    assert_eq!(count("photo"), 1);
+
+    // Closing the viewfinder closes the pipeline too.
+    backend
+        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!(count("start"), 3);
+    backend.stop_preview();
+    assert_eq!(count("closed"), 3);
 }
 
 #[test]

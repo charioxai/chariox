@@ -26,6 +26,7 @@ mod camera_linux;
 mod camera_mock;
 #[cfg(test)]
 mod camera_tests;
+mod camera_viewfinder;
 mod contacts;
 #[cfg(test)]
 mod contacts_tests;
