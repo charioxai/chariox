@@ -27,14 +27,28 @@ const OAUTH_CONSENT_PAGE_WAIT: Duration = Duration::from_secs(30);
 /// Best-effort deadline for bringing Browser forward or returning focus to the calling App.
 const OAUTH_UI_SURFACE_DEADLINE: Duration = Duration::from_secs(5);
 
-async fn wait_for_oauth_flow_end(flow_rx: &mut FlowReceiver) -> OAuthFlowState {
+async fn wait_for_oauth_flow_end(flow_rx: &mut FlowReceiver) -> OAuthFlowSnapshot {
     loop {
-        let state = flow_rx.borrow().state;
-        if matches!(state, OAuthFlowState::Completed | OAuthFlowState::Failed)
-            || flow_rx.changed().await.is_err()
+        let snap = flow_rx.borrow().clone();
+        if matches!(
+            snap.state,
+            OAuthFlowState::Completed | OAuthFlowState::Failed
+        ) || flow_rx.changed().await.is_err()
         {
-            return flow_rx.borrow().state;
+            return flow_rx.borrow().clone();
         }
+    }
+}
+
+/// Only return focus to the calling App when sign-in actually finished or was explicitly
+/// cancelled/denied — never steal focus 5 minutes later after an abandoned `callback_timeout`.
+fn should_return_to_calling_app(snapshot: &OAuthFlowSnapshot) -> bool {
+    match snapshot.state {
+        OAuthFlowState::Completed => true,
+        OAuthFlowState::Failed => {
+            snapshot.error_code.as_deref() != Some(OAuthErrorCode::CallbackTimeout.as_str())
+        }
+        OAuthFlowState::AwaitingCallback | OAuthFlowState::Exchanging => false,
     }
 }
 
@@ -201,10 +215,12 @@ impl KernelRuntimeState {
 
         let browser_fronted = self.bring_oauth_browser_to_front(&spec).await;
 
-        let final_state = if browser_fronted {
-            wait_for_oauth_flow_end(&mut flow_rx).await
+        let (final_state, return_focus) = if browser_fronted {
+            let final_snapshot = wait_for_oauth_flow_end(&mut flow_rx).await;
+            let should_return = should_return_to_calling_app(&final_snapshot);
+            (final_snapshot.state, should_return)
         } else {
-            match self
+            let state = match self
                 .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
                 .await
             {
@@ -213,12 +229,13 @@ impl KernelRuntimeState {
                         .await
                 }
                 Err(state) => state,
-            }
+            };
+            (state, false)
         };
 
         // Return focus to the calling App right before closing the OAuth tab so the user
         // never sees an empty/previous Browser tab flash on screen before returning.
-        if browser_fronted {
+        if return_focus {
             let _ = self.return_to_calling_app(&spec).await;
         }
         self.cleanup_oauth_browser_tab(&spec.owner, &card_id, &tab_id)
@@ -283,17 +300,18 @@ impl KernelRuntimeState {
     }
 
     async fn return_to_calling_app(&self, spec: &AppOAuthPresentationSpec) -> bool {
-        let target_app = spec
-            .app_id
-            .as_deref()
+        let target_app = Some(spec.installation_id.as_str())
             .filter(|id| !id.trim().is_empty())
+            .or_else(|| spec.app_id.as_deref().filter(|id| !id.trim().is_empty()))
             .unwrap_or(spec.app_display_name.as_str());
-        self.invoke_oauth_ui_action(
-            spec,
-            "app.open_installed",
-            serde_json::json!({ "app": target_app }),
-        )
-        .await
+        let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+        let input = if daemon_id.trim().is_empty() {
+            serde_json::json!({ "app": target_app })
+        } else {
+            serde_json::json!({ "app": target_app, "machine": daemon_id })
+        };
+        self.invoke_oauth_ui_action(spec, "app.open_installed", input)
+            .await
     }
 
     fn fail_oauth_flow_browser(&self, spec: &AppOAuthPresentationSpec, message: &str) {
@@ -394,7 +412,7 @@ impl KernelRuntimeState {
                     %error,
                     "failed to register OAuth popup_browser_region card"
                 );
-                return wait_for_oauth_flow_end(flow_rx).await;
+                return wait_for_oauth_flow_end(flow_rx).await.state;
             }
         };
         let _close_consent_card = CloseInteractionOnDrop {
@@ -957,6 +975,8 @@ mod tests {
             .await
             .expect("responder finishes")
             .unwrap();
+        let expected_daemon_id = state.owned.config_projection.snapshot().daemon_id;
+        assert!(!expected_daemon_id.trim().is_empty());
         assert_eq!(
             seen,
             vec![
@@ -966,9 +986,46 @@ mod tests {
                 ),
                 (
                     "app.open_installed".to_owned(),
-                    serde_json::json!({ "app": "com.chariox.mail" })
+                    serde_json::json!({
+                        "app": "app_374e367c",
+                        "machine": expected_daemon_id,
+                    })
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn oauth_return_to_calling_app_skips_abandoned_callback_timeout() {
+        let base_snapshot = |state: OAuthFlowState, error_code: Option<&str>| OAuthFlowSnapshot {
+            flow_id: "oauth-r1379".into(),
+            installation_id: "app_374e367c".into(),
+            provider_id: "google".into(),
+            state,
+            authorization_url: String::new(),
+            redirect_uri: String::new(),
+            vault_credential_id: None,
+            error_code: error_code.map(str::to_owned),
+            error_message: None,
+            binding_status: None,
+            bound_account: None,
+        };
+
+        assert!(should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::Completed,
+            None,
+        )));
+        assert!(should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::Failed,
+            Some(OAuthErrorCode::AccessDenied.as_str()),
+        )));
+        assert!(!should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::Failed,
+            Some(OAuthErrorCode::CallbackTimeout.as_str()),
+        )));
+        assert!(!should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::AwaitingCallback,
+            None,
+        )));
     }
 }
