@@ -64,16 +64,21 @@ export const launchFlagVisibility = {
   '--disable-lcd-text': 'text anti-aliasing of the remote panel (canvas text pixels)',
   '--force-device-scale-factor': 'devicePixelRatio, the viewer\'s',
   '--disable-renderer-backgrounding': 'none', '--disable-background-timer-throttling': 'none', '--disable-backgrounding-occluded-windows': 'none',
-  '--disable-features': 'none (Chrome\'s own sign-in chip in the band)',
+  '--disable-features': 'none (Chrome\'s own sign-in chip in the band; macOS app-bundle code-sign clone on launch)',
 };
 
 // MP-08/MP-10: a private owned window renders at the viewer's device scale
 // natively (emulated view scaling renders text differently from CDP).
-export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false) {
+export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false, platformDisableFeatures = []) {
   // Chrome takes the last --enable-features, so the decode features and the overlay scrollbars travel in one flag. Overlay scrollbars
   // take no room: a page sized to 100vw (a banner, an ad) fits the window instead of scrolling sideways, as it does in the Chrome of
   // a person on a Mac, and the viewer's mirror lays the page out without a gutter too (browser-mirror2-scrollbar.ts in the web app).
   const features = [...videoDecode.flatMap(arg => arg.startsWith("--enable-features=") ? arg.slice("--enable-features=".length).split(",") : []), "OverlayScrollbar"];
+  // Chrome also honors only the last --disable-features, so display sign-in suppression and platform features travel in one flag.
+  const disabledFeatures = [
+    ...(display ? ["ExplicitBrowserSigninUIOnDesktop", "SigninPromoOnAvatarPill"] : []),
+    ...platformDisableFeatures,
+  ].filter((feature, index, all) => feature && all.indexOf(feature) === index);
   return [
     `--user-data-dir=${profile}`, "--remote-debugging-pipe",
     // A private Linux desktop has no login to unlock GNOME Keyring. Its hidden
@@ -94,9 +99,9 @@ export function launchArguments(profile, headless, display = false, scale = 1, v
     // Row 665: keep background tabs' timers and renderers unthrottled on both headed Linux and headless/macOS.
     "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
     // MP-08/MP-10: remote panels have no shared physical LCD subpixel order.
-    ...(display ? ["--disable-lcd-text", `--force-device-scale-factor=${scale}`,
-      // MP-08/MP-11 (BROWSER-UX-14): sign-in is policy-blocked; no dead-end "Sign in to Chrome?" chip in the band.
-      "--disable-features=ExplicitBrowserSigninUIOnDesktop,SigninPromoOnAvatarPill"] : []),
+    ...(display ? ["--disable-lcd-text", `--force-device-scale-factor=${scale}`] : []),
+    // MP-08/MP-11 (BROWSER-UX-14): sign-in is policy-blocked; on macOS skip CodeSignCloneManager APFS bundle clones.
+    ...(disabledFeatures.length ? [`--disable-features=${disabledFeatures.join(",")}`] : []),
     // MP-08/MP-11: no renderer accessibility tree. Masking and the page hit test place the page from CDP and X11.
     ...identity,
     "about:blank",
@@ -208,6 +213,7 @@ export class HostChromium {
       if (alive) throw new Error("MD-2: browser profile is already owned by a live process");
     }
     const binary=await executable(environment);
+    if (process.platform === "darwin") await macos.pruneOrphanedCodeSignClones({ environment }).catch(() => {});
     const headedRenderer = featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY',environment) || featureOn('CHARIOX_KERNEL_BROWSER_MIRROR',environment);
     if (this.desktop && environment.CHARIOX_KERNEL_BROWSER_HEADLESS !== "1") {
       environment = (await this.desktop.start()).environment;
@@ -233,7 +239,7 @@ export class HostChromium {
     const ownedDesktop = Boolean(this.desktop?.binding());
     const args = launchArguments(profile,
       headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
-      platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop);
+      platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures());
     this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
     if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
     // Root's mount construction must never write through a browser-writable
@@ -398,6 +404,7 @@ export class HostChromium {
     await retirePipeBrowserUploads(connection);
     await this.temporaryDirectory?.close(); this.temporaryDirectory = null;
     await this.retireNamespace();
+    if (process.platform === "darwin") await macos.pruneOrphanedCodeSignClones({ environment: this.environment }).catch(() => {});
   }
   async retireNamespace() {
     if(this.namespaceRoot)await rm(this.namespaceRoot,{recursive:true,force:true});
