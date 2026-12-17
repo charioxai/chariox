@@ -57,7 +57,9 @@ fn with_on_demand_room_tools(
     mut tools: Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
 ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
     if router.runtime_state().room_agent_tools_enabled()
-        && tools.iter().any(|existing| existing.name == "chariox.events.inbox")
+        && tools
+            .iter()
+            .any(|existing| existing.name == "chariox.events.inbox")
     {
         for spec in crate::transport::runtime_tools::on_demand_agent_event_tool_specs() {
             if !tools.iter().any(|existing| existing.name == spec.name) {
@@ -74,7 +76,9 @@ fn with_on_demand_room_listing(
 ) -> Option<Vec<(String, String, Value)>> {
     listing.map(|mut tools| {
         if router.runtime_state().room_agent_tools_enabled()
-            && tools.iter().any(|existing| existing.0 == "chariox.events.inbox")
+            && tools
+                .iter()
+                .any(|existing| existing.0 == "chariox.events.inbox")
         {
             for spec in crate::transport::runtime_tools::on_demand_agent_event_tool_specs() {
                 if !tools.iter().any(|existing| existing.0 == spec.name) {
@@ -639,7 +643,10 @@ async fn handle_json_rpc_value_with_handover(
             let previous_catalog = match &lean {
                 Some(lean) => lean.view_listing(
                     auth_token,
-                    with_on_demand_room_listing(&router, catalog::listing(&router, auth_token).await),
+                    with_on_demand_room_listing(
+                        &router,
+                        catalog::listing(&router, auth_token).await,
+                    ),
                 ),
                 None => catalog::listing(&router, auth_token).await,
             };

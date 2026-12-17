@@ -452,8 +452,10 @@ impl KernelRuntimeState {
             | "chariox.jobs.list" => self.dispatch_job_tool(run, name, &args, task).await?,
             "chariox.events.cancel_wait" => {
                 let caller = self.owned.agent_store.get_agent(actor)?;
-                let target_id = if let Some(reference) =
-                    args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                let target_id = if let Some(reference) = args["agent"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     let agents = self.owned.agent_store.get_session_agents(room);
                     let target = agents
@@ -463,7 +465,9 @@ impl KernelRuntimeState {
                                 || a.agent_ref() == reference
                                 || a.alias() == Some(reference)
                         })
-                        .ok_or_else(|| ledger::error(format!("agent `{reference}` not found in this room")))?;
+                        .ok_or_else(|| {
+                            ledger::error(format!("agent `{reference}` not found in this room"))
+                        })?;
                     self.owned.ensure_agent_owner(
                         target.id(),
                         caller.owner_user_id(),
@@ -473,10 +477,8 @@ impl KernelRuntimeState {
                 } else {
                     actor.to_string()
                 };
-                let owner = self.room_member_user_id_in(
-                    session.owner_user_id(),
-                    caller.owner_user_id(),
-                );
+                let owner =
+                    self.room_member_user_id_in(session.owner_user_id(), caller.owner_user_id());
                 let all_tasks = self
                     .owned
                     .durable_state_store
@@ -497,15 +499,14 @@ impl KernelRuntimeState {
                     let Outcome::OwnerCancelled {
                         wakes: stopped,
                         notice,
-                    } = self
-                        .owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::CancelOwnerWait {
+                    } = self.owned.durable_state_store.agent_lifecycle(
+                        Operation::CancelOwnerWait {
                             task: waiting_task.task_id.clone(),
                             room: room.to_string(),
                             owner: owner.clone(),
                             started_at_ms: wait.started_at_ms,
-                        })?
+                        },
+                    )?
                     else {
                         unreachable!()
                     };
@@ -532,15 +533,15 @@ impl KernelRuntimeState {
                     if let Ok(Outcome::OwnerCancelled {
                         wakes: stopped,
                         notice,
-                    }) = self
-                        .owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::CancelOwnerWait {
-                            task: wake.task_id.clone(),
-                            room: room.to_string(),
-                            owner: owner.clone(),
-                            started_at_ms: wake.created_at_ms,
-                        })
+                    }) =
+                        self.owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::CancelOwnerWait {
+                                task: wake.task_id.clone(),
+                                room: room.to_string(),
+                                owner: owner.clone(),
+                                started_at_ms: wake.created_at_ms,
+                            })
                     {
                         if let Some(task) = all_tasks.iter().find(|t| t.task_id == wake.task_id) {
                             self.owned.record_wait_cancelled(task);
@@ -563,8 +564,10 @@ impl KernelRuntimeState {
             }
             "chariox.agents.hide_sub_agents" => {
                 let caller = self.owned.agent_store.get_agent(actor)?;
-                let target_id = if let Some(reference) =
-                    args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                let target_id = if let Some(reference) = args["agent"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     let agents = self.owned.agent_store.get_session_agents(room);
                     let target = agents
@@ -574,7 +577,9 @@ impl KernelRuntimeState {
                                 || a.agent_ref() == reference
                                 || a.alias() == Some(reference)
                         })
-                        .ok_or_else(|| ledger::error(format!("agent `{reference}` not found in this room")))?;
+                        .ok_or_else(|| {
+                            ledger::error(format!("agent `{reference}` not found in this room"))
+                        })?;
                     target.id().to_string()
                 } else {
                     actor.to_string()

@@ -187,7 +187,8 @@ fn hidden_agent_is_flagged_in_the_public_snapshot() {
 }
 
 #[test]
-fn row_1256_hide_sub_agents_persists_hidden_in_list_descendants_and_reopens_on_unhide_or_new_spawn() {
+fn row_1256_hide_sub_agents_persists_hidden_in_list_descendants_and_reopens_on_unhide_or_new_spawn()
+{
     let worktree = crate::test_support::TestWorktree::new("agent-hide-subagents-r1256");
     let h = LocalRouterTestHarness::new();
     let LocalDaemonResponse::SessionCreated {
@@ -209,9 +210,8 @@ fn row_1256_hide_sub_agents_persists_hidden_in_list_descendants_and_reopens_on_u
             "provider": "codex",
         }))
         .unwrap();
-        let LocalDaemonResponse::AgentSpawned { agent, .. } = h
-            .dispatch(LocalDaemonRequest::SpawnAgent(req))
-            .unwrap()
+        let LocalDaemonResponse::AgentSpawned { agent, .. } =
+            h.dispatch(LocalDaemonRequest::SpawnAgent(req)).unwrap()
         else {
             panic!("spawn child")
         };

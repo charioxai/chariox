@@ -930,9 +930,11 @@ async fn row1256_codex_mid_session_sub_agent_and_wait_arm_one_sticky_catalog_rel
     );
 }
 
-/// One Room with one running agent per provider; returns the router and each
-/// provider's runtime MCP token.
-fn mixed_provider_room_router(providers: &[(&str, &str)]) -> (Arc<CommandRouter>, Vec<String>) {
+/// One Room with one running agent per `(adapter, provider, model)` launch, as real
+/// launches name them; returns the router and each run's runtime MCP token.
+fn mixed_provider_room_router(
+    launches: &[(&str, &str, &str)],
+) -> (Arc<CommandRouter>, Vec<String>) {
     let root = std::env::temp_dir().join(format!(
         "chariox-tool-loading-room-{}-{}",
         std::process::id(),
@@ -949,22 +951,19 @@ fn mixed_provider_room_router(providers: &[(&str, &str)]) -> (Arc<CommandRouter>
         ))
         .expect("session should be created");
     let mut tokens = Vec::new();
-    for (index, &(provider, model)) in providers.iter().enumerate() {
+    for (index, &(adapter, provider, model)) in launches.iter().enumerate() {
         let agent_id = if index == 0 {
             first_agent.id().to_owned()
         } else {
-            app.spawn_agent(crate::agent::CreateAgentRequest::new(
-                session.id(),
-                provider,
-            ))
-            .expect("agent should spawn")
-            .id()
-            .to_owned()
+            app.spawn_agent(crate::agent::CreateAgentRequest::new(session.id(), adapter))
+                .expect("agent should spawn")
+                .id()
+                .to_owned()
         };
         let token = format!("row1256-room-{provider}");
         let request = crate::provider::LaunchProviderRequest::new(
             session.id(),
-            provider,
+            adapter,
             provider,
             "default",
             model,
@@ -988,10 +987,11 @@ fn mixed_provider_room_router(providers: &[(&str, &str)]) -> (Arc<CommandRouter>
 #[tokio::test]
 async fn row1256_room_wait_and_sub_agent_arm_a_reload_only_for_the_codex_run() {
     let (router, tokens) = mixed_provider_room_router(&[
-        ("codex", "gpt-5.4"),
-        ("claude", "claude-sonnet-5-5"),
-        ("opencode", "opencode/glm-5.3-flash"),
-        ("antigravity", "gemini-3-pro"),
+        ("codex", "codex", "gpt-5.4"),
+        ("claude", "claude-headless", "claude-sonnet-5-5"),
+        ("claude", "claude-p", "claude-sonnet-5-5"),
+        ("opencode", "opencode", "opencode/glm-5.3-flash"),
+        ("antigravity", "antigravity", "gemini-3-pro"),
     ]);
     let monitor = super::super::catalog::CatalogMonitor::new();
     assert_eq!(

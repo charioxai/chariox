@@ -1070,7 +1070,7 @@ fn yielded_events(
                             .iter()
                             .any(|o| o.id == oid && o.kind == "delegate")
                     }))
-                    .then(|| registration.id.clone()),
+                .then(|| registration.id.clone()),
             });
         }
     }
@@ -1520,7 +1520,7 @@ mod tests {
                 registrations: Vec::new(),
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &SourceLabels::from_pairs([("child-1", "sub-agent builder")]),
         );
         let ends: Vec<_> = activity["a"]
@@ -1557,7 +1557,7 @@ mod tests {
                 registrations: Vec::new(),
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &SourceLabels::default(),
         );
         let liveness = &activity["a"].liveness;
@@ -1584,7 +1584,7 @@ mod tests {
                 registrations: Vec::new(),
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &SourceLabels::default(),
         );
         let waiting = activity["a"].liveness.waiting_on.clone().unwrap();
@@ -1839,7 +1839,7 @@ mod tests {
                 registrations: registrations.to_vec(),
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &SourceLabels::default(),
         );
         let waiting = activity["a"].liveness.waiting_on.clone().unwrap();
@@ -1959,7 +1959,7 @@ mod tests {
                 registrations: registrations.to_vec(),
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &SourceLabels::from_pairs([("child-1", "sub-agent sub-agent-1")]),
         );
         let events = &activity["a"].liveness.waiting_events;
@@ -1980,14 +1980,15 @@ mod tests {
     fn row_1256_delegate_sub_agent_wait_exposes_cancel_wake_id() {
         let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
         let mut task = waiting_task("a", "t1", &["completion-ob-1"], 7_000);
-        task.obligations.push(crate::durable_state::agent_lifecycle::AgentObligation {
-            id: "ob-1".into(),
-            kind: "delegate".into(),
-            resource_id: Some("sub-reviewer".into()),
-            completion_task_id: Some("child-task-1".into()),
-            status: "open".into(),
-            dispatch_state: "accepted".into(),
-        });
+        task.obligations
+            .push(crate::durable_state::agent_lifecycle::AgentObligation {
+                id: "ob-1".into(),
+                kind: "delegate".into(),
+                resource_id: Some("sub-reviewer".into()),
+                completion_task_id: Some("child-task-1".into()),
+                status: "open".into(),
+                dispatch_state: "accepted".into(),
+            });
         let mut reg = registration("t1", "completion-ob-1", "child-task-1", true);
         reg.obligation_id = Some("ob-1".into());
         annotate_waits(
@@ -1999,7 +2000,7 @@ mod tests {
                 registrations: vec![reg],
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &SourceLabels::from_pairs([("sub-reviewer", "sub-agent reviewer-1")]),
         );
         let events = &activity["a"].liveness.waiting_events;
@@ -2015,10 +2016,8 @@ mod tests {
     #[test]
     fn row_1256_cancelled_delegate_wait_stays_suppressed_after_parent_settles_while_child_runs() {
         use crate::durable_state::agent_lifecycle::Operation;
-        let root = std::env::temp_dir().join(format!(
-            "chariox-liveness-r1256-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("chariox-liveness-r1256-{}", uuid::Uuid::new_v4()));
         let store =
             crate::durable_state::DurableKernelStateStore::open(root.join("state.db")).unwrap();
         let apply = |op| store.agent_lifecycle(op).unwrap();
@@ -2193,7 +2192,7 @@ mod tests {
                 registrations: registrations.to_vec(),
                 children: Vec::new(),
                 ..Default::default()
-        },
+            },
             &labels,
         );
         let events = &activity["a"].liveness.waiting_events;

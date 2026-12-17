@@ -915,7 +915,11 @@ async fn row_1256_agent_cancel_wait_tool_cancels_detached_timer_on_completed_tur
         )
         .await
         .unwrap();
-    assert!(result.ok, "chariox.events.cancel_wait failed: {:?}", result.payload);
+    assert!(
+        result.ok,
+        "chariox.events.cancel_wait failed: {:?}",
+        result.payload
+    );
     let cancelled_wakes = result.payload["cancelled_wakes"]
         .as_array()
         .expect("cancelled_wakes array");
@@ -927,11 +931,7 @@ async fn row_1256_agent_cancel_wait_tool_cancels_detached_timer_on_completed_tur
         result.payload
     );
     assert_eq!(
-        store
-            .agent_wake("detached-timer-1")
-            .unwrap()
-            .unwrap()
-            .state,
+        store.agent_wake("detached-timer-1").unwrap().unwrap().state,
         "cancelled"
     );
 }

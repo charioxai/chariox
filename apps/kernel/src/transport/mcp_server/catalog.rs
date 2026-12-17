@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use futures_util::{StreamExt as _, stream};
+use futures_util::{stream, StreamExt as _};
 use http_body_util::StreamBody;
 use hyper::body::Frame;
 use tokio::sync::{broadcast, mpsc, watch};

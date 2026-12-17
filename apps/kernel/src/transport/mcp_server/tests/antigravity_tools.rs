@@ -146,11 +146,11 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         "instructions should point Antigravity at underscore wire names: {instructions}"
     );
 
-    let agy_tools =
-        rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]["tools"]
-            .as_array()
-            .expect("antigravity tools should be an array")
-            .clone();
+    let agy_tools = rpc(&agy_router, AGY_TOKEN, "tools/list", serde_json::json!({})).await
+        ["result"]["tools"]
+        .as_array()
+        .expect("antigravity tools should be an array")
+        .clone();
     let codex_tools = rpc(
         &codex_router,
         CODEX_TOKEN,

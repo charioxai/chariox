@@ -37,11 +37,9 @@ impl KernelRuntimeState {
         caller_user_id: &str,
     ) -> Result<Vec<String>, DaemonError> {
         self.authorize_current_external_command()?;
-        let root = self.owned.ensure_agent_owner(
-            &request.agent_id,
-            caller_user_id,
-            "hide sub-agents",
-        )?;
+        let root =
+            self.owned
+                .ensure_agent_owner(&request.agent_id, caller_user_id, "hide sub-agents")?;
         if root.session_id() != request.session_id {
             return Err(DaemonError::AgentNotInSession {
                 session_id: request.session_id.clone(),
@@ -50,7 +48,8 @@ impl KernelRuntimeState {
         }
         let session = self.owned.session_store.get_session(&request.session_id)?;
         let agents = self.owned.agent_store.list_agents();
-        let mut children = std::collections::HashMap::<&str, Vec<&crate::agent::AgentInstance>>::new();
+        let mut children =
+            std::collections::HashMap::<&str, Vec<&crate::agent::AgentInstance>>::new();
         for agent in &agents {
             if let Some(parent) = agent.parent_agent_id() {
                 children.entry(parent).or_default().push(agent);

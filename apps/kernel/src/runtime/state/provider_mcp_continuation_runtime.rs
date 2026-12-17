@@ -561,11 +561,13 @@ pub(crate) fn arms_catalog_reload(tool: &str, provider: &str) -> bool {
         return false;
     }
     if tool == "chariox.events.cancel_wait" || tool == "chariox.agents.hide_sub_agents" {
-        return !crate::provider::provider_descriptor(provider).is_some_and(|descriptor| {
-            descriptor
-                .capabilities
-                .refreshes_mcp_catalog_by_notification
-        });
+        return !crate::provider::provider_descriptor_for_launch_id(provider).is_some_and(
+            |descriptor| {
+                descriptor
+                    .capabilities
+                    .refreshes_mcp_catalog_by_notification
+            },
+        );
     }
     true
 }
