@@ -681,6 +681,104 @@ async fn without_a_sim_status_says_so_and_data_stays_off() {
     assert!(world.added_and_activated.is_empty() && world.activated.is_empty());
 }
 
+async fn ensure_default(phone: &Phone) -> bool {
+    let bus = phone.services.system(Duration::from_secs(5)).await.unwrap();
+    mobile::Mobile::new(&bus)
+        .ensure_default_data()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_sim_with_no_mobile_connection_gets_the_default_one_with_data_on() {
+    let phone = phone(Setup::default()).await;
+
+    assert!(ensure_default(&phone).await);
+
+    let world = phone.world();
+    assert_eq!(world.added.len(), 1);
+    let settings = &world.added[0];
+    let text = |section: &str, key: &str| String::try_from(settings[section][key].clone()).unwrap();
+    let flag = |section: &str, key: &str| bool::try_from(settings[section][key].clone()).unwrap();
+    assert_eq!(text("connection", "type"), "gsm");
+    assert_eq!(text("connection", "id"), "Mobile data");
+    assert!(flag("connection", "autoconnect"), "data starts on");
+    assert!(
+        flag("gsm", "auto-config"),
+        "NetworkManager picks the carrier's APN"
+    );
+    assert!(flag("gsm", "home-only"), "roaming starts forbidden");
+    // Wi-Fi's route priority is 600: the lower number wins, so Wi-Fi keeps the default route.
+    for section in ["ipv4", "ipv6"] {
+        assert_eq!(
+            i64::try_from(settings[section]["route-metric"].clone()).unwrap(),
+            1100,
+            "{section} mobile data sits below Wi-Fi"
+        );
+    }
+    assert!(
+        world.activated.is_empty(),
+        "NetworkManager brings it up itself"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_connection_is_made_once() {
+    let phone = phone(Setup::default()).await;
+
+    assert!(ensure_default(&phone).await);
+    assert!(!ensure_default(&phone).await);
+
+    assert_eq!(phone.world().added.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mobile_connection_the_person_switched_off_is_left_alone() {
+    let phone = phone(Setup {
+        saved_data: Some((false, false)),
+        ..Setup::default()
+    })
+    .await;
+
+    assert!(!ensure_default(&phone).await);
+
+    let world = phone.world();
+    assert!(world.added.is_empty() && world.added_and_activated.is_empty());
+    assert!(world.updated.is_empty());
+    drop(world);
+    assert!(!flag(phone.setting(2, "connection", "autoconnect")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_ready_sim_no_connection_is_made() {
+    for card in [Card::Missing, Card::PinLocked] {
+        let phone = phone(Setup {
+            card,
+            ..Setup::default()
+        })
+        .await;
+
+        assert!(!ensure_default(&phone).await);
+        assert!(phone.world().added.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_a_modem_makes_no_connection() {
+    let phone = phone(Setup {
+        modem: false,
+        ..Setup::default()
+    })
+    .await;
+    let bus = phone.services.system(Duration::from_secs(5)).await.unwrap();
+
+    assert!(mobile::Mobile::new(&bus)
+        .ensure_default_data()
+        .await
+        .is_err());
+    assert!(phone.world().added.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_without_a_modem_says_so() {
     let phone = phone(Setup {

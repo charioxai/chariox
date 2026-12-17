@@ -754,6 +754,10 @@ fn log_warn(message: &str, fields: serde_json::Value) {
     crate::logging::warn_with_fields(LOG_COMPONENT, message, fields);
 }
 
+fn log_info(message: &str, fields: serde_json::Value) {
+    crate::logging::info_with_fields(LOG_COMPONENT, message, fields);
+}
+
 fn log_debug(message: &str, fields: serde_json::Value) {
     crate::logging::debug_with_fields(LOG_COMPONENT, message, fields);
 }
