@@ -5,7 +5,8 @@ export const permissionBinding = '__charioxPagePermission';
 // A registered symbol, so the page has no named global to find.
 const responseSlot = 'chariox.pagePermissionResponse';
 const allowed = new Set(['geolocation', 'notifications', 'clipboard-read']);
-const blocked = new Set(['camera', 'microphone', 'display-capture']);
+export const BLOCKED_BROWSER_PERMISSIONS = new Set(['camera', 'microphone', 'display-capture']);
+const blocked = BLOCKED_BROWSER_PERMISSIONS;
 const invalid = () => Object.assign(new Error('Browser permission request is no longer pending; read the current browser state.'), {code:'browser_dialog_invalid'});
 
 // Owned by the kernel browser's CDP client. Decisions live only for this browser

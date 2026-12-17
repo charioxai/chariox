@@ -49,7 +49,7 @@ import {
   BrowserHistoryError,
   navigateBrowserHistory,
 } from "./browser-controller-history.mjs";
-import { BrowserPagePermissions } from './browser-page-permissions.mjs';
+import { BLOCKED_BROWSER_PERMISSIONS, BrowserPagePermissions } from './browser-page-permissions.mjs';
 import { BrowserPageFonts } from './browser-page-fonts.mjs';
 import { BrowserDialogDefaults } from "./browser-controller-dialogs.mjs";
 import { applyBrowserBar } from "./browser-controller-bar.mjs";
@@ -145,7 +145,15 @@ export class BrowserCdpClient {
     this.targetSessionAttempts = new Map();
     this.targetsBySession = new Map();
     this.targetsByFrame = new BrowserFrameTargets();
-    this.frameSessions = new BrowserFrameSessions(this.targetsByFrame, (id) => this.targetsBySession.get(id));
+    this.frameSessions = new BrowserFrameSessions(
+      this.targetsByFrame,
+      (id) => this.targetsBySession.get(id),
+      async (connection, sessionId) => {
+        if (!this.pagePermissions) return;
+        await connection.send("Runtime.enable", {}, sessionId);
+        await this.pagePermissions.install(connection, sessionId);
+      },
+    );
     this.targetsByDownload = new Map();
     this.downloads = new Map();
     this.passiveCapture = new BrowserPassiveCapture();
@@ -1571,6 +1579,7 @@ export class BrowserCdpClient {
           permission: rawRequest?.permission,
           setting: rawRequest?.setting,
           signal,
+          blockedPermissions: this.pagePermissions ? BLOCKED_BROWSER_PERMISSIONS : null,
         }),
       };
     } catch (error) {

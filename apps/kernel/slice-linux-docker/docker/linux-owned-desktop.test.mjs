@@ -309,7 +309,7 @@ test('row 1346: same-UID non-root desktop passes only a verified local PulseAudi
     }
     const wrongUidLstat = (target) => {
       const info = lstatForUser(target);
-      return { isSocket: () => info.isSocket(), isDirectory: () => info.isDirectory(), uid: uid + 1, mode: info.mode };
+      return { isSocket: () => info.isSocket(), isDirectory: () => info.isDirectory(), uid: target === socketPath ? uid + 1 : info.uid, mode: info.mode };
     };
     assert.equal(
       desktopEnvironment({ PATH: '/usr/bin', XDG_RUNTIME_DIR: xdg }, ownedRuntime, uid, { effectiveUid: uid, lstat: wrongUidLstat }).PULSE_SERVER,
