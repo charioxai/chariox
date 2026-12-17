@@ -24,8 +24,12 @@ const state = {
   selectedMedia: null,
 };
 
+const THUMB_MAX_DIMENSION = 360;
+const LIGHTBOX_MAX_DIMENSION = 1280;
+
 const thumbLoader = createThumbLoader({
-  readMedia: (mediaPath) => call('camera_read_media', { path: mediaPath }),
+  readMedia: (mediaPath) =>
+    call('camera_read_media', { path: mediaPath, max_dimension: THUMB_MAX_DIMENSION }),
   maxConcurrency: 2,
 });
 
@@ -317,7 +321,21 @@ async function openLightbox(item) {
   el('lightbox').classList.remove('hidden');
 
   if (item.kind === 'photo') {
-    const url = await thumbLoader.load(item);
+    let url = null;
+    try {
+      const full = await call('camera_read_media', {
+        path: item.path,
+        max_dimension: LIGHTBOX_MAX_DIMENSION,
+      });
+      if (full?.data_base64 && full?.mime_type) {
+        url = `data:${full.mime_type};base64,${full.data_base64}`;
+      }
+    } catch {
+      url = await thumbLoader.load(item);
+    }
+    if (!url) {
+      url = await thumbLoader.load(item);
+    }
     if (state.selectedMedia !== item) return;
     if (url) {
       const img = document.createElement('img');

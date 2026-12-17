@@ -88,8 +88,19 @@ export default {
       camera({ action: 'capture_video', ...cleanObject(input) }),
     camera_gallery: async (input) =>
       camera({ action: 'gallery', ...cleanObject(input) }),
-    camera_read_media: async (input) =>
-      deviceCamera.call({ action: 'read_media', path: String(input?.path ?? '') }),
+    camera_read_media: async (input) => {
+      const path = String(input?.path ?? '');
+      const maxDimension = Number(input?.max_dimension ?? 0);
+      if (
+        Number.isInteger(maxDimension) &&
+        maxDimension >= 64 &&
+        maxDimension <= 2048 &&
+        typeof deviceCamera.readMediaPreview === 'function'
+      ) {
+        return deviceCamera.readMediaPreview(path, { maxDimension });
+      }
+      return deviceCamera.call({ action: 'read_media', path });
+    },
     camera_delete_media: async (input) =>
       deviceCamera.call({ action: 'delete_media', path: String(input?.path ?? '') }),
     camera_open_view: async (input) => {

@@ -112,5 +112,13 @@ test('app.mjs uses bounded thumbLoader and never leaves an img element in the ga
   assert.match(app, /const thumbLoader = createThumbLoader\(/);
   assert.match(app, /thumbLoader\.load\(/);
   assert.match(app, /gallery-card-placeholder/);
+  assert.match(app, /max_dimension:\s*THUMB_MAX_DIMENSION/);
+  assert.match(app, /max_dimension:\s*LIGHTBOX_MAX_DIMENSION/);
   assert.doesNotMatch(app, /const img = document\.createElement\('img'\);\s*img\.alt = item\.name;\s*const cached = state\.thumbCache\.get/s);
+});
+
+test('runtime camera_read_media uses deviceCamera.readMediaPreview when max_dimension is provided', () => {
+  const runtime = fs.readFileSync(path.join(cameraDir, 'runtime/index.mjs'), 'utf8');
+  assert.match(runtime, /typeof deviceCamera\.readMediaPreview === 'function'/);
+  assert.match(runtime, /deviceCamera\.readMediaPreview\(path,\s*\{\s*maxDimension\s*\}\)/);
 });
