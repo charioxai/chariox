@@ -423,6 +423,7 @@ impl KernelRuntimeState {
         agent: &CallAgent,
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
+        let context = self.resolve_call_context(Some(&number)).await;
         let binding = AgentBinding {
             owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
@@ -430,6 +431,7 @@ impl KernelRuntimeState {
             instruction: goal,
             opening: None,
             live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
+            context,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -482,6 +484,7 @@ impl KernelRuntimeState {
                 "Answer a call only when the person asked you to while it rang.",
             ));
         }
+        let context = self.resolve_call_context(call.number.as_deref()).await;
         let binding = AgentBinding {
             owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
@@ -489,6 +492,7 @@ impl KernelRuntimeState {
             instruction,
             opening: None,
             live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
+            context,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -745,10 +749,7 @@ impl KernelRuntimeState {
         call: &CallSnapshot,
         live_failure: Option<String>,
     ) {
-        let who = call
-            .number
-            .clone()
-            .unwrap_or_else(|| "an unknown caller".into());
+        let who = super::calls_runtime::call_peer_label(call);
         let minutes = call
             .ended_at_ms
             .zip(call.answered_at_ms)

@@ -360,6 +360,7 @@ async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and
         agent_id: "agent".into(),
         instruction: "ask for help".into(),
         opening: None,
+        context: Default::default(),
     };
     for number in ["112", "+112", "911", " 1 1 0 "] {
         let outcome = phone

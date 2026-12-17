@@ -262,6 +262,14 @@ impl Phone {
     }
 
     async fn agent_answers(&self) -> Result<(String, String, Arc<AgentConversation>), DaemonError> {
+        self.agent_answers_with_context(super::context::CallContext::default())
+            .await
+    }
+
+    async fn agent_answers_with_context(
+        &self,
+        context: super::context::CallContext,
+    ) -> Result<(String, String, Arc<AgentConversation>), DaemonError> {
         let incoming = self
             .modem
             .simulate_incoming_call("0", "+491701234567")
@@ -274,6 +282,7 @@ impl Phone {
             agent_id: "call-agent".into(),
             instruction: "Take the order.".into(),
             opening: None,
+            context,
         };
         let person = CallActor::Person {
             client: "phone".into(),
@@ -1016,5 +1025,132 @@ async fn row1335_live_voice_logs_calls_audio_summary_with_pacing_and_resampling(
     assert!(
         audio_log.contains("\"uplink_dropped_frames\":0"),
         "{audio_log}"
+    );
+}
+
+/// Row 1371: the live voice rules must explicitly allow taking messages and appointment requests
+/// without agreeing to anything or revealing schedule/private details.
+#[test]
+fn row_1371_live_voice_instructions_allow_taking_appointment_requests_without_agreeing() {
+    let context = super::context::CallContext::default();
+    let brief = super::live_voice::LiveVoiceBrief {
+        greeting: DISCLOSURE_INCOMING,
+        incoming: true,
+        instruction: "Screen the call.",
+        context: &context,
+    };
+    let instructions = super::live_voice::live_voice_instructions(&brief);
+    assert!(
+        instructions.to_ascii_lowercase().contains("appointment")
+            && instructions.to_ascii_lowercase().contains("take messages"),
+        "live voice must be told to take messages and appointment requests without agreeing: {instructions}"
+    );
+}
+
+/// Row 1371: calling or answering the owner's own number greets the owner by name directly
+/// (never treating them as a stranger / 'the owner'), supports message-taking if someone else
+/// speaks, and never sends raw phone numbers to the live voice service.
+#[tokio::test]
+async fn row_1371_owner_self_live_call_greets_owner_by_name_and_never_leaks_number() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1371-owner-self",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let context = super::context::CallContext {
+        owner_name: Some("Miguel".into()),
+        owner_numbers: vec!["+358401112222".into()],
+        party: super::context::CallParty::Owner,
+        contacts: Vec::new(),
+        total_contacts: 0,
+    };
+    let (call_id, _, _) = phone.agent_answers_with_context(context).await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.contact_name.as_deref(), Some("Miguel"));
+
+    let session = voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"].is_string()
+        })
+        .await;
+    let instructions = session["session"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("Hello Miguel, this is your automated assistant."),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("Address Miguel directly by name"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("take the message smoothly without refusing"),
+        "{instructions}"
+    );
+    assert!(
+        !instructions.contains("358401112222") && !instructions.contains("+491701234567"),
+        "live voice service must never receive raw phone numbers: {instructions}"
+    );
+}
+
+/// Row 1371: a known contact call names both owner and contact in the live voice brief,
+/// explicitly allows taking appointment requests without agreeing, preserves scam guards,
+/// and never leaks phone numbers.
+#[tokio::test]
+async fn row_1371_known_contact_live_call_names_contact_and_allows_appointment_requests() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1371-known-contact",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let context = super::context::CallContext {
+        owner_name: Some("Miguel".into()),
+        owner_numbers: vec!["+358401112222".into()],
+        party: super::context::CallParty::Contact {
+            name: "Dr. Weber".into(),
+            organization: Some("Dental Clinic".into()),
+            phone_label: Some("work".into()),
+        },
+        contacts: Vec::new(),
+        total_contacts: 0,
+    };
+    let (call_id, _, _) = phone.agent_answers_with_context(context).await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.contact_name.as_deref(), Some("Dr. Weber"));
+
+    let session = voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"].is_string()
+        })
+        .await;
+    let instructions = session["session"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("Hello, this is Miguel's automated assistant."),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("Dr. Weber (Dental Clinic)"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("appointment")
+            && instructions.contains("without confirming or agreeing")
+            && instructions.contains("likely scam"),
+        "{instructions}"
+    );
+    assert!(
+        !instructions.contains("358401112222") && !instructions.contains("+491701234567"),
+        "live voice service must never receive raw phone numbers: {instructions}"
     );
 }

@@ -79,6 +79,10 @@ pub(crate) use shell::{Shell, ShellAlert};
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
+pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
+    contacts::same_number(one, other)
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceEnvironment {
     pub settings_dir: PathBuf,
@@ -198,6 +202,8 @@ pub struct DeviceServices {
     panels: Panels,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    test_contacts: std::sync::Mutex<Option<Vec<crate::local::ContactSummary>>>,
 }
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
@@ -229,6 +235,8 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_contacts: std::sync::Mutex::new(None),
         }
     }
 
@@ -248,7 +256,16 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
+            test_contacts: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_contacts(&self, list: Vec<crate::local::ContactSummary>) {
+        *self
+            .test_contacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list);
     }
 
     pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
@@ -451,6 +468,24 @@ impl DeviceServices {
                 Ok(DeviceResult::Power { power })
             }
             DeviceCommand::Contacts(command) => {
+                #[cfg(test)]
+                if let crate::local::ContactsCommand::List { .. } = &command {
+                    if let Some(contacts) = self
+                        .test_contacts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                    {
+                        let total = contacts.len() as u32;
+                        return Ok(DeviceResult::Contacts {
+                            contacts: crate::local::ContactsResult::List {
+                                contacts,
+                                total,
+                                next_offset: None,
+                            },
+                        });
+                    }
+                }
                 let session = self.request_bus(Bus::Session, waits.call).await?;
                 let contacts = contacts::Contacts::new(&session, Some(&self.contacts_undo))
                     .run(command)

@@ -3274,3 +3274,168 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
             .unlocked
     );
 }
+
+fn row_1371_sample_contacts() -> Vec<crate::local::ContactSummary> {
+    vec![
+        crate::local::ContactSummary {
+            id: "me".into(),
+            name: "Miguel".into(),
+            phones: vec![crate::local::ContactPhone {
+                number: "+358 40 111 2222".into(),
+                label: Some(crate::local::ContactPhoneLabel::Mobile),
+            }],
+            emails: Vec::new(),
+            organization: None,
+            favorite: false,
+            is_me: true,
+            photo_data_url: None,
+        },
+        crate::local::ContactSummary {
+            id: "doc".into(),
+            name: "Dr. Weber".into(),
+            phones: vec![crate::local::ContactPhone {
+                number: "+49 30 5550199".into(),
+                label: Some(crate::local::ContactPhoneLabel::Work),
+            }],
+            emails: Vec::new(),
+            organization: Some("Dental Clinic".into()),
+            favorite: true,
+            is_me: false,
+            photo_data_url: None,
+        },
+    ]
+}
+
+#[test]
+fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1371-owner-self");
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .set_test_contacts(row_1371_sample_contacts());
+
+    let CallResult::Call { call, .. } = rig.call(CallCommand::Place {
+        number: "+358401112222".into(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Check in with Miguel.".into(),
+        },
+    }) else {
+        panic!("placed owner-self call");
+    };
+    assert_eq!(call.contact_name.as_deref(), Some("Miguel"));
+    let owner_prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .map(|item| item.prompt().to_owned())
+            .expect("call agent has active prompt")
+    });
+    assert!(
+        owner_prompt.contains("Person you work for: Miguel"),
+        "{owner_prompt}"
+    );
+    assert!(
+        owner_prompt.contains("Miguel's own number (+358401112222)"),
+        "{owner_prompt}"
+    );
+    assert!(
+        owner_prompt.contains("Dr. Weber (Dental Clinic): +49 30 5550199"),
+        "{owner_prompt}"
+    );
+    assert!(
+        owner_prompt.contains("appointment") && owner_prompt.contains("chariox.notify_person"),
+        "{owner_prompt}"
+    );
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let (_, modem_call_id) = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .modem_identity(&call.call_id)
+        .unwrap();
+    modem.remote_answer("0", &modem_call_id).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("personalized owner greeting", || {
+        rig.spoken()
+            .iter()
+            .any(|line| line == "Hello Miguel, this is your automated assistant.")
+    });
+    let hang = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({
+            "farewell": "Talk soon, Miguel.",
+            "summary": "Spoke directly with Miguel on his iPhone."
+        }),
+    );
+    rig.finish(hang).unwrap();
+    let notices = rig.notices();
+    assert!(
+        notices.iter().any(
+            |(title, body)| title.starts_with("Call with Miguel (+358401112222)")
+                && body.as_deref() == Some("Spoke directly with Miguel on his iPhone.")
+        ),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_guards() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1371-known-contact");
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .set_test_contacts(row_1371_sample_contacts());
+
+    let ringing = rig.ring("+49305550199");
+    assert_eq!(ringing.contact_name.as_deref(), Some("Dr. Weber"));
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    }) else {
+        panic!("answered contact call");
+    };
+    assert_eq!(answered.contact_name.as_deref(), Some("Dr. Weber"));
+    rig.until("owner-named disclosure for contact", || {
+        rig.spoken()
+            .iter()
+            .any(|line| line == "Hello, this is Miguel's automated assistant.")
+    });
+    let contact_prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .map(|item| item.prompt().to_owned())
+            .expect("call agent has active prompt")
+    });
+    assert!(
+        contact_prompt.contains("saved contact Dr. Weber (Dental Clinic, work)"),
+        "{contact_prompt}"
+    );
+    assert!(
+        contact_prompt.contains("without agreeing to anything")
+            && contact_prompt.contains("likely scam"),
+        "{contact_prompt}"
+    );
+    let hang = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({
+            "farewell": "I will pass your request to Miguel. Goodbye.",
+            "summary": "Appointment request from Dr. Weber (Dental Clinic): Friday at 10:00; no commitment made."
+        }),
+    );
+    rig.finish(hang).unwrap();
+    let notices = rig.notices();
+    assert!(
+        notices.iter().any(|(title, body)| {
+            title.starts_with("Call with Dr. Weber (+49305550199)")
+                && body.as_deref()
+                    == Some("Appointment request from Dr. Weber (Dental Clinic): Friday at 10:00; no commitment made.")
+        }),
+        "{notices:?}"
+    );
+}
