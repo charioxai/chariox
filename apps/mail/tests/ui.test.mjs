@@ -1165,12 +1165,18 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       pEl.appendChild(linkEl);
       htmlEl.appendChild(pEl);
 
+      // Simulate desktop selection staying at the original caret while clicking the mic button
+      const staleSelectionRange = doc.createRange();
+      staleSelectionRange.setStartAfter(linkEl);
+      staleSelectionRange.collapse(true);
+      globalThis.window.getSelection = () => ({ rangeCount: 1, getRangeAt: () => staleSelectionRange });
+
       // Turn 1: appends text node inside <p> without destroying <strong> or <a>
       micBtn.click();
       emitDictation({ phase: 'listening' });
       emitDictation({ phase: 'idle', words: 'dictated note' });
 
-      // Turn 2: reuses collapsed post-insertion Range right after Turn 1
+      // Turn 2: preserves post-insertion dictationHtmlRange instead of reverting to staleSelectionRange
       micBtn.click();
       emitDictation({ phase: 'listening' });
       emitDictation({ phase: 'idle', words: 'second part' });

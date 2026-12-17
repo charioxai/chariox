@@ -338,8 +338,10 @@ export function createComposerController({
     if (dictationPhase === 'idle') {
       dictationPending = true;
       if (isHtmlMode && htmlEditorEl) {
-        const currentRange = captureHtmlRange();
-        if (currentRange) dictationHtmlRange = currentRange;
+        if (!dictationHtmlRange) {
+          const currentRange = captureHtmlRange();
+          if (currentRange) dictationHtmlRange = currentRange;
+        }
         const len = (htmlEditorEl.innerText || htmlEditorEl.textContent || '').length;
         dictationAnchor = { start: len, end: len };
       } else if (plainTextareaEl) {
