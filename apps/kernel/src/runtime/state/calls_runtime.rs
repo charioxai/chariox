@@ -329,6 +329,11 @@ impl KernelRuntimeState {
                         policy: calls.policy(),
                         policy_warning: calls.policy_warning(),
                         call_agent: self.call_agent_status(),
+                        missed_count: self
+                            .owned
+                            .durable_state_store
+                            .unseen_missed_call_count()
+                            .unwrap_or(0),
                         open_calls: calls
                             .open_calls()
                             .into_iter()
@@ -343,7 +348,11 @@ impl KernelRuntimeState {
             CallCommand::Place {
                 number,
                 handler: CallHandlerChoice::Person,
-            } => calls.place(&number, actor).await?,
+            } => {
+                let placed = calls.place(&number, actor).await?;
+                self.mark_missed_calls_handled_for_callback(&number);
+                placed
+            }
             CallCommand::Place {
                 number,
                 handler: CallHandlerChoice::Agent { instruction },
@@ -361,6 +370,7 @@ impl KernelRuntimeState {
                     .await?
                 {
                     PlaceOutcome::Placed(call) => {
+                        self.mark_missed_calls_handled_for_callback(&number);
                         self.submit_call_prompt(&binding, &call).await?;
                         *call
                     }
@@ -501,6 +511,28 @@ impl KernelRuntimeState {
                         .owned
                         .durable_state_store
                         .call_history(before_ms, limit)?,
+                });
+            }
+            CallCommand::MarkMissedSeen => {
+                self.owned.durable_state_store.mark_missed_calls_seen()?;
+                let _ = self.clear_missed_call_notices();
+                calls.changes().record_change();
+                return Ok(CallResult::Status {
+                    status: Box::new(CallServiceStatus {
+                        modem: calls.modem_state(),
+                        policy: calls.policy(),
+                        policy_warning: calls.policy_warning(),
+                        call_agent: self.call_agent_status(),
+                        missed_count: 0,
+                        open_calls: calls
+                            .open_calls()
+                            .into_iter()
+                            .map(|call| OpenCall {
+                                lines: calls.lines(&call.call_id, 0),
+                                call,
+                            })
+                            .collect(),
+                    }),
                 });
             }
         };
@@ -713,6 +745,11 @@ impl KernelRuntimeState {
                 policy: calls.policy(),
                 policy_warning: calls.policy_warning(),
                 call_agent: self.call_agent_status(),
+                missed_count: self
+                    .owned
+                    .durable_state_store
+                    .unseen_missed_call_count()
+                    .unwrap_or(0),
                 open_calls: Vec::new(),
             }),
         })
@@ -978,9 +1015,37 @@ impl KernelRuntimeState {
                 self.ring(&call);
             } else {
                 self.close_ringing_card(&call.call_id, Some(call.state));
+                if call.direction == crate::local::CallDirection::Incoming
+                    && matches!(
+                        call.state,
+                        CallState::Ended {
+                            reason: crate::local::CallEndReason::Missed
+                        }
+                    )
+                {
+                    if let Err(error) = self.notify_missed_call(&call).await {
+                        crate::logging::warn_with_fields(
+                            "calls.inbox",
+                            "missed call notification was not raised",
+                            serde_json::json!({ "call_id": call.call_id, "error": error.to_string() }),
+                        );
+                    }
+                }
             }
         }
         self.owned.calls.changes().record_change();
+    }
+
+    fn mark_missed_calls_handled_for_callback(&self, number: &str) {
+        if let Ok(handled_ids) = self
+            .owned
+            .durable_state_store
+            .mark_missed_calls_handled_for_number(number)
+        {
+            if !handled_ids.is_empty() {
+                let _ = self.clear_missed_call_notices_by_ids(&handled_ids);
+            }
+        }
     }
 
     fn close_ringing_card(&self, call_id: &str, state: Option<CallState>) {

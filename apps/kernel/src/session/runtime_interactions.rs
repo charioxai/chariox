@@ -767,6 +767,9 @@ impl RuntimeInteraction {
         self.app_confirmation = Some(frame);
         self
     }
+    pub fn call(&self) -> Option<&crate::local::CallCard> {
+        self.call.as_deref()
+    }
     pub(crate) fn with_call(mut self, call: crate::local::CallCard) -> Self {
         self.call = Some(Box::new(call));
         self

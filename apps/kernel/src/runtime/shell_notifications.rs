@@ -387,6 +387,17 @@ mod tests {
             card_id: "sms:owner:sms-thread-abc".into(),
             session_id: String::new(),
             snoozed_until_ms: None,
+            origin: crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::App,
+                label: "Messages".into(),
+                app_id: Some(crate::local::BUILTIN_MESSAGES_APP_ID.into()),
+                app_name: Some("Messages".into()),
+                agent_id: None,
+                agent_name: None,
+                room_title: None,
+                item_target: None,
+            },
+            delivery: crate::local::PersonInboxDelivery::BannerAndSound,
             body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
                 card_type: "incoming_sms_notice_origin_kernel".into(),
                 agent_id: "sms:sms-thread-abc".into(),
@@ -399,6 +410,7 @@ mod tests {
                 priority: crate::local::PersonInboxPriority::High,
                 created_at_ms: 1,
                 read: false,
+                seen_at_ms: None,
                 folded: 0,
             }),
         };
@@ -412,6 +424,17 @@ mod tests {
             card_id: "sms-reply-123".into(),
             session_id: "sess-1".into(),
             snoozed_until_ms: None,
+            origin: crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::Chariox,
+                label: "Chariox".into(),
+                app_id: None,
+                app_name: None,
+                agent_id: None,
+                agent_name: None,
+                room_title: None,
+                item_target: None,
+            },
+            delivery: crate::local::PersonInboxDelivery::BannerAndSound,
             body: PersonInboxCardBody::NeedsYou {
                 interaction: Box::new(crate::session::RuntimeInteraction::for_kernel_operation(
                     "sms-reply-123",

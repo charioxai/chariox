@@ -1068,6 +1068,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetPersonInbox(_) => "person_inbox.get",
         LocalDaemonRequest::SetInboxCardState(_) => "person_inbox.set_card_state",
         LocalDaemonRequest::SetInboxMute(_) => "person_inbox.set_mute",
+        LocalDaemonRequest::SetAppNotificationRule(_) => "person_inbox.set_app_rule",
         LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
         LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
         LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",

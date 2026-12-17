@@ -11,6 +11,14 @@ pub use api::{
     MAX_AGENT_PEEK_ENTRIES, MAX_AGENT_PEEK_PAGE_CHARS,
 };
 pub use api::{
+    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardChange,
+    PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo, PersonInboxCardOriginKind,
+    PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice, PersonInboxNoticeAction,
+    PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority, SetAppNotificationRuleRequest,
+    SetInboxCardStateRequest, SetInboxMuteRequest, BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID,
+    BUILTIN_PHONE_APP_ID,
+};
+pub use api::{
     ApplyComponentUpdateRequest, ComponentId, ComponentUpdateEntry, ComponentUpdateStatus,
     InstallMethod, ListComponentUpdatesRequest, SkipComponentUpdateRequest,
 };
@@ -26,11 +34,6 @@ pub use api::{CreatedResource, CreatedResourceState, ResourceRevokeMethod};
 pub use api::{
     GetPaneFeedRequest, PaneCard, PaneCardChoice, PaneCardReply, PaneFeed, PaneIdentity,
     PaneNotice, PaneSettings, PaneState, PaneStripe, ReportPaneSettingsRequest,
-};
-pub use api::{
-    GetPersonInboxRequest, InboxCardChange, PersonInboxCard, PersonInboxCardBody,
-    PersonInboxNotice, PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxOrigin,
-    PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
 };
 pub use api::{
     GetRemoteJobPolicyRequest, JobCommand, JobMachineOffer, JobMachineRate, JobMachineTarget,

@@ -339,6 +339,7 @@ pub enum LocalDaemonRequest {
     WritePersonAsset(WritePersonAssetRequest),
     SetInboxCardState(SetInboxCardStateRequest),
     SetInboxMute(SetInboxMuteRequest),
+    SetAppNotificationRule(SetAppNotificationRuleRequest),
     ListNotificationSubscriptions(ListNotificationSubscriptionsRequest),
     UpdateNotificationSubscription(UpdateNotificationSubscriptionRequest),
     RemoveNotificationSubscription(RemoveNotificationSubscriptionRequest),

@@ -395,6 +395,8 @@ pub enum LocalDaemonResponse {
     PersonInbox {
         cards: Vec<PersonInboxCard>,
         mutes: Vec<PersonInboxOrigin>,
+        #[serde(default)]
+        app_rules: Vec<AppNotificationRuleEntry>,
     },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the

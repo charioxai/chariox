@@ -646,6 +646,13 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::SetAppNotificationRule(request) => boxed_handler(|| async move {
+                crate::runtime::person_inbox::execute_set_app_notification_rule(
+                    &self.runtime_state,
+                    request,
+                    &command.caller,
+                )
+            }),
             LocalDaemonRequest::ListComponentUpdates(request) => {
                 boxed_handler(|| async move { self.list_component_updates(request).await })
             }

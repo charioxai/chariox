@@ -864,4 +864,9 @@ pub use workspace::*;
 /// kernel returns `kernel_access_already_granted` without raising a card.
 /// Local 1041 (row 239): the owner's jobs on the agents' job driver, `RunCommand` `JobRun`, `JobList` and `JobShow`
 /// answered by `JobStarted`, `JobsListed` and `JobShown` (`chariox jobs run|list|show`).
+/// Local 1041 (row 1225): Notification Center for all machines: structured `origin` (`origin_kind`,
+/// label, `app_id`, `item_target`) and kernel-computed `delivery` (`banner_and_sound` / `center_only`)
+/// on `PersonInboxCard`, durable `seen_at_ms` + `InboxCardChange::Seen` (24h seen / 7d unseen expiry),
+/// `SetAppNotificationRule` + `PersonInbox.app_rules` (Phone/Messages banner, Mail/other Apps center only),
+/// `PersonInboxNoticeAction::{OpenPhone, OpenApp}`, `CallCommand::MarkMissedSeen`, and `CallServiceStatus.missed_count`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

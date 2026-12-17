@@ -52,3 +52,25 @@ fn call_requests_refuse_unknown_fields() {
         );
     }
 }
+
+#[test]
+fn call_mark_missed_seen_and_missed_count_round_trip() {
+    let request = serde_json::json!({"Call": {"command": {"op": "mark_missed_seen"}}});
+    let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+
+    let status = crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 2,
+    };
+    let encoded = serde_json::to_value(&status).unwrap();
+    assert_eq!(encoded["missed_count"], serde_json::json!(2));
+    assert_eq!(
+        serde_json::from_value::<crate::local::CallServiceStatus>(encoded).unwrap(),
+        status
+    );
+}

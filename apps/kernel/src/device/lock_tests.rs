@@ -1143,6 +1143,7 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
             priority: crate::local::PersonInboxPriority::High,
             created_at_ms: crate::session::unix_epoch_ms(),
             read: false,
+            seen_at_ms: None,
             folded: 0,
         })
         .unwrap();
@@ -1275,6 +1276,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                     is_final: true,
                 }],
             }],
+            missed_count: 0,
         }),
     };
     crate::runtime::router::priority_dispatch::redact_call_result_for_lock(&mut populated_status);

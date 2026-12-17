@@ -114,6 +114,9 @@ pub enum CallCommand {
         before_ms: Option<u64>,
         limit: u32,
     },
+    /// Marks missed calls seen on this phone (clears Phone missed-call Inbox cards and drops the
+    /// Phone icon missed count across every client; row 1225).
+    MarkMissedSeen,
     /// Let the owner receive a call refusal for an unknown action instead of losing the request at decode.
     #[serde(other)]
     Unsupported,
@@ -186,6 +189,13 @@ pub struct CallServiceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_agent: Option<CallAgentStatus>,
     pub open_calls: Vec<OpenCall>,
+    /// Unhandled missed incoming calls since the person last viewed Recents or called back (row 1225).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub missed_count: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// This phone's call agent as the person chose it (Phone settings), its name, and whether it can take a call now.
