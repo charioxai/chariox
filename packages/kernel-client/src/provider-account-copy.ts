@@ -10,6 +10,15 @@ export type ProviderAccountCopyOffer = {
   label: string
 }
 
+/** A peer whose account-copy offers could not be checked during discovery. */
+export type ProviderAccountCopyUnavailablePeer = {
+  machine_id: string
+  kernel_ids?: string[]
+  peer_label: string
+  code: string
+  message: string
+}
+
 export type ProviderAccountCopyReceipt = {
   operation_id: string
   provider: string

@@ -495,7 +495,11 @@ pub enum LocalDaemonResponse {
     ProviderAccountProfile { profile: crate::account_profile::ProviderAccountProfile, },
     ProviderAccountProfileRemoved { profile: crate::account_profile::ProviderAccountProfile, },
     ProviderAccountProfileDataDeleted { profile: crate::account_profile::ProviderAccountProfile, },
-    ProviderAccountCopyOffers { offers: Vec<crate::provider_account_copy::ProviderAccountCopyOffer>, },
+    ProviderAccountCopyOffers {
+        offers: Vec<crate::provider_account_copy::ProviderAccountCopyOffer>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unavailable_peers: Vec<crate::provider_account_copy::ProviderAccountCopyUnavailablePeer>,
+    },
     ProviderAccountCopyWaiting { wait: crate::provider_account_copy::ProviderAccountCopyWait, },
     ProviderAccountCopied { receipt: crate::provider_account_copy::ProviderAccountCopyReceipt, },
     VaultEntryCopied { receipt: crate::vault_entry_copy::VaultEntryCopyReceipt, },
