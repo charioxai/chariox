@@ -23,8 +23,16 @@ const CALL_AGENT_OTHER_OWNER: &str = "The call agent belongs to this phone's pre
 const CALL_AGENT_GONE: &str =
     "The call agent was removed. Choose it again in Phone settings to set it up again.";
 const CALL_AGENT_ON_CALL: &str = "The call agent is already on a call.";
-pub(super) const CALL_AGENT_WARMING: &str =
-    "The call agent is getting ready. Try again in a moment.";
+fn registered_words(card: &str, key: &str) -> &'static str {
+    crate::session::runtime_card_copy(card, key)
+        .unwrap_or_else(|| panic!("card {card} has no registered copy `{key}`"))
+}
+
+/// A fresh start and the first discovery: progress, not a failure.
+pub(super) fn call_agent_warming() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_start_progress")
+}
+
 /// Why the call agent could not start, in the registered words (`docs/runtime-card-types.json`).
 fn start_block_reason(block: crate::calls::CallAgentStartBlock) -> &'static str {
     use crate::calls::CallAgentStartBlock as Block;
@@ -37,8 +45,7 @@ fn start_block_reason(block: crate::calls::CallAgentStartBlock) -> &'static str 
         Block::NoPhoneControls => (CALL_CARD_TYPE, "agent_start_no_phone_controls"),
         Block::Failed => (CALL_CARD_TYPE, "agent_start_failed"),
     };
-    crate::session::runtime_card_copy(card, key)
-        .unwrap_or_else(|| panic!("card {card} has no registered copy `{key}`"))
+    registered_words(card, key)
 }
 
 const CALL_AGENT_WORKING: &str = "The call agent is working on something else.";
@@ -583,7 +590,7 @@ impl KernelRuntimeState {
                     .owned
                     .calls
                     .start_block()
-                    .map_or(CALL_AGENT_WARMING, start_block_reason);
+                    .map_or_else(call_agent_warming, start_block_reason);
                 return CallAgentNow::refused(now.name, reason);
             }
         }
@@ -1365,6 +1372,7 @@ mod card_copy_tests {
         ] {
             assert!(!start_block_reason(block).is_empty());
         }
+        assert!(call_agent_warming().contains("getting ready"));
     }
 
     #[test]

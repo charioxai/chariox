@@ -146,7 +146,8 @@
       "agent_start_sign_in_expired": "Sign in again to the selected account in Accounts.",
       "agent_start_usage_exhausted": "The selected account has reached its usage limit. Choose another account in Phone settings.",
       "agent_start_no_phone_controls": "The call agent couldn’t connect to Phone. Try setting it up again.",
-      "agent_start_failed": "The call agent couldn’t start. Try setting it up again."
+      "agent_start_failed": "The call agent couldn’t start. Try setting it up again.",
+      "agent_start_progress": "The call agent is getting ready. Try again in a moment."
     }
   },
   {

@@ -316,7 +316,7 @@ impl KernelRuntimeState {
             CALL_PLACE | CALL_ANSWER if !self.owned.calls.discovered_call_tools(&agent.run_id) => {
                 return Err(refusal(
                     "call_agent_unavailable",
-                    super::calls_runtime::CALL_AGENT_WARMING,
+                    super::calls_runtime::call_agent_warming(),
                 ))
             }
             CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
