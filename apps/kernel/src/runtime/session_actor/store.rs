@@ -1116,20 +1116,15 @@ impl SessionRuntimeStore {
             return (Err(error), None);
         }
         // The Room state reaches every client through the projection and its events; the
-        // reply only says what happened to this answer.
-        let projection_action = self
-            .state
-            .session_snapshot(&session_id)
-            .await
-            .ok()
-            .map(SessionProjectionAction::Update);
+        // reply only says what happened to this answer. `answer_terminal_runtime_interaction`
+        // already refreshed the session projection, so avoid rebuilding a duplicate snapshot.
         (
             Ok(LocalDaemonResponse::InteractionResponded {
                 interaction_id,
                 choice_id,
                 outcome: crate::local::InteractionOutcome::Answered,
             }),
-            projection_action,
+            None,
         )
     }
 
