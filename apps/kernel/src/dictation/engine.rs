@@ -2,7 +2,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
+
+use super::languages::RecognitionLanguages;
 
 pub(crate) struct Transcription {
     pub text: String,
@@ -14,7 +18,7 @@ pub(crate) trait SpeechEngine: Send + Sync {
         &self,
         model: &Path,
         samples: &[f32],
-        language: Option<&str>,
+        languages: &RecognitionLanguages,
     ) -> Result<Transcription, String>;
     /// Frees the loaded model; the caller decides when the engine has been idle long enough.
     fn release(&self);
@@ -57,17 +61,23 @@ impl SpeechEngine for WhisperEngine {
         &self,
         model: &Path,
         samples: &[f32],
-        language: Option<&str>,
+        languages: &RecognitionLanguages,
     ) -> Result<Transcription, String> {
         let context = self.context(model)?;
         let mut state = context
             .create_state()
             .map_err(|error| format!("cannot start the speech model: {error}"))?;
+        let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
+        let language = match languages {
+            RecognitionLanguages::Auto => None,
+            RecognitionLanguages::Only(candidates) => Some(match languages.forced() {
+                Some(forced) => forced.to_string(),
+                None => most_likely(&mut state, samples, candidates, threads)?,
+            }),
+        };
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(language);
-        params.set_n_threads(
-            std::thread::available_parallelism().map_or(2, |count| count.get().min(4)) as i32,
-        );
+        params.set_language(language.as_deref());
+        params.set_n_threads(threads as i32);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -89,7 +99,7 @@ impl SpeechEngine for WhisperEngine {
         let detected = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("en");
         Ok(Transcription {
             text,
-            language: language.unwrap_or(detected).to_string(),
+            language: language.as_deref().unwrap_or(detected).to_string(),
         })
     }
 
@@ -99,6 +109,33 @@ impl SpeechEngine for WhisperEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
+}
+
+/// The person's language Whisper finds most likely in `samples`, among their languages only.
+fn most_likely(
+    state: &mut WhisperState,
+    samples: &[f32],
+    candidates: &[String],
+    threads: usize,
+) -> Result<String, String> {
+    state
+        .pcm_to_mel(samples, threads)
+        .map_err(|error| format!("language detection failed: {error}"))?;
+    let (_, probabilities) = state
+        .lang_detect(0, threads)
+        .map_err(|error| format!("language detection failed: {error}"))?;
+    candidates
+        .iter()
+        .max_by(|a, b| {
+            let p = |code: &str| {
+                whisper_rs::get_lang_id(code)
+                    .and_then(|id| probabilities.get(id as usize).copied())
+                    .unwrap_or(0.0)
+            };
+            p(a).total_cmp(&p(b))
+        })
+        .cloned()
+        .ok_or_else(|| "no language to detect among".to_string())
 }
 
 pub(crate) fn is_language_code(code: &str) -> bool {

@@ -60,15 +60,16 @@ fn one_terminal_user_cannot_touch_the_recording_or_language_of_another() {
     dictation(
         &harness,
         "alice",
-        DictationCommand::SetLanguage {
-            language: Some("es".to_string()),
+        DictationCommand::SetLanguages {
+            languages: vec!["es".to_string()],
+            auto_detect: false,
         },
     );
     let DictationResult::Status { status } = dictation(&harness, "bob", DictationCommand::Status)
     else {
         panic!("bob's status")
     };
-    assert_eq!(status.language, None, "alice's language is not bob's");
+    assert!(!status.languages_chosen, "alice's languages are not bob's");
 }
 
 #[test]

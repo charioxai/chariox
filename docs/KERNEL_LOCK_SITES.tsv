@@ -699,18 +699,19 @@ connector/adapter_process.rs	15	decl	execute				let process = Arc::new(Mutex::ne
 connector/adapter_process.rs	22	lock	execute				let mut process = process.lock().await;
 connector/adapter_process.rs	29	lock	shutdown_run				let mut processes = self.processes.lock().await;
 connector/adapter_process.rs	41	lock	shutdown_run				let mut process = process.lock().await;
-dictation/mod.rs	61	decl	?				inner: Mutex<Inner>,
-dictation/mod.rs	95	decl	with_parts				inner: Mutex::new(Inner {
-dictation/mod.rs	107	lock	lock	temp	115		.lock()
-dictation/mod.rs	157	lock	handle_with_provider	temp	160		.lock()
-dictation/mod.rs	191	lock	selected_service	temp	199	std::fs::	self.lock().settings.service
-dictation/mod.rs	200	lock	status	let	231		let inner = self.lock();
-dictation/mod.rs	236	lock	start_download	let	242		let mut inner = self.lock();
-dictation/mod.rs	246	lock	start_download	temp	249		service.lock().download = match outcome {
-dictation/mod.rs	270	lock	set_language	let	278		let mut inner = self.lock();
-dictation/mod.rs	290	lock	set_configured	let	298		let mut inner = self.lock();
-dictation/mod.rs	310	lock	set_service	let	316		let mut inner = self.lock();
-dictation/mod.rs	365	lock	transcribe_with_provider	let	373		let mut inner = self.lock();
+dictation/mod.rs	70	decl	?				inner: Mutex<Inner>,
+dictation/mod.rs	104	decl	with_parts				inner: Mutex::new(Inner {
+dictation/mod.rs	117	lock	lock	temp	125		.lock()
+dictation/mod.rs	170	lock	handle_with_provider	temp	173		let mut inner = self.lock();
+dictation/mod.rs	225	lock	selected_service	temp	226	std::fs::	self.lock().settings.service
+dictation/mod.rs	234	lock	status	let	273		let inner = self.lock();
+dictation/mod.rs	279	lock	start_download	let	285		let mut inner = self.lock();
+dictation/mod.rs	289	lock	start_download	temp	292		service.lock().download = match outcome {
+dictation/mod.rs	306	lock	set_languages	let	311		let mut inner = self.lock();
+dictation/mod.rs	319	lock	recognition_languages	temp	319		languages::RecognitionLanguages::of(self.lock().settings.recognition.get(owner))
+dictation/mod.rs	328	lock	set_configured	let	336		let mut inner = self.lock();
+dictation/mod.rs	348	lock	set_service	let	354		let mut inner = self.lock();
+dictation/mod.rs	403	lock	transcribe_with_provider	let	411		let mut inner = self.lock();
 dictation/engine.rs	30	decl	release				loaded: Mutex<Option<Loaded>>,
 dictation/engine.rs	37	lock	context	temp	38		.lock()
 dictation/engine.rs	99	lock	release	temp	100		.lock()

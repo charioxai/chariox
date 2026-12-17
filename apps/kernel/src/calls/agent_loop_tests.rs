@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::agent_loop::{
-    normalize_call_pcm_for_whisper, resample_pcm16_linear, resolve_call_stt_language,
-    BufferCallAudioSink, CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn,
-    CallAudioDebugConfig, CallFuture, CallLoopEvent, CallTranscriber, LocalWhisperCallTranscriber,
-    OutboundFrameResult,
+    normalize_call_pcm_for_whisper, resample_pcm16_linear, BufferCallAudioSink, CallAgentConfig,
+    CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallFuture,
+    CallLoopEvent, CallTranscriber, LocalWhisperCallTranscriber, OutboundFrameResult,
 };
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::modem::ModemCallDirection;
+use crate::dictation::languages::RecognitionLanguages;
 use crate::dictation::streaming::{
     pcm16_rms_dbfs, CALL_HANGOVER_FRAMES, CALL_MIN_SPEECH_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES,
     VAD_FRAME_BYTES,
@@ -776,7 +776,8 @@ async fn live_call_agent_loop_piper_whisper_roundtrip_and_barge_in() {
     let voice = VoiceSpec::default_en();
     let piper = Arc::new(PiperEngine);
     let transcriber = Arc::new(
-        LocalWhisperCallTranscriber::from_dictation_dir(&dictation_dir).with_language("en"),
+        LocalWhisperCallTranscriber::from_dictation_dir(&dictation_dir)
+            .with_languages(RecognitionLanguages::Only(vec!["en".into()])),
     );
     let responder = Arc::new(LiveCallResponder);
     let sink = Arc::new(BufferCallAudioSink::new());
@@ -1180,52 +1181,10 @@ fn row1083_agc_lifts_quiet_speech_without_clipping_and_leaves_loud_speech_unchan
 }
 
 #[test]
-fn row1083_language_resolves_from_dictation_then_voice_settings_with_auto_fallback() {
-    let dir = TestTempDir::new("row1083-lang");
-    let dictation_dir = dir.path().join("dictation");
-    let voice_dir = dir.path().join("voice");
-    std::fs::create_dir_all(&dictation_dir).unwrap();
-    std::fs::create_dir_all(&voice_dir).unwrap();
-
-    // Neither configured -> None (auto fallback).
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, Some("alice")),
-        None
-    );
-
-    // Voice language alone -> normalized primary subtag.
-    std::fs::write(
-        voice_dir.join("settings.json"),
-        r#"{"languages":{"alice":"en-US"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, Some("alice")).as_deref(),
-        Some("en")
-    );
-    // Single-owner fallback when owner_user_id is omitted.
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, None).as_deref(),
-        Some("en")
-    );
-
-    // Dictation language overrides voice language.
-    std::fs::write(
-        dictation_dir.join("settings.json"),
-        r#"{"languages":{"alice":"es"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, Some("alice")).as_deref(),
-        Some("es")
-    );
-}
-
-#[test]
 fn phone_uses_the_pinned_model_even_when_a_slower_model_is_present() {
     let dir = TestTempDir::new("row1083-model");
     std::fs::write(dir.path().join("ggml-small-q5_1.bin"), b"stub").unwrap();
-    let transcriber = LocalWhisperCallTranscriber::for_phone_call(dir.path(), dir.path(), None);
+    let transcriber = LocalWhisperCallTranscriber::for_phone_call(dir.path(), None);
     assert!(transcriber.model_path().ends_with("ggml-base-q5_1.bin"));
 }
 
