@@ -9828,3 +9828,10 @@ Local 1041 adds headless archived Room listing and restoration (row 1144):
   and run with `chariox.room.run_command` (not a listed tool), executes `ListArchivedSessions` and `RestoreSession`
   through the same owner-agent request path.
 - `archived-rooms-1041.json` pins the request and summary shapes (`archived_rooms_1041_snapshot_and_hash`).
+### Local protocol 1041: `ExecOutcome::TimedOut.phase`
+
+Local protocol 1041 adds an optional `phase` field (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`)
+to `RunCommand` `exec_output` outcomes of kind `timed_out` so callers see which execution phase the command was stuck in
+when its deadline elapsed. Client minimum version is unchanged: older clients ignore the additive field and newer
+clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
+the populated wire shape.

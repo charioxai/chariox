@@ -137,6 +137,16 @@ impl RoomExecService {
             } else {
                 ExecState::Finished
             }),
+            phase: PhaseTracker::with_initial(
+                exec.clone(),
+                started_at,
+                if running {
+                    ExecPhase::Running
+                } else {
+                    ExecPhase::Cleanup
+                },
+            ),
+            finished: AtomicBool::new(!running),
             force: watch::channel(false).0,
             place: watch::channel(None).0,
             created_at: started_at,

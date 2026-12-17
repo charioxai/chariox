@@ -859,7 +859,8 @@ async fn placement_expiring_in_forwarding_never_starts_the_target_command() {
         outcome,
         ExecOutcome::TimedOut {
             timeout_ms: 500,
-            exit: crate::room_exec::CommandExit::NotStarted
+            exit: crate::room_exec::CommandExit::NotStarted,
+            phase: Some(crate::room_exec::ExecPhase::AdmissionWait),
         }
     );
     assert!(
@@ -989,7 +990,8 @@ async fn placement_expiring_during_room_setup_never_sends_open() {
         outcome,
         ExecOutcome::TimedOut {
             timeout_ms: 500,
-            exit: crate::room_exec::CommandExit::NotStarted
+            exit: crate::room_exec::CommandExit::NotStarted,
+            phase: Some(crate::room_exec::ExecPhase::AdmissionWait),
         }
     );
     assert!(second.open_command_ids().is_empty());

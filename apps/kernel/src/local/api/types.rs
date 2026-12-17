@@ -887,4 +887,6 @@ pub use workspace::*;
 /// Local 1041 (row 1172, peer 464): generic plain-folder synchronization between paired
 /// machines of one owner (`CreateFolderSync`, `ListFolderSyncs`, `GetFolderSyncStatus`,
 /// `SetFolderSyncPaused`, `RemoveFolderSync`) and the `folder_syncs` live kernel resource.
+/// Local 1041 (row 526, relay peer unchanged): adds optional `ExecOutcome::TimedOut.phase`
+/// (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`) on `RunCommand` `exec_output`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

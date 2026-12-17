@@ -14,8 +14,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::output_end;
 use super::process::{self, Process};
 use super::{
-    buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, LaunchIntent, Record,
-    RoomExecService,
+    buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecPhase, ExecStream, LaunchIntent,
+    Record, RoomExecService,
 };
 use crate::runtime::owned_process_signals::ProcessWitness;
 use crate::runtime::process_resources::{
@@ -253,15 +253,22 @@ impl JobChild {
 
     async fn end(&mut self, inspection: Option<io::Error>) -> ChildExit {
         // Whatever the job started, in any session, ends with its run.
-        let ended = match self {
-            Self::Started(process) => process.domain.end_processes(),
-            Self::Adopted(process) => process.end_processes(),
+        let run = match self {
+            Self::Started(process) => process.domain.run(),
+            Self::Adopted(process) => process
+                .domain
+                .as_ref()
+                .and_then(ProcessDomain::run)
+                .or_else(|| process.run.clone()),
         };
-        let cleanup = if ended {
-            Ok(())
-        } else {
-            Err(io::Error::other("the job's processes have not exited"))
-        };
+        let cleanup =
+            match tokio::task::spawn_blocking(move || run.as_ref().is_none_or(Run::end)).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(io::Error::other("the job's processes have not exited")),
+                Err(failure) => Err(io::Error::other(format!(
+                    "job cleanup task failed: {failure}"
+                ))),
+            };
         let status = match self {
             Self::Started(process) => {
                 if cleanup.is_err() {
@@ -440,6 +447,7 @@ impl Supervisor {
         let outcome = loop {
             if self.child.is_none() && !self.output_settled {
                 self.output_settled = true;
+                record.phase.transition(ExecPhase::OutputDrain);
                 if let Err(error) = self.begin_output_end(&record) {
                     break ExecOutcome::Failed {
                         message: format!("job output pipe failed: {error}"),
@@ -475,7 +483,7 @@ impl Supervisor {
                             return;
                         }
                         Err(error) => {
-                            self.end_child(None).await;
+                            self.end_child(&record, None).await;
                             break ExecOutcome::Failed {
                                 message: format!("cannot retain the job's pipes: {error}"),
                             };
@@ -483,7 +491,7 @@ impl Supervisor {
                     }
                 }
                 Step::Cancel => {
-                    self.end_child(None).await;
+                    self.end_child(&record, None).await;
                     break self
                         .outcome
                         .take()
@@ -494,7 +502,7 @@ impl Supervisor {
                     let child = self.child.as_mut().expect("inspects only running jobs");
                     let inspection = process::exited_pid(child.pid());
                     if !matches!(inspection, Ok(false)) {
-                        self.end_child(inspection.err()).await;
+                        self.end_child(&record, inspection.err()).await;
                     } else if sampled.elapsed() >= Duration::from_millis(250) {
                         if let Some(mut permit) = self.permit.take() {
                             let observed = tokio::task::spawn_blocking(move || {
@@ -505,7 +513,7 @@ impl Supervisor {
                             match observed {
                                 Ok(permit) => self.permit = Some(permit),
                                 Err(error) => {
-                                    self.end_child(None).await;
+                                    self.end_child(&record, None).await;
                                     break ExecOutcome::Failed {
                                         message: format!("resource sampling failed: {error}"),
                                     };
@@ -533,7 +541,7 @@ impl Supervisor {
                 Step::Stdout(Ok(length)) => push(&record, ExecStream::Stdout, &stdout[..length]),
                 Step::Stderr(Ok(length)) => push(&record, ExecStream::Stderr, &stderr[..length]),
                 Step::Stdout(Err(error)) | Step::Stderr(Err(error)) => {
-                    self.end_child(None).await;
+                    self.end_child(&record, None).await;
                     break ExecOutcome::Failed {
                         message: format!("job output pipe failed: {error}"),
                     };
@@ -622,8 +630,9 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn end_child(&mut self, inspection: Option<io::Error>) {
+    async fn end_child(&mut self, record: &Record, inspection: Option<io::Error>) {
         if let Some(child) = &mut self.child {
+            record.phase.transition(ExecPhase::Cleanup);
             self.outcome = Some(child.end(inspection).await);
             if let Some(writer) = self.writer.take() {
                 writer.abort();

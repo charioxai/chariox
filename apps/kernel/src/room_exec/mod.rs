@@ -10,6 +10,8 @@ mod lease;
 mod output_end;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod output_end_tests;
+#[cfg(test)]
+mod phase_tests;
 #[cfg(unix)]
 mod pipe_holders;
 mod place_command;
@@ -25,7 +27,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,14 +79,220 @@ pub(crate) fn validate_command_argv(argv: &[String]) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecPhase {
+    AdmissionWait,
+    Spawning,
+    Running,
+    OutputDrain,
+    Cleanup,
+}
+
+impl ExecPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AdmissionWait => "admission_wait",
+            Self::Spawning => "spawning",
+            Self::Running => "running",
+            Self::OutputDrain => "output_drain",
+            Self::Cleanup => "cleanup",
+        }
+    }
+}
+
+struct PhaseState {
+    current: ExecPhase,
+    entered_at: tokio::time::Instant,
+}
+
+pub(super) struct PhaseTracker {
+    exec_id: String,
+    created_at: tokio::time::Instant,
+    state: Mutex<PhaseState>,
+}
+
+impl PhaseTracker {
+    pub(super) fn new(exec_id: impl Into<String>, created_at: tokio::time::Instant) -> Self {
+        Self::with_initial(exec_id, created_at, ExecPhase::AdmissionWait)
+    }
+
+    pub(super) fn with_initial(
+        exec_id: impl Into<String>,
+        created_at: tokio::time::Instant,
+        initial: ExecPhase,
+    ) -> Self {
+        let exec_id = exec_id.into();
+        tracing::info!(
+            exec_id = %exec_id,
+            phase = initial.as_str(),
+            elapsed_ms = 0u64,
+            "room_exec phase entered"
+        );
+        crate::logging::info_with_fields(
+            "room_exec",
+            "room_exec phase entered",
+            serde_json::json!({
+                "exec_id": exec_id,
+                "phase": initial.as_str(),
+                "elapsed_ms": 0u64,
+            }),
+        );
+        Self {
+            exec_id,
+            created_at,
+            state: Mutex::new(PhaseState {
+                current: initial,
+                entered_at: created_at,
+            }),
+        }
+    }
+
+    pub(super) fn current(&self) -> ExecPhase {
+        self.state.lock().expect("exec phase poisoned").current
+    }
+
+    pub(super) fn transition(&self, next: ExecPhase) {
+        let (prev, elapsed_ms) = {
+            let mut state = self.state.lock().expect("exec phase poisoned");
+            if state.current == next {
+                return;
+            }
+            let prev = state.current;
+            let elapsed_ms = state.entered_at.elapsed().as_millis() as u64;
+            state.current = next;
+            state.entered_at = tokio::time::Instant::now();
+            (prev, elapsed_ms)
+        };
+        tracing::info!(
+            exec_id = %self.exec_id,
+            phase = prev.as_str(),
+            next_phase = next.as_str(),
+            elapsed_ms,
+            "room_exec phase transition"
+        );
+        crate::logging::info_with_fields(
+            "room_exec",
+            "room_exec phase transition",
+            serde_json::json!({
+                "exec_id": self.exec_id,
+                "phase": prev.as_str(),
+                "next_phase": next.as_str(),
+                "elapsed_ms": elapsed_ms,
+            }),
+        );
+    }
+
+    pub(super) fn log_finish(&self, outcome: &ExecOutcome) {
+        let (phase, elapsed_ms) = {
+            let state = self.state.lock().expect("exec phase poisoned");
+            (state.current, state.entered_at.elapsed().as_millis() as u64)
+        };
+        let total_ms = self.created_at.elapsed().as_millis() as u64;
+        match outcome {
+            ExecOutcome::TimedOut {
+                phase: stuck_phase, ..
+            } => {
+                let stuck = stuck_phase.unwrap_or(phase);
+                tracing::warn!(
+                    exec_id = %self.exec_id,
+                    phase = phase.as_str(),
+                    stuck_phase = stuck.as_str(),
+                    elapsed_ms,
+                    total_ms,
+                    outcome = "timed_out",
+                    "room_exec timed out"
+                );
+                crate::logging::warn_with_fields(
+                    "room_exec",
+                    "room_exec timed out",
+                    serde_json::json!({
+                        "exec_id": self.exec_id,
+                        "phase": phase.as_str(),
+                        "stuck_phase": stuck.as_str(),
+                        "elapsed_ms": elapsed_ms,
+                        "total_ms": total_ms,
+                        "outcome": "timed_out",
+                    }),
+                );
+            }
+            ExecOutcome::Failed { .. } => {
+                tracing::warn!(
+                    exec_id = %self.exec_id,
+                    phase = phase.as_str(),
+                    stuck_phase = phase.as_str(),
+                    elapsed_ms,
+                    total_ms,
+                    outcome = "failed",
+                    "room_exec failed"
+                );
+                crate::logging::warn_with_fields(
+                    "room_exec",
+                    "room_exec failed",
+                    serde_json::json!({
+                        "exec_id": self.exec_id,
+                        "phase": phase.as_str(),
+                        "stuck_phase": phase.as_str(),
+                        "elapsed_ms": elapsed_ms,
+                        "total_ms": total_ms,
+                        "outcome": "failed",
+                    }),
+                );
+            }
+            ExecOutcome::Exited { .. }
+            | ExecOutcome::Signaled { .. }
+            | ExecOutcome::MemoryLimit { .. } => {
+                let outcome_label = match outcome {
+                    ExecOutcome::Exited { .. } => "exited",
+                    ExecOutcome::Signaled { .. } => "signaled",
+                    ExecOutcome::MemoryLimit { .. } => "memory_limit",
+                    ExecOutcome::Failed { .. } | ExecOutcome::TimedOut { .. } => unreachable!(),
+                };
+                tracing::info!(
+                    exec_id = %self.exec_id,
+                    phase = phase.as_str(),
+                    elapsed_ms,
+                    total_ms,
+                    outcome = outcome_label,
+                    "room_exec completed"
+                );
+                crate::logging::info_with_fields(
+                    "room_exec",
+                    "room_exec completed",
+                    serde_json::json!({
+                        "exec_id": self.exec_id,
+                        "phase": phase.as_str(),
+                        "elapsed_ms": elapsed_ms,
+                        "total_ms": total_ms,
+                        "outcome": outcome_label,
+                    }),
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecOutcome {
-    Exited { code: i32 },
-    Signaled { signal: i32 },
-    MemoryLimit { limit_bytes: u64 },
-    Failed { message: String },
-    TimedOut { timeout_ms: u64, exit: CommandExit },
+    Exited {
+        code: i32,
+    },
+    Signaled {
+        signal: i32,
+    },
+    MemoryLimit {
+        limit_bytes: u64,
+    },
+    Failed {
+        message: String,
+    },
+    TimedOut {
+        timeout_ms: u64,
+        exit: CommandExit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<ExecPhase>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +405,8 @@ pub(super) struct Record {
     job: bool,
     minimum_memory: u64,
     state: Mutex<ExecState>,
+    phase: PhaseTracker,
+    finished: AtomicBool,
     /// A job's own process, the kernel's child: the kernel tells the job's calls on its
     /// local socket by it.
     root: Mutex<Option<ProcessIdentity>>,
@@ -220,6 +430,10 @@ impl Record {
         self.deadline_at
     }
 
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
     fn expired_before_start(&self) -> Option<ExecOutcome> {
         let timeout_ms = self.intent.timeout_ms?;
         self.deadline()
@@ -227,6 +441,7 @@ impl Record {
         Some(ExecOutcome::TimedOut {
             timeout_ms,
             exit: CommandExit::NotStarted,
+            phase: Some(self.phase.current()),
         })
     }
 
@@ -641,6 +856,8 @@ impl RoomExecService {
                 timeout_ms,
             },
             state: Mutex::new(ExecState::Starting),
+            phase: PhaseTracker::new(exec_id.clone(), created_at),
+            finished: AtomicBool::new(false),
             root: Mutex::new(None),
             force,
             place,
@@ -1097,6 +1314,8 @@ impl RoomExecService {
     }
 
     fn finish(&self, record: &Record, outcome: ExecOutcome) {
+        record.finished.store(true, Ordering::Release);
+        record.phase.log_finish(&outcome);
         self.inner.admission.forget(&record.intent.exec_id);
         let mut output = record.output.lock().expect("exec output poisoned");
         output.outcome = Some(outcome);
