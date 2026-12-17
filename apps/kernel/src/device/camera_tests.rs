@@ -1218,9 +1218,9 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
     assert!(String::from_utf8_lossy(&first.bytes).starts_with("frame"));
 
     // Second request sees no new frame before preview_timeout -> reports stalled and closes the hung pipeline.
-    let err = backend
-        .preview_frame(&camera, res, 10, CameraFlashMode::Off)
-        .unwrap_err();
+    let Err(err) = backend.preview_frame(&camera, res, 10, CameraFlashMode::Off) else {
+        panic!("expected stall error on frozen viewfinder stream");
+    };
     assert!(
         err.to_string().contains("did not respond"),
         "expected stall message, got: {err}"
@@ -1348,7 +1348,13 @@ async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
     );
 
     services
-        .handle_camera_for_actor(CameraCommand::StartViewfinder { camera_id: None }, "ui")
+        .handle_camera_for_actor(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: None,
+            },
+            "ui",
+        )
         .await
         .unwrap();
     let CameraResult::Preview { .. } = services
