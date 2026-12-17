@@ -62,6 +62,12 @@ async function requestAccess(argv: string[]): Promise<void> {
         }))
         return
       }
+      if (status.state !== "pending") {
+        throw new CommandFailure(
+          status.reason?.code ?? "kernel_access_ended",
+          status.reason?.message ?? "The access request ended before the owner could approve it.",
+        )
+      }
       // The kernel waits for the owner and binds the answer to the holder: this process may exit.
       console.log(JSON.stringify({
         status: status.state,

@@ -2309,4 +2309,187 @@ mod no_wait_tests {
             "failed --no-wait registration must not leave a stuck pending state: {status:?}"
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn no_wait_refuses_transient_timeout_holder_and_keeps_card_under_long_lived_ancestor() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        struct TreeCleanup {
+            guard: std::process::Child,
+            pids: Vec<u32>,
+        }
+        impl Drop for TreeCleanup {
+            fn drop(&mut self) {
+                for &pid in &self.pids {
+                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
+                let _ = self.guard.kill();
+                let _ = self.guard.wait();
+            }
+        }
+
+        let (_temp, state) = test_runtime_state("no-wait-timeout-wrapper");
+        let guard = crate::process_spawn::command("sh")
+            .args([
+                "-c",
+                r#"sh -c 'timeout 60 sh -c "sleep 60 & wait"; sleep 60' & wait"#,
+            ])
+            .spawn()
+            .unwrap();
+        let guard_id = crate::runtime::kernel_access::process::inspect(guard.id())
+            .unwrap()
+            .0;
+        let mut cleanup = TreeCleanup {
+            guard,
+            pids: Vec::new(),
+        };
+        let started = Instant::now();
+        let (peer, subshell, wrapper, long_lived) = loop {
+            let below = crate::runtime::kernel_access::process::descendants(&guard_id);
+            if let Some(peer) = below.iter().find(|p| p.executable.ends_with("/sleep")) {
+                if let Ok(chain) = crate::runtime::kernel_access::process::ancestry(peer) {
+                    if chain.len() >= 5 && chain[4] == guard_id {
+                        break (
+                            chain[0].clone(),
+                            chain[1].clone(),
+                            chain[2].clone(),
+                            chain[3].clone(),
+                        );
+                    }
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timeout wrapper process tree did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        cleanup.pids = vec![peer.pid, subshell.pid, wrapper.pid, long_lived.pid];
+        assert_eq!(
+            Path::new(&wrapper.executable)
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("timeout")
+        );
+
+        let owner = state.kernel_owner_user_id();
+        let caller = KernelCaller {
+            user_id: Some(owner),
+            ..KernelCaller::for_source(&KernelCommandSource::LocalIpc)
+        };
+        let inbox_grant_cards =
+            || match crate::runtime::person_inbox::execute_person_inbox_request(&state, &caller)
+                .expect("GetPersonInbox should succeed")
+            {
+                crate::local::LocalDaemonResponse::PersonInbox { cards, .. } => cards
+                    .into_iter()
+                    .filter(|card| card.card_id.ends_with("-grant"))
+                    .collect::<Vec<_>>(),
+                other => panic!("unexpected inbox response: {other:?}"),
+            };
+
+        // 1. Exact row 1352 chain (`runuser -> timeout -> chariox`): must fail fast with
+        // `kernel_access_holder_unavailable` and raise zero PersonInbox cards.
+        {
+            let _above =
+                crate::runtime::kernel_access::process::fault::inject(long_lived.pid, libc::EPERM);
+            let seq_before = state.person_inbox_change_sequence();
+            let req = crate::local::RequestKernelAccessRequest {
+                reason: Some("row 1352 durable no-wait under timeout".into()),
+                holder_pid: None,
+                term: Some(crate::local::KernelAccessTerm::UntilHolderExits),
+                no_wait: true,
+                durable: true,
+                reattach_only: false,
+            };
+            let err = submit_without_waiting(&state, &subshell, &req)
+                .await
+                .expect_err("transient timeout holder without ancestor must be refused");
+            assert_eq!(err.code, "kernel_access_holder_unavailable", "{err:?}");
+            assert!(err.message.contains("--holder-pid"), "{err:?}");
+            assert_eq!(state.person_inbox_change_sequence(), seq_before);
+            assert!(inbox_grant_cards().is_empty());
+
+            // Explicitly naming `timeout` via `--holder-pid` is also refused.
+            let explicit_req = crate::local::RequestKernelAccessRequest {
+                holder_pid: Some(wrapper.pid),
+                ..req
+            };
+            let explicit_err = submit_without_waiting(&state, &subshell, &explicit_req)
+                .await
+                .expect_err("explicit --holder-pid pointing to timeout must be refused");
+            assert_eq!(
+                explicit_err.code, "kernel_access_holder_unavailable",
+                "{explicit_err:?}"
+            );
+            assert!(inbox_grant_cards().is_empty());
+        }
+
+        // 2. With a long-lived ancestor above `timeout`, `--no-wait` skips `timeout` to
+        // `long_lived`, and the approval card stays visible after `peer`, `subshell`, and
+        // `timeout` exit.
+        let _above_long_lived =
+            crate::runtime::kernel_access::process::fault::inject(guard_id.pid, libc::EPERM);
+        let req = crate::local::RequestKernelAccessRequest {
+            reason: Some("row 1352 skip timeout to long-lived parent".into()),
+            holder_pid: None,
+            term: Some(crate::local::KernelAccessTerm::UntilHolderExits),
+            no_wait: true,
+            durable: true,
+            reattach_only: false,
+        };
+        let response = submit_without_waiting(&state, &peer, &req)
+            .await
+            .expect("no-wait under timeout with long-lived ancestor should return pending");
+        let status = match response {
+            crate::local::LocalDaemonResponse::KernelAccessStatus { status } => status,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        assert_eq!(status.state, crate::local::KernelAccessHolderState::Pending);
+        assert_eq!(
+            status.holder_pid, long_lived.pid,
+            "holder must be long_lived, not timeout wrapper"
+        );
+        assert_eq!(inbox_grant_cards().len(), 1);
+
+        // Terminate peer, subshell, and timeout while long_lived stays alive.
+        for pid in [peer.pid, subshell.pid, wrapper.pid] {
+            let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        let wait_exit = Instant::now();
+        while !wrapper.gone() {
+            assert!(
+                wait_exit.elapsed() < Duration::from_secs(5),
+                "timeout wrapper did not exit"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(long_lived.alive(), "long_lived ancestor should still run");
+        assert_eq!(
+            inbox_grant_cards().len(),
+            1,
+            "approval card must remain live after transient timeout wrapper exits"
+        );
+        let still_pending = state
+            .kernel_access_status(&long_lived, Some(long_lived.pid))
+            .expect("status for long_lived");
+        assert_eq!(
+            still_pending.state,
+            crate::local::KernelAccessHolderState::Pending
+        );
+
+        // Once long_lived actually exits, the card clears and audit records holder exit.
+        drop(cleanup);
+        let wait_clear = Instant::now();
+        while !inbox_grant_cards().is_empty() {
+            assert!(
+                wait_clear.elapsed() < Duration::from_secs(5),
+                "approval card should clear once long_lived holder exits"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
