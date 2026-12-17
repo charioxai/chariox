@@ -358,13 +358,15 @@ fn pipewire_parser_recognizes_oneplus6_sensors() {
             }
         }
     ]);
+    // The rear imx519 is not offered: it never delivers a frame and stopping it aborts PipeWire.
     let nodes = parse_pipewire_camera_nodes(&dump, true);
-    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].device.facing, CameraFacing::Back);
+    assert_eq!(nodes[0].device.name, "Back Camera (imx376)");
     assert!(nodes[0].device.has_flash);
-    assert_eq!(nodes[0].device.rotation_degrees, 90);
-    assert_eq!(nodes[2].device.facing, CameraFacing::Front);
-    assert!(!nodes[2].device.has_flash);
+    assert_eq!(nodes[0].device.rotation_degrees, 270);
+    assert_eq!(nodes[1].device.facing, CameraFacing::Front);
+    assert!(!nodes[1].device.has_flash);
 }
 
 #[test]
@@ -404,4 +406,650 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
             .unwrap_or_else(|| panic!("missing registered card_action copy key: {key}"));
         assert!(!value.trim().is_empty(), "empty copy for {key}");
     }
+}
+
+// ---- Row 1338: a sensor that stalls, plain failures, flash at capture (OnePlus 6 findings of 12-17) ----
+
+fn oneplus6_pipewire_dump() -> serde_json::Value {
+    phone_pipewire_dump("imx519")
+}
+
+/// The phone's three nodes, the rear main sensor under `rear_main_nick`.
+fn phone_pipewire_dump(rear_main_nick: &str) -> serde_json::Value {
+    let node = |id: u32, serial: u32, location: &str, path: &str, nick: &str, rotation: u32| {
+        json!({
+            "id": id,
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": {
+                "api.libcamera.location": location,
+                "api.libcamera.path": path,
+                "api.libcamera.rotation": rotation,
+                "device.api": "libcamera",
+                "media.class": "Video/Source",
+                "media.role": "Camera",
+                "node.nick": nick,
+                "object.serial": serial
+            } }
+        })
+    };
+    // The order the phone's `pw-dump` gave: imx376, imx519, imx371.
+    json!([
+        node(
+            80,
+            112,
+            "back",
+            "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+            "imx376",
+            270
+        ),
+        node(
+            82,
+            114,
+            "back",
+            "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
+            rear_main_nick,
+            90
+        ),
+        node(
+            84,
+            116,
+            "front",
+            "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10",
+            "imx371",
+            90
+        )
+    ])
+}
+
+fn camera_names(nodes: &[super::camera_linux::LinuxCameraNode]) -> Vec<String> {
+    nodes.iter().map(|node| node.device.name.clone()).collect()
+}
+
+#[test]
+fn a_stalled_sensor_leaves_the_list_so_the_other_back_camera_is_the_default() {
+    use super::camera_linux::drop_stalled;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    // A second rear sensor that is not on the excluded list; sorted by hardware path it is the default back camera.
+    let nodes = parse_pipewire_camera_nodes(&phone_pipewire_dump("imx999"), true);
+    assert_eq!(
+        camera_names(&nodes),
+        [
+            "Back Camera 2 (imx999)",
+            "Back Camera (imx376)",
+            "Front Camera (imx371)"
+        ]
+    );
+    let hung = nodes[0].device.id.clone();
+    let imx376 = nodes[1].device.id.clone();
+    let base = Instant::now();
+    let soon = base + Duration::from_secs(1);
+
+    let mut stalled = HashMap::new();
+    stalled.insert(hung, base);
+    let kept = drop_stalled(nodes.clone(), &stalled, soon);
+    assert_eq!(
+        camera_names(&kept),
+        ["Back Camera (imx376)", "Front Camera (imx371)"],
+        "the stalled sensor is out, so the first back camera is the one that delivers"
+    );
+
+    // It comes back after the memory of the stall has run out (10 minutes).
+    let later = base + Duration::from_secs(601);
+    assert_eq!(drop_stalled(nodes.clone(), &stalled, later).len(), 3);
+
+    // A side is never emptied: when every back camera stalled, both stay and the error stays honest.
+    stalled.insert(imx376, base);
+    assert_eq!(drop_stalled(nodes.clone(), &stalled, soon).len(), 3);
+
+    // The only front camera stalling does not remove the front side either.
+    let mut front_only = HashMap::new();
+    front_only.insert(nodes[2].device.id.clone(), base);
+    assert_eq!(drop_stalled(nodes, &front_only, soon).len(), 3);
+}
+
+#[test]
+fn a_failed_capture_reaches_the_person_as_one_plain_sentence() {
+    use super::camera_linux::capture_failure;
+    use crate::error::DaemonError;
+
+    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    let message = |error: DaemonError| match error {
+        DaemonError::MachineRequest { code, message } => {
+            assert_eq!(code, "camera_capture_failed");
+            message
+        }
+        other => panic!("unexpected error {other:?}"),
+    };
+    let gst = "GstV4l2Src:v4l2src0 (node msm_vfe1_video3): Failed to allocate required memory. \
+               gst_v4l2src_decide_allocation(): Buffer pool activation failed. Internal data stream error.";
+    let failed = message(capture_failure("photo", &nodes[1], gst, false));
+    assert_eq!(failed, "The camera could not take the picture. Try again.");
+    let stalled = message(capture_failure(
+        "photo",
+        &nodes[0],
+        "Camera operation timed out.",
+        true,
+    ));
+    assert_eq!(
+        stalled,
+        "The back camera did not respond. Try again, or pick another camera in Settings."
+    );
+    let video = message(capture_failure("video", &nodes[1], gst, false));
+    assert_eq!(video, "The camera could not record the video. Try again.");
+    for text in [&failed, &stalled, &video] {
+        assert!(
+            !text.contains("Gst") && !text.contains("v4l2") && !text.contains("msm_vfe"),
+            "raw tool text reached the person: {text}"
+        );
+    }
+}
+
+/// A `gst-launch-1.0` that takes no picture but records the brightness of the torch LED while it "captures", and a
+/// `pw-dump` that lists the phone's three cameras.
+fn fake_camera_tools(temp: &Path, led: &Path) -> (std::ffi::OsString, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let seen = temp.join("led-during-capture.txt");
+    let write_tool = |name: &str, body: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("pw-dump", format!("/bin/cat '{}'", dump.display()));
+    write_tool(
+        "gst-launch-1.0",
+        format!(
+            "/bin/cat '{led}' > '{seen}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"",
+            led = led.display(),
+            seen = seen.display()
+        ),
+    );
+    (bin.into_os_string(), seen)
+}
+
+#[test]
+fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+
+    for (flash, during) in [(CameraFlashMode::On, "180"), (CameraFlashMode::Off, "0")] {
+        let temp = TestTempDir::new("camera-flash-at-capture");
+        let led = temp.path().join("white-flash-brightness");
+        std::fs::write(&led, "0").unwrap();
+        let (tools, seen) = fake_camera_tools(temp.path(), &led);
+        let backend = LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(tools),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(vec![led.clone()]);
+
+        let cameras = backend.discover_cameras().unwrap();
+        let back = cameras
+            .iter()
+            .find(|camera| camera.name == "Back Camera (imx376)")
+            .expect("the back camera with a torch");
+        assert!(
+            back.has_flash,
+            "a writable LED makes the back camera a flash camera"
+        );
+        let out = temp.path().join("photo.jpg");
+        backend
+            .capture_photo(
+                back,
+                CameraResolution {
+                    width: 640,
+                    height: 480,
+                },
+                10,
+                flash,
+                &out,
+            )
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim(),
+            during,
+            "torch brightness while the shutter runs, flash {flash:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&led).unwrap().trim(),
+            "0",
+            "the torch is out after the capture"
+        );
+    }
+}
+
+#[test]
+fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw_v4l2() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use crate::error::DaemonError;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-discovery-fallback");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.path().join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let broken = temp.path().join("pw-dump-broken");
+    let empty = temp.path().join("pw-dump-empty");
+    let tool = bin.join("pw-dump");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then exit 1; fi\nif [ -e '{}' ]; then echo '[]'; exit 0; fi\n/bin/cat '{}'\n",
+            broken.display(),
+            empty.display(),
+            dump.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(temp.path().join("pipewire-0"), "").unwrap();
+    let backend = || {
+        LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(bin.clone().into_os_string()),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(Vec::new())
+    };
+    let busy = |result: Result<Vec<crate::local::CameraDevice>, DaemonError>| match result {
+        Err(DaemonError::MachineRequest { code, message }) => {
+            assert_eq!(code, "camera_unavailable");
+            assert_eq!(
+                message,
+                "The camera service is busy. Try again in a moment."
+            );
+        }
+        other => panic!("expected the service-busy refusal, got {other:?}"),
+    };
+
+    // A `pw-dump` that fails after it once worked (a camera was busy) leaves a recent list as it was.
+    let working = backend();
+    assert_eq!(working.discover_cameras().unwrap().len(), 2);
+    std::fs::write(&broken, "").unwrap();
+    working.expire_node_list();
+    assert_eq!(working.discover_cameras().unwrap().len(), 2);
+
+    // An old list does not answer for a failed `pw-dump`: a restarted PipeWire has new node serials.
+    working.age_node_list(Duration::from_secs(121));
+    busy(working.discover_cameras());
+
+    // Without a list that worked and with PipeWire running, the person hears the service is busy: the raw v4l2
+    // nodes of a libcamera phone cannot take a picture.
+    busy(backend().discover_cameras());
+
+    // An answer without any camera drops the old list, and a later failure does not bring it back.
+    std::fs::remove_file(&broken).unwrap();
+    let dropped = backend();
+    assert_eq!(dropped.discover_cameras().unwrap().len(), 2);
+    std::fs::write(&empty, "").unwrap();
+    dropped.expire_node_list();
+    assert!(dropped
+        .discover_cameras()
+        .unwrap()
+        .iter()
+        .all(|camera| camera.name != "Back Camera (imx376)"));
+    std::fs::write(&broken, "").unwrap();
+    dropped.expire_node_list();
+    busy(dropped.discover_cameras());
+
+    // PipeWire gone: the list is not used either (raw v4l2 is the only source left).
+    let gone = backend();
+    std::fs::remove_file(&broken).unwrap();
+    std::fs::remove_file(&empty).unwrap();
+    assert_eq!(gone.discover_cameras().unwrap().len(), 2);
+    std::fs::write(&broken, "").unwrap();
+    std::fs::remove_file(temp.path().join("pipewire-0")).unwrap();
+    gone.expire_node_list();
+    assert!(gone
+        .discover_cameras()
+        .unwrap()
+        .iter()
+        .all(|camera| camera.name != "Back Camera (imx376)"));
+}
+
+#[test]
+fn the_rear_main_sensor_that_aborts_pipewire_is_not_offered_and_the_other_back_camera_is_the_default(
+) {
+    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    assert_eq!(
+        camera_names(&nodes),
+        ["Back Camera (imx376)", "Front Camera (imx371)"]
+    );
+}
+
+#[test]
+fn a_capture_tool_that_has_to_stop_is_interrupted_and_closes_before_it_is_killed() {
+    use super::camera_linux::run_command_bounded;
+    use std::process::Command;
+    use std::time::Instant;
+
+    let temp = TestTempDir::new("camera-graceful-stop");
+    // Closes its "stream" (writes a marker) when interrupted: a SIGKILL would leave no marker.
+    let marker = temp.path().join("closed");
+    let script = format!(
+        "trap 'echo closed > \"{}\"; exit 0' INT; while :; do sleep 0.05; done",
+        marker.display()
+    );
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &script]);
+    let started = Instant::now();
+    let error = run_command_bounded(cmd, Duration::from_millis(300)).unwrap_err();
+    assert_eq!(error, "Camera operation timed out.");
+    assert!(
+        marker.exists(),
+        "the tool was killed before it could close its stream"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // A tool that ignores the interrupt is still stopped, after the grace.
+    let mut stubborn = Command::new("sh");
+    stubborn.args(["-c", "trap '' INT; while :; do sleep 0.05; done"]);
+    let started = Instant::now();
+    let error = run_command_bounded(stubborn, Duration::from_millis(200)).unwrap_err();
+    assert_eq!(error, "Camera operation timed out.");
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn the_camera_list_is_read_once_and_reused_for_every_viewfinder_picture() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-list-reuse");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.path().join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let runs = temp.path().join("pw-dump-runs");
+    let tool = bin.join("pw-dump");
+    // Every start of `pw-dump` makes libcamera configure the camera streams on the phone: count the starts.
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\n/bin/cat '{}'\n",
+            runs.display(),
+            dump.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(bin.into_os_string()),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+
+    for _ in 0..5 {
+        assert_eq!(backend.discover_cameras().unwrap().len(), 2);
+    }
+    let starts = std::fs::read_to_string(&runs).unwrap().lines().count();
+    assert_eq!(
+        starts, 1,
+        "five viewfinder pictures started `pw-dump` {starts} times"
+    );
+}
+
+#[test]
+fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    // The same fake tools as the flash test, plus a `gst-inspect-1.0` (the element exists) and a capture tool that
+    // writes its own arguments down.
+    for (installed, wanted, unwanted) in [
+        (true, "libcamerasrc", "pipewiresrc"),
+        (false, "pipewiresrc", "libcamerasrc"),
+    ] {
+        let temp = TestTempDir::new("camera-source-element");
+        let led = temp.path().join("led");
+        std::fs::write(&led, "0").unwrap();
+        let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+        let bin = std::path::PathBuf::from(&tools);
+        if installed {
+            let inspect = bin.join("gst-inspect-1.0");
+            std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            let inspect = bin.join("gst-inspect-1.0");
+            std::fs::write(&inspect, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let args_file = temp.path().join("capture-args.txt");
+        let capture = bin.join("gst-launch-1.0");
+        std::fs::write(
+            &capture,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(tools),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(Vec::new());
+        let camera = backend
+            .discover_cameras()
+            .unwrap()
+            .into_iter()
+            .find(|camera| camera.name == "Back Camera (imx376)")
+            .unwrap();
+        backend
+            .capture_photo(
+                &camera,
+                CameraResolution {
+                    width: 640,
+                    height: 480,
+                },
+                10,
+                CameraFlashMode::Off,
+                &temp.path().join("photo.jpg"),
+            )
+            .unwrap();
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains(wanted), "installed={installed}: {args}");
+        assert!(!args.contains(unwanted), "installed={installed}: {args}");
+        if installed {
+            assert!(
+                args.contains("camera-name=/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10"),
+                "{args}"
+            );
+            // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and the
+            // first pictures are black: the stream ends after 12 pictures with `identity eos-after`.
+            assert!(!args.contains("num-buffers"), "{args}");
+            assert!(args.contains("identity eos-after=12"), "{args}");
+        }
+    }
+}
+
+#[test]
+fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::{is_plain_libcamera_name, LinuxCameraBackend};
+    use std::os::unix::fs::PermissionsExt;
+
+    for good in [
+        "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+        "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
+        "\\_SB_.PCI0.I2C2.CAM0".trim_start_matches('\\'),
+        "usb-0000:00:14.0-1",
+    ] {
+        assert!(is_plain_libcamera_name(good), "{good}");
+    }
+    for bad in [
+        "",
+        " ",
+        "a b",
+        "a\tb",
+        "a\nb",
+        "a\"b",
+        "a'b",
+        "a!b",
+        "a;b",
+        "\\_SB_.PCI0.I2C2.CAM0",
+        "cam=1 ! fakesink",
+        "name\u{0}",
+    ] {
+        assert!(!is_plain_libcamera_name(bad), "{bad:?}");
+    }
+
+    // A camera whose libcamera name is not plain keeps PipeWire as its source, even with libcamerasrc installed.
+    let temp = TestTempDir::new("camera-unplain-name");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let mut dump = oneplus6_pipewire_dump();
+    dump[0]["info"]["props"]["api.libcamera.path"] = json!("cam=1 ! fakesink");
+    std::fs::write(temp.path().join("pw-dump.json"), dump.to_string()).unwrap();
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args_file = temp.path().join("capture-args.txt");
+    let capture = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &capture,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+    let camera = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    backend
+        .capture_photo(
+            &camera,
+            CameraResolution {
+                width: 640,
+                height: 480,
+            },
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("photo.jpg"),
+        )
+        .unwrap();
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(args.contains("pipewiresrc"), "{args}");
+    assert!(
+        !args.contains("libcamerasrc") && !args.contains("fakesink"),
+        "{args}"
+    );
+}
+
+#[test]
+fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-portrait-lanczos");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args_file = temp.path().join("args.txt");
+    let capture = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &capture,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+    let cameras = backend.discover_cameras().unwrap();
+    let back = cameras
+        .iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let front = cameras
+        .iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
+        .unwrap();
+
+    // Default 1280x720 on a 270-deg portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    let preview = backend
+        .preview_frame(
+            back,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    assert_eq!((preview.width, preview.height), (360, 640));
+    let preview_args = std::fs::read_to_string(&args_file).unwrap();
+    let crop_pos = preview_args
+        .find("aspectratiocrop aspect-ratio=16/9")
+        .expect(&preview_args);
+    let scale_pos = preview_args
+        .find("videoscale method=3 ! video/x-raw,width=640,height=360")
+        .expect(&preview_args);
+    let flip_pos = preview_args
+        .find("videoflip method=counterclockwise")
+        .expect(&preview_args);
+    assert!(
+        crop_pos < scale_pos && scale_pos < flip_pos,
+        "{preview_args}"
+    );
+
+    let photo = backend
+        .capture_photo(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &temp.path().join("front-photo.jpg"),
+        )
+        .unwrap();
+    assert_eq!((photo.width, photo.height), (720, 1280));
+    let photo_args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
+        "{photo_args}"
+    );
 }
