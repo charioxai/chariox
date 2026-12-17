@@ -22,7 +22,9 @@ mod bluetooth;
 #[cfg(test)]
 mod bluetooth_tests;
 pub(crate) mod camera;
+mod camera_colour;
 mod camera_linux;
+mod camera_media;
 mod camera_mock;
 #[cfg(test)]
 mod camera_tests;
@@ -233,10 +235,10 @@ impl DeviceServices {
     #[cfg(test)]
     pub(crate) fn with_mock_camera(environment: DeviceEnvironment, save_dir: PathBuf) -> Self {
         let lock = lock::LockController::new(environment.lock_state_path.clone());
-        let camera = std::sync::Arc::new(camera::CameraController::with_mock_backend(
-            &environment.settings_dir,
-            save_dir,
-        ));
+        let camera = std::sync::Arc::new(
+            camera::CameraController::with_mock_backend(&environment.settings_dir, save_dir)
+                .with_tool_path(environment.tool_path.clone()),
+        );
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             lock,
@@ -284,6 +286,34 @@ impl DeviceServices {
         actor: &str,
     ) -> Result<crate::local::CameraResult, DaemonError> {
         let result = self.camera.run(command, actor, &self.panels).await;
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn(
+                "Device camera request refused",
+                serde_json::json!({"code": code}),
+            );
+        }
+        result
+    }
+
+    pub(crate) async fn preview_camera_frame_only(
+        &self,
+    ) -> Result<crate::local::CameraPreviewFrame, DaemonError> {
+        let result = self.camera.preview_frame_only().await;
+        if let Err(DaemonError::MachineRequest { code, .. }) = &result {
+            log_warn(
+                "Device camera request refused",
+                serde_json::json!({"code": code}),
+            );
+        }
+        result
+    }
+
+    pub(crate) async fn read_camera_media_preview(
+        &self,
+        path: &str,
+        max_dimension: Option<u32>,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        let result = self.camera.read_media_preview(path, max_dimension).await;
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn(
                 "Device camera request refused",

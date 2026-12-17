@@ -2,6 +2,7 @@
 //! Owns camera discovery, settings persistence, active in-use tracking, photo/video capture
 //! into the machine's Files (`~/Pictures/Camera`), gallery browsing, and agent access rules.
 use super::camera_linux::LinuxCameraBackend;
+use super::camera_media;
 use super::camera_mock::VirtualCameraBackend;
 use super::panel::{Followed, Panels};
 use crate::error::DaemonError;
@@ -14,6 +15,7 @@ use crate::local::{
 use crate::session::unix_epoch_ms;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +30,7 @@ const DEFAULT_VIDEO_SECONDS: u8 = 3;
 const DEFAULT_GALLERY_LIMIT: usize = 60;
 const MAX_GALLERY_LIMIT: usize = 200;
 const MAX_MEDIA_READ_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 64;
 /// Auto-clear `viewfinder_open` / `in_use` when no preview or capture activity arrives for longer than
 /// `ViewfinderStream`'s 5 s idle reaper (e.g. when a browser tab closes and `pagehide` drops the async
 /// `StopViewfinder` IPC). Keeps the top-bar camera-in-use privacy pill truthful.
@@ -109,6 +112,9 @@ struct MediaSidecar {
     facing: Option<CameraFacing>,
 }
 
+type PreviewCacheKey = (PathBuf, u64, u64, u32);
+type PreviewCacheEntry = (PreviewCacheKey, (Arc<Vec<u8>>, String));
+
 struct InnerState {
     config: PersistedCameraConfig,
     active: CameraActivity,
@@ -116,12 +122,17 @@ struct InnerState {
     viewfinder_epoch: u64,
     viewfinder_session_seq: u64,
     viewfinder_last_activity: Option<Instant>,
+    cached_gallery: Option<(usize, Vec<CameraMediaItem>)>,
+    gallery_cache_gen: u64,
+    preview_cache: VecDeque<PreviewCacheEntry>,
+    preview_cache_gen: u64,
 }
 
 pub(crate) struct CameraController {
     backend: Arc<dyn CameraBackend>,
     settings_path: PathBuf,
     save_dir: PathBuf,
+    tool_path: Option<OsString>,
     inner: Mutex<InnerState>,
     revision: AtomicU64,
     change_tx: watch::Sender<u64>,
@@ -145,12 +156,15 @@ impl CameraController {
         } else {
             Arc::new(LinuxCameraBackend::new(
                 runtime_dir,
-                tool_path,
+                tool_path.clone(),
                 capture_timeout,
             ))
         };
         let save_dir = resolve_save_dir(settings_dir);
-        Self::with_backend(backend, settings_dir.join("camera.json"), save_dir)
+        let mut controller =
+            Self::with_backend(backend, settings_dir.join("camera.json"), save_dir);
+        controller.tool_path = tool_path;
+        controller
     }
 
     #[cfg(test)]
@@ -160,6 +174,12 @@ impl CameraController {
             settings_dir.join("camera.json"),
             save_dir,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tool_path(mut self, tool_path: Option<OsString>) -> Self {
+        self.tool_path = tool_path;
+        self
     }
 
     #[cfg(test)]
@@ -179,6 +199,7 @@ impl CameraController {
             backend,
             settings_path,
             save_dir,
+            tool_path: None,
             inner: Mutex::new(InnerState {
                 config,
                 active: CameraActivity::default(),
@@ -186,6 +207,10 @@ impl CameraController {
                 viewfinder_epoch: 0,
                 viewfinder_session_seq: 0,
                 viewfinder_last_activity: None,
+                cached_gallery: None,
+                gallery_cache_gen: 0,
+                preview_cache: VecDeque::new(),
+                preview_cache_gen: 0,
             }),
             revision: AtomicU64::new(1),
             change_tx,
@@ -493,83 +518,9 @@ impl CameraController {
                 Ok(CameraResult::State { state })
             }
             CameraCommand::PreviewFrame {} => {
-                let epoch = {
-                    let guard = self.lock_inner()?;
-                    if !guard.active.viewfinder_open {
-                        return Err(DaemonError::MachineRequest {
-                            code: "camera_viewfinder_closed".into(),
-                            message: "Camera viewfinder closed.".into(),
-                        });
-                    }
-                    guard.viewfinder_epoch
-                };
-                let cameras = self.discover_cameras().await?;
-                let (selected, resolution, zoom_tenths, flash) = {
-                    let guard = self.lock_inner()?;
-                    let selected = resolve_camera(
-                        &cameras,
-                        None,
-                        None,
-                        guard.config.settings.camera_id.as_deref(),
-                    )?
-                    .clone();
-                    let res = guard
-                        .config
-                        .settings
-                        .resolution
-                        .filter(|r| selected.resolutions.contains(r))
-                        .or_else(|| default_resolution(&selected))
-                        .unwrap_or(CameraResolution {
-                            width: 640,
-                            height: 480,
-                        });
-                    let zoom = guard
-                        .config
-                        .settings
-                        .zoom_tenths
-                        .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
-                    (selected, res, zoom, guard.config.settings.flash)
-                };
-                let _capture_guard = self.capture_lock.lock().await;
-                {
-                    let mut guard = self.lock_inner()?;
-                    if guard.viewfinder_epoch != epoch || !guard.active.viewfinder_open {
-                        return Err(DaemonError::MachineRequest {
-                            code: "camera_viewfinder_closed".into(),
-                            message: "Camera viewfinder closed.".into(),
-                        });
-                    }
-                    guard.viewfinder_last_activity = Some(Instant::now());
-                }
-                let backend = self.backend.clone();
-                let cam_clone = selected.clone();
-                let preview_result = tokio::task::spawn_blocking(move || {
-                    backend.preview_frame(&cam_clone, resolution, zoom_tenths, flash)
-                })
-                .await
-                .map_err(|_| DaemonError::MachineRequest {
-                    code: "camera_capture_failed".into(),
-                    message: "Camera preview failed unexpectedly.".into(),
-                });
-                // Refresh activity unconditionally (both Ok and Err) before dropping capture_lock so a slow
-                // failing preview (e.g. a 10 s sensor stall) does not let the 6 s idle watchdog close the
-                // viewfinder before the next poll can recover.
-                if let Ok(mut guard) = self.inner.lock() {
-                    if guard.active.viewfinder_open {
-                        guard.viewfinder_last_activity = Some(Instant::now());
-                    }
-                }
-                let output = preview_result??;
-                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
-                let frame = CameraPreviewFrame {
-                    camera_id: selected.id,
-                    mime_type: output.mime_type,
-                    data_base64: base64::engine::general_purpose::STANDARD.encode(&output.bytes),
-                    width: output.width,
-                    height: output.height,
-                    timestamp_ms: unix_epoch_ms(),
-                    revision: state.revision,
-                };
+                let mut frame = self.capture_preview_frame().await?;
+                let state = self.build_state_inner(DEFAULT_GALLERY_LIMIT, true).await?;
+                frame.revision = state.revision;
                 Ok(CameraResult::Preview { frame, state })
             }
             CameraCommand::CapturePhoto {
@@ -684,6 +635,7 @@ impl CameraController {
                     facing: Some(selected.facing),
                 };
                 drop(_in_use);
+                self.invalidate_gallery_cache();
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::Captured { item, state })
             }
@@ -790,6 +742,7 @@ impl CameraController {
                     facing: Some(selected.facing),
                 };
                 drop(_in_use);
+                self.invalidate_gallery_cache();
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::Captured { item, state })
             }
@@ -841,6 +794,8 @@ impl CameraController {
                     message: format!("Could not delete media file: {error}"),
                 })?;
                 let _ = std::fs::remove_file(sidecar_path(&canonical));
+                self.invalidate_gallery_cache();
+                self.evict_preview_cache(&canonical);
                 self.bump_revision(panels);
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::Deleted {
@@ -861,9 +816,209 @@ impl CameraController {
         }
     }
 
-    async fn build_state(&self, gallery_limit: usize) -> Result<CameraState, DaemonError> {
+    /// Fast frame-only viewfinder poll for the built-in Camera App: returns just the latest
+    /// `CameraPreviewFrame` with the current `revision` and skips `build_state` / gallery scanning.
+    pub(crate) async fn preview_frame_only(
+        self: &Arc<Self>,
+    ) -> Result<CameraPreviewFrame, DaemonError> {
+        self.capture_preview_frame().await
+    }
+
+    /// Size-bounded media preview/thumbnail for the built-in Camera App (`device.camera` broker).
+    /// Always keeps base64 output safely under `app_catalog::MAX_CALL_BYTES` (512 KiB) and caches
+    /// scaled previews in a bounded LRU keyed by `(canonical_path, modified_ms, size_bytes, max_dim)`.
+    pub(crate) async fn read_media_preview(
+        self: &Arc<Self>,
+        path: &str,
+        max_dimension: Option<u32>,
+    ) -> Result<CameraResult, DaemonError> {
+        let canonical = self.resolve_media_path(path)?;
+        let meta = std::fs::metadata(&canonical).map_err(|_| DaemonError::MachineRequest {
+            code: "camera_media_not_found".into(),
+            message: "That photo or video could not be found.".into(),
+        })?;
+        if meta.len() > MAX_MEDIA_READ_BYTES {
+            return Err(DaemonError::MachineRequest {
+                code: "camera_media_too_large".into(),
+                message: "That media file is too large to inline; open it from Files.".into(),
+            });
+        }
+        let mut item =
+            media_item_from_path(&canonical, &meta).ok_or_else(|| DaemonError::MachineRequest {
+                code: "camera_media_not_found".into(),
+                message: "Unsupported camera media file.".into(),
+            })?;
+        let max_dim = camera_media::clamp_max_dimension(max_dimension);
+        let cache_key: PreviewCacheKey =
+            (canonical.clone(), item.created_at_ms, meta.len(), max_dim);
+        let cache_gen = {
+            let mut guard = self.lock_inner()?;
+            if let Some(pos) = guard
+                .preview_cache
+                .iter()
+                .position(|(k, _)| *k == cache_key)
+            {
+                let entry = guard.preview_cache.remove(pos).expect("entry exists");
+                let (bytes, mime) = (Arc::clone(&entry.1 .0), entry.1 .1.clone());
+                guard.preview_cache.push_back(entry);
+                item.mime_type = mime;
+                return Ok(CameraResult::Media {
+                    item,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()),
+                });
+            }
+            guard.preview_cache_gen
+        };
+
+        let path_clone = canonical.clone();
+        let mime_clone = item.mime_type.clone();
+        let hint_w = item.width;
+        let hint_h = item.height;
+        let tool_path = self.tool_path.clone();
+        let (bytes, out_mime) = tokio::task::spawn_blocking(move || {
+            camera_media::load_bounded_media_preview(
+                &path_clone,
+                &mime_clone,
+                hint_w,
+                hint_h,
+                max_dim,
+                tool_path.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| DaemonError::MachineRequest {
+            code: "camera_media_unreadable".into(),
+            message: "Could not prepare camera media preview.".into(),
+        })??;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.preview_cache_gen == cache_gen {
+                if let Some(pos) = guard
+                    .preview_cache
+                    .iter()
+                    .position(|(k, _)| *k == cache_key)
+                {
+                    guard.preview_cache.remove(pos);
+                } else if guard.preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                    guard.preview_cache.pop_front();
+                }
+                guard
+                    .preview_cache
+                    .push_back((cache_key, (Arc::new(bytes), out_mime.clone())));
+            }
+        }
+        item.mime_type = out_mime;
+        Ok(CameraResult::Media {
+            item,
+            data_base64: encoded,
+        })
+    }
+
+    fn evict_preview_cache(&self, canonical: &Path) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.preview_cache.retain(|(k, _)| k.0 != canonical);
+            guard.preview_cache_gen = guard.preview_cache_gen.wrapping_add(1);
+        }
+    }
+
+    async fn capture_preview_frame(self: &Arc<Self>) -> Result<CameraPreviewFrame, DaemonError> {
+        let epoch = {
+            let guard = self.lock_inner()?;
+            if !guard.active.viewfinder_open {
+                return Err(DaemonError::MachineRequest {
+                    code: "camera_viewfinder_closed".into(),
+                    message: "Camera viewfinder closed.".into(),
+                });
+            }
+            guard.viewfinder_epoch
+        };
         let cameras = self.discover_cameras().await?;
-        let (settings, active, policy) = {
+        let (selected, resolution, zoom_tenths, flash) = {
+            let guard = self.lock_inner()?;
+            let selected = resolve_camera(
+                &cameras,
+                None,
+                None,
+                guard.config.settings.camera_id.as_deref(),
+            )?
+            .clone();
+            let res = guard
+                .config
+                .settings
+                .resolution
+                .filter(|r| selected.resolutions.contains(r))
+                .or_else(|| default_resolution(&selected))
+                .unwrap_or(CameraResolution {
+                    width: 640,
+                    height: 480,
+                });
+            let zoom = guard
+                .config
+                .settings
+                .zoom_tenths
+                .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
+            (selected, res, zoom, guard.config.settings.flash)
+        };
+        let _capture_guard = self.capture_lock.lock().await;
+        {
+            let mut guard = self.lock_inner()?;
+            if guard.viewfinder_epoch != epoch || !guard.active.viewfinder_open {
+                return Err(DaemonError::MachineRequest {
+                    code: "camera_viewfinder_closed".into(),
+                    message: "Camera viewfinder closed.".into(),
+                });
+            }
+            guard.viewfinder_last_activity = Some(Instant::now());
+        }
+        let backend = self.backend.clone();
+        let cam_clone = selected.clone();
+        let preview_result = tokio::task::spawn_blocking(move || {
+            backend.preview_frame(&cam_clone, resolution, zoom_tenths, flash)
+        })
+        .await
+        .map_err(|_| DaemonError::MachineRequest {
+            code: "camera_capture_failed".into(),
+            message: "Camera preview failed unexpectedly.".into(),
+        });
+        // Refresh activity unconditionally (both Ok and Err) before dropping capture_lock so a slow
+        // failing preview (e.g. a 10 s sensor stall) does not let the 6 s idle watchdog close the
+        // viewfinder before the next poll can recover.
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.active.viewfinder_open {
+                guard.viewfinder_last_activity = Some(Instant::now());
+            }
+        }
+        let output = preview_result??;
+        Ok(CameraPreviewFrame {
+            camera_id: selected.id,
+            mime_type: output.mime_type,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&output.bytes),
+            width: output.width,
+            height: output.height,
+            timestamp_ms: unix_epoch_ms(),
+            revision: self.current_revision(),
+        })
+    }
+
+    fn invalidate_gallery_cache(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.cached_gallery = None;
+            guard.gallery_cache_gen = guard.gallery_cache_gen.wrapping_add(1);
+        }
+    }
+
+    async fn build_state(&self, gallery_limit: usize) -> Result<CameraState, DaemonError> {
+        self.build_state_inner(gallery_limit, false).await
+    }
+
+    async fn build_state_inner(
+        &self,
+        gallery_limit: usize,
+        use_cached_gallery: bool,
+    ) -> Result<CameraState, DaemonError> {
+        let cameras = self.discover_cameras().await?;
+        let (settings, active, policy, cached_gallery, cache_gen) = {
             let mut guard = self.lock_inner()?;
             if guard
                 .config
@@ -889,13 +1044,35 @@ impl CameraController {
                     guard.config.settings.resolution = default_resolution(cam);
                 }
             }
+            let cached = if use_cached_gallery {
+                guard
+                    .cached_gallery
+                    .as_ref()
+                    .filter(|(limit, _)| *limit == gallery_limit)
+                    .map(|(_, items)| items.clone())
+            } else {
+                None
+            };
             (
                 guard.config.settings.clone(),
                 guard.active.clone(),
                 guard.config.policy,
+                cached,
+                guard.gallery_cache_gen,
             )
         };
-        let gallery = self.scan_gallery(gallery_limit);
+        let gallery = match cached_gallery {
+            Some(items) => items,
+            None => {
+                let items = self.scan_gallery(gallery_limit);
+                if let Ok(mut guard) = self.inner.lock() {
+                    if guard.gallery_cache_gen == cache_gen {
+                        guard.cached_gallery = Some((gallery_limit, items.clone()));
+                    }
+                }
+                items
+            }
+        };
         Ok(CameraState {
             revision: self.current_revision(),
             cameras,

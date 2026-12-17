@@ -982,13 +982,13 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
     write_tool("gst-inspect-1.0", "exit 0");
-    // A viewfinder pipeline writes numbered pictures until it is interrupted, and notes its start and its close;
-    // a photo pipeline (`identity eos-after`, one file) writes one picture.
+    // A viewfinder pipeline streams JPEGs to stdout (`fdsink fd=1`) until interrupted, and notes its start and close;
+    // a photo pipeline (`multifilesink location=...`) writes one picture.
     let log = temp.path().join("pipeline.log");
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) printf 'PHOTO' > \"$loc\"; echo photo >> \"$LOG\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'picture%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  printf 'PHOTO' > \"$loc\"\n  echo photo >> \"$LOG\"\n  exit 0\nfi\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\015picture%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -1017,11 +1017,11 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
             .count()
     };
     let number = |bytes: &[u8]| -> u64 {
-        String::from_utf8_lossy(bytes)
-            .strip_prefix("picture")
-            .unwrap()
-            .parse()
-            .unwrap()
+        let payload = bytes
+            .strip_prefix(b"\xff\xd8\xff\xfe\x00\x0dpicture")
+            .and_then(|rest| rest.strip_suffix(b"\xff\xd9"))
+            .expect("valid minimal JPEG frame");
+        std::str::from_utf8(payload).unwrap().parse().unwrap()
     };
 
     // Two pictures asked for in a row start one pipeline, and only settled pictures (12 and later) are given.
@@ -1118,7 +1118,8 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .find(|camera| camera.name == "Front Camera (imx371)")
         .unwrap();
 
-    // Default 1280x720 on a 270-deg portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    // Default 1280x720 on a 270-deg CCW portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    // `api.libcamera.rotation` is CCW correction degrees: 270° CCW -> clockwise, 90° CCW -> counterclockwise.
     let preview = backend
         .preview_frame(
             back,
@@ -1136,10 +1137,10 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .find("aspectratiocrop aspect-ratio=16/9")
         .expect(&preview_args);
     let scale_pos = preview_args
-        .find("videoscale method=3 ! video/x-raw,width=640,height=360")
+        .find("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360")
         .expect(&preview_args);
     let flip_pos = preview_args
-        .find("videoflip method=counterclockwise")
+        .find("videoflip method=clockwise")
         .expect(&preview_args);
     assert!(
         crop_pos < scale_pos && scale_pos < flip_pos,
@@ -1161,8 +1162,28 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
     assert_eq!((photo.width, photo.height), (720, 1280));
     let photo_args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
-        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
+        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
         "{photo_args}"
+    );
+
+    // Digital zoom (>1.0x) runs Lanczos once to remove Bayer grid, then fast bilinear (`method=1`) after videocrop.
+    backend
+        .capture_photo(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            20,
+            CameraFlashMode::Off,
+            &temp.path().join("front-photo-2x.jpg"),
+        )
+        .unwrap();
+    let zoom_args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        zoom_args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videocrop")
+            && zoom_args.contains("videoscale method=1 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
+        "{zoom_args}"
     );
 }
 
@@ -1184,11 +1205,12 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
     };
     write_tool("gst-inspect-1.0", "exit 0");
     let log = temp.path().join("stall.log");
-    // Writes 14 settled frames and then hangs alive without producing another frame.
+    // Emits exactly 12 valid JPEG frames (`LIBCAMERA_SETTLE_FRAMES`) to stdout so `settled_seq` reaches 1
+    // once and never advances again, then hangs alive until interrupted.
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile [ \"$i\" -lt 14 ]; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile [ \"$i\" -lt 12 ]; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
             log.display()
         ),
     );
@@ -1215,7 +1237,10 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
     let first = backend
         .preview_frame(&camera, res, 10, CameraFlashMode::Off)
         .unwrap();
-    assert!(String::from_utf8_lossy(&first.bytes).starts_with("frame"));
+    assert!(
+        first.bytes.starts_with(b"\xff\xd8\xff\xfe\x00\x0bframe")
+            && first.bytes.ends_with(b"\xff\xd9")
+    );
 
     // Second request sees no new frame before preview_timeout -> reports stalled and closes the hung pipeline.
     let Err(err) = backend.preview_frame(&camera, res, 10, CameraFlashMode::Off) else {
@@ -1263,7 +1288,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "LOG='{}'\nloc=''\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\ncase \"$loc\" in\n  *%06d*) ;;\n  *) echo shot >> \"$LOG\"; printf 'JPEG' > \"$loc\"; exit 0;;\nesac\necho start >> \"$LOG\"\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\ndir=$(dirname \"$loc\")\ni=0\nwhile :; do\n  f=$(printf '%s/f%06d.jpg' \"$dir\" \"$i\")\n  printf 'frame%d' \"$i\" > \"$f\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  echo shot >> \"$LOG\"\n  printf 'JPEG' > \"$loc\"\n  exit 0\nfi\necho start >> \"$LOG\"\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -1647,4 +1672,270 @@ async fn slow_failing_preview_frame_refreshes_activity_and_keeps_viewfinder_open
         "watchdog must still close viewfinder after subsequent idle period: {:?}",
         state.active
     );
+}
+
+#[tokio::test]
+async fn preview_frame_only_returns_frame_and_rejects_when_viewfinder_closed() {
+    let temp = TestTempDir::new("camera-preview-frame-only");
+    let (services, _save_dir) = test_services(&temp);
+
+    let err = services.preview_camera_frame_only().await.unwrap_err();
+    assert!(
+        err.to_string().contains("Camera viewfinder closed"),
+        "{err}"
+    );
+
+    let CameraResult::State { state } = services
+        .handle_camera_for_actor(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+            },
+            "ui",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+
+    let frame = services.preview_camera_frame_only().await.unwrap();
+    assert_eq!(frame.camera_id, "back-main");
+    assert_eq!(frame.revision, state.revision);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&frame.data_base64)
+        .unwrap();
+    assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    services
+        .handle_camera_for_actor(CameraCommand::StopViewfinder {}, "ui")
+        .await
+        .unwrap();
+    let err = services.preview_camera_frame_only().await.unwrap_err();
+    assert!(
+        err.to_string().contains("Camera viewfinder closed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-stream-fdsink-args");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+    let args_file = temp.path().join("stream-args.txt");
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\necho \"$@\" > '{}'\ntrap 'exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            args_file.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_secs(10));
+    let cameras = backend.discover_cameras().unwrap();
+    let back = cameras
+        .iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+    let front = cameras
+        .iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
+        .unwrap();
+
+    let out = backend
+        .preview_frame(
+            back,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    backend.stop_preview();
+    assert_eq!((out.width, out.height), (360, 640));
+    assert!(out.bytes.starts_with(b"\xff\xd8") && out.bytes.ends_with(b"\xff\xd9"));
+
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        args.contains("queue max-size-buffers=2 leaky=downstream"),
+        "{args}"
+    );
+    assert!(args.contains("videoconvert n-threads=4"), "{args}");
+    assert!(
+        args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360 ! videoflip method=clockwise"),
+        "{args}"
+    );
+    assert!(
+        args.contains("jpegenc quality=72 ! fdsink fd=1 sync=false"),
+        "{args}"
+    );
+    assert!(
+        !args.contains("multifilesink"),
+        "stream_preview must not write frames to disk: {args}"
+    );
+
+    // Front camera (imx371, 90° CCW) rotates counterclockwise so the live selfie preview is upright.
+    let front_out = backend
+        .preview_frame(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    backend.stop_preview();
+    assert_eq!((front_out.width, front_out.height), (360, 640));
+    let front_args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        front_args.contains("videoflip method=counterclockwise"),
+        "{front_args}"
+    );
+}
+
+#[tokio::test]
+async fn read_media_preview_transcodes_oversized_jpeg_under_512kib_limit_and_caches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-media-preview-transcode");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let runs = temp.path().join("gst-runs.log");
+    let args_log = temp.path().join("gst-args.txt");
+    let gst = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\necho run >> '{}'\necho \"$@\" > '{}'\n/bin/cat >/dev/null\nprintf '\\377\\330\\377\\376\\000\\007thumb\\377\\331'\n",
+            runs.display(),
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = DeviceEnvironment::without_buses(temp.path());
+    env.tool_path = Some(bin.into_os_string());
+    let save_dir = temp.path().join("Pictures").join("Camera");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let services = DeviceServices::with_mock_camera(env, save_dir.clone());
+
+    // Build a 460 KB valid-SOF0 720x1280 JPEG (> 512 KiB once base64-encoded, like failing OnePlus 6 photos).
+    let mut big_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    big_jpg.extend_from_slice(&1280u16.to_be_bytes());
+    big_jpg.extend_from_slice(&720u16.to_be_bytes());
+    big_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
+    big_jpg.resize(460_000 - 2, 0x42);
+    big_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    let photo_path = save_dir.join("IMG_oversized.jpg");
+    std::fs::write(&photo_path, &big_jpg).unwrap();
+
+    let CameraResult::Media { item, data_base64 } = services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Media");
+    };
+    assert_eq!(item.name, "IMG_oversized.jpg");
+    assert_eq!(item.size_bytes, 460_000);
+    assert!(
+        data_base64.len() < 512 * 1024,
+        "preview must stay safely under app_catalog MAX_CALL_BYTES: {}",
+        data_base64.len()
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&data_base64)
+        .unwrap();
+    assert!(decoded.starts_with(b"\xff\xd8") && decoded.ends_with(b"\xff\xd9"));
+
+    let args = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        args.contains("fdsrc fd=0 ! jpegparse ! jpegdec ! videoconvert ! videoscale ! video/x-raw,width=202,height=360 ! jpegenc quality=75 ! fdsink fd=1"),
+        "{args}"
+    );
+
+    // Second call for same (path, mtime, size, max_dim) hits the in-memory cache without re-running gst-launch.
+    let _ = services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&runs).unwrap().lines().count(),
+        1,
+        "second thumbnail read must hit preview_cache"
+    );
+
+    // Deleting the photo evicts the cache and subsequent reads return not found.
+    services
+        .handle_camera_for_actor(
+            CameraCommand::DeleteMedia {
+                path: photo_path.display().to_string(),
+            },
+            "ui",
+        )
+        .await
+        .unwrap();
+    assert!(services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn read_media_preview_fast_paths_small_images_and_confines_paths() {
+    let temp = TestTempDir::new("camera-media-preview-fastpath");
+    let (services, save_dir) = test_services(&temp);
+    std::fs::create_dir_all(&save_dir).unwrap();
+
+    // Small 640x480 JPEG under budget with max_dim=1280 returns raw bytes with zero subprocesses.
+    let mut small_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    small_jpg.extend_from_slice(&480u16.to_be_bytes());
+    small_jpg.extend_from_slice(&640u16.to_be_bytes());
+    small_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+    let photo_path = save_dir.join("IMG_small.jpg");
+    std::fs::write(&photo_path, &small_jpg).unwrap();
+
+    let CameraResult::Media { data_base64, .. } = services
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(1280))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Media");
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&data_base64)
+        .unwrap();
+    assert_eq!(decoded, small_jpg);
+
+    // Path traversal outside save_dir is still rejected.
+    let outside = temp.path().join("outside.jpg");
+    std::fs::write(&outside, &small_jpg).unwrap();
+    let err = services
+        .read_camera_media_preview(&outside.display().to_string(), Some(360))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Camera folder"), "{err}");
 }
