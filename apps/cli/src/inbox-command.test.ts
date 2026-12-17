@@ -140,3 +140,56 @@ test("inbox clear runs each listed dismiss of one group and never touches what n
   await assert.rejects(runInbox({ verb: "clear", group: "mac › Release" }, send), (error: CommandFailure) => error.code === "usage")
   await assert.rejects(runInbox({ verb: "clear", group: "nowhere" }, send), (error: CommandFailure) => error.code === "inbox_group_not_found" && error.message.includes("mac › Release"))
 })
+
+test("an outside agent's chariox inbox reaches the kernel on its own socket, not the owner's endpoint", async () => {
+  const { WebSocketServer } = await import("ws")
+  const { createServer } = await import("node:http")
+  const { mkdtempSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const { runInboxCommand } = await import("./inbox-command.js")
+  const answering = (calls: Record<string, unknown>[]) => (socket: import("ws").WebSocket) => socket.on("message", bytes => {
+    const frame = JSON.parse(String(bytes))
+    if (frame.type !== "request") return
+    calls.push(frame.request)
+    const reply = "ListInboxCards" in frame.request
+      ? { response: { InboxCards: { kernel_id: "kernel-agent", machine: "Studio", entries: [], mutes: [] } }, error: null }
+      : { response: null, error: { code: "kernel_gateway_unavailable", message: "no relay link", retryable: false } }
+    socket.send(JSON.stringify({ type: "response", request_id: frame.request_id, ...reply }))
+  })
+  const dir = mkdtempSync(join(tmpdir(), "inbox-socket-"))
+  const socketPath = join(dir, "kernel.sock")
+  const viaSocket: Record<string, unknown>[] = [], viaOwnerEndpoint: Record<string, unknown>[] = []
+  const http = createServer()
+  const onSocket = new WebSocketServer({ server: http })
+  onSocket.on("connection", answering(viaSocket))
+  await new Promise<void>(resolve => http.listen(socketPath, resolve))
+  const owner = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await new Promise<void>((resolve, reject) => { owner.once("listening", resolve); owner.once("error", reject) })
+  owner.on("connection", answering(viaOwnerEndpoint))
+  // An outside agent has its grant socket and no agent token; the owner's endpoint is the default host and port.
+  const names = ["CHARIOX_KERNEL_URL", "CHARIOX_AGENT_CLI_TOKEN", "CHARIOX_KERNEL_HOST", "CHARIOX_KERNEL_PORT", "CHARIOX_DAEMON_SOCKET"] as const
+  const before = { env: Object.fromEntries(names.map(name => [name, process.env[name]])), exit: process.exitCode, log: console.log }
+  const printed: string[] = []
+  try {
+    delete process.env.CHARIOX_KERNEL_URL
+    delete process.env.CHARIOX_AGENT_CLI_TOKEN
+    process.env.CHARIOX_KERNEL_HOST = "127.0.0.1"
+    process.env.CHARIOX_KERNEL_PORT = String((owner.address() as { port: number }).port)
+    process.env.CHARIOX_DAEMON_SOCKET = socketPath
+    console.log = (line: string) => { printed.push(line) }
+    assert.equal(await runInboxCommand(["inbox", "list"]), true)
+    assert.ok(viaSocket.some(request => "ListInboxCards" in request), "this machine is asked on the agent's socket")
+    assert.deepEqual(viaOwnerEndpoint, [], "the owner's endpoint is never used")
+    assert.equal((JSON.parse(printed.join("\n")) as { unavailable: { machine: string }[] }).unavailable[0]?.machine, "other machines")
+  } finally {
+    for (const name of names) if (before.env[name] === undefined) delete process.env[name]; else process.env[name] = before.env[name]
+    process.exitCode = before.exit
+    console.log = before.log
+    for (const client of onSocket.clients) client.terminate()
+    for (const client of owner.clients) client.terminate()
+    await new Promise<void>(resolve => owner.close(() => resolve()))
+    await new Promise<void>(resolve => onSocket.close(() => http.close(() => resolve())))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
