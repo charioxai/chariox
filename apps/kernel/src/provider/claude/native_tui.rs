@@ -368,12 +368,13 @@ fn claude_native_hook_command(
         .map(|index| format!(" CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK={index}"))
         .unwrap_or_default();
     format!(
-        "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} node {}",
+        "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} {} {}",
         quoted(events_file),
         quoted(context_file),
         quoted(context_response_dir),
         quoted(permission_response_dir),
         context_chunk,
+        super::usage_capture::claude_hook_node_command(),
         quoted(hook_handler_file),
     )
 }
@@ -2043,5 +2044,50 @@ mod tests {
         assert_eq!(fast_settings["fastMode"], true);
         assert_eq!(standard_settings["fastMode"], false);
         assert!(inherited_settings.get("fastMode").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_hook_command_runs_under_empty_path_and_records_hook_event() {
+        use std::io::Write;
+        let request = LaunchProviderRequest::new(
+            "session-node-path",
+            "claude",
+            "claude-headless",
+            "default",
+            "claude-sonnet-5-5",
+        );
+        let files = prepare_claude_native_tui_files(&request).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&files.settings_file).unwrap()).unwrap();
+        let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let mut child = crate::process_spawn::command("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .env("PATH", "/nonexistent")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"hook_event_name":"SessionStart"}"#)
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "SessionStart hook must resolve Node outside /bin/sh PATH (cmd={command}, stderr={})",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = fs::read_to_string(&files.events_file).unwrap();
+        assert!(
+            events.contains("\"SessionStart\""),
+            "SessionStart hook must record event in events.jsonl, got: {events}"
+        );
     }
 }
