@@ -211,3 +211,33 @@ test("C1030-3: access request --durable and access reattach send durable/reattac
     process.stderr.write = previousErr
   }
 })
+
+test("row 1352: access request --no-wait fails cleanly instead of exiting 6 when kernel returns ended or holder_unavailable", async () => {
+  const previousErr = process.stderr.write
+  let stderr = ""
+  process.stderr.write = ((chunk: string) => { stderr += chunk; return true }) as typeof process.stderr.write
+  try {
+    const ended = await run(
+      ["access", "request", "--durable", "--no-wait"],
+      status("ended", { reason: { code: "kernel_access_ended", message: "Access ended when its program exited." } }),
+    )
+    assert.equal(ended.out, "")
+    assert.equal(ended.exit, 3)
+    const endedErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(endedErr.error.code, "kernel_access_ended")
+    assert.match(endedErr.error.message, /program exited/)
+
+    stderr = ""
+    const unavailable = await run(
+      ["access", "request", "--durable", "--no-wait"],
+      { error: { code: "kernel_access_holder_unavailable", message: "pass --holder-pid", retryable: false } },
+    )
+    assert.equal(unavailable.out, "")
+    assert.equal(unavailable.exit, 3)
+    const unavailableErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(unavailableErr.error.code, "kernel_access_holder_unavailable")
+    assert.match(unavailableErr.error.message, /--holder-pid/)
+  } finally {
+    process.stderr.write = previousErr
+  }
+})

@@ -912,6 +912,11 @@ impl KernelRuntimeState {
         request: &RequestKernelAccessRequest,
     ) -> Result<AccessSubmission, DaemonError> {
         let (holder, agent) = self.access_requester(peer, request.holder_pid)?;
+        if agent.is_none()
+            && crate::runtime::kernel_access::requester::is_transient_wrapper(&holder.executable)
+        {
+            return Err(Refusal::HolderUnavailable.error());
+        }
         let purpose = request
             .reason
             .as_deref()
@@ -1116,7 +1121,11 @@ impl KernelRuntimeState {
                     .is_some_and(|entry| entry.summary.grant_id == pending.summary.grant_id);
                 if admitted && state.generation == pending.generation {
                     state.pending.remove(&pending.key);
-                    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+                    let mapped = Refusal::exact(&error)
+                        .map(Refusal::transport_error)
+                        .unwrap_or_else(|| {
+                            crate::transport::kernel_protocol::map_kernel_error(&error)
+                        });
                     state.remember_request_outcome(
                         &pending.holder,
                         KernelAccessStatusReason {
@@ -1183,7 +1192,9 @@ impl KernelRuntimeState {
         let term = match result {
             Ok(term) => term,
             Err(error) => {
-                let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+                let mapped = Refusal::exact(&error)
+                    .map(Refusal::transport_error)
+                    .unwrap_or_else(|| crate::transport::kernel_protocol::map_kernel_error(&error));
                 state.remember_request_outcome(
                     &holder,
                     KernelAccessStatusReason {
@@ -1524,6 +1535,9 @@ impl KernelRuntimeState {
                         "The access request expired at {} while waiting for the owner. Run `chariox access request --no-wait` to ask again.",
                         access_time(deadline_ms),
                     )))
+                } else if holder.gone() {
+                    self.audit_access(grant, "refused", Some("holder_exited"))?;
+                    Err(Refusal::EndedHolderExited.error())
                 } else {
                     self.audit_access(grant, "refused", Some("request_ended"))?;
                     Err(Refusal::Ended.error())
