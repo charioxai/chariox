@@ -112,6 +112,22 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if let Some(service) = crate::runtime::state::service_parity_tools::service_command(&tokens)
+        {
+            let result = self
+                .run_service_command(provider_run.id(), &args.command, service)
+                .await;
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         if tokens.first().map(String::as_str) == Some("prompt") {
             let result = self
                 .dispatch_meta_prompt_command(&session, &metaagent, &args.command, &tokens[1..])
@@ -379,6 +395,33 @@ impl CommandRouter {
                 &metaagent,
                 &args.command,
                 "denied",
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
+        if let Some(service) = crate::runtime::state::service_parity_tools::service_command(&tokens)
+        {
+            let result = if self.runtime_state.forwarded_peer_is_owners_kernel() {
+                let run = crate::provider::projected_leased_provider_run_id(
+                    &context.leased_agent_id,
+                    &context.worker_provider_run_id,
+                );
+                self.run_service_command(&run, &args.command, service).await
+            } else {
+                meta_command_failure_result(
+                    &args.command,
+                    crate::runtime::kernel_access::error(
+                        "only the owner's own workers run service commands on the home kernel",
+                    ),
+                )
+            };
+            self.audit_meta_run_command(
+                None,
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
                 result.payload.clone(),
             )
             .await;
@@ -949,6 +992,24 @@ impl CommandRouter {
 
     /// `trigger notification <source> [prompt]`, `trigger add schedule …` and `trigger remove <id>`:
     /// an agent acts on its own triggers only, so the request never carries an agent argument.
+    /// Rows 1139–1141: a `files`, `notifications` or `machines` command, run as the agent's own
+    /// service request; a refusal is the command's failed result.
+    async fn run_service_command(
+        &self,
+        run_id: &str,
+        command: &str,
+        service: Result<(&'static str, serde_json::Value), DaemonError>,
+    ) -> RuntimeToolResult {
+        let outcome = match service {
+            Ok((family, arguments)) => {
+                self.dispatch_service_parity_tool(run_id, family, arguments)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        outcome.unwrap_or_else(|error| meta_command_failure_result(command, error))
+    }
+
     async fn meta_trigger_request(
         &self,
         session: &crate::session::RuntimeSession,

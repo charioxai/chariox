@@ -130,6 +130,13 @@ struct RestoreArgs {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct EmptyTrashArgs {
+    #[serde(default)]
+    trash_paths: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListArgs {
     #[serde(default)]
     machine: Option<String>,
@@ -530,6 +537,57 @@ impl KernelRuntimeState {
         ))
     }
 
+    pub(crate) async fn files_move_for_agent(
+        &self,
+        agent_id: &str,
+        request: FilesMoveRequest,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        let outcome = self
+            .files_copy(
+                &agent,
+                CopyArgs {
+                    source: SourceArgs {
+                        machine: request.source_machine,
+                        path: request.source_path,
+                    },
+                    destination: DestinationArgs {
+                        machine: request.destination_machine,
+                        folder: request.destination_folder,
+                        name: request.name,
+                    },
+                    conflict: request.conflict,
+                    delete_source: true,
+                    wait_seconds: request.wait_seconds,
+                },
+            )
+            .await;
+        Ok(outcome.unwrap_or_else(failure))
+    }
+
+    pub(crate) async fn files_empty_trash_paths(
+        &self,
+        trash_paths: Option<Vec<String>>,
+    ) -> RuntimeToolResult {
+        self.files_empty_trash(EmptyTrashArgs { trash_paths })
+            .await
+            .unwrap_or_else(failure)
+    }
+
+    async fn files_empty_trash(&self, args: EmptyTrashArgs) -> Result<RuntimeToolResult, String> {
+        let guard = self.machine_state_guard();
+        let emptied = tokio::task::spawn_blocking(move || {
+            crate::runtime::kernel_trash::empty(args.trash_paths.as_deref(), &guard)
+        })
+        .await
+        .map_err(|_| "emptying Trash stopped unexpectedly".to_owned())?
+        .map_err(super::machine_files_runtime::error_text)?;
+        Ok(success(serde_json::json!({
+            "removed": emptied.removed,
+            "failed": emptied.failed,
+        })))
+    }
+
     async fn files_copy(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -712,6 +770,16 @@ impl KernelRuntimeState {
         }
         Ok(job)
     }
+}
+
+pub(crate) struct FilesMoveRequest {
+    pub(crate) source_machine: Option<String>,
+    pub(crate) source_path: String,
+    pub(crate) destination_machine: Option<String>,
+    pub(crate) destination_folder: String,
+    pub(crate) name: Option<String>,
+    pub(crate) conflict: FileTransferConflict,
+    pub(crate) wait_seconds: Option<u64>,
 }
 
 fn refusal_error(message: &str) -> DaemonError {
