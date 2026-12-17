@@ -140,6 +140,19 @@ pub enum OutboundCallOutcome {
     },
 }
 
+/// What stopped the call agent from starting. Each has its own next step for the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallAgentStartBlock {
+    VaultLocked,
+    AccountGone,
+    AccountUnverified,
+    SignInExpired,
+    UsageExhausted,
+    /// The provider runs but never offered the phone's call tools.
+    NoPhoneControls,
+    Failed,
+}
+
 struct CallServiceState {
     policy: CallPolicy,
     policy_warning: Option<&'static str>,
@@ -147,6 +160,8 @@ struct CallServiceState {
     call_agent: Option<CallAgentRef>,
     /// MCP discovery belongs to this process and run, never the saved Phone Room.
     discovered_run: Option<String>,
+    /// Why the call agent could not start, until it connects or the person chooses again.
+    start_block: Option<CallAgentStartBlock>,
     /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
     /// The voice-capable modem the kernel watches.
@@ -337,6 +352,7 @@ impl CallService {
                 policy_warning,
                 call_agent,
                 discovered_run: None,
+                start_block: None,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
@@ -392,8 +408,22 @@ impl CallService {
 
     pub(crate) fn record_call_tools(&self, run: &str) {
         let mut state = self.lock();
-        if state.discovered_run.as_deref() != Some(run) {
+        if state.discovered_run.as_deref() != Some(run) || state.start_block.is_some() {
             state.discovered_run = Some(run.to_owned());
+            state.start_block = None;
+            drop(state);
+            self.changes.record_change();
+        }
+    }
+
+    pub(crate) fn start_block(&self) -> Option<CallAgentStartBlock> {
+        self.lock().start_block
+    }
+
+    pub(crate) fn set_start_block(&self, block: Option<CallAgentStartBlock>) {
+        let mut state = self.lock();
+        if state.start_block != block {
+            state.start_block = block;
             drop(state);
             self.changes.record_change();
         }
@@ -409,6 +439,7 @@ impl CallService {
         policy::save_call_agent_ref(&self.dir, call_agent.as_ref())?;
         if state.call_agent != call_agent || state.policy.call_agent != policy.call_agent {
             state.discovered_run = None;
+            state.start_block = None;
         }
         state.call_agent = call_agent;
         let saved = policy::save_policy(&self.dir, &policy)?;
