@@ -100,6 +100,8 @@ pub(crate) struct KernelGateway {
     paired: Arc<paired::PairedKernels>,
     /// When each paired kernel last answered, for the self-hosted list.
     last_answer: std::sync::Mutex<HashMap<String, u64>>,
+    #[cfg(test)]
+    test_kernels_override: std::sync::Mutex<Option<Vec<crate::local::GatewayKernel>>>,
 }
 
 impl KernelGateway {
@@ -134,7 +136,28 @@ impl KernelGateway {
             hosted: hosted::HostedClient::new(),
             paired,
             last_answer: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_kernels_override: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_kernels_override(
+        &self,
+        kernels: Option<Vec<crate::local::GatewayKernel>>,
+    ) {
+        *self
+            .test_kernels_override
+            .lock()
+            .expect("test kernels override poisoned") = kernels;
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_kernels_override(&self) -> Option<Vec<crate::local::GatewayKernel>> {
+        self.test_kernels_override
+            .lock()
+            .expect("test kernels override poisoned")
+            .clone()
     }
 
     /// A relay request reached this kernel with `client_public_key`; false when that

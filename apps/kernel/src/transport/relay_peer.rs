@@ -275,6 +275,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 464 (row 1176): `OnBehalfOf.assistant`, the origin's word that a forwarded request is one of
 /// the owner's assistants'.
 /// Peer 464 (local 1041, row 819): carries `CoverKernelAccessJob`, `KernelAccessJobCovered`, and `KernelAccessGrant.covered_jobs` in the local request/response unions.
+/// Peer 464 (local 1041, row 509): carries `KernelAccessStatus.kernels` in the local response union.
 pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.

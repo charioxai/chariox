@@ -471,7 +471,7 @@ impl Refusal {
             Self::EndedPasskeyChanged => "Access ended because the passkey changed. Run `chariox access request --no-wait` to continue.",
             Self::EndedKernelStopped => "Access ended when the kernel stopped. Run `chariox access request --no-wait` to continue.",
             Self::Unconfirmed => "The kernel could not confirm this process just now; access has not changed. Retry in a few seconds.",
-            Self::AlreadyGranted => "This process already has access.",
+            Self::AlreadyGranted => "This process already has access covering this kernel and its reachable owner kernels; run `chariox access status` to see them.",
             Self::CoverGone => "That process is not running. Only a running process can be covered.",
             Self::CoverIdentityChanged => "That pid now belongs to a different process than the one you named.",
             Self::CoverKernelProcess => "The kernel and the programs it starts can't be covered.",

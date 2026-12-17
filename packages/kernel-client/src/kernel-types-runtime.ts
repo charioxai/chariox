@@ -773,6 +773,14 @@ export type KernelCoveredJobSummary = { job_id: string; name: string }
 export type KernelAccessCoveredResponse = { KernelAccessCovered: { grant_id: string; process: KernelCoveredProcess } }
 export type KernelAccessJobCoveredResponse = { KernelAccessJobCovered: { grant_id: string; job: KernelCoveredJob } }
 export type KernelAccessGrantedResponse = { KernelAccessGranted: { grant: KernelAccessGrant } }
+/** Protocol 1040: one kernel an active access grant or owner-agent reach already covers. */
+export type KernelAccessCoveredKernel = {
+  kernel_id: string
+  name: string
+  reason: string
+  via?: "hosted" | "self_hosted"
+  status?: "online" | "offline" | "unpaired"
+}
 /** Protocol 938: one holder identity's access, as the kernel resolves it; never another process's. */
 export type KernelAccessStatus = {
   state: "granted" | "pending" | "ended" | "not_requested"
@@ -783,6 +791,8 @@ export type KernelAccessStatus = {
   /** Protocol 1012: how many targets and sources the granted holder's event subscription follows; absent without a grant. */
   follows?: number
   reason?: { code: string; message: string }
+  /** Protocol 1040: the kernels this grant or owner-agent reach already covers; absent when access is not granted. */
+  kernels?: KernelAccessCoveredKernel[]
 }
 export type KernelAccessStatusResponse = { KernelAccessStatus: { status: KernelAccessStatus } }
 export type KernelAccessGrantsListedResponse = { KernelAccessGrantsListed: { grants: KernelAccessGrant[]; sudo_turns: KernelSudoTurn[]; durable_identities?: DurableKernelAccessIdentity[] } }

@@ -858,4 +858,8 @@ pub use workspace::*;
 /// Local 1041 (row 819, peer 464): adds `CoverKernelAccessJob` -> `KernelAccessJobCovered` and
 /// `KernelAccessGrant.covered_jobs` so an approved agent can cover a scheduled job it set up
 /// (launchd, cron, systemd timer) with a mode-0600 file bound to its grant or reach identity.
+/// Local 1041 (row 509, relay peer 464): `KernelAccessStatus.kernels` lists the kernels (this kernel and
+/// gateway-reachable owner/paired/rented kernels) already covered by an active grant or owner-agent reach,
+/// with why each is covered; absent when access is not granted. `RequestKernelAccess` naming an already-covered
+/// kernel returns `kernel_access_already_granted` without raising a card.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

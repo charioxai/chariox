@@ -60,12 +60,24 @@ test("--no-wait leaves the pending request with the kernel: exit 6 and no proces
   const empty = JSON.parse((await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, follows: 0 }))).out)
   assert.equal(empty.follows, 0)
   assert.match(empty.note, /follows nothing.*events subscribe --like/)
+  const kernels = [
+    { kernel_id: "k-local", name: "mac", reason: "local kernel covered by active access grant", status: "online" },
+    { kernel_id: "k-rent", name: "gpu-box", reason: "owner's kernel covered by active access grant (no new approval needed)", via: "hosted", status: "online" },
+  ]
+  const covered = JSON.parse((await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, kernels }))).out)
+  assert.deepEqual(covered, { ...grant, kernels })
 })
 
 test("access status asks the kernel about one holder identity and prints its state and reason", async () => {
   const granted = await run(["access", "status"], status("granted"))
   assert.deepEqual(granted.requests, [{ GetKernelAccessStatus: {} }])
   assert.equal(granted.out, '{"status":"granted","holder_pid":4242}')
+  const kernels = [
+    { kernel_id: "k-local", name: "mac", reason: "local kernel covered by active access grant", status: "online" },
+    { kernel_id: "k-rent", name: "gpu-box", reason: "owner's kernel covered by active access grant (no new approval needed)", via: "hosted", status: "online" },
+  ]
+  const grantedWithKernels = JSON.parse((await run(["access", "status"], status("granted", { kernels }))).out)
+  assert.deepEqual(grantedWithKernels, { status: "granted", holder_pid: 4242, kernels })
   const followsNothing = JSON.parse((await run(["access", "status"], status("granted", { follows: 0 }))).out)
   assert.deepEqual({ ...followsNothing, note: undefined }, { status: "granted", holder_pid: 4242, follows: 0, note: undefined })
   assert.match(followsNothing.note, /follows nothing.*events subscribe --like <grant id>/)
@@ -73,6 +85,9 @@ test("access status asks the kernel about one holder identity and prints its sta
   const named = await run(["access", "status", "--holder-pid", "4243"], status("not_requested"))
   assert.deepEqual(named.requests, [{ GetKernelAccessStatus: { holder_pid: 4243 } }])
   assert.equal(named.out, '{"status":"not_requested","holder_pid":4242}')
+  assert.equal(JSON.parse(named.out).kernels, undefined)
+  const emptyKernels = await run(["access", "status"], status("not_requested", { kernels: [] }))
+  assert.equal(emptyKernels.out, '{"status":"not_requested","holder_pid":4242}')
   const refused = await run(["access", "status"], status("ended", { reason: { code: "access_refused", message: "the user refused access" } }))
   assert.deepEqual(JSON.parse(refused.out), { status: "ended", holder_pid: 4242, reason: "access_refused", message: "the user refused access" })
   // A pid outside the caller's chain is the kernel's refusal, never the caller's own grant.
