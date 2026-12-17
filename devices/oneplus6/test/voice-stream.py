@@ -44,16 +44,23 @@ class SoundCard:
 class VoiceTest(unittest.TestCase):
     def setUp(self):
         self.card = SoundCard()
-        self.voice = runpy.run_path(str(OWNER))["VoiceStream"](self.card)
+        self.modem = set()
+        self.clock = 1000.0
+        self.voice = runpy.run_path(str(OWNER))["VoiceStream"](
+            self.card, lambda: set(self.modem), lambda: self.clock)
         self.addCleanup(self.voice.close)
+
+    def ask(self, request):
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            reader.settimeout(0.2)
+            self.voice.reopen(writer, request)
+            writer.close()
+            return reader.recv(1)
 
     def toggle(self, route):
         self.card.selected = route
-        reader, writer = socket.socketpair()
-        with reader, writer:
-            reader.settimeout(1)
-            self.voice.reopen(writer)
-            return reader.recv(1)
+        return self.ask(f"reopen {int(self.clock * 1000) + 3000}\n")
 
     def test_both_ports_change_only_after_both_handles_close(self):
         self.voice.update({"/first"})
@@ -83,6 +90,48 @@ class VoiceTest(unittest.TestCase):
         self.voice.update({"/two"})
         self.assertEqual(len(self.card.events), 2)
         self.voice.update(set())
+        self.assertFalse(self.card.open)
+
+    def test_a_restart_during_a_call_opens_the_live_call_at_once(self):
+        # The owner restarted after the call became active: no further state change will come.
+        self.modem = {"/active"}
+        self.voice.reconcile()
+        self.assertEqual(self.card.open, {0, 1})
+        self.assertEqual(self.toggle("speaker"), b"1")
+        self.assertEqual(self.card.live, "speaker")
+
+    def test_a_reopen_without_a_known_call_reads_the_modem_first(self):
+        self.modem = {"/active"}
+        self.assertEqual(self.toggle("speaker"), b"1")
+        self.assertEqual(self.card.live, "speaker")
+        self.modem = set()
+        self.voice.update(set())
+        self.assertEqual(self.toggle("earpiece"), b"0")
+        self.assertFalse(self.card.open)
+
+    def test_an_expired_or_malformed_request_changes_nothing(self):
+        self.voice.update({"/one"})
+        before = list(self.card.events)
+        self.assertEqual(self.ask(f"reopen {int(self.clock * 1000) - 1}\n"), b"")
+        self.assertEqual(self.ask("reopen soon\n"), b"0")
+        self.assertEqual(self.ask(""), b"0")
+        self.assertEqual(self.card.events, before)
+        self.assertEqual(self.card.open, {0, 1})
+
+    def test_failed_paths_on_a_live_call_stay_missing_until_a_retry_opens_them(self):
+        self.modem = {"/one"}
+        self.card.fail_capture = True
+        self.voice.reconcile()
+        self.assertTrue(self.voice.missing())
+        self.voice.reconcile()
+        self.assertTrue(self.voice.missing())
+        self.card.fail_capture = False
+        self.voice.reconcile()
+        self.assertFalse(self.voice.missing())
+        self.assertEqual(self.card.open, {0, 1})
+        self.modem = set()
+        self.voice.reconcile()
+        self.assertFalse(self.voice.missing())
         self.assertFalse(self.card.open)
 
 

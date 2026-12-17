@@ -72,6 +72,14 @@ struct ActiveCallAudio {
     daemon_muted: bool,
 }
 
+/// What a refused route change had already applied when it stopped.
+struct RouteAttempt {
+    muted: bool,
+    speaker: bool,
+    speaker_changed: bool,
+    daemon_muted: bool,
+}
+
 pub struct DspCallBridge {
     mixer: AlsaMixer,
     call_audio: CallAudioDaemon,
@@ -176,26 +184,85 @@ impl DspCallBridge {
     // VoiceMMode1 reads the mixer ports when its second PCM opens. A new
     // PipeWire profile alone leaves the active DSP on the old ports.
     fn reopen_voice(&self) -> Result<(), DaemonError> {
-        use std::io::Read;
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
         let Some(socket) = &self.voice_socket else {
             return Ok(());
         };
-        let mut reply = [0];
-        let result = UnixStream::connect(socket).and_then(|mut stream| {
-            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-            stream.read_exact(&mut reply)
-        });
-        if result.is_ok() && reply == *b"1" {
-            return Ok(());
+        match super::voice_stream::reopen(socket, super::voice_stream::REOPEN_LIMIT) {
+            Ok(true) => Ok(()),
+            outcome => {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the voice stream owner did not confirm both voice paths",
+                    serde_json::json!({ "error": outcome.err().map(|error| error.to_string()) }),
+                );
+                Err(super::refuse(
+                    "calls_audio_stream_failed",
+                    "The phone could not open both voice paths. Try the earpiece again.",
+                    true,
+                ))
+            }
         }
-        Err(super::refuse(
-            "calls_audio_stream_failed",
-            "The phone could not open both voice paths. Try the earpiece again.",
-            true,
-        ))
+    }
+
+    /// After a refused route change: cut the microphone first, put the voice path back on a
+    /// route that works (never the loudspeaker on a failed return to the earpiece), reopen the
+    /// microphone only when the person was talking and that path is confirmed, and record the
+    /// route the phone is really in so every client sees it.
+    fn settle_failed_route(
+        &self,
+        current: &mut ActiveCallAudio,
+        previous: CallAudioRoute,
+        attempt: RouteAttempt,
+        error: DaemonError,
+    ) -> DaemonError {
+        let cut = self.mixer.set(MIC_MUX, MIC_CUT).is_ok();
+        let mut speaker_now = previous.speaker;
+        let mut path_ok = true;
+        if attempt.speaker_changed {
+            let target = if attempt.speaker {
+                previous.speaker
+            } else {
+                false
+            };
+            let _ = self.call_audio.enable_speaker(target);
+            let profile_ok = self
+                .speaker_profile
+                .set_speaker(target)
+                .and_then(|route| self.speaker_profile.verify_speaker(&route, target))
+                .is_ok();
+            path_ok = profile_ok
+                && self.mixer.set(MIC_MUX, MIC_CUT).is_ok()
+                && self.reopen_voice().is_ok();
+            // Report the profile the card really holds; an unconfirmed one stays shown as the
+            // loudspeaker so the person can turn it off again.
+            speaker_now = if profile_ok {
+                target
+            } else {
+                attempt.speaker || previous.speaker
+            };
+        }
+        let talking = !previous.muted && !attempt.muted && path_ok && cut;
+        let mut daemon_muted = attempt.daemon_muted;
+        if !talking && !daemon_muted && self.call_audio.mute_mic(true).is_ok() {
+            daemon_muted = true;
+        }
+        if talking && daemon_muted && self.call_audio.mute_mic(false).is_ok() {
+            daemon_muted = false;
+        }
+        let mic_open = talking && self.set_microphone(current, false).is_ok();
+        current.route = CallAudioRoute {
+            muted: !mic_open,
+            speaker: speaker_now,
+        };
+        current.daemon_muted = daemon_muted;
+        if !cut || !path_ok {
+            return super::refuse(
+                "calls_audio_not_restored",
+                "The phone could not restore the previous audio settings. Check the speaker and microphone, then try again.",
+                true,
+            );
+        }
+        error
     }
 
     /// Puts back every saved control, then reads the mixer again: the call's end must leave it as it found it.
@@ -379,6 +446,13 @@ impl CallAudioBridge for DspCallBridge {
         restored
     }
 
+    fn audio_route(&self, call_id: &str) -> Option<CallAudioRoute> {
+        self.lock()
+            .as_ref()
+            .filter(|current| current.call_id == call_id)
+            .map(|current| current.route)
+    }
+
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
         let active = self.lock();
@@ -434,30 +508,29 @@ impl CallAudioBridge for DspCallBridge {
                 )
             })?;
         let previous = current.route;
+        let switching = speaker != previous.speaker;
         let mut daemon_muted = current.daemon_muted;
         let mut speaker_changed = false;
-        let mut reopening = false;
         let result = (|| {
-            // Cut the uplink before waiting on the shell. Check it again after any port change.
-            if muted && !previous.muted {
+            // Cut the uplink before waiting on the shell. While the voice path moves it stays cut:
+            // the microphone opens again only after the new path is confirmed.
+            if (muted || switching) && !previous.muted {
                 self.mixer.set(MIC_MUX, MIC_CUT)?;
             }
-            if muted != previous.muted && muted != daemon_muted {
-                match self.call_audio.mute_mic(muted) {
-                    Ok(()) => daemon_muted = muted,
-                    // We can still cut the codec without the shell. If the shell did mute,
-                    // however, both paths must be open before we report an unmute.
-                    Err(_) if muted => crate::logging::info_with_fields(
+            if muted && !previous.muted && !daemon_muted {
+                match self.call_audio.mute_mic(true) {
+                    Ok(()) => daemon_muted = true,
+                    // We can still cut the codec without the shell.
+                    Err(_) => crate::logging::info_with_fields(
                         "calls.audio",
                         "callaudiod refused mute, applying the codec cut",
                         serde_json::json!({ "modem_call_id": call_id }),
                     ),
-                    Err(error) => return Err(error),
                 }
             }
             // The daemon can reselect Earpiece while updating its volume route.
             // Let it finish first, then make the UCM profile the final writer.
-            if speaker != previous.speaker {
+            if switching {
                 speaker_changed = true;
                 if let Err(error) = self.call_audio.enable_speaker(speaker) {
                     crate::logging::info_with_fields(
@@ -471,56 +544,30 @@ impl CallAudioBridge for DspCallBridge {
                     );
                 }
                 let route = self.speaker_profile.set_speaker(speaker)?;
-                if muted {
-                    // UCM can reopen the codec when replacing the endpoints.
-                    self.mixer.set(MIC_MUX, MIC_CUT)?;
-                }
+                // UCM can reopen the codec when replacing the endpoints.
+                self.mixer.set(MIC_MUX, MIC_CUT)?;
                 self.speaker_profile.verify_speaker(&route, speaker)?;
-            }
-            self.set_microphone(current, muted)?;
-            if speaker_changed {
-                reopening = true;
                 self.reopen_voice()?;
             }
-            Ok(())
+            // If the shell did mute, both paths must be open before we report an unmute.
+            if !muted && previous.muted && daemon_muted {
+                self.call_audio.mute_mic(false)?;
+                daemon_muted = false;
+            }
+            self.set_microphone(current, muted)
         })();
         if let Err(error) = result {
-            // A failed return to the earpiece must never bring the loudspeaker
-            // back on. The earpiece and the requested mute have already settled.
-            if reopening && !speaker {
-                self.reopen_voice()?;
-                current.route = CallAudioRoute { muted, speaker };
-                current.daemon_muted = daemon_muted;
-                return Ok(());
-            }
-            // A refused change must not leave the speaker switched or the microphone open.
-            let mut restored = true;
-            if speaker_changed {
-                let _ = self.call_audio.enable_speaker(previous.speaker);
-                restored &= self
-                    .speaker_profile
-                    .set_speaker(previous.speaker)
-                    .and_then(|route| {
-                        self.speaker_profile
-                            .verify_speaker(&route, previous.speaker)
-                    })
-                    .is_ok();
-            }
-            if daemon_muted != current.daemon_muted {
-                restored &= self.call_audio.mute_mic(current.daemon_muted).is_ok();
-            }
-            restored &= self.set_microphone(current, previous.muted).is_ok();
-            if reopening && restored {
-                restored = self.reopen_voice().is_ok();
-            }
-            if !restored {
-                return Err(super::refuse(
-                    "calls_audio_not_restored",
-                    "The phone could not restore the previous audio settings.",
-                    true,
-                ));
-            }
-            return Err(error);
+            return Err(self.settle_failed_route(
+                current,
+                previous,
+                RouteAttempt {
+                    muted,
+                    speaker,
+                    speaker_changed,
+                    daemon_muted,
+                },
+                error,
+            ));
         }
         current.route = CallAudioRoute { muted, speaker };
         current.daemon_muted = daemon_muted;

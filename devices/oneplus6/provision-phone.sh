@@ -214,17 +214,57 @@ if [[ $model == "OnePlus 6" ]]; then
   # this override and restarting q6voiced restores its original executable.
   voice_bin=/usr/local/libexec/chariox/chariox-voice-stream
   voice_override=/etc/systemd/system/q6voiced.service.d/chariox.conf
+  voice_socket=/run/chariox-voice-stream/reopen
   voice_tmp=$(mktemp -d)
   TMP_ROOT+=("$voice_tmp")
+  install -m 0755 "$here/audio/chariox-voice-stream" "$voice_tmp/bin"
   sed "s/@KIOSK_USER@/$U/g" "$here/audio/chariox-voice-stream.conf" > "$voice_tmp/override"
-  if ! cmp -s "$here/audio/chariox-voice-stream" "$voice_bin" || [[ ! -x $voice_bin ]] ||
-     ! cmp -s "$voice_tmp/override" "$voice_override"; then
-    act "install voice stream owner" install -D -m 0755 "$here/audio/chariox-voice-stream" "$voice_bin"
-    act "install q6voiced override" install -D -m 0644 "$voice_tmp/override" "$voice_override"
-    act "reload system units" systemctl daemon-reload
-    act "restart voice stream owner" systemctl restart q6voiced.service
+  # Ready means the unit runs and its owner listens; anything less is a failed install.
+  voice_ready() {
+    local _
+    for _ in $(seq 1 20); do
+      systemctl is-active --quiet q6voiced.service && [[ -S $voice_socket ]] && return 0
+      sleep 0.5
+    done
+    return 1
+  }
+  # Both files move together: a failure anywhere puts back the previous pair (or none, which
+  # returns q6voiced to the distribution unit) and restarts that.
+  install_voice_stream() {
+    local file saved=() target
+    for target in "$voice_bin" "$voice_override"; do
+      if [[ -e $target ]]; then cp -p -- "$target" "$voice_tmp/prev-${target##*/}"; saved+=("$target"); fi
+    done
+    restore_voice_stream() {
+      for target in "$voice_bin" "$voice_override"; do
+        if [[ -e $voice_tmp/prev-${target##*/} ]]; then mv -f -- "$voice_tmp/prev-${target##*/}" "$target"
+        else rm -f -- "$target"; fi
+      done
+      systemctl daemon-reload && systemctl restart q6voiced.service
+    }
+    mkdir -p "${voice_bin%/*}" "${voice_override%/*}"
+    for file in bin:"$voice_bin" override:"$voice_override"; do
+      target=${file#*:}
+      install -m "$([[ ${file%%:*} == bin ]] && echo 0755 || echo 0644)" "$voice_tmp/${file%%:*}" "$target.new" &&
+        mv -f -- "$target.new" "$target" || { rm -f -- "$target.new"; restore_voice_stream; die "could not install $target; the previous voice stream owner is back"; }
+    done
+    if ! { systemctl daemon-reload && systemctl restart q6voiced.service && voice_ready; }; then
+      restore_voice_stream || die "the voice stream owner failed and the previous one did not start again: check q6voiced.service"
+      die "the new voice stream owner did not start; the previous one is back"
+    fi
+  }
+  if ! cmp -s "$voice_tmp/bin" "$voice_bin" || [[ ! -x $voice_bin ]] || ! cmp -s "$voice_tmp/override" "$voice_override"; then
+    # The owner holds the call's voice paths: never replace it during a call.
+    if (( ! DRY )) && systemctl is-active --quiet q6voiced.service && ! python3 -I "$voice_tmp/bin" --idle; then
+      die "a call is in progress; end it, then run provisioning again"
+    fi
+    act "install voice stream owner and q6voiced override" install_voice_stream
   fi
   act "enable voice stream owner" systemctl enable --now q6voiced.service
+  if (( ! DRY )) && ! voice_ready; then
+    act "restart voice stream owner" systemctl restart q6voiced.service
+    voice_ready || die "q6voiced.service is not ready: its voice stream owner does not listen on $voice_socket"
+  fi
   ucm_dst=/usr/share/alsa/ucm2/OnePlus/enchilada/VoiceCall.conf
   if [[ -f $ucm_dst ]] && cmp -s "$here/ucm2/OnePlus/enchilada/VoiceCall.conf" "$ucm_dst"; then
     ok "OnePlus 6 VoiceCall.conf up to date"
