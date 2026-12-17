@@ -52,8 +52,30 @@ pub(crate) use place_command::{
 pub(crate) const TEST_READER_LEASE: Duration = lease::READER_LEASE;
 
 pub const CHUNK_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_COMMAND_ARGS: usize = 64;
+/// Transport-backed bounds for `exec` argv: combined with a full `CHUNK_BYTES` initial stdin
+/// chunk (base64 ~349 KiB), an `exec_open` request stays safely inside the 768 KiB relay
+/// `SMALL_REQUEST_BYTES` frame.
+pub(crate) const MAX_COMMAND_ARGS: usize = 4096;
+pub(crate) const MAX_COMMAND_ARG_BYTES: usize = 4096;
+pub(crate) const MAX_COMMAND_TOTAL_BYTES: usize = 256 * 1024;
 pub(crate) const KERNEL_SCOPE: &str = "kernel";
+
+pub(crate) fn validate_command_argv(argv: &[String]) -> bool {
+    if argv.is_empty() || argv.len() > MAX_COMMAND_ARGS || argv[0].is_empty() {
+        return false;
+    }
+    let mut total_bytes = 0usize;
+    for arg in argv {
+        if arg.len() > MAX_COMMAND_ARG_BYTES || arg.contains('\0') {
+            return false;
+        }
+        total_bytes = total_bytes.saturating_add(arg.len());
+        if total_bytes > MAX_COMMAND_TOTAL_BYTES {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -516,16 +538,12 @@ impl RoomExecService {
             created_at + Duration::from_millis(expiry.saturating_sub(created_unix_ms))
         });
         for argv in [command, launch_command] {
-            if argv.is_empty()
-                || argv.len() > MAX_COMMAND_ARGS
-                || argv[0].is_empty()
-                || argv
-                    .iter()
-                    .any(|arg| arg.len() > 4096 || arg.contains('\0'))
-            {
+            if !validate_command_argv(argv) {
                 return Err(error(
                     "exec_invalid",
-                    "command must contain 1-64 arguments, each at most 4096 bytes; write a longer script to the command's stdin (for example `bash -s`) instead",
+                    format!(
+                        "command must contain 1-{MAX_COMMAND_ARGS} arguments, each at most {MAX_COMMAND_ARG_BYTES} bytes and {MAX_COMMAND_TOTAL_BYTES} bytes total; write a longer script to the command's stdin (for example `bash -s`) instead"
+                    ),
                 ));
             }
         }

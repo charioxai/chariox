@@ -1386,3 +1386,84 @@ async fn job_admission_ordinary_commands_have_no_count_limit() {
     );
     assert_eq!(ids.len(), 80);
 }
+
+#[tokio::test]
+async fn exec_accepts_157_arguments_and_preserves_order() {
+    let service = RoomExecService::default();
+    let mut argv = vec!["/bin/echo".to_owned()];
+    argv.extend((1..=156).map(|i| format!("arg-{i:03}")));
+    assert_eq!(argv.len(), 157);
+    let id = service
+        .open_as("room", "owner", Path::new("/"), &argv, None, None)
+        .expect("157-argument exec must be accepted");
+    let (stdout, stderr, outcome) = collect(&service, &id).await;
+    service.close("room", &id).unwrap();
+    assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+    assert!(stderr.is_empty());
+    let words: Vec<&str> = std::str::from_utf8(&stdout)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(words.len(), 156);
+    assert_eq!(words.first().copied(), Some("arg-001"));
+    assert_eq!(words.last().copied(), Some("arg-156"));
+}
+
+#[tokio::test]
+async fn exec_accepts_174_wrapped_arguments() {
+    let service = RoomExecService::default();
+    let mut argv = vec!["/usr/bin/env".to_owned()];
+    argv.extend((0..16).map(|i| format!("R1111_WRAP_{i}=1")));
+    argv.push("/bin/echo".to_owned());
+    argv.extend((1..=156).map(|i| format!("filter_{i:03}")));
+    assert_eq!(argv.len(), 174);
+    let id = service
+        .open_as("room", "owner", Path::new("/"), &argv, None, None)
+        .expect("174-argument wrapped exec must be accepted");
+    let (stdout, _, outcome) = collect(&service, &id).await;
+    service.close("room", &id).unwrap();
+    assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+    let words: Vec<&str> = std::str::from_utf8(&stdout)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(words.len(), 156);
+    assert_eq!(words.first().copied(), Some("filter_001"));
+    assert_eq!(words.last().copied(), Some("filter_156"));
+}
+
+#[tokio::test]
+async fn exec_enforces_transport_total_bytes_and_arg_count_bounds() {
+    let service = RoomExecService::default();
+
+    // 70 args of 4000 bytes each = 280_000 bytes (> 256 KiB total transport bound)
+    // must be rejected even though arg count (71) is well below MAX_COMMAND_ARGS (4096)
+    // and each arg is <= 4096 bytes.
+    let mut too_many_bytes = vec!["/bin/true".to_owned()];
+    too_many_bytes.extend((0..70).map(|_| "x".repeat(4000)));
+    let err = service
+        .open_as("room", "owner", Path::new("/"), &too_many_bytes, None, None)
+        .expect_err("argv exceeding 256 KiB total must be rejected");
+    assert!(
+        matches!(
+            &err,
+            crate::DaemonError::MachineRequest { code, message }
+                if code == "exec_invalid" && message.contains("262144")
+        ),
+        "expected exec_invalid naming 262144-byte limit, got: {err}"
+    );
+
+    // 4097 args must still be rejected with exec_invalid.
+    let mut too_many_args = vec!["/bin/true".to_owned()];
+    too_many_args.extend((0..4096).map(|_| "a".to_owned()));
+    let err = service
+        .open_as("room", "owner", Path::new("/"), &too_many_args, None, None)
+        .expect_err("argv exceeding 4096 args must be rejected");
+    assert!(
+        matches!(
+            &err,
+            crate::DaemonError::MachineRequest { code, .. } if code == "exec_invalid"
+        ),
+        "expected exec_invalid for >4096 args, got: {err}"
+    );
+}

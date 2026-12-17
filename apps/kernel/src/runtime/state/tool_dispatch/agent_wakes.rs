@@ -245,13 +245,16 @@ impl KernelRuntimeState {
                     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())
                         .ok()
                         .filter(|a: &Vec<String>| {
-                            !a.is_empty()
-                                && a.len() <= 64
-                                && !a[0].is_empty()
-                                && a.iter()
-                                    .all(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+                            crate::room_exec::validate_command_argv(a)
+                                && a.iter().all(|s| !s.chars().any(char::is_control))
                         })
-                        .ok_or_else(|| ledger::error("argv of 1-64 arguments required"))?;
+                        .ok_or_else(|| {
+                            ledger::error(format!(
+                                "argv of 1-{} arguments (at most {} bytes total) required",
+                                crate::room_exec::MAX_COMMAND_ARGS,
+                                crate::room_exec::MAX_COMMAND_TOTAL_BYTES,
+                            ))
+                        })?;
                     let pattern = args["match_text"].as_str().map(metadata);
                     if pattern
                         .as_ref()
