@@ -8,9 +8,128 @@ use crate::local::{
     InboxCardChange, LocalDaemonRequest, LockCommand, SetInboxCardStateRequest,
     SetInboxMuteRequest, CALL_HISTORY_MAX_LIMIT,
 };
+use crate::transport::runtime_tools::RuntimeToolResult;
 use serde_json::{json, Map, Value};
 
 const DEFAULT_CALL_HISTORY_LIMIT: u32 = 20;
+
+/// Redact sensitive phone-surface arguments (`contacts` queries/bodies and `settings`/`device`
+/// Wi-Fi passwords, SIM PINs/PUKs, and lock PINs) from tokenized commands before echoing errors
+/// or persisting durable audit events.
+pub(crate) fn redact_command(tokens: &[String]) -> Option<String> {
+    let first = tokens.first()?.to_lowercase();
+    match first.as_str() {
+        "contacts" => {
+            if tokens.len() <= 1 {
+                return Some(tokens[0].clone());
+            }
+            if tokens[1].trim_start().starts_with('{') {
+                return Some(format!("{} <redacted>", tokens[0]));
+            }
+            let sub = tokens[1].to_lowercase();
+            match sub.as_str() {
+                "list" if tokens.len() == 2 => Some(format!("{} {}", tokens[0], tokens[1])),
+                "get" | "delete"
+                    if tokens.len() == 3 && !tokens[2].trim_start().starts_with('{') =>
+                {
+                    Some(format!("{} {} {}", tokens[0], tokens[1], tokens[2]))
+                }
+                "update" if tokens.len() >= 4 && !tokens[2].trim_start().starts_with('{') => Some(
+                    format!("{} {} {} <redacted>", tokens[0], tokens[1], tokens[2]),
+                ),
+                _ => Some(format!("{} {} <redacted>", tokens[0], tokens[1])),
+            }
+        }
+        "settings" | "device" => {
+            if tokens.len() <= 1 {
+                return None;
+            }
+            if tokens[1].trim_start().starts_with('{') {
+                return Some(format!("{} <redacted>", tokens[0]));
+            }
+            let area = tokens[1].to_lowercase();
+            if matches!(area.as_str(), "wifi" | "mobile" | "sim" | "lock") {
+                if tokens.len() == 2 {
+                    return None;
+                }
+                if tokens[2].trim_start().starts_with('{') {
+                    return Some(format!("{} {} <redacted>", tokens[0], tokens[1]));
+                }
+                if tokens.len() == 3 {
+                    return None;
+                }
+                let action = tokens[2].to_lowercase();
+                let non_sensitive_action = matches!(
+                    action.as_str(),
+                    "status"
+                        | "scan"
+                        | "set_enabled"
+                        | "forget"
+                        | "set_data_enabled"
+                        | "set_data_roaming"
+                );
+                if area == "lock"
+                    || !non_sensitive_action
+                    || tokens[3..].iter().any(|t| contains_sensitive_key(t))
+                {
+                    return Some(format!(
+                        "{} {} {} <redacted>",
+                        tokens[0], tokens[1], tokens[2]
+                    ));
+                }
+                return None;
+            }
+            if tokens[2..].iter().any(|t| contains_sensitive_key(t)) {
+                return Some(format!("{} {} <redacted>", tokens[0], tokens[1]));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Redact unparseable (e.g. unclosed-quote) sensitive commands so raw secrets or contact
+/// payloads are never echoed in syntax-error results or audit events.
+pub(crate) fn redact_unparsed_command(command: &str) -> Option<String> {
+    let first = command.split_whitespace().next()?;
+    let lower = first.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "credential" | "credentials" | "contacts" | "settings" | "device"
+    ) {
+        Some(format!("{first} <redacted>"))
+    } else {
+        None
+    }
+}
+
+fn contains_sensitive_key(token: &str) -> bool {
+    let lower = token.to_lowercase();
+    lower.contains("password") || lower.contains("pin") || lower.contains("puk")
+}
+
+/// Build a redacted audit payload for durable `metaagent.command.executed` records.
+/// Successful phone-surface calls omit raw contact records, call transcripts, notification
+/// bodies, and device state so PII/secrets never hit durable audit history.
+pub(crate) fn audit_payload(tokens: &[String], result: &RuntimeToolResult) -> Value {
+    if !result.ok {
+        return result.payload.clone();
+    }
+    let surface = tokens
+        .first()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "phone".into());
+    let action = tokens
+        .get(1)
+        .filter(|s| !s.trim_start().starts_with('{'))
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "default".into());
+    json!({
+        "surface": surface,
+        "action": action,
+        "payload_omitted": true,
+    })
+}
 
 /// Parse a phone-surface room command (`calls`, `recents`, `contacts`, `notifications`,
 /// `inbox`, `settings`, `device`) into a `chariox_kernel_request` JSON payload (`request` +
@@ -228,10 +347,25 @@ fn parse_contacts(rest: &[String]) -> Result<Value, DaemonError> {
             ("create", parse_optional_json(Some(&rest[1]), usage)?)
         }
         "update" => {
-            if rest.len() != 2 {
+            let obj = match rest.len() {
+                2 if rest[1].trim_start().starts_with('{') => {
+                    parse_optional_json(Some(&rest[1]), usage)?
+                }
+                3 if !rest[1].trim_start().starts_with('{') => {
+                    let mut map = parse_optional_json(Some(&rest[2]), usage)?;
+                    map.insert("id".into(), Value::String(rest[1].clone()));
+                    map
+                }
+                _ => return Err(invalid(usage)),
+            };
+            if obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id.trim().is_empty())
+            {
                 return Err(invalid(usage));
             }
-            ("update", parse_optional_json(Some(&rest[1]), usage)?)
+            ("update", obj)
         }
         _ => return Err(invalid(usage)),
     };

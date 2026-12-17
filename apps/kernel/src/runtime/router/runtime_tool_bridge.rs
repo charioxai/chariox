@@ -523,6 +523,35 @@ impl CommandRouter {
             .await
     }
 
+    pub(super) async fn dispatch_forwarded_kernel_request(
+        &self,
+        context: &crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
+        arguments: serde_json::Value,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        // Row 405: a leased agent acts as the owner like a local one, but only from a worker
+        // kernel of the same authenticated owner. Another account's worker could forge the
+        // call, so there it still needs the live /sudo window bound to this exact prompt.
+        if !self.runtime_state.forwarded_peer_is_owners_kernel() {
+            if arguments.get("kernel").is_some_and(|kernel| match kernel {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(name) => !name.trim().is_empty(),
+                _ => true,
+            }) {
+                return Err(crate::runtime::kernel_access::error(
+                    "an agent on another account's worker reaches only its home kernel",
+                ));
+            }
+            let turn = self.runtime_state.sudo_for_leased_context(context)?;
+            let request = parse_kernel_request(&arguments)?;
+            return self.dispatch_sudo_request(turn, request).await;
+        }
+        let run = crate::provider::projected_leased_provider_run_id(
+            &context.leased_agent_id,
+            &context.worker_provider_run_id,
+        );
+        self.dispatch_owner_kernel_request(&run, arguments).await
+    }
+
     pub(crate) async fn dispatch_forwarded_meta_runtime_tool_call(
         &self,
         context: crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
@@ -532,28 +561,9 @@ impl CommandRouter {
         self.runtime_state
             .authorize_forwarded_workspace_context(&context)?;
         if tool_name == "chariox_kernel_request" {
-            // Row 405: a leased agent acts as the owner like a local one, but only from a worker
-            // kernel of the same authenticated owner. Another account's worker could forge the
-            // call, so there it still needs the live /sudo window bound to this exact prompt.
-            if !self.runtime_state.forwarded_peer_is_owners_kernel() {
-                if arguments
-                    .get("kernel")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|kernel| !kernel.trim().is_empty())
-                {
-                    return Err(crate::runtime::kernel_access::error(
-                        "an agent on another account's worker reaches only its home kernel",
-                    ));
-                }
-                let turn = self.runtime_state.sudo_for_leased_context(&context)?;
-                let request = parse_kernel_request(&arguments)?;
-                return self.dispatch_sudo_request(turn, request).await;
-            }
-            let run = crate::provider::projected_leased_provider_run_id(
-                &context.leased_agent_id,
-                &context.worker_provider_run_id,
-            );
-            return self.dispatch_owner_kernel_request(&run, arguments).await;
+            return self
+                .dispatch_forwarded_kernel_request(&context, arguments)
+                .await;
         }
         if crate::transport::runtime_tools::canonical_meta_tool_name(&tool_name)
             == Some(crate::transport::runtime_tools::META_RUN_COMMAND_TOOL)
