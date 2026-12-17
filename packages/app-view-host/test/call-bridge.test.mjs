@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import {
   BEFORE_CLOSE,
   BEFORE_CLOSE_CANCEL,
+  BEFORE_CLOSE_CANCELLED,
   BEFORE_CLOSE_DONE,
   EXTERNAL_FILES,
   MAX_CALL_ENTITY_ID_CHARS,
@@ -18,6 +19,7 @@ import {
   MAX_PENDING_CALLS,
   UNSAVED_STATE,
   readAnswer,
+  readBeforeCloseCancelled,
   readBeforeCloseDone,
   readCall,
   readHostEvent,
@@ -332,11 +334,13 @@ test('readHostEvent and sendExternalFiles validate bounded external-files envelo
 });
 
 test('before-close-done and unsaved-state frames are validated and relayed cleanly', async () => {
-  assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE }), { type: BEFORE_CLOSE });
+  assert.equal(readHostEvent({ type: BEFORE_CLOSE }), null);
   assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE, id: 4 }), { type: BEFORE_CLOSE, id: 4 });
   assert.equal(readHostEvent({ type: BEFORE_CLOSE, id: -1 }), null);
   assert.deepEqual(readHostEvent({ type: BEFORE_CLOSE_CANCEL, id: 4 }), { type: BEFORE_CLOSE_CANCEL, id: 4 });
   assert.equal(readHostEvent({ type: BEFORE_CLOSE_CANCEL }), null);
+  assert.deepEqual(readBeforeCloseCancelled({ type: BEFORE_CLOSE_CANCELLED, id: 4 }), { type: BEFORE_CLOSE_CANCELLED, id: 4 });
+  assert.equal(readBeforeCloseCancelled({ type: BEFORE_CLOSE_CANCELLED }), null);
 
   assert.deepEqual(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: true, id: 4 }), {
     type: BEFORE_CLOSE_DONE,
@@ -344,8 +348,8 @@ test('before-close-done and unsaved-state frames are validated and relayed clean
     id: 4,
   });
   assert.deepEqual(
-    readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'You have unsaved changes' }),
-    { type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'You have unsaved changes' },
+    readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'You have unsaved changes', draft: '{"content":"private"}' }),
+    { type: BEFORE_CLOSE_DONE, ok: false, id: 4, reason: 'You have unsaved changes', draft: '{"content":"private"}' },
   );
   assert.equal(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE }), null);
   assert.equal(readBeforeCloseDone({ type: BEFORE_CLOSE_DONE, ok: false, reason: 'x'.repeat(513) }), null);
@@ -362,12 +366,14 @@ test('before-close-done and unsaved-state frames are validated and relayed clean
   client.port2.onmessage = event => clientSeen.push(event.data);
 
   app.port2.postMessage({ type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'You have unsaved changes' });
+  app.port2.postMessage({ type: BEFORE_CLOSE_CANCELLED, id: 2 });
   app.port2.postMessage({ type: UNSAVED_STATE, dirty: true });
   app.port2.postMessage({ type: UNSAVED_STATE, dirty: 'bad' });
-  while (clientSeen.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  while (clientSeen.length < 3) await new Promise(resolve => setTimeout(resolve, 5));
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(clientSeen, [
     { type: BEFORE_CLOSE_DONE, ok: false, id: 2, reason: 'You have unsaved changes' },
+    { type: BEFORE_CLOSE_CANCELLED, id: 2 },
     { type: UNSAVED_STATE, dirty: true },
   ]);
 

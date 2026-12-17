@@ -1,6 +1,7 @@
 import {
   BEFORE_CLOSE,
   BEFORE_CLOSE_CANCEL,
+  BEFORE_CLOSE_CANCELLED,
   BEFORE_CLOSE_DONE,
   BEFORE_UPDATE,
   DEFAULT_PREPARE_DEADLINE_MS,
@@ -11,6 +12,7 @@ import {
   NAVIGATE,
   UNSAVED_STATE,
   normalizeExternalFilesPayload,
+  readBeforeCloseCancelled,
   readBeforeCloseDone,
   readUnsavedState,
   sendHostEvent,
@@ -28,10 +30,16 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   if (url.origin !== view.location.origin || url.search || url.hash) throw new Error('App host must be a same-origin static document');
   const host = container.ownerDocument.createElement('iframe'); host.title = 'App host'; host.src = url.href;
   host.style.cssText = 'display:block;width:100%;height:100%;border:0';
-  const channel = new MessageChannel();
+  let channel = new MessageChannel();
   let finish, stopServing = () => {};
-  let mounted = false, closed = false, activeClose = null, nextCloseId = 0;
+  let mounted = false, closed = false, activeClose = null, nextCloseId = 0, nextReconnectId = 0;
   let hasUnsavedChanges = false;
+  let pendingRecoveryDraft = null;
+  let hostReattachPromise = null;
+  let resolveHostReattach = null;
+  let portReattachResolve = null;
+  const closeDoneListeners = new Set();
+  const cancelAckListeners = new Map();
   const pendingEvents = [];
   let sendChain = Promise.resolve();
 
@@ -46,18 +54,37 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const removeUnloadListeners = () => {
     view.removeEventListener('beforeunload', onBeforeUnload);
     hasUnsavedChanges = false;
+    pendingRecoveryDraft = null;
   };
 
   const rejectPending = reason => {
     for (const item of pendingEvents.splice(0)) item.reject(reason);
   };
-  const enqueueSend = event => {
+  const snapshotHostEvent = event => {
+    if (event === null || typeof event !== 'object' || Array.isArray(event)) {
+      throw Object.assign(new Error('Host event must be a plain object'), { code: 'INVALID_HOST_EVENT' });
+    }
+    let copy;
+    try {
+      copy = typeof structuredClone === 'function' ? structuredClone(event) : JSON.parse(JSON.stringify(event));
+    } catch {
+      throw Object.assign(new Error('Host event could not be cloned'), { code: 'INVALID_HOST_EVENT' });
+    }
+    if (copy?.type === BEFORE_CLOSE || copy?.type === BEFORE_CLOSE_CANCEL) {
+      throw Object.assign(new Error('Close lifecycle events are managed by close()'), { code: 'INVALID_HOST_EVENT' });
+    }
+    return copy;
+  };
+  const enqueueSend = snapshot => {
     const run = async () => {
       if (closed) throw Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' });
-      if (event?.type === HANDOFF_ABORT && typeof event.handoff_id === 'string') {
-        stopServing.abortHandoff?.(event.handoff_id);
+      if (snapshot?.type === BEFORE_CLOSE || snapshot?.type === BEFORE_CLOSE_CANCEL) {
+        throw Object.assign(new Error('Close lifecycle events are managed by close()'), { code: 'INVALID_HOST_EVENT' });
       }
-      await sendHostEvent(channel.port1, event);
+      if (snapshot?.type === HANDOFF_ABORT && typeof snapshot.handoff_id === 'string') {
+        stopServing.abortHandoff?.(snapshot.handoff_id);
+      }
+      await sendHostEvent(channel.port1, snapshot);
     };
     const next = sendChain.then(run, run);
     sendChain = next.catch(() => { /* keep send chain alive for subsequent callers */ });
@@ -65,15 +92,174 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   };
   const send = event => {
     if (closed) return Promise.reject(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
-    if (event?.type === BEFORE_CLOSE || event?.type === BEFORE_CLOSE_CANCEL) {
-      return Promise.reject(Object.assign(new Error('Close lifecycle events are managed by close()'), { code: 'INVALID_HOST_EVENT' }));
+    let snapshot;
+    try {
+      snapshot = snapshotHostEvent(event);
+    } catch (error) {
+      return Promise.reject(error);
     }
     if (!mounted) {
       return new Promise((resolve, reject) => {
-        pendingEvents.push({ event, resolve, reject });
+        pendingEvents.push({ event: snapshot, resolve, reject });
       });
     }
-    return enqueueSend(event);
+    return enqueueSend(snapshot);
+  };
+
+  const onPortMessage = event => {
+    const data = event.data;
+    if (data?.type === 'chariox.app-host.mounted') {
+      if (!mounted) {
+        finish();
+      } else {
+        const deliverRecovery = async () => {
+          if (closed) return;
+          if (pendingRecoveryDraft !== null) {
+            try {
+              await sendHostEvent(channel.port1, {
+                type: HANDOFF_RESTORE,
+                handoff_id: `host-reconnect-${++nextReconnectId}`,
+                entity_id: 'recovery',
+                base_revision: '0',
+                draft: pendingRecoveryDraft,
+                terminal_outcome: 'host_reloaded',
+              });
+            } catch {}
+          }
+          if (!closed && activeClose) {
+            try {
+              channel.port1.postMessage({ type: BEFORE_CLOSE, id: activeClose.closeId });
+            } catch {}
+          }
+        };
+        void deliverRecovery().finally(() => {
+          const done = resolveHostReattach;
+          resolveHostReattach = null;
+          hostReattachPromise = null;
+          done?.(true);
+        });
+      }
+      return;
+    }
+    if (data?.type === 'chariox.app-host.failed') {
+      if (!mounted) {
+        finish(new Error(data.reason));
+      } else {
+        const done = resolveHostReattach;
+        resolveHostReattach = null;
+        hostReattachPromise = null;
+        done?.(false);
+      }
+      return;
+    }
+    if (data?.type === 'chariox.app-host.reattached') {
+      const done = portReattachResolve;
+      portReattachResolve = null;
+      done?.(true);
+      return;
+    }
+    if (data?.type === UNSAVED_STATE) {
+      const state = readUnsavedState(data);
+      if (state) {
+        hasUnsavedChanges = state.dirty;
+        if (!state.dirty) pendingRecoveryDraft = null;
+      }
+      return;
+    }
+    if (data?.type === BEFORE_CLOSE_DONE) {
+      const done = readBeforeCloseDone(data);
+      if (done) {
+        if (done.dirty === true) hasUnsavedChanges = true;
+        if (typeof done.draft === 'string') pendingRecoveryDraft = done.draft;
+        for (const listener of [...closeDoneListeners]) listener(done);
+      }
+      return;
+    }
+    if (data?.type === BEFORE_CLOSE_CANCELLED) {
+      const cancelled = readBeforeCloseCancelled(data);
+      if (cancelled) {
+        const resolveAck = cancelAckListeners.get(cancelled.id);
+        if (resolveAck) {
+          cancelAckListeners.delete(cancelled.id);
+          resolveAck(true);
+        }
+      }
+    }
+  };
+
+  const bindChannel = nextChannel => {
+    stopServing();
+    try { channel.port1.removeEventListener('message', onPortMessage); } catch {}
+    try { channel.port1.close(); } catch {}
+    channel = nextChannel;
+    stopServing = serveCalls(channel.port1, call);
+    channel.port1.addEventListener('message', onPortMessage);
+  };
+
+  const reattachPort = (waitMs = 400) => {
+    if (closed || !mounted || !host.contentWindow) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let done = false;
+      const settle = ok => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        if (portReattachResolve === settle) portReattachResolve = null;
+        resolve(ok);
+      };
+      const t = setTimeout(() => settle(false), waitMs);
+      portReattachResolve = settle;
+      const nextChannel = new MessageChannel();
+      bindChannel(nextChannel);
+      try {
+        host.contentWindow.postMessage({ type: 'chariox.app-host.reattach-port' }, url.origin, [channel.port2]);
+      } catch {
+        settle(false);
+      }
+    });
+  };
+
+  const sendCancelAndWaitAck = (closeId, waitMs = 400) => {
+    if (closed) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let done = false;
+      const settle = ok => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        if (cancelAckListeners.get(closeId) === settle) cancelAckListeners.delete(closeId);
+        resolve(ok);
+      };
+      const t = setTimeout(() => settle(false), waitMs);
+      cancelAckListeners.set(closeId, settle);
+      try {
+        channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId });
+      } catch {
+        settle(false);
+      }
+    });
+  };
+
+  const onHostWindowMessage = event => {
+    if (closed || event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
+    if (!mounted) {
+      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}) }, url.origin, [channel.port2]);
+      return;
+    }
+    // Host iframe reloaded while mounted: re-attach a fresh channel and restore any in-memory dirty recovery snapshot.
+    const prevResolve = resolveHostReattach;
+    hostReattachPromise = new Promise(resolve => { resolveHostReattach = resolve; });
+    prevResolve?.(false);
+    const nextChannel = new MessageChannel();
+    bindChannel(nextChannel);
+    try {
+      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}) }, url.origin, [channel.port2]);
+    } catch {
+      const done = resolveHostReattach;
+      resolveHostReattach = null;
+      hostReattachPromise = null;
+      done?.(false);
+    }
   };
 
   const ready = new Promise((resolve, reject) => {
@@ -81,12 +267,17 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     const timer = setTimeout(() => finish(new Error('App host did not mount')), timeoutMs);
     finish = error => {
       if (settled) return; settled = true;
-      clearTimeout(timer); view.removeEventListener('message', attached);
+      clearTimeout(timer);
       if (error) {
         closed = true;
+        view.removeEventListener('message', onHostWindowMessage);
         removeUnloadListeners();
         rejectPending(error);
-        stopServing(); channel.port1.close(); channel.port2.close(); host.remove();
+        stopServing();
+        try { channel.port1.removeEventListener('message', onPortMessage); } catch {}
+        try { channel.port1.close(); } catch {}
+        try { channel.port2.close(); } catch {}
+        host.remove();
         reject(error);
       } else {
         mounted = true;
@@ -94,31 +285,31 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
         resolve();
       }
     };
-    const attached = event => {
-      if (event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
-      view.removeEventListener('message', attached);
-      host.contentWindow.postMessage({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}) }, url.origin, [channel.port2]);
-    };
-    view.addEventListener('message', attached);
+    view.addEventListener('message', onHostWindowMessage);
     stopServing = serveCalls(channel.port1, call);
-    channel.port1.addEventListener('message', event => {
-      if (event.data?.type === 'chariox.app-host.mounted') finish();
-      else if (event.data?.type === 'chariox.app-host.failed') finish(new Error(event.data.reason));
-      else if (event.data?.type === UNSAVED_STATE) {
-        const state = readUnsavedState(event.data);
-        if (state) hasUnsavedChanges = state.dirty;
-      }
-    });
+    channel.port1.addEventListener('message', onPortMessage);
     container.append(host);
   });
 
   const teardown = () => {
     closed = true;
+    view.removeEventListener('message', onHostWindowMessage);
     removeUnloadListeners();
+    closeDoneListeners.clear();
+    for (const resolveAck of [...cancelAckListeners.values()]) resolveAck(false);
+    cancelAckListeners.clear();
+    const reattachDone = resolveHostReattach;
+    resolveHostReattach = null;
+    hostReattachPromise = null;
+    reattachDone?.(false);
+    const portDone = portReattachResolve;
+    portReattachResolve = null;
+    portDone?.(false);
     rejectPending(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
     finish(new Error('App view closed'));
     stopServing();
-    channel.port1.close();
+    try { channel.port1.removeEventListener('message', onPortMessage); } catch {}
+    try { channel.port1.close(); } catch {}
     host.remove();
   };
 
@@ -178,10 +369,11 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
         ? closeConfirmLeave
         : (typeof confirmLeave === 'function' ? confirmLeave : null);
       const closeId = nextCloseId++;
-      const entry = { promise: null, forceTeardown: () => teardown() };
+      const entry = { closeId, promise: null, forceTeardown: () => teardown() };
       let startClose = null;
       const promise = new Promise((resolve, reject) => {
         let settled = false;
+        let aborting = false;
         let timer = null;
         let notifiedGuest = false;
         const cleanup = () => {
@@ -189,7 +381,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
             clearTimeout(timer);
             timer = null;
           }
-          channel.port1.removeEventListener('message', onDone);
+          closeDoneListeners.delete(onDone);
           if (activeClose === entry) activeClose = null;
         };
         const complete = () => {
@@ -199,21 +391,49 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
           teardown();
           resolve();
         };
-        const abort = (code, message) => {
+        const abort = async (code, message) => {
+          if (settled || aborting) return;
+          aborting = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          closeDoneListeners.delete(onDone);
+          let finalCode = code;
+          let finalMessage = message;
+          if (notifiedGuest) {
+            if (hostReattachPromise) {
+              await Promise.race([hostReattachPromise, new Promise(r => setTimeout(r, 1500))]);
+              if (settled) return;
+            }
+            let acked = await sendCancelAndWaitAck(closeId, 400);
+            if (settled) return;
+            if (!acked) {
+              const reattached = await reattachPort(400);
+              if (settled) return;
+              if (reattached) {
+                acked = await sendCancelAndWaitAck(closeId, 400);
+                if (settled) return;
+              }
+            }
+            if (!acked) {
+              try {
+                host.contentWindow?.postMessage({ type: 'chariox.app-host.disconnect-guest', id: closeId }, url.origin);
+              } catch {}
+              finalCode = 'VIEW_DISCONNECTED';
+              finalMessage = 'Connection to the view was lost; copy your unsaved text before closing';
+            }
+          }
           if (settled) return;
           settled = true;
           cleanup();
-          if (notifiedGuest) {
-            // Signal Stay/abort to the guest so it can resume paused autosave or polling.
-            try { channel.port1.postMessage({ type: BEFORE_CLOSE_CANCEL, id: closeId }); } catch {}
-          }
           // Keep the view visible, its dirty state intact, and its call port open so the person can stay, save, or copy.
-          reject(Object.assign(new Error(message), { code }));
+          reject(Object.assign(new Error(finalMessage), { code: finalCode }));
         };
         const requestLeaveDecision = async ({ reason, dirty, timedOut, defaultCode }) => {
           if (settled) return;
           if (!decider) {
-            abort(defaultCode, reason);
+            void abort(defaultCode, reason);
             return;
           }
           let leave = false;
@@ -227,20 +447,17 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
             // Confirmed Leave tears down immediately (force close) with zero writes and without repeating any stalled callback.
             complete();
           } else {
-            abort(defaultCode, reason);
+            void abort(defaultCode, reason);
           }
         };
         entry.forceTeardown = complete;
-        const onDone = event => {
-          if (event.data?.type !== BEFORE_CLOSE_DONE) return;
-          const done = readBeforeCloseDone(event.data);
+        const onDone = done => {
           if (!done || (done.id !== undefined && done.id !== closeId)) return;
           if (timer !== null) {
             clearTimeout(timer);
             timer = null;
           }
-          channel.port1.removeEventListener('message', onDone);
-          if (done.dirty === true) hasUnsavedChanges = true;
+          closeDoneListeners.delete(onDone);
           if (done.ok && !hasUnsavedChanges && !done.dirty) {
             complete();
           } else {
@@ -257,10 +474,11 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
         startClose = () => {
           // Always send BEFORE_CLOSE first—even for a known dirty view—so the guest pauses
           // any queued autosave BEFORE confirmLeave opens. Keep the guest paused across the
-          // decision; abort() sends BEFORE_CLOSE_CANCEL on Stay, and complete() tears down on Leave.
+          // decision; abort() sends BEFORE_CLOSE_CANCEL on Stay (detecting & recovering lost ports),
+          // and complete() tears down on Leave.
           timer = setTimeout(() => {
             timer = null;
-            channel.port1.removeEventListener('message', onDone);
+            closeDoneListeners.delete(onDone);
             void requestLeaveDecision({
               reason: hasUnsavedChanges ? 'You have unsaved changes' : 'Closing did not finish in time',
               dirty: hasUnsavedChanges,
@@ -268,13 +486,13 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
               defaultCode: hasUnsavedChanges ? 'CLOSE_ABORTED' : 'CLOSE_TIMEOUT',
             });
           }, Math.max(0, Number(closeTimeoutMs) || 0));
-          channel.port1.addEventListener('message', onDone);
+          closeDoneListeners.add(onDone);
           notifiedGuest = true;
           try {
             channel.port1.postMessage({ type: BEFORE_CLOSE, id: closeId });
           } catch {
             notifiedGuest = false;
-            abort('CLOSE_ABORTED', 'The view could not be reached before closing');
+            void abort('CLOSE_ABORTED', 'The view could not be reached before closing');
           }
         };
       });

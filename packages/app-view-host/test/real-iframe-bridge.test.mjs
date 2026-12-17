@@ -1178,7 +1178,12 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
           paused = false;
           schedule();
         }, { once: true });
-        return { ok: false, reason: 'You have unsaved changes' };
+        return { ok: false, reason: 'You have unsaved changes', draft: JSON.stringify({ content: 'private' }) };
+      });
+      window.chariox.view.onHandoff(restore => {
+        if (restore.terminalOutcome === 'host_reloaded' && restore.draft) {
+          void window.chariox.call('recovered_after_host_reload', { draft: restore.draft });
+        }
       });
       await window.chariox.call('guest_ready', { kind: 'autosave-pause' });
     `,
@@ -1209,7 +1214,7 @@ test('real Chrome mountAppView.close requires leave decision for dirty views, su
   const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
 
   const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Leave Decision Harness</title></head><body>
-<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div>
+<div id="m1"></div><div id="m2"></div><div id="m3"></div><div id="m4"></div><div id="m5"></div><div id="m6"></div><div id="m7"></div><div id="m8a"></div><div id="m8b"></div><div id="m9a"></div><div id="m9b"></div><div id="m10"></div><div id="m11"></div><div id="m12"></div><div id="m13"></div>
 <script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packs = {
@@ -1483,6 +1488,90 @@ async function run() {
   const v10ResumedAfterStay = backendCalls.some(c => c.tag === 'v10' && c.method === 'update_document');
   await v10.close({ force: true });
 
+  // Case 11: Mutating an event object AFTER mounted.send() (both pre-ready and post-ready) into
+  // before-close-cancel MUST NOT cancel a live decision or publish before Leave!
+  const preReadyEvent = { type: 'chariox.app-view.navigate', route: 'pre', params: {} };
+  const v11 = mountAppView(document.getElementById('m11'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v11'),
+    confirmLeave: async () => {
+      const postReadyEvent = { type: 'chariox.app-view.navigate', route: 'docs', params: {} };
+      const sent = v11.send(postReadyEvent);
+      delete postReadyEvent.route;
+      delete postReadyEvent.params;
+      postReadyEvent.type = 'chariox.app-view.before-close-cancel';
+      postReadyEvent.id = 0;
+      await sent;
+      await new Promise(r => setTimeout(r, 320));
+      return true; // Leave
+    },
+  });
+  const preSent = v11.send(preReadyEvent);
+  delete preReadyEvent.route;
+  delete preReadyEvent.params;
+  preReadyEvent.type = 'chariox.app-view.before-close-cancel';
+  preReadyEvent.id = 0;
+  await v11.ready;
+  await preSent;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v11' && c.method === 'guest_ready'), 'v11 ready');
+  await waitFor(() => v11.hasUnsavedChanges() === true, 'v11 dirty arrived');
+  await v11.close();
+  const v11UpdatesBeforeLeave = backendCalls.filter(c => c.tag === 'v11' && c.method === 'update_document').length;
+
+  // Case 12: Closing the client MessagePort during a dirty close decision -> Stay detects missing
+  // cancel ACK, reattaches a fresh port to the live host iframe, delivers cancel, and guest resumes!
+  const OrigMessageChannel = window.MessageChannel;
+  const v12Channels = [];
+  window.MessageChannel = function InstrumentedMessageChannel() {
+    const ch = new OrigMessageChannel();
+    v12Channels.push(ch);
+    return ch;
+  };
+  let v12ClosedPort = false;
+  const v12 = mountAppView(document.getElementById('m12'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v12'),
+    confirmLeave: async () => {
+      // Close the original client-side port during the decision!
+      v12Channels[0].port1.close();
+      v12ClosedPort = true;
+      return false; // Stay
+    },
+  });
+  await v12.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v12' && c.method === 'guest_ready'), 'v12 ready');
+  await waitFor(() => v12.hasUnsavedChanges() === true, 'v12 dirty arrived');
+  const v12StayErr = await v12.close().then(() => null, e => e.code);
+  window.MessageChannel = OrigMessageChannel;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v12' && c.method === 'update_document'), 'v12 resumed after port reattach');
+  const v12ResumedAfterPortLoss = backendCalls.some(c => c.tag === 'v12' && c.method === 'update_document');
+  await v12.close({ force: true });
+
+  // Case 13: Reloading the static host iframe during a dirty close decision -> client reattaches
+  // guest frame and delivers the in-memory recovery snapshot via onHandoff, keeping guest alive on Stay!
+  const v13 = mountAppView(document.getElementById('m13'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: packs.autosavePause.bundle,
+    trust: packs.autosavePause.trust,
+    call: makeCall('v13'),
+    confirmLeave: async () => {
+      document.querySelector('#m13 iframe').contentWindow.location.reload();
+      await waitFor(() => backendCalls.some(c => c.tag === 'v13' && c.method === 'recovered_after_host_reload'), 'v13 recovered draft after host reload');
+      return false; // Stay
+    },
+  });
+  await v13.ready;
+  await waitFor(() => backendCalls.some(c => c.tag === 'v13' && c.method === 'guest_ready'), 'v13 ready');
+  await waitFor(() => v13.hasUnsavedChanges() === true, 'v13 dirty arrived');
+  const v13StayErr = await v13.close().then(() => null, e => e.code);
+  const v13RecoveredDraft = backendCalls.some(c => c.tag === 'v13' && c.method === 'recovered_after_host_reload');
+  const v13GuestAliveAfterReload = document.querySelectorAll('#m13 iframe').length === 1;
+  await v13.close({ force: true });
+
   await fetch('/report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1537,6 +1626,13 @@ async function run() {
       v10CancelRejectedCount,
       v10StayErr,
       v10ResumedAfterStay,
+      v11UpdatesBeforeLeave,
+      v12ClosedPort,
+      v12StayErr,
+      v12ResumedAfterPortLoss,
+      v13StayErr,
+      v13RecoveredDraft,
+      v13GuestAliveAfterReload,
     }),
   });
 }
@@ -1696,4 +1792,14 @@ run().catch(async error => {
   assert.equal(report.v10CancelRejectedCount, 16);
   assert.equal(report.v10StayErr, 'CLOSE_ABORTED');
   assert.equal(report.v10ResumedAfterStay, true);
+  // 11. Mutating an event object after send() (pre-ready & post-ready) cannot cancel a live close decision
+  assert.equal(report.v11UpdatesBeforeLeave, 0);
+  // 12. Closed MessagePort during close decision reattaches on Stay so guest recovers instead of stranding
+  assert.equal(report.v12ClosedPort, true);
+  assert.equal(report.v12StayErr, 'CLOSE_ABORTED');
+  assert.equal(report.v12ResumedAfterPortLoss, true);
+  // 13. Host iframe reload during dirty close decision reattaches guest & delivers in-memory recovery snapshot
+  assert.equal(report.v13StayErr, 'CLOSE_ABORTED');
+  assert.equal(report.v13RecoveredDraft, true);
+  assert.equal(report.v13GuestAliveAfterReload, true);
 });

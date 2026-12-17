@@ -361,7 +361,7 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   while (!observedSignal.aborted) await new Promise(resolve => setTimeout(resolve, 5));
   releaseSlow();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.deepEqual(f2, []);
+  assert.deepEqual(f2, [{ type: 'chariox.app-view.before-close-cancelled', id: 9 }]);
   ch2.port1.close(); ch2.port2.close();
 
   chariox.view.setUnsavedChanges(true);
@@ -407,12 +407,40 @@ test('chariox.view.beforeClose rejects excess overlapping requests without evict
     reason: 'Too many concurrent close requests',
   });
 
-  // Cancelling all 16 accepted IDs (including ID 1) fires every abort listener 1..16!
+  // Unnumbered close requests are rejected BEFORE invoking guest handlers.
+  const unnumberedFramesBefore = frames.length;
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close' });
+  while (frames.length < unnumberedFramesBefore + 1) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(handlerCalls, 16);
+  assert.deepEqual(frames[unnumberedFramesBefore], {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: false,
+    reason: 'Close request requires a numeric id',
+  });
+
+  // Cancelling all 16 accepted IDs (including ID 1) fires every abort listener 1..16 and emits cancel ACKs!
   for (let id = 1; id <= 16; id += 1) {
     channel.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id });
   }
   while (aborted.length < 16) await new Promise(resolve => setTimeout(resolve, 5));
   assert.deepEqual(aborted, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  while (frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length < 16) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+
+  // host-disconnected from parent aborts active controllers with VIEW_DISCONNECTED reason.
+  let disconnectedReason = null;
+  chariox.view.beforeClose(({ signal }) => {
+    signal.addEventListener('abort', () => { disconnectedReason = signal.reason; }, { once: true });
+    return { ok: false, reason: 'dirty' };
+  });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 99 });
+  while (!frames.some(f => f.type === 'chariox.app-view.before-close-done' && f.id === 99)) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  deliver(parent, { type: 'chariox.app-view.host-disconnected', id: 99 }, []);
+  assert.equal(disconnectedReason?.code, 'VIEW_DISCONNECTED');
 
   channel.port1.close(); channel.port2.close();
 });
