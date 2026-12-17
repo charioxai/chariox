@@ -27,7 +27,7 @@ async function bundleInputs(root, target) {
   for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
   if (target === 'linux-x64') {
-    for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'])
+    for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'])
       await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
@@ -78,14 +78,22 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libva.so.2'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libva-drm.so.2'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libdrm.so.2'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/COPYING.LGPLv2.1'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/COPYING.VAAPI-MIT'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
   assert.ok(!manifest.files.some(file => /^(runtime|libexec)\//.test(file.path)));
   const mode = path => manifest.files.find(file => file.path === path).mode;
   assert.equal(mode('bin/chariox-app-wasm-worker'), '0555');
   assert.equal(mode('lib/chariox/display-codecs/libavcodec.so.61'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/libavutil.so.59'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libva.so.2'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libva-drm.so.2'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libdrm.so.2'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/COPYING.LGPLv2.1'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), '0644');
   assert.equal(mode('bin/chariox-app-node-worker'), '0555');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE',
@@ -143,9 +151,15 @@ test('assembly refuses inputs that are not the release it names', async (context
   await rm(executable('lib/chariox/display-codecs/libavcodec.so.61'));
   await refused({}, /lib\/chariox\/display-codecs\/libavcodec\.so\.61 is missing/);
   await put(executable('lib/chariox/display-codecs/libavcodec.so.61'), 'CODEC-libavcodec.so.61\n', 0o644);
+  await rm(executable('lib/chariox/display-codecs/libva.so.2'));
+  await refused({}, /lib\/chariox\/display-codecs\/libva\.so\.2 is missing/);
+  await put(executable('lib/chariox/display-codecs/libva.so.2'), 'CODEC-libva.so.2\n', 0o644);
   await rm(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'));
   await refused({}, /lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1 is missing/);
   await put(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'), 'CODEC-COPYING.LGPLv2.1\n', 0o644);
+  await rm(executable('lib/chariox/display-codecs/COPYING.VAAPI-MIT'));
+  await refused({}, /lib\/chariox\/display-codecs\/COPYING\.VAAPI-MIT is missing/);
+  await put(executable('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), 'CODEC-COPYING.VAAPI-MIT\n', 0o644);
   await rm(executable('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
   await refused({}, /lib\/chariox\/display-codecs\/FFMPEG-NOTICE\.txt is missing/);
   await put(executable('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), 'CODEC-FFMPEG-NOTICE.txt\n', 0o644);

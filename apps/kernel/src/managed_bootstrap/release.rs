@@ -341,7 +341,11 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
     let codec_names = [
         "libavcodec.so.61",
         "libavutil.so.59",
+        "libva.so.2",
+        "libva-drm.so.2",
+        "libdrm.so.2",
         "COPYING.LGPLv2.1",
+        "COPYING.VAAPI-MIT",
         "FFMPEG-NOTICE.txt",
     ];
     let codec_count = manifest
