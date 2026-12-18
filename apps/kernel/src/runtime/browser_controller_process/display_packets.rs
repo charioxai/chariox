@@ -326,7 +326,10 @@ impl Drop for DisplayPackets {
                     self.reclaim_rasters(&name);
                     if matches!(
                         name.as_str(),
-                        "display-timing.jsonl" | "display-hardware.jsonl"
+                        "display-timing.jsonl"
+                            | "display-timing.jsonl.1"
+                            | "display-hardware.jsonl"
+                            | "display-hardware.jsonl.1"
                     ) {
                         Self::reclaim_private_files(&self.directory, &[&name], 64 * 1024 * 1024);
                     }
@@ -359,7 +362,12 @@ mod tests {
     fn mp11_native_packets_reclaim_only_private_timing_files() {
         let spool = DisplayPackets::create().unwrap();
         let root = spool.root.clone();
-        for name in ["display-timing.jsonl", "display-hardware.jsonl"] {
+        for name in [
+            "display-timing.jsonl",
+            "display-timing.jsonl.1",
+            "display-hardware.jsonl",
+            "display-hardware.jsonl.1",
+        ] {
             let file = root.join(name);
             std::fs::write(&file, b"numeric diagnostic").unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();

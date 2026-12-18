@@ -716,7 +716,27 @@ async fn emit_kernel_event(
     let stream_id = event_stream_id
         .map(str::to_string)
         .or_else(|| event_stream_id_for_event(&event, session_id));
-    let event_id = if let Some(stream_id) = stream_id.as_deref() {
+    let persist = !matches!(stream_id.as_deref(), Some(ROOM_LIST_SUBSCRIPTION_SCOPE))
+        && !matches!(
+            &event,
+            KernelEvent::Heartbeat { .. } | KernelEvent::KernelBrowserFrame { .. }
+        );
+    let event_id = if !persist {
+        match runtime.event_log.next_event_id() {
+            Ok(event_id) => event_id,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.runtime_transport",
+                    "failed to reserve kernel event id",
+                    serde_json::json!({
+                        "stream_id": stream_id.as_deref().unwrap_or("daemon"),
+                        "error": error.to_string(),
+                    }),
+                );
+                return false;
+            }
+        }
+    } else if let Some(stream_id) = stream_id.as_deref() {
         match runtime
             .event_log
             .append(stream_id.to_string(), event.clone())
