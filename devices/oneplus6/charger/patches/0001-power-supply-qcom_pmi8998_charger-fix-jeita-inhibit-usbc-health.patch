@@ -1,6 +1,6 @@
-From a6fdc616c2d6680e284c9058cc1a66b61bf6b680 Mon Sep 17 00:00:00 2001
+From bad08d9f50e5991554767158b313c3cca26838c6 Mon Sep 17 00:00:00 2001
 From: miguel <miguel@chariox.com>
-Date: Fri, 18 Dec 2026 09:41:55 +0000
+Date: Fri, 18 Dec 2026 09:57:07 +0000
 Subject: [PATCH] power: supply: qcom_pmi8998_charger: fix warm stall, USB-C
  ICL, and health mask
 
@@ -11,17 +11,17 @@ Fix four hardware-verified charging bugs on OnePlus 6 (PMI8998 SMB2):
    and AUTO_RECHG_BIT=0 so charging finishes to 100% (4.40 V) without
    latching INHIBIT_CHARGE ("Full") at 86-90%.
 3. Honor USB-C TYPE_C_STATUS_1 Rp 1.5 A / 3.0 A up to the conservative 1.5 A
-   CURRENT_MAX_UA cap and toggle USBIN_MODE_CHG_BIT + ICL_OVERRIDE_AFTER_APSD_BIT
-   in smb2_set_current_limit() so USB-C wall chargers and hosts do not stay
-   stuck in 500 mA USB 5/1 mode.
+   CURRENT_MAX_UA cap, enforce explicit HC limits in smb2_set_current_limit(),
+   and reset ICL override back to 500 mA USB 5/1 mode on init, unplug, and
+   legacy SDP detection so stale 1.5 A limits never carry across unplug.
 4. Check bitmasks in smb2_get_prop_health() instead of unmasked switch(stat)
    so INPUT_CURRENT_LIMITED_BIT (BIT(7)) no longer masks Warm/Overheat/Cool/Cold.
 ---
- drivers/power/supply/qcom_pmi8998_charger.c | 72 +++++++++++++++------
- 1 file changed, 51 insertions(+), 21 deletions(-)
+ drivers/power/supply/qcom_pmi8998_charger.c | 107 ++++++++++++++++----
+ 1 file changed, 85 insertions(+), 22 deletions(-)
 
 diff --git a/drivers/power/supply/qcom_pmi8998_charger.c b/drivers/power/supply/qcom_pmi8998_charger.c
-index 81acbd8..df7eced 100644
+index 81acbd8..e29afe7 100644
 --- a/drivers/power/supply/qcom_pmi8998_charger.c
 +++ b/drivers/power/supply/qcom_pmi8998_charger.c
 @@ -90,6 +90,8 @@
@@ -33,16 +33,36 @@ index 81acbd8..df7eced 100644
  
  #define INT_RT_STS					0x310
  #define TYPE_C_CHANGE_RT_STS_BIT			BIT(7)
-@@ -532,6 +534,8 @@ static inline int smb2_get_current_limit(struct smb2_chip *chip,
+@@ -529,9 +531,28 @@ static inline int smb2_get_current_limit(struct smb2_chip *chip,
+ 	return rc;
+ }
+ 
++static int smb2_reset_current_limit_sdp(struct smb2_chip *chip)
++{
++	int rc;
++
++	rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
++			  SDP_CURRENT_UA / CURRENT_SCALE_FACTOR);
++	if (rc < 0)
++		return rc;
++
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++				USBIN_MODE_CHG_BIT, 0);
++	if (rc < 0)
++		return rc;
++
++	return regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
++				  ICL_OVERRIDE_AFTER_APSD_BIT, 0);
++}
++
  static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
  {
  	unsigned char val_raw;
-+	bool use_hc = val != SDP_CURRENT_UA;
 +	int rc;
  
  	if (val > 4800000) {
  		dev_err(chip->dev,
-@@ -540,13 +544,25 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
+@@ -540,13 +561,24 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
  	}
  	val_raw = val / CURRENT_SCALE_FACTOR;
  
@@ -54,14 +74,13 @@ index 81acbd8..df7eced 100644
 +		return rc;
 +
 +	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
-+				USBIN_MODE_CHG_BIT,
-+				use_hc ? USBIN_MODE_CHG_BIT : 0);
++				USBIN_MODE_CHG_BIT, USBIN_MODE_CHG_BIT);
 +	if (rc < 0)
 +		return rc;
 +
 +	return regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
 +				  ICL_OVERRIDE_AFTER_APSD_BIT,
-+				  use_hc ? ICL_OVERRIDE_AFTER_APSD_BIT : 0);
++				  ICL_OVERRIDE_AFTER_APSD_BIT);
  }
  
  static void smb2_status_change_work(struct work_struct *work)
@@ -71,7 +90,23 @@ index 81acbd8..df7eced 100644
  	int usb_online = 0;
  	int count, rc;
  	struct smb2_chip *chip;
-@@ -589,10 +605,18 @@ static void smb2_status_change_work(struct work_struct *work)
+@@ -554,8 +586,14 @@ static void smb2_status_change_work(struct work_struct *work)
+ 	chip = container_of(work, struct smb2_chip, status_change_work.work);
+ 
+ 	smb2_get_prop_usb_online(chip, &usb_online);
+-	if (!usb_online)
++	if (!usb_online) {
++		rc = smb2_reset_current_limit_sdp(chip);
++		if (rc < 0)
++			dev_err(chip->dev,
++				"Failed to reset current limit on unplug: %d\n",
++				rc);
+ 		return;
++	}
+ 
+ 	for (count = 0; count < 3; count++) {
+ 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
+@@ -589,10 +627,21 @@ static void smb2_status_change_work(struct work_struct *work)
  	case POWER_SUPPLY_USB_TYPE_SDP:
  	default:
  		current_ua = SDP_CURRENT_UA;
@@ -84,14 +119,17 @@ index 81acbd8..df7eced 100644
  	}
  
 -	smb2_set_current_limit(chip, current_ua);
-+	rc = smb2_set_current_limit(chip, current_ua);
++	if (current_ua == SDP_CURRENT_UA)
++		rc = smb2_reset_current_limit_sdp(chip);
++	else
++		rc = smb2_set_current_limit(chip, current_ua);
 +	if (rc < 0)
 +		dev_err(chip->dev, "Failed to set current limit %u uA: %d\n",
 +			current_ua, rc);
  	power_supply_changed(chip->chg_psy);
  }
  
-@@ -629,26 +653,20 @@ static int smb2_get_prop_health(struct smb2_chip *chip, int *val)
+@@ -629,26 +678,20 @@ static int smb2_get_prop_health(struct smb2_chip *chip, int *val)
  		return rc;
  	}
  
@@ -128,7 +166,19 @@ index 81acbd8..df7eced 100644
  }
  
  static int smb2_get_property(struct power_supply *psy,
-@@ -831,7 +849,7 @@ static const struct smb2_register smb2_init_seq[] = {
+@@ -732,6 +775,11 @@ static irqreturn_t smb2_handle_batt_overvoltage(int irq, void *data)
+ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
+ {
+ 	struct smb2_chip *chip = data;
++	int usb_online = 0;
++
++	smb2_get_prop_usb_online(chip, &usb_online);
++	if (!usb_online)
++		smb2_reset_current_limit_sdp(chip);
+ 
+ 	power_supply_changed(chip->chg_psy);
+ 
+@@ -831,7 +879,7 @@ static const struct smb2_register smb2_init_seq[] = {
  		  PRETOFAST_TRANSITION_CFG_BIT | BAT_OV_ECC_BIT | I_TERM_BIT |
  		  AUTO_RECHG_BIT | EN_ANALOG_DROP_IN_VBATT_BIT |
  		  CHARGER_INHIBIT_BIT,
@@ -137,7 +187,17 @@ index 81acbd8..df7eced 100644
  	/* STAT pin software override, match downstream. Parallell charging? */
  	{ .addr = STAT_CFG,
  	  .mask = STAT_SW_OVERRIDE_CFG_BIT,
-@@ -880,6 +898,18 @@ static const struct smb2_register smb2_init_seq[] = {
+@@ -840,6 +888,9 @@ static const struct smb2_register smb2_init_seq[] = {
+ 	{ .addr = USBIN_ICL_OPTIONS,
+ 	  .mask = USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
+ 	  .val = USB51_MODE_BIT },
++	{ .addr = USBIN_LOAD_CFG,
++	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
++	  .val = 0 },
+ 	/* Disable watchdog */
+ 	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
+ 	{ .addr = WD_CFG,
+@@ -880,6 +931,18 @@ static const struct smb2_register smb2_init_seq[] = {
  	{ .addr = FAST_CHARGE_CURRENT_CFG,
  	  .mask = FAST_CHARGE_CURRENT_SETTING_MASK,
  	  .val = 1000000 / CURRENT_SCALE_FACTOR },

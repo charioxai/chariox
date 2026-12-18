@@ -5,8 +5,9 @@
 #   build-module.sh OUT [WORK]                  Native build on the phone (rebuilds Module.symvers
 #                                               from /lib/modules/6.12-sdm845 via gen-symvers.py).
 #   build-module.sh --cross OUT [WORK]          Offline arm64 cross-build producing an installable
-#                                               artifact; requires SYMVERS=/path/to/Module.symvers
-#                                               and KERNEL_BUILD='<uname -v>'.
+#                                               artifact; requires SYMVERS=/path/to/Module.symvers,
+#                                               KERNEL_CONFIG=/path/to/config-6.12-sdm845, and
+#                                               KERNEL_BUILD='<uname -v>'.
 #   build-module.sh --compile-check [WORK]      Offline arm64 W=1 compile & vermagic check without
 #                                               Module.symvers (does not emit an installable artifact).
 set -eu
@@ -17,6 +18,13 @@ TAG=mobian/sdm845-$PACKAGE_VERSION
 REPO=${KERNEL_REPO:-https://salsa.debian.org/Mobian-team/devices/kernels/qcom-linux.git}
 HERE=$(cd "$(dirname "$0")" && pwd)
 SYMVERS_GEN=$(cd "$HERE/../call-audio" && pwd)/gen-symvers.py
+
+abs_path() {
+	case "$1" in
+	/*) printf '%s\n' "$1" ;;
+	*) printf '%s/%s\n' "$PWD" "$1" ;;
+	esac
+}
 
 MODE=native
 case "${1:-}" in
@@ -32,11 +40,15 @@ esac
 
 if [ "$MODE" = compile-check ]; then
 	OUT=""
-	WORK=${1:-/root/chariox-charger-build}
+	WORK=$(abs_path "${1:-/root/chariox-charger-build}")
 else
-	OUT=${1:?usage: build-module.sh [--cross] OUT [WORK] | build-module.sh --compile-check [WORK]}
-	WORK=${2:-/root/chariox-charger-build}
+	OUT=$(abs_path "${1:?usage: build-module.sh [--cross] OUT [WORK] | build-module.sh --compile-check [WORK]}")
+	WORK=$(abs_path "${2:-/root/chariox-charger-build}")
 fi
+
+[ -n "${SYMVERS:-}" ] && SYMVERS=$(abs_path "$SYMVERS")
+[ -n "${KERNEL_CONFIG:-}" ] && KERNEL_CONFIG=$(abs_path "$KERNEL_CONFIG")
+[ -n "${KERNEL_SRC:-}" ] && KERNEL_SRC=$(abs_path "$KERNEL_SRC")
 
 die() { echo "build-module: $*" >&2; exit 1; }
 
@@ -50,6 +62,7 @@ if [ "$MODE" = native ]; then
 else
 	if [ "$MODE" = cross ]; then
 		[ -n "${SYMVERS:-}" ] && [ -f "$SYMVERS" ] || die "--cross requires SYMVERS=/path/to/Module.symvers (from gen-symvers.py on the target phone)"
+		[ -n "${KERNEL_CONFIG:-}" ] && [ -f "$KERNEL_CONFIG" ] || die "--cross requires KERNEL_CONFIG=/path/to/config-$REL (from /boot/config-$REL on the target phone)"
 		[ -n "${KERNEL_BUILD:-}" ] || die "--cross requires KERNEL_BUILD set to the target phone's uname -v"
 	fi
 	stock_vermagic=${EXPECTED_VERMAGIC:-"$REL SMP preempt mod_unload modversions aarch64"}
@@ -80,6 +93,9 @@ cd linux
 
 if [ "$MODE" = native ]; then
 	cp "/boot/config-$REL" .config
+	$MAKE olddefconfig
+elif [ "$MODE" = cross ]; then
+	cp "$KERNEL_CONFIG" .config
 	$MAKE olddefconfig
 else
 	if [ -n "${KERNEL_CONFIG:-}" ] && [ -f "$KERNEL_CONFIG" ]; then
