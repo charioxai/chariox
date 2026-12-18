@@ -383,6 +383,7 @@ class CallAudioHealthScheduler:
     STUCK_DELAY_S = 1.5
     POST_CALL_DELAY_S = 1.5
     IDLE_INTERVAL_S = 45.0
+    STEADY_IDLE_INTERVAL_S = 300.0
 
     def __init__(
         self,
@@ -401,20 +402,34 @@ class CallAudioHealthScheduler:
         self.active_without_mode_since = None
         self.idle_with_call_mode_since = None
         self.post_call_check_at = None
-        self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+        self.last_idle_health_at = self._clock()
+        self.next_idle_health_at = self.last_idle_health_at + self.IDLE_INTERVAL_S
+
+    def _reset_idle_health(self):
+        self.last_idle_health_at = self._clock()
+        self.next_idle_health_at = self.last_idle_health_at + self.IDLE_INTERVAL_S
+
+    def has_pending_transition(self):
+        return self.active_without_mode_since is not None or self.idle_with_call_mode_since is not None
+
+    def _idle_interval_for(self, audio_mode):
+        return self.IDLE_INTERVAL_S if audio_mode != 0 else self.STEADY_IDLE_INTERVAL_S
 
     def on_audio_mode_transition(self, prev_mode, new_mode):
         if prev_mode == 1 and new_mode == 0:
             self.post_call_check_at = self._clock() + self.POST_CALL_DELAY_S
             self.idle_with_call_mode_since = None
 
-    def next_timeout(self, base_timeout):
+    def next_timeout(self, base_timeout, audio_mode=0, ring_proc_active=False):
         now = self._clock()
         timeout = base_timeout
-        if self.active_without_mode_since is not None or self.idle_with_call_mode_since is not None:
+        if self.has_pending_transition():
             timeout = min(timeout, 0.4)
         if self.post_call_check_at is not None:
             timeout = min(timeout, max(0.05, self.post_call_check_at - now))
+        if not ring_proc_active:
+            idle_due = self.last_idle_health_at + self._idle_interval_for(audio_mode)
+            timeout = min(timeout, max(0.05, idle_due - now))
         return timeout
 
     def tick_timers(self, audio_mode, ring_proc_active):
@@ -425,15 +440,16 @@ class CallAudioHealthScheduler:
             if not active_now and not ringing_now:
                 self._watchdog.ensure_healthy("post-call", desired_mode=0)
                 self._sync_mode()
-                self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+                self._reset_idle_health()
             return
-        if not ring_proc_active and now >= self.next_idle_health_at:
+        idle_due = self.last_idle_health_at + self._idle_interval_for(audio_mode)
+        if not ring_proc_active and now >= idle_due:
             ringing_now, active_now = self._list_calls()
             if not ringing_now and not active_now:
                 self._watchdog.ensure_healthy("idle-watchdog", desired_mode=0)
                 if audio_mode != 0:
                     self._sync_mode()
-            self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+            self._reset_idle_health()
 
     def on_modem_state(self, ringing, active_call, audio_mode):
         now = self._clock()
@@ -448,7 +464,7 @@ class CallAudioHealthScheduler:
                     self._log("chariox-ringd: call waiting during active call; keeping call audio mode (mode=1)")
                 self._watchdog.ensure_healthy("incoming call", desired_mode=desired)
                 self._sync_mode()
-                self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+                self._reset_idle_health()
         else:
             self.ring_health_checked = False
 
@@ -469,7 +485,7 @@ class CallAudioHealthScheduler:
                 self.idle_with_call_mode_since = None
                 self.post_call_check_at = None
                 self._sync_mode()
-                self.next_idle_health_at = self._clock() + self.IDLE_INTERVAL_S
+                self._reset_idle_health()
         else:
             self.active_without_mode_since = None
             self.idle_with_call_mode_since = None
@@ -866,6 +882,104 @@ def open_volume_keys_fd():
         return None, path
 
 
+def is_modem_call_event(line):
+    """Return True iff a `gdbus monitor` line for ModemManager relates to a Voice Call or monitor readiness.
+
+    Ignores unrelated Modem/Bearer/Signal/Location StateChanged chatter so steady idle forks zero mmcli processes.
+    Includes `gdbus monitor`'s one-shot name-owner readiness line so any call already ringing before the D-Bus
+    match rule attached (or after ModemManager restarts) is reconciled immediately.
+    """
+    return (
+        "/org/freedesktop/ModemManager1/Call/" in line
+        or "Modem.Voice." in line
+        or "org.freedesktop.ModemManager1.Call" in line
+        or "CallAdded" in line
+        or "CallDeleted" in line
+        or "The name org.freedesktop.ModemManager1 is owned by " in line
+    )
+
+
+def should_check_modem_on_timeout(ring_proc_active, audio_mode, scheduler, mm_monitor_active=True):
+    """Only poll ModemManager on a select() timeout when a call/transition is active or the monitor is down."""
+    return bool(ring_proc_active or audio_mode == 1 or scheduler.has_pending_transition() or not mm_monitor_active)
+
+
+def reconcile_modem_calls(
+    ring_proc,
+    audio_mode,
+    scheduler,
+    list_calls=list_modem_call_states,
+    is_gnome_calls_running=gnome_calls_running,
+    start_ring_fn=start_ring,
+    stop_ring_fn=stop_ring,
+    log=None,
+):
+    """Sync ringtone process and CallAudioHealthScheduler against current ModemManager call state."""
+    emit = log or (lambda msg: print(msg, flush=True))
+    ringing, active_call = list_calls()
+    if ringing and not active_call and audio_mode != 1:
+        if (ring_proc is None or ring_proc.poll() is not None) and not is_gnome_calls_running():
+            ring_proc = start_ring_fn()
+            emit(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})")
+    elif ring_proc is not None:
+        stop_ring_fn(ring_proc)
+        emit("chariox-ringd: ringing stopped")
+        ring_proc = None
+
+    scheduler.on_modem_state(ringing, active_call, audio_mode)
+    return ring_proc
+
+
+def compute_select_timeout(scheduler, ring_proc_active, audio_mode, pending_sync_at=None, retry_deadlines=(), now=None):
+    """Compute the next select() wait so steady idle sleeps until the next real timer (0 polls/s)."""
+    if now is None:
+        now = time.monotonic()
+    if ring_proc_active:
+        base = 0.4
+    elif audio_mode == 1 or scheduler.has_pending_transition():
+        base = 2.0
+    else:
+        base = scheduler.STEADY_IDLE_INTERVAL_S
+    timeout = scheduler.next_timeout(base, audio_mode=audio_mode, ring_proc_active=ring_proc_active)
+    if pending_sync_at is not None:
+        timeout = min(timeout, max(0.05, pending_sync_at - now))
+    for deadline in retry_deadlines:
+        if deadline is not None:
+            timeout = min(timeout, max(0.05, deadline - now))
+    return max(0.05, timeout)
+
+
+def start_gdbus_monitor(bus_flag, dest):
+    try:
+        return subprocess.Popen(
+            ["gdbus", "monitor", bus_flag, "--dest", dest],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+def stop_child_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 def start_pactl_subscribe():
     try:
         return subprocess.Popen(
@@ -934,18 +1048,15 @@ def main():
 
     scheduler = CallAudioHealthScheduler(watchdog=watchdog, sync_mode=sync_callaudio_state)
     ring_proc = None
-    mm_mon = subprocess.Popen(
-        ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.ModemManager1"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    ca_mon = subprocess.Popen(
-        ["gdbus", "monitor", "--session", "--dest", CALLAUDIO_BUS],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    mm_reader = NonBlockingLineReader(mm_mon.stdout)
-    ca_reader = NonBlockingLineReader(ca_mon.stdout)
+    mm_mon = start_gdbus_monitor("--system", "org.freedesktop.ModemManager1")
+    ca_mon = start_gdbus_monitor("--session", CALLAUDIO_BUS)
+    mm_reader = NonBlockingLineReader(mm_mon.stdout) if (mm_mon is not None and mm_mon.stdout is not None) else None
+    ca_reader = NonBlockingLineReader(ca_mon.stdout) if (ca_mon is not None and ca_mon.stdout is not None) else None
+    mm_retry_at = 0.0 if mm_reader is not None else time.monotonic() + 2.0
+    ca_retry_at = 0.0 if ca_reader is not None else time.monotonic() + 2.0
+    # Reconcile once after startup/re-subscription so a call already ringing before gdbus monitor
+    # attached never stays silent while steady-idle select() sleeps.
+    need_modem_reconcile = True
     pa_mon = start_pactl_subscribe()
     pa_reader = NonBlockingLineReader(pa_mon.stdout) if (pa_mon is not None and pa_mon.stdout is not None) else None
     pa_retry_at = 0.0
@@ -966,6 +1077,23 @@ def main():
                     print(f"chariox-ringd: listening for volume keys on {key_path}", flush=True)
                 else:
                     key_retry_at = now + 5.0
+            if mm_mon is None and now >= mm_retry_at:
+                mm_mon = start_gdbus_monitor("--system", "org.freedesktop.ModemManager1")
+                if mm_mon is not None and mm_mon.stdout is not None:
+                    mm_reader = NonBlockingLineReader(mm_mon.stdout)
+                    need_modem_reconcile = True
+                else:
+                    mm_mon = None
+                    mm_reader = None
+                    mm_retry_at = now + 5.0
+            if ca_mon is None and now >= ca_retry_at:
+                ca_mon = start_gdbus_monitor("--session", CALLAUDIO_BUS)
+                if ca_mon is not None and ca_mon.stdout is not None:
+                    ca_reader = NonBlockingLineReader(ca_mon.stdout)
+                else:
+                    ca_mon = None
+                    ca_reader = None
+                    ca_retry_at = now + 5.0
             if pa_mon is None and now >= pa_retry_at:
                 pa_mon = start_pactl_subscribe()
                 if pa_mon is not None and pa_mon.stdout is not None:
@@ -976,20 +1104,43 @@ def main():
                     pa_retry_at = now + 5.0
 
             vol_ctrl.maybe_run_pending_sync()
+            if need_modem_reconcile:
+                need_modem_reconcile = False
+                ring_proc = reconcile_modem_calls(ring_proc, vol_ctrl.audio_mode, scheduler)
             scheduler.tick_timers(vol_ctrl.audio_mode, ring_proc is not None)
 
-            timeout = scheduler.next_timeout(0.4 if ring_proc is not None else 2.0)
-            if vol_ctrl.pending_sync_at is not None:
-                timeout = min(timeout, max(0.05, vol_ctrl.pending_sync_at - time.monotonic()))
+            retry_deadlines = (
+                key_retry_at if key_fd is None else None,
+                pa_retry_at if pa_mon is None else None,
+                mm_retry_at if mm_mon is None else None,
+                ca_retry_at if ca_mon is None else None,
+            )
+            timeout = compute_select_timeout(
+                scheduler,
+                ring_proc_active=ring_proc is not None,
+                audio_mode=vol_ctrl.audio_mode,
+                pending_sync_at=vol_ctrl.pending_sync_at,
+                retry_deadlines=retry_deadlines,
+                now=time.monotonic(),
+            )
 
-            fds = [mm_reader.fd, ca_reader.fd]
+            fds = []
+            if mm_reader is not None:
+                fds.append(mm_reader.fd)
+            if ca_reader is not None:
+                fds.append(ca_reader.fd)
             if pa_reader is not None:
                 fds.append(pa_reader.fd)
             if key_fd is not None:
                 fds.append(key_fd)
 
             readable, _, _ = select.select(fds, [], [], timeout)
-            check_ring = not readable
+            check_ring = (not readable) and should_check_modem_on_timeout(
+                ring_proc is not None,
+                vol_ctrl.audio_mode,
+                scheduler,
+                mm_monitor_active=mm_reader is not None,
+            )
             for fd in readable:
                 if fd == key_fd:
                     try:
@@ -1018,7 +1169,7 @@ def main():
                             vol_ctrl.on_volume_key(step)
                     continue
 
-                if fd == ca_reader.fd:
+                if ca_reader is not None and fd == ca_reader.fd:
                     lines, eof = ca_reader.read_lines()
                     prev_mode = vol_ctrl.audio_mode
                     for line in lines:
@@ -1026,7 +1177,10 @@ def main():
                         vol_ctrl.handle_dbus_line(line)
                     scheduler.on_audio_mode_transition(prev_mode, vol_ctrl.audio_mode)
                     if eof:
-                        time.sleep(0.5)
+                        stop_child_proc(ca_mon)
+                        ca_mon = None
+                        ca_reader = None
+                        ca_retry_at = time.monotonic() + 2.0
                 elif pa_reader is not None and fd == pa_reader.fd:
                     lines, eof = pa_reader.read_lines()
                     if any(("Event 'change' on card" in line or "Event 'new' on sink" in line) for line in lines):
@@ -1039,27 +1193,21 @@ def main():
                         pa_mon = None
                         pa_reader = None
                         pa_retry_at = time.monotonic() + 2.0
-                elif fd == mm_reader.fd:
+                elif mm_reader is not None and fd == mm_reader.fd:
                     lines, eof = mm_reader.read_lines()
-                    if any(("Call" in line or "StateChanged" in line) for line in lines):
+                    if any(is_modem_call_event(line) for line in lines):
                         check_ring = True
                     if eof:
-                        time.sleep(0.5)
+                        stop_child_proc(mm_mon)
+                        mm_mon = None
+                        mm_reader = None
+                        mm_retry_at = time.monotonic() + 2.0
+                        check_ring = True
 
             vol_ctrl.maybe_run_pending_sync()
             if not check_ring:
                 continue
-            ringing, active_call = list_modem_call_states()
-            if ringing and not active_call and vol_ctrl.audio_mode != 1:
-                if (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
-                    ring_proc = start_ring()
-                    print(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})", flush=True)
-            elif ring_proc is not None:
-                stop_ring(ring_proc)
-                print("chariox-ringd: ringing stopped", flush=True)
-                ring_proc = None
-
-            scheduler.on_modem_state(ringing, active_call, vol_ctrl.audio_mode)
+            ring_proc = reconcile_modem_calls(ring_proc, vol_ctrl.audio_mode, scheduler)
     finally:
         mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)
@@ -1069,10 +1217,9 @@ def main():
                 os.close(key_fd)
             except OSError:
                 pass
-        mm_mon.terminate()
-        ca_mon.terminate()
-        if pa_mon is not None:
-            pa_mon.terminate()
+        stop_child_proc(mm_mon)
+        stop_child_proc(ca_mon)
+        stop_child_proc(pa_mon)
 
 
 if __name__ == "__main__":
