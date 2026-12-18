@@ -12,6 +12,7 @@ use super::executable_resolution::ExecutableResolutionState;
 
 mod auth_probe;
 mod catalog;
+mod catalog_cache;
 mod launch_args;
 mod mcp_config;
 mod native_tui;
@@ -23,8 +24,9 @@ mod usage_probe;
 
 pub(crate) use auth_probe::verify_claude_setup_token;
 pub use catalog::claude_provider_catalog;
-pub(crate) use catalog::claude_provider_catalog_with_environment;
+pub(crate) use catalog::claude_provider_catalog_cached;
 use catalog::CLAUDE_HEADLESS_PROVIDER_ID;
+pub(crate) use catalog_cache::invalidate_claude_account_catalog;
 use launch_args::claude_launch_args;
 pub(crate) use launch_args::{claude_args_with_execution_config, normalized_claude_model};
 #[cfg(test)]
