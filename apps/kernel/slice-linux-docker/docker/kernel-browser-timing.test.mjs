@@ -110,3 +110,47 @@ test('MP-08/MP-10/MP-11 Room worker trace uses the kernel-owned packet root afte
   const disabled=roomDisplayTiming({});assert.doesNotThrow(()=>disabled('room_display_queue',1));
  }finally{if(old===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;else process.env.CHARIOX_BROWSER_DISPLAY_TIMING=old;rmSync(root,{recursive:true,force:true})}
 });
+
+test('row-1362 display-timing.jsonl rotates within cap across restarts and trims oversized pre-existing files',()=>{
+ const root=mkdtempSync(path.join(tmpdir(),'chariox-r1362-timing-')),old=process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+ const file=path.join(root,'display-timing.jsonl'),backup=path.join(root,'display-timing.jsonl.1');
+ const totalBytes=()=> (existsSync(file)?statSync(file).size:0)+(existsSync(backup)?statSync(backup).size:0);
+ try{
+  process.env.CHARIOX_BROWSER_DISPLAY_TIMING='1';
+  const cap=4096;
+  const first=displayTiming(root,{maxBytes:cap});
+  for(let i=0;i<90;i++){first('stage_a',i,i+1);first.flush();}
+  assert(totalBytes()<=cap,`in-run total ${totalBytes()} must stay <= ${cap}`);
+  const second=displayTiming(root,{maxBytes:cap});
+  for(let i=90;i<180;i++){second('stage_b',i,i+1);second.flush();}
+  assert(totalBytes()<=cap,`post-restart total ${totalBytes()} must stay <= ${cap}`);
+  const latest=readFileSync(file,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(latest.at(-1).started_ms,179,'newest record must be retained after rotation');
+  // Seed an oversized pre-existing file (> default 4 MiB cap) and verify startup trims it even when disabled.
+  delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+  const line=JSON.stringify({stage:'legacy',started_ms:1,ended_ms:2,duration_ms:1})+'\n';
+  writeFileSync(file,line.repeat(Math.ceil((5*1024*1024)/line.length)));
+  displayTiming(root);
+  assert(totalBytes()<=4*1024*1024,`default startup trim must bound pre-existing 5 MiB file (got ${totalBytes()})`);
+  const trimmedLines=readFileSync(file,'utf8').trim().split('\n');
+  assert(trimmedLines.length>0&&JSON.parse(trimmedLines[0]).stage==='legacy','trimmed file must remain valid JSONL');
+ }finally{if(old===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;else process.env.CHARIOX_BROWSER_DISPLAY_TIMING=old;rmSync(root,{recursive:true,force:true})}
+});
+
+test('row-1362 display-hardware.jsonl stays bounded and rotates across restarts',()=>{
+ const root=mkdtempSync(path.join(tmpdir(),'chariox-r1362-hw-')),old=process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+ const file=path.join(root,'display-hardware.jsonl'),backup=path.join(root,'display-hardware.jsonl.1');
+ const totalBytes=()=> (existsSync(file)?statSync(file).size:0)+(existsSync(backup)?statSync(backup).size:0);
+ try{
+  process.env.CHARIOX_BROWSER_DISPLAY_TIMING='1';
+  const cap=2048;
+  const first=displayTiming(root,{maxHardwareBytes:cap});
+  for(let i=0;i<40;i++)first.hardware(`gpu_probe_${i}_${'x'.repeat(64)}`);
+  assert(totalBytes()<=cap,`in-run hardware total ${totalBytes()} must stay <= ${cap}`);
+  const second=displayTiming(root,{maxHardwareBytes:cap});
+  for(let i=40;i<80;i++)second.hardware(`gpu_probe_${i}_${'x'.repeat(64)}`);
+  assert(totalBytes()<=cap,`post-restart hardware total ${totalBytes()} must stay <= ${cap}`);
+  const latest=readFileSync(file,'utf8').trim().split('\n').map(JSON.parse);
+  assert(latest.at(-1).diagnostic.startsWith('gpu_probe_79_'),'newest hardware diagnostic must be retained');
+ }finally{if(old===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;else process.env.CHARIOX_BROWSER_DISPLAY_TIMING=old;rmSync(root,{recursive:true,force:true})}
+});
