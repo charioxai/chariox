@@ -53,6 +53,7 @@ import { captureProtectedDisplay } from "./kernel-browser-region-protection.mjs"
 import { MirrorService, MirrorInputEpochRefusal } from "./kernel-browser-mirror.mjs";
 import { VisitedLinks } from "./kernel-browser-visited-links.mjs";
 import { WindowForeground } from './kernel-browser-foreground.mjs';
+import { BrowserAudioHub } from './kernel-browser-audio.mjs';
 import { SampleLane } from './kernel-browser-sample-lane.mjs';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import { DisplayDocuments } from './kernel-browser-display-document.mjs';
@@ -79,7 +80,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
     (request.params?.op === 'state' || request.params?.op === 'mirror_subscribe' && request.params.wire === 2 || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
     // An agent's save waits on the page session's fetch: it resolves only its own Tab and checks its authority before writing.
     request.params?.op === 'state_signal' || request.params?.op === 'wait' || request.params?.op === 'save' || request.params?.op === 'state' && browser?.dialogDefaults?.pending().length > 0 ||
-    ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region', 'signed_in_sites'].includes(request.params?.op) ||
+    ['chrome_window_follow', 'note_selection', 'pointer_cursor', 'popup_region', 'signed_in_sites', 'audio_subscribe', 'audio_next', 'audio_unsubscribe'].includes(request.params?.op) ||
     // Releasing a display's compositor takes seconds; the person's input and resize must not queue behind it.
     request.method === 'host.browser' && request.params?.op === 'unsubscribe')
     ? {kind:'bridge'} : {kind:'barrier'};
@@ -109,7 +110,7 @@ const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '�
 const SPINNER_LINGER_MS = 1500;
 // Host operations that never dispatch input into a page: cancelling one cannot leave a key or button held, so it
 // never resets the browser. Row 745: reading or clearing a site's sign-in is browser storage, not page input.
-const NON_INPUT_OPS = new Set(['signed_in_sites', 'sign_out_site', 'chrome_window_follow', 'state', 'snapshot', 'screenshot', 'save', 'wait', 'unsubscribe', 'note_selection', 'mirror_subscribe', 'mirror_next', 'mirror_close', 'display_subscribe', 'display_attach', 'display_suspend', 'display_resume', 'display_input_target', 'pointer_cursor', 'popup_region']);
+const NON_INPUT_OPS = new Set(['signed_in_sites', 'sign_out_site', 'chrome_window_follow', 'state', 'snapshot', 'screenshot', 'save', 'wait', 'unsubscribe', 'note_selection', 'mirror_subscribe', 'mirror_next', 'mirror_close', 'display_subscribe', 'display_attach', 'display_suspend', 'display_resume', 'display_input_target', 'pointer_cursor', 'popup_region', 'audio_subscribe', 'audio_next', 'audio_unsubscribe']);
 // MP-08/MP-10: opt-in timing names Tab lifecycle ops (fixed labels, never page values).
 const SLOW_OP_MS = 1000;
 const POST_INPUT_OBSERVE_MS = 500;
@@ -215,6 +216,15 @@ export class KernelBrowserHost {
       onHistoryChanged: () => { if (!this.restoring && this.browser) void this.save().catch(() => {}); },
     });
     this.mirror = new MirrorService(this);
+    this.audio = new BrowserAudioHub({
+      startCapture: target => {
+        if (typeof this.tabGroups?.startAudioCapture !== "function") {
+          throw new UserDomainRefusal("browser_audio_unavailable", "browser audio capture requires the kernel tab extension");
+        }
+        return this.tabGroups.startAudioCapture(target);
+      },
+      stopCapture: target => this.tabGroups?.stopAudioCapture?.(target),
+    });
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
     if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
@@ -375,6 +385,7 @@ export class KernelBrowserHost {
     catch { preserveDesktop = false; } // a failed physical release still resets the owned display
     finally { await this.chromium.stop(undefined, { preserveDesktop }); this.nativeAccessibility.clear(); }
     this.mirror.clear();
+    await this.audio.retireAll("browser_stopped");
     this.displays.clear(); this.scales.clear(); this.inputEpochs.clear();
     this.tabGroups?.close?.();this.tabGroups=null;
     await this.browser?.close();
@@ -429,7 +440,7 @@ export class KernelBrowserHost {
       await this.downloads.start(connection, this.browser);
       // MP-08/MP-11: agent Tabs are grouped under the agent's name in the native strip.
       // Attribution UI only: a browser without the component extension still works.
-      this.tabGroups = new ChromeTabGroups(connection, () => this.stateSignal.notify());
+      this.tabGroups = new ChromeTabGroups(connection, () => this.stateSignal.notify(), event => this.audio.onCaptureEvent(event));
       this.browser.nativeViewport = target => this.tabGroups?.viewport(target) ?? null;
       // The Tab the native window shows now (fresh read): a hidden Tab's screenshot needs no presentation restore.
       this.browser.nativeActiveTarget = () => this.tabGroups?.active?.() ?? null;
@@ -1050,6 +1061,7 @@ export class KernelBrowserHost {
     await this.nativeComputer.close().catch(() => { preserveDesktop = false; });
     await this.chromium.stop(this.browser?.connection, { preserveDesktop });
     this.mirror.clear();
+    await this.audio.retireAll("browser_stopped");
     this.displays.clear(); this.scales.clear();
     this.tabGroups?.close?.();this.tabGroups=null;
     await this.browser?.close();
@@ -1694,6 +1706,7 @@ export class KernelBrowserHost {
   /** Row 665: whether any live viewer (Mirror2 or unparked DisplayStream) is currently watching `tabId`. */
   isTabWatched(tabId) {
     for (const stream of this.mirror.streams.values()) if (stream.tab_id === tabId) return true;
+    if (this.audio.hasTab(tabId)) return true;
     const now = Date.now();
     for (const stream of this.displays.values()) if (stream.tab_id === tabId && !stream.parked && stream.expires > now) return true;
     return false;
@@ -1746,7 +1759,7 @@ export class KernelBrowserHost {
   }
   // A viewer stream that is not parked watches the owned window.
   watched() {
-    return this.mirror.streams.size > 0 || [...this.displays.values()].some(stream => !stream.parked);
+    return this.mirror.streams.size > 0 || this.audio.size > 0 || [...this.displays.values()].some(stream => !stream.parked);
   }
   async freezeIdleShown() {
     const target = this.activeTarget;
@@ -1806,7 +1819,7 @@ export class KernelBrowserHost {
       return result;
     }
     // MP-11: observation never launches/relaunches the browser.
-    await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region"].includes(command.op) });
+    await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region", "audio_subscribe"].includes(command.op) });
     assertNotCancelled(signal);
     const browserAtStart = this.browser;
     if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
@@ -2010,8 +2023,8 @@ export class KernelBrowserHost {
     const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
     let tab = command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
       ? await slowMark(this.timing, 'input_wait display_target', this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
-      // Show tab and native mute need only the owned Tab under its generation, never a read of every page's renderer.
-      : ['show_tab', 'mute'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
+      // Show tab, native mute, and audio subscribe need only the owned Tab under its generation, never a read of every page's renderer.
+      : ['show_tab', 'mute', 'audio_subscribe'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
@@ -2048,6 +2061,7 @@ export class KernelBrowserHost {
       const intent = this.pendingActive;
       if (intent && intent.tab_id === tab.tab_id) this.pendingActive = null;
       this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);this.watchedWindows.delete(tab.tab_id);
+      await this.audio.retireTarget(tab.target_id, "tab_closed");
       for (const [id, stream] of this.displays) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { await stream.close(); this.displays.delete(id); }
       await this.closeCompositors(tab.tab_id);if(this.foreground.tab===tab.tab_id)this.foreground.reset();
       this.sampleLanes.delete(tab.tab_id);
@@ -2085,6 +2099,11 @@ export class KernelBrowserHost {
       await this.rebindWindows();
       this.stateSignal.notify();
       return state;
+    }
+    // Row 1347: subscribe a remote viewer to per-tab Opus audio frames.
+    if (command.op === "audio_subscribe") {
+      if (agentRequest) throw new UserDomainRefusal("not_granted", "browser audio is for remote viewers");
+      return this.audio.subscribe({ tab_id: tab.tab_id, target_id: tab.target_id, generation: this.generation });
     }
     // Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
     if (command.op === "mute") {
@@ -2585,6 +2604,15 @@ export class KernelBrowserHost {
         const parked = await this.stateSignal.wait(Number.isSafeInteger(after) ? after : null, Math.min(Number(wait_ms) || 0, 10_000), signal);
         return { id: request.id, ok: true, result: { signal: parked } };
       }
+      // Row 1347: remote browser audio pull/teardown stay outside input and Vault protection barriers.
+      if (request.method === "host.browser" && request.params?.op === "audio_next") {
+        const result = await this.audio.next(request.params, signal);
+        return { id: request.id, ok: true, result };
+      }
+      if (request.method === "host.browser" && request.params?.op === "audio_unsubscribe") {
+        const unsubscribed = await this.audio.unsubscribe(request.params?.subscription_id);
+        return { id: request.id, ok: true, result: { unsubscribed } };
+      }
       if (request.method === "host.browser") {
         if(this.nativeComputer.held.size && ['input','open','close','navigate','resize'].includes(request.params.op))throw new Error('MP-11: native keys held; release desktop input first');
         const at = timestamp();
@@ -2623,7 +2651,7 @@ export class KernelBrowserHost {
         // Card regions contain only the fixed protocol, observed origin and
         // verification receipt. None of these fields are page text.
         if (request.params?.op === 'popup_region') return { id: request.id, ok: true, result };
-        if (!["screenshot", "mirror_next", "display_subscribe", "display_input_target"].includes(request.params?.op)) {
+        if (!["screenshot", "mirror_next", "display_subscribe", "display_input_target", "audio_subscribe", "audio_next", "audio_unsubscribe"].includes(request.params?.op)) {
           return { id: request.id, ok: true, result: redactObservation(result, this.protection.values) };
         }
         return { id: request.id, ok: true, result };

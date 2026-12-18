@@ -751,6 +751,9 @@ impl KernelBrowserHost {
                             | "mirror_subscribe"
                             | "mirror_next"
                             | "mirror_close"
+                            | "audio_subscribe"
+                            | "audio_next"
+                            | "audio_unsubscribe"
                     )
                 );
             let agent_read = read
@@ -1095,7 +1098,11 @@ impl KernelBrowserHost {
         let state = method == "host.browser" && params["op"] == "state";
         // MP-08/MP-10: an implicit/zero-wait credit can still wait for a
         // reset snapshot or CDP. It must leave the same input lane free.
-        let mirror_credit = method == "host.browser" && params["op"] == "mirror_next";
+        let mirror_credit = method == "host.browser"
+            && matches!(
+                params["op"].as_str(),
+                Some("mirror_next" | "audio_subscribe" | "audio_next" | "audio_unsubscribe")
+            );
         // MP-08/MP-10/MP-11: native admission may wait for its first frame.
         // Keep the same response/cancellation identity while input resolves
         // its live target through this controller. Lease/policy checks remain
@@ -1416,6 +1423,93 @@ impl KernelBrowserHost {
                 .map_err(|error| error.to_string())
         })?;
         Ok(reply["signal"].as_u64())
+    }
+    /// Row 1347: subscribe a remote viewer to a tab's Opus audio stream without implicitly starting a stopped browser.
+    pub(crate) fn audio_subscribe(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> Result<Value, String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_subscribe",
+            "tab_id": tab_id,
+            "generation": generation,
+        });
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Err(
+                    "MP-11: browser_unavailable: user browser controller is stopped or unavailable"
+                        .into(),
+                );
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        pending.wait(&signal).and_then(|response| {
+            response
+                .into_host_result("host.browser")
+                .map_err(|error| error.to_string())
+        })
+    }
+    /// Row 1347: wait for the next batch of encoded Opus audio frames for `subscription_id` without holding
+    /// the controller mutex or Vault protection barrier.
+    pub(crate) fn audio_next(
+        &self,
+        user: &str,
+        subscription_id: &str,
+        wait_ms: u32,
+        cancellation: &Arc<BrowserCancellation>,
+    ) -> Result<Option<Value>, String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_next",
+            "subscription_id": subscription_id,
+            "wait_ms": wait_ms,
+        });
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(None);
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, cancellation)?
+        };
+        let reply = pending.wait(cancellation).and_then(|response| {
+            response
+                .into_host_result("host.browser")
+                .map_err(|error| error.to_string())
+        })?;
+        Ok(Some(reply))
+    }
+    /// Row 1347: release a remote viewer's audio subscription on the browser host.
+    pub(crate) fn audio_unsubscribe(
+        &self,
+        user: &str,
+        subscription_id: &str,
+    ) -> Result<(), String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_unsubscribe",
+            "subscription_id": subscription_id,
+        });
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(());
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        let _ = pending.wait(&signal);
+        Ok(())
     }
     pub(crate) fn downloads_wait(
         &self,

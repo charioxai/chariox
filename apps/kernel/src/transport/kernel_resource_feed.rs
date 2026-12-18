@@ -7,6 +7,8 @@
 //! so it is authorised like that request and carries the same public
 //! projection. Revisions are content hashes of that projection, so they
 //! survive a kernel restart.
+#[path = "kernel_browser_audio_feed.rs"]
+mod browser_audio;
 #[path = "kernel_call_audio_feed.rs"]
 mod call_audio;
 #[path = "kernel_file_feed.rs"]
@@ -1001,6 +1003,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut call_audio_watch: Option<call_audio::CallAudioFeed> = None;
     let (voice_conversation_events, mut voice_conversation_frames) = mpsc::channel(64);
     let mut voice_conversation_watch: Option<voice_conversation::VoiceConversationFeed> = None;
+    let (browser_audio_events, mut browser_audio_frames) = mpsc::channel(32);
+    let mut browser_audio_watch: Option<browser_audio::BrowserAudioFeed> = None;
     let mut owner_view_guard = None;
     let mut changes = router.kernel_resource_changes().subscribe();
     changes.borrow_and_update();
@@ -1057,7 +1061,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 let Some(update) = update else { return };
                 let (files, rest): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
                 let (call_audio_watches, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
-                let (voice_conversation_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == crate::local::VOICE_CONVERSATION_RESOURCE);
+                let (voice_conversation_watches, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == crate::local::VOICE_CONVERSATION_RESOURCE);
+                let (browser_audio_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "browser_audio");
                 file_watch = None;
                 let (mut refused, mut events) = feed
                     .replace(resources, update.caller.clone(), update.same_computer)
@@ -1122,6 +1127,26 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 } else {
                     voice_conversation_watch = None;
                 }
+                if browser_audio_watches.len() > 1 {
+                    browser_audio_watch = None;
+                    refused.extend(browser_audio_watches.into_iter().map(|watch| refusal(watch, "browser_audio_watch_limit".into(), "watch one browser_audio stream per client".into())));
+                } else if feed.router.is_device_screen_locked(&update.caller, update.same_computer) {
+                    browser_audio_watch = None;
+                    refused.extend(browser_audio_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), "This device is locked. Enter your PIN to unlock.".into())));
+                } else if let Some(watch) = browser_audio_watches.into_iter().next() {
+                    let keep_existing = browser_audio_watch
+                        .as_ref()
+                        .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, update.same_computer, &watch));
+                    if !keep_existing {
+                        browser_audio_watch = None;
+                        match browser_audio::start(Arc::clone(&feed.router), update.caller, update.same_computer, &watch, browser_audio_events.clone()).await {
+                            Ok((running, initial)) => { browser_audio_watch = Some(running); events.push(initial); },
+                            Err(message) => refused.push(refusal(watch, "browser_audio_watch_refused".into(), message)),
+                        }
+                    }
+                } else {
+                    browser_audio_watch = None;
+                }
                 let _ = update.reply.send(refused);
                 events
             }
@@ -1145,6 +1170,17 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                         .is_device_screen_locked(caller, feed.same_computer)
                 }) {
                     call_audio_watch = None;
+                    Vec::new()
+                } else {
+                    vec![event]
+                }
+            }
+            Some(event) = browser_audio_frames.recv(), if browser_audio_watch.is_some() => {
+                if feed.caller.as_ref().is_some_and(|caller| {
+                    feed.router
+                        .is_device_screen_locked(caller, feed.same_computer)
+                }) {
+                    browser_audio_watch = None;
                     Vec::new()
                 } else {
                     vec![event]
@@ -1216,7 +1252,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 if changed.is_err() {
                     return;
                 }
-                if (file_watch.is_some() || call_audio_watch.is_some())
+                if (file_watch.is_some() || call_audio_watch.is_some() || browser_audio_watch.is_some())
                     && feed.caller.as_ref().is_some_and(|caller| {
                         feed.router
                             .is_device_screen_locked(caller, feed.same_computer)
@@ -1224,6 +1260,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 {
                     file_watch = None;
                     call_audio_watch = None;
+                    browser_audio_watch = None;
                 }
                 feed.refresh().await
             }

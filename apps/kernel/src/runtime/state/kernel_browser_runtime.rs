@@ -651,6 +651,58 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.lease_terminal(user, actor)
     }
 
+    /// Row 1347: subscribe a remote viewer to per-tab Opus audio capture on the home browser host.
+    pub(crate) async fn kernel_browser_audio_subscribe(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let host = self.owned.kernel_browser_host.clone();
+        let user = user.to_owned();
+        let tab_id = tab_id.to_owned();
+        tokio::task::spawn_blocking(move || host.audio_subscribe(&user, &tab_id, generation))
+            .await
+            .map_err(|_| host_error("Row 1347: browser audio subscribe task failed".into()))?
+            .map_err(host_error)
+    }
+
+    /// Row 1347: wait for the next batch of Opus frames for an active remote browser audio subscription.
+    pub(crate) async fn kernel_browser_audio_next(
+        &self,
+        user: &str,
+        subscription_id: &str,
+        wait_ms: u32,
+        cancellation: std::sync::Arc<
+            crate::runtime::browser_controller_process::BrowserCancellation,
+        >,
+    ) -> Result<Option<serde_json::Value>, DaemonError> {
+        let host = self.owned.kernel_browser_host.clone();
+        let user = user.to_owned();
+        let subscription_id = subscription_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            host.audio_next(&user, &subscription_id, wait_ms, &cancellation)
+        })
+        .await
+        .map_err(|_| host_error("Row 1347: browser audio next task failed".into()))?
+        .map_err(host_error)
+    }
+
+    /// Row 1347: release a remote viewer's browser audio subscription on disconnect, unwatch, or lock.
+    pub(crate) async fn kernel_browser_audio_unsubscribe(
+        &self,
+        user: &str,
+        subscription_id: &str,
+    ) -> Result<(), DaemonError> {
+        let host = self.owned.kernel_browser_host.clone();
+        let user = user.to_owned();
+        let subscription_id = subscription_id.to_owned();
+        tokio::task::spawn_blocking(move || host.audio_unsubscribe(&user, &subscription_id))
+            .await
+            .map_err(|_| host_error("Row 1347: browser audio unsubscribe task failed".into()))?
+            .map_err(host_error)
+    }
+
     /// MD-3/display: typed internal seam for the coordinator-owned public adapter.
     /// Retains the capture/Vault barrier; never accepts a client-supplied user/actor.
     /// L3: the direct worker frame channel for this user's native displays.

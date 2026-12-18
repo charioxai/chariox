@@ -12,6 +12,7 @@ import * as macos from "./kernel-browser-macos.mjs";
 import { LinuxOwnedDesktop, desktopCommand } from './linux-owned-desktop.mjs';
 import { connectCdpPipe } from './kernel-browser-cdp-pipe.mjs';
 import { fenceScreenshotPresentation } from './browser-capture-presentation.mjs';
+import { TAB_GROUPS_EXTENSION_ID } from './kernel-browser-tab-groups.mjs';
 import { writePolicyLayer } from './kernel-browser-policy.mjs';
 import { browserLaunchFailureReason, classifyBrowserExit, browserExitLogLine } from './kernel-browser-error-label.mjs';
 import { isOwnedAlive, validOwnedPid } from './linux-owned-process.mjs';
@@ -54,6 +55,7 @@ export const launchFlagVisibility = {
   '--remote-debugging-pipe': 'navigator.webdriver (countered)',
   '--no-first-run': 'none', '--no-default-browser-check': 'none', '--hide-crash-restore-bubble': 'none', '--disable-background-networking': 'none',
   '--enable-unsafe-extension-debugging': 'none (the tab-groups component extension is not reachable from a page)',
+  '--allowlisted-extension-id': 'none (allowlists only the kernel tab-groups component extension for chrome.tabCapture; unreachable from pages)',
   '--disable-blink-features': 'navigator.webdriver is false like a Chrome a person starts',
   '--enable-unsafe-swiftshader': 'WebGL exists on a host without a GPU (SwiftShader); a real GPU still wins (listed: webgl)',
   '--enable-features': 'media capabilities: hardware video decode where VA-API exists; overlay scrollbars (a page sees no scrollbar gutter, as on a Mac)',
@@ -89,7 +91,9 @@ export function launchArguments(profile, headless, display = false, scale = 1, v
     // "Restore pages?" bubble would cover the page in the owned window.
     "--hide-crash-restore-bubble", "--disable-background-networking",
     // MP-08/MP-11: the kernel loads its tab-groups component extension over this pipe.
+    // Row 1347: allowlist only the kernel's pinned extension id for tab-only remote audio capture.
     "--enable-unsafe-extension-debugging",
+    `--allowlisted-extension-id=${TAB_GROUPS_EXTENSION_ID}`,
     // The pipe marks the browser as automation-controlled (navigator.webdriver true), which sites such as Google
     // sign-in answer with "This browser or app may not be secure". The person drives this browser like any Chrome.
     "--disable-blink-features=AutomationControlled",
