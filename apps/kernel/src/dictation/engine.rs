@@ -115,7 +115,9 @@ impl SpeechEngine for WhisperEngine {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_no_context(true);
-        params.set_no_timestamps(true);
+        // Keep timestamp tokens enabled so whisper.cpp advances its 30 s seek window accurately
+        // after inter-sentence pauses instead of skipping mid-recording audio on >30 s dictations.
+        params.set_no_timestamps(false);
         params.set_suppress_blank(true);
         params.set_suppress_nst(true);
         state

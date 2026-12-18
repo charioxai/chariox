@@ -1964,3 +1964,202 @@ async fn cold_model_load_does_not_trip_host_wide_partial_breaker() {
     assert_eq!(warm.text, "hola mundo");
     assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[test]
+fn streaming_tracker_prevents_clause_repetition_across_jittered_30s_window_passes() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+    let w30 = PARTIAL_WINDOW_BYTES as u64;
+
+    // Seed <= 30 s multi-clause transcript and commit stable_prefix.
+    let base = "First we checked the room. Again, he's ready to sleep. Just 15 minutes first.";
+    let _ = tracker.record_at(OWNER, "repeat-30s", (1, w30 - 32_000), base, "en", now);
+    let seeded = tracker.record_at(OWNER, "repeat-30s", (1, w30), base, "en", now);
+    assert_eq!(seeded.stable_prefix, base);
+
+    // Four consecutive >30 s rolling window passes where Whisper jitters punctuation and
+    // expands/revises the 3-word tail ("15 minutes first." -> "a 15 minute nap.") so 3+ words
+    // follow the 4-word contiguous anchor "ready to sleep just". Must NEVER repeat the block.
+    let jittered_passes = [
+        "Again. Is ready to sleep? Just a 15 minute nap.",
+        "Again, he is ready to sleep. Just a fifteen minute nap.",
+        "Again. Is ready to sleep? Just 15 minutes first.",
+        "Again, he's ready to sleep? Just a 15 minute nap. Then we head out to the airport.",
+    ];
+    let mut last = seeded;
+    for (idx, window_text) in jittered_passes.iter().enumerate() {
+        let bytes = w30 + ((idx as u64 + 1) * 32_000);
+        last = tracker.record_at(OWNER, "repeat-30s", (1, bytes), window_text, "en", now);
+        assert_starts_with_ci(&last.text, &last.stable_prefix);
+        assert_eq!(
+            last.text.to_lowercase().matches("ready to sleep").count(),
+            1,
+            "pass {idx} repeated clause in {:?}",
+            last.text
+        );
+        assert!(
+            !last.text.to_lowercase().contains("first. nap"),
+            "pass {idx} leaked revised tail word 'nap' into {:?}",
+            last.text
+        );
+    }
+    assert_eq!(
+        last.text,
+        "First we checked the room. Again, he's ready to sleep. Just 15 minutes first. Then we head out to the airport."
+    );
+}
+
+#[test]
+fn streaming_tracker_aligns_heavily_jittered_30s_window_without_breaking_new_speech_jump() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+    let w30 = PARTIAL_WINDOW_BYTES as u64;
+
+    let initial = "Again, he's ready to sleep. Just 15 minutes first.";
+    let _ = tracker.record_at(OWNER, "heavy-jitter", (1, w30 - 32_000), initial, "en", now);
+    let seeded = tracker.record_at(OWNER, "heavy-jitter", (1, w30), initial, "en", now);
+    assert_eq!(seeded.stable_prefix, initial);
+
+    // Every adjacent word pair is broken ("he's" -> "he is", "to" -> "for", "15" -> "fifteen"),
+    // leaving zero 2-word contiguous match, yet the ordered words clearly overlap the same window.
+    let jittered = tracker.record_at(
+        OWNER,
+        "heavy-jitter",
+        (1, w30 + 32_000),
+        "Again? He is ready for sleep, just a fifteen minute nap. Morning arrives soon.",
+        "en",
+        now,
+    );
+    assert_starts_with_ci(&jittered.text, &jittered.stable_prefix);
+    assert_eq!(
+        jittered.text.to_lowercase().matches("ready").count(),
+        1,
+        "heavily jittered window must not duplicate: {:?}",
+        jittered.text
+    );
+    assert!(
+        jittered.text.ends_with("Morning arrives soon."),
+        "new speech after jittered tail must be preserved: {:?}",
+        jittered.text
+    );
+
+    // A genuine >30 s jump to unrelated new speech must still append all new words.
+    let jumped = tracker.record_at(
+        OWNER,
+        "heavy-jitter",
+        (1, w30 + 96_000),
+        "completely unrelated new topic now",
+        "en",
+        now,
+    );
+    assert_starts_with_ci(&jumped.text, &jumped.stable_prefix);
+    assert!(
+        jumped.text.ends_with("completely unrelated new topic now"),
+        "new speech after long pause must not be dropped: {:?}",
+        jumped.text
+    );
+}
+
+#[test]
+fn ensure_starts_with_stable_aligns_word_shifts_and_punctuation_jitter_under_30s() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+
+    let base = "Again, he's ready to sleep. Just 15 minutes first.";
+    let _ = tracker.record_at(OWNER, "shift-u30", (1, 32_000), base, "en", now);
+    let seeded = tracker.record_at(OWNER, "shift-u30", (1, 64_000), base, "en", now);
+    assert_eq!(seeded.stable_prefix, base);
+
+    // Whisper expands "he's" -> "he is really" (+2 words) and jitters punctuation while adding
+    // a new clause under 30 s. Blind slicing at stable_words.len() would replay "minutes first.".
+    let shifted = tracker.record_at(
+        OWNER,
+        "shift-u30",
+        (1, 96_000),
+        "Again. He is really ready to sleep? Just 15 minutes first. Then we leave.",
+        "en",
+        now,
+    );
+    assert_eq!(
+        shifted.text,
+        "Again, he's ready to sleep. Just 15 minutes first. Then we leave."
+    );
+    assert_starts_with_ci(&shifted.text, &shifted.stable_prefix);
+
+    // A confirming pass with punctuation jitter in the prefix must still advance stable_prefix.
+    let confirmed = tracker.record_at(
+        OWNER,
+        "shift-u30",
+        (1, 128_000),
+        "Again. He is really ready to sleep? Just 15 minutes first. Then we leave soon.",
+        "en",
+        now,
+    );
+    assert_eq!(
+        confirmed.text,
+        "Again, he's ready to sleep. Just 15 minutes first. Then we leave soon."
+    );
+    assert_eq!(
+        confirmed.stable_prefix,
+        "Again, he's ready to sleep. Just 15 minutes first. Then we leave"
+    );
+    assert_starts_with_ci(&confirmed.text, &confirmed.stable_prefix);
+}
+
+#[test]
+fn ordered_subsequence_keeps_dense_anchor_when_tail_word_recurs_in_new_speech() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+    let w30 = PARTIAL_WINDOW_BYTES as u64;
+
+    let initial = "Ready to sleep in the";
+    let _ = tracker.record_at(
+        OWNER,
+        "lcs-tail-word",
+        (1, w30 - 32_000),
+        initial,
+        "en",
+        now,
+    );
+    let seeded = tracker.record_at(OWNER, "lcs-tail-word", (1, w30), initial, "en", now);
+    assert_eq!(seeded.stable_prefix, initial);
+
+    // Zero 2-word contiguous match, and final token "the" recurs later in new speech.
+    // The dense 3-word match ("ready", "sleep", "the" ending at word 5) must NOT be clobbered
+    // by the later sparse match ending at word 11.
+    let next = tracker.record_at(
+        OWNER,
+        "lcs-tail-word",
+        (1, w30 + 32_000),
+        "Ready for sleep on the bed now we go to the park",
+        "en",
+        now,
+    );
+    assert_eq!(next.text, "Ready to sleep in the bed now we go to the park");
+    assert_starts_with_ci(&next.text, &next.stable_prefix);
+}
+
+#[test]
+fn ensure_starts_with_stable_prefers_anchor_near_prefix_over_repeated_phrase_in_new_clause() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+
+    let base = "I think we should go now";
+    let _ = tracker.record_at(OWNER, "near-anchor", (1, 32_000), base, "en", now);
+    let seeded = tracker.record_at(OWNER, "near-anchor", (1, 64_000), base, "en", now);
+    assert_eq!(seeded.stable_prefix, base);
+
+    // Prefix shifts by +1 word and revises "think"->"thought" + "now"->"today", while the user
+    // intentionally repeats "we should go" in the new clause. Alignment must lock onto the
+    // occurrence near anchor=2, not the later repetition in the new clause.
+    let next = tracker.record_at(
+        OWNER,
+        "near-anchor",
+        (1, 96_000),
+        "Well I thought we should go today and we should go home",
+        "en",
+        now,
+    );
+    assert_eq!(next.text, "I think we should go now and we should go home");
+    assert_starts_with_ci(&next.text, &next.stable_prefix);
+}

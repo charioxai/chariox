@@ -294,9 +294,10 @@ impl StreamingPartialTracker {
                         &normalized,
                     )
                 };
+                let aligned_text = ensure_starts_with_stable(&raw_full_text, &entry.stable_prefix);
                 let stable_prefix =
-                    stabilize_prefix(&entry.previous_text, &raw_full_text, &entry.stable_prefix);
-                let full_text = ensure_starts_with_stable(&raw_full_text, &stable_prefix);
+                    stabilize_prefix(&entry.previous_text, &aligned_text, &entry.stable_prefix);
+                let full_text = ensure_starts_with_stable(&aligned_text, &stable_prefix);
                 entry.last_processed_bytes = total_bytes;
                 entry.window_start_bytes = window_start_bytes;
                 entry.previous_text = full_text.clone();
@@ -386,6 +387,76 @@ fn normalize_match_token(word: &str) -> String {
     }
 }
 
+/// Returns true when two normalized tokens are identical or share a >= 4-char prefix
+/// (covering minor inflectional revisions such as "minute"/"minutes" or "partial"/"partials").
+fn tokens_roughly_match(a: &str, b: &str) -> bool {
+    a == b || (a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Estimates how many tokens at the start of `win_tail_norm` correspond to the already-committed
+/// tail `prev_tail_norm` (handling +/- 2 word insertions or contractions so revised tail words
+/// are neither leaked nor duplicated while truly new speech after the tail is preserved).
+fn advance_past_revised_tail(prev_tail_norm: &[String], win_tail_norm: &[String]) -> usize {
+    if prev_tail_norm.is_empty() || win_tail_norm.is_empty() {
+        return 0;
+    }
+    for p_idx in (0..prev_tail_norm.len()).rev() {
+        let lo = p_idx.saturating_sub(2);
+        let hi = (p_idx + 2).min(win_tail_norm.len() - 1);
+        if lo <= hi {
+            for w_idx in (lo..=hi).rev() {
+                if tokens_roughly_match(&prev_tail_norm[p_idx], &win_tail_norm[w_idx]) {
+                    let remaining = prev_tail_norm.len() - 1 - p_idx;
+                    return (w_idx + 1 + remaining).min(win_tail_norm.len());
+                }
+            }
+        }
+    }
+    prev_tail_norm.len().min(win_tail_norm.len())
+}
+
+/// Ordered-subsequence fallback when Whisper jitters adjacent words across the same 30 s window
+/// so no 2-word contiguous run survives. Returns `(prev_end, win_end)` only when at least 3 words
+/// align in order and cover at least half of `window_norm[..win_end]`.
+fn ordered_subsequence_anchor(
+    prev_tail_norm: &[String],
+    window_norm: &[String],
+) -> Option<(usize, usize)> {
+    let m = prev_tail_norm.len();
+    let n = window_norm.len();
+    if m < 3 || n < 4 {
+        return None;
+    }
+    let mut prev_row = vec![0usize; n + 1];
+    let mut curr_row = vec![0usize; n + 1];
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (i, prev_tok) in prev_tail_norm.iter().enumerate() {
+        curr_row[0] = 0;
+        let prev_end = i + 1;
+        for (j, win_tok) in window_norm.iter().enumerate() {
+            let win_end = j + 1;
+            if prev_tok == win_tok {
+                let len = prev_row[j] + 1;
+                curr_row[win_end] = len;
+                if len >= 3
+                    && len * 2 >= win_end
+                    && best.is_none_or(|(best_len, best_i, best_j)| {
+                        len > best_len
+                            || (len == best_len
+                                && (prev_end > best_i || (prev_end == best_i && win_end < best_j)))
+                    })
+                {
+                    best = Some((len, prev_end, win_end));
+                }
+            } else {
+                curr_row[win_end] = prev_row[win_end].max(curr_row[j]);
+            }
+        }
+        std::mem::swap(&mut prev_row, &mut curr_row);
+    }
+    best.map(|(_, prev_end, win_end)| (prev_end, win_end))
+}
+
 /// Aligns a trailing 30 s window transcript against the previously stitched full
 /// transcript using case-insensitive, edge-punctuation-normalized interior word overlap
 /// so committed leading words are never dropped or duplicated past [`PARTIAL_WINDOW_BYTES`].
@@ -412,21 +483,26 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
         .count()
         .min(prev_words.len());
     let max_overlap = prev_norm.len().min(window_norm.len());
-    let mut best_match: Option<(usize, usize, usize)> = None;
+    let tail_search_limit = (window_norm.len() + 8).min(prev_norm.len());
+    let mut best_match: Option<(usize, usize)> = None;
 
-    // 1. Align the longest contiguous >= 2-word overlap ending within 0..=2 words of
-    //    prev_words' tail against any interior position in window_words (handles truncated
-    //    left-edge words at the 30 s cut and mid-window/tail word or punctuation revisions).
+    // 1. Align the longest contiguous >= 2-word overlap within the trailing window region of
+    //    prev_words against any interior position in window_words (handles truncated left-edge
+    //    words at the 30 s cut and multi-word tail/punctuation revisions).
     if max_overlap >= 2 {
         'search: for overlap in (2..=max_overlap).rev() {
-            let max_discard = (prev_norm.len() - overlap).min(2);
+            let max_discard = if overlap >= 3 {
+                tail_search_limit.saturating_sub(overlap)
+            } else {
+                (prev_norm.len() - overlap).min(6)
+            };
             for discarded_tail in 0..=max_discard {
                 let anchor = prev_norm.len() - overlap - discarded_tail;
                 for win_start in (0..=(window_norm.len() - overlap)).rev() {
                     if prev_norm[anchor..anchor + overlap]
                         == window_norm[win_start..win_start + overlap]
                     {
-                        best_match = Some((anchor, win_start, overlap));
+                        best_match = Some((anchor + overlap, win_start + overlap));
                         break 'search;
                     }
                 }
@@ -440,18 +516,38 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
     if best_match.is_none() {
         let last_anchor = prev_norm.len() - 1;
         if window_norm[0] == prev_norm[last_anchor] {
-            best_match = Some((last_anchor, 0, 1));
+            best_match = Some((last_anchor + 1, 1));
         }
     }
 
-    let (anchor, win_start, overlap) = best_match.unwrap_or((prev_words.len(), 0, 0));
-    let matched_prev_end = anchor + overlap;
-    // Preserve any already-committed stable_prefix words if Whisper lexically revised the
-    // final 1..=2 committed words (e.g. "partials" -> "partial" or "ten" -> "10"), skipping
-    // the corresponding revised slots in window_words instead of duplicating the 30 s window.
-    let prev_keep = matched_prev_end.max(stable_len);
-    let skipped_revised = prev_keep.saturating_sub(matched_prev_end);
-    let win_resume = (win_start + overlap + skipped_revised).min(window_words.len());
+    // 3. Fall back to ordered-subsequence alignment over the trailing window region when heavy
+    //    lexical jitter breaks every 2-word contiguous run inside the same 30 s window.
+    if best_match.is_none() {
+        let prev_offset = prev_norm.len().saturating_sub(tail_search_limit);
+        if let Some((rel_prev_end, win_end)) =
+            ordered_subsequence_anchor(&prev_norm[prev_offset..], &window_norm)
+        {
+            best_match = Some((prev_offset + rel_prev_end, win_end));
+        }
+    }
+
+    let (prev_keep, win_resume) = if let Some((matched_prev_end, matched_win_end)) = best_match {
+        // Preserve any already-committed stable_prefix words if Whisper lexically revised or
+        // expanded the committed tail, advancing past the revised span in window_words instead
+        // of duplicating the 30 s window or leaking revised tail words.
+        let prev_keep = matched_prev_end.max(stable_len);
+        let skip = if prev_keep > matched_prev_end {
+            advance_past_revised_tail(
+                &prev_norm[matched_prev_end..prev_keep],
+                &window_norm[matched_win_end..],
+            )
+        } else {
+            0
+        };
+        (prev_keep, (matched_win_end + skip).min(window_words.len()))
+    } else {
+        (prev_words.len(), 0)
+    };
 
     let mut combined =
         Vec::with_capacity(prev_keep + window_words.len().saturating_sub(win_resume));
@@ -460,7 +556,9 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
     ensure_starts_with_stable(&combined.join(" "), stable_prefix)
 }
 
-/// Ensures `text` starts case-insensitively with `stable_prefix` on word boundaries.
+/// Ensures `text` starts case-insensitively with `stable_prefix` on word boundaries, aligning
+/// against punctuation jitter or word insertions/contractions inside `stable_prefix` so
+/// committed clauses are never replayed.
 fn ensure_starts_with_stable(text: &str, stable_prefix: &str) -> String {
     let stable_words: Vec<&str> = stable_prefix.split_whitespace().collect();
     if stable_words.is_empty() {
@@ -475,17 +573,76 @@ fn ensure_starts_with_stable(text: &str, stable_prefix: &str) -> String {
     if starts_with_stable {
         return text.to_string();
     }
-    let mut combined = Vec::with_capacity(text_words.len().max(stable_words.len()));
-    combined.extend_from_slice(&stable_words);
-    if text_words.len() > stable_words.len() {
+
+    let stable_norm: Vec<String> = stable_words
+        .iter()
+        .map(|word| normalize_match_token(word))
+        .collect();
+    let text_norm: Vec<String> = text_words
+        .iter()
+        .map(|word| normalize_match_token(word))
+        .collect();
+
+    if text_norm.len() >= stable_norm.len() && text_norm[..stable_norm.len()] == stable_norm[..] {
+        let mut combined = Vec::with_capacity(text_words.len());
+        combined.extend_from_slice(&stable_words);
         combined.extend_from_slice(&text_words[stable_words.len()..]);
+        return combined.join(" ");
     }
+
+    let min_overlap = if stable_norm.len() == 1 { 1 } else { 2 };
+    let search_end = (stable_norm.len() + 8).min(text_norm.len());
+    let max_overlap = stable_norm.len().min(search_end);
+    let mut aligned_resume: Option<usize> = None;
+
+    if max_overlap >= min_overlap {
+        'align: for overlap in (min_overlap..=max_overlap).rev() {
+            let max_discard = if overlap >= 3 {
+                (stable_norm.len() - overlap).min(6)
+            } else {
+                (stable_norm.len() - overlap).min(3)
+            };
+            for discarded_tail in 0..=max_discard {
+                let anchor = stable_norm.len() - overlap - discarded_tail;
+                if let Some(text_start) = (0..=(search_end - overlap))
+                    .filter(|&text_start| {
+                        stable_norm[anchor..anchor + overlap]
+                            == text_norm[text_start..text_start + overlap]
+                    })
+                    .min_by_key(|&text_start| {
+                        (
+                            text_start.abs_diff(anchor),
+                            usize::from(text_start < anchor),
+                        )
+                    })
+                {
+                    let matched_stable_end = anchor + overlap;
+                    let matched_text_end = text_start + overlap;
+                    let skip = if matched_stable_end < stable_norm.len() {
+                        advance_past_revised_tail(
+                            &stable_norm[matched_stable_end..],
+                            &text_norm[matched_text_end..],
+                        )
+                    } else {
+                        0
+                    };
+                    aligned_resume = Some((matched_text_end + skip).min(text_words.len()));
+                    break 'align;
+                }
+            }
+        }
+    }
+
+    let resume = aligned_resume.unwrap_or_else(|| stable_words.len().min(text_words.len()));
+    let mut combined = Vec::with_capacity(stable_words.len() + text_words.len() - resume);
+    combined.extend_from_slice(&stable_words);
+    combined.extend_from_slice(&text_words[resume..]);
     combined.join(" ")
 }
 
-/// Computes the longest common case-insensitive word prefix between consecutive partial
-/// hypotheses (LocalAgreement-2) while monotonically extending `existing_stable` so
-/// committed words never flicker in the composer.
+/// Computes the longest common case-insensitive, edge-punctuation-normalized word prefix
+/// between consecutive partial hypotheses (LocalAgreement-2) while monotonically extending
+/// `existing_stable` so committed words never flicker in the composer.
 pub fn stabilize_prefix(prev_text: &str, next_text: &str, existing_stable: &str) -> String {
     let existing_words: Vec<&str> = existing_stable.split_whitespace().collect();
     let prev_words: Vec<&str> = prev_text.split_whitespace().collect();
@@ -494,7 +651,7 @@ pub fn stabilize_prefix(prev_text: &str, next_text: &str, existing_stable: &str)
     let common_len = prev_words
         .iter()
         .zip(next_words.iter())
-        .take_while(|(prev, next)| prev.to_lowercase() == next.to_lowercase())
+        .take_while(|(prev, next)| normalize_match_token(prev) == normalize_match_token(next))
         .count();
 
     if common_len <= existing_words.len() {
@@ -504,7 +661,7 @@ pub fn stabilize_prefix(prev_text: &str, next_text: &str, existing_stable: &str)
     let extends_existing = existing_words
         .iter()
         .zip(next_words.iter())
-        .all(|(stable, next)| stable.to_lowercase() == next.to_lowercase());
+        .all(|(stable, next)| normalize_match_token(stable) == normalize_match_token(next));
 
     if !extends_existing {
         return existing_words.join(" ");
