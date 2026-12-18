@@ -1418,6 +1418,15 @@ async fn assistant_and_room_normal_notices_deliver_as_banner_and_sound_until_rea
         todo_default.origin.app_id.as_deref(),
         Some("install:inst-todo")
     );
+    assert!(matches!(
+        &todo_default.origin.item_target,
+        Some(crate::local::PersonInboxItemTarget::OpenApp {
+            app_id,
+            item_id: None,
+            item_data: None,
+            ..
+        }) if app_id == "install:inst-todo"
+    ));
     assert_eq!(todo_default.delivery, PersonInboxDelivery::BannerAndSound);
 
     // Turning ToDo's Banner switch off (CenterOnly) drops delivery to CenterOnly.

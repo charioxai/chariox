@@ -796,12 +796,17 @@ impl OwnedInbox {
                 PersonInboxCardOriginInfo {
                     kind: PersonInboxCardOriginKind::App,
                     label: display_name.clone(),
-                    app_id: Some(app_id),
+                    app_id: Some(app_id.clone()),
                     app_name: Some(display_name),
                     agent_id: Some(notice.agent_id.clone()),
                     agent_name: None,
                     room_title: None,
-                    item_target: None,
+                    item_target: Some(PersonInboxItemTarget::OpenApp {
+                        kernel_id: self.kernel_id.clone(),
+                        app_id,
+                        item_id: None,
+                        item_data: None,
+                    }),
                 },
                 delivery,
             ));
