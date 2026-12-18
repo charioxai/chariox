@@ -226,6 +226,23 @@ impl DictationService {
             .is_ok_and(|meta| meta.len() == self.spec.size_bytes)
     }
 
+    /// True when an active upload holds only near-digital-zero audio (`<= -85 dBFS`, e.g.
+    /// `-96 dBFS` captured while PipeWire's default audio source is muted).
+    pub(crate) fn upload_is_silent(&self, owner: &str, upload_id: &str) -> bool {
+        const MUTED_SILENCE_DBFS: f32 = -85.0;
+        self.lock()
+            .uploads
+            .rms_dbfs(owner, upload_id)
+            .is_some_and(|rms| rms <= MUTED_SILENCE_DBFS)
+    }
+
+    /// Discards an upload whose recording came from a muted microphone so it does not linger.
+    pub(crate) fn discard_upload(&self, owner: &str, upload_id: &str) {
+        let mut inner = self.lock();
+        inner.partials.clear(owner, upload_id);
+        let _ = inner.uploads.take(owner, upload_id);
+    }
+
     fn status(&self, owner: &str) -> DictationStatus {
         let inner = self.lock();
         let model = if self.model_ready() {

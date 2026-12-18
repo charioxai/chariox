@@ -647,6 +647,10 @@ impl CallService {
             Err(error) => {
                 self.finish_action(call_id, None);
                 refused(&error);
+                if matches!(&error, DaemonError::RelayTransport { code, .. } if code == "calls_mic_muted")
+                {
+                    return Err(error);
+                }
                 Err(refuse(
                     "call_audio_route_refused",
                     "The phone could not confirm the microphone or speaker change. Try again.",
