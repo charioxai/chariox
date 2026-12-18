@@ -89,7 +89,7 @@ fn end(snapshot: &mut CallSnapshot, reason: CallEndReason, by: Option<CallActor>
 }
 
 /// A call the kernel dialled, as it stands right after dialling.
-pub(super) fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapshot {
+fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapshot {
     let mut snapshot = new_snapshot(call, CallDirection::Outgoing, now_ms);
     snapshot.number = Some(number.to_string());
     snapshot.state = match call.state {
@@ -708,6 +708,69 @@ impl CallService {
         }
     }
 
+    /// Reserves or upgrades the single `TrackedCall` for an outgoing modem call right after dialing,
+    /// before any audio-setup `.await`, so `reconcile` can never spawn a second `call_id` for the
+    /// same `(modem_id, modem_call_id)` (row 1370).
+    ///
+    /// If `reconcile` already saw the call on the modem while `dial()` awaited, this reuses that
+    /// entry's `call_id` so call history updates the same row instead of duplicating it.
+    pub(super) fn reserve_outgoing_tracked(
+        &self,
+        modem_id: &str,
+        call: &ModemCall,
+        number: &str,
+        now_ms: u64,
+        contact_lookup_attempted: bool,
+        configure: impl FnOnce(&mut CallSnapshot),
+    ) -> CallSnapshot {
+        let mut state = self.lock();
+        if let Some(existing_id) = state.calls.iter().find_map(|(call_id, tracked)| {
+            (tracked.modem_id == modem_id && tracked.modem_call_id == call.id)
+                .then(|| call_id.clone())
+        }) {
+            let tracked = state.calls.get_mut(&existing_id).expect("matched call_id");
+            tracked.snapshot.number = Some(number.to_string());
+            if tracked.snapshot.state == CallState::Dialing
+                && call.state == ModemCallState::RingingOut
+            {
+                tracked.snapshot.state = CallState::RingingOut;
+            } else if call.state == ModemCallState::Active
+                && tracked.snapshot.state != CallState::Active
+            {
+                tracked.snapshot.state = CallState::Active;
+                tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
+            }
+            configure(&mut tracked.snapshot);
+            tracked.acting = true;
+            tracked.contact_lookup_attempted |= contact_lookup_attempted;
+            return tracked.snapshot.clone();
+        }
+        let mut snapshot = outgoing_snapshot(call, number, now_ms);
+        configure(&mut snapshot);
+        state.calls.insert(
+            snapshot.call_id.clone(),
+            TrackedCall {
+                modem_id: modem_id.to_string(),
+                modem_call_id: call.id.clone(),
+                snapshot: snapshot.clone(),
+                acting: true,
+                routing: false,
+                contact_lookup_attempted,
+            },
+        );
+        snapshot
+    }
+
+    pub(super) fn finish_outgoing_tracked(&self, call_id: &str) {
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            tracked.acting = false;
+        }
+    }
+
+    pub(super) fn cancel_outgoing_tracked(&self, call_id: &str) {
+        self.lock().calls.remove(call_id);
+    }
+
     /// Dials a number for the person. An agent never calls an emergency number; other agent calls come with the
     /// agent binding.
     pub async fn place(&self, number: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
@@ -721,6 +784,12 @@ impl CallService {
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
         let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
+        let snapshot =
+            self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, false, |s| {
+                s.handler = CallHandler::Person;
+                s.audio_owner = Some(CallAudioOwner::Phone);
+                s.audit.handler_chosen_by = Some(actor);
+            });
         // The person's call never waits on the phone's call audio: without it the phone still carries the call.
         self.lock().active_calls.insert(
             (modem_id.clone(), call.id.clone()),
@@ -732,21 +801,7 @@ impl CallService {
             },
         );
         self.start_person_audio(&modem_id, &call.id).await;
-        let mut snapshot = outgoing_snapshot(&call, &number, now_ms);
-        snapshot.handler = CallHandler::Person;
-        snapshot.audio_owner = Some(CallAudioOwner::Phone);
-        snapshot.audit.handler_chosen_by = Some(actor);
-        self.lock().calls.insert(
-            snapshot.call_id.clone(),
-            TrackedCall {
-                modem_id,
-                modem_call_id: call.id,
-                snapshot: snapshot.clone(),
-                acting: false,
-                routing: false,
-                contact_lookup_attempted: false,
-            },
-        );
+        self.finish_outgoing_tracked(&snapshot.call_id);
         Ok(snapshot)
     }
 }

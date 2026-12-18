@@ -506,17 +506,29 @@ impl CallService {
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
         let call = self.dial(&modem_id, &number).await?;
+        let now_ms = crate::session::unix_epoch_ms();
+        let mut snapshot =
+            self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, true, |s| {
+                s.audit.handler_chosen_by = Some(actor);
+                bind(s, &binding);
+                if let LiveVoicePick::StepByStep {
+                    reason: fallback_reason,
+                } = &plan
+                {
+                    VoiceAudit::cascade(fallback_reason.clone()).apply(s);
+                }
+            });
         let handle = match self
             .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
             .await
         {
             Ok(handle) => handle,
             Err(error) => {
+                self.cancel_outgoing_tracked(&snapshot.call_id);
                 let _ = self.backend.hangup_call(&modem_id, &call.id).await;
                 return Err(error);
             }
         };
-        let now_ms = crate::session::unix_epoch_ms();
         self.lock().active_calls.insert(
             (modem_id.clone(), call.id.clone()),
             super::ActiveCall {
@@ -526,15 +538,6 @@ impl CallService {
                 started_at_ms: now_ms,
             },
         );
-        let mut snapshot = super::book::outgoing_snapshot(&call, &number, now_ms);
-        snapshot.audit.handler_chosen_by = Some(actor);
-        bind(&mut snapshot, &binding);
-        if let LiveVoicePick::StepByStep {
-            reason: fallback_reason,
-        } = &plan
-        {
-            VoiceAudit::cascade(fallback_reason.clone()).apply(&mut snapshot);
-        }
         let conversation = self.new_conversation(&snapshot.call_id, &binding, &plan);
         self.prune_ended_agent_calls_for(&binding.session_id, &binding.agent_id);
         self.agent_calls
@@ -556,17 +559,13 @@ impl CallService {
                     requester: None,
                 },
             );
-        self.lock().calls.insert(
-            snapshot.call_id.clone(),
-            TrackedCall {
-                modem_id,
-                modem_call_id: call.id,
-                snapshot: snapshot.clone(),
-                acting: false,
-                routing: false,
-                contact_lookup_attempted: true,
-            },
-        );
+        self.finish_outgoing_tracked(&snapshot.call_id);
+        if snapshot.state == CallState::Active {
+            self.start_answered_agent_voice(&snapshot.call_id).await;
+            if let Some(updated) = self.open_call(&snapshot.call_id) {
+                snapshot = updated;
+            }
+        }
         Ok(PlaceOutcome::Placed(Box::new(snapshot)))
     }
 
