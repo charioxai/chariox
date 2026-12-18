@@ -46,6 +46,8 @@ pub(crate) struct AppViewAssets {
     /// Entry path relative to `ui/`.
     pub(crate) entry: String,
     pub(crate) assets: Vec<AppViewAsset>,
+    /// Manifest-declared read-only idempotent tool names for this release.
+    pub(crate) idempotent_tools: Vec<String>,
 }
 
 impl DurableKernelStateStore {
@@ -114,10 +116,16 @@ impl DurableKernelStateStore {
                 bytes: bytes.to_vec(),
             });
         }
+        let idempotent_tools = verified
+            .release_manifest()
+            .wasm()
+            .map(|manifest| manifest.idempotent_tools.clone())
+            .unwrap_or_default();
         Ok(AppViewAssets {
             generation: release.generation(),
             entry,
             assets,
+            idempotent_tools,
         })
     }
 }

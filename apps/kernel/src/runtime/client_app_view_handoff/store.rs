@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -21,6 +22,37 @@ use super::{
 
 /// TTL for abandoned in-progress chunked draft uploads before automatic reclamation.
 pub const UPLOAD_TTL_MS: u64 = 60_000;
+/// Maximum retained terminal operation receipt rows before oldest ordinary `Committed`
+/// receipts are evicted.
+pub const MAX_RETAINED_RECEIPT_ROWS: usize = 2_048;
+/// Maximum retained `state_json` bytes across terminal operation receipts (8 MiB).
+pub const MAX_RETAINED_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
+/// Retention window for unpinned handoff drafts before automatic deletion (24 hours).
+pub const UNPINNED_DRAFT_RETENTION_MS: u64 = RECEIPT_RETENTION_MS;
+/// Minimum wall-clock interval between periodic maintenance sweeps (60 seconds).
+const MAINTENANCE_INTERVAL_MS: u64 = 60_000;
+/// Number of settled operations / unpins between periodic maintenance sweeps.
+const MAINTENANCE_WRITE_STRIDE: u64 = 64;
+/// Maximum pages reclaimed per incremental vacuum step (~1 MiB at 4 KiB pages).
+const INCREMENTAL_VACUUM_PAGES: i64 = 256;
+/// Freelist threshold (4 MiB) above which startup/explicit maintenance runs a full `VACUUM`.
+const FULL_VACUUM_FREELIST_BYTES: i64 = 4 * 1024 * 1024;
+/// Minimum Unix-epoch timestamp (2001-09-09 UTC) treated as a real wall-clock timestamp
+/// during startup expiry pruning so synthetic unit-test clocks (e.g. `t = 5_000`) are not
+/// evicted merely because the store was reopened under wall-clock `SystemTime::now()`.
+const MIN_WALL_CLOCK_MS: u64 = 1_000_000_000_000;
+/// Batch size when trimming excess ordinary `Committed` receipts.
+const OVERFLOW_DELETE_BATCH: i64 = 256;
+
+/// Summary of rows pruned and space reclaimed by `HandoffStore::prune_and_compact`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandoffMaintenanceReport {
+    pub expired_receipts_deleted: usize,
+    pub overflow_receipts_deleted: usize,
+    pub expired_drafts_deleted: usize,
+    pub full_vacuumed: bool,
+    pub incremental_vacuumed: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiptAdmission {
@@ -49,6 +81,8 @@ struct PendingUpload {
 pub struct HandoffStore {
     conn: Arc<Mutex<Connection>>,
     uploads: Arc<Mutex<BTreeMap<String, PendingUpload>>>,
+    last_maintenance_ms: Arc<AtomicU64>,
+    writes_since_maintenance: Arc<AtomicU64>,
 }
 
 impl HandoffStore {
@@ -65,7 +99,17 @@ impl HandoffStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, HandoffError> {
+    fn init(mut conn: Connection) -> Result<Self, HandoffError> {
+        // On a brand-new database (0 pages), setting `auto_vacuum = INCREMENTAL` before
+        // creating tables takes effect immediately with zero `VACUUM` overhead. Existing
+        // databases still on `auto_vacuum = 0` are converted by startup compaction below.
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        if page_count == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -86,6 +130,10 @@ impl HandoffStore {
              );
              CREATE INDEX IF NOT EXISTS app_view_receipts_pending_idx
                  ON app_view_operation_receipts (owner_id, installation_id, generation);
+             CREATE INDEX IF NOT EXISTS app_view_receipts_retain_idx
+                 ON app_view_operation_receipts (retain_until_ms);
+             CREATE INDEX IF NOT EXISTS app_view_receipts_updated_idx
+                 ON app_view_operation_receipts (updated_ms);
              CREATE TABLE IF NOT EXISTS app_view_handoff_drafts (
                  ref_id TEXT PRIMARY KEY,
                  owner_id TEXT NOT NULL,
@@ -102,6 +150,8 @@ impl HandoffStore {
              );
              CREATE INDEX IF NOT EXISTS app_view_handoff_drafts_owner_idx
                  ON app_view_handoff_drafts (owner_id, installation_id, pinned);
+             CREATE INDEX IF NOT EXISTS app_view_handoff_drafts_unpinned_idx
+                 ON app_view_handoff_drafts (pinned, unpinned_ms);
              CREATE TABLE IF NOT EXISTS app_view_handoff_checkpoints (
                  owner_id TEXT NOT NULL,
                  installation_id TEXT NOT NULL,
@@ -133,9 +183,21 @@ impl HandoffStore {
             params![recovered_json, now_ms as i64, retain_until as i64],
         )
         .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        // Prune expired/overflow receipts & unpinned drafts on startup and compact legacy
+        // `auto_vacuum = 0` or heavily fragmented databases back down to their working set.
+        let _ = prune_and_compact_conn(
+            &mut conn,
+            now_ms,
+            MAX_RETAINED_RECEIPT_ROWS,
+            MAX_RETAINED_RECEIPT_BYTES,
+            true,
+            true,
+        )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             uploads: Arc::new(Mutex::new(BTreeMap::new())),
+            last_maintenance_ms: Arc::new(AtomicU64::new(0)),
+            writes_since_maintenance: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -368,6 +430,7 @@ impl HandoffStore {
         .map_err(|err| HandoffError::Storage(err.to_string()))?;
         tx.commit()
             .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        self.maybe_maintain_locked(&mut conn, now_ms);
         receipt.state = next_state;
         receipt.updated_ms = now_ms;
         receipt.retain_until_ms = retain_until_ms;
@@ -397,28 +460,16 @@ impl HandoffStore {
             .conn
             .lock()
             .map_err(|_| HandoffError::Storage("handoff store lock poisoned".into()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT state_json FROM app_view_operation_receipts
-                 WHERE owner_id = ?1 AND installation_id = ?2 AND generation = ?3",
-            )
-            .map_err(|err| HandoffError::Storage(err.to_string()))?;
-        let rows = stmt
-            .query_map(
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM app_view_operation_receipts
+                 WHERE owner_id = ?1 AND installation_id = ?2 AND generation = ?3
+                   AND state_json = '{\"kind\":\"pending\"}'",
                 params![owner_id, installation_id, generation as i64],
-                |row| row.get::<_, String>(0),
+                |row| row.get(0),
             )
             .map_err(|err| HandoffError::Storage(err.to_string()))?;
-        let mut count = 0usize;
-        for row in rows {
-            let state_json = row.map_err(|err| HandoffError::Storage(err.to_string()))?;
-            let state: OperationState = serde_json::from_str(&state_json)
-                .map_err(|err| HandoffError::Storage(err.to_string()))?;
-            if matches!(state, OperationState::Pending) {
-                count += 1;
-            }
-        }
-        Ok(count)
+        Ok(count.max(0) as usize)
     }
 
     /// Purges only expired terminal receipts past their >= 24h `retain_until_ms` window.
@@ -436,6 +487,63 @@ impl HandoffStore {
             )
             .map_err(|err| HandoffError::Storage(err.to_string()))?;
         Ok(deleted)
+    }
+
+    /// Prunes expired receipts, expired unpinned drafts, and excess ordinary `Committed`
+    /// receipts past the configured row/byte budget, then reclaims freed pages.
+    pub fn prune_and_compact(&self, now_ms: u64) -> Result<HandoffMaintenanceReport, HandoffError> {
+        self.prune_and_compact_with_limits(
+            now_ms,
+            MAX_RETAINED_RECEIPT_ROWS,
+            MAX_RETAINED_RECEIPT_BYTES,
+        )
+    }
+
+    /// Prunes and compacts with explicit row/byte caps (also used by unit tests).
+    pub fn prune_and_compact_with_limits(
+        &self,
+        now_ms: u64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<HandoffMaintenanceReport, HandoffError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HandoffError::Storage("handoff store lock poisoned".into()))?;
+        let report = prune_and_compact_conn(&mut conn, now_ms, max_rows, max_bytes, true, false)?;
+        self.last_maintenance_ms.store(now_ms, Ordering::Relaxed);
+        self.writes_since_maintenance.store(0, Ordering::Relaxed);
+        Ok(report)
+    }
+
+    fn maybe_maintain_locked(&self, conn: &mut Connection, now_ms: u64) {
+        let writes = self
+            .writes_since_maintenance
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let last = self.last_maintenance_ms.load(Ordering::Relaxed);
+        let due_by_time = last > 0 && now_ms.saturating_sub(last) >= MAINTENANCE_INTERVAL_MS;
+        if writes < MAINTENANCE_WRITE_STRIDE && !due_by_time {
+            if last == 0 {
+                let _ = self.last_maintenance_ms.compare_exchange(
+                    0,
+                    now_ms,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            return;
+        }
+        self.writes_since_maintenance.store(0, Ordering::Relaxed);
+        self.last_maintenance_ms.store(now_ms, Ordering::Relaxed);
+        let _ = prune_and_compact_conn(
+            conn,
+            now_ms,
+            MAX_RETAINED_RECEIPT_ROWS,
+            MAX_RETAINED_RECEIPT_BYTES,
+            false,
+            false,
+        );
     }
 
     /// Durably persists a `HandoffCheckpoint` (including write-ahead `possibly_sent` or
@@ -767,7 +875,7 @@ impl HandoffStore {
         ref_id: &str,
         now_ms: u64,
     ) -> Result<bool, HandoffError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| HandoffError::Storage("handoff store lock poisoned".into()))?;
@@ -779,8 +887,168 @@ impl HandoffStore {
                 params![now_ms as i64, ref_id, owner_id, installation_id],
             )
             .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        if changed > 0 {
+            self.maybe_maintain_locked(&mut conn, now_ms);
+        }
         Ok(changed > 0)
     }
+}
+
+fn prune_and_compact_conn(
+    conn: &mut Connection,
+    now_ms: u64,
+    max_rows: usize,
+    max_bytes: usize,
+    allow_full_vacuum: bool,
+    wall_clock_only: bool,
+) -> Result<HandoffMaintenanceReport, HandoffError> {
+    let min_created_ms = if wall_clock_only {
+        MIN_WALL_CLOCK_MS as i64
+    } else {
+        0
+    };
+    let expired_receipts_deleted = conn
+        .execute(
+            "DELETE FROM app_view_operation_receipts
+             WHERE created_ms >= ?2
+               AND retain_until_ms <= ?1
+               AND state_json != '{\"kind\":\"pending\"}'",
+            params![now_ms as i64, min_created_ms],
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+
+    let expired_drafts_deleted = if now_ms >= UNPINNED_DRAFT_RETENTION_MS {
+        let unpinned_cutoff = now_ms - UNPINNED_DRAFT_RETENTION_MS;
+        conn.execute(
+            "DELETE FROM app_view_handoff_drafts
+             WHERE pinned = 0
+               AND created_ms >= ?2
+               AND unpinned_ms IS NOT NULL
+               AND unpinned_ms <= ?1",
+            params![unpinned_cutoff as i64, min_created_ms],
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?
+    } else {
+        0
+    };
+
+    let mut overflow_receipts_deleted = 0usize;
+
+    // Cap total terminal receipt rows and payload bytes by evicting the oldest ordinary
+    // `Committed` (`prepare_save = 0`) rows first, keeping `Pending`, `prepare_save`,
+    // `NotAdmitted`, `UpdatePreempted`, and `TerminalOutcome` receipts intact for their
+    // full 24h retention window.
+    loop {
+        let (total_rows, total_bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(state_json AS BLOB))), 0)
+                 FROM app_view_operation_receipts
+                 WHERE state_json != '{\"kind\":\"pending\"}'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        let mut rem_rows = total_rows.max(0) as usize;
+        let mut rem_bytes = total_bytes.max(0) as usize;
+        if rem_rows <= max_rows && rem_bytes <= max_bytes {
+            break;
+        }
+        let candidates: Vec<(i64, usize)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid, LENGTH(CAST(state_json AS BLOB))
+                     FROM app_view_operation_receipts
+                     WHERE prepare_save = 0
+                       AND state_json LIKE '{\"kind\":\"committed\"%'
+                     ORDER BY updated_ms ASC, rowid ASC
+                     LIMIT ?1",
+                )
+                .map_err(|err| HandoffError::Storage(err.to_string()))?;
+            let rows = stmt
+                .query_map(params![OVERFLOW_DELETE_BATCH], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+                })
+                .map_err(|err| HandoffError::Storage(err.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| HandoffError::Storage(err.to_string()))?);
+            }
+            out
+        };
+        if candidates.is_empty() {
+            break;
+        }
+        let mut to_delete = Vec::new();
+        for (rowid, bytes) in candidates {
+            if rem_rows <= max_rows && rem_bytes <= max_bytes {
+                break;
+            }
+            to_delete.push(rowid);
+            rem_rows = rem_rows.saturating_sub(1);
+            rem_bytes = rem_bytes.saturating_sub(bytes);
+        }
+        if to_delete.is_empty() {
+            break;
+        }
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        let mut deleted = 0usize;
+        for rowid in to_delete {
+            deleted += tx
+                .execute(
+                    "DELETE FROM app_view_operation_receipts WHERE rowid = ?1",
+                    params![rowid],
+                )
+                .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        if deleted == 0 {
+            break;
+        }
+        overflow_receipts_deleted += deleted;
+    }
+
+    let auto_vacuum: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+    let freelist_count: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+    let freelist_bytes = freelist_count.saturating_mul(page_size);
+    let total_deleted =
+        expired_receipts_deleted + overflow_receipts_deleted + expired_drafts_deleted;
+
+    let mut full_vacuumed = false;
+    let mut incremental_vacuumed = false;
+    if allow_full_vacuum && (auto_vacuum != 2 || freelist_bytes >= FULL_VACUUM_FREELIST_BYTES) {
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        full_vacuumed = true;
+    } else if total_deleted > 0 || freelist_count > 0 {
+        conn.execute_batch(&format!(
+            "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES});
+             PRAGMA wal_checkpoint(PASSIVE);"
+        ))
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        incremental_vacuumed = true;
+    }
+
+    Ok(HandoffMaintenanceReport {
+        expired_receipts_deleted,
+        overflow_receipts_deleted,
+        expired_drafts_deleted,
+        full_vacuumed,
+        incremental_vacuumed,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

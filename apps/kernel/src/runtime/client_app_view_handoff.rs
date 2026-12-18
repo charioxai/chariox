@@ -38,7 +38,11 @@ pub use checkpoint::{
     deterministic_handoff_operation_id, CheckpointDraft, HandoffCheckpoint, HeadClassification,
     PossiblySent, SettledStep, TerminalOutcome,
 };
-pub use store::{sha256_hex, HandoffStore, ReceiptAdmission, StoredDraft, UPLOAD_TTL_MS};
+pub use store::{
+    sha256_hex, HandoffMaintenanceReport, HandoffStore, ReceiptAdmission, StoredDraft,
+    MAX_RETAINED_RECEIPT_BYTES, MAX_RETAINED_RECEIPT_ROWS, UNPINNED_DRAFT_RETENTION_MS,
+    UPLOAD_TTL_MS,
+};
 
 /// Typed refusal reason persisted in durable operation receipts when an unseen ordinary
 /// mutation arrives after `PreparingUpdate` has closed ordinary admission.

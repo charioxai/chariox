@@ -162,16 +162,36 @@ impl KernelRuntimeState {
                 let mut _unkeyed_guard: Option<
                     crate::runtime::client_app_view_handoff::UnkeyedCallGuard,
                 > = None;
-                if let Some(operation_id) = request.operation_id.as_deref() {
-                    if operation_id.is_empty()
-                        || operation_id.len() > 128
-                        || request
-                            .scope_id
-                            .as_deref()
-                            .is_some_and(|scope| scope.is_empty() || scope.len() > 128)
-                    {
-                        return Ok(failed(AppRequestErrorCode::InvalidRequest));
+                // Manifest-declared read-only idempotent tools (e.g. camera preview frames,
+                // thumbnail reads, mail search) do not mutate App state and must not persist
+                // 24h full-payload receipts or incur per-call fsyncs. Validate operation/scope
+                // bounds identically, then route pure reads through `admit_unkeyed_call` so
+                // `PreparingUpdate` barriers still drain and fence them cleanly.
+                let keyed_operation_id = match request.operation_id.as_deref() {
+                    Some(operation_id) => {
+                        if operation_id.is_empty()
+                            || operation_id.len() > 128
+                            || request
+                                .scope_id
+                                .as_deref()
+                                .is_some_and(|scope| scope.is_empty() || scope.len() > 128)
+                        {
+                            return Ok(failed(AppRequestErrorCode::InvalidRequest));
+                        }
+                        let is_idempotent_read = request.prepare_save != Some(true)
+                            && request.expected_state_revision.is_none()
+                            && request.draft_ref.is_none()
+                            && instances.is_idempotent_tool(
+                                owner,
+                                &binding.installation,
+                                binding.generation,
+                                &request.method,
+                            );
+                        (!is_idempotent_read).then_some(operation_id)
                     }
+                    None => None,
+                };
+                if let Some(operation_id) = keyed_operation_id {
                     let draft_ref = match request.draft_ref.as_ref() {
                         Some(draft) => match convert_draft_ref(draft) {
                             Ok(converted) => Some(converted),
@@ -925,6 +945,14 @@ impl KernelRuntimeState {
             panel: Default::default(),
             logical_tab: None,
         };
+        let idempotent_tools: std::collections::HashSet<String> =
+            assets.idempotent_tools.iter().cloned().collect();
+        self.app_control().user_views().remember_idempotent_tools(
+            owner,
+            installation,
+            assets.generation,
+            idempotent_tools,
+        );
         let (entry, assets) = view_assets(assets);
         Ok((binding, AppFrontendBundle { entry, assets,
             content_security_policy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts allow-same-origin allow-forms".into(),

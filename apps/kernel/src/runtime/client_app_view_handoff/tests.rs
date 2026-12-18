@@ -880,3 +880,245 @@ fn prepare_ready_requires_view_id_for_participating_views_and_unkeyed_calls_resp
         .check_quiescence_ready("alice", "app-docs", &notice.handoff_id)
         .unwrap());
 }
+
+#[test]
+fn prune_and_compact_deletes_expired_receipts_and_unpinned_drafts_preserving_pending_and_pinned() {
+    let store = HandoffStore::open_in_memory().unwrap();
+    let t0 = 1_000_000_000u64;
+
+    // 1. Committed receipt that will expire at t0 + RECEIPT_RETENTION_MS.
+    let expired_key = key(1, "op-expired");
+    store
+        .admit_or_dedupe_operation(&expired_key, "save", "dig-1", false, None, t0)
+        .unwrap();
+    store
+        .settle_operation(
+            &expired_key,
+            OperationState::Committed {
+                result: json!({"ok": true}),
+            },
+            t0 + 10,
+        )
+        .unwrap();
+
+    // 2. Pending receipt must never be purged even past retain_until_ms.
+    let pending_key = key(1, "op-pending");
+    store
+        .admit_or_dedupe_operation(&pending_key, "save", "dig-2", false, None, t0)
+        .unwrap();
+    assert_eq!(store.pending_count("alice", "app-univer", 1).unwrap(), 1);
+
+    // 3. Fresh receipt created slightly later (still inside its 24h window when we prune at t_prune).
+    let fresh_key = key(1, "op-fresh");
+    let t_fresh = t0 + 30_000;
+    store
+        .admit_or_dedupe_operation(&fresh_key, "save", "dig-3", false, None, t_fresh)
+        .unwrap();
+    store
+        .settle_operation(
+            &fresh_key,
+            OperationState::Committed {
+                result: json!({"ok": true}),
+            },
+            t_fresh + 10,
+        )
+        .unwrap();
+
+    // 4. Drafts: one pinned (must stay), one unpinned & expired (must delete).
+    let pinned_draft = upload_chunked_draft(&store, "h-1", "e-1", "r-1", b"pinned-body", t0);
+    let unpinned_draft = upload_chunked_draft(&store, "h-1", "e-2", "r-1", b"stale-body", t0);
+    assert!(store
+        .unpin_draft("alice", "app-univer", &unpinned_draft.ref_id, t0 + 100)
+        .unwrap());
+
+    // Prune after op-expired and unpinned_draft expire, while op-fresh is still within 24h.
+    let t_prune = t0 + RECEIPT_RETENTION_MS + 1_000;
+    let report = store.prune_and_compact(t_prune).unwrap();
+    assert_eq!(report.expired_receipts_deleted, 1);
+    assert_eq!(report.expired_drafts_deleted, 1);
+    assert!(store.get_operation(&expired_key).unwrap().is_none());
+    assert!(store.get_operation(&pending_key).unwrap().is_some());
+    assert!(store.get_operation(&fresh_key).unwrap().is_some());
+    assert_eq!(store.pending_count("alice", "app-univer", 1).unwrap(), 1);
+    assert!(store
+        .read_pinned_draft("alice", "app-univer", &pinned_draft.ref_id)
+        .is_ok());
+    assert!(matches!(
+        store.read_pinned_draft("alice", "app-univer", &unpinned_draft.ref_id),
+        Err(HandoffError::NotFound(_))
+    ));
+
+    // Settling a much later operation triggers periodic automatic maintenance and evicts op-fresh.
+    let later_key = key(1, "op-later");
+    let t_later = t_fresh + RECEIPT_RETENTION_MS + 100_000;
+    store
+        .admit_or_dedupe_operation(&later_key, "save", "dig-4", false, None, t_later)
+        .unwrap();
+    store
+        .settle_operation(
+            &later_key,
+            OperationState::Committed {
+                result: json!({"ok": true}),
+            },
+            t_later + 10,
+        )
+        .unwrap();
+    assert!(store.get_operation(&fresh_key).unwrap().is_none());
+    assert!(store.get_operation(&later_key).unwrap().is_some());
+}
+
+#[test]
+fn prune_and_compact_enforces_byte_and_row_cap_while_preserving_protected_receipts() {
+    let store = HandoffStore::open_in_memory().unwrap();
+    let t0 = 5_000_000_000u64;
+    let blob = "x".repeat(4096);
+
+    // 5 ordinary Committed receipts (~20 KiB total), ordered oldest -> newest.
+    for idx in 0..5u64 {
+        let k = key(1, &format!("op-ordinary-{idx}"));
+        store
+            .admit_or_dedupe_operation(&k, "camera_preview_frame", "dig", false, None, t0 + idx)
+            .unwrap();
+        store
+            .settle_operation(
+                &k,
+                OperationState::Committed {
+                    result: json!({"frame": blob}),
+                },
+                t0 + idx * 100,
+            )
+            .unwrap();
+    }
+
+    // Protected receipts that must survive overflow trimming.
+    let prepare_key = key(1, "op-prepare-save");
+    store
+        .admit_or_dedupe_operation(&prepare_key, "save", "dig-p", true, None, t0)
+        .unwrap();
+    store
+        .settle_operation(
+            &prepare_key,
+            OperationState::Committed {
+                result: json!({"saved": true}),
+            },
+            t0 + 1,
+        )
+        .unwrap();
+    let refused_key = key(1, "op-not-admitted");
+    store
+        .admit_or_dedupe_operation(
+            &refused_key,
+            "save",
+            "dig-r",
+            false,
+            Some(REASON_APP_UPDATE_PREPARING),
+            t0,
+        )
+        .unwrap();
+    let pending_key = key(1, "op-still-pending");
+    store
+        .admit_or_dedupe_operation(&pending_key, "save", "dig-w", false, None, t0)
+        .unwrap();
+
+    // Enforce a tight 6 KiB cap (leaving room for protected rows + at most 1 ordinary blob).
+    let report = store
+        .prune_and_compact_with_limits(t0 + 1_000, 100, 6 * 1024)
+        .unwrap();
+    assert!(
+        report.overflow_receipts_deleted >= 4,
+        "expected oldest ordinary committed receipts to be evicted: {report:?}"
+    );
+    assert!(store.get_operation(&prepare_key).unwrap().is_some());
+    assert!(store.get_operation(&refused_key).unwrap().is_some());
+    assert!(store.get_operation(&pending_key).unwrap().is_some());
+    assert!(store
+        .get_operation(&key(1, "op-ordinary-0"))
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_operation(&key(1, "op-ordinary-4"))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn reopening_bloated_legacy_db_switches_to_incremental_vacuum_and_shrinks_file_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-bloated-handoff.db");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // Build a legacy auto_vacuum = 0 DB bloated with ~12 MiB of committed preview receipts.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = NONE;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE app_view_operation_receipts (
+                 owner_id TEXT NOT NULL,
+                 scope_id TEXT NOT NULL,
+                 installation_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 operation_id TEXT NOT NULL,
+                 method TEXT NOT NULL,
+                 input_digest TEXT NOT NULL,
+                 prepare_save INTEGER NOT NULL CHECK(prepare_save IN (0, 1)),
+                 state_json TEXT NOT NULL,
+                 created_ms INTEGER NOT NULL,
+                 updated_ms INTEGER NOT NULL,
+                 retain_until_ms INTEGER NOT NULL,
+                 PRIMARY KEY (owner_id, scope_id, installation_id, generation, operation_id)
+             );",
+        )
+        .unwrap();
+        let big_state = serde_json::to_string(&OperationState::Committed {
+            result: json!({"data_base64": "A".repeat(200_000)}),
+        })
+        .unwrap();
+        let retain_until = now_ms + RECEIPT_RETENTION_MS;
+        let tx = conn.unchecked_transaction().unwrap();
+        for idx in 0..64u64 {
+            tx.execute(
+                "INSERT INTO app_view_operation_receipts (
+                     owner_id, scope_id, installation_id, generation, operation_id,
+                     method, input_digest, prepare_save, state_json,
+                     created_ms, updated_ms, retain_until_ms
+                 ) VALUES ('alice', 's1', 'app-cam', 1, ?1, 'camera_preview_frame', 'dig', 0, ?2, ?3, ?3, ?4)",
+                rusqlite::params![
+                    format!("op:user-app-legacy:{idx}"),
+                    big_state,
+                    (now_ms - 10_000 + idx) as i64,
+                    retain_until as i64,
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    let size_before = std::fs::metadata(&db_path).unwrap().len();
+    assert!(
+        size_before > 12 * 1024 * 1024,
+        "expected legacy DB > 12 MiB before compaction, got {size_before}"
+    );
+
+    // Reopening via HandoffStore must prune excess receipts, switch to auto_vacuum = INCREMENTAL,
+    // VACUUM + checkpoint, and shrink the DB file well below the legacy size.
+    let store = HandoffStore::open(&db_path).unwrap();
+    drop(store);
+
+    let size_after = std::fs::metadata(&db_path).unwrap().len();
+    assert!(
+        size_after <= 9 * 1024 * 1024 && size_after < size_before,
+        "expected compacted DB <= 9 MiB and smaller than {size_before}, got {size_after}"
+    );
+    let check_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let auto_vacuum: i64 = check_conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(auto_vacuum, 2, "DB must migrate to INCREMENTAL auto_vacuum");
+}
