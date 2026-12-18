@@ -276,6 +276,9 @@ struct Watcher {
     running: BTreeSet<Area>,
     /// The services whose facts may have changed since their last reading.
     changed: BTreeSet<Area>,
+    /// The SIM is ready, so the default mobile data connection should be checked once
+    /// NetworkManager is running and has taken up the modem device.
+    default_data_pending: bool,
     present_told: bool,
     facts: Facts,
 }
@@ -309,6 +312,7 @@ impl Watcher {
             signals,
             changed: running.clone(),
             running,
+            default_data_pending: false,
             present_told: false,
             facts: Facts::default(),
         })
@@ -321,13 +325,23 @@ impl Watcher {
                 self.present_told = true;
                 signals.push(DeviceSignal::Present);
             }
-            for area in std::mem::take(&mut self.changed) {
+            let changed = std::mem::take(&mut self.changed);
+            let check_default_data =
+                changed.contains(&Area::Modem) || changed.contains(&Area::Network);
+            for area in changed {
                 if !self.running.contains(&area) {
                     continue;
                 }
                 if let Some(reading) = self.read(area).await {
                     signals.extend(self.facts.observe(area, reading, Instant::now()));
                 }
+            }
+            if check_default_data
+                && self.default_data_pending
+                && self.running.contains(&Area::Modem)
+                && self.running.contains(&Area::Network)
+            {
+                self.ensure_default_mobile_data().await;
             }
             signals.extend(self.facts.settle(Instant::now(), self.hold));
             for signal in signals {
@@ -365,6 +379,9 @@ impl Watcher {
         match signals::told(area.watched(), message) {
             Told::Stopped => {
                 self.running.remove(&area);
+                if area == Area::Modem {
+                    self.default_data_pending = false;
+                }
                 self.facts.stopped(area);
             }
             Told::Started { replaced } => {
@@ -397,21 +414,11 @@ impl Watcher {
                 ])
             }
             Area::Modem => {
-                let mobile = mobile::Mobile::new(&self.reading);
-                let sim = mobile.sim().await?;
-                if sim.ready {
-                    match mobile.ensure_default_data().await {
-                        Ok(true) => log_info(
-                            "the phone had no mobile connection: saved the default one with data on",
-                            serde_json::json!({}),
-                        ),
-                        Ok(false) => {}
-                        Err(error) => log_warn(
-                            "could not save the default mobile connection",
-                            serde_json::json!({"error": error.to_string()}),
-                        ),
-                    }
-                }
+                let Some(sim) = mobile::Mobile::new(&self.reading).sim().await else {
+                    self.default_data_pending = false;
+                    return None;
+                };
+                self.default_data_pending = sim.ready;
                 Some(vec![
                     (Fact::SimMissing, sim.missing),
                     (Fact::SimPinRequired, sim.pin_required),
@@ -438,6 +445,29 @@ impl Watcher {
                 }
                 Some(reading)
             }
+        }
+    }
+
+    async fn ensure_default_mobile_data(&mut self) {
+        match mobile::Mobile::new(&self.reading)
+            .ensure_default_data()
+            .await
+        {
+            Ok(mobile::DefaultData::Created) => {
+                self.default_data_pending = false;
+                log_info(
+                    "the phone had no mobile connection: saved the default one with data on",
+                    serde_json::json!({}),
+                );
+            }
+            Ok(mobile::DefaultData::AlreadyExists | mobile::DefaultData::SimNotReady) => {
+                self.default_data_pending = false;
+            }
+            Ok(mobile::DefaultData::WaitingForNetworkDevice) => {}
+            Err(error) => log_warn(
+                "could not save the default mobile connection",
+                serde_json::json!({"error": error.to_string()}),
+            ),
         }
     }
 }

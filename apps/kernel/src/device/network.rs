@@ -41,13 +41,13 @@ const STATE_CONNECTED_GLOBAL: u32 = 70;
 
 type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
 
-/// NetworkManager says each change of what it reaches on its own object.
+/// NetworkManager says each change of what it reaches and of its devices on its own object.
 pub(super) const WATCHED: Watched = Watched {
     service: super::NETWORK,
     objects: Place::At(MANAGER),
-    properties: &[(SERVICE, &["Connectivity", "State"])],
+    properties: &[(SERVICE, &["Connectivity", "State", "Devices"])],
     levels: &[],
-    signals: &[],
+    signals: &[(SERVICE, "DeviceAdded")],
     object_manager: None,
 };
 

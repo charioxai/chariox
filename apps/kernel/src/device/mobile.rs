@@ -333,11 +333,17 @@ fn new_data_connection(
         ),
         (
             "ipv4",
-            HashMap::from([("route-metric", Value::from(DATA_ROUTE_METRIC))]),
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("route-metric", Value::from(DATA_ROUTE_METRIC)),
+            ]),
         ),
         (
             "ipv6",
-            HashMap::from([("route-metric", Value::from(DATA_ROUTE_METRIC))]),
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("route-metric", Value::from(DATA_ROUTE_METRIC)),
+            ]),
         ),
     ])
 }
@@ -424,6 +430,19 @@ pub(super) struct Sim {
     pub(super) on_network: bool,
 }
 
+/// What checking the phone's default mobile data connection found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DefaultData {
+    /// Saved the default mobile data connection with data on.
+    Created,
+    /// A mobile data connection is already saved (on or off) and was left alone.
+    AlreadyExists,
+    /// The SIM is missing or locked, so no connection is created yet.
+    SimNotReady,
+    /// NetworkManager has not exposed the modem device yet; retry once it does.
+    WaitingForNetworkDevice,
+}
+
 pub(super) struct Mobile<'a> {
     bus: &'a Connection,
 }
@@ -465,19 +484,17 @@ impl<'a> Mobile<'a> {
     /// Every phone has mobile data on, below Wi-Fi, like any phone (Miguel, row 1309): when the SIM is ready and
     /// the phone has no mobile connection yet, the default one is saved with its switch on and NetworkManager
     /// brings it up. A connection the phone already has, on or off, is the person's and is never touched.
-    /// Returns whether it was created.
-    pub(super) async fn ensure_default_data(&self) -> Result<bool, DaemonError> {
+    pub(super) async fn ensure_default_data(&self) -> Result<DefaultData, DaemonError> {
         let modem = self.modem().await?;
         if !matches!(modem.sim, SimState::Ready) {
-            return Ok(false);
+            return Ok(DefaultData::SimNotReady);
         }
         let manager = self.manager().await?;
         let Some(device) = self.device(&manager, &modem.path).await? else {
-            // NetworkManager has not taken up the modem yet; its device appearing is another reading.
-            return Ok(false);
+            return Ok(DefaultData::WaitingForNetworkDevice);
         };
         if !self.connections(Some(&device)).await?.is_empty() {
-            return Ok(false);
+            return Ok(DefaultData::AlreadyExists);
         }
         SettingsProxy::new(self.bus)
             .await
@@ -485,7 +502,7 @@ impl<'a> Mobile<'a> {
             .add_connection(new_data_connection(true, false))
             .await
             .map_err(network_refused)?;
-        Ok(true)
+        Ok(DefaultData::Created)
     }
 
     async fn status(&self) -> Result<MobileState, DaemonError> {
