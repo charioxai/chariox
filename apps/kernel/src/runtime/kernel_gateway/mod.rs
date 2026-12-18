@@ -511,7 +511,7 @@ impl KernelGateway {
         origin: &Origin,
     ) -> GatewayError {
         let notify = self.runtime_state.kernel_access_ended_notify();
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let notified = notify.notified();
