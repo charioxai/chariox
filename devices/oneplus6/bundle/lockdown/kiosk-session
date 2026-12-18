@@ -30,19 +30,42 @@ app_url() {
 	esac
 }
 
-squeekboard &
+osk_pid=
+kiosk_pid=
+cleaned=0
+cleanup() {
+	[ "$cleaned" -eq 0 ] || return 0
+	cleaned=1
+	if [ -n "$kiosk_pid" ]; then
+		kill "$kiosk_pid" 2>/dev/null || true
+		wait "$kiosk_pid" 2>/dev/null || true
+		kiosk_pid=
+	fi
+	if [ -n "$osk_pid" ]; then
+		kill "$osk_pid" 2>/dev/null || true
+		wait "$osk_pid" 2>/dev/null || true
+		osk_pid=
+	fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+
+/usr/local/libexec/chariox/kiosk-osk-gate &
+osk_pid=$!
 fast_exits=0
 while :; do
 	read -r started _ < /proc/uptime
 	# A maximized app window, not a fullscreen one, with managed policy keeping every other site out of Ctrl+N/Ctrl+T.
-	# Omit --enable-wayland-ime / --wayland-text-input-version=3 so Chromium never activates squeekboard over the
-	# in-app phone keyboard (Ozone Wayland zwp_text_input_v3 ignores inputmode="none"). squeekboard stays running
-	# for the pre-boot GTK Wi-Fi dialog (kiosk-start/kiosk_wifi.py), and hardware keyboards keep working via wl_keyboard.
+	# Keep Wayland text-input-v3 enabled so third-party sign-in hosts (WorkOS, Cloudflare Access, OAuth) keep squeekboard;
+	# kiosk-osk-gate stops squeekboard while Chariox's own in-app phone keyboard is active so they never stack.
 	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
-		--force-renderer-accessibility --ozone-platform=wayland --password-store=basic \
+		--force-renderer-accessibility --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
-		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium"
+		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" &
+	kiosk_pid=$!
+	wait "$kiosk_pid" || true
+	kiosk_pid=
 	# Use uptime so setting the phone clock cannot change the measured run time.
 	if awk -v start="$started" '{ exit !($1 - start < 10) }' /proc/uptime; then
 		fast_exits=$((fast_exits + 1))
