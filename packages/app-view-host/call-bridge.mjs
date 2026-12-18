@@ -11,6 +11,7 @@ export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
 export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
+export const VISIBILITY = 'chariox.app-view.visibility';
 
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
@@ -528,6 +529,11 @@ export function readHostEvent(data) {
   }
   if (data.type === EXTERNAL_FILES) {
     return readExternalFilesEvent(data);
+  }
+  if (data.type === VISIBILITY) {
+    const keys = Object.keys(data).sort().join();
+    if (keys !== 'type,visible' || typeof data.visible !== 'boolean') return null;
+    return { type: VISIBILITY, visible: data.visible };
   }
   if (data.type === BEFORE_UPDATE) {
     if (!sameKeys(data, 'deadline_ms,generation,handoff_id,next_generation,type')) return null;

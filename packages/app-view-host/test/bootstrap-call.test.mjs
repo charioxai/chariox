@@ -249,3 +249,52 @@ test('chariox.call normalizes bounded snake_case and camelCase call options and 
 
   channel.port1.close(); channel.port2.close();
 });
+
+test('changes pauses view_changes polling while host marks the view hidden and wakes immediately on resume', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const seen = [];
+  const change = { latest: 5, dropped: false, changes: [{ seq: 5, delta: { kind: 'sync' } }] };
+  channel.port1.onmessage = event => {
+    seen.push(event.data);
+    const answer = seen.length === 1 ? change : quiet;
+    channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: answer });
+  };
+  deliver(parent, portMessage, [channel.port2]);
+
+  // Mark view hidden (e.g., Mail open on an inactive Desk or behind Phone home screen).
+  channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: false });
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  const hiddenResult = await chariox.changes(4, 250);
+  assert.deepEqual(
+    { latest: hiddenResult.latest, dropped: hiddenResult.dropped, changes: [...hiddenResult.changes] },
+    { latest: 4, dropped: false, changes: [] },
+  );
+  assert.equal(seen.length, 0, 'hidden view must make zero view_changes polls');
+
+  // While waiting hidden, becoming visible must wake immediately and poll view_changes at once.
+  const started = Date.now();
+  const pending = chariox.changes(4, 1500);
+  setTimeout(() => {
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: true });
+  }, 80);
+  const resumed = await pending;
+  const elapsed = Date.now() - started;
+  assert.deepEqual(resumed, change);
+  assert.equal(seen.length, 1);
+  assert.ok(elapsed < 1000, `expected immediate wake on visibility=true, took ${elapsed}ms`);
+
+  channel.port1.close(); channel.port2.close();
+});
+
+test('changes backs off idle view_changes polling while visible instead of hammering at 1 Hz', async () => {
+  const { chariox, seen, close } = feedPage([quiet]);
+  const started = Date.now();
+  assert.deepEqual(await chariox.changes(4, 3400), quiet);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 3300, `expected full wait window, got ${elapsed}ms`);
+  // With 1s -> 2s -> 4s backoff: t=0, t=1s, t=3s (3 polls instead of 4-5 at fixed 1 Hz).
+  assert.ok(seen.length <= 3, `expected <= 3 backed-off polls in 3.4s, got ${seen.length}`);
+  close();
+});

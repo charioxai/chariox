@@ -6,6 +6,7 @@ import {
   HANDOFF_INPUT,
   HANDOFF_RESTORE,
   NAVIGATE,
+  VISIBILITY,
   normalizeExternalFilesPayload,
   sendHostEvent,
   serveCalls,
@@ -89,6 +90,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     send,
     sendFooterAction: ({ id, pressed }) => send(pressed !== undefined ? { type: FOOTER_ACTION, id, pressed } : { type: FOOTER_ACTION, id }),
     navigate: ({ route, params = {} }) => send({ type: NAVIGATE, route, params }),
+    setVisible: visible => send({ type: VISIBILITY, visible: Boolean(visible) }),
     sendExternalFiles: payload => {
       try {
         return send(normalizeExternalFilesPayload(payload));

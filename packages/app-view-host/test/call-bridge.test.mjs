@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import {
   EXTERNAL_FILES,
+  VISIBILITY,
   MAX_CALL_ENTITY_ID_CHARS,
   MAX_CALL_OPERATION_ID_CHARS,
   MAX_CALL_REVISION_CHARS,
@@ -18,6 +19,7 @@ import {
   readHostEvent,
   relayCalls,
   sendExternalFiles,
+  sendHostEvent,
   serveCalls,
 } from '../call-bridge.mjs';
 
@@ -322,5 +324,30 @@ test('readHostEvent and sendExternalFiles validate bounded external-files envelo
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(seen.length, 2, 'rejected external-files payloads must not post any message');
 
+  close(host, peer);
+});
+
+test('readHostEvent and sendHostEvent validate chariox.app-view.visibility strictly', async () => {
+  assert.deepEqual(readHostEvent({ type: VISIBILITY, visible: false }), { type: VISIBILITY, visible: false });
+  assert.deepEqual(readHostEvent({ type: VISIBILITY, visible: true }), { type: VISIBILITY, visible: true });
+  for (const bad of [
+    { type: VISIBILITY },
+    { type: VISIBILITY, visible: 1 },
+    { type: VISIBILITY, visible: 'true' },
+    { type: VISIBILITY, visible: false, extra: 1 },
+  ]) {
+    assert.equal(readHostEvent(bad), null, JSON.stringify(bad));
+  }
+  const { port1: host, port2: peer } = new MessageChannel();
+  const seen = [];
+  peer.onmessage = event => seen.push(event.data);
+  await sendHostEvent(host, { type: VISIBILITY, visible: false });
+  await sendHostEvent(host, { type: VISIBILITY, visible: true });
+  while (seen.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(seen, [
+    { type: VISIBILITY, visible: false },
+    { type: VISIBILITY, visible: true },
+  ]);
+  await assert.rejects(sendHostEvent(host, { type: VISIBILITY, visible: 'nope' }), error => error.code === 'INVALID_HOST_EVENT');
   close(host, peer);
 });
