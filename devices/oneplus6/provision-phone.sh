@@ -37,6 +37,11 @@ set -euo pipefail
 umask 022
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Updating an existing phone never runs the image provisioning or enrollment steps.
+if [[ ${1:-} == --update ]]; then
+  shift
+  exec /usr/bin/python3 -I -B "$here/phone_update.py" "$@"
+fi
 # Full-screen scale: Chromium's window is never narrower than about 500 logical pixels, so the OnePlus 6 panel
 # (1080 px) needs a scale of at most 2.16 for the page to fit its width; 2.5 cut the page off on the right.
 U=mobian; DRY=0; HEADLESS=0; SCALE=2; ENROLL=; LOCKDOWN=; APP_URL=; AUTOLOGIN=
