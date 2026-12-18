@@ -1126,7 +1126,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
     let room_card = find("Build ready");
     assert_eq!(room_card.origin.kind, PersonInboxCardOriginKind::RoomAgent);
     assert_eq!(room_card.origin.label, "Reviewer · Release Room");
-    assert_eq!(room_card.delivery, PersonInboxDelivery::CenterOnly);
+    assert_eq!(room_card.delivery, PersonInboxDelivery::BannerAndSound);
 
     let assist_card = find("Flight check-in open");
     assert_eq!(
@@ -1158,7 +1158,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
         mail_card.origin.app_id.as_deref(),
         Some(BUILTIN_MAIL_APP_ID)
     );
-    assert_eq!(mail_card.delivery, PersonInboxDelivery::CenterOnly);
+    assert_eq!(mail_card.delivery, PersonInboxDelivery::BannerAndSound);
 
     // Mark the room notice seen via SetInboxCardState::Seen
     let seen_req = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
@@ -1181,7 +1181,34 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
         _ => panic!("expected Notice"),
     }
 
-    // Set Mail rule to BannerAndSound -> Mail delivery upgrades to BannerAndSound
+    // Set Mail rule to CenterOnly -> Mail delivery drops to CenterOnly; BannerAndSound restores it
+    let quiet_mail_req =
+        LocalDaemonRequest::SetAppNotificationRule(SetAppNotificationRuleRequest {
+            app_id: BUILTIN_MAIL_APP_ID.into(),
+            rule: AppNotificationRule::CenterOnly,
+        });
+    let quiet_mail_cmd =
+        KernelCommand::from_local_request("rule-mail-quiet", None, None, &quiet_mail_req);
+    let LocalDaemonResponse::PersonInbox {
+        cards: after_quiet_mail,
+        app_rules: quiet_rules,
+        ..
+    } = router
+        .dispatch(quiet_mail_cmd, quiet_mail_req)
+        .await
+        .unwrap()
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert!(quiet_rules
+        .iter()
+        .any(|r| r.app_id == BUILTIN_MAIL_APP_ID && r.rule == AppNotificationRule::CenterOnly));
+    let quiet_mail = after_quiet_mail
+        .iter()
+        .find(|c| c.card_id == mail_card.card_id)
+        .unwrap();
+    assert_eq!(quiet_mail.delivery, PersonInboxDelivery::CenterOnly);
+
     let rule_req = LocalDaemonRequest::SetAppNotificationRule(SetAppNotificationRuleRequest {
         app_id: BUILTIN_MAIL_APP_ID.into(),
         rule: AppNotificationRule::BannerAndSound,
@@ -1256,8 +1283,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
 }
 
 #[tokio::test]
-async fn assistant_normal_notices_and_reminders_deliver_as_banner_and_sound_while_room_normal_stays_center_only(
-) {
+async fn assistant_and_room_normal_notices_deliver_as_banner_and_sound_until_read_or_muted() {
     use crate::local::{
         InboxCardChange, PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxOrigin,
         SetInboxCardStateRequest, SetInboxMuteRequest,
@@ -1287,7 +1313,7 @@ async fn assistant_normal_notices_and_reminders_deliver_as_banner_and_sound_whil
     let assistant_agent_id = assistant_agent.id().to_owned();
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
 
-    // Non-assistant Room agent normal notice stays CenterOnly (§17.5).
+    // Room agent normal notice delivers as BannerAndSound while unread and unmuted.
     let room_card_id = crate::runtime::person_inbox::notify_person(
         &router.runtime_state,
         &session,
@@ -1339,7 +1365,8 @@ async fn assistant_normal_notices_and_reminders_deliver_as_banner_and_sound_whil
     };
     assert_eq!(
         find(&room_card_id).delivery,
-        PersonInboxDelivery::CenterOnly
+        PersonInboxDelivery::BannerAndSound,
+        "unread unmuted Room agent Normal notice must raise a live banner"
     );
     assert_eq!(
         find(&drink_card_id).origin.kind,
@@ -1392,4 +1419,85 @@ async fn assistant_normal_notices_and_reminders_deliver_as_banner_and_sound_whil
             .delivery,
         PersonInboxDelivery::CenterOnly
     );
+
+    // Installed App notice (e.g. ToDo "Notify me" via app-notify:*) banners by default and obeys SetAppNotificationRule.
+    let todo_card_id = "notice_todo_1".to_owned();
+    router
+        .runtime_state
+        .durable_state_store()
+        .replace_person_notice(crate::durable_state::StoredNotice {
+            card_id: todo_card_id.clone(),
+            owner_user_id: DEFAULT_LOCAL_USER_ID.to_owned(),
+            session_id: String::new(),
+            agent_id: "app-notify:inst-todo".to_owned(),
+            title: "ToDo: Buy milk".to_owned(),
+            body: Some("Reminder due now".to_owned()),
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+            created_at_ms: crate::session::unix_epoch_ms(),
+            read: false,
+            seen_at_ms: None,
+            folded: 0,
+        })
+        .unwrap();
+    let cards_default = inbox(&router).await;
+    let todo_default = cards_default
+        .iter()
+        .find(|c| c.card_id == todo_card_id)
+        .expect("ToDo app-notify card must appear");
+    assert_eq!(todo_default.origin.kind, PersonInboxCardOriginKind::App);
+    assert_eq!(
+        todo_default.origin.app_id.as_deref(),
+        Some("install:inst-todo")
+    );
+    assert!(matches!(
+        &todo_default.origin.item_target,
+        Some(crate::local::PersonInboxItemTarget::OpenApp {
+            app_id,
+            item_id: None,
+            item_data: None,
+            ..
+        }) if app_id == "install:inst-todo"
+    ));
+    assert_eq!(todo_default.delivery, PersonInboxDelivery::BannerAndSound);
+
+    // Turning ToDo's Banner switch off (CenterOnly) drops delivery to CenterOnly.
+    let todo_center_req =
+        LocalDaemonRequest::SetAppNotificationRule(crate::local::SetAppNotificationRuleRequest {
+            app_id: "install:inst-todo".into(),
+            rule: crate::local::AppNotificationRule::CenterOnly,
+        });
+    let todo_center_cmd =
+        KernelCommand::from_local_request("rule-todo-center", None, None, &todo_center_req);
+    let LocalDaemonResponse::PersonInbox {
+        cards: cards_center,
+        ..
+    } = router
+        .dispatch(todo_center_cmd, todo_center_req)
+        .await
+        .unwrap()
+    else {
+        panic!("expected PersonInbox");
+    };
+    let todo_center = cards_center
+        .iter()
+        .find(|c| c.card_id == todo_card_id)
+        .expect("ToDo card still in Notification Center");
+    assert_eq!(todo_center.delivery, PersonInboxDelivery::CenterOnly);
+
+    // Turning ToDo notifications Off suppresses the card entirely.
+    let todo_off_req =
+        LocalDaemonRequest::SetAppNotificationRule(crate::local::SetAppNotificationRuleRequest {
+            app_id: "install:inst-todo".into(),
+            rule: crate::local::AppNotificationRule::Off,
+        });
+    let todo_off_cmd =
+        KernelCommand::from_local_request("rule-todo-off", None, None, &todo_off_req);
+    let LocalDaemonResponse::PersonInbox {
+        cards: cards_off, ..
+    } = router.dispatch(todo_off_cmd, todo_off_req).await.unwrap()
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert!(!cards_off.iter().any(|c| c.card_id == todo_card_id));
 }

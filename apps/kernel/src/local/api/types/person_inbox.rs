@@ -100,11 +100,8 @@ pub enum AppNotificationRule {
 }
 
 impl AppNotificationRule {
-    pub fn default_for_app(app_id: &str) -> Self {
-        match app_id {
-            BUILTIN_PHONE_APP_ID | BUILTIN_MESSAGES_APP_ID => Self::BannerAndSound,
-            _ => Self::CenterOnly,
-        }
+    pub fn default_for_app(_app_id: &str) -> Self {
+        Self::BannerAndSound
     }
 }
 

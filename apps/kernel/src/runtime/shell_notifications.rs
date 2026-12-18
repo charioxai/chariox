@@ -152,11 +152,13 @@ fn shell_text(card: &PersonInboxCard) -> ShellText {
 }
 
 /// Whether an Inbox card is banner-worthy (Row 1226 / L21): needs-you cards and all unread,
-/// unsnoozed notices (Apps like ToDo/Mail/SMS, Room agents, Assistants, system alerts).
-/// Read notices and snoozed cards stay in the center without raising a banner or waking a
-/// locked phone.
+/// unsnoozed notices whose kernel-computed delivery is `BannerAndSound` (respecting per-App
+/// `CenterOnly`/`Off` rules, mutes, and read state). Read notices, `CenterOnly` cards, and
+/// snoozed cards stay in the center without raising a banner or waking a locked phone.
 pub(crate) fn is_banner_worthy(card: &PersonInboxCard) -> bool {
-    if card.snoozed_until_ms.is_some() {
+    if card.snoozed_until_ms.is_some()
+        || card.delivery != crate::local::PersonInboxDelivery::BannerAndSound
+    {
         return false;
     }
     match &card.body {
@@ -963,5 +965,84 @@ mod tests {
         assert_eq!(approval_rendered.summary, "Message reply approval");
         assert_eq!(approval_rendered.body, "Unlock to review");
         assert!(!approval_rendered.body.contains("Meet at 7pm"));
+    }
+
+    #[test]
+    fn waiting_filters_center_only_delivery_and_closes_when_switched_from_banner_and_sound() {
+        let mk_card = |card_id: &str, title: &str, delivery: crate::local::PersonInboxDelivery| {
+            PersonInboxCard {
+                card_id: card_id.into(),
+                session_id: String::new(),
+                snoozed_until_ms: None,
+                origin: crate::local::PersonInboxCardOriginInfo {
+                    kind: crate::local::PersonInboxCardOriginKind::App,
+                    label: "ToDo".into(),
+                    app_id: Some("com.chariox.todo".into()),
+                    app_name: Some("ToDo".into()),
+                    agent_id: Some("app-notify:inst-todo".into()),
+                    agent_name: None,
+                    room_title: None,
+                    item_target: None,
+                },
+                delivery,
+                body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
+                    card_type: "notify_person_notice_origin_agent".into(),
+                    agent_id: "app-notify:inst-todo".into(),
+                    agent_name: None,
+                    title: title.into(),
+                    body: Some("Reminder due now".into()),
+                    link: None,
+                    origin: crate::local::PersonInboxNoticeOrigin::Kernel,
+                    action: None,
+                    priority: crate::local::PersonInboxPriority::Normal,
+                    created_at_ms: 1,
+                    read: false,
+                    seen_at_ms: None,
+                    folded: 0,
+                }),
+            }
+        };
+
+        let quiet_todo = mk_card(
+            "todo-quiet",
+            "ToDo: Quiet",
+            crate::local::PersonInboxDelivery::CenterOnly,
+        );
+        let loud_todo = mk_card(
+            "todo-loud",
+            "ToDo: Buy milk",
+            crate::local::PersonInboxDelivery::BannerAndSound,
+        );
+
+        let initial = super::waiting(&[quiet_todo.clone(), loud_todo.clone()], false);
+        assert_eq!(initial.len(), 1, "CenterOnly notice must stay off OS shell");
+        assert_eq!(initial[0].card_id, "todo-loud");
+
+        // Once shown on the OS shell, switching the App to CenterOnly closes the shell notification.
+        let mut currently_shown = BTreeMap::new();
+        currently_shown.insert(
+            "todo-loud".to_owned(),
+            Shown {
+                id: Some(42),
+                text: initial[0].text.clone(),
+                arrived_ms: initial[0].arrived_ms,
+            },
+        );
+        let switched_to_center = mk_card(
+            "todo-loud",
+            "ToDo: Buy milk",
+            crate::local::PersonInboxDelivery::CenterOnly,
+        );
+        let close_steps = steps(
+            &currently_shown,
+            &super::waiting(&[quiet_todo, switched_to_center], false),
+        );
+        assert_eq!(
+            close_steps,
+            vec![Step::Close {
+                card_id: "todo-loud".to_owned(),
+                id: Some(42),
+            }]
+        );
     }
 }

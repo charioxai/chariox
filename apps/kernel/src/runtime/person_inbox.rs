@@ -501,7 +501,8 @@ impl OwnedInbox {
                     || ((owner == user || owner == account_owner)
                         && (sms::action(&notice).is_some()
                             || phone::action(&notice).is_some()
-                            || app::action(&notice).is_some()))
+                            || app::action(&notice).is_some()
+                            || is_host_app_notify(&notice)))
                     || (owner == user && notice.is_app_notice())
                     || (owner == account_owner
                         && (provider_account::action(&notice).is_some()
@@ -549,6 +550,49 @@ impl OwnedInbox {
             .get(app_id)
             .copied()
             .unwrap_or_else(|| AppNotificationRule::default_for_app(app_id))
+    }
+
+    fn host_app_notify_target(&self, notice: &StoredNotice) -> Option<(String, String, String)> {
+        if !notice.session_id.is_empty() {
+            return None;
+        }
+        let installation_id = notice.agent_id.strip_prefix("app-notify:")?.trim();
+        if installation_id.is_empty() {
+            return None;
+        }
+        if let Some((app_id, display_name)) = self.installation_apps.get(installation_id) {
+            return Some((
+                installation_id.to_owned(),
+                app_id.clone(),
+                display_name.clone(),
+            ));
+        }
+        let fallback_id = format!("install:{installation_id}");
+        let display_name = notice
+            .title
+            .split_once(": ")
+            .map(|(prefix, _)| prefix.trim())
+            .filter(|prefix| !prefix.is_empty() && prefix.len() <= 40 && !prefix.contains('\n'))
+            .map(str::to_owned)
+            .unwrap_or_else(|| installation_id.to_owned());
+        Some((installation_id.to_owned(), fallback_id, display_name))
+    }
+
+    fn effective_host_app_notify_rule(
+        &self,
+        installation_id: &str,
+        app_id: &str,
+    ) -> AppNotificationRule {
+        if let Some(rule) = self.state.app_rules.get(app_id) {
+            return *rule;
+        }
+        let install_key = format!("install:{installation_id}");
+        if install_key != app_id {
+            if let Some(rule) = self.state.app_rules.get(&install_key) {
+                return *rule;
+            }
+        }
+        AppNotificationRule::default_for_app(app_id)
     }
 
     fn is_origin_muted(&self, session_id: &str, agent_id: &str) -> bool {
@@ -607,6 +651,10 @@ impl OwnedInbox {
         }
         if let Some(payload) = app::decode(notice) {
             return self.effective_app_rule(&payload.app_id) == AppNotificationRule::Off;
+        }
+        if let Some((installation_id, app_id, _)) = self.host_app_notify_target(notice) {
+            return self.effective_host_app_notify_rule(&installation_id, &app_id)
+                == AppNotificationRule::Off;
         }
         false
     }
@@ -913,6 +961,38 @@ impl OwnedInbox {
                 delivery,
             ));
         }
+        if let Some((installation_id, app_id, display_name)) = self.host_app_notify_target(notice) {
+            let rule = self.effective_host_app_notify_rule(&installation_id, &app_id);
+            if rule == AppNotificationRule::Off {
+                return None;
+            }
+            let delivery = if !notice.read
+                && snoozed_until_ms.is_none()
+                && rule == AppNotificationRule::BannerAndSound
+            {
+                PersonInboxDelivery::BannerAndSound
+            } else {
+                PersonInboxDelivery::CenterOnly
+            };
+            return Some((
+                PersonInboxCardOriginInfo {
+                    kind: PersonInboxCardOriginKind::App,
+                    label: display_name.clone(),
+                    app_id: Some(app_id.clone()),
+                    app_name: Some(display_name),
+                    agent_id: Some(notice.agent_id.clone()),
+                    agent_name: None,
+                    room_title: None,
+                    item_target: Some(PersonInboxItemTarget::OpenApp {
+                        kernel_id: self.kernel_id.clone(),
+                        app_id,
+                        item_id: None,
+                        item_data: None,
+                    }),
+                },
+                delivery,
+            ));
+        }
         if provider_account::is_sign_in_notice(notice) {
             let item_target = match action {
                 Some(PersonInboxNoticeAction::ProviderSignIn {
@@ -950,10 +1030,7 @@ impl OwnedInbox {
             || notice.is_usage_alert_account()
             || notice.session_id.is_empty()
         {
-            let delivery = if !notice.read
-                && snoozed_until_ms.is_none()
-                && notice.priority == PersonInboxPriority::High
-            {
+            let delivery = if !notice.read && snoozed_until_ms.is_none() {
                 PersonInboxDelivery::BannerAndSound
             } else {
                 PersonInboxDelivery::CenterOnly
@@ -1023,11 +1100,7 @@ impl OwnedInbox {
                 assistant_delivery,
             ));
         }
-        let delivery = if !notice.read
-            && snoozed_until_ms.is_none()
-            && !muted
-            && notice.priority == PersonInboxPriority::High
-        {
+        let delivery = if !notice.read && snoozed_until_ms.is_none() && !muted {
             PersonInboxDelivery::BannerAndSound
         } else {
             PersonInboxDelivery::CenterOnly
@@ -1185,6 +1258,7 @@ impl OwnedInbox {
                         || sms::is_sms_notice(notice)
                         || phone::is_phone_notice(notice)
                         || app::is_app_notice(notice)
+                        || is_host_app_notify(notice)
                         || notice.is_machine_notice()
                         || notice.is_app_notice()
                     {
@@ -1306,6 +1380,7 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
     } else if !notice.session_id.is_empty()
         || notice.is_usage_alert_account()
         || notice.is_app_notice()
+        || is_host_app_notify(notice)
     {
         "notify_person_notice_origin_agent"
     } else {
@@ -1320,6 +1395,10 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
         return None;
     }
     Some(card_type)
+}
+
+fn is_host_app_notify(notice: &StoredNotice) -> bool {
+    notice.session_id.is_empty() && notice.agent_id.starts_with("app-notify:")
 }
 
 /// A folded card names the origin and the count; a single notice keeps its own title.
