@@ -259,14 +259,32 @@ async function widgetRects(connection, sessionId, tab, ref, child, anchorObjectI
 // The timer also settles hidden documents where animation frames are paused.
 function watchBox(previous, doneText, resolveAnchor) {
   const original = this;
+  const needle = doneText === null ? null : doneText.toLowerCase();
+  const hasVisibleSiblingModalDoneText = node => {
+    if (needle === null || typeof document.querySelectorAll !== 'function') return false;
+    const w = innerWidth, h = innerHeight;
+    for (const el of document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')) {
+      if (!el || el === node || typeof el.getBoundingClientRect !== 'function') continue;
+      const r = el.getBoundingClientRect();
+      if (r.right <= r.left || r.bottom <= r.top || Math.min(w, r.right) <= Math.max(0, r.left) || Math.min(h, r.bottom) <= Math.max(0, r.top)) continue;
+      if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ visibilityProperty: true })) continue;
+      if (String(el.innerText ?? '').toLowerCase().includes(needle)) return true;
+    }
+    return false;
+  };
+  const bodyHasDoneText = () => needle !== null && String(document.body?.innerText ?? '').toLowerCase().includes(needle);
   const read = () => {
     const node = resolveAnchor ? resolveAnchor() : original;
-    if (!node?.isConnected || node.ownerDocument !== document) return null;
-    if (doneText !== null && node.innerText.toLowerCase().includes(doneText.toLowerCase())) return { done: true };
+    if (!node?.isConnected || node.ownerDocument !== document) return bodyHasDoneText() ? { done: true } : null;
+    if (needle !== null && String(node.innerText ?? '').toLowerCase().includes(needle)) return { done: true };
+    if (hasVisibleSiblingModalDoneText(node)) return { done: true };
     const r = node.getBoundingClientRect(), w = innerWidth, h = innerHeight;
     // Row 655: hidden, not rendered or clipped to nothing by the viewport is the empty crop.
     if (r.right <= r.left || r.bottom <= r.top || Math.min(w, r.right) <= Math.max(0, r.left) || Math.min(h, r.bottom) <= Math.max(0, r.top)
-      || typeof node.checkVisibility === 'function' && !node.checkVisibility({ visibilityProperty: true })) return { rect: { x: 0, y: 0, width: 0, height: 0 }, viewport_width: w, viewport_height: h };
+      || typeof node.checkVisibility === 'function' && !node.checkVisibility({ visibilityProperty: true })) {
+      if (bodyHasDoneText()) return { done: true };
+      return { rect: { x: 0, y: 0, width: 0, height: 0 }, viewport_width: w, viewport_height: h };
+    }
     const x = Math.max(0, Math.min(w, Math.floor(r.left - 16)));
     const y = Math.max(0, Math.min(h, Math.floor(r.top - 16)));
     const right = Math.max(x, Math.min(w, Math.ceil(r.right + 16)));
@@ -406,9 +424,19 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
   const current = async () => (await connection.send('Page.getFrameTree', {}, sessionId)).frameTree?.frame;
   // A page that navigates takes its element with it: the element is gone because the document changed, which is a navigation
   // of the card's Tab (the person's step goes on), not the element being removed from the page the card was raised on.
+  let world;
   const goneElement = async () => {
     const now = await current().catch(() => null);
-    return gone(now?.loaderId !== undefined && now.loaderId !== remembered.document_id ? 'Browser document changed' : 'Browser element disappeared');
+    if (now?.loaderId !== undefined && now.loaderId !== remembered.document_id) return gone('Browser document changed');
+    if (command.done_text !== undefined) {
+      const check = await connection.send('Runtime.evaluate', {
+        expression: `String(document.body?.innerText ?? '').toLowerCase().includes(${JSON.stringify(command.done_text.toLowerCase())})`,
+        ...(world?.contextId === undefined ? {} : { contextId: world.contextId }),
+        returnByValue: true,
+      }, sessionId).catch(() => null);
+      if (check?.result?.value === true) return { state: 'condition_met', reason: 'The page shows what the person was asked to reach' };
+    }
+    return gone('Browser element disappeared');
   };
   const frame = await current();
   if (frame?.loaderId !== remembered.document_id) return gone('Browser document changed');
@@ -431,7 +459,7 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
     anchor.expires = Date.now() + anchorLifetimeMs;
   }
   if (anchor?.verification?.receipt?.result === 'accepted') return completion();
-  const world = await browser.ensureFocusWorld(connection, sessionId, tab.target_id, frame);
+  world = await browser.ensureFocusWorld(connection, sessionId, tab.target_id, frame);
   let objectId;
   try {
     let box;
