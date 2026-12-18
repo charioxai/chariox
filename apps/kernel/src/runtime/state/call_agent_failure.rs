@@ -69,54 +69,54 @@ impl KernelRuntimeState {
         let Some((call_id, conversation)) = active else {
             return;
         };
-        let reason = self.call_agent_failure_reason(agent_id, failure, run);
-        if !conversation.agent_failed(&reason) {
+        let cause = self.call_agent_failure_cause(agent_id, failure, run);
+        let note = format!("{cause}.");
+        if !conversation.agent_failed(&note) {
             return;
         }
         crate::logging::warn_with_fields(
             "calls.agent",
             "the call agent cannot go on; the call goes to the person",
-            serde_json::json!({ "call_id": call_id, "outcome": failure.kind.label() }),
+            serde_json::json!({
+                "call_id": call_id,
+                "provider": run.provider(),
+                "account_profile": run.account_profile(),
+                "outcome": failure.kind.label(),
+                "detail": failure.reason.trim(),
+            }),
         );
         let state = self.clone();
         let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
         tokio::spawn(async move {
             state
-                .hand_failed_call_to_person(&session_id, &agent_id, &call_id, conversation, &reason)
+                .hand_failed_call_to_person(&session_id, &agent_id, &call_id, conversation, &cause)
                 .await;
         });
     }
 
-    /// Why the agent stopped, in the person's words: the account and, for a usage limit, when it is back.
-    fn call_agent_failure_reason(
+    /// Why the call agent stopped, in plain words with zero internal terms or raw account IDs.
+    /// Technical details stay in structured logs only.
+    fn call_agent_failure_cause(
         &self,
         agent_id: &str,
         failure: &TurnOutcome,
         run: &RuntimeProviderRun,
     ) -> String {
-        let provider = provider_name(run.provider());
-        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
-            return format!("its {provider} turn failed: {}", failure.reason.trim());
-        };
-        let account = self.owned.account_label(&agent, run.account_profile());
-        match failure.kind {
-            TurnOutcomeKind::UsageLimit => {
-                let now = crate::session::unix_epoch_ms();
-                let back = self
-                    .owned
-                    .usage_limit_profile(&agent, run.account_profile())
-                    .and_then(|profile| profile.usage_limit_reset_at_ms(agent.model(), now))
-                    .or_else(|| crate::provider::usage_limit_reset_at_ms(&failure.reason, now))
-                    .map(|at| format!(" until {}", super::usage_limit_runtime::clock(at)))
-                    .unwrap_or_default();
-                format!("the {provider} account {account} reached its usage limit{back}")
-            }
-            kind => format!(
-                "its {provider} turn on the account {account} failed ({}): {}",
-                kind.label(),
-                failure.reason.trim()
-            ),
-        }
+        let usage_reset_clock = (failure.kind == TurnOutcomeKind::UsageLimit).then(|| {
+            let now = crate::session::unix_epoch_ms();
+            self.owned
+                .agent_store
+                .get_agent(agent_id)
+                .ok()
+                .and_then(|agent| {
+                    self.owned
+                        .usage_limit_profile(&agent, run.account_profile())
+                        .and_then(|profile| profile.usage_limit_reset_at_ms(agent.model(), now))
+                })
+                .or_else(|| crate::provider::usage_limit_reset_at_ms(&failure.reason, now))
+                .map(super::usage_limit_runtime::clock)
+        });
+        plain_call_agent_failure_cause(failure.kind, usage_reset_clock.flatten().as_deref())
     }
 
     async fn hand_failed_call_to_person(
@@ -125,13 +125,13 @@ impl KernelRuntimeState {
         agent_id: &str,
         call_id: &str,
         conversation: Arc<AgentConversation>,
-        reason: &str,
+        cause: &str,
     ) {
         let Ok(session) = self.owned.session_store.get_session(session_id) else {
             return;
         };
-        self.notify_call_agent_failed(&session, agent_id, reason);
-        let message = format!("The assistant can't go on: {reason}.");
+        self.notify_call_agent_failed(&session, agent_id, cause);
+        let message = format!("{cause}.");
         let asked = self.hand_over_call(call_id, &message);
         tokio::pin!(asked);
         let mut hold =
@@ -145,7 +145,7 @@ impl KernelRuntimeState {
         if matches!(answer, Ok(HandOver::Accepted)) || conversation.ended().is_some() {
             return;
         }
-        let summary = format!("The assistant could not go on ({reason}) and nobody took the call.");
+        let summary = format!("{cause}, and nobody took the call.");
         if let Err(error) = self
             .end_agent_call(
                 &session,
@@ -169,14 +169,12 @@ impl KernelRuntimeState {
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
-        reason: &str,
+        cause: &str,
     ) {
         let owner = self.owned.config_projection.local_owner_user_id();
         let notice = PersonNotice {
             title: "Your call assistant stopped during a call".into(),
-            body: Some(format!(
-                "It can't go on: {reason}. The call is being handed to you."
-            )),
+            body: Some(format!("{cause}, so the call is being handed to you.")),
             link: None,
             priority: crate::local::PersonInboxPriority::High,
         };
@@ -192,12 +190,85 @@ impl KernelRuntimeState {
     }
 }
 
-/// The provider as people say it: `claude-p` is Claude.
-fn provider_name(provider: &str) -> String {
-    let base = provider.split(['-', '_']).next().unwrap_or(provider);
-    let mut chars = base.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+/// Plain-word cause for every call-agent turn failure, without trailing punctuation.
+fn plain_call_agent_failure_cause(
+    kind: TurnOutcomeKind,
+    usage_reset_clock: Option<&str>,
+) -> String {
+    match kind {
+        TurnOutcomeKind::UsageLimit => match usage_reset_clock {
+            Some(clock) => format!("The call agent reached its usage limit until {clock}"),
+            None => "The call agent reached its usage limit".to_owned(),
+        },
+        TurnOutcomeKind::SignInRequired => {
+            "The call agent's account needs to be signed in again".to_owned()
+        }
+        TurnOutcomeKind::Overloaded => "The call agent's service is busy right now".to_owned(),
+        TurnOutcomeKind::Network => "The call agent lost its connection".to_owned(),
+        TurnOutcomeKind::ModelRefused => "The call agent's model is unavailable".to_owned(),
+        TurnOutcomeKind::InterruptedByRestart => {
+            "The call agent was interrupted by a restart".to_owned()
+        }
+        TurnOutcomeKind::ProviderCrashed
+        | TurnOutcomeKind::StreamEnded
+        | TurnOutcomeKind::Other
+        | TurnOutcomeKind::Unknown
+        | TurnOutcomeKind::Completed
+        | TurnOutcomeKind::AnsweredInTurn
+        | TurnOutcomeKind::Cancelled => "The call agent stopped responding".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_call_agent_failure_kind_uses_plain_words_without_internal_terms() {
+        let kinds = [
+            (TurnOutcomeKind::UsageLimit, Some("21:00 UTC")),
+            (TurnOutcomeKind::UsageLimit, None),
+            (TurnOutcomeKind::SignInRequired, None),
+            (TurnOutcomeKind::Overloaded, None),
+            (TurnOutcomeKind::Network, None),
+            (TurnOutcomeKind::ModelRefused, None),
+            (TurnOutcomeKind::InterruptedByRestart, None),
+            (TurnOutcomeKind::ProviderCrashed, None),
+            (TurnOutcomeKind::StreamEnded, None),
+            (TurnOutcomeKind::Other, None),
+            (TurnOutcomeKind::Unknown, None),
+        ];
+        for (kind, reset) in kinds {
+            let cause = plain_call_agent_failure_cause(kind, reset);
+            let notice = format!("{cause}, so the call is being handed to you.");
+            let summary = format!("{cause}, and nobody took the call.");
+            for text in [&cause, &notice, &summary] {
+                let lower = text.to_ascii_lowercase();
+                for forbidden in [
+                    "runtime events",
+                    "bounded recovery",
+                    "(other)",
+                    "kernel",
+                    "copied account",
+                    "claude",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "duplex speech",
+                ] {
+                    assert!(
+                        !lower.contains(forbidden),
+                        "{kind:?} leaked {forbidden:?} in {text:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            format!(
+                "{}, so the call is being handed to you.",
+                plain_call_agent_failure_cause(TurnOutcomeKind::Other, None)
+            ),
+            "The call agent stopped responding, so the call is being handed to you."
+        );
+    }
 }

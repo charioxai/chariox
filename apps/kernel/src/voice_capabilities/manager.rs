@@ -1017,7 +1017,7 @@ async fn run_duplex_session(
                     lines.flush_all().into_iter().for_each(send);
                     send(DuplexAction::Closed {
                         reason: Some(
-                            "Could not return the Chariox agent reply to the duplex speech service."
+                            "Could not send the reply to live voice."
                                 .to_owned(),
                         ),
                     });
@@ -1067,7 +1067,7 @@ async fn run_duplex_session(
                                 lines.flush_all().into_iter().for_each(send);
                                 send(DuplexAction::Closed {
                                     reason: Some(
-                                        "Could not interrupt the duplex speech service.".to_owned(),
+                                        "Could not interrupt live voice.".to_owned(),
                                     ),
                                 });
                                 break;
@@ -1095,7 +1095,7 @@ async fn run_duplex_session(
                             let _ = uplink.close().await;
                             lines.flush_all().into_iter().for_each(send);
                             send(DuplexAction::Closed {
-                                reason: Some("The duplex speech connection was interrupted.".to_owned()),
+                                reason: Some("Live voice connection was interrupted.".to_owned()),
                             });
                             break;
                         }

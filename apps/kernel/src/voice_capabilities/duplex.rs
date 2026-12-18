@@ -454,7 +454,7 @@ impl OpenAiRealtimeCodec {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|msg| !msg.is_empty())
-                    .unwrap_or("The duplex speech service reported an error.");
+                    .unwrap_or("Live voice reported an error.");
                 if matches!(
                     code,
                     "response_cancel_not_active" | "conversation_already_has_active_response"
@@ -528,7 +528,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::Text(frame),
-                "Could not send audio to the duplex speech service.",
+                "Could not send audio to live voice.",
             )
             .await
         })
@@ -542,7 +542,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::TextBatch(frames),
-                "Could not send call guidance to the duplex speech service.",
+                "Could not send call guidance to live voice.",
             )
             .await
         })
@@ -557,7 +557,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::TextBatch(frames),
-                "Could not return the Chariox agent reply to the duplex speech service.",
+                "Could not send the reply to live voice.",
             )
             .await
         })
@@ -568,7 +568,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::Text(frame),
-                "Could not interrupt the duplex speech service.",
+                "Could not interrupt live voice.",
             )
             .await
         })
@@ -656,7 +656,7 @@ impl OpenAiRealtimeTransport {
         let mut request = url.into_client_request().map_err(|_| {
             duplex_error(
                 "voice_duplex_connect_failed",
-                "Could not prepare the duplex speech connection.",
+                "Could not prepare the live voice connection.",
                 false,
             )
         })?;
@@ -678,7 +678,7 @@ impl OpenAiRealtimeTransport {
         .map_err(|_| {
             duplex_error(
                 "voice_network",
-                "The duplex speech session closed during setup. Try again.",
+                "Live voice closed during setup. Try again.",
                 true,
             )
         })?;
@@ -723,7 +723,7 @@ impl DuplexFrontTransport for OpenAiRealtimeTransport {
                     Some(Err(_)) => {
                         return Err(duplex_error(
                             "voice_network",
-                            "The duplex speech connection was interrupted.",
+                            "Live voice connection was interrupted.",
                             true,
                         ));
                     }
@@ -737,7 +737,7 @@ pub(crate) fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
     let parsed = url::Url::parse(url).map_err(|_| {
         duplex_error(
             "voice_duplex_connect_failed",
-            "The duplex speech endpoint URL is invalid.",
+            "The live voice address is invalid.",
             false,
         )
     })?;
@@ -746,7 +746,7 @@ pub(crate) fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
         "ws" if is_loopback_host(parsed.host()) => Ok(()),
         _ => Err(duplex_error(
             "voice_duplex_connect_failed",
-            "Duplex speech connections must use wss://.",
+            "Live voice connections must use wss://.",
             false,
         )),
     }
@@ -781,7 +781,7 @@ pub(crate) fn map_connect_error(error: &WsError) -> DaemonError {
     }
     duplex_error(
         "voice_network",
-        "The kernel could not connect to the duplex speech service. Check your connection and API key.",
+        "Could not connect to live voice. Check your connection and API key.",
         true,
     )
 }

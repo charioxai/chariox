@@ -483,10 +483,11 @@ impl AgentConversation {
             state.speech.clear();
             state.speech.push_back(AGENT_FAILED_LINE.to_string());
         }
-        self.push_line(
-            LineSpeaker::Note,
-            &format!("The assistant cannot go on: {}", reason.trim()),
-        );
+        let note = match reason.trim() {
+            "" => "The call agent stopped responding.",
+            text => text,
+        };
+        self.push_line(LineSpeaker::Note, note);
         self.changed.notify_waiters();
         true
     }
@@ -962,9 +963,7 @@ pub fn start_voice(
                             let used = u32::try_from(started.elapsed().as_secs()).unwrap_or(u32::MAX);
                             config.max_call_duration_secs =
                                 config.max_call_duration_secs.saturating_sub(used).max(1);
-                            let note = format!(
-                                "The live voice stopped: {reason} The call goes on with this phone's voice."
-                            );
+                            let note = super::live_voice::fallback_mid_call_note(&reason);
                             // The record first: whoever the agent's event wakes reads the voice the call has now.
                             on_fallback(note.clone());
                             conversation.live_voice_failed(&note, true);
