@@ -138,6 +138,7 @@ def verify_bundle(bundle, items):
         "network/install-resolver-fallback.sh", "network/chariox-resolver-fallback.conf",
         "network/nm-connectivity.conf", "network/nm-connectivity.sh",
         "network/nm-wifi-5ghz.conf", "network/nm-wifi-5ghz.sh",
+        "network/install-usb-fallback.sh",
         "local-linux/install-user.sh", "local-linux/chariox-app-bwrap.apparmor", "app/chariox.desktop",
     }
     image_only.update({
