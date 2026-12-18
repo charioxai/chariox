@@ -370,6 +370,7 @@ impl DeviceServices {
                     system.as_ref(),
                     session.as_ref(),
                     &self.environment.backlight_dir,
+                    self.environment.runtime_dir.as_deref(),
                 )
                 .await;
                 let lock = self
