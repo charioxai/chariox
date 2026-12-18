@@ -46,6 +46,12 @@ def release_files(user, home, root, *, kiosk, bundle):
     if (bundle / link_watch).is_file() or (bundle / (link_watch + ".service")).is_file():
         files.append(File(link_watch, lib / "chariox-link-watch", "chariox-link-watch", 0o755))
         files.append(File(link_watch + ".service", units / "chariox-link-watch.service", "chariox-link-watch"))
+    failsafe = "network/chariox-cellular-failsafe"
+    if (units / "chariox-cellular-failsafe.service").exists() and (
+        (bundle / failsafe).is_file() or (bundle / (failsafe + ".service")).is_file()
+    ):
+        files.append(File(failsafe, lib / "chariox-cellular-failsafe", "chariox-cellular-failsafe", 0o755))
+        files.append(File(failsafe + ".service", units / "chariox-cellular-failsafe.service", "chariox-cellular-failsafe"))
     stream = "audio/chariox-voice-stream"
     if (bundle / stream).is_file() or (bundle / (stream + ".conf")).is_file():
         files.append(File(stream, lib / "chariox-voice-stream", "q6voiced", 0o755))
@@ -135,6 +141,8 @@ def verify_bundle(bundle, items):
         "lockdown/phoc.ini", "lockdown/plymouth/chariox.plymouth", "lockdown/plymouth/chariox.script",
         "lockdown/sign-in-hosts", "lockdown/sshd-dev.conf", "network/install-sim-provision.sh",
         "network/install-timezone.sh", "network/install-link-watch.sh", "network/install-mobile-data.sh",
+        "network/install-cellular-failsafe.sh", "network/chariox-cellular-failsafe",
+        "network/chariox-cellular-failsafe.service",
         "network/install-resolver-fallback.sh", "network/chariox-resolver-fallback.conf",
         "network/nm-connectivity.conf", "network/nm-connectivity.sh",
         "network/nm-wifi-5ghz.conf", "network/nm-wifi-5ghz.sh",

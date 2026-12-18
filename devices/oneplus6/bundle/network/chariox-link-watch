@@ -47,6 +47,9 @@ DEGRADED_POLLS = int(os.environ.get("CHARIOX_LINK_DEGRADED_POLLS", "2"))
 # healthy (and escalating after STEP_SETTLE_SECS when Wi-Fi settles back into a hung state) keeps real recovery
 # under 30 s while giving DHCP enough headroom to finish without tripping a failed-ladder cooldown.
 STEP_WAIT = {"reconnect": 9.0, "radio": 11.0, "driver": 12.0}
+MOBILE_WAIT_SECS = 15.0
+MOBILE_RETRY_SETTLE_SECS = 2.0
+MOBILE_RETRY_INTERVAL_SECS = 3.0
 STEP_POLL_SECS = 1.0
 STEP_SETTLE_SECS = 4.0
 RECOVERY_COOLDOWN_SECS = 30.0
@@ -66,6 +69,7 @@ WIFI_DRIVER_MODULES = ("ath10k_snoc", "ath10k_core")
 HEALTH_FILE = os.environ.get("CHARIOX_LINK_HEALTH_FILE", "/run/chariox/link-health.json")
 COMMAND_TIMEOUT_SECS = 30
 BSSID_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
+MODEM_UNAVAILABLE_TOKENS = ("not available", "no suitable device", "wwan is disabled", "wwan", "disabled")
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,13 @@ class Observation:
     wifi_freq_mhz: Optional[int] = None
     wifi_signal: Optional[int] = None
     preferred_5ghz_bssid: Optional[str] = None
+    wifi_radio_on: Optional[bool] = None
+    wwan_radio_on: Optional[bool] = None
+
+    @property
+    def airplane_mode(self) -> bool:
+        """Both wireless radios are switched off."""
+        return self.wifi_radio_on is False and self.wwan_radio_on is False
 
     @property
     def online(self) -> bool:
@@ -224,6 +235,23 @@ def parse_wifi_scan(wifi_list: str) -> tuple[Optional[int], Optional[int], Optio
     return active_freq, active_signal, preferred
 
 
+def parse_radio(text: str) -> tuple[Optional[bool], Optional[bool]]:
+    """Parse `nmcli -t -f WIFI,WWAN radio` -> (wifi_radio_on, wwan_radio_on)."""
+    for line in text.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 2:
+            def _flag(word: str) -> Optional[bool]:
+                low = word.strip().lower()
+                if low == "enabled":
+                    return True
+                if low == "disabled":
+                    return False
+                return None
+
+            return _flag(fields[0]), _flag(fields[1])
+    return None, None
+
+
 def parse_observation(
     connectivity: str,
     devices: str,
@@ -231,6 +259,7 @@ def parse_observation(
     connections: str,
     call_states: Sequence[str] = (),
     wifi_scan: str = "",
+    radios: str = "",
 ) -> Observation:
     wifi_device = wifi_connection = None
     associated = connecting = False
@@ -251,6 +280,7 @@ def parse_observation(
             active = fields[3] == "yes"
             break
     freq_mhz, signal, preferred_5ghz = parse_wifi_scan(wifi_scan) if associated and wifi_scan else (None, None, None)
+    wifi_radio_on, wwan_radio_on = parse_radio(radios) if radios else (None, None)
     return Observation(
         connectivity=parse_connectivity(connectivity),
         wifi_device=wifi_device,
@@ -265,6 +295,8 @@ def parse_observation(
         wifi_freq_mhz=freq_mhz,
         wifi_signal=signal,
         preferred_5ghz_bssid=preferred_5ghz,
+        wifi_radio_on=wifi_radio_on,
+        wwan_radio_on=wwan_radio_on,
     )
 
 
@@ -278,6 +310,8 @@ class Watcher:
         self.failed_ladders = 0
         self.last_driver_reload: Optional[float] = None
         self.call_noted = False
+        self.mobile_call_noted = False
+        self.airplane_noted = False
         self.mobile_noted = False
         self.last_mobile_up: Optional[float] = None
         self.roam_cooldown_until = 0.0
@@ -294,10 +328,19 @@ class Watcher:
                 )
             self.bad_polls, self.degraded_since, self.offline = 0, None, False
             self.failed_ladders, self.call_noted, self.mobile_noted = 0, False, False
+            self.mobile_call_noted, self.airplane_noted = False, False
             self._maybe_prefer_5ghz(seen)
             self._health("ok", seen)
             return seen
         self.prefer_5ghz_polls = 0
+        if seen.airplane_mode:
+            if not self.airplane_noted:
+                logging.info("link-watch: airplane mode is on (Wi-Fi and mobile radios off), leaving links alone")
+                self.airplane_noted = True
+            self.bad_polls, self.degraded_since, self.failed_ladders, self.cooldown_until = 0, None, 0, 0.0
+            self._health("offline", seen)
+            return seen
+        self.airplane_noted = False
         if self.degraded_since is None:
             self.degraded_since = self.system.now()
         self.bad_polls += 1
@@ -339,6 +382,35 @@ class Watcher:
                 self.system.sleep(pause)
             seen = self.system.observe()
 
+    def _wait_for_mobile(self, max_wait: float, retry_mobile_up: bool = False) -> Observation:
+        """Poll up to max_wait wall-clock seconds after a mobile step; return immediately once online."""
+        start = self.system.now()
+        seen = self.system.observe()
+        next_retry = MOBILE_RETRY_SETTLE_SECS
+        while True:
+            if seen.online:
+                return seen
+            elapsed = self.system.now() - start
+            if elapsed >= max_wait:
+                return seen
+            if (
+                retry_mobile_up
+                and elapsed >= next_retry
+                and not seen.airplane_mode
+                and seen.wwan_radio_on is not False
+                and not seen.mobile_active
+                and seen.mobile_profile
+            ):
+                ok, _ = self._run("mobile_up", seen)
+                if ok:
+                    retry_mobile_up = False
+                else:
+                    next_retry = elapsed + MOBILE_RETRY_INTERVAL_SECS
+            pause = min(STEP_POLL_SECS, max(0.0, max_wait - elapsed))
+            if pause > 0:
+                self.system.sleep(pause)
+            seen = self.system.observe()
+
     def _recover(self, seen: Observation) -> None:
         if seen.call_active and seen.wifi_hung:
             # No Wi-Fi step during a call; only mobile data may start. Said once, not on every poll.
@@ -346,6 +418,13 @@ class Watcher:
             if not self.call_noted:
                 logging.info("link-watch: a call is in progress, so Wi-Fi is left alone until it ends")
                 self.call_noted = True
+            self._health("degraded", seen)
+            return
+        if seen.call_active and not seen.wifi_hung and seen.mobile_active and not seen.online:
+            # Never bounce an active cellular bearer during a voice call (e.g. CSFB pauses LTE data).
+            if not self.mobile_call_noted:
+                logging.info("link-watch: a call is in progress, so mobile data is left alone until it ends")
+                self.mobile_call_noted = True
             self._health("degraded", seen)
             return
         logging.info(
@@ -356,7 +435,7 @@ class Watcher:
             self._mobile_word(seen),
         )
         self._health("recovering", seen)
-        self._start_mobile(seen)
+        mobile_started, wwan_kicked = self._start_mobile(seen)
         # Only an associated Wi-Fi that passes nothing is repaired; a phone with no Wi-Fi in range keeps its mobile data.
         repaired_wifi = seen.wifi_hung
         for name in LADDER if repaired_wifi else ():
@@ -369,12 +448,15 @@ class Watcher:
             seen = self._wait_for_step(name, STEP_WAIT[name])
             if seen.wifi_recovered:
                 break
+        if mobile_started and not repaired_wifi:
+            seen = self._wait_for_mobile(MOBILE_WAIT_SECS, retry_mobile_up=wwan_kicked)
         healthy = seen.wifi_recovered if repaired_wifi else (seen.online and not seen.wifi_hung)
         if healthy:
             elapsed = self.system.now() - self.degraded_since if self.degraded_since is not None else 0.0
             logging.info("link-watch: internet reachable again (recovered after %.0f s)", elapsed)
             self.bad_polls, self.degraded_since, self.offline = 0, None, False
             self.failed_ladders, self.call_noted, self.mobile_noted = 0, False, False
+            self.mobile_call_noted, self.airplane_noted = False, False
             self.cooldown_until = self.system.now() + RECOVERY_COOLDOWN_SECS
             self._health("ok", seen)
             return
@@ -389,24 +471,44 @@ class Watcher:
         self.cooldown_until = self.system.now() + cooldown
         self._health("offline" if self.offline else "degraded", seen)
 
-    def _start_mobile(self, seen: Observation) -> None:
-        if seen.online:
-            return
-        if seen.mobile_profile and seen.mobile_data_on and not seen.mobile_active:
+    def _start_mobile(self, seen: Observation) -> tuple[bool, bool]:
+        if seen.online or seen.airplane_mode:
+            return False, False
+        if seen.mobile_profile and seen.mobile_data_on:
             last = self.last_mobile_up
-            if last is None or self.system.now() - last >= MOBILE_RETRY_SECS:
-                self.last_mobile_up = self.system.now()
-                self._run("mobile_up", seen)
+            can_retry = last is None or self.system.now() - last >= MOBILE_RETRY_SECS
+            if seen.wwan_radio_on is False:
+                if can_retry:
+                    self.last_mobile_up = self.system.now()
+                    self._run("wwan_enable", seen)
+                    if not seen.mobile_active:
+                        self._run("mobile_up", seen)
+                    return True, True
+                return False, False
+            if not seen.mobile_active:
+                if can_retry:
+                    self.last_mobile_up = self.system.now()
+                    ok, _ = self._run("mobile_up", seen)
+                    return True, not ok
+                return False, False
+            if not seen.wifi_hung and not seen.call_active:
+                if can_retry:
+                    self.last_mobile_up = self.system.now()
+                    ok, _ = self._run("mobile_reconnect", seen)
+                    return True, not ok
+                return False, False
         elif not self.mobile_noted and seen.mobile_profile and not seen.mobile_data_on:
             logging.info("link-watch: mobile data is off, so it cannot take over")
             self.mobile_noted = True
         elif not self.mobile_noted and not seen.mobile_profile:
             logging.info("link-watch: no mobile data connection exists on this phone")
             self.mobile_noted = True
+        return False, False
 
-    def _run(self, name: str, seen: Observation) -> None:
+    def _run(self, name: str, seen: Observation) -> tuple[bool, str]:
         ok, detail = self.system.step(name, seen)
         logging.info("link-watch: step=%s result=%s%s", name, "ok" if ok else "failed", f" ({detail})" if detail else "")
+        return ok, detail
 
     def _driver_reloaded_recently(self) -> bool:
         last = self.last_driver_reload
@@ -420,6 +522,14 @@ class Watcher:
             return "off"
         return "up" if seen.mobile_active else "down"
 
+    @staticmethod
+    def _radio_word(flag: Optional[bool]) -> str:
+        if flag is True:
+            return "enabled"
+        if flag is False:
+            return "disabled"
+        return "unknown"
+
     def _health(self, state: str, seen: Observation) -> None:
         write_health(
             {
@@ -431,6 +541,9 @@ class Watcher:
                 "wifi_band": seen.wifi_band,
                 "wifi_freq_mhz": seen.wifi_freq_mhz,
                 "wifi_signal": seen.wifi_signal,
+                "wifi_radio": self._radio_word(seen.wifi_radio_on),
+                "wwan_radio": self._radio_word(seen.wwan_radio_on),
+                "airplane_mode": seen.airplane_mode,
             }
         )
 
@@ -445,7 +558,9 @@ class Watcher:
             if self.prefer_5ghz_polls > 0:
                 return POLL_SECS
             return WIFI_IDLE_SECS if seen.wifi_associated else IDLE_WAIT_SECS
-        if seen.call_active and seen.wifi_hung:
+        if seen.airplane_mode:
+            return IDLE_WAIT_SECS
+        if seen.call_active and (seen.wifi_hung or (seen.mobile_active and not seen.online)):
             return CALL_WAIT_SECS
         now = self.system.now()
         if self.bad_polls >= DEGRADED_POLLS and now < self.cooldown_until:
@@ -480,6 +595,7 @@ NM_LINK_EVENT_TOKENS = (
     "'PrimaryConnection':",
     "'ActiveConnections':",
     "'WirelessEnabled':",
+    "'WwanEnabled':",
     "'Ip4Connectivity':",
     "'Ip6Connectivity':",
     "NewConnection",
@@ -747,16 +863,56 @@ class NmSystem:
             connectivity = "none"
         else:
             connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
-        # Query ModemManager calls only when a Wi-Fi action (repair or 5 GHz roam) could actually run;
-        # cellular-only or healthy 5 GHz idle never forks mmcli.
+        # Query radio state and ModemManager calls only when offline or a Wi-Fi action could run;
+        # steady healthy cellular or 5 GHz idle never forks nmcli radio or mmcli.
         prelim = parse_observation(connectivity, devices, wifi_check, connections, (), wifi_scan)
-        calls = self.call_states() if (prelim.wifi_hung or (prelim.wifi_associated and prelim.preferred_5ghz_bssid)) else []
-        return parse_observation(connectivity, devices, wifi_check, connections, calls, wifi_scan)
+        radios = (
+            self._run("nmcli", "-t", "-f", "WIFI,WWAN", "radio", timeout=PROBE_TIMEOUT_SECS).stdout
+            if not prelim.online
+            else ""
+        )
+        needs_call_check = (
+            prelim.wifi_hung
+            or (prelim.wifi_associated and bool(prelim.preferred_5ghz_bssid))
+            or (not prelim.online and bool(prelim.mobile_profile) and prelim.mobile_data_on and prelim.mobile_active)
+        )
+        calls = self.call_states() if needs_call_check else []
+        return parse_observation(connectivity, devices, wifi_check, connections, calls, wifi_scan, radios)
+
+    def _enable_modem(self) -> tuple[bool, str]:
+        done = self._run("mmcli", "-m", "any", "-e")
+        if done.returncode in (0, 127):
+            return True, ""
+        combined = f"{done.stdout}\n{done.stderr}".lower()
+        if "already enabled" in combined:
+            return True, ""
+        detail = (done.stderr.strip() or done.stdout.strip() or "mmcli enable failed").splitlines()[-1]
+        return False, detail
+
+    def _enable_wwan_and_modem(self) -> tuple[bool, str]:
+        wwan = self._run("nmcli", "radio", "wwan", "on")
+        modem_ok, modem_detail = self._enable_modem()
+        if wwan.returncode != 0:
+            wwan_detail = wwan.stderr.strip().splitlines()[-1] if wwan.stderr.strip() else "nmcli radio wwan on failed"
+            return False, wwan_detail
+        return modem_ok, modem_detail
 
     def step(self, name: str, observation: Observation) -> tuple[bool, str]:
         device, connection = observation.wifi_device, observation.wifi_connection
+        if name == "wwan_enable":
+            return self._enable_wwan_and_modem()
         if name == "mobile_up":
-            # --wait 0: the connection comes up in the background; the next poll sees whether it did.
+            # --wait 0: the connection comes up in the background; _wait_for_mobile polls for recovery.
+            done = self._run("nmcli", "--wait", "0", "connection", "up", "id", observation.mobile_profile or "")
+            if (
+                done.returncode != 0
+                and not observation.airplane_mode
+                and any(token in done.stderr.lower() for token in MODEM_UNAVAILABLE_TOKENS)
+            ):
+                self._enable_wwan_and_modem()
+                done = self._run("nmcli", "--wait", "0", "connection", "up", "id", observation.mobile_profile or "")
+        elif name == "mobile_reconnect":
+            self._run("nmcli", "connection", "down", "id", observation.mobile_profile or "")
             done = self._run("nmcli", "--wait", "0", "connection", "up", "id", observation.mobile_profile or "")
         elif name == "reconnect" and device:
             self._run("nmcli", "device", "disconnect", device)

@@ -418,6 +418,113 @@ class LinkWatchTest(unittest.TestCase):
         self.run_ticks(s_down, 5)
         self.assertEqual(s_down.steps, ["mobile_up"], "cellular-only mode never runs any Wi-Fi step")
 
+    def test_cellular_only_recovery_waits_for_mobile_up_without_spurious_cooldown(self):
+        cell_down = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=True, wwan_radio_on=True)
+        cell_up = Obs("full", "wlan0", None, False, None, "Mobile data", True, True, wifi_radio_on=True, wwan_radio_on=True)
+        # Two degraded polls trigger mobile_up; LTE comes up 3 seconds later inside _recover().
+        system = FakeSystem([cell_down, cell_down, cell_down, cell_down, cell_down, cell_up])
+        watcher, logs = self.run_ticks(system, 2)
+        self.assertEqual(system.steps, ["mobile_up"])
+        self.assertFalse(watcher.offline, "cellular recovery within MOBILE_WAIT_SECS must not mark offline")
+        self.assertEqual(watcher.failed_ladders, 0, "must not trip failed_ladders / 120s cooldown when mobile_up succeeds")
+        self.assertEqual(self.health()["state"], "ok")
+        self.assertIn("internet reachable again", "\n".join(logs))
+
+    def test_airplane_mode_leaves_radios_alone_and_avoids_cooldown(self):
+        airplane = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=False, wwan_radio_on=False)
+        cell_down = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=True, wwan_radio_on=True)
+        cell_up = Obs("full", "wlan0", None, False, None, "Mobile data", True, True, wifi_radio_on=True, wwan_radio_on=True)
+        system = FakeSystem([airplane, airplane, airplane, cell_down, cell_down, cell_up])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            logging.info("start")
+            for _ in range(3):
+                seen = watcher.tick()
+                self.assertEqual(watcher.next_wait_secs(seen), mod.IDLE_WAIT_SECS)
+                system.poll()
+            self.assertEqual(system.steps, [], "airplane mode must not touch radios or trigger steps")
+            self.assertEqual(watcher.failed_ladders, 0)
+            self.assertEqual(sum("airplane mode" in line.lower() for line in logs.output), 1)
+            # Turning Wi-Fi back on exits airplane mode and allows mobile_up after DEGRADED_POLLS without stale cooldown.
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        self.assertEqual(system.steps, ["mobile_up"])
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_wwan_disabled_with_wifi_on_re_enables_wwan_and_modem_then_mobile_up(self):
+        # Exact 14:11Z phone state: Wi-Fi radio ON (not associated), WWAN disabled, Mobile data switch ON.
+        wwan_off = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=True, wwan_radio_on=False)
+        wwan_on = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=True, wwan_radio_on=True)
+        cell_up = Obs("full", "wlan0", None, False, None, "Mobile data", True, True, wifi_radio_on=True, wwan_radio_on=True)
+        system = FakeSystem([wwan_off, wwan_off, wwan_off, wwan_on, cell_up])
+        watcher, _ = self.run_ticks(system, 2)
+        self.assertEqual(system.steps[:2], ["wwan_enable", "mobile_up"])
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_hung_active_mobile_bearer_bounces_via_mobile_reconnect_and_respects_active_call(self):
+        stale_on_call = Obs("limited", "wlan0", None, False, None, "Mobile data", True, True, call_active=True, wifi_radio_on=True, wwan_radio_on=True)
+        stale_idle = Obs("limited", "wlan0", None, False, None, "Mobile data", True, True, call_active=False, wifi_radio_on=True, wwan_radio_on=True)
+        cell_up = Obs("full", "wlan0", None, False, None, "Mobile data", True, True, call_active=False, wifi_radio_on=True, wwan_radio_on=True)
+        system = FakeSystem([stale_on_call, stale_on_call, stale_on_call, stale_idle, stale_idle, cell_up])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            logging.info("start")
+            for _ in range(3):
+                seen = watcher.tick()
+                if watcher.bad_polls >= mod.DEGRADED_POLLS:
+                    self.assertEqual(watcher.next_wait_secs(seen), mod.CALL_WAIT_SECS)
+                system.poll()
+            self.assertEqual(system.steps, [], "must never bounce active mobile bearer during a call")
+            self.assertEqual(watcher.failed_ladders, 0)
+            watcher.tick()
+        self.assertEqual(system.steps, ["mobile_reconnect"])
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(self.health()["state"], "ok")
+        self.assertIn("call is in progress", "\n".join(logs.output))
+
+    def test_mobile_up_failure_with_wwan_enabled_or_unknown_retries_until_qrtr0_ready(self):
+        for initial_wwan in (True, None):
+            with self.subTest(initial_wwan=initial_wwan):
+                cell_down = Obs(
+                    "none", "wlan0", None, False, None, "Mobile data", True, False,
+                    wifi_radio_on=True, wwan_radio_on=initial_wwan,
+                )
+                cell_up = Obs(
+                    "full", "wlan0", None, False, None, "Mobile data", True, True,
+                    wifi_radio_on=True, wwan_radio_on=True,
+                )
+
+                class SlowModemSystem(FakeSystem):
+                    def __init__(self):
+                        super().__init__([cell_down])
+                        self.ready_at = None
+
+                    def step(self, name, observation):
+                        self.steps.append(name)
+                        if name == "mobile_up":
+                            if self.ready_at is None:
+                                # Simulate internal modem-enable starting qrtr0 init; ready 4 s later.
+                                self.ready_at = self.clock + 4.0
+                                return False, "Error: device qrtr0 not available"
+                            if self.clock < self.ready_at:
+                                return False, "Error: device qrtr0 not available"
+                            self.fixed = True
+                            return True, ""
+                        return True, ""
+
+                    def observe(self):
+                        return cell_up if self.fixed else cell_down
+
+                system = SlowModemSystem()
+                watcher, logs = self.run_ticks(system, 2)
+                self.assertEqual(system.steps, ["mobile_up", "mobile_up", "mobile_up"])
+                self.assertFalse(watcher.offline, "delayed qrtr0 readiness must recover within MOBILE_WAIT_SECS")
+                self.assertEqual(watcher.failed_ladders, 0, "must not enter 120 s failed-ladder cooldown")
+                self.assertEqual(self.health()["state"], "ok")
+                self.assertIn("internet reachable again", "\n".join(logs))
+
 
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
@@ -924,6 +1031,204 @@ esac
         mod.write_health({"state": "degraded", "internet": "limited"})
         ino3 = os.stat(mod.HEALTH_FILE).st_ino
         self.assertNotEqual(ino2, ino3, "changed health snapshot must atomically replace file")
+
+    def test_is_nm_link_event_wakes_on_wwan_enabled_changes(self):
+        line = (
+            "/org/freedesktop/NetworkManager: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.NetworkManager', {'WwanEnabled': <false>}, @as [])"
+        )
+        self.assertTrue(mod.is_nm_link_event(line))
+
+    def test_nm_system_wwan_enable_mobile_up_fallback_and_mobile_reconnect(self):
+        log_file = tempfile.NamedTemporaryFile(mode="w+", delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"connection up id Mobile data")
+    if [ -f "{log_file.name}.wwan_on" ]; then exit 0; fi
+    echo "Error: Connection activation failed: No suitable device found for this connection (device qrtr0 not available)." >&2
+    exit 4
+    ;;
+  "radio wwan on")
+    touch "{log_file.name}.wwan_on"
+    exit 0
+    ;;
+esac
+exit 0
+""",
+            "mmcli": f'echo "mmcli $*" >> {log_file.name}; exit 0',
+        })
+        obs = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=True, wwan_radio_on=False)
+        nm = mod.NmSystem()
+        ok, _ = nm.step("wwan_enable", obs)
+        self.assertTrue(ok)
+        lines = pathlib.Path(log_file.name).read_text().splitlines()
+        self.assertIn("nmcli radio wwan on", lines)
+        self.assertIn("mmcli -m any -e", lines)
+
+        # mobile_up automatic fallback when qrtr0 is unavailable and wwan_radio_on was unknown/stale.
+        os.unlink(f"{log_file.name}.wwan_on")
+        pathlib.Path(log_file.name).write_text("")
+        obs_unknown = Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=True, wwan_radio_on=None)
+        ok2, _ = nm.step("mobile_up", obs_unknown)
+        self.assertTrue(ok2)
+        lines2 = pathlib.Path(log_file.name).read_text().splitlines()
+        self.assertIn("nmcli radio wwan on", lines2)
+        self.assertIn("mmcli -m any -e", lines2)
+        self.assertEqual(lines2.count("nmcli --wait 0 connection up id Mobile data"), 2)
+
+        # mobile_reconnect bounces connection down then up.
+        pathlib.Path(log_file.name).write_text("")
+        obs_active = Obs("limited", "wlan0", None, False, None, "Mobile data", True, True, wifi_radio_on=True, wwan_radio_on=True)
+        ok3, _ = nm.step("mobile_reconnect", obs_active)
+        self.assertTrue(ok3)
+        self.assertEqual(
+            pathlib.Path(log_file.name).read_text().splitlines(),
+            ["nmcli connection down id Mobile data", "nmcli --wait 0 connection up id Mobile data"],
+        )
+
+    def test_nm_system_observe_reads_radio_and_calls_for_hung_mobile_but_not_healthy_idle(self):
+        log_file = tempfile.NamedTemporaryFile(mode="w+", delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"device status") printf 'wlan0:wifi:disconnected:\\nqrtr0:gsm:connected:Mobile data\\n' ;;
+  *"connection show") printf 'Mobile data:gsm:yes:yes\\n' ;;
+  *"connectivity check") printf 'limited\\n' ;;
+  *"radio") printf 'enabled:disabled\\n' ;;
+esac
+""",
+            "mmcli": f'echo "mmcli $*" >> {log_file.name}; printf \'{{"modem.voice.call":[]}}\'; exit 0',
+        })
+        seen = mod.NmSystem().observe()
+        self.assertEqual((seen.wifi_radio_on, seen.wwan_radio_on), (True, False))
+        self.assertFalse(seen.airplane_mode)
+        logged = pathlib.Path(log_file.name).read_text()
+        self.assertIn("nmcli -t -f WIFI,WWAN radio", logged)
+        self.assertIn("mmcli -J -m any --voice-list-calls", logged)
+
+        # Healthy cellular idle must NOT fork nmcli radio or mmcli.
+        pathlib.Path(log_file.name).write_text("")
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"device status") printf 'wlan0:wifi:unavailable:\\nqrtr0:gsm:connected:Mobile data\\n' ;;
+  *"connection show") printf 'Mobile data:gsm:yes:yes\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": f'echo "mmcli $*" >> {log_file.name}; exit 0',
+        })
+        seen_ok = mod.NmSystem().observe()
+        self.assertTrue(seen_ok.online)
+        logged_ok = pathlib.Path(log_file.name).read_text()
+        self.assertNotIn("radio", logged_ok)
+        self.assertNotIn("mmcli", logged_ok)
+
+    def test_nm_system_mobile_up_fallback_recovers_when_qrtr0_initializes_seconds_later(self):
+        state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(state_dir.cleanup)
+        log_file = pathlib.Path(state_dir.name) / "cmds.log"
+        clock_file = pathlib.Path(state_dir.name) / "clock"
+        enabled_file = pathlib.Path(state_dir.name) / "modem_enabled_at"
+        connected_file = pathlib.Path(state_dir.name) / "connected"
+        clock_file.write_text("1000.0")
+        old_health = mod.HEALTH_FILE
+        mod.HEALTH_FILE = os.path.join(state_dir.name, "link-health.json")
+        self.addCleanup(setattr, mod, "HEALTH_FILE", old_health)
+
+        # WWAN starts enabled, but modem is disabled; mmcli -m any -e starts initialization and
+        # qrtr0 only becomes usable 4 seconds later, so both immediate attempts inside the first
+        # step("mobile_up") fail and _wait_for_mobile must retry once qrtr0 settles.
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file}
+now=$(cat "{clock_file}")
+case "$*" in
+  *"device status")
+    if [ -f "{connected_file}" ]; then
+      printf 'wlan0:wifi:disconnected:\\nqrtr0:gsm:connected:Mobile data\\n'
+    else
+      printf 'wlan0:wifi:disconnected:\\nqrtr0:gsm:unavailable:\\n'
+    fi
+    ;;
+  *"connection show")
+    if [ -f "{connected_file}" ]; then
+      printf 'Mobile data:gsm:yes:yes\\n'
+    else
+      printf 'Mobile data:gsm:yes:no\\n'
+    fi
+    ;;
+  *"connectivity check")
+    if [ -f "{connected_file}" ]; then
+      printf 'full\\n'
+    else
+      printf 'none\\n'
+    fi
+    ;;
+  *"radio")
+    printf 'enabled:enabled\\n'
+    ;;
+  *"connection up id Mobile data")
+    if [ -f "{enabled_file}" ]; then
+      enabled_at=$(cat "{enabled_file}")
+      ready=$(python3 -c "print(1 if float('$now') - float('$enabled_at') >= 4.0 else 0)")
+      if [ "$ready" = "1" ]; then
+        touch "{connected_file}"
+        exit 0
+      fi
+    fi
+    echo "Error: Connection activation failed: No suitable device found for this connection (device qrtr0 not available)." >&2
+    exit 4
+    ;;
+esac
+exit 0
+""",
+            "mmcli": f"""
+echo "mmcli $*" >> {log_file}
+if [ ! -f "{enabled_file}" ]; then
+  cat "{clock_file}" > "{enabled_file}"
+fi
+exit 0
+""",
+        })
+
+        class DeterministicNmSystem(mod.NmSystem):
+            def __init__(self):
+                super().__init__()
+                self._clock = 1000.0
+
+            def now(self):
+                return self._clock
+
+            def sleep(self, seconds):
+                self._clock += seconds
+                clock_file.write_text(f"{self._clock:.3f}")
+
+            def poll(self):
+                self.sleep(mod.POLL_SECS)
+
+        nm = DeterministicNmSystem()
+        watcher = mod.Watcher(nm)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            watcher.tick()
+            nm.poll()
+            watcher.tick()
+
+        self.assertFalse(watcher.offline)
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(json.loads(pathlib.Path(mod.HEALTH_FILE).read_text())["state"], "ok")
+        lines = log_file.read_text().splitlines()
+        self.assertIn("mmcli -m any -e", lines)
+        self.assertGreaterEqual(lines.count("nmcli --wait 0 connection up id Mobile data"), 3)
 
 
 if __name__ == "__main__":

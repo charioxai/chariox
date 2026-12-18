@@ -1,0 +1,282 @@
+#!/usr/bin/python3
+"""Auto-restore cellular (WWAN + modem + Mobile data) and Wi-Fi after a sustained outage."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from typing import Callable, Optional, Protocol
+
+SITE_URL = os.environ.get("CHARIOX_FAILSAFE_URL", "http://network-test.debian.org/nm")
+FAILSAFE_SECS = int(os.environ.get("CHARIOX_CELLULAR_FAILSAFE_SECS", "300"))
+POLL_SECS = int(os.environ.get("CHARIOX_FAILSAFE_POLL_SECS", "30"))
+KICK_AFTER_SECS = 60
+KICK_INTERVAL_SECS = 90
+RETRY_INTERVAL_SECS = 120
+MODEM_READY_WAIT_SECS = 6.0
+MODEM_READY_POLL_SECS = 1.0
+STATE_FILE = os.environ.get("CHARIOX_FAILSAFE_STATE_FILE", "/run/chariox/cellular-failsafe.json")
+COMMAND_TIMEOUT_SECS = 15
+MODEM_UNAVAILABLE_TOKENS = ("not available", "no suitable device", "wwan is disabled", "wwan", "disabled")
+
+_LAST_STATE: Optional[tuple[str, str]] = None
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    healthy: bool
+    connectivity: str
+    wifi_radio: str  # "enabled", "disabled", or "unknown"
+    wwan_radio: str  # "enabled", "disabled", or "unknown"
+    gsm_profile: Optional[str] = None
+    gsm_autoconnect: bool = True
+
+    @property
+    def airplane_mode(self) -> bool:
+        return self.wifi_radio == "disabled" and self.wwan_radio == "disabled"
+
+
+class System(Protocol):
+    def observe(self) -> Snapshot: ...
+    def enable_wwan_and_modem(self) -> bool: ...
+    def enable_wifi(self) -> bool: ...
+    def bring_up_mobile(self, profile: str, *, ensure_autoconnect: bool = False) -> bool: ...
+    def wait_for_gsm_device(self, max_wait: float) -> bool: ...
+    def now(self) -> float: ...
+    def sleep(self, seconds: float) -> None: ...
+
+
+def split_terse(line: str) -> list[str]:
+    fields, current, escaped = [], "", False
+    for char in line:
+        if escaped:
+            current += char
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            fields.append(current)
+            current = ""
+        else:
+            current += char
+    fields.append(current)
+    return fields
+
+
+def parse_radio(text: str) -> tuple[str, str]:
+    for line in text.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 2:
+            wifi = fields[0].strip().lower() or "unknown"
+            wwan = fields[1].strip().lower() or "unknown"
+            return wifi, wwan
+    return "unknown", "unknown"
+
+
+def parse_gsm_profile(connections: str) -> tuple[Optional[str], bool]:
+    for line in connections.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 2 and fields[1] == "gsm":
+            autoconnect = fields[2].strip().lower() == "yes" if len(fields) >= 3 else True
+            return fields[0], autoconnect
+    return None, False
+
+
+def parse_gsm_device_available(devices: str) -> bool:
+    for line in devices.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 3 and fields[1] == "gsm" and fields[2] not in ("unavailable", "unmanaged"):
+            return True
+    return False
+
+
+def write_state(data: dict) -> None:
+    global _LAST_STATE
+    payload = json.dumps(data, sort_keys=True)
+    if _LAST_STATE == (STATE_FILE, payload) and os.path.exists(STATE_FILE):
+        return
+    directory = os.path.dirname(STATE_FILE)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as out:
+            out.write(payload)
+        os.chmod(out.name, 0o644)
+        os.replace(out.name, STATE_FILE)
+        _LAST_STATE = (STATE_FILE, payload)
+    except OSError as exc:
+        logging.warning("cellular-failsafe: cannot write %s: %s", STATE_FILE, exc)
+
+
+class Failsafe:
+    def __init__(self, system: System, *, failsafe_secs: int = FAILSAFE_SECS) -> None:
+        self.system = system
+        self.failsafe_secs = failsafe_secs
+        self.unhealthy_since: Optional[float] = None
+        self.last_kick: Optional[float] = None
+        self.last_restore: Optional[float] = None
+
+    def tick(self) -> Snapshot:
+        seen = self.system.observe()
+        now = self.system.now()
+        if seen.healthy:
+            if self.unhealthy_since is not None:
+                logging.info("cellular-failsafe: restored after %.0fs", now - self.unhealthy_since)
+            self.unhealthy_since = None
+            self.last_kick = None
+            self.last_restore = None
+            write_state({
+                "healthy": True,
+                "connectivity": seen.connectivity,
+                "wifi_radio": seen.wifi_radio,
+                "wwan_radio": seen.wwan_radio,
+                "unhealthy_secs": 0,
+            })
+            return seen
+
+        if self.unhealthy_since is None:
+            self.unhealthy_since = now
+        down = now - self.unhealthy_since
+        logging.warning(
+            "cellular-failsafe: unhealthy %.0fs (connectivity=%s wifi=%s wwan=%s)",
+            down,
+            seen.connectivity,
+            seen.wifi_radio,
+            seen.wwan_radio,
+        )
+        write_state({
+            "healthy": False,
+            "connectivity": seen.connectivity,
+            "wifi_radio": seen.wifi_radio,
+            "wwan_radio": seen.wwan_radio,
+            "unhealthy_secs": round(down, 1),
+        })
+
+        if down >= self.failsafe_secs and (self.last_restore is None or now - self.last_restore >= RETRY_INTERVAL_SECS):
+            logging.error(
+                "cellular-failsafe: unreachable %.0fs >= %ds -> restoring wwan + modem + wifi + mobile data",
+                down,
+                self.failsafe_secs,
+            )
+            self.last_restore = now
+            self.last_kick = now
+            self.system.enable_wwan_and_modem()
+            self.system.enable_wifi()
+            if seen.gsm_profile:
+                self.system.wait_for_gsm_device(MODEM_READY_WAIT_SECS)
+                self.system.bring_up_mobile(seen.gsm_profile, ensure_autoconnect=not seen.gsm_autoconnect)
+            write_state({
+                "healthy": False,
+                "connectivity": seen.connectivity,
+                "wifi_radio": "restoring",
+                "wwan_radio": "restoring",
+                "unhealthy_secs": round(down, 1),
+            })
+            return seen
+
+        # Before the 5-minute full restore threshold, only kick cellular if NOT in Airplane mode.
+        if (
+            not seen.airplane_mode
+            and down >= KICK_AFTER_SECS
+            and (self.last_kick is None or now - self.last_kick >= KICK_INTERVAL_SECS)
+        ):
+            self.last_kick = now
+            if seen.wwan_radio == "disabled":
+                logging.warning("cellular-failsafe: wwan radio disabled while offline %.0fs -> re-enabling wwan + modem", down)
+                self.system.enable_wwan_and_modem()
+                self.system.wait_for_gsm_device(MODEM_READY_WAIT_SECS)
+            if seen.gsm_profile and seen.gsm_autoconnect:
+                self.system.bring_up_mobile(seen.gsm_profile, ensure_autoconnect=False)
+
+        return seen
+
+
+class NmFailsafeSystem:
+    def __init__(self, *, site_url: str = SITE_URL, clock: Callable[[], float] = time.monotonic) -> None:
+        self.site_url = site_url
+        self.clock = clock
+
+    def _run(self, *argv: str, timeout: int = COMMAND_TIMEOUT_SECS) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except FileNotFoundError as exc:
+            return subprocess.CompletedProcess(argv, 127, "", str(exc))
+        except Exception as exc:
+            return subprocess.CompletedProcess(argv, 1, "", str(exc))
+
+    def observe(self) -> Snapshot:
+        conn_word = (self._run("nmcli", "networking", "connectivity").stdout.strip().lower() or "unknown")
+        if conn_word == "full":
+            return Snapshot(healthy=True, connectivity="full", wifi_radio="unknown", wwan_radio="unknown")
+        http = self._run("curl", "-fsS", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", self.site_url, timeout=12)
+        if http.returncode == 0 and http.stdout.strip() == "200":
+            return Snapshot(healthy=True, connectivity=conn_word, wifi_radio="unknown", wwan_radio="unknown")
+        wifi_radio, wwan_radio = parse_radio(self._run("nmcli", "-t", "-f", "WIFI,WWAN", "radio").stdout)
+        gsm_profile, gsm_auto = parse_gsm_profile(
+            self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show").stdout
+        )
+        return Snapshot(
+            healthy=False,
+            connectivity=conn_word,
+            wifi_radio=wifi_radio,
+            wwan_radio=wwan_radio,
+            gsm_profile=gsm_profile,
+            gsm_autoconnect=gsm_auto,
+        )
+
+    def enable_wwan_and_modem(self) -> bool:
+        wwan = self._run("nmcli", "radio", "wwan", "on")
+        modem = self._run("mmcli", "-m", "any", "-e")
+        modem_ok = modem.returncode in (0, 127) or "already enabled" in f"{modem.stdout}\n{modem.stderr}".lower()
+        return wwan.returncode == 0 and modem_ok
+
+    def enable_wifi(self) -> bool:
+        return self._run("nmcli", "radio", "wifi", "on").returncode == 0
+
+    def wait_for_gsm_device(self, max_wait: float) -> bool:
+        deadline = self.clock() + max(0.0, max_wait)
+        while True:
+            devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status").stdout
+            if parse_gsm_device_available(devices):
+                return True
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return False
+            self.sleep(min(MODEM_READY_POLL_SECS, remaining))
+
+    def bring_up_mobile(self, profile: str, *, ensure_autoconnect: bool = False) -> bool:
+        if ensure_autoconnect:
+            self._run("nmcli", "connection", "modify", "id", profile, "connection.autoconnect", "yes")
+        up = self._run("nmcli", "--wait", "10", "connection", "up", "id", profile)
+        if up.returncode == 0:
+            return True
+        if any(token in up.stderr.lower() for token in MODEM_UNAVAILABLE_TOKENS):
+            self.enable_wwan_and_modem()
+            self.wait_for_gsm_device(MODEM_READY_WAIT_SECS)
+            up = self._run("nmcli", "--wait", "10", "connection", "up", "id", profile)
+            return up.returncode == 0
+        return False
+
+    def now(self) -> float:
+        return self.clock()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.info("cellular-failsafe: watching (auto-restore wwan+modem+wifi after %ds outage)", FAILSAFE_SECS)
+    system = NmFailsafeSystem()
+    failsafe = Failsafe(system)
+    while True:
+        failsafe.tick()
+        system.sleep(POLL_SECS)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
