@@ -11,8 +11,21 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
+
+from kiosk_toplevel import ToplevelWatcher
+
+Atspi = None
+
+
+def _ensure_atspi():
+    global Atspi
+    if Atspi is None:
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi as _Atspi
+        _Atspi.init()
+        Atspi = _Atspi
+    return Atspi
 
 
 def splash():
@@ -139,8 +152,13 @@ def destination_ready(result):
 def start(command):
     window, box = splash()
     offline_at = time.monotonic() + 30
-    Atspi.init()
+    use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command
     url = command[1].removeprefix("--app=")
+    watcher = None
+    if use_atspi:
+        _ensure_atspi()
+    else:
+        watcher = ToplevelWatcher(url)
     browser = probe = None
     next_try = ready_since = deadline = 0
 
@@ -158,13 +176,18 @@ def start(command):
             if browser.poll() is not None:
                 Gtk.main_quit()  # kiosk-session owns crash counting and relaunch.
                 return False
-            try:
-                status = loaded(browser.pid)
-            except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
-                status = None
+            if use_atspi:
+                try:
+                    status = loaded(browser.pid)
+                except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
+                    status = None
+            else:
+                status = watcher.browser_status()
             if status:
                 ready_since = ready_since or now
                 if now - ready_since >= .5:
+                    if watcher is not None:
+                        watcher.close()
                     window.destroy()
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
                     return False
@@ -178,7 +201,14 @@ def start(command):
             if probe.poll() is not None:
                 result = probe.stdout.read()
                 if probe.returncode == 0 and destination_ready(result):
-                    browser = subprocess.Popen(command, env=dict(os.environ, ACCESSIBILITY_ENABLED="1"))
+                    child_env = dict(os.environ)
+                    if use_atspi:
+                        child_env["ACCESSIBILITY_ENABLED"] = "1"
+                        child_env.pop("NO_AT_BRIDGE", None)
+                    else:
+                        child_env["ACCESSIBILITY_ENABLED"] = "0"
+                        child_env["NO_AT_BRIDGE"] = "1"
+                    browser = subprocess.Popen(command, env=child_env)
                     deadline = now + 30
                     ready_since = 0
                 else:
@@ -210,6 +240,8 @@ def start(command):
     try:
         Gtk.main()
     finally:
+        if watcher is not None:
+            watcher.close()
         stop(probe)
         stop(browser)
 

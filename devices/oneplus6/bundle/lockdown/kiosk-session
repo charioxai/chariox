@@ -30,7 +30,39 @@ app_url() {
 	esac
 }
 
-squeekboard &
+osk_data_home=
+if [ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ]; then
+	osk_data_home=/usr/local/share/chariox
+fi
+(
+	child=
+	trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true; exit 0' TERM INT
+	while :; do
+		if [ -n "$osk_data_home" ]; then
+			XDG_DATA_HOME="$osk_data_home" squeekboard &
+		else
+			squeekboard &
+		fi
+		child=$!
+		wait "$child" || true
+		child=
+		sleep 1
+	done
+) &
+osk_loop_pid=$!
+kiosk_pid=
+cleanup() {
+	[ -n "$kiosk_pid" ] && kill -TERM "$kiosk_pid" 2>/dev/null || true
+	kill -TERM "$osk_loop_pid" 2>/dev/null || true
+}
+trap 'cleanup; exit 0' TERM INT
+trap cleanup EXIT
+
+a11y_flag=
+if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+	a11y_flag=--force-renderer-accessibility
+fi
+
 fast_exits=0
 while :; do
 	read -r started _ < /proc/uptime
@@ -38,10 +70,13 @@ while :; do
 	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
 	# site out of a window opened with Ctrl+N or Ctrl+T.
 	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
-		--force-renderer-accessibility --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
+		${a11y_flag:+"$a11y_flag"} --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
-		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium"
+		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" &
+	kiosk_pid=$!
+	wait "$kiosk_pid" || true
+	kiosk_pid=
 	# Use uptime so setting the phone clock cannot change the measured run time.
 	if awk -v start="$started" '{ exit !($1 - start < 10) }' /proc/uptime; then
 		fast_exits=$((fast_exits + 1))

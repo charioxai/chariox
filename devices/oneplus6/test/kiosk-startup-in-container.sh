@@ -23,5 +23,6 @@ runuser -u mobian -- dbus-run-session -- bash -ec '
   certutil -N -d sql:.pki/nssdb --empty-password
   certutil -A -d sql:.pki/nssdb -n fixture -t "C,," -i server.crt
   export CHARIOX_KIOSK_URL=$(sed -n "s/^CHARIOX_KIOSK_URL=//p" /etc/chariox/kiosk.env) CHARIOX_KIOSK_PAGE_SCALE=1.25
-  exec python3 /src/test/kiosk-startup.py
+  CHARIOX_KIOSK_AT_SPI=1 python3 /src/test/kiosk-startup.py
+  exec python3 /src/test/kiosk-fast-startup.py
 '
