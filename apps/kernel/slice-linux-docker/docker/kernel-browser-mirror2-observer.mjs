@@ -1448,6 +1448,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (changed) pendingAbsentRoots.add(id);
       return changed;
     };
+    // Row 1320: run the deferred stacks scan before waking an armed long poll so an unchanged
+    // absent-font list does not trigger an empty delta round trip.
     const scanStacks = () => {
       stacksDirty = false; stacksScannedAt = performance.now();
       let anyChanged = false;
