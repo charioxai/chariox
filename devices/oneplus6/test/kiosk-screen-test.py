@@ -277,6 +277,62 @@ class KioskScreenTests(unittest.TestCase):
         self.assertIsNone(ctrl.on_cover_release_timeout(10.50))
         self.assertTrue(ctrl.cover_visible)
 
+    def test_power_key_lock_race_all_delivery_orders_stay_blanked(self):
+        # Order 1: KEY_POWER down -> KEY_POWER up -> device-lock.json locked=True.
+        ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=False)
+        ctrl.set_initial_lock(False, True, 0.0)
+        self.assertIsNone(ctrl.on_power_key(1, 10.0))
+        self.assertEqual(ctrl.on_power_key(0, 10.08), "blank")
+        ctrl.on_lock_changed(True, True, 10.10)
+        self.assertTrue(ctrl.screen_off)
+        ctrl.on_cover_committed(10.12)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(events, ["show_cover", "display_off"])
+
+        # Order 2 (Sol P2): KEY_POWER down -> kernel persists device-lock.json -> kiosk sees KEY_POWER up.
+        # The same locking release MUST NOT wake or cancel the pending power-off.
+        ctrl2, events2, _scheduled2, _releases2 = self._make_controller(auto_commit=False)
+        ctrl2.set_initial_lock(False, True, 0.0)
+        self.assertIsNone(ctrl2.on_power_key(1, 20.0))
+        ctrl2.on_lock_changed(True, True, 20.08)
+        self.assertTrue(ctrl2.screen_off)
+        self.assertTrue(ctrl2.cover_visible)
+        self.assertEqual(ctrl2.on_power_key(0, 20.09), "blank")
+        self.assertTrue(ctrl2.screen_off)
+        ctrl2.on_cover_committed(20.11)
+        self.assertTrue(ctrl2.display_off)
+        self.assertEqual(events2, ["show_cover", "display_off"])
+
+        # Same Order 2 when cover already committed before kiosk receives KEY_POWER up: DPMS stays off.
+        ctrl3, events3, _scheduled3, _releases3 = self._make_controller(auto_commit=True)
+        ctrl3.set_initial_lock(False, True, 0.0)
+        self.assertIsNone(ctrl3.on_power_key(1, 30.0))
+        ctrl3.on_lock_changed(True, True, 30.08)
+        self.assertTrue(ctrl3.display_off)
+        self.assertEqual(ctrl3.on_power_key(0, 30.09), "blank")
+        self.assertTrue(ctrl3.screen_off)
+        self.assertTrue(ctrl3.display_off)
+        self.assertEqual(events3, ["show_cover", "cover_committed", "display_off"])
+
+        # Order 3: Gio.FileMonitor delivers on_lock_changed just before kiosk reads KEY_POWER down+up
+        # from /dev/input/event0 (< LOCK_POWER_WAKE_COOLDOWN_SECS); must still stay blanked.
+        ctrl4, events4, _scheduled4, _releases4 = self._make_controller(auto_commit=True)
+        ctrl4.set_initial_lock(False, True, 0.0)
+        ctrl4.on_lock_changed(True, True, 40.08)
+        self.assertTrue(ctrl4.display_off)
+        self.assertIsNone(ctrl4.on_power_key(1, 40.09))
+        self.assertEqual(ctrl4.on_power_key(0, 40.095), "blank")
+        self.assertTrue(ctrl4.screen_off)
+        self.assertTrue(ctrl4.display_off)
+        self.assertEqual(events4, ["show_cover", "cover_committed", "display_off"])
+
+        # A genuine second KEY_POWER press at +0.5 s DOES wake cleanly with cover held.
+        self.assertIsNone(ctrl4.on_power_key(1, 40.55))
+        self.assertEqual(ctrl4.on_power_key(0, 40.60), "wake")
+        self.assertFalse(ctrl4.screen_off)
+        self.assertFalse(ctrl4.display_off)
+        self.assertTrue(ctrl4.cover_visible)
+
     def test_double_power_press_before_cover_commit_cancels_pending_power_off(self):
         ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=False)
         ctrl.set_initial_lock(False, True, 0.0)

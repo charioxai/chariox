@@ -23,6 +23,7 @@ WAKE_ABSORB_SECS = WAKE_ABSORB_MS / 1000.0
 COVER_COMMIT_FALLBACK_MS = 120
 LOCK_COVER_MIN_LOCK_AGE_SECS = 3.5
 LOCK_COVER_WAKE_PAINT_SECS = 1.0
+LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
 TOUCH_ACTIVITY_COALESCE_SECS = 0.25
 
 MM = "org.freedesktop.ModemManager1"
@@ -313,6 +314,7 @@ class ScreenController:
         wake_absorb_secs=WAKE_ABSORB_SECS,
         lock_cover_min_age_secs=LOCK_COVER_MIN_LOCK_AGE_SECS,
         lock_cover_wake_paint_secs=LOCK_COVER_WAKE_PAINT_SECS,
+        lock_power_wake_cooldown_secs=LOCK_POWER_WAKE_COOLDOWN_SECS,
     ):
         self._show_cover = show_cover
         self._hide_cover = hide_cover
@@ -326,6 +328,7 @@ class ScreenController:
         self.wake_absorb_secs = float(wake_absorb_secs)
         self.lock_cover_min_age_secs = float(lock_cover_min_age_secs)
         self.lock_cover_wake_paint_secs = float(lock_cover_wake_paint_secs)
+        self.lock_power_wake_cooldown_secs = float(lock_power_wake_cooldown_secs)
         self.locked = False
         self.pin_configured = False
         self.screen_off = False
@@ -338,6 +341,8 @@ class ScreenController:
         self._locked_at = None
         self._lock_paint_confirmed = False
         self._power_down_at = None
+        self._power_down_screen_off = None
+        self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
         self._absorb_until = 0.0
@@ -397,6 +402,7 @@ class ScreenController:
     def _wake(self, now, *, absorb_touch):
         self.screen_off = False
         self._pending_power_off = False
+        self._blanked_by_lock_at = None
         self._cancel_release()
         self._disarm_idle()
 
@@ -483,6 +489,8 @@ class ScreenController:
                 self._locked_at = now
             self._lock_paint_confirmed = False
             if not self.ringing_in and not (was_pending and not self.screen_off):
+                if not self.screen_off:
+                    self._blanked_by_lock_at = now
                 self._request_blank()
             elif not self.ringing_in and not self.screen_off and not self.cover_visible:
                 self._arm_idle(now)
@@ -490,6 +498,7 @@ class ScreenController:
             self._lock_pending = False
             self._locked_at = None
             self._lock_paint_confirmed = False
+            self._blanked_by_lock_at = None
             self._disarm_idle()
             self._cancel_release()
             if self.screen_off:
@@ -502,24 +511,42 @@ class ScreenController:
     def on_power_key(self, value, now):
         if value == 1:
             self._power_down_at = now
+            self._power_down_screen_off = self.screen_off
             return None
         if value != 0:
             return None
         down_at = self._power_down_at
+        started_off = self._power_down_screen_off
         self._power_down_at = None
+        self._power_down_screen_off = None
         if down_at is None:
             return None
         if (now - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
+        if not started_off:
+            # Press began while awake: even if the kernel persisted device-lock.json and
+            # on_lock_changed already started blanking before this release reached kiosk,
+            # this same release must never wake the display back up.
+            self._blanked_by_lock_at = None
+            if self.screen_off:
+                return "blank"
+            if self.pin_configured and not self.locked:
+                self._lock_pending = True
+                self._locked_at = now
+                self._lock_paint_confirmed = False
+            self._request_blank()
+            return "blank"
+        if (
+            self._blanked_by_lock_at is not None
+            and (now - self._blanked_by_lock_at) < self.lock_power_wake_cooldown_secs
+        ):
+            self._blanked_by_lock_at = None
+            return "blank"
+        self._blanked_by_lock_at = None
         if self.screen_off:
             self._wake(now, absorb_touch=True)
             return "wake"
-        if self.pin_configured and not self.locked:
-            self._lock_pending = True
-            self._locked_at = now
-            self._lock_paint_confirmed = False
-        self._request_blank()
-        return "blank"
+        return "already_awake"
 
     def on_touch(self, is_down, now):
         if self.screen_off:
