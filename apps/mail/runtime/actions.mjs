@@ -101,6 +101,7 @@ export class MailActions {
         email: a.email,
         displayName: a.displayName,
         provider: a.providerId,
+        vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
         unreadCount: a.unreadCount,

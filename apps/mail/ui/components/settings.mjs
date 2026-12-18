@@ -354,10 +354,13 @@ export function createSettingsController({
       if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
       // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount
       // and GrantAppStanding so standing send_message grants match mail_send({ accountId }).
-      const vaultAccountLabel = normalizeAccountLabel(
-        accountLabelOverride || vaultLabel.inp.value || defaultVaultLabelFor(email),
-        'mail-default',
-      );
+      // Treat an untouched placeholder ('mail-acct') or whitespace-only label as unset so direct
+      // Manual setup derives a unique email-based label instead of overwriting 'mail-acct'.
+      const rawLabel = vaultLabel.inp.value.trim();
+      const effectiveLabel =
+        accountLabelOverride ||
+        (rawLabel && rawLabel !== 'mail-acct' ? rawLabel : defaultVaultLabelFor(email));
+      const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
       const id = vaultAccountLabel;
       await callBackend('mail_account_register', {
         id,
@@ -404,7 +407,7 @@ export function createSettingsController({
         emailInput.focus?.();
         return;
       }
-      if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value === 'mail-acct') {
+      if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value.trim() === 'mail-acct') {
         vaultLabel.inp.value = defaultVaultLabelFor(email);
       }
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');

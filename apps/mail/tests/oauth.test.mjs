@@ -764,6 +764,107 @@ describe('Add Account on a phone: what the screen shows', () => {
     }
   });
 
+  it('derives distinct email-based labels on direct Manual setup save without discovery (no mail-acct overwrite)', async () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const registered = [];
+      const setupPanel = makeEl('div');
+      const controller = createSettingsController({
+        modalEl: makeEl('div'),
+        tabsEl: makeEl('div'),
+        panelsByTab: { setup: setupPanel },
+        closeBtnEl: makeEl('button'),
+        callBackend: async (method, input) => {
+          if (method === 'mail_account_register') {
+            registered.push(input);
+            return { registered: true, account: input };
+          }
+          return {};
+        },
+        callbacks: {},
+      });
+
+      // First manual save without running discovery: pre-filled 'mail-acct' must derive 'alice'.
+      controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
+      const inputs1 = walk(setupPanel, (n) => n.tagName === 'INPUT');
+      const email1 = inputs1.find((n) => n.type === 'email');
+      email1.value = 'alice@work.example';
+      const saveBtn1 = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+      await saveBtn1.click();
+
+      assert.equal(registered.length, 1);
+      assert.equal(registered[0].id, 'alice');
+      assert.equal(registered[0].vaultAccountLabel, 'alice');
+
+      // Second manual save without discovery for another address must NOT overwrite 'mail-acct' or 'alice'.
+      controller.open(
+        {
+          accounts: [{ id: 'alice', email: 'alice@work.example', vaultAccountLabel: 'alice' }],
+          preferences: {},
+          availableActions: [],
+        },
+        'setup',
+      );
+      const inputs2 = walk(setupPanel, (n) => n.tagName === 'INPUT');
+      inputs2.find((n) => n.type === 'email').value = 'bob@home.example';
+      const vaultInp2 = inputs2.find((n) => n.value === 'mail-acct');
+      assert.ok(vaultInp2, 'Vault label starts with placeholder before discovery');
+      vaultInp2.value = '   '; // whitespace-only must also derive from email
+      const saveBtn2 = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+      await saveBtn2.click();
+
+      assert.equal(registered.length, 2);
+      assert.equal(registered[1].id, 'bob');
+      assert.equal(registered[1].vaultAccountLabel, 'bob');
+
+      // Third manual save with colliding local part on a different domain disambiguates via slug.
+      controller.open(
+        {
+          accounts: [
+            { id: 'alice', email: 'alice@work.example', vaultAccountLabel: 'alice' },
+            { id: 'bob', email: 'bob@home.example', vaultAccountLabel: 'bob' },
+          ],
+          preferences: {},
+          availableActions: [],
+        },
+        'setup',
+      );
+      walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value = 'alice@personal.example';
+      const saveBtn3 = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+      await saveBtn3.click();
+
+      assert.equal(registered.length, 3);
+      assert.equal(registered[2].id, 'alice-personal-example');
+      assert.equal(registered[2].vaultAccountLabel, 'alice-personal-example');
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it('exposes vaultAccountLabel on viewState().accounts for live UI collision checks', async () => {
+    const dir = makeTempDir('chariox-mail-viewstate-label-');
+    try {
+      const db = new MailDatabase(dir);
+      const actions = new MailActions({ db });
+      await actions.mailAccountRegister({
+        id: 'legacy-acc',
+        email: 'alice@gmail.com',
+        authKind: 'oauth2',
+        vaultAccountLabel: 'alice',
+        providerId: 'google',
+        imap: { host: 'imap.gmail.com', port: 993, tls: true, username: 'alice@gmail.com' },
+        smtp: { host: 'smtp.gmail.com', port: 465, tls: true, username: 'alice@gmail.com' },
+      });
+      const vs = actions.viewState();
+      assert.equal(vs.accounts.length, 1);
+      assert.equal(vs.accounts[0].id, 'legacy-acc');
+      assert.equal(vs.accounts[0].vaultAccountLabel, 'alice');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('starts Google-first in plain words with Manual setup collapsed and zero technical jargon visible', async () => {
     const origDocument = globalThis.document;
     globalThis.document = { createElement: (tag) => makeEl(tag) };
