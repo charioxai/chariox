@@ -207,7 +207,12 @@ fn session_error_message(error: Value, provider_run_id: &str) -> String {
         .or_else(|| error.get("message").and_then(Value::as_str))
         .map(|message| super::message::opencode_error_text(&error, message))
         .unwrap_or_else(|| {
-            format!("OpenCode reported an unknown session error for `{provider_run_id}`")
+            crate::logging::warn_with_fields(
+                "daemon.provider.opencode",
+                "OpenCode reported an unknown session error without a message",
+                serde_json::json!({ "provider_run_id": provider_run_id }),
+            );
+            "OpenCode could not finish this request.".to_string()
         })
 }
 
@@ -342,6 +347,20 @@ mod failure_cause_tests {
                 "Unable to connect. Is the computer able to access the url?"
             )
         );
+        let unknown_payload = serde_json::json!({
+            "type": "session.error",
+            "properties": {"sessionID": "session", "error": {"name": "UnknownError"}}
+        });
+        let Some(super::OpenCodeEvent::SessionError { message, .. }) =
+            super::parse_sse_event(&unknown_payload.to_string(), "provider-run-secret-id")
+        else {
+            panic!("missing session error")
+        };
+        assert!(
+            !message.contains("provider-run-secret-id"),
+            "unknown error must not leak provider_run_id: `{message}`"
+        );
+        assert_eq!(message, "OpenCode could not finish this request.");
     }
 }
 

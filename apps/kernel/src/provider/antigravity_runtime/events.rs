@@ -311,19 +311,28 @@ fn apply_prompt_response(
                                 return;
                             }
                             Err(error) => {
-                                report_undelivered_steers(
-                                    batch,
-                                    unclaimed.len(),
-                                    Some(&error.to_string()),
+                                crate::logging::warn_with_fields(
+                                    "daemon.provider.antigravity",
+                                    "failed to deliver Antigravity steering continuation prompt",
+                                    serde_json::json!({
+                                        "provider_run_id": run.id(),
+                                        "unclaimed_steers": unclaimed.len(),
+                                        "error": error.to_string(),
+                                    }),
                                 );
+                                report_undelivered_steers(batch, unclaimed.len(), None);
                             }
                         }
                     } else {
-                        report_undelivered_steers(
-                            batch,
-                            unclaimed.len(),
-                            Some("Antigravity ACP session id was unavailable for continuation"),
+                        crate::logging::warn_with_fields(
+                            "daemon.provider.antigravity",
+                            "Antigravity ACP session id was unavailable for steering continuation",
+                            serde_json::json!({
+                                "provider_run_id": run.id(),
+                                "unclaimed_steers": unclaimed.len(),
+                            }),
                         );
+                        report_undelivered_steers(batch, unclaimed.len(), None);
                     }
                 }
             } else {
@@ -431,15 +440,10 @@ pub(super) fn report_undelivered_steers(
     count: usize,
     detail: Option<&str>,
 ) {
-    let noun = if count == 1 {
-        "1 accepted steering message was"
-    } else {
-        "accepted steering messages were"
-    };
     let summary = if count == 1 {
-        format!("{noun} not delivered before the Antigravity turn ended")
+        "1 follow-up message was not delivered before Antigravity stopped".to_string()
     } else {
-        format!("{count} {noun} not delivered before the Antigravity turn ended")
+        format!("{count} follow-up messages were not delivered before Antigravity stopped")
     };
     let full = match detail.map(str::trim).filter(|value| !value.is_empty()) {
         Some(reason) => format!("{summary} ({reason})"),
@@ -511,9 +515,14 @@ fn handle_server_request(
         return Ok(());
     }
 
-    batch.notices.push(format!(
-        "Antigravity sent unsupported client request `{method}`"
-    ));
+    crate::logging::warn_with_fields(
+        "daemon.provider.antigravity",
+        "Antigravity sent an unsupported ACP client request",
+        serde_json::json!({
+            "provider_run_id": run.id(),
+            "method": method,
+        }),
+    );
     let error_payload = json!({
         "jsonrpc": "2.0",
         "id": request_id,

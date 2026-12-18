@@ -11,7 +11,7 @@ const CLAUDE_ROOT_YOLO_REFUSAL: &str =
 #[derive(Debug, thiserror::Error)]
 enum ProviderTerminalPermissionError {
     #[error(
-        "Claude refused YOLO because this kernel runs as root. Run the kernel as a normal user, or update Chariox."
+        "Claude cannot run in automatic approval mode as the root user. Run Chariox as a normal user, or update Chariox."
     )]
     ClaudeRootYolo,
 }
@@ -139,8 +139,10 @@ pub(crate) fn classify_provider_terminal_failure_text(
         } else {
             "provider_authentication_failed"
         };
-        return Some(format!(
-            "Provider authentication failed; log in on this machine ({code})"
+        return Some(provider_coded_failure_text(
+            "Provider",
+            code,
+            "Sign-in is no longer valid on this machine.",
         ));
     }
     if let Some(failure) = classify_provider_substitutable_failure_text(adapter_key, text) {
@@ -330,6 +332,7 @@ pub(super) fn split_coded_failure(detail: &str) -> Option<(&str, &str, Option<bo
         "Claude StopFailure [",
         "OpenCode error [",
         "Antigravity error [",
+        "Provider error [",
     ]
     .into_iter()
     .find_map(|prefix| {
@@ -687,7 +690,7 @@ mod tests {
 
         assert_eq!(
             failure,
-            "Claude refused YOLO because this kernel runs as root. Run the kernel as a normal user, or update Chariox."
+            "Claude cannot run in automatic approval mode as the root user. Run Chariox as a normal user, or update Chariox."
         );
         assert_eq!(
             classify_provider_terminal_failure_output_text(
@@ -718,7 +721,9 @@ mod tests {
                 .expect("Claude root permission restriction should be terminal");
 
         assert_eq!(
-            failure.matches("Claude refused YOLO").count(),
+            failure
+                .matches("Claude cannot run in automatic approval mode")
+                .count(),
             1,
             "{failure}"
         );

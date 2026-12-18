@@ -23,6 +23,7 @@ mod stuck_tool;
 mod transcript;
 
 pub(in crate::provider) use drain::drain_opencode_events;
+pub(crate) use drain::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE;
 #[cfg(unix)]
 pub(in crate::provider) use handover::adopt_opencode_state;
 #[cfg(unix)]

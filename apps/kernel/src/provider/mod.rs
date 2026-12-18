@@ -237,6 +237,7 @@ pub use opencode_client::{
     OpenCodeProviderModel, OpenCodeProviderModelLimit, OpenCodeSelectedModel,
     OpenCodeSessionSnapshot, OpenCodeToolState, ProviderModelServiceTier,
 };
+pub(crate) use opencode_runtime::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE;
 #[cfg(unix)]
 pub(crate) use opencode_runtime::{hand_over_opencode_turn, OpenCodeHandover};
 pub use process_info::{ProviderProcessInfo, ProviderProcessStatus};

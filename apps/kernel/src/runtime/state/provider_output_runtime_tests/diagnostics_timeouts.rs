@@ -739,8 +739,7 @@ async fn opencode_empty_idle_failure_retires_resume_without_explicit_termination
         .expect("prompt should start");
     crate::transport::flow_control::note_prompt_started(&mut app, run.id());
 
-    let terminal_failure =
-        "OpenCode became idle without producing assistant output. Chariox closed this turn so the agent can be retried with a fresh provider session.";
+    let terminal_failure = crate::provider::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE;
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
     runtime

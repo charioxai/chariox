@@ -183,3 +183,29 @@ fn non_stall_opencode_errors_preserve_existing_classification() {
         "non-stall OpenCode HTTP 500 must not be misclassified as ProviderCrashed, got {http_error:?}"
     );
 }
+
+#[test]
+fn opencode_empty_idle_failure_uses_plain_words_and_is_retryable() {
+    let outcome = TurnOutcome::classify(
+        "opencode",
+        super::drain::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE,
+    );
+    assert_eq!(
+        (outcome.kind, outcome.retryable),
+        (TurnOutcomeKind::StreamEnded, true),
+        "empty-idle OpenCode stop must classify as retryable StreamEnded: {outcome:?}"
+    );
+    let notice = outcome.notice();
+    let lower = notice.to_ascii_lowercase();
+    for forbidden in [
+        "assistant output",
+        "provider session",
+        "kernel",
+        "check the provider account",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "OpenCode empty-idle notice leaked `{forbidden}`: `{notice}`"
+        );
+    }
+}
