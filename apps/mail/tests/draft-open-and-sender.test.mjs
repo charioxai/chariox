@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { MailActions } from '../runtime/actions.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { createComposerController } from '../ui/components/composer.mjs';
+import { createMessageListView } from '../ui/components/message-list.mjs';
 import { createTriageDrawerView } from '../ui/components/triage-drawer.mjs';
 
 const MAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -559,4 +560,168 @@ test('Row 1382 (Mail 0.1.2): local assistant drafts appear in Drafts folder sear
   assert.deepEqual(hydrated.to, ['test@example.com']);
   assert.equal(hydrated.subject, 'Demo check');
   assert.equal(hydrated.stagedParts[0].contentId, 'chart1');
+});
+
+test('Row 1382 (Sol P2 #1): local-draft selection disables unsupported bulk actions and Delete discards draft & refreshes Drafts list', async (t) => {
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => fakeEl(tag),
+  };
+  t.after(() => {
+    globalThis.document = prevDocument;
+  });
+
+  const db = makeTempDb(t);
+  const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [] });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'miguel@gmail.com',
+    displayName: 'Miguel',
+    vaultAccountLabel: 'gmail-main',
+    imap: { host: 'imap.gmail.com', port: 993, tls: true },
+    smtp: { host: 'smtp.gmail.com', port: 465, tls: true },
+  });
+  db.upsertFolder({ accountId: 'acc-1', path: '[Gmail]/Drafts', specialUse: 'drafts' });
+
+  const created = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['test@example.com'],
+    subject: 'Draft to delete',
+    textBody: 'Discard me cleanly.',
+  });
+
+  const bulkButtons = ['read', 'unread', 'star', 'archive', 'move', 'label', 'delete', 'delete_permanent'].map(
+    (action) => {
+      const btn = fakeEl('button');
+      btn.dataset.bulkAction = action;
+      btn.closest = (sel) => (sel === 'button[data-bulk-action]' ? btn : null);
+      return btn;
+    },
+  );
+  const bulkToolbarEl = fakeEl('div');
+  bulkToolbarEl.querySelectorAll = (sel) => (sel === 'button[data-bulk-action]' ? bulkButtons : []);
+  const bulkClickHandlers = [];
+  bulkToolbarEl.addEventListener = (type, fn) => {
+    if (type === 'click') bulkClickHandlers.push(fn);
+  };
+  const listEl = fakeEl('ul');
+  const bulkCountEl = fakeEl('span');
+
+  const state = {
+    accounts: actions.mailAccounts().accounts,
+    selectedFolder: '[Gmail]/Drafts',
+    messages: actions.mailSearch({ accountId: 'acc-1', folder: '[Gmail]/Drafts' }).messages,
+    selectedIds: new Set([created.draftId]),
+    selectedMessage: null,
+    selectedThreadId: null,
+    sortBy: 'date',
+    sortDir: 'desc',
+    quickFilter: 'all',
+    searchFilters: { rawQuery: '', includeServer: false },
+    preferences: { messageListDensity: 'comfortable' },
+    uiPrefs: { threadedView: true, dateFormat: 'contextual' },
+  };
+  assert.equal(state.messages.length, 1);
+
+  const triggeredBulk = [];
+  const messageList = createMessageListView({
+    bulkToolbarEl,
+    bulkCountEl,
+    bulkSelectAllEl: fakeEl('input'),
+    listEl,
+    statusEl: fakeEl('span'),
+    callbacks: {
+      onToggleSelect: () => {},
+      onToggleStar: () => {},
+      onOpenMessage: () => {},
+      onBulkAction: (action) => {
+        triggeredBulk.push(action);
+      },
+    },
+  });
+
+  messageList.render(state);
+
+  const btnByAction = new Map(bulkButtons.map((b) => [b.dataset.bulkAction, b]));
+  for (const unsupported of ['read', 'unread', 'star', 'archive', 'move', 'label', 'delete_permanent']) {
+    assert.equal(
+      btnByAction.get(unsupported).disabled,
+      true,
+      `bulk action "${unsupported}" must be disabled when only local drafts are selected`,
+    );
+  }
+  assert.equal(btnByAction.get('delete').disabled, false, 'bulk Delete must stay enabled for local drafts');
+
+  // Clicking a disabled bulk action must not invoke onBulkAction; clicking Delete must invoke it.
+  bulkClickHandlers[0]({ target: btnByAction.get('archive') });
+  assert.deepEqual(triggeredBulk, [], 'disabled bulk actions must not fire');
+  bulkClickHandlers[0]({ target: btnByAction.get('delete') });
+  assert.deepEqual(triggeredBulk, ['delete']);
+
+  // Deleting the selected local draft (via mailDelete or draft discard) removes it from SQLite and refreshed Drafts list.
+  const delRes = actions.mailDelete({ messageIds: [created.draftId] });
+  assert.equal(delRes.discardedDrafts, 1, 'mailDelete must discard selected local draft');
+  assert.equal(db.getDraft(created.draftId), null, 'discarded draft must be removed from SQLite');
+
+  const refreshed = actions.mailSearch({ accountId: 'acc-1', folder: '[Gmail]/Drafts' });
+  assert.equal(refreshed.messages.length, 0, 'refreshed Drafts list must be empty after deleting draft');
+  const draftsFolder = actions.mailFolders({ accountId: 'acc-1' }).folders.find((f) => f.specialUse === 'drafts');
+  assert.equal(draftsFolder.totalCount, 0, 'Drafts folder count must drop to 0');
+});
+
+test('Row 1382 (Sol P2 #2): draft search applies query and attachment filters before enforcing limit', async (t) => {
+  const db = makeTempDb(t);
+  const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [] });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'miguel@gmail.com',
+    displayName: 'Miguel',
+    vaultAccountLabel: 'gmail-main',
+    imap: { host: 'imap.gmail.com', port: 993, tls: true },
+    smtp: { host: 'smtp.gmail.com', port: 465, tls: true },
+  });
+  db.upsertFolder({ accountId: 'acc-1', path: '[Gmail]/Drafts', specialUse: 'drafts' });
+
+  const staged = actions.mailAttachmentStage({
+    stagedPartId: 'att-older-1',
+    filename: 'report.pdf',
+    contentType: 'application/pdf',
+    disposition: 'attachment',
+    offset: 0,
+    dataBase64: Buffer.from('pdf').toString('base64'),
+    final: true,
+  });
+
+  const olderMatch = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['alex@example.com'],
+    subject: 'matching-subject older draft',
+    textBody: 'Contains attachment and matching subject.',
+    parts: [
+      {
+        stagedPartId: staged.part.id,
+        filename: 'report.pdf',
+        contentType: 'application/pdf',
+        disposition: 'attachment',
+      },
+    ],
+  });
+  const newerNonMatch = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['other@example.com'],
+    subject: 'unrelated newest draft',
+    textBody: 'No attachment and no match.',
+  });
+
+  // Ensure deterministic ordering: newerNonMatch strictly newer than olderMatch.
+  db.db.prepare('UPDATE drafts SET updated_at_ms = ? WHERE id = ?').run(1_700_000_000_000, olderMatch.draftId);
+  db.db.prepare('UPDATE drafts SET updated_at_ms = ? WHERE id = ?').run(1_700_000_010_000, newerNonMatch.draftId);
+
+  const byQuery = actions.mailSearch({ folder: 'drafts', query: 'matching-subject', limit: 1 });
+  assert.equal(byQuery.messages.length, 1, 'older matching draft must be found despite newer nonmatch with limit=1');
+  assert.equal(byQuery.messages[0].draftId, olderMatch.draftId);
+
+  const byAttachment = actions.mailSearch({ folder: 'drafts', hasAttachment: true, limit: 1 });
+  assert.equal(byAttachment.messages.length, 1, 'older draft with attachment must be found despite newer nonmatch with limit=1');
+  assert.equal(byAttachment.messages[0].draftId, olderMatch.draftId);
 });

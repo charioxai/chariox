@@ -1124,14 +1124,20 @@ export class MailDatabase {
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const limit = Math.min(Math.max(1, Number(filters.limit ?? 150)), 500);
-    const rows = this.db
-      .prepare(`SELECT * FROM drafts ${whereSql} ORDER BY updated_at_ms DESC LIMIT ?`)
-      .all(...params, limit);
     const q = String(filters.query ?? '').trim().toLowerCase();
     const toFilter = String(filters.to ?? '').trim().toLowerCase();
     const fromFilter = String(filters.from ?? '').trim().toLowerCase();
+    const hasJsFilter = Boolean(filters.hasAttachment || toFilter || fromFilter || q);
+    const rows = hasJsFilter
+      ? this.db
+          .prepare(`SELECT * FROM drafts ${whereSql} ORDER BY updated_at_ms DESC`)
+          .iterate(...params)
+      : this.db
+          .prepare(`SELECT * FROM drafts ${whereSql} ORDER BY updated_at_ms DESC LIMIT ?`)
+          .all(...params, limit);
     const results = [];
     for (const r of rows) {
+      if (results.length >= limit) break;
       let envelope = {};
       try {
         envelope = JSON.parse(r.envelope_json || '{}');
