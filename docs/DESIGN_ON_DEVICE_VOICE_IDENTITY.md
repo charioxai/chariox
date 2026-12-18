@@ -190,7 +190,7 @@ chimes, streams post-wake audio directly into Whisper / Duplex without requiring
 - **Opted-in standby (quiet room, screen off, ~85–90% of day):**
   - WCD934x ADC + DMIC bias + PipeWire 16 kHz graph: **~35–55 mW**.
   - Stage 0a energy gate pinned to Silver A55 cores (`sched_setaffinity` cores 0–3, `nice +10`, `SCHED_BATCH`): **~10–20 mW** (<0.5% of 1× A55).
-  - **Total quiet standby budget:** **~50–80 mW** (~1.2–1.9% battery/hour on OnePlus 6's ~12.5 Wh battery).
+  - **Total quiet standby budget:** **~50–80 mW** (~0.40–0.64% battery/hour on OnePlus 6's ~12.5 Wh battery).
 - **Opted-in ambient speech (conversation/TV nearby, VAD open, KWS streaming on 1× A55):**
   - Stage 0b + Stage 1 streaming KWS: **~80–140 mW** incremental (**~130–200 mW** total; stays strictly on A55 Silver cores so A75 Gold cores stay idle and skin temperature stays flat).
 - **Hard thermal, battery, and audio-arbitration guardrails:**
