@@ -22,6 +22,7 @@ async function withHost(run) {
   const connection = { subscribe: () => () => {}, async send(method, params) {
     calls.push(method);
     if (method === 'Runtime.evaluate' && params.expression === 'document.baseURI') return {result:{value:state.baseURI ?? 'https://example.com/base/'}};
+    if (method === 'Runtime.evaluate' && params.expression?.includes('document.body')) return {result:{value:runInNewContext(params.expression, { document })}};
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame', loaderId: state.document_id } } };
     if (method === 'DOM.resolveNode') return { object: { objectId: 'element' } };
     if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('function trackCardElement')) return {result:{objectId:'resolver'}};
@@ -43,7 +44,7 @@ async function withHost(run) {
     snapshot: async () => ({ document_id: state.document_id, dom_nodes: [{ node_ref: 'backend:42', document_index: 0 }], dom_documents: [] }) };
   const snapshot = (scope = 'agent:a', tab_id = 'one') => host.request({ op: 'snapshot', tab_id, generation: 1, observed_by: scope });
   const region = extra => host.request({ op: 'popup_region', tab_id: 'one', ref: 'backend:42', observed_by: 'agent:a', ...extra });
-  try { await run({ host, state, node, calls, snapshot, region }); }
+  try { await run({ host, state, node, document, calls, snapshot, region }); }
   finally { await rm(root, { recursive: true, force: true }); }
 }
 
@@ -1092,4 +1093,57 @@ test('691 rebindCardRegion validates command guards before checking popupOpenerL
   const validRebind = await region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true });
   assert.equal(validRebind.state, 'unavailable');
   assert.match(validRebind.reason, /interrupted by a restart/i);
+}));
+
+test('done_text settles when confirmation appears in a visible sibling modal or body after the watched element hides or detaches', () => withHost(async ({ snapshot, region, state, node, document }) => {
+  await snapshot();
+  const hiddenSibling = {
+    innerText: 'Address Added',
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0 }),
+  };
+  let dialogs = [hiddenSibling];
+  document.body = { innerText: 'Add Delivery Address' };
+  document.querySelectorAll = selector => selector.includes('dialog') ? dialogs : [];
+
+  // 1. A hidden sibling dialog containing done_text must NOT settle prematurely while the watched dialog is active.
+  const initial = await region({ card_id: 'w3c-dialog', done_text: 'Address Added' });
+  assert.equal(initial.state, 'present');
+
+  // 2. When the watched dialog hides to 0x0 and the confirmation text appears in the page body (W3C #dialog1 -> #dialog3), done_text settles.
+  state.box = { left: 0, top: 0, right: 0, bottom: 0 };
+  document.body.innerText = 'Address Added\nThe address you provided has been added.';
+  assert.deepEqual(
+    await region({ card_id: 'w3c-dialog', generation: 1, document_id: 'doc', done_text: 'Address Added' }),
+    { state: 'condition_met', reason: 'The page shows what the person was asked to reach' },
+  );
+
+  // 3. A visible sibling modal stacked over the still-visible watched dialog also settles done_text.
+  state.box = { left: 80, top: 90, right: 180, bottom: 140 };
+  document.body.innerText = 'Add Delivery Address';
+  dialogs = [{
+    innerText: 'Address Added',
+    getBoundingClientRect: () => ({ left: 20, top: 40, right: 340, bottom: 260 }),
+  }];
+  assert.equal((await region({ card_id: 'stacked-modal', done_text: 'Address Added' })).state, 'condition_met');
+
+  // 4. When the watched element detaches and confirmation text is visible in the body, done_text settles;
+  //    if the body lacks done_text, it still reports unavailable.
+  dialogs = [];
+  await snapshot();
+  assert.equal((await region({ card_id: 'detached-confirm', done_text: 'Order confirmed' })).state, 'present');
+  node.isConnected = false;
+  document.body.innerText = 'Order confirmed #42';
+  assert.deepEqual(
+    await region({ card_id: 'detached-confirm', generation: 1, document_id: 'doc', done_text: 'Order confirmed' }),
+    { state: 'condition_met', reason: 'The page shows what the person was asked to reach' },
+  );
+
+  node.isConnected = true;
+  document.body.innerText = 'No match here';
+  assert.equal((await region({ card_id: 'detached-lost', done_text: 'Order confirmed' })).state, 'present');
+  node.isConnected = false;
+  assert.deepEqual(
+    await region({ card_id: 'detached-lost', generation: 1, document_id: 'doc', done_text: 'Order confirmed' }),
+    { state: 'unavailable', reason: 'Browser element disappeared' },
+  );
 }));
