@@ -1,0 +1,778 @@
+#!/usr/bin/python3
+"""Unit tests for devices/oneplus6/bundle/network/chariox-link-watch (row 1309): a fake clock and a fake NetworkManager."""
+import importlib.machinery
+import importlib.util
+import json
+import logging
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bundle" / "network" / "chariox-link-watch"
+loader = importlib.machinery.SourceFileLoader("chariox_link_watch", str(SCRIPT))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = mod
+loader.exec_module(mod)
+Obs = mod.Observation
+
+GOOD = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False)
+HUNG = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, False)
+
+
+class FakeSystem:
+    """Observations come from a script; a step may change what the next observation says."""
+
+    def __init__(self, observations, fixes=()):
+        self.observations = list(observations)
+        self.last = self.observations[-1]
+        self.fixes = set(fixes)  # step names after which the link is good again
+        self.steps = []
+        self.clock = 1000.0
+        self.slept = 0.0
+        self.fixed = False
+
+    def observe(self):
+        if self.fixed:
+            return GOOD
+        if self.observations:
+            self.last = self.observations.pop(0)
+        return self.last
+
+    def step(self, name, observation):
+        self.steps.append(name)
+        if name in self.fixes:
+            self.fixed = True
+        return True, ""
+
+    def sleep(self, seconds):
+        self.clock += seconds
+        self.slept += seconds
+
+    def now(self):
+        return self.clock
+
+    def poll(self):
+        self.clock += mod.POLL_SECS
+
+
+class LinkWatchTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        mod.HEALTH_FILE = os.path.join(self.dir.name, "run", "link-health.json")
+
+    def run_ticks(self, system, count):
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            logging.info("start")
+            for _ in range(count):
+                watcher.tick()
+                system.poll()
+        return watcher, [line for line in logs.output if "link-watch" in line]
+
+    def health(self):
+        return json.loads(pathlib.Path(mod.HEALTH_FILE).read_text())
+
+    def test_a_good_link_takes_no_step(self):
+        system = FakeSystem([GOOD] * 10)
+        watcher, logs = self.run_ticks(system, 10)
+        self.assertEqual(system.steps, [])
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_one_failed_check_is_not_yet_a_hang(self):
+        system = FakeSystem([GOOD, HUNG, GOOD, GOOD])
+        self.run_ticks(system, 4)
+        self.assertEqual(system.steps, [])
+
+    def test_a_hung_wifi_starts_mobile_data_and_reconnects_wifi(self):
+        system = FakeSystem([HUNG] * 3, fixes={"reconnect"})
+        _, logs = self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["mobile_up", "reconnect"])
+        text = "\n".join(logs)
+        self.assertIn("step=mobile_up result=ok", text)
+        self.assertIn("step=reconnect result=ok", text)
+        self.assertIn("internet reachable again", text)
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_the_ladder_climbs_and_fits_in_a_minute(self):
+        system = FakeSystem([HUNG] * 20, fixes={"driver"})
+        start = system.clock
+        self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio", "driver"])
+        # First failing check to a repaired link: two polls and the waits after each step.
+        elapsed = (mod.DEGRADED_POLLS * mod.POLL_SECS) + system.slept
+        self.assertLessEqual(elapsed, 60.0)
+        self.assertLessEqual(system.clock - start - mod.POLL_SECS, 60.0)
+
+    def test_a_ladder_that_fails_waits_before_it_repeats(self):
+        system = FakeSystem([HUNG] * 200)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+            first = list(system.steps)
+            self.assertEqual(first, ["mobile_up", "reconnect", "radio", "driver"])
+            for _ in range(5):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps, first, "inside the cooldown nothing new is tried")
+            self.assertEqual(self.health()["state"], "offline")
+            system.clock += mod.COOLDOWN_SECS
+            watcher.tick()
+        self.assertGreater(len(system.steps), len(first), "after the cooldown it tries again")
+
+    def test_with_mobile_data_off_it_is_not_switched_on(self):
+        off = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", False, False)
+        system = FakeSystem([off] * 3, fixes={"reconnect"})
+        _, logs = self.run_ticks(system, 3)
+        self.assertNotIn("mobile_up", system.steps)
+        self.assertIn("mobile data is off", "\n".join(logs))
+
+    def test_a_phone_without_a_mobile_connection_says_so(self):
+        none = Obs("limited", "wlan0", "Home", True, "limited", None, False, False)
+        system = FakeSystem([none] * 3, fixes={"reconnect"})
+        _, logs = self.run_ticks(system, 3)
+        self.assertIn("no mobile data connection exists", "\n".join(logs))
+
+    def test_no_wifi_in_range_only_starts_mobile_data(self):
+        alone = Obs("none", "wlan0", None, False, None, "Mobile data", True, False)
+        system = FakeSystem([alone] * 3)
+        self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["mobile_up"])
+
+    def test_wifi_hung_while_mobile_data_carries_traffic_is_still_repaired(self):
+        on_mobile = Obs("full", "wlan0", "Home", True, "limited", "Mobile data", True, True)
+        system = FakeSystem([on_mobile] * 3, fixes={"radio"})
+        self.run_ticks(system, 3)
+        self.assertEqual(system.steps, ["reconnect", "radio"])
+
+    def test_mobile_data_already_up_is_not_started_again(self):
+        up = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, True)
+        system = FakeSystem([up] * 3, fixes={"reconnect"})
+        self.run_ticks(system, 3)
+        self.assertNotIn("mobile_up", system.steps)
+
+    def test_a_failing_step_is_logged_and_the_ladder_goes_on(self):
+        system = FakeSystem([HUNG] * 3, fixes={"radio"})
+        original = system.step
+
+        def step(name, observation):
+            ok, detail = original(name, observation)
+            return (False, "no carrier") if name == "reconnect" else (ok, detail)
+
+        system.step = step
+        _, logs = self.run_ticks(system, 3)
+        self.assertIn("step=reconnect result=failed (no carrier)", "\n".join(logs))
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
+
+    def test_a_call_in_progress_keeps_wifi_untouched(self):
+        on_call = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, False, True)
+        system = FakeSystem([on_call] * 6)
+        _, logs = self.run_ticks(system, 6)
+        self.assertEqual(system.steps, ["mobile_up"], "only mobile data is started during a call")
+        self.assertEqual(sum("call is in progress" in line for line in logs), 1, "said once, not every poll")
+
+    def test_the_wifi_ladder_runs_once_the_call_has_ended(self):
+        on_call = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, True, True)
+        system = FakeSystem([on_call] * 3 + [HUNG] * 4, fixes={"reconnect"})
+        self.run_ticks(system, 6)
+        self.assertEqual(system.steps[-1], "reconnect")
+        self.assertNotIn("radio", system.steps)
+
+    def test_each_failed_ladder_doubles_the_wait_up_to_a_limit(self):
+        system = FakeSystem([HUNG] * 500)
+        watcher = mod.Watcher(system)
+        waits = []
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(2):
+                watcher.tick()
+                system.poll()
+            for _ in range(6):
+                before = len(system.steps)
+                while len(system.steps) == before:
+                    watcher.tick()
+                    system.poll()
+                    system.clock += 5
+                waits.append(round(watcher.cooldown_until - system.clock))
+                system.clock = watcher.cooldown_until
+        # Each ladder's own duration is inside the cooldown, so compare the cooldown lengths directly.
+        self.assertLessEqual(max(waits), mod.MAX_COOLDOWN_SECS)
+        self.assertGreater(waits[2], waits[0])
+        self.assertGreaterEqual(watcher.failed_ladders, 6)
+
+    def test_the_driver_is_not_reloaded_again_within_half_an_hour(self):
+        system = FakeSystem([HUNG] * 500)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            logging.info("start")
+            for _ in range(2):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps.count("driver"), 1)
+            system.clock = watcher.cooldown_until
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps.count("driver"), 1, "second ladder skips the driver")
+            self.assertIn("step=driver skipped", "\n".join(logs.output))
+            system.clock += mod.DRIVER_RELOAD_GAP_SECS
+            system.clock = max(system.clock, watcher.cooldown_until)
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+        self.assertEqual(system.steps.count("driver"), 2, "after the gap it may reload again")
+
+
+    def test_a_wifi_that_stays_hung_while_mobile_data_works_is_repaired_less_and_less(self):
+        # The phone is online over mobile data; Wi-Fi is associated but passes nothing and no repair helps.
+        on_mobile = Obs("full", "wlan0", "Home", True, "limited", "Mobile data", True, True)
+        system = FakeSystem([on_mobile] * 100000)
+        watcher = mod.Watcher(system)
+        ladders = 0
+        start = system.clock
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            before = 0
+            while system.clock - start < 3600:
+                watcher.tick()
+                system.poll()
+                if len(system.steps) > before:
+                    ladders += 1 if system.steps[before:][0] == "reconnect" else 0
+                    before = len(system.steps)
+        self.assertLessEqual(ladders, 8, "an hour of a dead Wi-Fi is not 26 ladders")
+        self.assertEqual(self.health()["state"], "degraded")
+        self.assertGreaterEqual(watcher.failed_ladders, 4)
+
+    def test_a_long_call_with_wifi_hung_logs_the_bad_link_once(self):
+        on_call = Obs("full", "wlan0", "Home", True, "limited", "Mobile data", True, True, True)
+        system = FakeSystem([on_call] * 200)
+        _, logs = self.run_ticks(system, 120)  # ten minutes
+        self.assertEqual(sum("link is bad" in line for line in logs), 0)
+        self.assertEqual(sum("call is in progress" in line for line in logs), 1)
+        self.assertEqual(system.steps, [])
+
+    def test_no_mobile_connection_is_said_once_not_every_poll(self):
+        none = Obs("none", "wlan0", None, False, None, None, False, False)
+        system = FakeSystem([none] * 50)
+        _, logs = self.run_ticks(system, 50)
+        self.assertEqual(sum("no mobile data connection exists" in line for line in logs), 1)
+
+    def test_the_real_ladder_stays_near_a_minute(self):
+        # Worst case on the phone: the failing checks, each step's own wait and a few seconds of command time each.
+        commands = 4 * 6.0
+        total = mod.DEGRADED_POLLS * mod.POLL_SECS + sum(mod.STEP_WAIT.values()) + commands
+        self.assertLessEqual(total, 65.0)
+
+    def test_reconnect_recovery_completes_under_30_seconds(self):
+        # Real-world path: 2 bad polls, reconnect runs and Wi-Fi comes up after 6 s of connecting/DHCP.
+        connecting = Obs("none", "wlan0", "Home", False, None, "Mobile data", True, False, wifi_connecting=True)
+        good_5g = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False, wifi_freq_mhz=5180, wifi_signal=72)
+        system = FakeSystem([HUNG, HUNG] + [connecting] * 6 + [good_5g] * 5)
+        start = system.clock
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        elapsed = system.clock - start
+        self.assertEqual(system.steps, ["mobile_up", "reconnect"])
+        self.assertLess(elapsed, 30.0)
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(self.health()["state"], "ok")
+        self.assertEqual(self.health()["wifi_band"], "5GHz")
+        self.assertEqual(self.health()["wifi_freq_mhz"], 5180)
+        self.assertEqual(self.health()["wifi_signal"], 72)
+        self.assertIn("internet reachable again", "\n".join(logs.output))
+
+    def test_adaptive_wait_rides_out_11s_dhcp_after_radio_without_false_cooldown(self):
+        # Today's OnePlus 6 log showed 11 s from radio-on to DHCP CONNECTED_GLOBAL.
+        disconnected = Obs("none", "wlan0", None, False, None, "Mobile data", False, False)
+        connecting = Obs("none", "wlan0", "Home", False, None, "Mobile data", False, False, wifi_connecting=True)
+        # Reconnect stays hung for 5 observations (escalates early at STEP_SETTLE_SECS=4s), then radio takes 11 s.
+        script = (
+            [HUNG, HUNG]  # 2 degraded polls trigger ladder
+            + [HUNG] * 5  # reconnect immediately settled + still hung -> early escalation at 4 s
+            + [disconnected] * 7 + [connecting] * 4 + [GOOD] * 3  # 11 s radio-on + DHCP -> succeeds!
+        )
+        system = FakeSystem(script)
+        start = system.clock
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
+        self.assertLess(system.clock - start, 30.0)
+        self.assertEqual(watcher.failed_ladders, 0, "11 s DHCP must finish without tripping a failed ladder")
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_prefers_5ghz_when_healthy_with_cooldown_and_call_guard(self):
+        on_24_with_5g = Obs(
+            "full", "wlan0", "Koti_B77D", True, "full", "Mobile data", True, False,
+            wifi_freq_mhz=2412, wifi_signal=55, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        on_call = Obs(
+            "full", "wlan0", "Koti_B77D", True, "full", "Mobile data", True, False,
+            call_active=True, wifi_freq_mhz=2412, wifi_signal=55, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        # During a call: never roam.
+        call_sys = FakeSystem([on_call] * 6)
+        self.run_ticks(call_sys, 6)
+        self.assertEqual(call_sys.steps, [])
+
+        # Healthy without call: roams after ROAM_5GHZ_STABLE_POLLS, then respects cooldown.
+        system = FakeSystem([on_24_with_5g] * 10)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(5):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps, ["prefer_5ghz"])
+            self.assertEqual(self.health()["wifi_band"], "2.4GHz")
+            system.clock += mod.ROAM_5GHZ_COOLDOWN_SECS
+            for _ in range(mod.ROAM_5GHZ_STABLE_POLLS):
+                watcher.tick()
+                system.poll()
+        self.assertEqual(system.steps, ["prefer_5ghz", "prefer_5ghz"])
+
+    def test_wifi_ladder_does_not_abort_when_wifi_disconnects_while_mobile_or_usb_is_online(self):
+        # Mobile data (or usb0) keeps connectivity="full" while wlan0 disconnects/associates during repair.
+        hung_online = Obs("full", "wlan0", "Home", True, "none", "Mobile data", True, True)
+        disc_online = Obs("full", "wlan0", None, False, None, "Mobile data", True, True)
+        conn_online = Obs("full", "wlan0", "Home", False, None, "Mobile data", True, True, wifi_connecting=True)
+
+        # Case 1: reconnect & radio transition through disconnected/connecting back to hung; driver finally fixes it.
+        script = (
+            [hung_online, hung_online]
+            + [disc_online, conn_online] + [hung_online] * 4  # reconnect: does NOT abort on disc/conn; escalates at 4s
+            + [disc_online, conn_online] + [hung_online] * 4  # radio: does NOT abort on disc/conn; escalates at 4s
+            + [disc_online, conn_online, GOOD]                # driver: succeeds when Wi-Fi itself recovers!
+        )
+        system = FakeSystem(script)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        self.assertEqual(system.steps, ["reconnect", "radio", "driver"])
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(self.health()["state"], "ok")
+
+        # Case 2: entire ladder leaves wlan0 disconnected while mobile/usb0 stays online -> counts as failed & backs off!
+        stuck_disc = FakeSystem([hung_online, hung_online] + [disc_online] * 60)
+        watcher2 = mod.Watcher(stuck_disc)
+        with self.assertLogs(level=logging.INFO):
+            watcher2.tick()
+            stuck_disc.poll()
+            watcher2.tick()
+        self.assertEqual(stuck_disc.steps, ["reconnect", "radio", "driver"])
+        self.assertEqual(watcher2.failed_ladders, 1)
+        self.assertGreaterEqual(watcher2.cooldown_until - stuck_disc.clock, mod.COOLDOWN_SECS)
+        self.assertEqual(self.health()["state"], "degraded")
+
+    def test_wait_for_step_uses_wall_clock_time_when_observe_is_slow(self):
+        # Each black-holed observe() takes ~3.5 s (1 s ping + 2 s curl + nmcli); _wait_for_step must bound wall-clock time.
+        class SlowObserveSystem(FakeSystem):
+            def __init__(self, observations, fixes=()):
+                super().__init__(observations, fixes=fixes)
+                self.observe_calls = 0
+
+            def observe(self):
+                self.observe_calls += 1
+                self.clock += 3.5
+                return super().observe()
+
+        system = SlowObserveSystem([HUNG] * 40, fixes={"driver"})
+        start = system.clock
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        elapsed = system.clock - start
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio", "driver"])
+        self.assertLessEqual(elapsed, 35.0, f"slow observe must not inflate step waits (took {elapsed:.1f}s)")
+        # 2 initial polls + at most 2 observes for reconnect + 2 for radio + 1 for driver = <= 7 observes total.
+        self.assertLessEqual(system.observe_calls, 8)
+
+    def test_wifi_radio_off_cellular_only_never_touches_wifi(self):
+        cell_ok = mod.parse_observation(
+            "full", "wlan0:wifi:unavailable:\nqrtr0:gsm:connected:Mobile data\n", None, "Mobile data:gsm:yes:yes\n"
+        )
+        s_ok = FakeSystem([cell_ok] * 5)
+        self.run_ticks(s_ok, 5)
+        self.assertEqual(s_ok.steps, [])
+        self.assertEqual(self.health()["state"], "ok")
+
+        cell_down = mod.parse_observation(
+            "none", "wlan0:wifi:unavailable:\nqrtr0:gsm:disconnected:\n", None, "Mobile data:gsm:yes:no\n"
+        )
+        s_down = FakeSystem([cell_down] * 5)
+        self.run_ticks(s_down, 5)
+        self.assertEqual(s_down.steps, ["mobile_up"], "cellular-only mode never runs any Wi-Fi step")
+
+
+class ParseTest(unittest.TestCase):
+    def test_connectivity_words(self):
+        for text, word in [("full\n", "full"), ("4 (full)", "full"), ("limited", "limited"), ("", "unknown"), ("none", "none")]:
+            self.assertEqual(mod.parse_connectivity(text), word)
+
+    def test_terse_fields_split_on_unescaped_colons(self):
+        self.assertEqual(mod.split_terse(r"Home\:5G:802-11-wireless:yes:no"), ["Home:5G", "802-11-wireless", "yes", "no"])
+
+    def test_observation_from_nmcli_text(self):
+        devices = "usb0:ethernet:connected:Wired\nwlan0:wifi:connected:Home\nqrtr0:gsm:disconnected:\n"
+        connections = "Home:wifi:yes:yes\nMobile data:gsm:yes:no\n"
+        seen = mod.parse_observation("limited", devices, "limited", connections)
+        self.assertEqual((seen.wifi_device, seen.wifi_connection, seen.wifi_associated), ("wlan0", "Home", True))
+        self.assertEqual((seen.mobile_profile, seen.mobile_data_on, seen.mobile_active), ("Mobile data", True, False))
+        self.assertTrue(seen.wifi_hung)
+        self.assertFalse(seen.online)
+
+    # Verbatim from the kernel's own tests of the real `mmcli -J` output (apps/kernel/src/calls/tests.rs).
+    LIST = """{
+        "modem.voice.call": [
+            "/org/freedesktop/ModemManager1/Call/3",
+            "/org/freedesktop/ModemManager1/Call/4"
+        ]
+    }"""
+    RINGING = """{
+        "call": {
+            "dbus-path": "/org/freedesktop/ModemManager1/Call/3",
+            "properties": {
+                "number": "+447700900456",
+                "direction": "incoming",
+                "state": "ringing-in",
+                "state-reason": "incoming-new",
+                "multiparty": "no",
+                "audio-port": "pcm"
+            },
+            "audio-format": {
+                "encoding": "pcm",
+                "resolution": "s16le",
+                "rate": "16000"
+            }
+        }
+    }"""
+
+    def test_the_call_ids_come_from_the_real_modem_manager_list(self):
+        self.assertEqual(mod.parse_call_ids(self.LIST), ["3", "4"])
+        self.assertEqual(mod.parse_call_ids('{"modem.voice.call":[]}'), [])
+        self.assertEqual(mod.parse_call_ids(""), [])
+        self.assertEqual(mod.parse_call_ids("error: no modem"), [])
+
+    def test_a_call_state_comes_from_the_real_call_detail(self):
+        self.assertEqual(mod.parse_call_state(self.RINGING), "ringing-in")
+        self.assertEqual(mod.parse_call_state(self.RINGING.replace("ringing-in", "active")), "active")
+        self.assertEqual(mod.parse_call_state("{}"), "unknown")
+        self.assertEqual(mod.parse_call_state(""), "unknown")
+
+    def test_the_real_system_reads_calls_through_mmcli_the_way_the_kernel_does(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = pathlib.Path(tmp.name)
+        (bin_dir / "ringing.json").write_text(self.RINGING)
+        (bin_dir / "ended.json").write_text(self.RINGING.replace("ringing-in", "terminated").replace("Call/3", "Call/4"))
+        (bin_dir / "list.json").write_text(self.LIST)
+        script = bin_dir / "mmcli"
+        script.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f'  "-J -m any --voice-list-calls") cat {bin_dir}/list.json ;;\n'
+            f'  "-J -o 3") cat {bin_dir}/ringing.json ;;\n'
+            f'  "-J -o 4") cat {bin_dir}/ended.json ;;\n'
+            "  *) echo \"unexpected: $*\" >&2; exit 2 ;;\n"
+            "esac\n"
+        )
+        script.chmod(0o755)
+        saved = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_dir}:{saved}"
+        try:
+            self.assertEqual(mod.NmSystem().call_states(), ["terminated", "ringing-in"], "newest call first")
+            os.environ["PATH"] = "/nonexistent"
+            self.assertEqual(mod.NmSystem().call_states(), [])
+        finally:
+            os.environ["PATH"] = saved
+
+    def fake_mmcli(self, list_output, details, list_rc=0, list_err=""):
+        """A stand-in mmcli: `details` maps a call id to (stdout, stderr, rc)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = pathlib.Path(tmp.name)
+        (bin_dir / "list.out").write_text(list_output)
+        (bin_dir / "list.err").write_text(list_err)
+        lines = ["#!/bin/sh", 'case "$*" in',
+                 f'  "-J -m any --voice-list-calls") cat {bin_dir}/list.out; cat {bin_dir}/list.err >&2; exit {list_rc} ;;']
+        for call, (out, err, rc) in details.items():
+            (bin_dir / f"{call}.out").write_text(out)
+            (bin_dir / f"{call}.err").write_text(err)
+            lines.append(f'  "-J -o {call}") cat {bin_dir}/{call}.out; cat {bin_dir}/{call}.err >&2; exit {rc} ;;')
+        lines += ['  *) echo "unexpected: $*" >&2; exit 2 ;;', "esac", ""]
+        script = bin_dir / "mmcli"
+        script.write_text("\n".join(lines))
+        script.chmod(0o755)
+        saved = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        os.environ["PATH"] = f"{bin_dir}:{saved}"
+
+    def detail(self, number, state):
+        return self.RINGING.replace("ringing-in", state).replace("Call/3", f"Call/{number}")
+
+    def listing(self, *numbers):
+        return json.dumps({"modem.voice.call": [f"/org/freedesktop/ModemManager1/Call/{n}" for n in numbers]})
+
+    def test_the_live_call_is_found_when_the_phone_has_made_many_calls(self):
+        # ModemManager lists the newest call first: Call/7 is ringing, 6 to 3 ended earlier.
+        details = {n: (self.detail(n, "terminated"), "", 0) for n in (6, 5, 4, 3)}
+        details[7] = (self.detail(7, "ringing-in"), "", 0)
+        self.fake_mmcli(self.listing(7, 6, 5, 4, 3), details)
+        states = mod.NmSystem().call_states()
+        self.assertIn("ringing-in", states)
+        seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+        self.assertTrue(seen.call_active)
+
+    def test_the_newest_calls_are_chosen_by_index_not_by_list_order(self):
+        self.fake_mmcli(self.listing(3, 4, 5, 6, 7), {n: (self.detail(n, "terminated" if n < 7 else "active"), "", 0) for n in (3, 4, 5, 6, 7)})
+        self.assertIn("active", mod.NmSystem().call_states())
+
+    def test_a_call_whose_detail_cannot_be_read_counts_as_in_progress(self):
+        self.fake_mmcli(self.listing(3), {3: ("", "error: timeout waiting for the reply", 1)})
+        states = mod.NmSystem().call_states()
+        self.assertEqual(states, ["unreadable"])
+        seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+        self.assertTrue(seen.call_active)
+
+    def test_a_call_that_ended_between_the_list_and_the_read_is_not_in_progress(self):
+        self.fake_mmcli(self.listing(3), {3: ("", "error: couldn't find call at '/org/freedesktop/ModemManager1/Call/3': 'not found in any modem'", 1)})
+        self.assertEqual(mod.NmSystem().call_states(), ["gone"])
+
+    def test_no_modem_means_no_call_is_possible(self):
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: couldn't find modem")
+        self.assertEqual(mod.NmSystem().call_states(), [])
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: no modems were found")
+        self.assertEqual(mod.NmSystem().call_states(), [])
+
+    def test_a_missing_mmcli_means_no_call_is_possible(self):
+        saved = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        os.environ["PATH"] = "/nonexistent"
+        self.assertEqual(mod.NmSystem().call_states(), [])
+
+    def test_a_list_that_cannot_be_read_counts_as_in_progress(self):
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: something unexpected happened")
+        self.assertEqual(mod.NmSystem().call_states(), ["unreadable"])
+
+    def test_a_phone_with_no_call_possible_still_gets_its_wifi_repaired(self):
+        # The list fails because no call can exist: no SIM or a locked SIM (no Voice interface) and no ModemManager.
+        for message in ("error: modem has no voice capabilities", "error: couldn't find the ModemManager process in the bus"):
+            self.fake_mmcli("", {}, list_rc=1, list_err=message)
+            states = mod.NmSystem().call_states()
+            self.assertEqual(states, [], message)
+            seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+            self.assertFalse(seen.call_active, message)
+        system = FakeSystem([Obs("limited", "wlan0", "Home", True, "limited", None, False, False, False)] * 3, fixes={"reconnect"})
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(3):
+                watcher.tick()
+                system.poll()
+        self.assertIn("reconnect", system.steps, "the Wi-Fi ladder runs on a phone with no SIM")
+
+    def test_a_list_that_keeps_failing_for_an_unknown_reason_stops_blocking_wifi_after_a_while(self):
+        self.fake_mmcli("", {}, list_rc=1, list_err="error: something nobody has seen before")
+        now = [1000.0]
+        system = mod.NmSystem()
+        system.clock = lambda: now[0]
+        self.assertEqual(system.call_states(), ["unreadable"], "at first an unreadable list is treated as a call")
+        now[0] += mod.UNREADABLE_LIST_GRACE_SECS - 1
+        self.assertEqual(system.call_states(), ["unreadable"])
+        now[0] += 2
+        self.assertEqual(system.call_states(), [], "after the grace it no longer holds Wi-Fi repair back")
+        self.fake_mmcli(self.listing(7), {7: (self.detail(7, "active"), "", 0)})
+        self.assertEqual(system.call_states(), ["active"], "a readable list is believed again at once")
+
+    def test_a_ringing_or_active_call_blocks_wifi_steps_and_an_ended_one_does_not(self):
+        for state in ("dialing", "ringing-in", "ringing-out", "active", "held", "waiting"):
+            seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", [state])
+            self.assertTrue(seen.call_active, state)
+        for states in (["terminated"], ["unknown"], []):
+            seen = mod.parse_observation("limited", "wlan0:wifi:connected:Home\n", "limited", "", states)
+            self.assertFalse(seen.call_active, states)
+
+    def test_a_disconnected_wifi_is_not_a_hang(self):
+        seen = mod.parse_observation("none", "wlan0:wifi:disconnected:\n", None, "")
+        self.assertFalse(seen.wifi_associated)
+        self.assertFalse(seen.wifi_hung)
+        self.assertFalse(seen.wifi_connecting)
+
+    def test_connecting_state_is_parsed_from_nmcli_device_status(self):
+        seen = mod.parse_observation("none", "wlan0:wifi:connecting (getting IP configuration):Koti_B77D\n", None, "")
+        self.assertFalse(seen.wifi_associated)
+        self.assertTrue(seen.wifi_connecting)
+
+    def test_parse_wifi_scan_prefers_strongest_5ghz_same_ssid_and_keeps_24ghz_fallback(self):
+        scan = "\n".join([
+            r"*:Koti\:B77D:54\:83\:3A\:D8\:B7\:7D:2412 MHz:50",
+            r" :OtherNet:AA\:BB\:CC\:DD\:EE\:01:5180 MHz:95",
+            r" :Koti\:B77D:54\:83\:3A\:D8\:B7\:7E:5180 MHz:58",
+            r" :Koti\:B77D:54\:83\:3A\:D8\:B7\:7F:5500 MHz:68",
+        ])
+        freq, sig, preferred = mod.parse_wifi_scan(scan)
+        self.assertEqual((freq, sig, preferred), (2412, 50, "54:83:3A:D8:B7:7F"))
+
+        # Already on 5 GHz -> no roam suggested.
+        on_5g = r"*:Koti_B77D:54\:83\:3A\:D8\:B7\:7F:5500 MHz:68"
+        self.assertEqual(mod.parse_wifi_scan(on_5g), (5500, 68, None))
+
+        # 2.4 GHz-only network (no 5 GHz BSSID) -> stays on 2.4 GHz cleanly.
+        only_24 = r"*:Cafe24:11\:22\:33\:44\:55\:66:2437 MHz:72"
+        self.assertEqual(mod.parse_wifi_scan(only_24), (2437, 72, None))
+
+        # Very weak 5 GHz (< MIN_5GHZ_SIGNAL or huge drop vs strong 2.4 GHz) -> stays on 2.4 GHz.
+        weak_5g = "\n".join([
+            r"*:Home:11\:22\:33\:44\:55\:66:2437 MHz:88",
+            r" :Home:11\:22\:33\:44\:55\:77:5180 MHz:40",
+            r" :Home:11\:22\:33\:44\:55\:88:5200 MHz:55",
+        ])
+        self.assertEqual(mod.parse_wifi_scan(weak_5g), (2437, 88, None))
+
+    def _fake_bins(self, scripts: dict[str, str]) -> pathlib.Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = pathlib.Path(tmp.name)
+        for name, body in scripts.items():
+            path = bin_dir / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        saved = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        os.environ["PATH"] = f"{bin_dir}:{saved}"
+        return bin_dir
+
+    def test_fast_gateway_probe_catches_blackhole_with_usb0_and_never_touches_usb0(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"device status") printf 'usb0:ethernet:connected:Wired\\nwlan0:wifi:connected:Koti_B77D\\n' ;;
+  *"connection show") printf 'Koti_B77D:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'full\\n192.168.1.1\\n' ;;
+  *"device wifi list"*) printf '*:Koti_B77D:54\\:83\\:3A\\:D8\\:B7\\:7D:2412 MHz:48\\n :Koti_B77D:54\\:83\\:3A\\:D8\\:B7\\:7E:5180 MHz:64\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+  *) exit 0 ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": f'echo "iw $*" >> {log_file.name}; exit 0',
+            "ping": f'echo "ping $*" >> {log_file.name}; exit 1',
+            "curl": f'echo "curl $*" >> {log_file.name}; exit 28',
+        })
+        seen = mod.NmSystem().observe()
+        self.assertTrue(seen.online, "usb0 keeps global connectivity full")
+        self.assertEqual(seen.wifi_connectivity, "none", "fast probe overrides stale NM full on wlan0")
+        self.assertTrue(seen.wifi_hung)
+        self.assertEqual(seen.preferred_5ghz_bssid, "54:83:3A:D8:B7:7E")
+        calls = pathlib.Path(log_file.name).read_text()
+        self.assertIn("ping -I wlan0 -c 1 -W 1 192.168.1.1", calls)
+        self.assertIn("curl --interface wlan0", calls)
+        self.assertNotIn("usb0", calls)
+
+    def test_icmp_blocked_working_wifi_does_not_false_trigger(self):
+        self._fake_bins({
+            "nmcli": """
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Hotel\\n' ;;
+  *"connection show") printf 'Hotel:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'full\\n10.0.0.1\\n' ;;
+  *"device wifi list"*) printf '*:Hotel:AA\\:BB\\:CC\\:DD\\:EE\\:FF:5180 MHz:70\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": "exit 0",
+            "ping": "exit 1",
+            "curl": "printf 'NetworkManager is online\\n'",
+        })
+        seen = mod.NmSystem().observe()
+        self.assertTrue(seen.online)
+        self.assertEqual(seen.wifi_connectivity, "full")
+        self.assertFalse(seen.wifi_hung)
+
+    def test_wifi_only_blackhole_skips_redundant_nm_connectivity_check(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Koti_B77D\\n' ;;
+  *"connection show") printf 'Koti_B77D:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'full\\n192.168.1.1\\n' ;;
+  *"device wifi list"*) printf '*:Koti_B77D:54\\:83\\:3A\\:D8\\:B7\\:7D:2412 MHz:35\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": "exit 0",
+            "ping": "exit 1",
+            "curl": "exit 28",
+        })
+        seen = mod.NmSystem().observe()
+        self.assertFalse(seen.online)
+        self.assertTrue(seen.wifi_hung)
+        self.assertNotIn("connectivity check", pathlib.Path(log_file.name).read_text())
+
+    def test_prefer_5ghz_step_uses_wpa_cli_roam_and_detects_fail_stdout(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        obs = Obs(
+            "full", "wlan0", "Koti_B77D", True, "full",
+            wifi_freq_mhz=2412, wifi_signal=50, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        self._fake_bins({"wpa_cli": f'echo "$*" >> {log_file.name}; echo OK'})
+        ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "")
+        self.assertIn("-i wlan0 roam 54:83:3A:D8:B7:7E", pathlib.Path(log_file.name).read_text())
+
+        self._fake_bins({"wpa_cli": "echo FAIL; exit 0"})
+        ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
+        self.assertFalse(ok)
+        self.assertEqual(detail, "FAIL")
+
+    def test_captive_portal_with_icmp_blocked_is_preserved(self):
+        self._fake_bins({
+            "nmcli": """
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Airport\\n' ;;
+  *"connection show") printf 'Airport:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'portal\\n10.0.0.1\\n' ;;
+  *"device wifi list"*) printf '*:Airport:AA\\:BB\\:CC\\:DD\\:EE\\:FF:5180 MHz:70\\n' ;;
+  *"connectivity check") printf 'portal\\n' ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": "exit 0",
+            "ping": "exit 1",
+            "curl": "printf '<html>Sign in</html>\\n'",
+        })
+        seen = mod.NmSystem().observe()
+        self.assertEqual(seen.wifi_connectivity, "portal")
+        self.assertFalse(seen.wifi_hung)
+
+
+if __name__ == "__main__":
+    unittest.main()

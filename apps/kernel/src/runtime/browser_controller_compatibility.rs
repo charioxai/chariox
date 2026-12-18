@@ -74,8 +74,11 @@ pub(crate) fn normalize_browser_navigation_url(url: &str) -> Result<String, Stri
     }
     let parsed = url::Url::parse(url)
         .map_err(|error| format!("browser navigation URL must be absolute: {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("browser navigation URL must use HTTP or HTTPS".to_string());
+    if parsed.as_str() != "about:blank" && !matches!(parsed.scheme(), "http" | "https") {
+        return Err("browser navigation URL must use HTTP, HTTPS, or about:blank".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("browser navigation URL credentials are forbidden".to_string());
     }
     Ok(parsed.to_string())
 }
@@ -237,5 +240,26 @@ mod tests {
         assert!(result
             .validate("target-a", "loader-b", &BrowserCompatibilityWait::Idle)
             .is_err());
+    }
+
+    #[test]
+    fn row_1219_about_blank_is_normalized_and_unsafe_urls_rejected() {
+        assert_eq!(
+            normalize_browser_navigation_url("about:blank")
+                .expect("about:blank navigation should normalize"),
+            "about:blank"
+        );
+        for invalid in [
+            "about:settings",
+            "about:blank#frag",
+            "javascript:alert(1)",
+            "file:///tmp/private",
+            "https://user:pass@example.test/",
+        ] {
+            assert!(
+                normalize_browser_navigation_url(invalid).is_err(),
+                "expected invalid navigation URL to be rejected: {invalid}"
+            );
+        }
     }
 }

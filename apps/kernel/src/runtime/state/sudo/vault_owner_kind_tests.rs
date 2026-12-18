@@ -44,6 +44,7 @@ async fn origin() -> Origin {
 fn site(origin: &str) -> VaultUseBinding {
     VaultUseBinding {
         target: VaultUseTarget::site(origin).unwrap(),
+        extra_targets: Vec::new(),
         value_kind: VaultValueKind::Secret,
     }
 }
@@ -137,6 +138,11 @@ async fn an_api_key_entry_sends_its_bearer_to_exactly_its_origin() {
     );
     let refused = http(&f, &id, &other.origin).await.unwrap_err();
     assert!(!refused.contains(KEY));
+    assert!(
+        refused.contains(&format!("bound to {}", api.origin))
+            && refused.contains(&format!("requested {}", other.origin)),
+        "HTTP refusal must name bound and requested origins: {refused}"
+    );
     assert!(other.requests.lock().unwrap().is_empty());
     f.state.shutdown_cleanup().await.unwrap();
 }
@@ -231,6 +237,7 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
         "Payment card",
         crate::config::VaultUseBinding {
             target: VaultUseTarget::AnySite,
+            extra_targets: Vec::new(),
             value_kind: VaultValueKind::PaymentCard,
         },
         &json!({"number":"5555555555554444","expiry_month":11,"expiry_year":2098,"security_code":"9081","name":"Grace Hopper"}).to_string(),
@@ -250,6 +257,7 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
         "Payment card",
         VaultUseBinding {
             target: VaultUseTarget::AnySite,
+            extra_targets: Vec::new(),
             value_kind: VaultValueKind::PaymentCard,
         },
     )
@@ -267,6 +275,7 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
             target: VaultUseTarget::File {
                 path: "/work/x".into(),
             },
+            extra_targets: Vec::new(),
             value_kind: VaultValueKind::Secret,
         },
     )
@@ -283,5 +292,74 @@ async fn a_saved_card_and_a_2fa_key_refuse_a_change_of_kind_with_the_reason() {
             .allowed_uses,
         vec![crate::config::UserCredentialUse::Browser]
     );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_secret_bound_to_github_refuses_api_github_naming_both_and_allows_exact_origin() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    let secret = "ghp_Row88IntegrationCanary774411";
+    let id = create(
+        &f,
+        "Command secret",
+        VaultUseBinding {
+            target: VaultUseTarget::CommandEnvironment {
+                name: "GH_TOKEN".into(),
+                origin: "https://github.com".into(),
+            },
+            value_kind: VaultValueKind::Secret,
+            extra_targets: Vec::new(),
+        },
+        secret,
+    )
+    .await;
+
+    let refused = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.github.com",
+            "argv": ["/usr/bin/env"],
+            "env": {"GH_TOKEN": id}
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("bound to GH_TOKEN for https://github.com")
+            && refused.contains("requested GH_TOKEN for https://api.github.com"),
+        "wrong-origin refusal must name both bound and requested destinations: {refused}"
+    );
+    assert!(!refused.contains(secret), "secret leaked in refusal");
+
+    let allowed = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://github.com",
+            "argv": ["/bin/sh", "-c", "printf 'len=%d got=%s\\n' \"${#GH_TOKEN}\" \"$GH_TOKEN\""],
+            "env": {"GH_TOKEN": id}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(allowed["exit_code"], json!(0));
+    let stdout = allowed["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains(&format!("len={}", secret.len()))
+            && stdout.contains(&format!("got=[vault:{id}]")),
+        "expected real length and masked token: {stdout}"
+    );
+    assert!(!stdout.contains(secret), "secret leaked in stdout");
+
+    let rows = activity(&f, &id);
+    assert!(!rows.iter().any(|row| row.contains(secret)));
+    let session =
+        serde_json::to_string(&f.state.owned.session_snapshot(f.run.session_id()).unwrap())
+            .unwrap();
+    assert!(!session.contains(secret));
     f.state.shutdown_cleanup().await.unwrap();
 }

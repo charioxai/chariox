@@ -364,7 +364,7 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
             .iter()
             .find(|card| card.id() == id)
             .unwrap()
-            .choice("cancel")
+            .choice("dismiss")
             .unwrap()
             .label(),
         "Dismiss"
@@ -403,10 +403,12 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
     );
 
     let inbox_seq_before = t.runtime.person_inbox_change_sequence();
-    t.runtime
+    let outcome = t
+        .runtime
         .owned
-        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .resolve_runtime_interaction(&t.room, &id, "dismiss", None, Some("local"), false)
         .unwrap();
+    assert_eq!(outcome, crate::local::InteractionOutcome::Dismissed);
     assert!(
         t.runtime.person_inbox_change_sequence() > inbox_seq_before,
         "dismissing a blocked-work question must notify PersonInbox subscribers"
@@ -1410,10 +1412,12 @@ async fn d1_dismissing_a_question_card_does_not_cancel_the_task() {
         .await
         .unwrap();
     let id = Tree::blocked_card_id(&task);
-    t.runtime
+    let outcome = t
+        .runtime
         .owned
-        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .resolve_runtime_interaction(&t.room, &id, "dismiss", None, Some("local"), false)
         .unwrap();
+    assert_eq!(outcome, crate::local::InteractionOutcome::Dismissed);
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(
         store.agent_task(&task.task_id).unwrap().unwrap().state,
@@ -1465,10 +1469,12 @@ async fn a_dismissed_card_its_agent_held_acknowledges_once() {
     assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
     let sequence = t.decision_events(&t.p)[0].sequence;
 
-    t.runtime
+    let outcome = t
+        .runtime
         .owned
-        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .resolve_runtime_interaction(&t.room, &id, "dismiss", None, Some("local"), false)
         .unwrap();
+    assert_eq!(outcome, crate::local::InteractionOutcome::Dismissed);
 
     assert!(
         !t.runtime
@@ -1529,10 +1535,12 @@ async fn a_dismissed_card_stays_closed_after_a_restart() {
         .unwrap();
     let id = Tree::blocked_card_id(&task);
     assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
-    t.runtime
+    let outcome = t
+        .runtime
         .owned
-        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .resolve_runtime_interaction(&t.room, &id, "dismiss", None, Some("local"), false)
         .unwrap();
+    assert_eq!(outcome, crate::local::InteractionOutcome::Dismissed);
     let events = t.decision_events(&t.p);
 
     // The kernel restarts and reconciles blocked tasks: the dismissed card stays closed everywhere.
@@ -1612,10 +1620,12 @@ async fn d4_dismissing_a_passed_up_question_card_does_not_cancel_the_childs_task
     }
     assert_eq!(t.holder(&id), DecisionHolder::User);
 
-    t.runtime
+    let outcome = t
+        .runtime
         .owned
-        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .resolve_runtime_interaction(&t.room, &id, "dismiss", None, Some("local"), false)
         .unwrap();
+    assert_eq!(outcome, crate::local::InteractionOutcome::Dismissed);
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(
         store.agent_task(&task.task_id).unwrap().unwrap().state,
@@ -2229,10 +2239,12 @@ async fn resume_refusal_offers_no_short_route_to_a_holder_that_lost_its_authorit
     );
 }
 
+/// Row 1295: concurrent blocked question cards raised by one agent across turns and by peer
+/// agents must all stay independent and open.
 #[tokio::test]
-async fn row1049_asking_again_in_a_later_turn_supersedes_the_prior_blocked_question_card() {
+async fn row1295_concurrent_blocked_question_cards_from_one_agent_stay_independent() {
     let t = tree(
-        "row1049-reask-blocked",
+        "row1295-blocked-independent",
         AgentPermissionLevel::Yolo,
         AgentPermissionLevel::Yolo,
     )
@@ -2264,115 +2276,247 @@ async fn row1049_asking_again_in_a_later_turn_supersedes_the_prior_blocked_quest
         task
     };
 
-    let first = ask_turn(&t.g, "turn-1", "First question?");
+    let first = ask_turn(&t.g, "row1295-turn-1", "First blocked question?");
     t.runtime
         .ensure_task_owner_interaction(first.clone())
         .await
         .unwrap();
-    let other_agent = ask_turn(&t.p, "peer-turn-1", "Other agent question?");
+    let other_agent = ask_turn(&t.p, "row1295-peer-turn-1", "Other agent question?");
     t.runtime
         .ensure_task_owner_interaction(other_agent.clone())
         .await
         .unwrap();
     let first_card = Tree::blocked_card_id(&first);
     let peer_card = Tree::blocked_card_id(&other_agent);
-    assert!(t
-        .session()
-        .active_interactions()
-        .iter()
-        .any(|card| card.id() == first_card));
-    assert!(t
-        .session()
-        .active_interactions()
-        .iter()
-        .any(|card| card.id() == peer_card));
 
-    // Same agent asks again in a later turn (new task): prior question card must close immediately,
-    // while another agent's question card stays open.
-    let second = ask_turn(&t.g, "turn-2", "Second question?");
+    let second = ask_turn(&t.g, "row1295-turn-2", "Second blocked question?");
     t.runtime
         .ensure_task_owner_interaction(second.clone())
         .await
         .unwrap();
     let second_card = Tree::blocked_card_id(&second);
+
     let active: Vec<String> = t
         .session()
         .active_interactions()
         .iter()
         .map(|card| card.id().to_owned())
         .collect();
-    assert!(
-        !active.contains(&first_card),
-        "prior question card must close when the same agent asks again: {active:?}"
-    );
-    assert!(active.contains(&second_card), "{active:?}");
-    assert!(
-        active.contains(&peer_card),
-        "another agent's question card must stay open: {active:?}"
-    );
+    for id in [&first_card, &second_card, &peer_card] {
+        assert!(
+            active.contains(id),
+            "question card {id} must stay open when an agent asks again: {active:?}"
+        );
+    }
     let first_after = store.agent_task(&first.task_id).unwrap().unwrap();
-    assert_eq!(first_after.state, ExecutionState::Cancelled);
-    assert_eq!(first_after.owner_action, None);
+    assert_eq!(first_after.state, ExecutionState::Blocked);
+    assert_eq!(
+        first_after.owner_action,
+        Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
+    );
+}
 
-    // An earlier question task that still owns unfinished work (e.g. a timer) keeps its work
-    // supervised as Blocked without a card when a later turn asks a new question.
-    store
-        .agent_lifecycle(Operation::Begin {
-            owner: "local".into(),
-            room: t.room.clone(),
-            agent: t.g.clone(),
-            prompt: "turn-3".into(),
-            run: None,
-            now,
-        })
-        .unwrap();
-    let mut t3_wake = timer(&store.agent_task("turn-3").unwrap().unwrap(), "t3-timer");
-    t3_wake.next_due_ms = Some(now + 60_000);
-    store
-        .agent_lifecycle(Operation::ArmWake {
-            task: "turn-3".into(),
-            prompt: "turn-3".into(),
-            wake: Box::new(t3_wake),
-        })
-        .unwrap();
-    let Outcome::Task(third) = store
+#[tokio::test]
+async fn row_788_parent_dismissing_child_question_reports_dismissed_keeps_wait_and_allows_inbox_ack(
+) {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "r788-child-dismiss",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(t.app.clone(), 4);
+    let runtime = router.runtime_state();
+    let store = &runtime.owned.durable_state_store;
+    let run = |who: String, command: String| {
+        let (router, app) = (&router, t.app.clone());
+        let room = t.room.clone();
+        async move {
+            let token = app
+                .lock()
+                .await
+                .providers()
+                .get_run_for_agent(&room, &who)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_owned();
+            router
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox.room.run_command",
+                    serde_json::json!({ "command": command }),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let task = t.working_task_of(&t.c);
+    let Outcome::Task(task) = store
         .agent_lifecycle(Operation::BlockForQuestion {
-            task: "turn-3".into(),
-            prompt: "turn-3".into(),
-            reason: "Third question with live work?".into(),
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which release branch should I cut?".into(),
             reply: None,
         })
         .unwrap()
     else {
-        panic!("expected blocked task")
+        panic!("expected a blocked task");
+    };
+    runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    let events = t.decision_events(&t.p);
+    assert_eq!(events.len(), 1);
+    let choices = events[0].payload["choices"].as_array().unwrap();
+    let dismiss_choice = choices
+        .iter()
+        .find(|choice| choice["id"] == "dismiss")
+        .expect("child_decision must advertise honest dismiss choice id");
+    assert_eq!(dismiss_choice["label"], "Dismiss");
+    assert!(
+        dismiss_choice["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("keeps waiting")),
+        "child_decision dismiss choice must describe that the agent keeps waiting: {dismiss_choice:?}"
+    );
+    let stop_choice = choices
+        .iter()
+        .find(|choice| choice["id"] == "stop")
+        .expect("child_decision must keep stop choice separate");
+    assert!(
+        stop_choice["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("End this wait")),
+        "{stop_choice:?}"
+    );
+    assert!(
+        events[0].payload["reply_description"]
+            .as_str()
+            .is_some_and(|text| text.contains("continues")),
+        "{:?}",
+        events[0].payload
+    );
+
+    let dismissed = run(t.p.clone(), format!("agent answer {id} dismiss")).await;
+    assert!(dismissed.ok, "{dismissed:?}");
+    assert_eq!(dismissed.payload["response"]["status"], "dismissed");
+    assert_eq!(dismissed.payload["response"]["agent_waiting"], true);
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked,
+        "dismissing the card must leave the child's task waiting"
+    );
+
+    let acked = runtime
+        .ack_agent_inbox(
+            &t.room,
+            &t.p,
+            None,
+            &serde_json::json!({ "sequence": events[0].sequence, "handled": true }),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        acked["skipped"].as_array().map(Vec::len).unwrap_or(0),
+        0,
+        "dismissed child_decision must never report needs_answer on ack: {acked:?}"
+    );
+}
+
+#[tokio::test]
+async fn row_788_terminal_respond_reports_dismissed_vs_answered_for_stop() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "r788-terminal-outcome",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let store = &t.runtime.owned.durable_state_store;
+    let task = t.working_task_of(&t.g);
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Proceed with cleanup?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
     };
     t.runtime
-        .ensure_task_owner_interaction(third.clone())
+        .ensure_task_owner_interaction(task.clone())
         .await
         .unwrap();
-    let third_card = Tree::blocked_card_id(&third);
-    let fourth = ask_turn(&t.g, "turn-4", "Fourth question?");
-    t.runtime
-        .ensure_task_owner_interaction(fourth.clone())
+    let first_id = Tree::blocked_card_id(&task);
+    let dismiss_outcome = t
+        .runtime
+        .answer_terminal_runtime_interaction(
+            &t.room,
+            &first_id,
+            "dismiss",
+            None,
+            Some("local"),
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
         .await
         .unwrap();
-    let fourth_card = Tree::blocked_card_id(&fourth);
-    let active: Vec<String> = t
-        .session()
-        .active_interactions()
-        .iter()
-        .map(|card| card.id().to_owned())
-        .collect();
-    assert!(
-        !active.contains(&third_card),
-        "re-asking must close the prior card even when that task owns unfinished work: {active:?}"
-    );
-    assert!(active.contains(&fourth_card), "{active:?}");
-    let third_after = store.agent_task(&third.task_id).unwrap().unwrap();
+    assert_eq!(dismiss_outcome, crate::local::InteractionOutcome::Dismissed);
     assert_eq!(
-        third_after.state,
-        ExecutionState::Blocked,
-        "unfinished work stays supervised"
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked
     );
-    assert_eq!(third_after.owner_action, None);
+
+    // A separate blocked question can be stopped cleanly; Stop reports Answered and ends the wait.
+    let second_working = t.working_task_of(&t.p);
+    let Outcome::Task(task2) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: second_working.task_id,
+            prompt: second_working.prompt_id,
+            reason: "Still waiting on cleanup confirmation?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected second blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task2.clone())
+        .await
+        .unwrap();
+    let second_id = Tree::blocked_card_id(&task2);
+    let stop_outcome = t
+        .runtime
+        .answer_terminal_runtime_interaction(
+            &t.room,
+            &second_id,
+            "stop",
+            None,
+            Some("local"),
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_outcome, crate::local::InteractionOutcome::Answered);
+    for _ in 0..100 {
+        if store.agent_task(&task2.task_id).unwrap().unwrap().state != ExecutionState::Blocked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(
+        store.agent_task(&task2.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked,
+        "Stop must end the blocked wait"
+    );
 }

@@ -10,7 +10,7 @@ use tokio::sync::{oneshot, Notify};
 use super::terminal::Terminal;
 use super::types::{RoomTerminalEvent, TerminalScope};
 use crate::error::DaemonError;
-use crate::pty::PtyManager;
+use crate::pty::{PtyManager, PtyOutputSignal};
 
 const BUSY_BIT: u64 = 1;
 const EPOCH_STEP: u64 = 2;
@@ -26,7 +26,9 @@ pub(super) struct TerminalOwner {
     /// stale unlocked `session_sweep.has_jobs()` from clobbering `mark_busy()`.
     work_state: AtomicU64,
     state: Mutex<TerminalState>,
+    pub pty_output_signal: PtyOutputSignal,
     pub output_changed: Notify,
+    pub interactive_wake: Notify,
     pub pump_wake: Notify,
 }
 
@@ -36,6 +38,8 @@ pub(super) struct TerminalState {
     pub waiters: BTreeMap<String, oneshot::Sender<RoomTerminalEvent>>,
     pub next_wait: u64,
     pub active_until: Instant,
+    /// Interactive typing flushes its echo without waiting for `GATHER_FRAME`.
+    pub interactive_echo_until: Option<Instant>,
     pub removed: bool,
     /// A read was answered with this ended terminal's last byte and its end: a later read that
     /// starts at that byte is from a reader that was told the end before.
@@ -48,6 +52,7 @@ pub(super) struct TerminalState {
 impl TerminalOwner {
     pub fn new(terminal: Terminal, pty: PtyManager) -> Self {
         let exited = !terminal.is_running();
+        let pty_output_signal = pty.output_signal();
         Self {
             scope: terminal.record.scope.clone(),
             title: terminal.record.title.clone(),
@@ -59,12 +64,15 @@ impl TerminalOwner {
                 waiters: BTreeMap::new(),
                 next_wait: 0,
                 active_until: Instant::now(),
+                interactive_echo_until: None,
                 removed: false,
                 end_answered: false,
                 shutdown: false,
                 handed_over: false,
             }),
+            pty_output_signal,
             output_changed: Notify::new(),
+            interactive_wake: Notify::new(),
             pump_wake: Notify::new(),
         }
     }

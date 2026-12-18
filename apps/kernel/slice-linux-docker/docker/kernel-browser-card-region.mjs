@@ -323,10 +323,12 @@ async function rebindCardRegion(host, command, scope, key) {
   const ref = `backend:${node.backendNodeId}`;
   forgetCardAnchor(host, key, true);
   rememberCardReferences(host, scope, tab, { dom_nodes: [{ document_index: 0, node_ref: ref }] });
-  return resolveCardRegion(host, { op: command.op, card_id: command.card_id, tab_id: command.tab_id, ref, ...(command.done_text !== undefined ? { done_text: command.done_text } : {}) }, scope, undefined, true);
+  return resolveCardRegion(host, { op: command.op, card_id: command.card_id, tab_id: command.tab_id, ref, ...(command.done_text !== undefined ? { done_text: command.done_text } : {}) }, scope, undefined, true, true);
 }
 
-export async function resolveCardRegion(host, command, scope, signal, recovering = false) {
+// `wholePage`: a card bound again after its Tab navigated shows the Tab's whole page, not the box of the body it is anchored
+// on: that box can be a few pixels (on Google's sign-in page the card framed 20x20 and stayed that small).
+export async function resolveCardRegion(host, command, scope, signal, recovering = false, wholePage = false) {
   pruneCardAnchors(host);
   const key = typeof command.card_id === 'string' ? `${scope}\0${command.card_id}` : null;
   if (command.rebind === true) return rebindCardRegion(host, command, scope, key);
@@ -415,7 +417,7 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
       if (host.cardAnchors.size >= maxAnchors) throw new Error('Browser card limit reached; close an existing browser card and try again');
       // Pin only this card's binding. Snapshot cache eviction must not retire
       // a live element. Failed registration expires without a watcher renewal.
-      anchor = { scope, tab_id: command.tab_id, ref: command.ref, doneText: command.done_text ?? null, binding: {
+      anchor = { scope, tab_id: command.tab_id, ref: command.ref, doneText: command.done_text ?? null, wholePage, binding: {
         generation: remembered.generation, document_id: remembered.document_id, refs: new Set([command.ref]),
         children: new Set(remembered.children.has(command.ref) ? [command.ref] : []),
         frameOwners: new Map(remembered.frameOwners?.has(command.ref) ? [[command.ref, remembered.frameOwners.get(command.ref)]] : []),
@@ -493,6 +495,8 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
     for (const deadline = Date.now() + registrationWaitMs; command.after === undefined && box && box.done !== true && !hasArea(box) && Date.now() < deadline;) box = await readBox(box);
     // Row 666: a visible anchor in a challenge widget shows the whole widget (its challenge frame grows the card when it opens).
     if (anchor && box && box.done !== true && box.rect) anchor.anchorBox = { rect: box.rect, viewport_width: box.viewport_width, viewport_height: box.viewport_height };
+    // A card bound again to a page waits on its anchor's own box (above) but shows the whole page; a restored iframe crop stays one.
+    if (anchor?.wholePage && !anchor.frameOwnerRef && box && box.done !== true && box.rect) box = emptyCrop(box.viewport_width, box.viewport_height);
     if (box && box.done !== true && hasArea(box) && !(command.app_confirmation === true)) {
       const child = remembered.children.has(command.ref) && !frameOwnerRef;
       // A widget can cover its opener after an OAuth popup closes. Follow only the frame hit over that anchor; unrelated frames stay out.

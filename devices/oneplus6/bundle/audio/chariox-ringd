@@ -89,12 +89,15 @@ def set_mic_mux(value):
     return set_amixer_control(MIC_MUX_CONTROL, value)
 
 
+EAR_PA_CALL_VOLUME = 4
+
+
 def earpiece_pct_to_rx0(pct):
-    """Map 0..100% call volume to WCD934x RX0 Digital Volume (0=mute, 38..78 = -46..-6 dB)."""
+    """Map 0..100% call volume to WCD934x RX0 Digital Volume (0=mute, 60..94 = -24..+10 dB; 84=0 dB)."""
     pct = max(0, min(100, int(round(pct))))
     if pct <= 0:
         return 0
-    return int(round(38 + (pct / 100.0) * 40))
+    return int(round(60 + (pct / 100.0) * 34))
 
 
 def speaker_pct_to_digital(pct):
@@ -111,9 +114,41 @@ def apply_hardware_call_volume(route, pct):
         ok_amp = set_amixer_control("Speaker Volume", 3)
         ok_dig = set_amixer_control("Digital Volume", speaker_pct_to_digital(pct))
         return ok_amp and ok_dig
-    ok_pa = set_amixer_control("EAR PA Volume", 0)
+    ok_pa = set_amixer_control("EAR PA Volume", EAR_PA_CALL_VOLUME)
     ok_rx = set_amixer_control("RX0 Digital Volume", earpiece_pct_to_rx0(pct))
     return ok_pa and ok_rx
+
+
+def parse_active_call_route_from_pactl_cards(output):
+    """Return 'speaker', 'earpiece', or None from `pactl list cards` Active Profile lines."""
+    for raw_line in (output or "").splitlines():
+        trimmed = raw_line.strip()
+        if not trimmed.startswith("Active Profile:"):
+            continue
+        profile = trimmed.split(":", 1)[1].strip().lower()
+        if "voice call" not in profile:
+            continue
+        if "speaker" in profile and "earpiece" not in profile:
+            return "speaker"
+        if "earpiece" in profile and "speaker" not in profile:
+            return "earpiece"
+    return None
+
+
+def read_active_call_route():
+    """Read the live Voice Call route directly from PipeWire (`pactl list cards`)."""
+    try:
+        out = subprocess.run(
+            ["pactl", "list", "cards"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return parse_active_call_route_from_pactl_cards(out.stdout)
 
 
 def restore_hifi_hardware_volume():
@@ -552,6 +587,7 @@ class CallVolumeController:
         write_wpctl=write_wpctl_volume,
         apply_hw=apply_hardware_call_volume,
         restore_hifi_hw=restore_hifi_hardware_volume,
+        read_card_route=read_active_call_route,
         show_osd=None,
         clock=time.monotonic,
         log=None,
@@ -561,11 +597,13 @@ class CallVolumeController:
         self._write_wpctl = write_wpctl
         self._apply_hw = apply_hw
         self._restore_hifi_hw = restore_hifi_hw
+        self._read_card_route = read_card_route
         self._show_osd = show_osd or (lambda _label, _pct: None)
         self._clock = clock
         self._log = log or (lambda msg: print(msg, flush=True))
         self.audio_mode = 0
         self.speaker_state = 0
+        self.card_route = None
         self.call_volumes = self._load_state()
         self.pending_sync_at = None
         self._last_wpctl_write_at = -10.0
@@ -599,7 +637,18 @@ class CallVolumeController:
             self._log(f"chariox-ringd: failed to save call volume state: {exc}")
 
     def active_route(self):
+        if self.card_route in ("earpiece", "speaker"):
+            return self.card_route
         return "speaker" if self.speaker_state == 1 else "earpiece"
+
+    def _refresh_card_route(self):
+        if self._read_card_route is None:
+            return None
+        detected = self._read_card_route()
+        if detected in ("earpiece", "speaker"):
+            self.card_route = detected
+            return detected
+        return None
 
     def _apply_call_pct(self, route, pct, unmute=False, show_osd=False):
         pct = max(0, min(100, int(round(pct))))
@@ -616,6 +665,7 @@ class CallVolumeController:
         prev_mode = self.audio_mode
         self.audio_mode = new_mode
         if new_mode == 1 and prev_mode != 1:
+            self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
             self._apply_call_pct(route, pct, unmute=False, show_osd=False)
@@ -623,6 +673,7 @@ class CallVolumeController:
             self.pending_sync_at = self._clock() + 0.35
             self._log(f"chariox-ringd: restored {route} call volume ({pct}%)")
         elif new_mode == 0:
+            self.card_route = None
             self.pending_sync_at = None
             self._expected_call_pct = None
             if prev_mode == 1:
@@ -633,11 +684,27 @@ class CallVolumeController:
         prev_state = self.speaker_state
         self.speaker_state = new_state
         if self.audio_mode == 1 and new_state != prev_state:
+            self.card_route = None
+            self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
             self._apply_call_pct(route, pct, unmute=False, show_osd=False)
             self.pending_sync_at = self._clock() + 0.35
             self._log(f"chariox-ringd: switched call volume to {route} ({pct}%)")
+
+    def on_card_profile_change(self):
+        """Track direct PipeWire card profile switches (e.g. DspCallBridge speaker toggle)."""
+        if self.audio_mode != 1:
+            return None
+        prev_route = self.active_route()
+        detected = self._refresh_card_route()
+        if detected is None or detected == prev_route:
+            return None
+        pct = self.call_volumes[detected]
+        self._apply_call_pct(detected, pct, unmute=False, show_osd=False)
+        self.pending_sync_at = self._clock() + 0.35
+        self._log(f"chariox-ringd: card profile switched call volume to {detected} ({pct}%)")
+        return detected
 
     def maybe_run_pending_sync(self):
         if self.pending_sync_at is None:
@@ -646,6 +713,7 @@ class CallVolumeController:
             return
         self.pending_sync_at = None
         if self.audio_mode == 1:
+            self._refresh_card_route()
             route = self.active_route()
             self._apply_call_pct(route, self.call_volumes[route], unmute=False, show_osd=False)
 
@@ -660,6 +728,7 @@ class CallVolumeController:
     def on_volume_key(self, direction):
         step = 1 if direction > 0 else -1
         if self.audio_mode == 1:
+            self._refresh_card_route()
             route = self.active_route()
             cur = self.call_volumes[route]
             new_pct = max(0, min(100, cur + step * CALL_STEP_PCT))
@@ -683,13 +752,16 @@ class CallVolumeController:
         """Sync Settings -> Sound (wpctl) changes during a call to hardware ALSA gain & storage."""
         if self.audio_mode != 1:
             return None
+        now = self._clock()
+        if self.pending_sync_at is not None and now < self.pending_sync_at:
+            return None
         pct, muted = self._read_wpctl()
         if pct is None:
             return None
         effective = 0 if muted else pct
-        now = self._clock()
         if self._expected_call_pct is not None and effective == self._expected_call_pct and (now - self._last_wpctl_write_at) < 1.0:
             return None
+        self._refresh_card_route()
         route = self.active_route()
         if self.call_volumes[route] == effective and self._expected_call_pct == effective:
             return None
@@ -957,6 +1029,8 @@ def main():
                         time.sleep(0.5)
                 elif pa_reader is not None and fd == pa_reader.fd:
                     lines, eof = pa_reader.read_lines()
+                    if any(("Event 'change' on card" in line or "Event 'new' on sink" in line) for line in lines):
+                        vol_ctrl.on_card_profile_change()
                     if any("Event 'change' on sink" in line for line in lines):
                         vol_ctrl.on_sink_change_event()
                     if eof:

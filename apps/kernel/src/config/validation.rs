@@ -259,6 +259,7 @@ impl CharioxUserConfig {
         self.slices.validate()?;
         self.kernel_access.validate()?;
         self.secret_link.validate()?;
+        self.store.validate()?;
         self.web_bot_auth.validate()?;
         validate_non_empty("credential_vault.service", &self.credential_vault.service)?;
         validate_non_empty("credential_vault.path", &self.credential_vault.path)?;

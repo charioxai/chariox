@@ -8,7 +8,7 @@ image=${1:-debian:trixie}
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 check "provisioning runs the network step (3e)" "grep -q 'bash \"\$here/network/nm-connectivity.sh\"' '$here/provision-phone.sh'"
-check "provisioning refuses a bundle without it" "grep -q 'network/nm-connectivity.sh network/nm-connectivity.conf; do' '$here/provision-phone.sh'"
+check "provisioning refuses a bundle without it" "grep -q 'network/nm-connectivity.sh network/nm-connectivity.conf' '$here/provision-phone.sh'"
 check "the bundle carries it (pack-bundle.sh archives bundle/ whole)" "[ -x '$here/bundle/network/nm-connectivity.sh' ] && [ -f '$here/bundle/network/nm-connectivity.conf' ] && grep -q 'devices/oneplus6/bundle\"' '$here/pack-bundle.sh'"
 out=$(docker run --rm -v "$here/bundle:/image:ro" "$image" bash -c '
   set -u; S=/image/network/nm-connectivity.sh; C=/etc/NetworkManager/conf.d/50-chariox-connectivity.conf

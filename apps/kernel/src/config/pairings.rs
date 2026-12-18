@@ -129,6 +129,34 @@ impl DaemonConfig {
         )
     }
 
+    /// Restores a previously forgotten machine registration (undo-forget) and clears its lease revocation.
+    pub fn restore_remote_machine(
+        entry: PersistedMachineRegistration,
+        on_restored: impl FnOnce(&PersistedMachineRegistration),
+    ) -> Result<PersistedMachineRegistration, DaemonError> {
+        validate_non_empty("machine_id", &entry.machine_id)?;
+        let restored = entry.clone();
+        update_persisted_daemon_config_then(
+            "restore forgotten machine",
+            |persisted| {
+                if let Some(existing) = persisted
+                    .machines
+                    .iter_mut()
+                    .find(|item| item.machine_id == entry.machine_id)
+                {
+                    *existing = entry.clone();
+                } else {
+                    persisted.machines.push(entry.clone());
+                }
+                persisted
+                    .revoked_worker_machines
+                    .retain(|revoked| revoked != &entry.machine_id);
+                Ok(entry)
+            },
+            |_| on_restored(&restored),
+        )
+    }
+
     /// The owner removed this machine and has not approved it again: its worker leases are revoked.
     pub fn worker_machine_revoked(machine_id: &str) -> bool {
         load_persisted_daemon_config()

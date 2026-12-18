@@ -30,7 +30,8 @@ function validateAttrs(record: Mirror2Record): void {
     if (!/^[a-zA-Z_:][-a-zA-Z0-9_:.]*$/.test(name) || name.length > 256 || typeof value !== 'string' || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) fail('attribute')
     if (lower === 'style') { validateMirror2Css(value); continue }
     if (lower === 'href') { if (!(value === '#' && !record.ns && ['a', 'area'].includes(record.tag ?? '') || record.ns === 'svg' && /^#[\w-]*$/.test(value))) fail('link'); continue }
-    if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) fail('attribute')
+    // `class` is a CSS selector token list (never fetched by the browser) and commonly holds Tailwind arbitrary `url(...)` classes.
+    if (DENY_ATTR.has(lower) || lower !== 'class' && /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) fail('attribute')
   }
   if (!record.ns && record.tag === 'input' && record.attrs?.type !== undefined && !INPUT_TYPES.has(record.attrs.type.toLowerCase())) fail('form type')
   if (record.attrs?.contenteditable !== undefined && !['true', 'false', 'plaintext-only'].includes(record.attrs.contenteditable)) fail('editable state')

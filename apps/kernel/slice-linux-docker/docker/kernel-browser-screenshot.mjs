@@ -29,9 +29,11 @@ export async function capturePageScreenshot(host,tab,clip=null,protectedCapture=
     const capture = async () => {
         const at = timestamp();
         const sample = async () => {
+          if (owner) owner.assertCurrent();
           const compositor=host.compositors.get(tab.tab_id)?.source;
           if(clip)compositor?.pause();
           try{return await host.browser.inputCapture.run(connection,sessionId,async()=>{
+            if (owner) owner.assertCurrent();
             const shoot=()=>connection.send("Page.captureScreenshot", { format, ...(format === "jpeg" ? {quality:95} : {}), captureBeyondViewport: false, optimizeForSpeed, ...(clip ? { clip } : {}) }, sessionId);
             const first=await shoot();
             // A page that navigated to another renderer after the layout was applied can keep the old viewport: apply it again.
@@ -39,6 +41,10 @@ export async function capturePageScreenshot(host,tab,clip=null,protectedCapture=
             await browser.reapplyLayout(tab.target_id);
             return shoot();
           },{resumeFocus:false})}
+          catch(error){
+            if (owner) owner.assertCurrent();
+            throw error;
+          }
           finally{if(clip)compositor?.resume()}
         };
         const policy=host.protection;

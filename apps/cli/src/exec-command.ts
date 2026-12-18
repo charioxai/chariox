@@ -90,6 +90,14 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       return response.RunCommand.result
     } catch (error) {
       if (error instanceof KernelProtocolMinimumError) throw new CommandFailure("kernel_incompatible", error.message)
+      const failure = failureOf(error)
+      if (failure.code === "kernel_request_timeout") {
+        const phase = operation.operation
+        const message = failure.message.includes(phase)
+          ? failure.message
+          : `timed out during ${phase}: ${failure.message}`
+        throw new CommandFailure(failure.code, message, { ...failure.details, phase })
+      }
       throw error
     }
   }
@@ -305,9 +313,17 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
     if (outcome.kind === "memory_limit") throw new CommandFailure("memory_limit", `command stopped at its memory limit (${outcome.limit_bytes} bytes)`)
     if (outcome.kind === "timed_out") {
       const elapsed = `command didn't finish in ${outcome.timeout_ms / 1000} s`
-      if (outcome.exit.kind === "not_started") throw new CommandFailure("exec_timed_out", `${elapsed} and did not start before the deadline${held ? `: it was last seen waiting for ${waitWords(held)}` : ""}`, { outcome })
+      const phase = outcome.phase ?? (outcome.exit.kind === "not_started" ? (held ? "admission_wait" : "spawning") : "running")
+      const during = outcome.phase ? ` during ${outcome.phase}` : ""
+      if (outcome.exit.kind === "not_started") {
+        throw new CommandFailure(
+          "exec_timed_out",
+          `${elapsed}${during} and did not start before the deadline${held ? `: it was last seen waiting for ${waitWords(held)}` : ""}`,
+          { outcome, phase },
+        )
+      }
       const status = outcome.exit.kind === "exited" ? `exit code ${outcome.exit.code}` : `signal ${outcome.exit.signal}`
-      throw new CommandFailure("exec_timed_out", `${elapsed} and was stopped (${status})`, { outcome })
+      throw new CommandFailure("exec_timed_out", `${elapsed} and was stopped (${status})${during}`, { outcome, phase })
     }
     return outcome.kind === "exited" ? outcome.code : 128 + outcome.signal
   } catch (error) {

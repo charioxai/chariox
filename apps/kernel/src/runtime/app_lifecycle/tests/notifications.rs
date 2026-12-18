@@ -903,14 +903,20 @@ fn on_demand_full_live_limit_without_an_evictable_victim_fails_promptly() {
         .lifecycle()
         .idle_stop_blocking("alice", catalog, || true)
         .unwrap();
-    // Saturate the actual admission semaphore: no idle worker can be evicted.
-    let live = control
-        .lifecycle()
-        .0
-        .live
-        .clone()
-        .try_acquire_many_owned(LIVE_LIMIT as u32)
-        .unwrap();
+    // Under real memory pressure with a non-evictable retained entry holding
+    // the only slot, on-demand start fails promptly without hanging.
+    let _pressure = crate::runtime::app_memory_pressure::TestMemoryPressureGuard::set(true);
+    {
+        let mut entries = control.lifecycle().0.entries.lock().unwrap();
+        entries.insert(
+            ("alice".into(), "in-front".into()),
+            Arc::new(Entry {
+                attempt: "in-front".into(),
+                control: Arc::new(Control::new()),
+                thread: Mutex::new(None),
+            }),
+        );
+    }
     let before = Instant::now();
     runtime.block_on(async {
         assert!(tokio::time::timeout(
@@ -929,7 +935,14 @@ fn on_demand_full_live_limit_without_an_evictable_victim_fails_promptly() {
     assert!(before.elapsed() < Duration::from_secs(2));
     assert!(control.is_app_dormant("alice", "installed"));
     assert_eq!(observations.lock().unwrap().len(), 1);
-    drop(live);
+    control
+        .lifecycle()
+        .0
+        .entries
+        .lock()
+        .unwrap()
+        .remove(&("alice".into(), "in-front".into()));
+    drop(_pressure);
     control.lifecycle().shutdown_blocking().unwrap();
     assert!(all_reaped(&observations));
 }
@@ -1285,5 +1298,127 @@ fn fenced_writer_after_unknown_commit_wakes_held_open_with_storage_error() {
     );
 
     let _ = control.lifecycle().shutdown_blocking();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_1286_unlimited_apps_without_pressure_and_strict_order_under_memory_pressure() {
+    use crate::runtime::app_memory_pressure::TestMemoryPressureGuard;
+    use crate::runtime::app_views::AppViewBinding;
+
+    let _no_pressure = TestMemoryPressureGuard::set(false);
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let apps = ["app-1", "app-2", "app-3", "app-4", "app-5", "app-6"];
+    for id in apps {
+        crate::durable_state::app_state::fixture_installation(&store, "alice", id);
+    }
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::Lifecycle);
+    for id in apps {
+        control.seed_dormant("alice", id);
+    }
+
+    let open_user_view = |id: &str| {
+        control
+            .user_views()
+            .open(
+                "alice",
+                AppViewBinding {
+                    owner: "alice".into(),
+                    installation: id.into(),
+                    generation: 1,
+                    panel: Default::default(),
+                    logical_tab: None,
+                },
+                id,
+            )
+            .unwrap()
+    };
+
+    // 1) No fixed 4-App cap: rapidly opening all 6 Apps keeps ALL 6 running simultaneously.
+    // Open visible windows on app-1 (oldest), app-2 (Room Tab view — proves kernel-wide
+    // visibility across attached clients!), and app-3 (in front). Leave app-4, app-5, app-6
+    // hidden with MORE RECENT use than app-1..app-3!
+    let _v1 = open_user_view("app-1");
+    control.views().register(
+        "room-1",
+        "tab-app-2",
+        AppViewBinding {
+            owner: "alice".into(),
+            installation: "app-2".into(),
+            generation: 1,
+            panel: Default::default(),
+            logical_tab: None,
+        },
+    );
+    let _v3 = open_user_view("app-3");
+    runtime.block_on(async {
+        for id in apps {
+            let lease =
+                crate::runtime::app_on_demand::app_lease_on_demand(&control, &store, "alice", id)
+                    .await
+                    .unwrap_or_else(|e| panic!("{id} must start without any fixed App cap: {e}"));
+            lease.touch();
+        }
+    });
+    for id in apps {
+        assert!(
+            control.active_app_lease("alice", id).is_some(),
+            "all 6 Apps must run simultaneously when not under memory pressure ({id})"
+        );
+    }
+
+    // 2) Under real memory pressure, pause order is strictly:
+    //    Tier 1: hidden Apps (no visible window on ANY client), LRU first — EVEN THOUGH
+    //            app-4/app-5/app-6 were used MORE recently than visible app-1/app-2/app-3!
+    //    Tier 2: only after NO hidden Apps remain, older visible Apps (app-1, then app-2);
+    //    Tier 3: the App in front (app-3) is NEVER paused.
+    let _pressure = TestMemoryPressureGuard::set(true);
+    for expected in ["app-4", "app-5", "app-6", "app-1", "app-2"] {
+        let evicted = runtime.block_on(crate::runtime::app_on_demand::evict_idle_app(
+            &control, &store, "", "",
+        ));
+        assert!(evicted, "memory pressure must pause {expected}");
+        wait(|| control.is_app_dormant("alice", expected));
+        assert!(
+            control.active_app_lease("alice", "app-3").is_some(),
+            "the App in front (app-3) must NEVER be paused while pausing {expected}"
+        );
+    }
+    // Only the App in front (app-3) remains live: further memory pressure NEVER pauses it!
+    let evicted_front = runtime.block_on(crate::runtime::app_on_demand::evict_idle_app(
+        &control, &store, "", "",
+    ));
+    assert!(
+        !evicted_front,
+        "the App in front (app-3) must NEVER be paused"
+    );
+    assert!(control.active_app_lease("alice", "app-3").is_some());
+
+    // 3) Once memory pressure clears, reopening paused app-1 resumes automatically with no prompt.
+    drop(_pressure);
+    runtime.block_on(async {
+        let lease =
+            crate::runtime::app_on_demand::app_lease_on_demand(&control, &store, "alice", "app-1")
+                .await
+                .expect("paused app-1 must automatically resume when reopened");
+        lease.touch();
+    });
+    assert!(control.active_app_lease("alice", "app-1").is_some());
+    assert!(control.active_app_lease("alice", "app-3").is_some());
+
+    control.lifecycle().shutdown_blocking().unwrap();
     assert!(all_reaped(&observations));
 }

@@ -174,6 +174,7 @@ fn systemd_restart_supervisor() -> Option<String> {
 
 /// What `systemctl` needs to reach its manager: a user unit's manager is found through the user
 /// bus (`XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset, and `DBUS_SESSION_BUS_ADDRESS`).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn systemctl_environment(
     user: bool,
     uid: u32,
@@ -198,6 +199,7 @@ fn systemd_restart_supervisor() -> Option<String> {
 }
 
 /// The service unit in this process's cgroup path, and whether it is a user unit.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn systemd_unit_of(cgroup: &str) -> Option<(String, bool)> {
     let path = cgroup
         .lines()
@@ -212,6 +214,7 @@ pub(crate) fn systemd_unit_of(cgroup: &str) -> Option<(String, bool)> {
 }
 
 /// The systemd policies that start a unit again after its main process exits with a failure.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn restarts_after_failed_exit(policy: &str) -> bool {
     matches!(policy, "on-failure" | "always")
 }

@@ -281,22 +281,24 @@ window.__viewReady = view.ready.then(() => 'mounted');
     returnByValue: true,
   }, pageSession);
   assert.equal(readyRes.result.value, 'mounted');
-  await new Promise((r) => setTimeout(r, 400));
-
   // Locate the Mail App execution context (inside the sandboxed srcdoc iframe) and exercise UI flows.
   let appCtx = null;
-  for (const ctx of [...appExecutionContexts].reverse()) {
-    try {
-      const probe = await browserCdp.send('Runtime.evaluate', {
-        contextId: ctx.contextId,
-        expression: 'Boolean(document.getElementById("mail-root") && document.querySelector(".msg-row"))',
-        returnByValue: true,
-      }, ctx.sessionId);
-      if (probe.result.value === true) {
-        appCtx = ctx;
-        break;
-      }
-    } catch {}
+  const ctxDeadline = Date.now() + 5000;
+  while (!appCtx && Date.now() < ctxDeadline) {
+    for (const ctx of [...appExecutionContexts].reverse()) {
+      try {
+        const probe = await browserCdp.send('Runtime.evaluate', {
+          contextId: ctx.contextId,
+          expression: 'Boolean(document.getElementById("mail-root") && document.querySelector(".msg-row"))',
+          returnByValue: true,
+        }, ctx.sessionId);
+        if (probe.result.value === true) {
+          appCtx = ctx;
+          break;
+        }
+      } catch {}
+    }
+    if (!appCtx) await new Promise((r) => setTimeout(r, 150));
   }
   assert.ok(appCtx, 'expected to locate rendered Mail App iframe execution context');
 
@@ -332,6 +334,11 @@ window.__viewReady = view.ready.then(() => 'mounted');
         HTMLElement.prototype.focus = focus;
       }
       const plainBodyWidth = getComputedStyle(document.getElementById('cmp-plain-body')).width;
+      click('#cmp-identity');
+      const from = document.querySelector('#cmp-identities [role="menuitemradio"][aria-checked="true"]');
+      const sender = from?.textContent;
+      from?.click();
+      const senderSelected = sender && document.querySelector('#cmp-identity').textContent === sender;
       click('#btn-compose-close');
       await wait(80);
 
@@ -356,10 +363,15 @@ window.__viewReady = view.ready.then(() => 'mounted');
       click('#btn-triage-drawer');
       await wait(150);
 
-      const folderMenuWidth = getComputedStyle(document.getElementById('folder-menu')).width;
+      const folderMenuMinWidth = getComputedStyle(document.getElementById('folder-menu')).minWidth;
+      click("#btn-folder-menu");
+      await wait(80);
+      const folderMenuWidth = document.getElementById("folder-menu").getBoundingClientRect().width;
+      click("#btn-folder-menu");
       const outboxSubDisplay = getComputedStyle(document.querySelector('.outbox-sub')).display;
       return {
         focusAttempts,
+        senderSelected,
         readerSubject,
         hasIframe: Boolean(iframe),
         iframeHasDataStylesheet: iframeSrcdoc.includes('data:text/css;base64,'),
@@ -367,6 +379,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
         iframeHasInlineStyleAttr: /\\sstyle\\s*=/i.test(iframeSrcdoc),
         activeSettingsDisplay,
         setupDisplay,
+        folderMenuMinWidth,
         folderMenuWidth,
         outboxSubDisplay,
         plainBodyWidth,
@@ -376,13 +389,15 @@ window.__viewReady = view.ready.then(() => 'mounted');
 
   const ui = checkResult.result.value;
   assert.equal(ui.readerSubject, 'Welcome to Chariox Mail');
+  assert.equal(ui.senderSelected, true, 'From picker selects the sending identity');
   assert.equal(ui.hasIframe, true, 'HTML email reader iframe must mount');
   assert.equal(ui.iframeHasDataStylesheet, true, 'HTML email iframe must load CSS via data: stylesheet');
   assert.equal(ui.iframeHasInlineStyleTag, false, 'HTML email iframe must not contain <style>');
   assert.equal(ui.iframeHasInlineStyleAttr, false, 'HTML email iframe must not contain style=');
   assert.equal(ui.activeSettingsDisplay, 'flex');
   assert.equal(ui.setupDisplay, 'flex');
-  assert.equal(ui.folderMenuWidth, '190px');
+  assert.equal(ui.folderMenuMinWidth, '224px');
+  assert.ok(ui.folderMenuWidth >= 224 && ui.folderMenuWidth <= 280, 'List options use the shared menu width');
   assert.equal(ui.outboxSubDisplay, 'block');
   assert.notEqual(ui.plainBodyWidth, '0px');
 

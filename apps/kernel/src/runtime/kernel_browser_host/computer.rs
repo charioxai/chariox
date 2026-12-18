@@ -125,6 +125,10 @@ impl KernelBrowserHost {
             }
             backend.start()?;
         }
+        self.inner
+            .lock()
+            .map_err(|_| "MP-11: desktop host lock unavailable")?
+            .touch_activity(user, std::time::Instant::now());
         if let Some(a) = admission.filter(|a| a.agent.is_some()) {
             let mut state = self
                 .inner

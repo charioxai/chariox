@@ -11,6 +11,8 @@ struct Started {
     id: Uuid,
     revision: String,
     active_at: Instant,
+    hasher: Option<Sha256>,
+    hashed_len: u64,
 }
 
 static STARTED: LazyLock<Mutex<HashMap<PathBuf, Started>>> = LazyLock::new(Default::default);
@@ -59,20 +61,26 @@ pub(super) fn begin(path: &Path, id: Uuid, metadata: &std::fs::Metadata) -> bool
     if !is_current(path, metadata) {
         return false;
     }
-    insert(&mut started, path, id, metadata);
+    let hasher = (metadata.len() == 0).then(Sha256::new);
+    insert(&mut started, path, id, metadata, hasher, 0);
     true
 }
 
 pub(super) fn claim(path: &Path, id: Uuid, metadata: &std::fs::Metadata) -> bool {
     let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
     let revision = crate::agent_file_copy::revision(metadata);
+    let key = identity_path(path);
     let known = started
-        .get(&identity_path(path))
+        .get(&key)
         .is_some_and(|a| a.id == id && a.revision == revision);
     if !is_current(path, metadata) || (!known && id != resumable_id(metadata)) {
         return false;
     }
-    insert(&mut started, path, id, metadata);
+    if let Some(existing) = started.get_mut(&key).filter(|_| known) {
+        existing.active_at = Instant::now();
+        return true;
+    }
+    insert(&mut started, path, id, metadata, None, 0);
     true
 }
 
@@ -84,17 +92,55 @@ fn is_current(path: &Path, metadata: &std::fs::Metadata) -> bool {
 
 /// Called only after the opened staging file passed the attempt and file checks.
 /// A late writer must not replace the record of a newer offset-zero opener.
-pub(super) fn progress(path: &Path, id: Uuid, metadata: &std::fs::Metadata) -> bool {
+pub(super) fn progress(
+    path: &Path,
+    id: Uuid,
+    metadata: &std::fs::Metadata,
+    offset: u64,
+    data: &[u8],
+) -> bool {
     let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
-    if !is_current(path, metadata)
-        || started
-            .get(&identity_path(path))
-            .is_some_and(|a| a.id != id)
-    {
+    let key = identity_path(path);
+    if !is_current(path, metadata) || started.get(&key).is_some_and(|a| a.id != id) {
         return false;
     }
-    insert(&mut started, path, id, metadata);
+    let (hasher, hashed_len) = match started.get_mut(&key) {
+        Some(existing)
+            if existing.hashed_len == offset
+                && existing
+                    .hashed_len
+                    .checked_add(data.len() as u64)
+                    .is_some_and(|end| end == metadata.len()) =>
+        {
+            if let Some(mut hasher) = existing.hasher.take() {
+                hasher.update(data);
+                (Some(hasher), metadata.len())
+            } else {
+                (None, 0)
+            }
+        }
+        _ => (None, 0),
+    };
+    insert(&mut started, path, id, metadata, hasher, hashed_len);
     true
+}
+
+/// Returns the incrementally hashed whole-file digest when every byte of the current staging
+/// inode was observed in order by this attempt; otherwise `None` so publication hashes from disk.
+pub(super) fn digest(path: &Path, id: Uuid, metadata: &std::fs::Metadata) -> Option<String> {
+    let started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_current(path, metadata) {
+        return None;
+    }
+    let revision = crate::agent_file_copy::revision(metadata);
+    let attempt = started.get(&identity_path(path))?;
+    if attempt.id != id || attempt.revision != revision || attempt.hashed_len != metadata.len() {
+        return None;
+    }
+    attempt
+        .hasher
+        .as_ref()
+        .map(|hasher| format!("{:x}", hasher.clone().finalize()))
 }
 
 fn insert(
@@ -102,6 +148,8 @@ fn insert(
     path: &Path,
     id: Uuid,
     metadata: &std::fs::Metadata,
+    hasher: Option<Sha256>,
+    hashed_len: u64,
 ) {
     if !started.contains_key(&identity_path(path)) && started.len() >= CAP {
         if let Some(oldest) = started
@@ -118,6 +166,8 @@ fn insert(
             id,
             revision: crate::agent_file_copy::revision(metadata),
             active_at: Instant::now(),
+            hasher,
+            hashed_len,
         },
     );
 }

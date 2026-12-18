@@ -1,15 +1,16 @@
 //! Keep capture and playback moving while the Phone Room agent listens or speaks.
 use super::agent_loop::{
     CallAgentSession, CallFuture, CallLoopEvent, DuplexCallRunSummary, DuplexConversation,
-    FrameAction, OutboundFrameResult,
+    FrameAction, LoopStage, OutboundFrameResult,
 };
 use super::alsa_bridge::CallAudioCapture;
-use crate::dictation::streaming::VAD_FRAME_BYTES;
+use super::playback_pacer::PlaybackPacer;
+use crate::dictation::streaming::{pcm16_rms_dbfs, DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES};
 use crate::error::DaemonError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -69,9 +70,10 @@ pub(super) async fn run_call_voice_duplex_owned(
 
     let mut in_flight_tts: Option<JoinHandle<Result<Vec<u8>, DaemonError>>> = None;
     // A second utterance interrupts audio, not the preceding message. Poll
-    // transcription in capture order, one Whisper inference at a time.
+    // transcription in capture order, one recognition at a time.
     let mut turns: VecDeque<CallFuture<'static, String>> = VecDeque::new();
     let mut capture_eof = false;
+    let mut pacer = PlaybackPacer::new();
 
     let run_result: Result<(), DaemonError> = async {
         if let Some(greeting) = initial_greeting.as_deref() {
@@ -81,7 +83,7 @@ pub(super) async fn run_call_voice_duplex_owned(
         }
 
         let mut playback_tick = tokio::time::interval(OUTBOUND_TICK_INTERVAL);
-        playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -90,7 +92,7 @@ pub(super) async fn run_call_voice_duplex_owned(
             }
 
             if !session.is_agent_speaking() && in_flight_tts.is_none() {
-                if let Some(speech) = conversation.next_speech() {
+                if let Some(speech) = conversation.next_speech(session.caller_speaking()) {
                     if let Some(first) = session.prepare_greeting_sentences(&speech) {
                         in_flight_tts = Some(session.spawn_synthesize_sentence(first));
                     }
@@ -120,9 +122,13 @@ pub(super) async fn run_call_voice_duplex_owned(
                     };
                     summary.frames_processed += 1;
                     let elapsed_secs = (summary.frames_processed as u64 * 20) / 1000;
-                    let event = match session.ingest_frame(&frame?, elapsed_secs)? {
+                    let frame = frame?;
+                    let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                    conversation.on_stage(LoopStage::CallerFrame { voiced });
+                    let event = match session.ingest_frame(&frame, elapsed_secs)? {
                         FrameAction::Event(event) => event,
                         FrameAction::Transcribe => {
+                            conversation.on_stage(LoopStage::Endpoint);
                             turns.push_back(session.take_transcription());
                             CallLoopEvent::Listening
                         }
@@ -133,13 +139,19 @@ pub(super) async fn run_call_voice_duplex_owned(
                             break;
                         }
                         CallLoopEvent::BargeInInterrupted => {
+                            pacer.reset_burst();
                             if let Some(tts) = in_flight_tts.take() {
                                 tts.abort();
                             }
                         }
                         _ => {}
                     }
-                    // Silence while Whisper is working is still the caller's turn.
+                    // A preview of the next turn must never replace a previous turn
+                    // whose final transcript has yet to reach the conversation.
+                    if turns.is_empty() && event == CallLoopEvent::Listening {
+                        session.advance_caller_caption().await;
+                    }
+                    // Silence while recognition is working is still the caller's turn.
                     let event = if !turns.is_empty() && event == CallLoopEvent::Silent {
                         CallLoopEvent::Listening
                     } else {
@@ -148,13 +160,34 @@ pub(super) async fn run_call_voice_duplex_owned(
                     conversation.on_event(&event, session.is_agent_speaking());
                 }
                 _ = playback_tick.tick() => {
-                    if !has_outbound { continue; }
-                    if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                        session.step_outbound_frame()?
-                    {
-                        summary.outbound_bytes_written += bytes_written;
+                    if !has_outbound {
+                        session.update_speaking(has_tts);
+                        if !session.is_agent_speaking() {
+                            pacer.reset_burst();
+                        }
+                        continue;
+                    }
+                    let due = pacer.frames_due(Instant::now());
+                    for _ in 0..due {
+                        if !session.has_outbound_pcm() {
+                            break;
+                        }
+                        if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+                            session.step_outbound_frame()?
+                        {
+                            summary.outbound_bytes_written += bytes_written;
+                            pacer.record_frame_written();
+                            conversation.on_stage(LoopStage::AudioOut);
+                        }
                     }
                     session.update_speaking(has_tts);
+                    if !session.is_agent_speaking() {
+                        pacer.reset_burst();
+                        // Between two sentences of one reply the line is briefly idle; the reply ends with the last.
+                        if !has_tts {
+                            conversation.on_stage(LoopStage::ReplyFinished);
+                        }
+                    }
                 }
 
                 tts_res = async {
@@ -168,12 +201,15 @@ pub(super) async fn run_call_voice_duplex_owned(
                             true,
                         )
                     })??;
+                    conversation.on_stage(LoopStage::SynthFirstAudio);
                     session.enqueue_outbound_pcm(pcm);
                 }
 
                 text = async { turns.front_mut().expect("pending transcription").await }, if has_turn => {
                     turns.pop_front();
-                    let event = session.deliver_transcript(text?).await?;
+                    let text = text?;
+                    conversation.on_stage(LoopStage::Recognized);
+                    let event = session.deliver_transcript(text).await?;
                     if matches!(event, CallLoopEvent::TurnCompleted { .. }) {
                         summary.turns_completed += 1;
                     }
@@ -202,6 +238,14 @@ pub(super) async fn run_call_voice_duplex_owned(
     })
     .await;
 
+    pacer.log_call_summary(
+        session.call_id(),
+        "cascade",
+        session.sink_underrun_count(),
+        0,
+        session.sink_spawn_count(),
+        u32::try_from(session.barge_in_count()).unwrap_or(u32::MAX),
+    );
     summary.barge_in_count = session.barge_in_count();
     run_result?;
     Ok(summary)

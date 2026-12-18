@@ -4,13 +4,25 @@ import { test } from "node:test"
 import { runInteractionCommand } from "./interaction-command.js"
 import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
-const card = { session_id: "room-1", interaction_id: "work-blocked-1", reply_choice_id: "reply", reply_choice_description: "Send your reply; the agent continues.", title: "Allow browser access", message: "m", choices: [{ id: "cancel", label: "Dismiss", description: "Hide the card. The agent keeps waiting." }, { id: "allow_browser", label: "Allow browser" }] }
+const card = { session_id: "room-1", interaction_id: "work-blocked-1", reply_choice_id: "reply", reply_choice_description: "Send your reply; the agent continues.", title: "Allow browser access", message: "m", choices: [{ id: "dismiss", label: "Dismiss", description: "Close this card everywhere. The agent keeps waiting until you message or resume it." }, { id: "allow_browser", label: "Allow browser" }] }
 const detached = { interaction_id: "app_host_1", title: "Open a link from an App", message: "m", choices: [{ id: "decline", label: "Decline" }] }
 const listed = { response: { OwnerInteractionsListed: { interactions: [card, detached] } } }
 
 async function run(argv: string[]) {
-  const kernel = await startFakeKernel((socket, frame) =>
-    replyWith(socket, frame, "ListOwnerInteractions" in frame.request ? listed : { response: { InteractionResponded: { interaction_id: "work-blocked-1" } } }))
+  const kernel = await startFakeKernel((socket, frame) => {
+    if ("ListOwnerInteractions" in frame.request) return replyWith(socket, frame, listed)
+    const respond = (frame.request as { RespondToInteraction?: { interaction_id: string; choice_id: string } }).RespondToInteraction
+    const outcome = respond?.choice_id === "dismiss" ? "dismissed" : "answered"
+    return replyWith(socket, frame, {
+      response: {
+        InteractionResponded: {
+          interaction_id: respond?.interaction_id ?? "work-blocked-1",
+          choice_id: respond?.choice_id ?? "allow_browser",
+          outcome,
+        },
+      },
+    })
+  })
   const previous = { out: console.log, exit: process.exitCode }
   let out = ""
   let err = ""
@@ -62,8 +74,14 @@ test("interaction answer names a card that is not open and sends no answer", asy
   assert.ok(result.exit)
 })
 
-test("interaction answer describes Dismiss before sending the existing choice id", async () => {
-  const result = await run(["interaction", "answer", "work-blocked-1", "cancel"])
-  assert.match(result.err, /Dismiss\. Hide the card\. The agent keeps waiting\./)
-  assert.deepEqual(result.requests[1], { RespondToInteraction: { session_id: "room-1", interaction_id: "work-blocked-1", choice_id: "cancel" } })
+test("interaction answer reports dismissed and agent_waiting when Dismiss only hides a waiting card", async () => {
+  const result = await run(["interaction", "answer", "work-blocked-1", "dismiss"])
+  assert.match(result.err, /Dismiss\. Close this card everywhere\. The agent keeps waiting/)
+  assert.deepEqual(result.requests[1], { RespondToInteraction: { session_id: "room-1", interaction_id: "work-blocked-1", choice_id: "dismiss" } })
+  assert.deepEqual(JSON.parse(result.out), {
+    interaction_id: "work-blocked-1",
+    choice_id: "dismiss",
+    status: "dismissed",
+    agent_waiting: true,
+  })
 })

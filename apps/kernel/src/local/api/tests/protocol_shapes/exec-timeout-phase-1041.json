@@ -1,0 +1,44 @@
+{
+  "local": 1041,
+  "responses": [
+    {
+      "RunCommand": {
+        "result": {
+          "output": {
+            "chunks": [],
+            "next_cursor": 0,
+            "outcome": {
+              "exit": {
+                "kind": "signaled",
+                "signal": 9
+              },
+              "kind": "timed_out",
+              "phase": "running",
+              "timeout_ms": 1000
+            }
+          },
+          "result": "exec_output"
+        }
+      }
+    },
+    {
+      "RunCommand": {
+        "result": {
+          "output": {
+            "chunks": [],
+            "next_cursor": 0,
+            "outcome": {
+              "exit": {
+                "kind": "not_started"
+              },
+              "kind": "timed_out",
+              "phase": "admission_wait",
+              "timeout_ms": 1000
+            }
+          },
+          "result": "exec_output"
+        }
+      }
+    }
+  ]
+}

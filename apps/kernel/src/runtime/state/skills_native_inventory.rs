@@ -195,6 +195,32 @@ pub(super) fn native_details(
     })
 }
 
+/// Batch projection of one harness-native entry: matches `native_details` on success and isolates
+/// single-skill read/frontmatter errors in `unavailable_reason` instead of failing the Project page.
+pub(super) fn native_details_for_batch(
+    inventory: &NativeSkillInventory,
+    entry: &crate::skill::v2::NativeSkillEntry,
+    source_machine: String,
+) -> crate::skill::v2::NativeSkillDetails {
+    use crate::skill::v2::{NativeSkillDetails, NativeSkillProvenance};
+    match native_details(inventory, &entry.selection, source_machine.clone()) {
+        Ok(details) => details,
+        Err(error) => NativeSkillDetails {
+            entry: entry.clone(),
+            provenance: NativeSkillProvenance {
+                source_machine: Some(source_machine),
+                locator: inventory.locator_for(&entry.selection),
+                provider_version: Some(inventory.provider_version().to_string()),
+            },
+            body: None,
+            files: Vec::new(),
+            declared_version: None,
+            compatibility_notes: Vec::new(),
+            unavailable_reason: Some(error.to_string()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -260,6 +260,32 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
     assert.equal(rebound.canSendAutonomously, false);
   });
 
+  it('row 1327: standing send_message grant keyed on vaultAccountLabel matches UI-registered accounts', () => {
+    const account = {
+      id: 'acc-alice-example-com',
+      email: 'alice@example.com',
+      vaultAccountLabel: 'alice',
+      vaultBindingId: 'vb-alice',
+    };
+    const granted = evaluateAccountSendPermission({
+      account,
+      grants: [{ id: 'st-alice', class: 'send_message', account: 'alice', vaultBindingId: 'vb-alice' }],
+    });
+    assert.equal(granted.mode, 'standing_granted');
+    assert.equal(granted.canSendAutonomously, true);
+    assert.equal(granted.requiresConfirmationCard, false);
+    assert.match(granted.commands.grant, /--account alice$/);
+    assert.match(granted.commands.revoke, /--account alice$/);
+
+    const status = mail_send_permission_status({
+      accounts: [account],
+      accountId: 'alice',
+      standingGrants: [{ id: 'st-alice', class: 'send_message', account: 'alice', vaultBindingId: 'vb-alice' }],
+    });
+    assert.equal(status.accounts.length, 1);
+    assert.equal(status.canSendAutonomously, true);
+  });
+
   it('triage drawer sends strict schema-compliant payloads on Toggle, Delete, Refresh, and honors undone=false', async () => {
     const calls = [];
     const toasts = [];

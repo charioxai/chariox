@@ -332,6 +332,11 @@ fn apply(
             let revision = ManagedStateStore::apply_in(&mut transaction, scope, &changes)?;
             let receipts = events::accept(&mut transaction, catalog, owner, &occurrences)?;
             ManagedStateStore::apply_wakes_in(&mut transaction, scope, &wakes, wakes_count_as_use)?;
+            #[cfg(test)]
+            tests::run_post_wake_commit_hook();
+            // Re-verify any explicit commit window against a fresh kernel clock immediately
+            // before SQLite commits so outbox/wake work cannot push commit past an expiry.
+            ManagedStateStore::verify_commit_window(&changes)?;
             AppStateOutcome::Transaction { revision, receipts }
         }
         AppStateOperation::Schedule {

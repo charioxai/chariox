@@ -447,6 +447,7 @@ mod tests {
             injection: UserCredentialInjectionConfig::Env,
             metadata: Some(UserCredentialMetadataConfig {
                 use_binding: Some(VaultUseBinding {
+                    extra_targets: Vec::new(),
                     value_kind: VaultValueKind::Secret,
                     target: VaultUseTarget::CommandEnvironment {
                         origin: "https://accounts.google.com".into(),

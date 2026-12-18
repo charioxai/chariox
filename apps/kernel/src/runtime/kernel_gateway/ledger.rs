@@ -325,6 +325,19 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
                 | Op::ExecClose { .. }
         );
     }
+    if let crate::local::LocalDaemonRequest::SkillsV2(request) = request {
+        use crate::skill::v2::SkillsV2Request;
+        return matches!(
+            request,
+            SkillsV2Request::Catalog { .. }
+                | SkillsV2Request::Get { .. }
+                | SkillsV2Request::NativeInventory { .. }
+                | SkillsV2Request::NativeDetails { .. }
+                | SkillsV2Request::NativeDetailsBatch { .. }
+                | SkillsV2Request::Loads { .. }
+                | SkillsV2Request::List { .. }
+        );
+    }
     let variant = variant_name(request);
     [
         "List",
@@ -347,8 +360,14 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
 /// state polls are not recorded.
 pub(crate) fn is_audited(request: &crate::local::LocalDaemonRequest) -> bool {
     use crate::local::LocalDaemonRequest;
+    use crate::skill::v2::SkillsV2Request;
     match request {
         LocalDaemonRequest::ReadKernelFile(_) | LocalDaemonRequest::WriteKernelFile(_) => true,
+        LocalDaemonRequest::SkillsV2(
+            SkillsV2Request::Get { .. }
+            | SkillsV2Request::NativeDetails { .. }
+            | SkillsV2Request::NativeDetailsBatch { .. },
+        ) => true,
         LocalDaemonRequest::RelayStatus(_) | LocalDaemonRequest::CloudRelayStatus(_) => false,
         request => !is_repeatable(request),
     }
@@ -356,6 +375,9 @@ pub(crate) fn is_audited(request: &crate::local::LocalDaemonRequest) -> bool {
 
 /// The target's default for waiting on an access answer (`kernel_access.request_timeout_minutes`).
 const SUDO_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Whole-file SHA-256 on multi-GiB files (`StatKernelFile { with_sha256: true }` or a final
+/// `WriteKernelFile` that resumes from disk) can exceed the 30 s per-chunk request deadline.
+const FILE_HASH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// How long the origin waits for the kernel's answer: a terminal wait or long read
 /// is answered when it ends, so its own wait comes first.
@@ -390,6 +412,22 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
         // device has answered.
         LocalDaemonRequest::Device(request) => {
             super::REQUEST_DEADLINE + request.command.outside_wait()
+        }
+        // An assistant's App call may wait on the person's card there (row 1182).
+        LocalDaemonRequest::CallUserAppView(_) => {
+            super::REQUEST_DEADLINE
+                + std::time::Duration::from_secs(
+                    crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_CARD_TIMEOUT_SEC,
+                )
+        }
+        LocalDaemonRequest::StatKernelFile(stat) if stat.with_sha256 => FILE_HASH_DEADLINE,
+        LocalDaemonRequest::WriteKernelFile(write)
+            if write
+                .offset
+                .saturating_add(crate::local::KERNEL_FILE_MAX_CHUNK_BYTES)
+                >= write.total_size =>
+        {
+            FILE_HASH_DEADLINE
         }
         _ => super::REQUEST_DEADLINE + wait,
     }
@@ -427,6 +465,21 @@ mod tests {
             session_ref: "s".into(),
             workspace_id: None,
         })
+    }
+
+    #[test]
+    fn an_app_call_waits_for_the_persons_card_there_within_the_agents_tool_limit() {
+        let call = serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
+            "CallUserAppView": {"view_id": "v", "method": "mail_preferences", "input": {}}
+        }))
+        .unwrap();
+        let card = Duration::from_secs(
+            crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_CARD_TIMEOUT_SEC,
+        );
+        assert_eq!(deadline_for(&call), super::super::REQUEST_DEADLINE + card);
+        // Codex gives a chariox tool call 300 s: the assistant reads the person's answer.
+        assert!(deadline_for(&call) < Duration::from_secs(300));
+        assert!(is_long_wait(&call) && !is_repeatable(&call));
     }
 
     fn journal() -> PathBuf {
@@ -1106,7 +1159,9 @@ mod tests {
             device(serde_json::json!({"op": "wifi", "action": "set_enabled", "enabled": true}));
         assert_eq!(
             deadline_for(&join),
-            super::super::REQUEST_DEADLINE + crate::local::WIFI_JOIN_WAIT
+            super::super::REQUEST_DEADLINE
+                + crate::local::WIFI_JOIN_WAIT
+                + crate::local::WIFI_PASSWORD_WAIT
         );
         assert_eq!(
             deadline_for(&pair),
@@ -1126,5 +1181,128 @@ mod tests {
         assert!(deadline_for(&fill) > super::super::REQUEST_DEADLINE);
         assert!(is_long_wait(&fill));
         assert!(!is_repeatable(&fill));
+    }
+
+    #[test]
+    fn whole_file_hash_requests_get_extended_deadline_while_chunks_stay_bounded() {
+        use crate::local::{
+            StatKernelFileRequest, WriteKernelFileRequest, KERNEL_FILE_MAX_CHUNK_BYTES,
+        };
+        let three_gib: u64 = 3 * 1024 * 1024 * 1024;
+        let plain_stat = LocalDaemonRequest::StatKernelFile(StatKernelFileRequest {
+            path: "/tmp/big.bin".into(),
+            with_sha256: false,
+        });
+        assert_eq!(deadline_for(&plain_stat), super::super::REQUEST_DEADLINE);
+        assert!(!is_long_wait(&plain_stat));
+
+        let hashed_stat = LocalDaemonRequest::StatKernelFile(StatKernelFileRequest {
+            path: "/tmp/big.bin".into(),
+            with_sha256: true,
+        });
+        assert_eq!(deadline_for(&hashed_stat), FILE_HASH_DEADLINE);
+        assert!(is_long_wait(&hashed_stat));
+
+        let mid_chunk = LocalDaemonRequest::WriteKernelFile(WriteKernelFileRequest {
+            upload_id: uuid::Uuid::from_u128(1),
+            path: "/tmp/big.bin".into(),
+            offset: 0,
+            data_base64: "AA==".into(),
+            total_size: three_gib,
+            sha256: None,
+            overwrite: false,
+        });
+        assert_eq!(deadline_for(&mid_chunk), super::super::REQUEST_DEADLINE);
+        assert!(!is_long_wait(&mid_chunk));
+
+        let final_chunk = LocalDaemonRequest::WriteKernelFile(WriteKernelFileRequest {
+            upload_id: uuid::Uuid::from_u128(1),
+            path: "/tmp/big.bin".into(),
+            offset: three_gib - KERNEL_FILE_MAX_CHUNK_BYTES,
+            data_base64: "AA==".into(),
+            total_size: three_gib,
+            sha256: None,
+            overwrite: false,
+        });
+        assert_eq!(deadline_for(&final_chunk), FILE_HASH_DEADLINE);
+        assert!(is_long_wait(&final_chunk));
+
+        let finish_empty = LocalDaemonRequest::WriteKernelFile(WriteKernelFileRequest {
+            upload_id: uuid::Uuid::from_u128(1),
+            path: "/tmp/big.bin".into(),
+            offset: three_gib,
+            data_base64: String::new(),
+            total_size: three_gib,
+            sha256: None,
+            overwrite: false,
+        });
+        assert_eq!(deadline_for(&finish_empty), FILE_HASH_DEADLINE);
+        assert!(is_long_wait(&finish_empty));
+    }
+
+    #[test]
+    fn skills_v2_reads_skip_the_ledger_while_mutations_do_not() {
+        use crate::skill::v2::{SkillCatalogMutation, SkillScope, SkillSelection, SkillsV2Request};
+        for repeatable in [
+            SkillsV2Request::Catalog {
+                project_id: Some("p".into()),
+                agent_id: None,
+            },
+            SkillsV2Request::Get {
+                skill_id: "s".into(),
+                project_id: Some("p".into()),
+            },
+            SkillsV2Request::NativeInventory {
+                agent_id: "a".into(),
+                refresh: false,
+            },
+            SkillsV2Request::NativeDetails {
+                agent_id: None,
+                selection: SkillSelection::Native {
+                    entry_id: "e".into(),
+                    name: "n".into(),
+                    provider: "claude".into(),
+                    account_profile: "default".into(),
+                    execution_id: "exec".into(),
+                    inventory_revision: "rev".into(),
+                },
+            },
+            SkillsV2Request::NativeDetailsBatch {
+                project_id: Some("p".into()),
+                agent_id: None,
+                cursor: None,
+                limit: Some(50),
+            },
+            SkillsV2Request::Loads {
+                session_id: "s".into(),
+                agent_id: None,
+            },
+            SkillsV2Request::List {
+                session_id: "s".into(),
+                agent_id: "a".into(),
+                cursor: None,
+                limit: 20,
+            },
+        ] {
+            let req = LocalDaemonRequest::SkillsV2(repeatable);
+            assert!(is_repeatable(&req), "{req:?} must skip the durable ledger");
+        }
+        let batch = LocalDaemonRequest::SkillsV2(SkillsV2Request::NativeDetailsBatch {
+            project_id: Some("p".into()),
+            agent_id: None,
+            cursor: None,
+            limit: None,
+        });
+        assert!(is_audited(&batch));
+        let mutate = LocalDaemonRequest::SkillsV2(SkillsV2Request::Mutate {
+            mutation: SkillCatalogMutation {
+                scope: SkillScope::Chariox,
+                expected_revision: 0,
+                actions: vec![],
+            },
+            review_receipt_id: "r".into(),
+        });
+        assert!(!is_repeatable(&mutate));
+        assert!(is_audited(&mutate));
     }
 }

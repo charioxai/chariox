@@ -2,7 +2,7 @@
 use super::*;
 use std::path::Path;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const LINUX_BROWSER_HOME_BASE: &str = "/var/lib/chariox-browser";
 
 impl KernelBrowserHost {

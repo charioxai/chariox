@@ -178,6 +178,7 @@ fn workflow_registry_enriches_builtin_summary_and_keeps_invalid_entry_metadata()
             metadata: WorkflowRegistryEntryMetadata {
                 created_by_agent_id: None,
                 name: "broken".to_string(),
+                version: None,
                 source_scope: WorkflowRegistrySourceScope::Workspace,
                 source_kind: WorkflowRegistrySourceKind::SingleFile,
                 source_path: "broken.js".to_string(),
@@ -529,6 +530,32 @@ fn workflow_registry_listing_hides_unpublished_staging() {
         .list()
         .expect("unpublished manifest must not affect discovery");
     assert!(entries.iter().all(|entry| entry.name != "same-name"));
+}
+
+#[test]
+fn workflow_registry_entry_version_changes_when_directory_schema_file_changes() {
+    let source_sha = sha256_hex(b"workflow.js body");
+    let mut files_v1 = BTreeMap::new();
+    files_v1.insert("workflow.js".to_string(), source_sha.clone());
+    files_v1.insert(
+        "schemas/final.json".to_string(),
+        sha256_hex(b"{\"type\":\"object\"}"),
+    );
+    let mut files_v2 = files_v1.clone();
+    files_v2.insert(
+        "schemas/final.json".to_string(),
+        sha256_hex(b"{\"type\":\"object\",\"required\":[\"ok\"]}"),
+    );
+
+    let single_only = BTreeMap::from([("workflow.js".to_string(), source_sha.clone())]);
+    assert_eq!(
+        super::workflow_registry::workflow_registry_entry_version(&source_sha, &single_only),
+        source_sha
+    );
+    let ver_v1 = super::workflow_registry::workflow_registry_entry_version(&source_sha, &files_v1);
+    let ver_v2 = super::workflow_registry::workflow_registry_entry_version(&source_sha, &files_v2);
+    assert_ne!(ver_v1, source_sha);
+    assert_ne!(ver_v1, ver_v2);
 }
 
 struct RegistryPublicationTestRoot(PathBuf);

@@ -96,6 +96,7 @@ impl AgentMoveStore {
                 repositories,
                 archive_path: workspace,
             },
+            None,
             Some(&vault),
         )?;
         let native = if let Some(checkpoint) = checkpoint {

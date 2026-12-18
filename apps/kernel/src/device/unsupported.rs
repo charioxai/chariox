@@ -41,6 +41,13 @@ impl DeviceServices {
     pub(crate) async fn quiet_periods_ms(&self, _oldest_card_ms: u64) -> Vec<std::ops::Range<u64>> {
         Vec::new()
     }
+    pub(crate) async fn do_not_disturb(&self) -> bool {
+        false
+    }
+    pub(crate) async fn shell_notification_ids<T>(&self) -> Option<Result<T, String>> {
+        None
+    }
+    pub(crate) async fn save_shell_notification_ids(&self, _ids: &impl serde::Serialize) {}
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
             lock: lock::LockController::new(environment.lock_state_path),
@@ -50,6 +57,10 @@ impl DeviceServices {
 
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
+    }
+
+    pub(crate) fn locked_since_ms(&self) -> Option<u64> {
+        self.lock.locked_since_ms()
     }
 
     pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -64,6 +75,8 @@ impl DeviceServices {
         self.lock.is_screen_thumbprint(thumbprint)
     }
 
+    /// Only the device-event task runs it, which runs off Linux only in tests.
+    #[cfg(test)]
     pub(crate) async fn watch_lock_state(&self) {}
 
     /// Nothing is followed off Linux, where no area has a service: the watch hears only of
@@ -76,9 +89,69 @@ impl DeviceServices {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
 
+    pub(crate) async fn handle_with_wifi<F>(
+        &self,
+        command: DeviceCommand,
+        _password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
+        self.handle(command).await
+    }
+
+    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
+        crate::local::CameraPolicy {
+            allow_agents: crate::local::CameraAgentPolicy::Allow,
+        }
+    }
+
+    pub(crate) fn stop_camera_preview(&self) {}
+
+    pub(crate) async fn handle_camera_for_actor(
+        &self,
+        _command: crate::local::CameraCommand,
+        _actor: &str,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        Err(DaemonError::MachineRequest {
+            code: "device_unsupported".to_owned(),
+            message: NEEDS_LINUX.to_owned(),
+        })
+    }
+
+    pub(crate) async fn preview_camera_frame_only(
+        &self,
+    ) -> Result<crate::local::CameraPreviewFrame, DaemonError> {
+        Err(DaemonError::MachineRequest {
+            code: "device_unsupported".to_owned(),
+            message: NEEDS_LINUX.to_owned(),
+        })
+    }
+
+    pub(crate) async fn read_camera_media_preview(
+        &self,
+        _path: &str,
+        _max_dimension: Option<u32>,
+    ) -> Result<crate::local::CameraResult, DaemonError> {
+        Err(DaemonError::MachineRequest {
+            code: "device_unsupported".to_owned(),
+            message: NEEDS_LINUX.to_owned(),
+        })
+    }
+
+    pub(crate) async fn wait_camera_change(
+        &self,
+        since_revision: u64,
+        _timeout: std::time::Duration,
+    ) -> (bool, u64) {
+        (false, since_revision)
+    }
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         if let Some(area) = command.area().filter(|_| !command.is_read()) {
             self.panels.tell(Followed::Area(area));
+            if area == DeviceArea::Notifications {
+                self.panels.tell(Followed::Area(DeviceArea::Lock));
+            }
         }
         match command {
             DeviceCommand::Areas => Ok(DeviceResult::Areas {
@@ -100,7 +173,8 @@ impl DeviceServices {
             | DeviceCommand::Sound(_)
             | DeviceCommand::Display(_)
             | DeviceCommand::Power(_)
-            | DeviceCommand::Contacts(_) => Err(DaemonError::MachineRequest {
+            | DeviceCommand::Contacts(_)
+            | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),
             }),
@@ -115,13 +189,66 @@ impl DeviceServices {
     }
 }
 
+// The services that report device events run on Linux: off it there is nothing to follow, and
+// only the tests of the shared device-event handling build these.
+#[cfg(test)]
 #[path = "event_kinds.rs"]
 mod event_kinds;
+#[cfg(test)]
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 
+#[cfg(test)]
 impl DeviceServices {
-    /// The services that report device events run on Linux: off it there is nothing to follow.
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
+}
+
+/// Freedesktop notification urgency level (mirror of `device::shell` on non-Linux targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellAlertUrgency {
+    Normal,
+    Critical,
+}
+
+/// Delivery metadata for a banner-worthy card (mirror of `device::shell` on non-Linux targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShellAlert {
+    pub(crate) urgency: ShellAlertUrgency,
+    pub(crate) category: &'static str,
+    pub(crate) feedback_event: &'static str,
+}
+
+impl ShellAlert {
+    pub(crate) const fn notice() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Normal,
+            category: "x-chariox.notice",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn needs_you() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "x-chariox.needs-you",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn message() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "im.received",
+            feedback_event: "message-new-instant",
+        }
+    }
+
+    pub(crate) const fn incoming_call() -> Self {
+        Self {
+            urgency: ShellAlertUrgency::Critical,
+            category: "x-chariox.call",
+            feedback_event: "phone-incoming-call",
+        }
+    }
 }
 
 /// A shell's notification service is reached over D-Bus, which only Linux device services use:
@@ -148,11 +275,20 @@ impl Shell {
         _replaces: Option<u32>,
         _summary: &str,
         _body: &str,
+        _alert: ShellAlert,
     ) -> Option<u32> {
         match *self {}
     }
 
+    pub(crate) async fn alert_locked_device(&self, _alert: ShellAlert) {
+        match *self {}
+    }
+
     pub(crate) async fn close(&self, _id: u32) {
+        match *self {}
+    }
+
+    pub(crate) async fn service_instance(&self) -> Option<String> {
         match *self {}
     }
 }
@@ -169,7 +305,7 @@ mod tests {
 
         let areas = services.handle(DeviceCommand::Areas).await.unwrap();
         let refusal = services
-            .handle(DeviceCommand::Wifi(WifiCommand::Status))
+            .handle(DeviceCommand::Wifi(WifiCommand::Status {}))
             .await
             .unwrap_err();
 

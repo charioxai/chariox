@@ -18,9 +18,12 @@ pub enum DictationCommand {
     SetService { service: DictationProvider },
     /// Stops offering dictation until the person selects a service again.
     ClearService,
-    SetLanguage {
-        /// ISO 639-1 code such as `es`; `None` lets the model detect the language.
-        language: Option<String>,
+    /// The person's recognition languages (row 1246).
+    SetLanguages {
+        /// ISO 639-1 codes such as `es`, main first: one is always used, several are detected among themselves.
+        languages: Vec<String>,
+        /// Recognize any language instead; `languages` may then be empty.
+        auto_detect: bool,
     },
     /// Appends PCM bytes at `offset`; the offset must equal the bytes held so far.
     AppendAudio {
@@ -99,7 +102,12 @@ pub struct DictationStatus {
     pub model_id: String,
     pub model_size_bytes: u64,
     pub model: DictationModelState,
-    pub language: Option<String>,
+    /// The person's recognition languages; the phone's language until they choose.
+    pub languages: Vec<String>,
+    /// Any language is recognized; `languages` stays what the person listed.
+    pub auto_detect: bool,
+    /// The person chose; otherwise `languages` is the phone's language.
+    pub languages_chosen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

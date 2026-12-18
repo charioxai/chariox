@@ -526,6 +526,95 @@ impl Trash {
         Ok(wanted.to_path_buf())
     }
 
+    /// Permanently removes every item from the user's home Trash (`files/` + matching `info/*.trashinfo`).
+    pub(super) fn empty_all(&self) -> Result<Vec<String>, DaemonError> {
+        if !self.home_trash.exists() {
+            return Ok(Vec::new());
+        }
+        let Some((folder, _)) = self.open_root(&Root::Home(&self.home_trash)) else {
+            return Err(fail(
+                "file_trash_failed",
+                format!("{} {NOT_PRIVATE}.", self.home_trash.display()),
+            ));
+        };
+        let Ok(files) = folder.open_at("files".as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let info = folder.open_at("info".as_ref()).ok();
+        let mut removed = Vec::new();
+        for name in files
+            .entries()
+            .map_err(|error| io_failure(&self.home_trash, &error))?
+        {
+            let full = self.home_trash.join("files").join(&name);
+            files
+                .remove_at(&name)
+                .map_err(|error| io_failure(&full, &error))?;
+            if let Some(info_dir) = &info {
+                let mut record = name.clone();
+                record.push(RECORD_SUFFIX);
+                let _ = info_dir.unlink_at(&record);
+            }
+            removed.push(full.display().to_string());
+        }
+        Ok(removed)
+    }
+
+    /// Permanently removes one item strictly inside a verified Trash folder (refuses anything outside).
+    pub(super) fn empty_one(&self, trash_path: &Path) -> Result<PathBuf, DaemonError> {
+        let not_trash = |what: &str| {
+            fail(
+                "file_not_in_trash",
+                format!("{} {what}.", trash_path.display()),
+            )
+        };
+        let Located {
+            root,
+            entry: name,
+            inside,
+        } = self
+            .locate(trash_path)
+            .ok_or_else(|| not_trash("is not an item in the Trash"))?;
+        let (folder, _) = self
+            .open_root(&root)
+            .ok_or_else(|| not_trash("is not an item in a Trash folder that only you can use"))?;
+        let files = folder
+            .open_at("files".as_ref())
+            .map_err(|_| not_trash("is not an item in the Trash"))?;
+        let info = folder.open_at("info".as_ref()).ok();
+        let mut holder = None;
+        if !inside.is_empty() {
+            let mut dir = files
+                .open_at(name)
+                .map_err(|_| not_trash("is no longer in the Trash"))?;
+            for part in &inside[..inside.len() - 1] {
+                dir = dir
+                    .open_at(part)
+                    .map_err(|_| not_trash("is no longer in the Trash"))?;
+            }
+            holder = Some(dir);
+        }
+        let (target_dir, target_name) = match (&holder, inside.last()) {
+            (Some(dir), Some(last)) => (dir, *last),
+            _ => (&files, name),
+        };
+        target_dir.remove_at(target_name).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                not_trash("is no longer in the Trash")
+            } else {
+                io_failure(trash_path, &error)
+            }
+        })?;
+        if inside.is_empty() {
+            if let Some(info_dir) = &info {
+                let mut record = name.to_os_string();
+                record.push(RECORD_SUFFIX);
+                let _ = info_dir.unlink_at(&record);
+            }
+        }
+        Ok(trash_path.to_path_buf())
+    }
+
     /// The trash folder `root`, opened and checked as a trash of this user, and its mount point;
     /// `None` when it fails a check.
     fn open_root(&self, root: &Root) -> Option<(Dir, Option<PathBuf>)> {

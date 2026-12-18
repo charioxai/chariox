@@ -66,6 +66,12 @@ async fn areas_report_the_services_this_phone_runs() {
             (DeviceArea::Lock, available("Chariox lock (logind)")),
             (DeviceArea::Airplane, available("NetworkManager and BlueZ")),
             (DeviceArea::Notifications, available("Chariox")),
+            (
+                DeviceArea::Camera,
+                DeviceAvailability::Absent {
+                    reason: "No camera detected on this machine.".into()
+                }
+            ),
         ]
     );
 }
@@ -125,6 +131,7 @@ async fn a_server_without_phone_services_says_what_is_missing() {
                 DeviceArea::Airplane,
                 "NetworkManager is not running on this machine."
             ),
+            (DeviceArea::Camera, "No camera detected on this machine."),
         ]
     );
 }
@@ -147,6 +154,7 @@ async fn a_machine_without_a_bus_names_the_missing_bus() {
             DeviceArea::Sound => "PipeWire is not running for this kernel's user.",
             DeviceArea::Display => "This machine has no screen backlight.",
             DeviceArea::Contacts => "This machine has no D-Bus session bus.",
+            DeviceArea::Camera => "No camera detected on this machine.",
             _ => "This machine has no D-Bus system bus.",
         };
         assert_eq!(reason, expected, "{area:?}");

@@ -2,9 +2,19 @@
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
 Bluetooth, mobile data, the SIM, the sound volume or the screen brightness, to read its battery,
-or to look up, add or change a contact in its address book. The kernel controls each one through
-the same Linux service the phone's own shell and apps use, so what you change shows up in the
-shell's quick settings and in the phone's contacts app too, and the other way around.
+to check recent calls or notifications, or to look up, add or change a contact in its address
+book. The kernel controls each one through the same Linux service the phone's own shell and apps
+use, so what you change shows up in the shell's quick settings and in the phone's contacts app
+too, and the other way around.
+
+For quick access through `chariox.room.run_command` (see `chariox.commands.docs`), use the
+contained commands `calls` (`calls history`, `calls read <id>`, `calls status`), `contacts`
+(`contacts search <query>`, `contacts list`, `contacts get <id>`, `contacts create`,
+`contacts update`, `contacts delete`), `notifications` (`notifications list`,
+`notifications mark_read <id>`, `notifications dismiss <id>`, `notifications snooze <id>`,
+`notifications mute`), and `settings` (`settings areas`, `settings power`, `settings sound`,
+`settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
+App with `chariox.list_extensions` and `chariox.request_extension`.
 
 Send one kernel request with `chariox.kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:
@@ -32,9 +42,22 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`, read only |
+| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
 | `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |
+| `lock` | Chariox PIN & shell lock | `op: "lock"` (`status` and `lock` only for agents) |
+
+## Screen lock (`op: "lock"`)
+
+- `{"op": "lock", "action": "status"}`: whether a PIN is set (`pin_configured`), whether the device
+  is currently locked (`locked`, `chariox_locked`, `shell_locked`), `screen_blanked`, and the
+  `auto_lock_secs` timeout.
+- `{"op": "lock", "action": "lock"}`: locks the device immediately (requires a configured PIN or a
+  running desktop shell lock).
+
+Agents may read lock status and lock the device, and can never unlock it or change/clear the PIN
+(`unlock`, `set_pin`, and `clear_pin` are human-only).
 
 ## Airplane mode and Do not disturb
 
@@ -47,24 +70,18 @@ For notifications, send `set_do_not_disturb` with `enabled: true` or `false`. Wh
 
 ## Wi-Fi (`op: "wifi"`)
 
-- `{"op": "wifi", "action": "status"}`: whether Wi-Fi is on (`enabled`), whether a hardware switch
-  or airplane mode keeps the radio off (`radio_available`), and the networks in range. Each
-  network is listed once, the joined one first and then by signal, with its `security` (`open`,
-  `password` or `enterprise`), `connected` and `saved`.
-- `{"op": "wifi", "action": "set_enabled", "enabled": true}` turns Wi-Fi on or off.
-- `{"op": "wifi", "action": "scan"}` asks for a fresh scan. Read `status` a few seconds later.
-- `{"op": "wifi", "action": "connect", "ssid": "Home"}` joins a saved or open network. A network
-  with `security: "password"` that is not saved takes `"password": "..."`. The request answers
-  once the phone is on the network or the network refused it, which can take 30 seconds; a network
-  shows `connected` only when the phone is really on it.
-- `{"op": "wifi", "action": "forget", "ssid": "Home"}` deletes the saved network.
+Discover `chariox.device.wifi`. Use `{"kernel":"phone","action":"status"}` to see the radio,
+networks by signal strength, security, connected and saved state. Omit `kernel` for this
+machine. Use `scan` and then `status` for a fresh list. Use `set_enabled` with `enabled`
+to change the radio. A network change can interrupt the connection. Check status after
+reconnecting before repeating a change.
 
-The password is the person's. Ask them for it; never guess one. The kernel hands it only to
-NetworkManager and keeps it out of its records. When `connect` answers `wifi_password_wrong`, ask
-the person to type it again and send `connect` with the new `password`: for a saved network this
-replaces the saved password. A first join that fails saves nothing, so there is nothing to forget.
-
-Enterprise (802.1X) networks are joined from the phone's own Wi-Fi settings for now.
+For a join use `{"kernel":"phone","action":"connect","ssid":"Home"}` with the scanned
+name. The machine uses its saved profile or a matching Wi-Fi password from its own Vault.
+If needed, the owner gets a private card for that network. Never request a password in
+chat or put one in an action. Pass `password_ref` only for an entry bound to that exact
+SSID. A successful answer means the machine joined. To remove the network profile use
+`forget` with its `ssid`. This preserves the Vault entry.
 
 ## Bluetooth (`op: "bluetooth"`)
 
@@ -160,19 +177,19 @@ there. Each contact has an `id`, a `name`, `phones` (each a `number` and, when i
 a `label`: `home`, `work` or `other`).
 
 - `{"op": "contacts", "action": "list"}`: the contacts sorted by name, 50 at most. `total` says how
-  many there are: when it is larger than the list, narrow the list with a `query` or raise `limit`
-  (1 to 200).
-- `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name or email
-  address contains the text, whatever its capitals. A `query` that is a phone number, or a part of
-  one, finds the contacts with that number however it was saved: spaces, dashes and brackets do not
-  count, and `612345678` finds `+34 612 345 678`. To learn who called or wrote, send the number
-  exactly as you got it.
-- `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note` and
-  `organization` when it has them.
+  many there are: when `next_offset` is present, send `"offset": <next_offset>` for the next page,
+  narrow the list with a `query`, or raise `limit` (1 to 2000).
+- `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name,
+  organization or email address contains the text, whatever its capitals. A `query` that is a phone
+  number, or a part of one, finds the contacts with that number however it was saved: spaces, dashes
+  and brackets do not count, and `5550101` finds `+1 555 0101`. To learn who called or wrote,
+  send the number exactly as you got it.
+- `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note`, `organization`,
+  `favorite`, `is_me` and inline `photo_data_url` when it has them.
 - `{"op": "contacts", "action": "create", "name": "Ana García", "phones": [{"number": "+34 612 345
   678", "label": "mobile"}], "emails": []}` adds a contact and answers with it and its new `id`.
-  `phones` and `emails` are always sent, empty when there are none; `note` and `organization` are
-  optional. A contact needs a name, a phone number or an email address.
+  `phones` and `emails` are always sent, empty when there are none; `note`, `organization`,
+  `favorite` and `is_me` are optional. A contact needs a name, a phone number or an email address.
 - `{"op": "contacts", "action": "update", "id": "...", "name": ..., "phones": [...], "emails":
   [...]}` replaces all of these fields at once: a phone, an email, the `note` or the `organization`
   you leave out is removed. So `get` the contact first, change what the person asked for, and send
@@ -181,6 +198,14 @@ a `label`: `home`, `work` or `other`).
 - `{"op": "contacts", "action": "delete", "id": "..."}` removes the contact for good, from the
   phone's own apps too. Delete only what the person asked you to delete, and say which contact it
   was.
+- `{"op": "contacts", "action": "preview_import", "path": "/path/to/contacts.vcf"}` (or
+  `"vcard_text": "..."`): dry-run preview of importing a vCard 2.1/3.0/4.0 file without changing the
+  address book.
+- `{"op": "contacts", "action": "import_vcard", "path": "/path/to/contacts.vcf"}` (or
+  `"vcard_text": "..."`): imports vCard contacts, merging duplicates by phone or email, and returns
+  a `batch_id` that `{"op": "contacts", "action": "undo_import", "batch_id": "..."}` can revert once.
+- `{"op": "contacts", "action": "export_vcard"}` (or with `"ids": [...]`): exports contacts as vCard
+  text.
 
 Contacts are the person's own data. Read and change them for what the person asked, and do not
 copy the address book anywhere else. Write a number the way the person gave it, with its country
@@ -228,10 +253,14 @@ show the person the code alone.
 | `power_no_battery` | The machine has no battery, which is normal for a desktop or a server. Say so, do not retry. |
 | `wifi_off`, `bluetooth_off` | Turn it on with `set_enabled`, then repeat the command. |
 | `wifi_network_not_in_range` | `scan`, read `status`, and ask the person to move closer if it is still missing. |
+| `wifi_network_ambiguous` | Several scanned names differ only by case. Ask the person to check which networks are in range and scan again. |
+| `wifi_network_changed` | Read status and check the target again. The network changed while the password card was open. |
+| `wifi_vault_locked` | Ask the person to unlock the Vault before retrying. |
 | `wifi_network_not_saved` | Nothing to forget. |
-| `wifi_password_required` | Ask the person for the password and send `connect` with it. |
-| `wifi_password_wrong` | Ask the person to type the password again and send `connect` with it. |
-| `wifi_password_not_needed` | The network is open: send `connect` without `password`. |
+| `wifi_password_ambiguous` | Ask the owner to select a matching entry in Wi-Fi settings. |
+| `wifi_password_required` | Use a `password_ref` bound to this network in the Vault. |
+| `wifi_password_wrong` | Offer a correction with `request_password: true` in a new join. Keep the chosen `password_ref` if supplied. Never try another entry automatically. |
+| `wifi_password_not_needed` | The network is open. Omit `password_ref`. |
 | `wifi_security_unsupported` | WEP or enterprise: the message says which. Not joinable from here. |
 | `wifi_join_failed`, `wifi_join_timeout` | The network did not let the phone on. Ask the person to move closer, then try once more. |
 | `bluetooth_blocked` | A switch outside Chariox keeps Bluetooth off (the phone's radio switch, airplane mode or a hardware switch). The message says which; the person turns it on. |
@@ -256,6 +285,6 @@ show the person the code alone.
 | `contacts_absent` | The machine has no address book: evolution-data-server is not installed, or has no address book of its own yet. The message says which. Normal for a server: say so, do not retry. |
 | `contacts_not_found` | No contact has that `id`; it may have been deleted on the phone. Read `list` again and use an `id` it shows. |
 | `contacts_invalid` | The contact has no name, phone number or email address, or an entry is blank. The message says which. Send the missing part. |
-| `contacts_limit_invalid` | Send a `limit` from 1 to 200, and a `query` to narrow the list. |
+| `contacts_limit_invalid` | Send a `limit` from 1 to 2000, and a `query` or `offset` to narrow or page the list. |
 | `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused`, `contacts_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
 | `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable`, `sound_unavailable`, `display_unavailable`, `power_unavailable`, `contacts_unavailable` | The service does not answer. Try once more, then tell the person. After a `create` that ended this way, read `list` before you add the contact again. |

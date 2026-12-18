@@ -24,7 +24,7 @@ fn skills_v2_protocol_allocation_and_contract_hash() {
             "{:x}",
             Sha256::digest(include_str!("../../../../skill/v2.rs"))
         ),
-        "2b8f55ca092ac439a4b160f5a1f124ddfa03b845cbdbb2b7ea43835666ba401a"
+        "52c4e247258375ae914b4067d70d843c9a921112c617f935e360d3c927322a50"
     );
 }
 
@@ -395,4 +395,45 @@ fn skills_v2_recorded_folder_refresh_wire_shape() {
     with_path["SkillsV2"]["mutation"]["actions"][0]["source"]["path"] =
         serde_json::json!("/another/folder");
     assert!(serde_json::from_value::<LocalDaemonRequest>(with_path).is_err());
+}
+
+#[test]
+fn skills_v2_native_details_batch_wire_shape_roundtrips_and_rejects_unknown_fields() {
+    let req_wire = serde_json::json!({"SkillsV2":{
+        "action":"native_details_batch",
+        "project_id":"project-1",
+        "agent_id":null,
+        "cursor":"abcdef0123456789:10",
+        "limit":50
+    }});
+    let req: LocalDaemonRequest = serde_json::from_value(req_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&req).unwrap(), req_wire);
+
+    let minimal = serde_json::json!({"SkillsV2":{
+        "action":"native_details_batch",
+        "project_id":"project-1",
+        "agent_id":null
+    }});
+    let parsed: LocalDaemonRequest = serde_json::from_value(minimal).unwrap();
+    assert!(matches!(
+        parsed,
+        LocalDaemonRequest::SkillsV2(SkillsV2Request::NativeDetailsBatch {
+            cursor: None,
+            limit: None,
+            ..
+        })
+    ));
+
+    let mut malicious = req_wire;
+    malicious["SkillsV2"]["path"] = serde_json::json!("/etc/passwd");
+    assert!(serde_json::from_value::<LocalDaemonRequest>(malicious).is_err());
+
+    let resp_wire = serde_json::json!({"SkillsV2":{"result":{
+        "kind":"native_details_batch",
+        "revision":4,
+        "details":[],
+        "next_cursor":"abcdef0123456789:60"
+    }}});
+    let resp: LocalDaemonResponse = serde_json::from_value(resp_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(resp).unwrap(), resp_wire);
 }

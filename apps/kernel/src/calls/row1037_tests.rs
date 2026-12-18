@@ -402,6 +402,95 @@ fn alsa_call_streams_open_on_the_pcms_of_the_dsp_bridge_handle_and_stop_cleanly(
     assert!(!log.contains("amixer"), "the streams never touch the mixer");
 }
 
+/// Row 1334: `arecord` and `aplay` must request low-latency 20 ms ALSA periods (plus an 80 ms
+/// capture ring and 40 ms playback start delay within the 60 ms pacer pre-fill) so hardware
+/// buffering does not add ~125 ms capture batching or 100 ms start-threshold hold.
+#[test]
+fn row_1334_alsa_capture_and_playback_pass_low_latency_period_and_start_delay() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("row1334-alsa-low-latency");
+    let log_path = dir.path().join("alsa.log");
+    let arecord = dir.path().join("fake-arecord.sh");
+    std::fs::write(
+        &arecord,
+        format!(
+            "#!/bin/sh\necho \"arecord $*\" >> \"{}\"\nhead -c 640 /dev/zero\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\necho \"aplay $*\" >> \"{}\"\ncat >/dev/null\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "1334".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+
+    let mut capture = streams.open_capture(&handle).expect("open capture");
+    let mut frame = vec![0u8; VAD_FRAME_BYTES];
+    assert_eq!(
+        capture.read_16khz_frame(&mut frame).unwrap(),
+        VAD_FRAME_BYTES
+    );
+    capture.stop_capture().unwrap();
+
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("aplay -D hw:0,3 ") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    sink.stop_playback().unwrap();
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let arecord_line = log
+        .lines()
+        .find(|line| line.starts_with("arecord "))
+        .expect("arecord command logged");
+    assert!(
+        arecord_line.contains("--period-time=20000")
+            && arecord_line.contains("--buffer-time=80000"),
+        "arecord must configure 20 ms period / 80 ms buffer: {arecord_line}"
+    );
+
+    let aplay_line = log
+        .lines()
+        .find(|line| line.starts_with("aplay "))
+        .expect("aplay command logged");
+    assert!(
+        aplay_line.contains("--period-time=20000")
+            && aplay_line.contains("--buffer-time=100000")
+            && aplay_line.contains("--start-delay=40000"),
+        "aplay must configure 20 ms period / 100 ms buffer / 40 ms start delay: {aplay_line}"
+    );
+    assert_eq!(sink.spawn_count(), 1);
+}
+
 #[ignore = "uses real Piper, Whisper, and OnePlus 6 12-11 cellular call WAVs"]
 #[tokio::test]
 async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
@@ -428,9 +517,10 @@ async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {
 
     // 1. Warm PersistentPiperEngine: verify multi-sentence synthesis + zero warm crash.
     let piper = Arc::new(PersistentPiperEngine::new());
-    let transcriber = Arc::new(
-        LocalWhisperCallTranscriber::from_dictation_dir(&dictation_dir).with_language("en"),
-    );
+    let transcriber = Arc::new(LocalCallTranscriber::for_phone_call(
+        crate::dictation::DictationService::new(dictation_dir.clone()),
+        "owner",
+    ));
     let responder = Arc::new(StaticResponder {
         reply: Ok(
             "Thank you for counting to ten. I have recorded your message for the owner."
@@ -852,4 +942,256 @@ async fn concurrent_duplex_driver_keeps_audio_moving_and_barges_in_during_slow_i
             .any(|s| s.contains("Sentence three")),
         "barge-in must prevent unsynthesized sentence three from running: {synthesized_sentences:?}"
     );
+}
+
+#[tokio::test]
+async fn row1335_cascade_pacing_prefills_catches_up_after_tick_delay_and_logs_calls_audio() {
+    use std::sync::atomic::AtomicU64;
+
+    struct DelayedSink {
+        writes: Mutex<Vec<std::time::Instant>>,
+        stall_on_write: usize,
+        stall: std::time::Duration,
+        fake_sink_underruns: AtomicU64,
+    }
+
+    impl CallAudioSink for DelayedSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            let index = {
+                let mut writes = self.writes.lock().unwrap();
+                writes.push(std::time::Instant::now());
+                writes.len()
+            };
+            if index == self.stall_on_write {
+                std::thread::sleep(self.stall);
+            }
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+
+        fn underrun_count(&self) -> u64 {
+            self.fake_sink_underruns.load(Ordering::Relaxed)
+        }
+    }
+
+    let logs = crate::logging::capture::start();
+    let dir = TestTempDir::new("chariox-r1335-pacing");
+    let sink = Arc::new(DelayedSink {
+        writes: Mutex::new(Vec::new()),
+        stall_on_write: 4,
+        stall: std::time::Duration::from_millis(55),
+        fake_sink_underruns: AtomicU64::new(1),
+    });
+    // 15 frames = 300 ms at 16 kHz mono (4,800 samples).
+    let tts = Arc::new(RecordingTts::new(16_000, 4_800));
+    let call_id = "call-row1335-pacing";
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            call_id,
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Testing wall clock pacing.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.writes.lock().unwrap().len() < 15 && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let _summary = driver.await.unwrap().expect("driver exits cleanly");
+
+    let writes = sink.writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), 15, "all 15 frames must be written");
+
+    // Pre-fill lead: the first 3 frames (60 ms) are written together on the opening tick.
+    let prefill_span = writes[2].saturating_duration_since(writes[0]);
+    assert!(
+        prefill_span < std::time::Duration::from_millis(15),
+        "first 3 frames must pre-fill immediately, got span {prefill_span:?}"
+    );
+
+    // Catch-up: after the 55 ms stall inside write #4 (index 3), write #5 (index 4) and
+    // write #6 (index 5) must be emitted together in the same catch-up tick.
+    let catchup_span = writes[5].saturating_duration_since(writes[4]);
+    assert!(
+        catchup_span < std::time::Duration::from_millis(10),
+        "tick after 55 ms stall must catch up >=2 frames together, got {catchup_span:?}"
+    );
+
+    // Per-call structured summary under `calls.audio`.
+    let audio_logs: Vec<String> = logs
+        .records()
+        .into_iter()
+        .filter(|record| record.starts_with("calls.audio ") && record.contains(call_id))
+        .collect();
+    assert_eq!(audio_logs.len(), 1, "{audio_logs:?}");
+    let line = &audio_logs[0];
+    assert!(line.contains("\"mode\":\"cascade\""), "{line}");
+    assert!(line.contains("\"frames_written\":15"), "{line}");
+    assert!(line.contains("\"sink_underruns\":1"), "{line}");
+    assert!(line.contains("\"pacer_underruns\":"), "{line}");
+    assert!(
+        !line.contains("\"late_ticks\":0"),
+        "expected >=1 late tick: {line}"
+    );
+    assert!(
+        !line.contains("\"max_tick_lag_ms\":0"),
+        "expected non-zero lag: {line}"
+    );
+}
+
+#[test]
+fn row1335_alsa_sink_counts_aplay_stderr_underruns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("chariox-r1335-alsa-xrun");
+    let arecord = dir.path().join("fake-arecord");
+    let aplay = dir.path().join("fake-aplay");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &aplay,
+        "#!/bin/sh\n\
+         echo \"Playing raw data 'stdin' : Signed 16 bit Little Endian, Rate 16000 Hz, Mono\" >&2\n\
+         echo \"underrun!!! (at least 18.421 ms long)\" >&2\n\
+         echo \"underrun!!! (at least 24.100 ms long)\" >&2\n\
+         cat >/dev/null\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "r1335-xrun".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000)).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.underrun_count() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    sink.stop_playback().unwrap();
+    assert_eq!(
+        sink.underrun_count(),
+        2,
+        "AlsaCallAudioSink must count underrun lines printed on aplay stderr"
+    );
+}
+
+#[tokio::test]
+async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_boundaries() {
+    struct TimestampSink {
+        writes: Mutex<Vec<std::time::Instant>>,
+    }
+
+    impl CallAudioSink for TimestampSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.writes.lock().unwrap().push(std::time::Instant::now());
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("chariox-r1335-multisentence");
+    let sink = Arc::new(TimestampSink {
+        writes: Mutex::new(Vec::new()),
+    });
+    // 5 frames (100 ms) per sentence × 4 sentences = 20 frames (400 ms).
+    let tts = Arc::new(RecordingTts::new(16_000, 1_600));
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-row1335-multisentence",
+            "0",
+            "+14155550199",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Sentence one. Sentence two. Sentence three. Sentence four.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while sink.writes.lock().unwrap().len() < 20 && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let _summary = driver.await.unwrap().expect("driver exits cleanly");
+
+    let writes = sink.writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), 20, "all 4 sentences (20 frames) must play");
+
+    // Only the opening tick pre-fills 3 frames (60 ms lead). Subsequent sentence boundaries must
+    // keep steady 20 ms pacing instead of resetting and bursting 3 frames (+40 ms bloat each).
+    let total_span = writes[19].saturating_duration_since(writes[0]);
+    assert!(
+        total_span >= std::time::Duration::from_millis(300),
+        "400 ms multi-sentence reply with 60 ms initial lead should span >=300 ms, got {total_span:?}"
+    );
+    for idx in 3..=17 {
+        let burst_span = writes[idx + 2].saturating_duration_since(writes[idx]);
+        assert!(
+            burst_span >= std::time::Duration::from_millis(20),
+            "unexpected 3-frame re-prefill burst at frame {idx}: span={burst_span:?}"
+        );
+    }
 }

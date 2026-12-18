@@ -378,8 +378,12 @@ impl KernelRuntimeState {
     }
 
     /// A home that stopped after committing a leased turn's ending finishes it now. Its queued
-    /// successor starts like any idle agent's queue after a restart.
-    pub(super) async fn resume_remote_prompt_settlements_after_restart(&self) {
+    /// successor starts like any idle agent's queue after a restart, unless the ending leaves a
+    /// task blocked on the owner.
+    pub(super) async fn resume_remote_prompt_settlements_after_restart(
+        &self,
+        idle_queue_agents: &BTreeSet<(String, String)>,
+    ) {
         let pending = match self
             .owned
             .durable_state_store
@@ -400,7 +404,14 @@ impl KernelRuntimeState {
                 .resume_remote_prompt_settlement(&settlement.session_id, settlement.prompt.id())
                 .await
             {
-                self.retry_remote_prompt_settlement(&settlement.session_id, settlement.prompt.id());
+                let resume_agent = idle_queue_agents
+                    .contains(&(settlement.session_id.clone(), settlement.agent_id.clone()))
+                    .then(|| settlement.agent_id.clone());
+                self.retry_remote_prompt_settlement_inner(
+                    &settlement.session_id,
+                    settlement.prompt.id(),
+                    resume_agent,
+                );
                 crate::logging::warn_with_fields(
                     "durable_state.recovery",
                     "could not finish a leased turn's committed ending; it stays recorded and is retried",
@@ -419,6 +430,15 @@ impl KernelRuntimeState {
     /// leaves the record, and this retries it with the receipt retry's backoff. It ends when
     /// the record is gone, whoever finished it.
     pub(super) fn retry_remote_prompt_settlement(&self, session_id: &str, prompt_id: &str) {
+        self.retry_remote_prompt_settlement_inner(session_id, prompt_id, None);
+    }
+
+    fn retry_remote_prompt_settlement_inner(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        resume_idle_agent: Option<String>,
+    ) {
         let state = self.clone();
         let (session_id, prompt_id) = (session_id.to_string(), prompt_id.to_string());
         tokio::spawn(async move {
@@ -433,7 +453,25 @@ impl KernelRuntimeState {
                     .resume_remote_prompt_settlement(&session_id, &prompt_id)
                     .await
                 {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        if let Some(agent_id) = resume_idle_agent.as_deref() {
+                            if let Err(error) =
+                                state.resume_idle_agent_trigger_queue(&session_id, agent_id)
+                            {
+                                crate::logging::warn_with_fields(
+                                    "durable_state.recovery",
+                                    "failed to resume idle agent queue after retried remote settlement",
+                                    serde_json::json!({
+                                        "session_id": session_id,
+                                        "agent_id": agent_id,
+                                        "prompt_id": prompt_id,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                        return;
+                    }
                     Err(error) if attempt == 1 || attempt.is_multiple_of(12) => {
                         crate::logging::warn_with_fields(
                             "daemon.remote_prompt_dispatch",

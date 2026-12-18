@@ -1497,6 +1497,7 @@ mod tests {
             remote_roots: Default::default(),
             native_tool_loads: Default::default(),
             compaction_revision: None,
+            held_skill_digests: Default::default(),
         };
         let prompt = prompt.with_skill_turn_authority(authority.clone());
         assert_eq!(prompt.skill_selections(), std::slice::from_ref(&selection));

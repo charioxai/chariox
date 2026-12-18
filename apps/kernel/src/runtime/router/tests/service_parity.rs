@@ -1,0 +1,1132 @@
+//! Rows 1139–1141: the `files`, `notifications` and `machines` room commands.
+//! Every command executes the same kernel request path the person's UI uses, is found through
+//! chariox.commands.docs/search rather than listed as a tool, and preserves Vault-locked /
+//! state-guard / Trash-boundary refusals.
+use super::*;
+use crate::config::PersistedMachineRegistration;
+use crate::local::{
+    GetPersonInboxRequest, KernelConnectionClass, ListKernelDirectoryRequest,
+    ListNotificationSubscriptionsRequest, ListRemoteMachinesRequest, LocalDaemonRequest,
+    LocalDaemonResponse, PersonInboxCardBody,
+};
+use crate::test_support::TestTempDir;
+use crate::transport::runtime_tools::RuntimeToolResult;
+
+struct ParityFixture {
+    _temp: TestTempDir,
+    _env_guard: crate::env_lock::EnvGuard,
+    root: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+    router: Arc<CommandRouter>,
+    auth: String,
+    session_id: String,
+    agent_id: String,
+}
+
+fn fixture(label: &str) -> ParityFixture {
+    let env_guard = crate::env_lock::lock();
+    let temp = TestTempDir::new(&format!("parity-{label}"));
+    let root = temp.path().to_path_buf();
+    let home = root.join("home");
+    let chariox_home = root.join("chariox-home");
+    let workspace = home.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(chariox_home.join("logs")).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", &chariox_home);
+    std::env::remove_var("XDG_DATA_HOME");
+
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let run = launch_test_provider(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "parity-model",
+    );
+    let auth = run.runtime_mcp_auth_token().unwrap().to_string();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    ParityFixture {
+        _temp: temp,
+        _env_guard: env_guard,
+        root,
+        workspace,
+        router,
+        auth,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+    }
+}
+
+impl ParityFixture {
+    async fn call_tool(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        self.router
+            .dispatch_authenticated_runtime_tool_call(&self.auth, tool, arguments)
+            .await
+    }
+
+    /// Runs `<family> <action> '<json>'` through chariox.room.run_command; a refusal is its error text.
+    async fn run(
+        &self,
+        family: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RuntimeToolResult, String> {
+        let mut arguments = arguments.as_object().cloned().unwrap_or_default();
+        let action = arguments
+            .remove("action")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap();
+        let command = format!(
+            "{family} {action} '{}'",
+            serde_json::Value::Object(arguments)
+        );
+        let result = self
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                &self.auth,
+                "chariox.room.run_command",
+                serde_json::json!({ "command": command }),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        // A refusal comes back as the room command's failure ({command, error}); a result the
+        // action itself reports (ok false with its own payload) stays a result.
+        match (
+            result.ok,
+            result.payload.get("command"),
+            result.payload["error"].as_str(),
+        ) {
+            (false, Some(_), Some(error)) => Err(error.to_owned()),
+            _ => Ok(result),
+        }
+    }
+
+    /// Runs one raw command line through chariox.room.run_command.
+    async fn run_line(&self, command: &str) -> RuntimeToolResult {
+        self.router
+            .dispatch_authenticated_runtime_tool_call(
+                &self.auth,
+                "chariox.room.run_command",
+                serde_json::json!({ "command": command }),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn person_request(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut command = KernelCommand::from_local_request("person-parity", None, None, &request);
+        command.caller = command
+            .caller
+            .with_connection_class(KernelConnectionClass::Terminal);
+        self.router.dispatch(command, request).await
+    }
+}
+
+/// An agent finds each command by what it wants to do, and reads its actions in the docs.
+#[tokio::test]
+async fn service_commands_are_found_through_command_search_and_docs() {
+    let f = fixture("discovery");
+    for (query, family, action) in [
+        ("empty the trash", "files", "empty_trash"),
+        (
+            "snooze or dismiss a notification",
+            "notifications",
+            "list_inbox",
+        ),
+        ("forget an offline machine", "machines", "undo_forget"),
+    ] {
+        let found = f
+            .call_tool(
+                "chariox.commands.search",
+                serde_json::json!({ "query": query }),
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = found.payload["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|doc| doc["name"].as_str())
+            .collect();
+        assert!(names.contains(&family), "{query}: {names:?}");
+        let docs = f
+            .call_tool(
+                "chariox.commands.docs",
+                serde_json::json!({ "command": family }),
+            )
+            .await
+            .unwrap();
+        assert!(docs.ok, "{:?}", docs.payload);
+        assert!(
+            docs.payload["description"]
+                .as_str()
+                .unwrap()
+                .contains(action),
+            "{family}: {:?}",
+            docs.payload
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_1139_files_mkdir_move_conflict_and_empty_trash() {
+    let f = fixture("files");
+    let created_dir = f.workspace.join("reports/q4");
+    let mkdir_res = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "mkdir", "path": created_dir.display().to_string() }),
+        )
+        .await
+        .unwrap();
+    assert!(mkdir_res.ok, "{:?}", mkdir_res.payload);
+    assert!(created_dir.is_dir());
+
+    // Kernel state / Vault paths are refused.
+    let state_dir = f.root.join("chariox-home/evil");
+    let refused = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "mkdir", "path": state_dir.display().to_string() }),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("state"), "{refused}");
+    assert!(!state_dir.exists());
+
+    // Rename / move + conflict resolution (fail, keep_both, replace).
+    let src1 = f.workspace.join("draft.txt");
+    let src2 = f.workspace.join("draft2.txt");
+    let src3 = f.workspace.join("draft3.txt");
+    std::fs::write(&src1, b"v1").unwrap();
+    std::fs::write(&src2, b"v2").unwrap();
+    std::fs::write(&src3, b"v3").unwrap();
+
+    let moved = f
+        .run(
+            "files",
+            serde_json::json!({
+                "action": "move",
+                "source": src1.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(moved.ok, "{:?}", moved.payload);
+    assert!(!src1.exists());
+    assert_eq!(std::fs::read(created_dir.join("final.txt")).unwrap(), b"v1");
+
+    // Name clash with conflict=fail leaves source and destination untouched.
+    let clash_fail = f
+        .run(
+            "files",
+            serde_json::json!({
+                "action": "move",
+                "source": src2.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+                "conflict": "fail",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!clash_fail.ok);
+    assert!(src2.exists());
+    assert_eq!(std::fs::read(created_dir.join("final.txt")).unwrap(), b"v1");
+
+    // Resolve with keep_both.
+    let keep_both = f
+        .run(
+            "files",
+            serde_json::json!({
+                "action": "move",
+                "source": src2.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+                "conflict": "keep_both",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(keep_both.ok, "{:?}", keep_both.payload);
+    assert!(!src2.exists());
+
+    // Resolve with replace.
+    let replaced = f
+        .run(
+            "files",
+            serde_json::json!({
+                "action": "move",
+                "source": src3.display().to_string(),
+                "destination_folder": created_dir.display().to_string(),
+                "name": "final.txt",
+                "conflict": "replace",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(replaced.ok, "{:?}", replaced.payload);
+    assert_eq!(std::fs::read(created_dir.join("final.txt")).unwrap(), b"v3");
+
+    // Person's ListKernelDirectory sees the exact moved & conflict-resolved entries.
+    let listed = f
+        .person_request(LocalDaemonRequest::ListKernelDirectory(
+            ListKernelDirectoryRequest {
+                path: created_dir.display().to_string(),
+                offset: 0,
+            },
+        ))
+        .await
+        .unwrap();
+    let names: Vec<String> = match listed {
+        LocalDaemonResponse::KernelDirectoryListed { entries, .. } => {
+            entries.into_iter().map(|e| e.name).collect()
+        }
+        other => panic!("expected directory listing, got {other:?}"),
+    };
+    assert!(names.contains(&"final.txt".to_string()), "{names:?}");
+    assert_eq!(names.len(), 2, "keep_both created a second file: {names:?}");
+
+    // Trash + empty_trash (and refusal outside Trash).
+    let to_trash = created_dir.join("final.txt");
+    let trashed = f
+        .call_tool(
+            "chariox.files.trash",
+            serde_json::json!({ "paths": [to_trash.display().to_string()] }),
+        )
+        .await
+        .unwrap();
+    assert!(trashed.ok, "{:?}", trashed.payload);
+    let trash_path = trashed.payload["trashed"][0]["trash_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(std::path::Path::new(&trash_path).exists());
+
+    let outside = f.workspace.join("outside.txt");
+    std::fs::write(&outside, b"keep").unwrap();
+    let outside_res = f
+        .run(
+            "files",
+            serde_json::json!({
+                "action": "empty_trash",
+                "trash_paths": [outside.display().to_string()],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!outside_res.ok, "{:?}", outside_res.payload);
+    assert!(outside.exists());
+
+    let emptied = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "empty_trash", "all": true }),
+        )
+        .await
+        .unwrap();
+    assert!(emptied.ok, "{:?}", emptied.payload);
+    assert!(!std::path::Path::new(&trash_path).exists());
+    assert!(outside.exists());
+}
+
+#[tokio::test]
+async fn row_1140_notifications_inbox_and_subscriptions() {
+    let f = fixture("notifications");
+
+    let notified = f
+        .call_tool(
+            "chariox.notify_person",
+            serde_json::json!({ "title": "Build finished", "body": "All checks passed" }),
+        )
+        .await
+        .unwrap();
+    assert!(notified.ok, "{:?}", notified.payload);
+    let card_id = notified.payload["card_id"].as_str().unwrap().to_string();
+
+    let listed = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "list_inbox" }),
+        )
+        .await
+        .unwrap();
+    assert!(listed.ok);
+    let cards = listed.payload["PersonInbox"]["cards"].as_array().unwrap();
+    assert!(cards.iter().any(|c| c["card_id"] == card_id));
+
+    let read = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "mark_read", "card_ids": [card_id] }),
+        )
+        .await
+        .unwrap();
+    assert!(read.ok);
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { cards, .. } => {
+            let card = cards.iter().find(|c| c.card_id == card_id).unwrap();
+            match &card.body {
+                PersonInboxCardBody::Notice(notice) => assert!(notice.read),
+                other => panic!("expected notice, got {other:?}"),
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let muted = f
+        .run(
+            "notifications",
+            serde_json::json!({
+                "action": "mute",
+                "agent_id": f.agent_id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(muted.ok);
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { mutes, .. } => {
+            assert_eq!(mutes.len(), 1);
+            assert_eq!(mutes[0].agent_id, f.agent_id);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let unmuted = f
+        .run(
+            "notifications",
+            serde_json::json!({
+                "action": "unmute",
+                "agent_id": f.agent_id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(unmuted.ok);
+
+    let dismissed = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "dismiss", "card_ids": [card_id] }),
+        )
+        .await
+        .unwrap();
+    assert!(dismissed.ok);
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { cards, mutes, .. } => {
+            assert!(cards.is_empty());
+            assert!(mutes.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let subs = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "list_subscriptions" }),
+        )
+        .await
+        .unwrap();
+    assert!(subs.ok);
+    let person_subs = f
+        .person_request(LocalDaemonRequest::ListNotificationSubscriptions(
+            ListNotificationSubscriptionsRequest,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(subs.payload, serde_json::to_value(person_subs).unwrap());
+}
+
+#[tokio::test]
+async fn row_1141_machines_processes_context_copy_and_forget_undo() {
+    let f = fixture("machines");
+
+    let procs = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "list_processes", "session_id": f.session_id }),
+        )
+        .await
+        .unwrap();
+    assert!(procs.ok, "{:?}", procs.payload);
+    assert!(procs.payload["telemetry"]["KernelResourceTelemetry"].is_object());
+    assert_eq!(procs.payload["rooms"].as_array().unwrap().len(), 1);
+
+    // Forget and undo-forget an offline remote machine, preserving pairing metadata.
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(PersistedMachineRegistration {
+            machine_id: "offline-laptop-1".into(),
+            display_name: Some("Offline Laptop".into()),
+            approved: true,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-1".into()),
+            public_key_thumbprint: Some("thumb-abc-123".into()),
+            paired_at_ms: Some(1_699_000_000_000),
+        });
+    })
+    .unwrap();
+    f.router
+        .remote_relay_inventory_projection
+        .restore_offline_machine(crate::local::OfflineMachineRecord {
+            machine_id: "offline-laptop-1".into(),
+            display_name: "Offline Laptop".into(),
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-1".into()),
+        });
+
+    let forgot = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "forget", "machine_ref": "offline-laptop-1" }),
+        )
+        .await
+        .unwrap();
+    assert!(forgot.ok, "{:?}", forgot.payload);
+    assert_eq!(
+        forgot.payload["RemoteMachineForgotten"]["machine_id"],
+        "offline-laptop-1"
+    );
+    match f
+        .person_request(LocalDaemonRequest::ListRemoteMachines(
+            ListRemoteMachinesRequest,
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::RemoteMachinesListed {
+            offline_machines, ..
+        } => {
+            assert!(
+                !offline_machines
+                    .iter()
+                    .any(|m| m.machine_id == "offline-laptop-1"),
+                "forgotten machine must disappear from person's ListRemoteMachines"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let undone = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "undo_forget", "machine_ref": "offline-laptop-1" }),
+        )
+        .await
+        .unwrap();
+    assert!(undone.ok, "{:?}", undone.payload);
+    assert_eq!(
+        undone.payload["RemoteMachineApproved"]["machine"]["machine_id"],
+        "offline-laptop-1"
+    );
+    assert!(!DaemonConfig::worker_machine_revoked("offline-laptop-1"));
+    let restored_entry = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-1")
+        .expect("restored registration persisted");
+    assert_eq!(
+        restored_entry.public_key_thumbprint.as_deref(),
+        Some("thumb-abc-123")
+    );
+    assert_eq!(restored_entry.paired_at_ms, Some(1_699_000_000_000));
+    assert_eq!(restored_entry.directory.as_deref(), Some("cloud:realm-1"));
+    match f
+        .person_request(LocalDaemonRequest::ListRemoteMachines(
+            ListRemoteMachinesRequest,
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::RemoteMachinesListed {
+            offline_machines, ..
+        } => {
+            assert!(
+                offline_machines
+                    .iter()
+                    .any(|m| m.machine_id == "offline-laptop-1"),
+                "undo_forget must restore the offline machine in person's ListRemoteMachines"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Gateway-forwarded path (another kernel receiving ForgetRemoteMachine then
+    // ApproveRemoteMachine) restores an offline machine and its pairing metadata identically.
+    f.person_request(LocalDaemonRequest::ForgetRemoteMachine(
+        crate::local::ForgetRemoteMachineRequest {
+            machine_ref: "offline-laptop-1".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    let forwarded_undo = f
+        .person_request(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "offline-laptop-1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    match forwarded_undo {
+        LocalDaemonResponse::RemoteMachineApproved { machine } => {
+            assert_eq!(machine.machine_id, "offline-laptop-1");
+            assert_eq!(machine.directory.as_deref(), Some("cloud:realm-1"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let restored_again = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-1")
+        .expect("forwarded restore persisted");
+    assert_eq!(
+        restored_again.public_key_thumbprint.as_deref(),
+        Some("thumb-abc-123")
+    );
+    assert_eq!(restored_again.paired_at_ms, Some(1_699_000_000_000));
+
+    // Context copy rejects missing payload cleanly and routes real owner_managed transfers through
+    // the exact StartManagedContextTransfer kernel path.
+    let bad_copy = f
+        .run("machines", serde_json::json!({ "action": "copy_context" }))
+        .await
+        .unwrap_err();
+    assert!(bad_copy.to_string().contains("ticket"), "{bad_copy}");
+
+    let owner_managed_json = serde_json::json!({
+        "target": {
+            "relayRealmId": "realm-1",
+            "machineId": "offline-laptop-1",
+            "kernelId": "kernel-remote-1",
+            "relayPublicKey": "pk-test",
+            "keyThumbprint": "thumb-test"
+        },
+        "contextSelection": {
+            "kernelContext": "source_kernel_without_credentials",
+            "developmentSetup": { "kind": "empty" }
+        }
+    });
+    let owner_copy = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "copy_context",
+                "owner_managed": owner_managed_json,
+            }),
+        )
+        .await
+        .unwrap_err();
+    let person_copy = f
+        .person_request(LocalDaemonRequest::StartManagedContextTransfer(Box::new(
+            crate::local::StartManagedContextTransferRequest {
+                ticket: None,
+                owner_managed: Some(serde_json::from_value(owner_managed_json).unwrap()),
+                interactive: true,
+                launch_id: None,
+            },
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        owner_copy,
+        crate::error::runtime_tool::message(&person_copy)
+    );
+    assert!(
+        owner_copy
+            .to_string()
+            .contains("source kernel is not connected to Chariox Cloud"),
+        "{owner_copy}"
+    );
+}
+
+/// Trashes a new file named `name` in the workspace and returns where it sits in the Trash.
+async fn trash_file(f: &ParityFixture, name: &str) -> std::path::PathBuf {
+    let file = f.workspace.join(name);
+    std::fs::write(&file, name.as_bytes()).unwrap();
+    let trashed = f
+        .call_tool(
+            "chariox.files.trash",
+            serde_json::json!({ "paths": [file.display().to_string()] }),
+        )
+        .await
+        .unwrap();
+    assert!(trashed.ok, "{:?}", trashed.payload);
+    std::path::PathBuf::from(
+        trashed.payload["trashed"][0]["trash_path"]
+            .as_str()
+            .unwrap(),
+    )
+}
+
+/// Review P1: a malformed targeted empty never empties the whole Trash.
+#[tokio::test]
+async fn empty_trash_refuses_a_malformed_target_and_keeps_every_item() {
+    let f = fixture("trash-target");
+    let first = trash_file(&f, "first.txt").await;
+    let second = trash_file(&f, "second.txt").await;
+    for arguments in [
+        serde_json::json!({ "action": "empty_trash" }),
+        serde_json::json!({ "action": "empty_trash", "path": first.display().to_string() }),
+        serde_json::json!({ "action": "empty_trash", "trash_paths": null }),
+        serde_json::json!({ "action": "empty_trash", "trash_paths": [] }),
+        serde_json::json!({ "action": "empty_trash", "all": false }),
+        serde_json::json!({ "action": "empty_trash", "all": true, "trash_paths": [first.display().to_string()] }),
+    ] {
+        let refused = f.run("files", arguments.clone()).await.unwrap_err();
+        assert!(!refused.is_empty(), "{arguments}");
+        assert!(
+            first.exists() && second.exists(),
+            "{arguments} removed a Trash item"
+        );
+    }
+    let removed = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "empty_trash", "trash_paths": [first.display().to_string()] }),
+        )
+        .await
+        .unwrap();
+    assert!(removed.ok, "{:?}", removed.payload);
+    assert!(!first.exists());
+    assert!(
+        second.exists(),
+        "a targeted empty removes only what it names"
+    );
+}
+
+/// Review P2: a selector a request cannot honour is refused, never dropped.
+#[tokio::test]
+async fn machines_refuse_selectors_that_would_broaden_or_redirect_the_request() {
+    let f = fixture("machines-selectors");
+    for arguments in [
+        serde_json::json!({ "action": "teardown_providers", "agent_id": f.agent_id }),
+        serde_json::json!({ "action": "copy_context", "destination_machine": "laptop" }),
+        serde_json::json!({ "action": "stop_processes", "session_id": f.session_id }),
+        serde_json::json!({ "action": "list_remote", "machine_ref": "laptop" }),
+    ] {
+        let refused = f.run("machines", arguments.clone()).await.unwrap_err();
+        assert!(!refused.is_empty(), "{arguments}");
+    }
+}
+
+/// Review P2: mute is a setting of the caller's own Room, never another Room of the same owner.
+#[tokio::test]
+async fn notifications_mute_stays_in_the_callers_room() {
+    let f = fixture("mute-room");
+    let (other_room, other_agent) = match f
+        .person_request(LocalDaemonRequest::CreateSession(
+            CreateSessionRequest::new(f.workspace.to_string_lossy(), f.workspace.to_string_lossy()),
+        ))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
+            (session.id().to_owned(), agent.id().to_owned())
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_ne!(other_room, f.session_id);
+    let refused = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "mute", "agent_id": other_agent }),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not an agent of your Room"), "{refused}");
+    let with_room = f
+        .run(
+            "notifications",
+            serde_json::json!({ "action": "mute", "session_id": other_room, "agent_id": other_agent }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!with_room.is_empty());
+    match f
+        .person_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::PersonInbox { mutes, .. } => assert!(mutes.is_empty(), "{mutes:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Review P2: undo restores only a machine forgotten here, named without ambiguity.
+#[tokio::test]
+async fn undo_forget_needs_an_unambiguous_forgotten_machine() {
+    let f = fixture("undo-forget");
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(PersistedMachineRegistration {
+            machine_id: "pending-1".into(),
+            display_name: Some("Pending Desktop".into()),
+            approved: false,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-1".into()),
+            public_key_thumbprint: None,
+            paired_at_ms: None,
+        });
+    })
+    .unwrap();
+    let never_forgotten = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "undo_forget", "machine_ref": "pending-1" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(never_forgotten.contains("forgotten"), "{never_forgotten}");
+    assert!(DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .any(|m| m.machine_id == "pending-1" && !m.approved));
+
+    for id in ["twin-a", "twin-b"] {
+        f.router
+            .runtime_state()
+            .remember_forgotten_remote_machine(PersistedMachineRegistration {
+                machine_id: id.into(),
+                display_name: Some("Twin Laptop".into()),
+                approved: true,
+                last_seen_ms: 1_700_000_000_000,
+                directory: Some("cloud:realm-1".into()),
+                public_key_thumbprint: None,
+                paired_at_ms: None,
+            });
+    }
+    let ambiguous = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "undo_forget", "machine_ref": "Twin Laptop" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.contains("twin-a") && ambiguous.contains("twin-b"),
+        "{ambiguous}"
+    );
+    for id in ["twin-a", "twin-b"] {
+        assert_eq!(
+            f.router
+                .runtime_state()
+                .forgotten_remote_machine_id(id)
+                .as_deref(),
+            Ok(id),
+            "a refused undo keeps both forgotten"
+        );
+    }
+}
+
+/// Review P2: a Room whose resources cannot be read is a failure, not an empty success.
+#[tokio::test]
+async fn list_processes_reports_a_room_it_cannot_read() {
+    let f = fixture("list-processes");
+    let missing = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "list_processes", "session_id": "no-such-room" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!missing.is_empty());
+    let all = f
+        .run(
+            "machines",
+            serde_json::json!({ "action": "list_processes" }),
+        )
+        .await
+        .unwrap();
+    assert!(all.ok, "{:?}", all.payload);
+    assert!(all.payload["room_failures"].is_array(), "{:?}", all.payload);
+    assert!(all.payload["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|room| room["session_id"] == f.session_id.as_str()));
+}
+
+/// The JSON is free text: an apostrophe needs no escape, quoted or not, and the family name is
+/// read as the registry reads it, whatever its case.
+#[tokio::test]
+async fn service_command_arguments_are_the_rest_of_the_line() {
+    let f = fixture("command-line");
+    let quoted = f.workspace.join("Miguel's notes");
+    let bare = f.workspace.join("it's done");
+    for (line, dir) in [
+        (
+            format!("files mkdir '{{\"path\":\"{}\"}}'", quoted.display()),
+            &quoted,
+        ),
+        (
+            format!("Files mkdir {{\"path\":\"{}\"}}", bare.display()),
+            &bare,
+        ),
+    ] {
+        let made = f.run_line(&line).await;
+        assert!(made.ok, "{line}: {:?}", made.payload);
+        assert!(dir.is_dir(), "{line}");
+    }
+}
+
+/// The audit keeps the command and its outcome, not what it returned.
+#[tokio::test]
+async fn service_command_audit_keeps_the_outcome_not_the_result() {
+    let f = fixture("command-audit");
+    assert!(f.run_line("notifications list_inbox").await.ok);
+    let events = f
+        .router
+        .app
+        .lock()
+        .await
+        .durable_state_store()
+        .load_events_after(0)
+        .unwrap();
+    let audit = events
+        .iter()
+        .find(|event| {
+            event.kind == "metaagent.command.executed"
+                && event.payload["command"] == "notifications list_inbox"
+        })
+        .expect("the command is audited");
+    assert_eq!(audit.payload["status"], "succeeded");
+    assert_eq!(audit.payload["result"], serde_json::json!({ "ok": true }));
+}
+
+/// The agent's run, inserted with no turn running, so a completion check can be its active turn.
+fn fixture_in_completion_check(label: &str) -> ParityFixture {
+    let env_guard = crate::env_lock::lock();
+    let temp = TestTempDir::new(&format!("parity-{label}"));
+    let root = temp.path().to_path_buf();
+    let home = root.join("home");
+    let workspace = home.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(root.join("chariox-home/logs")).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", root.join("chariox-home"));
+    std::env::remove_var("XDG_DATA_HOME");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let auth = format!("parity-token-{label}");
+    let launch = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "dev-stub",
+        "default",
+        "parity-model",
+    )
+    .with_agent_id(agent.id())
+    .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:1/mcp",
+        &auth,
+    ));
+    let launched = crate::provider::ProviderLaunchResult {
+        endpoint_mode: crate::provider::AgentEndpointMode::External,
+        process_label: "dev-stub".into(),
+        pty_target: None,
+        pty_program: None,
+        pty_args: Vec::new(),
+        pty_env: std::collections::BTreeMap::new(),
+        pty_env_remove: Vec::new(),
+        working_directory: None,
+        structured_endpoint: Some("stdio://dev-stub".into()),
+    };
+    let mut run = crate::provider::RuntimeProviderRun::new("run-parity-check", &launch, launched);
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        8,
+    ));
+    router.provider_run_projection.update(run);
+    router
+        .runtime_state()
+        .start_completion_check_for_test(session.id(), agent.id());
+    ParityFixture {
+        _temp: temp,
+        _env_guard: env_guard,
+        root,
+        workspace,
+        router,
+        auth,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+    }
+}
+
+/// A completion check judges the turn: no room command runs in it, whatever its family, and
+/// nothing it names happens.
+#[tokio::test]
+async fn a_completion_check_runs_no_room_command() {
+    let f = fixture_in_completion_check("completion-check");
+    let folder = f.workspace.join("made-in-a-check");
+    for line in [
+        format!("files mkdir '{{\"path\":\"{}\"}}'", folder.display()),
+        "notifications list_inbox".to_owned(),
+        "machines list_remote".to_owned(),
+        "room list".to_owned(),
+        "agent list".to_owned(),
+        "skills list".to_owned(),
+        "prompt agent-1 hello".to_owned(),
+    ] {
+        let refused = f.run_line(&line).await;
+        assert!(!refused.ok, "{line}: {:?}", refused.payload);
+        assert!(
+            refused.payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("completion_check")),
+            "{line}: {:?}",
+            refused.payload
+        );
+    }
+    assert!(!folder.exists(), "a refused command made its folder");
+}
+
+#[tokio::test]
+async fn row_1172_files_sync_on_demand_command_and_zero_budget_impact() {
+    let f = fixture("files-sync-on-demand");
+
+    // Folder sync is an on-demand `files` service command, never listed as a top-level MCP tool.
+    assert!(
+        !crate::runtime::state::machine_files_tools::is_files_tool("chariox.files.sync"),
+        "chariox.files.sync must not be registered as a top-level MCP tool"
+    );
+    assert!(
+        !crate::runtime::state::machine_files_tools::files_tool_specs()
+            .iter()
+            .any(|spec| spec.name == "chariox.files.sync"),
+        "chariox.files.sync must not appear in files_tool_specs()"
+    );
+
+    // Command docs expose the six folder sync actions under `files`.
+    let docs = f
+        .call_tool(
+            "chariox.commands.docs",
+            serde_json::json!({ "command": "files" }),
+        )
+        .await
+        .unwrap();
+    assert!(docs.ok, "{docs:?}");
+    let docs_text = docs.payload.to_string();
+    for action in [
+        "sync_create",
+        "sync_list",
+        "sync_status",
+        "sync_pause",
+        "sync_resume",
+        "sync_remove",
+    ] {
+        assert!(
+            docs_text.contains(action),
+            "files command docs must document {action}: {docs_text}"
+        );
+    }
+
+    // `files sync_list` executes through chariox.room.run_command -> ListFolderSyncs.
+    let listed = f
+        .run("files", serde_json::json!({ "action": "sync_list" }))
+        .await
+        .unwrap();
+    assert!(listed.ok, "{listed:?}");
+    assert_eq!(
+        listed.payload["FolderSyncs"]["syncs"],
+        serde_json::json!([])
+    );
+
+    // Validation errors on missing required fields.
+    let missing_path = f
+        .run("files", serde_json::json!({ "action": "sync_create" }))
+        .await
+        .unwrap_err();
+    assert!(missing_path.contains("path"), "{missing_path}");
+    let missing_machines = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "sync_create", "path": "~/docs" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(missing_machines.contains("machines"), "{missing_machines}");
+
+    // Missing sync_id errors match the person's LocalDaemonRequest path verbatim.
+    for (action, person_req) in [
+        (
+            "sync_status",
+            LocalDaemonRequest::GetFolderSyncStatus(crate::local::GetFolderSyncStatusRequest {
+                sync_id: "missing-sync".into(),
+            }),
+        ),
+        (
+            "sync_pause",
+            LocalDaemonRequest::SetFolderSyncPaused(crate::local::SetFolderSyncPausedRequest {
+                sync_id: "missing-sync".into(),
+                paused: true,
+            }),
+        ),
+        (
+            "sync_resume",
+            LocalDaemonRequest::SetFolderSyncPaused(crate::local::SetFolderSyncPausedRequest {
+                sync_id: "missing-sync".into(),
+                paused: false,
+            }),
+        ),
+        (
+            "sync_remove",
+            LocalDaemonRequest::RemoveFolderSync(crate::local::RemoveFolderSyncRequest {
+                sync_id: "missing-sync".into(),
+            }),
+        ),
+    ] {
+        let agent_err = f
+            .run(
+                "files",
+                serde_json::json!({ "action": action, "sync_id": "missing-sync" }),
+            )
+            .await
+            .unwrap_err();
+        let person_err = f.person_request(person_req).await.unwrap_err();
+        assert_eq!(
+            agent_err,
+            crate::error::runtime_tool::message(&person_err),
+            "{action} must match person LocalDaemonRequest error"
+        );
+    }
+}

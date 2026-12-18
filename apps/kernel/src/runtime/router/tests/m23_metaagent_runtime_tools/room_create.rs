@@ -1,4 +1,4 @@
-// L13-P2 / RC1-RC6: an owner's room agent creates Rooms of its own and deletes only those.
+// L13-P2 / RC1-RC6 + Row 598: an owner's room agent creates Rooms and deletes any of its owner's Rooms.
 // Rooms from `world`: `room` (a -> {b -> {d}, s}, peer) and `other_room` (q), one owner.
 use super::subtree::{error_text, launch, room_command, world, World};
 use super::*;
@@ -107,7 +107,7 @@ async fn rc2() {
 }
 
 #[test]
-fn rc3_a_creator_and_the_agents_above_it_delete_only_its_rooms() {
+fn rc3_an_owners_agent_deletes_any_of_the_owners_rooms() {
     run_large_stack_async_test("room-create-rc3", rc3);
 }
 async fn rc3() {
@@ -115,16 +115,10 @@ async fn rc3() {
     let d = world.ids["d"].clone();
     let token = launch(&world.app, &world.room, &d).await;
     world.tokens.insert("d", token);
-    // b (below a) creates; a, above b, may delete; d below b and the peer may not.
+    // Row 598: any of the owner's agents may delete Rooms created by peers, descendants, or the owner.
     let by_b = created_room(&room_command(&world, "b", "room create --name ByB").await);
-    for who in ["d", "peer", "q"] {
-        let refused = room_command(&world, who, &format!("room delete {by_b}")).await;
-        assert!(!refused.ok, "{who}: {refused:?}");
-        assert!(error_text(&refused).contains("owner"), "{who}: {refused:?}");
-    }
-    assert_eq!(room_of(&world, &by_b).await.id(), by_b);
-    let deleted = room_command(&world, "a", &format!("room delete {by_b}")).await;
-    assert!(deleted.ok, "{deleted:?}");
+    let deleted_by_peer = room_command(&world, "peer", &format!("room delete {by_b}")).await;
+    assert!(deleted_by_peer.ok, "{deleted_by_peer:?}");
     assert!(world
         .app
         .lock()
@@ -132,29 +126,61 @@ async fn rc3() {
         .sessions()
         .get_session(&by_b)
         .is_err());
-    // The creator deletes its own.
-    let own = created_room(&room_command(&world, "a", "room create --name Own").await);
-    let deleted = room_command(&world, "a", &format!("room delete {own}")).await;
-    assert!(deleted.ok, "{deleted:?}");
-    // Rooms nobody created, and the room the caller runs in, stay the owner's.
-    for target in [world.other_room.clone(), world.room.clone()] {
-        let refused = room_command(&world, "a", &format!("room delete {target}")).await;
-        assert!(!refused.ok, "{target}: {refused:?}");
-        assert!(
-            error_text(&refused).contains("owner"),
-            "{target}: {refused:?}"
-        );
-        assert_eq!(room_of(&world, &target).await.id(), target);
-    }
+
+    // A descendant (d) deletes a Room created by a.
+    let by_a = created_room(&room_command(&world, "a", "room create --name ByA").await);
+    let deleted_by_d = room_command(&world, "d", &format!("room delete {by_a}")).await;
+    assert!(deleted_by_d.ok, "{deleted_by_d:?}");
+    assert!(world
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&by_a)
+        .is_err());
+
+    // An owner's agent deletes an owner-created Room (not created by any agent), and may also
+    // delete its own owner-created Room (PA8 / Row 598).
+    let deleted_other =
+        room_command(&world, "a", &format!("room delete {}", world.other_room)).await;
+    assert!(deleted_other.ok, "{deleted_other:?}");
+    assert!(world
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&world.other_room)
+        .is_err());
+
+    let deleted_own = world
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &world.tokens["a"],
+            "chariox.room.run_command",
+            serde_json::json!({"command": format!("room delete {}", world.room)}),
+        )
+        .await;
+    assert!(
+        matches!(deleted_own, Err(DaemonError::AgentNotFound { .. }))
+            || deleted_own.as_ref().is_ok_and(|result| result.ok),
+        "deleting caller's own Room must delete it (and end the caller): {deleted_own:?}"
+    );
+    assert!(world
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&world.room)
+        .is_err());
 }
 
 #[test]
-fn rc3b_an_ancestor_in_another_room_deletes_the_room_its_descendant_created() {
+fn rc3b_cross_room_owner_agents_delete_any_same_owner_room() {
     run_large_stack_async_test("room-create-rc3b", rc3b);
 }
 async fn rc3b() {
     let mut world = world("room-create-rc3b").await;
-    // a (in `room`) starts xb in `other_room`: xb keeps a as its parent across the Rooms.
+    // a (in `room`) starts xb in `other_room`; xb creates two Rooms.
     let spawned = room_command(
         &world,
         "a",
@@ -178,24 +204,169 @@ async fn rc3b() {
         .to_string();
     let token = launch(&world.app, &world.other_room, &xb).await;
     world.tokens.insert("xb", token);
-    let by_xb = created_room(&room_command(&world, "xb", "room create --name ByXb").await);
-    // q shares xb's Room but is not above it; peer is a sibling of a's subtree: neither deletes.
-    for who in ["q", "peer"] {
-        let refused = room_command(&world, who, &format!("room delete {by_xb}")).await;
-        assert!(!refused.ok, "{who}: {refused:?}");
-        assert!(error_text(&refused).contains("owner"), "{who}: {refused:?}");
-    }
-    assert_eq!(room_of(&world, &by_xb).await.id(), by_xb);
-    // a is above xb although they run in different Rooms.
-    let deleted = room_command(&world, "a", &format!("room delete {by_xb}")).await;
-    assert!(deleted.ok, "{deleted:?}");
+    let by_xb_1 = created_room(&room_command(&world, "xb", "room create --name ByXb1").await);
+    let by_xb_2 = created_room(&room_command(&world, "xb", "room create --name ByXb2").await);
+    // Row 598: both a peer in the same owner's tree (peer) and an ancestor across Rooms (a)
+    // can delete the owner's Rooms.
+    let deleted_by_peer = room_command(&world, "peer", &format!("room delete {by_xb_1}")).await;
+    assert!(deleted_by_peer.ok, "{deleted_by_peer:?}");
     assert!(world
         .app
         .lock()
         .await
         .sessions()
-        .get_session(&by_xb)
+        .get_session(&by_xb_1)
         .is_err());
+    let deleted_by_a = room_command(&world, "a", &format!("room delete {by_xb_2}")).await;
+    assert!(deleted_by_a.ok, "{deleted_by_a:?}");
+    assert!(world
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&by_xb_2)
+        .is_err());
+}
+
+#[test]
+fn rc3c_guest_non_owner_and_other_owner_room_deletes_stay_refused() {
+    run_large_stack_async_test("room-create-rc3c", rc3c);
+}
+async fn rc3c() {
+    let mut world = world("room-create-rc3c").await;
+    let by_a = created_room(&room_command(&world, "a", "room create --name ByA").await);
+    let foreign_room = {
+        let mut app = world.app.lock().await;
+        let ws = app
+            .sessions()
+            .get_session(&world.room)
+            .unwrap()
+            .workspace_id()
+            .to_string();
+        let (session, _) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(&ws, &ws).with_owner_user_id("other-owner"))
+            .unwrap();
+        session.id().to_string()
+    };
+
+    // An owner's agent cannot delete a Room owned by another user (refused by session membership
+    // on the command path AND by authorize_room_delete as defense-in-depth).
+    let refused_foreign = room_command(&world, "a", &format!("room delete {foreign_room}")).await;
+    assert!(!refused_foreign.ok, "{refused_foreign:?}");
+    let direct_foreign = world
+        .router
+        .runtime_state
+        .authorize_room_agent_request(
+            &world.ids["a"],
+            &LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
+                session_ref: foreign_room.clone(),
+                workspace_id: None,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(direct_foreign.contains("owner"), "{direct_foreign}");
+    assert_eq!(room_of(&world, &foreign_room).await.id(), foreign_room);
+
+    // Guest-owned and non-owner agents cannot delete either owner-created or agent-created Rooms.
+    for (alias, owner) in [("guest", "guest"), ("stranger", "someone-else")] {
+        let agent = {
+            let mut app = world.app.lock().await;
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(&world.room, "dev-stub")
+                        .with_alias(alias)
+                        .with_owner_user_id(owner),
+                )
+                .unwrap()
+        };
+        let token = launch(&world.app, &world.room, agent.id()).await;
+        world.tokens.insert(alias, token);
+        for target in [world.other_room.clone(), by_a.clone(), world.room.clone()] {
+            let refused = room_command(&world, alias, &format!("room delete {target}")).await;
+            assert!(!refused.ok, "{alias} -> {target}: {refused:?}");
+            let direct = world
+                .router
+                .runtime_state
+                .authorize_room_agent_request(
+                    agent.id(),
+                    &LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
+                        session_ref: target.clone(),
+                        workspace_id: None,
+                    }),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                direct.contains("owner"),
+                "{alias} direct -> {target}: {direct}"
+            );
+            assert_eq!(room_of(&world, &target).await.id(), target);
+        }
+    }
+
+    // An owner's agent driven by a guest-submitted prompt cannot delete any Room.
+    let guest_driven_token = {
+        let mut app = world.app.lock().await;
+        let mut room = app.session_state_store().get_session(&world.room).unwrap();
+        room.add_member("guest-user", None, crate::session::CollaborationLevel::Full);
+        app.sessions_mut().restore_session(room);
+        let guest_driven = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(&world.room, "dev-stub").with_alias("guest-driven"),
+            )
+            .unwrap();
+        let run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &world.room,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "room-model",
+                )
+                .with_agent_id(guest_driven.id()),
+            )
+            .unwrap();
+        let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+        app.update_provider_run_projection(run);
+        let guest_attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::for_user(
+                &world.room,
+                "guest-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                "guest-user",
+            ))
+            .unwrap();
+        let outcome = app
+            .submit_prompt(
+                &world.room,
+                guest_attachment.id(),
+                Some(guest_driven.id()),
+                "delete room",
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                crate::session::PromptSubmissionOutcome::Started { ref prompt }
+                    if prompt.source_user_id() == Some("guest-user")
+            ),
+            "expected guest prompt to start as active turn: {outcome:?}"
+        );
+        token
+    };
+    world.tokens.insert("guest-driven", guest_driven_token);
+    for target in [world.other_room.clone(), by_a.clone()] {
+        let refused = room_command(&world, "guest-driven", &format!("room delete {target}")).await;
+        assert!(!refused.ok, "guest prompt -> {target}: {refused:?}");
+        assert!(
+            error_text(&refused).contains("owner"),
+            "guest prompt -> {target}: {refused:?}"
+        );
+        assert_eq!(room_of(&world, &target).await.id(), target);
+    }
 }
 
 #[test]

@@ -15,12 +15,12 @@ pub(crate) struct WorkingQuestion {
 }
 
 /// Work of `t` that runs without its turn and reports its end to its task. A blocked task's wake
-/// for such an end is retired, so blocking would stop the agent from collecting it. A timer is no
-/// work, and a reply or a followed peer reaches a blocked agent as it reaches any other.
+/// for such an end is retired, so blocking would stop the agent from collecting it. A timer or a
+/// person's card is no work, and a reply or a followed peer reaches a blocked agent as it reaches any other.
 pub(super) fn runs_other_work(t: &AgentTaskExecution) -> bool {
     t.obligations
         .iter()
-        .any(|o| o.outlives_turn() && o.kind != "timer")
+        .any(|o| o.outlives_turn() && o.kind != "timer" && !o.is_person_card())
 }
 
 /// Whether a question of the working task `t` can stay open beside its other work.

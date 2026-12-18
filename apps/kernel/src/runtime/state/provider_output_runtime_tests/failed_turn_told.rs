@@ -1,0 +1,292 @@
+//! Row 1272: a turn the kernel ended in failure without a final answer is told at once, with its
+//! reason: to the parent through `child_finished`, else to the agents whose messages started the
+//! turn, else to the owner's Inbox. The Room always reads why it stopped. A person's Stop and a
+//! turn that answered tell nobody.
+use super::child_finished::{family, team_with, Team};
+use super::*;
+use crate::durable_state::agent_lifecycle::InboxEvent;
+
+/// What the Antigravity stall watchdog (`settle_stalled_antigravity_turn`) ends a silent turn with.
+const STALL_REASON: &str = "Antigravity stopped emitting runtime events for 120 s without completing the active turn; the turn was settled so queued messages can continue";
+
+fn stall() -> crate::provider::TurnOutcome {
+    crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, true, STALL_REASON)
+}
+
+/// Ends the running turn `prompt` of `agent` on its run the way a provider batch's terminal
+/// failure does.
+async fn fail_turn(
+    runtime: &KernelRuntimeState,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+    outcome: crate::provider::TurnOutcome,
+) {
+    let run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(room, agent)
+        .expect("the agent has a run");
+    let ended = runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            room,
+            run.id(),
+            &outcome.reason.clone(),
+            false,
+            Some(prompt),
+            None,
+            Some(outcome),
+        )
+        .await
+        .unwrap();
+    assert!(ended, "the turn {prompt} was the agent's running turn");
+}
+
+/// The lead agent (the team's parent, which has no parent of its own) is parked; the working
+/// child messages it through the real tool, and the message starts the lead's turn.
+async fn lead_turn_started_by_a_message(team: &Team) -> String {
+    let token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let sent = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.send_agent_message",
+            serde_json::json!({
+                "agent": team.parent,
+                "origin_prompt_id": team.child_prompt.id(),
+                "message": "Please review the parser change.",
+                "urgent": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(sent.ok, "{:?}", sent.payload);
+    let message = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.parent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "message" && event.source_id == team.child)
+        .expect("the message reached the lead");
+    let prompt = message.prompt_id.expect("the message started a turn");
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    assert_eq!(
+        team.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &team.parent)
+            .map(|prompt| prompt.id().to_owned())
+            .as_deref(),
+        Some(prompt.as_str()),
+        "the message's turn runs"
+    );
+    prompt
+}
+
+fn told(team: &Team, agent: &str) -> Vec<InboxEvent> {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, agent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "message_turn_failed")
+        .collect()
+}
+
+fn owner_notices(
+    runtime: &KernelRuntimeState,
+    room: &str,
+) -> Vec<crate::durable_state::StoredNotice> {
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    runtime
+        .owned
+        .durable_state_store
+        .person_inbox_state(&owner, crate::session::unix_epoch_ms())
+        .unwrap()
+        .notices
+        .into_iter()
+        .filter(|notice| notice.card_id.starts_with("turn_failed_"))
+        .collect()
+}
+
+#[tokio::test]
+async fn row1272_a_the_sender_of_a_stalled_turns_message_is_told_once_with_the_reason() {
+    let team = team_with("row1272-sender-told", None, false).await;
+    let prompt = lead_turn_started_by_a_message(&team).await;
+
+    fail_turn(&team.runtime, &team.room, &team.parent, &prompt, stall()).await;
+
+    let events = told(&team, &team.child);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.urgent, "the sender is woken, not left to find it");
+    assert_eq!(event.source_id, team.parent);
+    assert_eq!(event.payload["agent_id"], team.parent.as_str());
+    assert_eq!(event.payload["room_id"], team.room.as_str());
+    assert_eq!(event.payload["prompt_id"], prompt.as_str());
+    assert_eq!(event.payload["outcome"]["kind"], "other");
+    let reason = event.payload["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(STALL_REASON), "{reason}");
+    assert!(
+        event.attempted_at_ms.is_some(),
+        "the sender's working turn is steered at once, not on a later sweep: {event:?}"
+    );
+    let notices = team.runtime.session_notices_for_test(&team.room);
+    let line = format!(
+        "{} stopped: {STALL_REASON}",
+        team.runtime.agent_notice_name(&team.parent)
+    );
+    assert!(
+        notices.iter().any(|notice| notice.starts_with(&line)),
+        "the Room reads why it stopped: {notices:?}"
+    );
+    assert!(
+        owner_notices(&team.runtime, &team.room).is_empty(),
+        "an agent was told, so the owner's Inbox is not"
+    );
+
+    // A settlement that runs again tells nobody twice.
+    let task = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&team.room, &team.parent, &prompt)
+        .unwrap()
+        .unwrap();
+    let source = crate::session::PromptQueueItem::new(
+        &prompt,
+        "row1272-client",
+        &team.parent,
+        "",
+        crate::session::PromptStatus::Running,
+    );
+    Box::pin(team.runtime.finish_failed_agent_task_settlement(
+        Some((task, false)),
+        &source,
+        Some(&stall()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(told(&team, &team.child).len(), 1);
+}
+
+#[tokio::test]
+async fn row1272_b_a_childs_stalled_turn_reaches_its_parent_as_a_failure_with_the_reason() {
+    let team = team_with("row1272-child-stalled", None, true).await;
+
+    fail_turn(
+        &team.runtime,
+        &team.room,
+        &team.child,
+        team.child_prompt.id(),
+        stall(),
+    )
+    .await;
+
+    let events = super::child_finished::child_finished(&team);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let payload = &events[0].payload;
+    assert_eq!(
+        payload["success"], false,
+        "a kernel-ended turn is a failure"
+    );
+    assert_eq!(payload["outcome"]["kind"], "other", "not a person's cancel");
+    assert_eq!(payload["outcome"]["reason"], STALL_REASON);
+    assert!(
+        told(&team, &team.parent).is_empty() && owner_notices(&team.runtime, &team.room).is_empty(),
+        "a child's parent hears it once, through child_finished"
+    );
+    let notices = team.runtime.session_notices_for_test(&team.room);
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with(&format!("child stopped: {STALL_REASON}"))),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn row1272_c_a_persons_stop_and_an_answered_turn_tell_nobody() {
+    let team = team_with("row1272-stop", None, false).await;
+    let prompt = lead_turn_started_by_a_message(&team).await;
+    // The person's Stop from Health ends the turn cancelled, through the same failure entry.
+    fail_turn(
+        &team.runtime,
+        &team.room,
+        &team.parent,
+        &prompt,
+        crate::provider::TurnOutcome::cancelled(),
+    )
+    .await;
+    assert!(told(&team, &team.child).is_empty());
+    assert!(owner_notices(&team.runtime, &team.room).is_empty());
+    let notices = team.runtime.session_notices_for_test(&team.room);
+    assert!(
+        notices.iter().all(|notice| !notice.contains(" stopped: ")),
+        "a Stop keeps its plain line: {notices:?}"
+    );
+
+    let team = team_with("row1272-answered", None, false).await;
+    lead_turn_started_by_a_message(&team).await;
+    team.runtime
+        .end_agent_turn_for_tests(&team.room, &team.parent, false)
+        .await
+        .unwrap();
+    assert!(told(&team, &team.child).is_empty());
+    assert!(owner_notices(&team.runtime, &team.room).is_empty());
+}
+
+#[tokio::test]
+async fn row1272_d_a_persons_turn_that_stalls_reaches_the_owners_inbox() {
+    // A lone lead runs the turn the person started; no agent sent it anything.
+    let team = family("row1272-person-turn", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    let prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, lead)
+        .expect("the lead's turn runs")
+        .id()
+        .to_owned();
+
+    fail_turn(runtime, room, lead, &prompt, stall()).await;
+
+    let notices = owner_notices(runtime, room);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].title,
+        format!("{} stopped", runtime.agent_notice_name(lead))
+    );
+    assert!(notices[0]
+        .body
+        .as_deref()
+        .is_some_and(|body| body.contains(STALL_REASON)));
+    assert_eq!(notices[0].agent_id, lead);
+    assert!(runtime
+        .session_notices_for_test(room)
+        .iter()
+        .any(|notice| notice.contains(&format!("stopped: {STALL_REASON}"))));
+}
