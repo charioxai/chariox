@@ -5075,3 +5075,79 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1319: Mirror2 holds focus-only click deltas on both initial drain and long-poll wake, and skips hold on synchronous ops', async () => {
+  const { inflateRawSync } = await import('node:zlib');
+  const decode = p => p.encoding === 'deflate' ? JSON.parse(inflateRawSync(Buffer.from(p.packet_base64, 'base64')).toString('utf8')) : p;
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', ref: 'm', frame: { id: 'f0', loaderId: 'D1', url: tab.url }, cssFailed: false };
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 800, height: 600 }), scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]),
+    layoutRevisions: new Map(),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
+  };
+  const stream = { id: 's', scope: 'scope', tab_id: 't', world };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.stream(stream);
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.tiles = async () => [];
+  mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+
+  const base = { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+  const queue = [];
+  const waitCalls = [];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.snapshot(')) {
+      return { root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'element', tag: 'button' }], ...base, snapshot_complete: true };
+    }
+    if (expr.includes('.waitDrain(')) {
+      waitCalls.push(expr);
+      return queue.shift() ?? base;
+    }
+    if (expr.includes('.drain(')) return queue.shift() ?? base;
+    return false;
+  };
+
+  // Initial snapshot.
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 0, wait_ms: 50 }, 'scope');
+  assert.equal(p1.sequence, 1);
+
+  // 1. Initial drain returns focus-only with pressed=25 -> holds via waitDrain(25) and merges overlay op into one packet.
+  queue.push(
+    { ...base, focused: 'n2', pressed: 25 },
+    { ...base, focused: 'n2', ops: [{ op: 'attr', id: 'n2', name: 'aria-expanded', value: 'true' }], pressed: 0 },
+  );
+  waitCalls.length = 0;
+  const p2 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 200 }, 'scope'));
+  assert.equal(p2.focused, 'n2');
+  assert.equal(p2.ops.some(op => op.op === 'attr' && op.name === 'aria-expanded'), true);
+  assert.equal(waitCalls.length, 1);
+  assert.match(waitCalls[0], /\.waitDrain\(25\b/);
+
+  // 2. Armed long-poll wakes with focus-only + pressed=22 -> finishes click hold with waitDrain(22) and merges overlay.
+  queue.push(
+    { ...base, focused: 'n2', pressed: 0 }, // initial drain: empty (focus unchanged) -> enters while long-poll
+    { ...base, focused: 'n1', pressed: 22 }, // long-poll wake: focus moved during active click hold, no ops yet
+    { ...base, focused: 'n1', ops: [{ op: 'text', id: 'n2', text: 'overlay' }], pressed: 0 }, // hold follow-up
+  );
+  waitCalls.length = 0;
+  const p3 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 200 }, 'scope'));
+  assert.equal(p3.focused, 'n1');
+  assert.equal(p3.ops.some(op => op.op === 'text' && op.text === 'overlay'), true);
+  assert.equal(waitCalls.length, 2);
+  assert.match(waitCalls[1], /\.waitDrain\(22\b/);
+
+  // 3. Synchronous click mutation (ops present) skips the hold with zero waitDrain calls.
+  queue.push({ ...base, focused: 'n2', ops: [{ op: 'text', id: 'n2', text: 'sync' }], pressed: 0 });
+  waitCalls.length = 0;
+  const p4 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 200 }, 'scope'));
+  assert.equal(p4.ops.some(op => op.op === 'text' && op.text === 'sync'), true);
+  assert.equal(waitCalls.length, 0);
+});
