@@ -126,6 +126,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
          audio/chariox-voice-stream audio/chariox-voice-stream.conf \
+         network/nm-wifi-powersave.sh network/nm-wifi-powersave.conf \
          network/nm-connectivity.sh network/nm-connectivity.conf \
          network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
          network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
@@ -340,6 +341,7 @@ fi
 # --- 3e. Network: NetworkManager checks the internet on each network, so a Wi-Fi without upstream gives the default
 # route to mobile data and the kernel's connection follows (row 1086). Its own script: the container test runs it.
 if (( DRY )); then bash "$here/network/nm-connectivity.sh" --dry-run; else bash "$here/network/nm-connectivity.sh"; fi
+if (( DRY )); then bash "$here/network/nm-wifi-powersave.sh" --dry-run; else bash "$here/network/nm-wifi-powersave.sh"; fi
 
 # --- 3f. The kiosk has no desktop service to set local time (row 1087).
 if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash "$here/network/install-timezone.sh"; fi
