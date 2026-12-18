@@ -238,11 +238,13 @@ impl OwnedInbox {
                 }
                 let room_owner = room_owners.get(notice.session_id.as_str());
                 let keep = room_owner == Some(&owner)
-                    || (owner == user && sms::action(&notice).is_some())
+                    || (owner == user
+                        && (sms::action(&notice).is_some() || notice.is_app_notice()))
                     || (owner == account_owner
                         && (provider_account::action(&notice).is_some()
                             || notice.is_machine_notice()
-                            || notice.is_usage_alert_account()))
+                            || notice.is_usage_alert_account()
+                            || notice.is_app_notice()))
                     || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()));
                 if keep {
                     state.notices.push(notice);
@@ -371,6 +373,7 @@ impl OwnedInbox {
                     origin: if provider_account::is_sign_in_notice(notice)
                         || sms::is_sms_notice(notice)
                         || notice.is_machine_notice()
+                        || notice.is_app_notice()
                     {
                         PersonInboxNoticeOrigin::Kernel
                     } else {
@@ -429,7 +432,10 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
         sms::CARD_TYPE
     } else if notice.is_machine_notice() {
         cloud_machine::CARD_TYPE
-    } else if !notice.session_id.is_empty() || notice.is_usage_alert_account() {
+    } else if !notice.session_id.is_empty()
+        || notice.is_usage_alert_account()
+        || notice.is_app_notice()
+    {
         "notify_person_notice_origin_agent"
     } else {
         return None;
