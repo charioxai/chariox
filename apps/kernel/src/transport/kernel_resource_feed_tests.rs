@@ -716,6 +716,135 @@ fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     assert_eq!(lease_end(&json!({ "credentials": [] })), None);
 }
 
+#[tokio::test]
+async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
+    let kernel = Kernel::new();
+    let mut feed = Feed {
+        router: Arc::clone(&kernel.router),
+        source: KernelCommandSource::RelayClient,
+        caller: None,
+        same_computer: false,
+        watched: BTreeMap::new(),
+        following: BTreeMap::new(),
+        reads: 0,
+        transcript_sequences: None,
+    };
+    let now_ms = 1_797_588_000_000_u64;
+    let expired_ms = now_ms - 5_000;
+    let now_instant = Instant::now();
+    feed.watched.insert(
+        FeedResource::VaultStatus,
+        Watched {
+            resource: "vault_status".into(),
+            params: json!({}),
+            revision: "rev-vault".into(),
+            lease_ends_at_ms: Some(expired_ms),
+            lease_refreshed_at_ms: None,
+        },
+    );
+    feed.watched.insert(
+        FeedResource::AppInstallations { session_id: None },
+        Watched {
+            resource: "app_installations".into(),
+            params: json!({}),
+            revision: "rev-apps".into(),
+            lease_ends_at_ms: None,
+            lease_refreshed_at_ms: None,
+        },
+    );
+
+    // Before expiry is handled, next_lease_end arms once.
+    assert!(feed.next_lease_end_at(now_ms, now_instant).is_some());
+
+    // Expiry selects ONLY the expired resource, never unrelated AppInstallations.
+    let expired = feed.take_expired_lease_resources(now_ms);
+    assert_eq!(expired, vec![FeedResource::VaultStatus]);
+
+    // If the refreshed payload still reports the same expired lease timestamp,
+    // the feed must NOT re-arm a 50 ms busy-loop.
+    assert_eq!(feed.next_lease_end_at(now_ms, now_instant), None);
+    assert!(feed.take_expired_lease_resources(now_ms).is_empty());
+
+    // A genuinely new future lease timestamp resets the guard and arms cleanly.
+    let future_ms = now_ms + 30_000;
+    let watched = feed.watched.get_mut(&FeedResource::VaultStatus).unwrap();
+    if watched.lease_ends_at_ms != Some(future_ms) {
+        watched.lease_ends_at_ms = Some(future_ms);
+        watched.lease_refreshed_at_ms = None;
+    }
+    let next = feed.next_lease_end_at(now_ms, now_instant).unwrap();
+    assert_eq!(
+        next,
+        now_instant + Duration::from_millis(30_000) + LEASE_END_GRACE
+    );
+}
+
+#[tokio::test]
+async fn app_installations_feed_refresh_verifies_release_archive_once() {
+    let kernel = Kernel::with(|app, _| {
+        crate::durable_state::app_state::fixture_staged_inbox_installation(
+            &app.durable_state_store(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        );
+    });
+    let store = kernel.router.runtime_state().durable_state_store().clone();
+    let (inbox, mut events) = kernel.feed();
+    let caller = owner();
+    let refused = submit_watch_set(
+        &inbox,
+        vec![watch("app_installations", None)],
+        caller.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["installations"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "owner must see the installed App in app_installations"
+    );
+    assert_eq!(store.active_release_verify_count(), 1);
+
+    // Trigger repeated feed refreshes + direct ListAppInstallations calls:
+    // the signed .cxapp archive must not be re-read or re-verified.
+    for i in 0..5 {
+        kernel.router.kernel_resource_changes().notify();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let list = LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
+            session_id: None,
+            after: None,
+            limit: Some(50),
+        });
+        let resp = kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    format!("list-apps-{i}"),
+                    KernelCommandSource::RelayClient,
+                    caller.clone(),
+                    None,
+                    None,
+                    &list,
+                ),
+                list,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            resp,
+            crate::local::LocalDaemonResponse::AppInstallationsListed { .. }
+        ));
+    }
+    assert_eq!(
+        store.active_release_verify_count(),
+        1,
+        "repeated feed refreshes and ListAppInstallations calls must reuse the verified cache"
+    );
+}
+
 #[test]
 fn only_resource_changing_commands_signal_the_feed() {
     for changing in [
