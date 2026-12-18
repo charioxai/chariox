@@ -1288,3 +1288,73 @@ test("row 1341 + row 871: resolveForTarget binds a WM-placed window after bound 
     assert.deepEqual({ ...bound.page_rect }, { left: 4, top: 87, width: 424, height: 736 });
   } finally { await real.close(); }
 });
+
+test("row 1348: resolveForTarget and resolve convert transient tabGroups and closed-tab errors to stale_reference while preserving cancellation, disconnect, and bugs", async t => {
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    for (const message of [
+      "MP-11: kernel tab-groups extension unavailable",
+      "MP-11: kernel tab-groups extension failed",
+      "MP-11: native state observer closed",
+      "No tab with id: 42",
+    ]) {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.tabWindow = async () => { throw new Error(message); };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err.code === "user_domain_stale_reference" && err.race === "region_retired", `tabWindow error "${message}" must refuse as retryable stale_reference`);
+    }
+
+    for (const error of [
+      new Error("No target with given id"),
+      new Error("Target closed"),
+      new Error("No browser window found"),
+      Object.assign(new Error("gone"), { code: "browser_target_not_found" }),
+    ]) {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.tabWindow = async target => ({ target_id: target, width: 1280, height: 800, window_id: 1, active: true });
+      host.browser.connection.send = async method => {
+        if (method === "Browser.getWindowForTarget") throw error;
+        return {};
+      };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err.code === "user_domain_stale_reference" && err.race === "region_retired", `Browser.getWindowForTarget error "${error.message}" must refuse as retryable stale_reference`);
+    }
+
+    // resolve() (resolveNow) also converts transient viewport / closed-target errors to stale_reference.
+    {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.viewport = async () => { throw new Error("MP-11: kernel tab-groups extension unavailable"); };
+      await assert.rejects(windows.resolve(), err => err.code === "user_domain_stale_reference" && err.race === "region_retired");
+    }
+    {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.browser.connection.send = async method => {
+        if (method === "Browser.getWindowForTarget") throw new Error("No target with given id");
+        return {};
+      };
+      await assert.rejects(windows.resolve(), err => err.code === "user_domain_stale_reference" && err.race === "region_retired");
+    }
+
+    // Cancellation, CDP disconnect (or closed connection), and programming bugs must NEVER be masked.
+    for (const preserved of [
+      Object.assign(new Error("cancelled"), { code: "browser_action_cancelled" }),
+      Object.assign(new Error("disconnected"), { code: "browser_cdp_disconnected" }),
+      new TypeError("unexpected null dereference"),
+    ]) {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.tabWindow = async () => { throw preserved; };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err === preserved, `must preserve ${preserved.code ?? preserved.name}`);
+    }
+    {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.browser.connection.isOpen = () => false;
+      host.tabGroups.tabWindow = async () => { throw new Error("MP-11: kernel tab-groups extension unavailable"); };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err.message === "MP-11: kernel tab-groups extension unavailable", "closed CDP connection must not mask disconnect as stale_reference");
+    }
+  } finally { await real.close(); }
+});

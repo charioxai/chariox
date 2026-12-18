@@ -17,7 +17,7 @@ import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound} from './kernel-browser-geometry.mjs';
 import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
-import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
+import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal, isTransientTabGroupsError } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -533,15 +533,30 @@ export class KernelBrowserHost {
     let slotIndex = 0;
     while (usedSlots.has(slotIndex)) slotIndex++;
     const size = this.pageSize?.(tab.tab_id) ?? geometry;
-    const assigned = await this.tabGroups.assignWatchedWindow(
-      tab.target_id,
-      slotIndex,
-      size.width,
-      size.height + chromeBandHeight,
-      pageBound.headed.side,
-      pageBound.headed.side + chromeBandHeight,
-    );
+    const tabGone = () => this.tabs instanceof Map && this.tabs.get(tab.tab_id)?.target_id !== tab.target_id;
+    let assigned;
+    try {
+      assigned = await this.tabGroups.assignWatchedWindow(
+        tab.target_id,
+        slotIndex,
+        size.width,
+        size.height + chromeBandHeight,
+        pageBound.headed.side,
+        pageBound.headed.side + chromeBandHeight,
+      );
+    } catch (error) {
+      if (isTransientTabGroupsError(error, { stale: tabGone(), connection: this.browser?.connection })) {
+        throw new UserDomainRefusal('stale_reference', 'region_retired');
+      }
+      throw error;
+    }
     if (!assigned) return null;
+    if (tabGone()) {
+      if (!assigned.main && typeof this.tabGroups?.releaseWatchedWindow === 'function') {
+        await this.tabGroups.releaseWatchedWindow(tab.target_id).catch(() => {});
+      }
+      throw new UserDomainRefusal('stale_reference', 'region_retired');
+    }
     const entry = { slotIndex: assigned.main ? 0 : slotIndex, windowId: assigned.window_id, holders: new Set([holderId]) };
     this.watchedWindows.set(tab.tab_id, entry);
     return entry;

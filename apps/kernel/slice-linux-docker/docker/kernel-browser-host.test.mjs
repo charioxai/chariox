@@ -6214,3 +6214,83 @@ test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGro
   await host.request({ op: "close", tab_id: first.tab_id, generation: first.generation });
   assert.equal(host.activeTarget, null, "closing the active tab without tabGroups must not retain its closed target");
 }));
+
+test("row 1348: display_subscribe and ensureWatchedWindow convert transient tabGroups / closed-tab errors to retryable stale_reference", () => using(async ({ host }) => {
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    await host.request({ op: "start" });
+    const opened = await host.request({ op: "open", url: "https://example.com/" });
+    const tab = host.tabs.get(opened.tab_id);
+    host.chromium.display = {};
+    host.chromium.desktop = { binding: () => ({ surface_id: "desktop-1", generation: 1 }) };
+
+    const subscribeReq = id => ({
+      id,
+      method: "host.browser",
+      params: {
+        op: "display_subscribe",
+        tab_id: opened.tab_id,
+        generation: opened.generation,
+        observed_by: "terminal:r1348",
+        codecs: ["png", "avc1.420033"],
+        bitrate: 4_000_000,
+        device_scale_factor: 1,
+      },
+    });
+
+    for (const message of [
+      "MP-11: kernel tab-groups extension unavailable",
+      "MP-11: kernel tab-groups extension failed",
+      "MP-11: native state observer closed",
+      "No tab with id: 99",
+    ]) {
+      let assignCalls = 0;
+      host.tabGroups = {
+        assignWatchedWindow: async () => { assignCalls++; throw new Error(message); },
+      };
+      const reply = await host.handle(subscribeReq(`r1348-${message}`));
+      assert.equal(assignCalls, 1, `display_subscribe must reach assignWatchedWindow for "${message}"`);
+      assert.equal(reply.ok, false);
+      assert.equal(reply.error.code, "user_domain_stale_reference", `transient "${message}" must return retryable stale_reference, not ${reply.error.code}`);
+      assert.equal(host.watchedWindows.has(tab.tab_id), false, "failed assignWatchedWindow must not poison watchedWindows");
+    }
+
+    // Cancellation, CDP disconnect, and programming bugs must never be converted to stale_reference.
+    let cancelCalls = 0;
+    host.tabGroups = {
+      assignWatchedWindow: async () => { cancelCalls++; throw Object.assign(new Error("cancelled"), { code: "browser_action_cancelled" }); },
+    };
+    const cancelled = await host.handle(subscribeReq("r1348-cancel"));
+    assert.equal(cancelCalls, 1);
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.error.code, "browser_action_cancelled");
+
+    host.tabGroups = {
+      assignWatchedWindow: async () => { throw new TypeError("unexpected bug"); },
+    };
+    await assert.rejects(host.ensureWatchedWindow(tab, "holder-bug"), TypeError);
+
+    const disconnected = Object.assign(new Error("pipe closed"), { code: "browser_cdp_disconnected" });
+    host.tabGroups = {
+      assignWatchedWindow: async () => { throw disconnected; },
+    };
+    await assert.rejects(host.ensureWatchedWindow(tab, "holder-disc"), err => err === disconnected);
+
+    // If the tab closes while assignWatchedWindow is in flight and resolves with a new window, release it and refuse cleanly.
+    const released = [];
+    host.tabGroups = {
+      assignWatchedWindow: async () => {
+        host.tabs.delete(tab.tab_id);
+        return { main: false, window_id: 77 };
+      },
+      releaseWatchedWindow: async targetId => { released.push(targetId); },
+    };
+    await assert.rejects(host.ensureWatchedWindow(tab, "holder-closed"), err => err.code === "user_domain_stale_reference" && err.race === "region_retired");
+    assert.equal(host.watchedWindows.has(tab.tab_id), false);
+    assert.deepEqual(released, [tab.target_id]);
+  } finally {
+    if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
+  }
+}));
