@@ -19,6 +19,11 @@ INPUT_EVENT = struct.Struct("llHHi")
 SHORT_PRESS_MAX_SECS = 1.5
 LOCK_IDLE_OFF_SECS = 7.0
 WAKE_ABSORB_MS = 180
+WAKE_ABSORB_SECS = WAKE_ABSORB_MS / 1000.0
+COVER_COMMIT_FALLBACK_MS = 120
+LOCK_COVER_MIN_LOCK_AGE_SECS = 3.5
+LOCK_COVER_WAKE_PAINT_SECS = 1.0
+LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
 TOUCH_ACTIVITY_COALESCE_SECS = 0.25
 
 MM = "org.freedesktop.ModemManager1"
@@ -292,26 +297,61 @@ def write_screen_state_file(path, blanked, pid=None):
 
 
 class ScreenController:
-    """Pure state machine for power-button lock/blank, wake-on-touch/power, and locked idle auto-off."""
+    """Pure state machine for power-button lock/blank, pre-DPMS cover commit, rapid-wake lock cover, and locked idle auto-off."""
 
-    def __init__(self, *, set_screen_off, schedule_idle, cancel_idle,
-                 idle_secs=LOCK_IDLE_OFF_SECS, short_press_max_secs=SHORT_PRESS_MAX_SECS):
-        self._set_screen_off = set_screen_off
+    def __init__(
+        self,
+        *,
+        show_cover,
+        hide_cover,
+        set_display_power,
+        schedule_idle,
+        cancel_idle,
+        schedule_cover_release,
+        cancel_cover_release,
+        idle_secs=LOCK_IDLE_OFF_SECS,
+        short_press_max_secs=SHORT_PRESS_MAX_SECS,
+        wake_absorb_secs=WAKE_ABSORB_SECS,
+        lock_cover_min_age_secs=LOCK_COVER_MIN_LOCK_AGE_SECS,
+        lock_cover_wake_paint_secs=LOCK_COVER_WAKE_PAINT_SECS,
+        lock_power_wake_cooldown_secs=LOCK_POWER_WAKE_COOLDOWN_SECS,
+    ):
+        self._show_cover = show_cover
+        self._hide_cover = hide_cover
+        self._set_display_power = set_display_power
         self._schedule_idle = schedule_idle
         self._cancel_idle = cancel_idle
+        self._schedule_cover_release = schedule_cover_release
+        self._cancel_cover_release = cancel_cover_release
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
+        self.wake_absorb_secs = float(wake_absorb_secs)
+        self.lock_cover_min_age_secs = float(lock_cover_min_age_secs)
+        self.lock_cover_wake_paint_secs = float(lock_cover_wake_paint_secs)
+        self.lock_power_wake_cooldown_secs = float(lock_power_wake_cooldown_secs)
         self.locked = False
         self.pin_configured = False
         self.screen_off = False
+        self.display_off = False
+        self.cover_visible = False
+        self.cover_committed = False
         self.ringing_in = False
+        self._pending_power_off = False
+        self._lock_pending = False
+        self._locked_at = None
+        self._lock_paint_confirmed = False
         self._power_down_at = None
+        self._power_down_screen_off = None
+        self._blanked_by_lock_at = None
         self._idle_deadline = None
+        self._cover_release_deadline = None
+        self._absorb_until = 0.0
         self._last_touch_reset = -1e9
 
     def _arm_idle(self, now):
-        if self.locked and not self.screen_off and not self.ringing_in:
+        if self.locked and not self.screen_off and not self.cover_visible and not self.ringing_in:
             self._idle_deadline = now + self.idle_secs
+            self._last_touch_reset = now
             self._schedule_idle(self.idle_secs)
         else:
             self._disarm_idle()
@@ -320,53 +360,193 @@ class ScreenController:
         self._idle_deadline = None
         self._cancel_idle()
 
-    def _blank(self):
+    def _cancel_release(self):
+        self._cover_release_deadline = None
+        self._cancel_cover_release()
+
+    def _complete_power_off(self):
+        self._pending_power_off = False
+        if not self.display_off:
+            self.display_off = True
+            self._set_display_power(False)
+
+    def _hide_cover_now(self):
+        self._cancel_release()
+        if self.cover_visible:
+            self.cover_visible = False
+            self.cover_committed = False
+            self._hide_cover()
+
+    def _request_blank(self):
         self._disarm_idle()
-        if not self.screen_off:
-            self.screen_off = True
-            self._set_screen_off(True, False)
+        self._cancel_release()
+        self.screen_off = True
+        if self.cover_visible and self.cover_committed:
+            self._complete_power_off()
+            return
+        self._pending_power_off = True
+        if not self.cover_visible:
+            self.cover_visible = True
+            self.cover_committed = False
+            self._show_cover()
+
+    def on_cover_committed(self, _now):
+        if not self.cover_visible:
+            return None
+        self.cover_committed = True
+        if self._pending_power_off and self.screen_off:
+            self._complete_power_off()
+            return "display_off"
+        return "committed"
 
     def _wake(self, now, *, absorb_touch):
-        if self.screen_off:
-            self.screen_off = False
-            self._set_screen_off(False, bool(absorb_touch))
+        self.screen_off = False
+        self._pending_power_off = False
+        self._blanked_by_lock_at = None
+        self._cancel_release()
+        self._disarm_idle()
+
+        need_lock_cover = (
+            (self.locked or self._lock_pending)
+            and not self._lock_paint_confirmed
+            and not self.ringing_in
+        )
+        hold_cover = bool(absorb_touch) or need_lock_cover
+        if hold_cover and not self.cover_visible:
+            self.cover_visible = True
+            self.cover_committed = False
+            self._show_cover()
+
+        if self.display_off:
+            self.display_off = False
+            self._set_display_power(True)
+
+        if not hold_cover:
+            self._hide_cover_now()
+            self._arm_idle(now)
+            return
+
+        absorb_until = now + (self.wake_absorb_secs if absorb_touch else 0.0)
+        self._absorb_until = absorb_until
+        if need_lock_cover:
+            locked_at = self._locked_at if self._locked_at is not None else now
+            release_at = max(
+                absorb_until,
+                locked_at + self.lock_cover_min_age_secs,
+                now + self.lock_cover_wake_paint_secs,
+            )
+        else:
+            release_at = absorb_until
+        self._cover_release_deadline = release_at
+        self._schedule_cover_release(max(0.0, release_at - now))
+
+    def on_cover_release_timeout(self, now):
+        if self.screen_off or not self.cover_visible or self._cover_release_deadline is None:
+            return None
+        if now + 1e-6 < self._cover_release_deadline:
+            return None
+        self._cover_release_deadline = None
+        if self.locked:
+            self._lock_paint_confirmed = True
+        self._lock_pending = False
+        self._hide_cover_now()
         self._arm_idle(now)
+        return "hide_cover"
+
+    def on_lock_screen_painted(self, now):
+        if not (self.locked or self._lock_pending):
+            return None
+        self._lock_paint_confirmed = True
+        self._lock_pending = False
+        if self.screen_off or not self.cover_visible:
+            return "confirmed"
+        remaining = max(0.0, self._absorb_until - now)
+        if remaining <= 1e-6:
+            self._hide_cover_now()
+            self._arm_idle(now)
+            return "hide_cover"
+        self._cover_release_deadline = now + remaining
+        self._schedule_cover_release(remaining)
+        return "reschedule_absorb"
 
     def set_initial_lock(self, locked, pin_configured, now):
         self.locked = bool(locked)
         self.pin_configured = bool(pin_configured)
+        self._lock_pending = False
+        self._locked_at = now if self.locked else None
+        self._lock_paint_confirmed = False
         if self.locked and not self.screen_off and not self.ringing_in:
             self._arm_idle(now)
 
     def on_lock_changed(self, locked, pin_configured, now):
         prev_locked = self.locked
+        was_pending = self._lock_pending
         self.locked = bool(locked)
         self.pin_configured = bool(pin_configured)
         if self.locked and not prev_locked:
-            if not self.ringing_in:
-                self._blank()
+            self._lock_pending = False
+            if self._locked_at is None:
+                self._locked_at = now
+            self._lock_paint_confirmed = False
+            if not self.ringing_in and not (was_pending and not self.screen_off):
+                if not self.screen_off:
+                    self._blanked_by_lock_at = now
+                self._request_blank()
+            elif not self.ringing_in and not self.screen_off and not self.cover_visible:
+                self._arm_idle(now)
         elif not self.locked and prev_locked:
+            self._lock_pending = False
+            self._locked_at = None
+            self._lock_paint_confirmed = False
+            self._blanked_by_lock_at = None
             self._disarm_idle()
+            self._cancel_release()
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
+            elif self.cover_visible:
+                self._hide_cover_now()
+        elif not self.pin_configured:
+            self._lock_pending = False
 
     def on_power_key(self, value, now):
         if value == 1:
             self._power_down_at = now
+            self._power_down_screen_off = self.screen_off
             return None
         if value != 0:
             return None
         down_at = self._power_down_at
+        started_off = self._power_down_screen_off
         self._power_down_at = None
+        self._power_down_screen_off = None
         if down_at is None:
             return None
         if (now - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
+        if not started_off:
+            # Press began while awake: even if the kernel persisted device-lock.json and
+            # on_lock_changed already started blanking before this release reached kiosk,
+            # this same release must never wake the display back up.
+            self._blanked_by_lock_at = None
+            if self.screen_off:
+                return "blank"
+            if self.pin_configured and not self.locked:
+                self._lock_pending = True
+                self._locked_at = now
+                self._lock_paint_confirmed = False
+            self._request_blank()
+            return "blank"
+        if (
+            self._blanked_by_lock_at is not None
+            and (now - self._blanked_by_lock_at) < self.lock_power_wake_cooldown_secs
+        ):
+            self._blanked_by_lock_at = None
+            return "blank"
+        self._blanked_by_lock_at = None
         if self.screen_off:
             self._wake(now, absorb_touch=True)
             return "wake"
-        self._blank()
-        return "blank"
+        return "already_awake"
 
     def on_touch(self, is_down, now):
         if self.screen_off:
@@ -374,6 +554,8 @@ class ScreenController:
                 self._wake(now, absorb_touch=True)
                 self._last_touch_reset = now
                 return "wake"
+            return None
+        if self.cover_visible:
             return None
         if self.locked and not self.ringing_in:
             if (now - self._last_touch_reset) >= TOUCH_ACTIVITY_COALESCE_SECS:
@@ -383,9 +565,9 @@ class ScreenController:
         return None
 
     def on_idle_timeout(self, now):
-        if self.locked and not self.screen_off and not self.ringing_in:
+        if self.locked and not self.screen_off and not self.cover_visible and not self.ringing_in:
             if self._idle_deadline is not None and now + 1e-6 >= self._idle_deadline:
-                self._blank()
+                self._request_blank()
                 return "blank"
         return None
 
@@ -399,8 +581,10 @@ class ScreenController:
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
                 return "wake_call"
+            if self.cover_visible:
+                self._hide_cover_now()
             return "hold_awake"
-        if self.locked and not self.screen_off:
+        if self.locked and not self.screen_off and not self.cover_visible:
             self._arm_idle(now)
             return "arm_idle"
         return None
@@ -437,7 +621,12 @@ class ScreenGuard:
         self.window = self._make_cover()
         self.output_power = OutputPowerClient()
         self._idle_source = None
-        self._absorb_source = None
+        self._release_source = None
+        self._commit_fallback_source = None
+        self._commit_idle_source = None
+        self._commit_frame_clock = None
+        self._commit_after_paint_id = None
+        self._awaiting_cover_commit = False
         self._retry_source = None
         self._input_watches = {}
         self._file_monitors = []
@@ -446,9 +635,13 @@ class ScreenGuard:
         self._retry_attempts = 0
 
         self.controller = ScreenController(
-            set_screen_off=self._apply_screen_off,
+            show_cover=self._show_cover,
+            hide_cover=self._hide_cover,
+            set_display_power=self._set_display_power,
             schedule_idle=self._schedule_idle,
             cancel_idle=self._cancel_idle,
+            schedule_cover_release=self._schedule_cover_release,
+            cancel_cover_release=self._cancel_cover_release,
         )
         write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
@@ -473,12 +666,40 @@ class ScreenGuard:
         window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
         cursor = Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR)
         window.connect("realize", lambda widget: widget.get_window().set_cursor(cursor))
+        window.connect("draw", self._on_cover_draw)
         return window
 
-    def _cancel_absorb(self):
-        if self._absorb_source is not None:
-            self._GLib.source_remove(self._absorb_source)
-            self._absorb_source = None
+    def _cancel_cover_commit_wait(self):
+        self._awaiting_cover_commit = False
+        if self._commit_fallback_source is not None:
+            self._GLib.source_remove(self._commit_fallback_source)
+            self._commit_fallback_source = None
+        if self._commit_idle_source is not None:
+            self._GLib.source_remove(self._commit_idle_source)
+            self._commit_idle_source = None
+        if self._commit_frame_clock is not None and self._commit_after_paint_id is not None:
+            try:
+                self._commit_frame_clock.disconnect(self._commit_after_paint_id)
+            except Exception:
+                pass
+        self._commit_frame_clock = None
+        self._commit_after_paint_id = None
+
+    def _cancel_cover_release(self):
+        if self._release_source is not None:
+            self._GLib.source_remove(self._release_source)
+            self._release_source = None
+
+    def _schedule_cover_release(self, secs):
+        self._cancel_cover_release()
+        ms = max(1, int(round(secs * 1000)))
+
+        def fire():
+            self._release_source = None
+            self.controller.on_cover_release_timeout(time.monotonic())
+            return False
+
+        self._release_source = self._GLib.timeout_add(ms, fire)
 
     def _schedule_idle(self, secs):
         self._cancel_idle()
@@ -496,27 +717,58 @@ class ScreenGuard:
             self._GLib.source_remove(self._idle_source)
             self._idle_source = None
 
-    def _apply_screen_off(self, off, absorb_touch):
-        self._cancel_absorb()
-        if off:
-            self.window.show()
-            write_screen_state_file(self.screen_state_path, True, pid=os.getpid())
-            self.output_power.set_power(False)
-        else:
-            if absorb_touch:
-                self.window.show()
+    def _show_cover(self):
+        self._cancel_cover_commit_wait()
+        self._awaiting_cover_commit = True
+        self.window.show()
+        self.window.queue_draw()
+        # Safety bound in case no frame clock runs (e.g., headless or disconnected output).
+        self._commit_fallback_source = self._GLib.timeout_add(
+            COVER_COMMIT_FALLBACK_MS, self._flush_cover_commit
+        )
+
+    def _on_cover_draw(self, widget, _cr):
+        if not self._awaiting_cover_commit:
+            return False
+        frame_clock = widget.get_frame_clock() if hasattr(widget, "get_frame_clock") else None
+        if frame_clock is not None:
+            if self._commit_after_paint_id is None:
+                self._commit_frame_clock = frame_clock
+                self._commit_after_paint_id = frame_clock.connect(
+                    "after-paint", self._on_cover_after_paint
+                )
+        elif self._commit_idle_source is None:
+            self._commit_idle_source = self._GLib.idle_add(self._flush_cover_commit)
+        return False
+
+    def _on_cover_after_paint(self, _clock):
+        self._flush_cover_commit()
+
+    def _flush_cover_commit(self):
+        if not self._awaiting_cover_commit:
+            self._cancel_cover_commit_wait()
+            return False
+        self._cancel_cover_commit_wait()
+        display = self.window.get_display()
+        if display is not None:
+            display.sync()
+        self.controller.on_cover_committed(time.monotonic())
+        return False
+
+    def _hide_cover(self):
+        self._cancel_cover_commit_wait()
+        self.window.hide()
+        display = self.window.get_display()
+        if display is not None:
+            display.flush()
+
+    def _set_display_power(self, on):
+        if on:
             self.output_power.set_power(True)
             write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
-            if absorb_touch:
-                def release_cover():
-                    self._absorb_source = None
-                    if not self.controller.screen_off:
-                        self.window.hide()
-                    return False
-
-                self._absorb_source = self._GLib.timeout_add(WAKE_ABSORB_MS, release_cover)
-            else:
-                self.window.hide()
+        else:
+            write_screen_state_file(self.screen_state_path, True, pid=os.getpid())
+            self.output_power.set_power(False)
 
     def _sync_lock_file(self, *_):
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
@@ -728,7 +980,8 @@ class ScreenGuard:
 
     def dispose(self):
         self._cancel_idle()
-        self._cancel_absorb()
+        self._cancel_cover_release()
+        self._cancel_cover_commit_wait()
         if self._retry_source is not None:
             self._GLib.source_remove(self._retry_source)
             self._retry_source = None
@@ -740,7 +993,7 @@ class ScreenGuard:
             except Exception:
                 pass
         self._file_monitors.clear()
-        if self.controller.screen_off:
+        if self.controller.display_off or self.controller.screen_off:
             self.output_power.set_power(True)
         write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
         self.output_power.close()
