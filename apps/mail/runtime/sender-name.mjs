@@ -42,3 +42,18 @@ export function sanitizeSenderDisplayName(rawName, email) {
   if (PROVIDER_DISPLAY_LABELS.has(lower)) return '';
   return trimmed;
 }
+
+/**
+ * Parses an RFC 5322 `From:` string (e.g. `"Gmail / Google Workspace <user@gmail.com>"` or
+ * `"user@gmail.com"`) into `{ name, address }` with provider labels and bare email echoes stripped.
+ */
+export function parseSanitizedFromAddress(rawFrom, fallbackEmail = '') {
+  const raw = String(rawFrom ?? '').trim();
+  const angleMatch = /^(.*?)\s*<([^<>]+)>\s*$/.exec(raw);
+  const address = (angleMatch ? angleMatch[2] : raw || String(fallbackEmail ?? '')).trim();
+  const rawName = angleMatch ? angleMatch[1].replace(/^["']|["']$/g, '').trim() : '';
+  return {
+    name: sanitizeSenderDisplayName(rawName, address),
+    address,
+  };
+}
