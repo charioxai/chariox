@@ -11,7 +11,7 @@ use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
     build_confirmation_interaction, format_confirmation_input, resolve_confirmation_outcome,
     validate_confirmation_preview_for_installation, ConfirmationAnswer, DesktopConfirmationError,
-    CONFIRMATION_TIMEOUT_SEC,
+    CANCEL_CHOICE_ID, CONFIRMATION_TIMEOUT_SEC, CONFIRM_CHOICE_ID,
 };
 
 /// The rows a backend answered, within what a card shows: an object with only `rows`, at most
@@ -231,11 +231,10 @@ impl KernelRuntimeState {
             input,
         } = late;
         let session = context.session.clone();
-        let confirmed =
-            matches!(&resolution, Ok(answer) if answer.explicit_choice() == Some(CONFIRM));
+        let confirmed = matches!(&resolution, Ok(answer) if answer.explicit_choice() == Some(CONFIRM_CHOICE_ID));
         let (status, message, result) = if !confirmed {
             let message = match &resolution {
-                Ok(answer) if answer.explicit_choice() == Some(CANCEL) => format!(
+                Ok(answer) if answer.explicit_choice() == Some(CANCEL_CHOICE_ID) => format!(
                     "The person did not confirm {action_name}. Nothing ran. Do not retry it unless they ask."
                 ),
                 _ => format!("The person did not confirm {action_name} in time. Nothing ran."),
