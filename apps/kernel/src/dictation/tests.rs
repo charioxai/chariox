@@ -544,10 +544,15 @@ async fn a_recording_and_a_language_belong_to_the_user_who_made_them() {
         "bob cannot consume alice's recording"
     );
     assert!(engine.heard.lock().unwrap().is_empty());
+    let bob_before = service.status("bob");
     service
         .set_languages("alice", vec!["es".into()], false)
         .unwrap();
-    assert!(!service.status("bob").languages_chosen);
+    let bob_after = service.status("bob");
+    assert!(!bob_after.languages_chosen);
+    assert_eq!(bob_after.languages, bob_before.languages);
+    assert_eq!(bob_after.languages, vec![languages::phone_language()]);
+    assert!(!bob_after.auto_detect);
     service.transcribe("alice", "rec-1", None).await.unwrap();
     assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
     let _ = std::fs::remove_dir_all(&dir);
