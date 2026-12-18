@@ -2021,7 +2021,7 @@ const dataDir = BROKER?.paths?.dataDir;
 const flagFile = path.join(dataDir, 'crash-loop.flag');
 const bootLog = path.join(dataDir, 'boots.log');
 
-fs.appendFileSync(bootLog, `${process.pid}\n`);
+fs.appendFileSync(bootLog, String(process.pid) + String.fromCharCode(10));
 if (fs.existsSync(flagFile)) {
   // Crash shortly after restart worker.ready completes.
   setTimeout(() => process.exit(1), 50);
