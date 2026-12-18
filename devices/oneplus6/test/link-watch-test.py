@@ -342,6 +342,82 @@ class LinkWatchTest(unittest.TestCase):
                 system.poll()
         self.assertEqual(system.steps, ["prefer_5ghz", "prefer_5ghz"])
 
+    def test_wifi_ladder_does_not_abort_when_wifi_disconnects_while_mobile_or_usb_is_online(self):
+        # Mobile data (or usb0) keeps connectivity="full" while wlan0 disconnects/associates during repair.
+        hung_online = Obs("full", "wlan0", "Home", True, "none", "Mobile data", True, True)
+        disc_online = Obs("full", "wlan0", None, False, None, "Mobile data", True, True)
+        conn_online = Obs("full", "wlan0", "Home", False, None, "Mobile data", True, True, wifi_connecting=True)
+
+        # Case 1: reconnect & radio transition through disconnected/connecting back to hung; driver finally fixes it.
+        script = (
+            [hung_online, hung_online]
+            + [disc_online, conn_online] + [hung_online] * 4  # reconnect: does NOT abort on disc/conn; escalates at 4s
+            + [disc_online, conn_online] + [hung_online] * 4  # radio: does NOT abort on disc/conn; escalates at 4s
+            + [disc_online, conn_online, GOOD]                # driver: succeeds when Wi-Fi itself recovers!
+        )
+        system = FakeSystem(script)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        self.assertEqual(system.steps, ["reconnect", "radio", "driver"])
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(self.health()["state"], "ok")
+
+        # Case 2: entire ladder leaves wlan0 disconnected while mobile/usb0 stays online -> counts as failed & backs off!
+        stuck_disc = FakeSystem([hung_online, hung_online] + [disc_online] * 60)
+        watcher2 = mod.Watcher(stuck_disc)
+        with self.assertLogs(level=logging.INFO):
+            watcher2.tick()
+            stuck_disc.poll()
+            watcher2.tick()
+        self.assertEqual(stuck_disc.steps, ["reconnect", "radio", "driver"])
+        self.assertEqual(watcher2.failed_ladders, 1)
+        self.assertGreaterEqual(watcher2.cooldown_until - stuck_disc.clock, mod.COOLDOWN_SECS)
+        self.assertEqual(self.health()["state"], "degraded")
+
+    def test_wait_for_step_uses_wall_clock_time_when_observe_is_slow(self):
+        # Each black-holed observe() takes ~3.5 s (1 s ping + 2 s curl + nmcli); _wait_for_step must bound wall-clock time.
+        class SlowObserveSystem(FakeSystem):
+            def __init__(self, observations, fixes=()):
+                super().__init__(observations, fixes=fixes)
+                self.observe_calls = 0
+
+            def observe(self):
+                self.observe_calls += 1
+                self.clock += 3.5
+                return super().observe()
+
+        system = SlowObserveSystem([HUNG] * 40, fixes={"driver"})
+        start = system.clock
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        elapsed = system.clock - start
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio", "driver"])
+        self.assertLessEqual(elapsed, 35.0, f"slow observe must not inflate step waits (took {elapsed:.1f}s)")
+        # 2 initial polls + at most 2 observes for reconnect + 2 for radio + 1 for driver = <= 7 observes total.
+        self.assertLessEqual(system.observe_calls, 8)
+
+    def test_wifi_radio_off_cellular_only_never_touches_wifi(self):
+        cell_ok = mod.parse_observation(
+            "full", "wlan0:wifi:unavailable:\nqrtr0:gsm:connected:Mobile data\n", None, "Mobile data:gsm:yes:yes\n"
+        )
+        s_ok = FakeSystem([cell_ok] * 5)
+        self.run_ticks(s_ok, 5)
+        self.assertEqual(s_ok.steps, [])
+        self.assertEqual(self.health()["state"], "ok")
+
+        cell_down = mod.parse_observation(
+            "none", "wlan0:wifi:unavailable:\nqrtr0:gsm:disconnected:\n", None, "Mobile data:gsm:yes:no\n"
+        )
+        s_down = FakeSystem([cell_down] * 5)
+        self.run_ticks(s_down, 5)
+        self.assertEqual(s_down.steps, ["mobile_up"], "cellular-only mode never runs any Wi-Fi step")
+
 
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
@@ -676,6 +752,26 @@ esac
         ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
         self.assertFalse(ok)
         self.assertEqual(detail, "FAIL")
+
+    def test_captive_portal_with_icmp_blocked_is_preserved(self):
+        self._fake_bins({
+            "nmcli": """
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Airport\\n' ;;
+  *"connection show") printf 'Airport:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'portal\\n10.0.0.1\\n' ;;
+  *"device wifi list"*) printf '*:Airport:AA\\:BB\\:CC\\:DD\\:EE\\:FF:5180 MHz:70\\n' ;;
+  *"connectivity check") printf 'portal\\n' ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": "exit 0",
+            "ping": "exit 1",
+            "curl": "printf '<html>Sign in</html>\\n'",
+        })
+        seen = mod.NmSystem().observe()
+        self.assertEqual(seen.wifi_connectivity, "portal")
+        self.assertFalse(seen.wifi_hung)
 
 
 if __name__ == "__main__":

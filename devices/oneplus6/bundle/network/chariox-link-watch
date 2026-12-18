@@ -91,6 +91,11 @@ class Observation:
         return self.wifi_associated and check in ("limited", "none")
 
     @property
+    def wifi_recovered(self) -> bool:
+        """Wi-Fi itself is associated and passing traffic (not merely disconnected while usb0/mobile is online)."""
+        return self.wifi_associated and self.online and not self.wifi_hung
+
+    @property
     def wifi_band(self) -> Optional[str]:
         if self.wifi_freq_mhz is None:
             return None
@@ -312,19 +317,21 @@ class Watcher:
             self.prefer_5ghz_polls = 0
 
     def _wait_for_step(self, name: str, max_wait: float) -> Observation:
-        """Poll every second up to max_wait; return immediately on recovery or early if settled and still hung."""
-        waited = 0.0
+        """Poll up to max_wait wall-clock seconds; return on Wi-Fi recovery or early if settled and still hung."""
+        start = self.system.now()
         seen = self.system.observe()
-        while waited < max_wait:
-            if seen.online and not seen.wifi_hung:
+        while True:
+            if seen.wifi_recovered:
                 return seen
-            if waited >= STEP_SETTLE_SECS and seen.wifi_associated and seen.wifi_hung and not seen.wifi_connecting:
+            elapsed = self.system.now() - start
+            if elapsed >= max_wait:
                 return seen
-            pause = min(STEP_POLL_SECS, max_wait - waited)
-            self.system.sleep(pause)
-            waited += pause
+            if elapsed >= STEP_SETTLE_SECS and seen.wifi_associated and seen.wifi_hung and not seen.wifi_connecting:
+                return seen
+            pause = min(STEP_POLL_SECS, max(0.0, max_wait - elapsed))
+            if pause > 0:
+                self.system.sleep(pause)
             seen = self.system.observe()
-        return seen
 
     def _recover(self, seen: Observation) -> None:
         if seen.call_active and seen.wifi_hung:
@@ -345,7 +352,8 @@ class Watcher:
         self._health("recovering", seen)
         self._start_mobile(seen)
         # Only an associated Wi-Fi that passes nothing is repaired; a phone with no Wi-Fi in range keeps its mobile data.
-        for name in LADDER if seen.wifi_hung else ():
+        repaired_wifi = seen.wifi_hung
+        for name in LADDER if repaired_wifi else ():
             if name == "driver" and self._driver_reloaded_recently():
                 logging.info("link-watch: step=driver skipped (reloaded less than %.0f min ago)", DRIVER_RELOAD_GAP_SECS / 60)
                 continue
@@ -353,9 +361,9 @@ class Watcher:
                 self.last_driver_reload = self.system.now()
             self._run(name, seen)
             seen = self._wait_for_step(name, STEP_WAIT[name])
-            if seen.online and not seen.wifi_hung:
+            if seen.wifi_recovered:
                 break
-        healthy = seen.online and not seen.wifi_hung
+        healthy = seen.wifi_recovered if repaired_wifi else (seen.online and not seen.wifi_hung)
         if healthy:
             elapsed = self.system.now() - self.degraded_since if self.degraded_since is not None else 0.0
             logging.info("link-watch: internet reachable again (recovered after %.0f s)", elapsed)
@@ -368,7 +376,7 @@ class Watcher:
             logging.warning("link-watch: Wi-Fi still passes no traffic; mobile data carries it, repair paused")
         else:
             logging.warning("link-watch: still offline after the ladder; trying again later")
-        # A ladder that leaves Wi-Fi hung failed even when mobile data keeps the phone online: the next one waits longer.
+        # A ladder that leaves Wi-Fi hung or disconnected failed even when mobile data/usb0 keeps the phone online.
         self.offline = not seen.online
         self.failed_ladders += 1
         cooldown = min(COOLDOWN_SECS * 2 ** max(self.failed_ladders - 1, 0), MAX_COOLDOWN_SECS)
@@ -495,8 +503,8 @@ class NmSystem:
         self._run("iw", "dev", device, "set", "power_save", "off", timeout=PROBE_TIMEOUT_SECS)
 
     def _probe_wifi_fast(self, device: str, nm_wifi_check: Optional[str], gateway: str) -> Optional[str]:
-        """Catch an associated-but-black-holed Wi-Fi in <= 3 s without false-triggering on ICMP-blocked APs."""
-        if not gateway or gateway == "--":
+        """Catch an associated-but-black-holed Wi-Fi in <= 3 s without false-triggering on portals or ICMP-blocked APs."""
+        if nm_wifi_check == "portal" or not gateway or gateway == "--":
             return nm_wifi_check
         ping = self._run("ping", "-I", device, "-c", "1", "-W", "1", gateway, timeout=PROBE_TIMEOUT_SECS)
         if ping.returncode == 0 or ping.returncode == 127:
