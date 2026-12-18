@@ -6,6 +6,7 @@ use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub(crate) struct VirtualCameraBackend {
     frame_seq: AtomicU64,
@@ -96,9 +97,18 @@ impl CameraBackend for VirtualCameraBackend {
         // Cap live preview raster dimensions for crisp, low-latency viewfinder frames.
         let (w, h) = preview_dimensions(resolution);
         let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed);
-        let bytes = render_scene_png(w, h, camera.facing, zoom_tenths, flash, seq)?;
+        let bytes = Arc::new(render_scene_png(
+            w,
+            h,
+            camera.facing,
+            zoom_tenths,
+            flash,
+            seq,
+        )?);
+        let size_bytes = bytes.len() as u64;
         Ok(CaptureOutput {
             bytes,
+            size_bytes,
             mime_type: "image/png".into(),
             width: w,
             height: h,
@@ -122,8 +132,10 @@ impl CameraBackend for VirtualCameraBackend {
             code: "camera_capture_failed".into(),
             message: format!("Could not save photo: {error}"),
         })?;
+        let size_bytes = bytes.len() as u64;
         Ok(CaptureOutput {
-            bytes,
+            bytes: Arc::new(bytes),
+            size_bytes,
             mime_type: "image/png".into(),
             width: resolution.width,
             height: resolution.height,
@@ -147,8 +159,10 @@ impl CameraBackend for VirtualCameraBackend {
             code: "camera_capture_failed".into(),
             message: format!("Could not save video: {error}"),
         })?;
+        let size_bytes = bytes.len() as u64;
         Ok(CaptureOutput {
-            bytes,
+            bytes: Arc::new(bytes),
+            size_bytes,
             mime_type: "video/mp4".into(),
             width: resolution.width,
             height: resolution.height,

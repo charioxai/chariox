@@ -5,10 +5,14 @@
 //! keeps every App media response safely under 512 KiB without temp files or filename-in-pipeline injection risk.
 use super::camera_linux::run_command_bounded;
 use crate::error::DaemonError;
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+static DISK_THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum raw image bytes returned over the App broker channel.
 /// Base64 expands by 4/3 (350,000 B -> 466,668 B), leaving >56 KiB of JSON headroom under
@@ -17,6 +21,13 @@ pub(crate) const MAX_APP_MEDIA_RAW_BYTES: usize = 350_000;
 
 /// Default maximum edge length (px) for album grid thumbnails (~15–25 KB JPEG).
 pub(crate) const DEFAULT_THUMBNAIL_MAX_DIM: u32 = 360;
+
+/// Hidden subdirectory under `save_dir` storing persistent scaled album thumbnails across restarts.
+const DISK_THUMB_DIR: &str = ".thumbs";
+/// Maximum thumbnail edge length persisted on disk (album tiles; full lightbox previews stay in RAM LRU).
+const MAX_DISK_THUMB_DIM: u32 = 480;
+/// Bounded maximum number of cached thumbnail files kept in `<save_dir>/.thumbs/`.
+const MAX_DISK_THUMB_FILES: usize = 200;
 
 const MIN_PREVIEW_DIM: u32 = 64;
 const MAX_PREVIEW_DIM: u32 = 1600;
@@ -97,16 +108,171 @@ pub(crate) fn fit_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32)
     (w, h)
 }
 
-/// Produce a JPEG preview for `path` that fits within `max_dim` and `MAX_APP_MEDIA_RAW_BYTES`.
-/// Returns `(bytes, mime_type)` — fast-pathing untouched original bytes when already within both limits.
-pub(crate) fn load_bounded_media_preview(
+fn safe_thumb_prefix(path: &Path) -> String {
+    let raw = path.file_stem().and_then(|s| s.to_str()).unwrap_or("media");
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "media".into()
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn disk_thumb_path(
     path: &Path,
-    mime_type: &str,
-    hint_width: u32,
-    hint_height: u32,
+    modified_ms: u64,
+    file_size: u64,
     max_dim: u32,
-    tool_path: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let file_name = path.file_name()?.to_string_lossy();
+    let mut hasher = Sha256::new();
+    hasher.update(file_name.as_bytes());
+    hasher.update(b"|");
+    hasher.update(modified_ms.to_le_bytes());
+    hasher.update(file_size.to_le_bytes());
+    hasher.update(max_dim.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let prefix = safe_thumb_prefix(path);
+    Some(
+        parent
+            .join(DISK_THUMB_DIR)
+            .join(format!("{prefix}__{hex}_{max_dim}.jpg")),
+    )
+}
+
+fn load_disk_thumb(thumb_path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(thumb_path).ok()?;
+    if is_complete_jpeg(&bytes) && bytes.len() <= MAX_APP_MEDIA_RAW_BYTES {
+        Some(bytes)
+    } else {
+        let _ = std::fs::remove_file(thumb_path);
+        None
+    }
+}
+
+fn store_disk_thumb(source_path: &Path, thumb_path: &Path, bytes: &[u8]) {
+    if !is_complete_jpeg(bytes) || bytes.len() > MAX_APP_MEDIA_RAW_BYTES || !source_path.exists() {
+        return;
+    }
+    let Some(dir) = thumb_path.parent() else {
+        return;
+    };
+    if !dir.is_dir() && std::fs::create_dir(dir).is_err() {
+        return;
+    }
+    let seq = DISK_THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{seq}.jpg", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if !source_path.exists() || std::fs::rename(&tmp, thumb_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            prune_disk_thumb_dir(dir);
+        }
+    }
+}
+
+fn prune_disk_thumb_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jpg") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_DISK_THUMB_FILES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let excess = files.len() - MAX_DISK_THUMB_FILES;
+    for (_, old_path) in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+/// Remove any persisted thumbnails belonging to `canonical_media_path` when a photo is deleted.
+pub(crate) fn evict_disk_thumbs(canonical_media_path: &Path) {
+    let Some(parent) = canonical_media_path.parent() else {
+        return;
+    };
+    let thumb_dir = parent.join(DISK_THUMB_DIR);
+    let Ok(entries) = std::fs::read_dir(&thumb_dir) else {
+        return;
+    };
+    let prefix = format!("{}__", safe_thumb_prefix(canonical_media_path));
+    for entry in entries.filter_map(Result::ok) {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_complete_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == 0xFF
+        && bytes[1] == 0xD8
+        && bytes[bytes.len() - 2] == 0xFF
+        && bytes[bytes.len() - 1] == 0xD9
+}
+
+pub(crate) struct MediaPreviewRequest<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) mime_type: &'a str,
+    pub(crate) hint_width: u32,
+    pub(crate) hint_height: u32,
+    pub(crate) modified_ms: u64,
+    pub(crate) file_size: u64,
+    pub(crate) max_dim: u32,
+    pub(crate) tool_path: Option<&'a OsStr>,
+}
+
+/// Produce a JPEG preview for `req.path` that fits within `req.max_dim` and `MAX_APP_MEDIA_RAW_BYTES`.
+/// Returns `(bytes, mime_type)` — fast-pathing persistent `.thumbs/` cache for album tiles and
+/// untouched original bytes when already within both limits.
+pub(crate) fn load_bounded_media_preview(
+    req: &MediaPreviewRequest<'_>,
 ) -> Result<(Vec<u8>, String), DaemonError> {
+    let MediaPreviewRequest {
+        path,
+        mime_type,
+        hint_width,
+        hint_height,
+        modified_ms,
+        file_size,
+        max_dim,
+        tool_path,
+    } = *req;
+    let thumb_cache_path = if max_dim <= MAX_DISK_THUMB_DIM {
+        disk_thumb_path(path, modified_ms, file_size, max_dim)
+    } else {
+        None
+    };
+    if let Some(ref tp) = thumb_cache_path {
+        if let Some(cached) = load_disk_thumb(tp) {
+            return Ok((cached, "image/jpeg".into()));
+        }
+    }
+
     let raw = std::fs::read(path).map_err(|error| DaemonError::MachineRequest {
         code: "camera_media_unreadable".into(),
         message: format!("Could not read media file: {error}"),
@@ -157,6 +323,9 @@ pub(crate) fn load_bounded_media_preview(
     for (w, h, q) in attempts {
         match run_gst_transcode(path, decoder, is_jpeg, w, h, q, tool_path) {
             Ok(encoded) if encoded.len() <= MAX_APP_MEDIA_RAW_BYTES => {
+                if let Some(ref tp) = thumb_cache_path {
+                    store_disk_thumb(path, tp, &encoded);
+                }
                 return Ok((encoded, "image/jpeg".into()));
             }
             Ok(encoded) => {
@@ -220,8 +389,11 @@ fn run_gst_transcode(
         decoder.into(),
         "!".into(),
         "videoconvert".into(),
+        "n-threads=2".into(),
         "!".into(),
         "videoscale".into(),
+        "method=1".into(),
+        "n-threads=2".into(),
         "!".into(),
         format!("video/x-raw,width={width},height={height}"),
         "!".into(),
@@ -238,12 +410,7 @@ fn run_gst_transcode(
         return Err(format!("gst-launch-1.0 exited non-zero: {}", stderr.trim()));
     }
     let bytes = out.stdout;
-    if bytes.len() < 4
-        || bytes[0] != 0xFF
-        || bytes[1] != 0xD8
-        || bytes[bytes.len() - 2] != 0xFF
-        || bytes[bytes.len() - 1] != 0xD9
-    {
+    if !is_complete_jpeg(&bytes) {
         return Err("transcoded output was not a complete JPEG".into());
     }
     Ok(bytes)
