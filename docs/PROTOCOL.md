@@ -1,5 +1,9 @@
 # Chariox v1 Protocol
 
+### Catalog workflow copy reuse and run provenance (local 1041 / row 844)
+
+Workflows started from the catalog (`RunWorkflowRegistryEntry` / `LoadWorkflowRegistryEntry`) keep one installed `WorkflowDefinition` copy per catalog entry + version and reuse it across starts. `WorkflowRegistryEntryMetadata` adds optional `version` (the `source_sha256` for single-file/builtin entries, or a canonical digest of all entry files for multi-file directories). `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary` add optional `registry_source: { entry_name, version, source_scope, source_sha256, definition_sha256 }` (omitted on non-catalog workflows and runs), pinning each run to the catalog entry + version it started from even after the catalog entry is updated.
+
 MP-08 / MP-09 / MP-10 / MP-11: Chariox is in development; backward compatibility
 with older kernels is not a goal. The managed-upgrade policy admits only the
 current release and the previous release (636 and 629), plus the new target
@@ -577,7 +581,7 @@ OpenCode-specific structured adapter contract:
 <!-- provider-registry:start -->
 | Provider | ID | Launch backends |
 | --- | --- | --- |
-| Claude | `claude` | `claude-p` (Claude -p), `claude-headless` (Claude headless) |
+| Claude | `claude` | `claude-p` (Claude), `claude-headless` (Claude interactive) |
 | Codex | `codex` | `codex` (Codex) |
 | OpenCode | `opencode` | `opencode` (OpenCode) |
 | Antigravity | `antigravity` | `antigravity` (Antigravity) |
@@ -1305,12 +1309,15 @@ the tool returns `{interaction_id, registration_id}` immediately. Its ordinary
 that field and answer using the unchanged `RespondToInteraction` request.
 No additional card or client request is introduced.
 
-Local protocol **1012**: the reply to `RespondToInteraction` is a small acknowledgement,
-`InteractionResponded {interaction_id, choice_id, outcome}` with `outcome` `answered`; it no
-longer carries the Room `session`. A Room can be larger than the most a state-changing request
+Local protocol **1012** / **1041**: the reply to `RespondToInteraction` is a small acknowledgement,
+`InteractionResponded {interaction_id, choice_id, outcome}` with `outcome` `answered` or `dismissed`;
+it no longer carries the Room `session`. A Room can be larger than the most a state-changing request
 through the kernel gateway may return (the request ran, yet the caller was told it failed). A
 client reads the Room after an answer from its events, or with `GetSessionState`. An answer to a
-card someone already closed is still an error that says so, never an outcome.
+card someone already closed is still an error that says so, never an outcome. On a waiting Question
+card (`work-blocked-*`), choice `dismiss` hides the card everywhere while the agent keeps waiting
+and returns `outcome: "dismissed"`; choice `stop` ends the wait and returns `outcome: "answered"`;
+a text `reply` resumes the agent and returns `outcome: "answered"`.
 
 An async question is the `interaction` kind of the existing durable wake
 registry. The asking task owns its obligation and completion registration;
@@ -1631,7 +1638,19 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
 
 1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
-   from the containment layer; macOS cannot reach a member that left the group).
+   from the containment layer; macOS cannot reach a member that left the group). By default
+   `events.process` launches `argv` confined inside Bubblewrap/Seatbelt (`confinement: "confined"`).
+   An owner-acting Chariox Full-access unrestricted build run on a local host kernel (not a leased
+   worker, guest, non-owner, or managed-isolation kernel) may pass `confinement: "unconfined"` for
+   namespace-using commands and tests; there is no silent fallback, and the tool response,
+   `process_output_matched`, and `process_exited` events report the `confinement` mode that ran.
+   Optional `origin` plus `env` (`VAR -> credential_id` or unique description) and/or `stdin`
+   (`credential_id` or unique description) inject bound Vault command credentials into the
+   watched `argv` launch (refused with `pid`), record Vault Activity, mask every occurrence of
+   the injected values as `[vault:<credential_id>]` before `match_text` or output retention, keep
+   secret values out of durable wake rows, history, logs and hot-reload handover (withholding
+   post-reload output while keeping exit supervision), and ask the owner to unlock when the Vault
+   is locked.
 2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
    be a running process of the agent's own run: on Linux it carries the run's
    `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it
@@ -3866,10 +3885,12 @@ Workflow trigger and deployment direction:
   not a user prompt, so prompt lists, search by role and replay never count it. A client draws one collapsed row
   ("Context compacted" with the time; "Summary unavailable" for empty text).
 - protocol 1012 / relay peer 449: `OwnerVault {action: "update", id, kind, use_binding}` changes an owner-made entry's Kind
+- protocol 1041 / relay peer 464: one ordinary Vault entry can list multiple bound uses via optional `VaultUseBinding.extra_targets` (up to 16 total targets, omitted when empty) and the typed `VaultUseTarget::HttpHeader {origin, name?, value?}` (defaults `Authorization` / `Bearer ${secret}`). `OwnerVault` adds `add_use {id, target}` and `remove_use {id, target}`; agents call the on-demand `vault uses <add|remove> '<json>'` room command via `chariox.room.run_command` (found through `chariox.commands.docs`, forwarded to the home Vault on leased workers). Payment cards, TOTP seeds, backup codes and WebAuthn entries stay single-use. Each declared use authorizes only its own channel and exact destination, and rotating the secret once via `OwnerVault::Replace` updates every use.
   and Use in place: the id and the saved value stay, the new Use takes effect at once and the entry's Activity records who
   changed it from what to what. A Payment card and a 2FA setup key keep their Kind, and no other entry can become one: the
-  kernel answers why. An API key entry sends `Authorization: Bearer <value>` to exactly its site origin. A refusal of a
-  credential used for the wrong purpose names the Kind that serves it ("change Kind to API key in the Vault").
+  kernel answers why. A Machine login password (local 1040 / peer 463) also keeps its Kind (only its `kernel_id` can be updated
+  in place), and no other entry can become one. An API key entry sends `Authorization: Bearer <value>` to exactly its site origin.
+  A refusal of a credential used for the wrong purpose names the Kind that serves it ("change Kind to API key in the Vault").
 - protocol 1012 / relay peer 449: `AppConfirmationFrame.input`, the exact input
   the kernel runs when the person confirms (sorted pretty JSON, cut with a "N more bytes" note
   past 4096 bytes), written by the kernel and required in every `app_confirmation`.
@@ -4588,6 +4609,23 @@ Workflow trigger and deployment direction:
   id and the process. A grant that lasts until its holder exits keeps its covered
   processes across a kernel restart, each re-checked by identity. A process that forks
   twice gets a new pid and can't be named. CLI: `chariox access cover --pid PID`.
+
+  Protocol 1040 (peer 463, row 819) adds `CoverKernelAccessJob { name }`, over the Unix
+  socket only. An OS-covered external grant holder or owner's agent covers a scheduled job
+  it set up under a service manager (`launchd`, `cron`, `systemd` timer) whose runs start
+  outside the agent's process tree. `name` is 1–128 visible characters (`kernel_access_cover_invalid_job`
+  otherwise; up to 16 per grant/run, `kernel_access_cover_limit`). The kernel writes a random
+  mode-0600 file under `<private_runtime_state_root>/access-jobs/<job_id>.access`, keeps only
+  its SHA-256 digest in memory and audit (`job_covered` / `job_cover_ended`), and replies
+  `KernelAccessJobCovered { grant_id, job: { job_id, name, file } }`. A scheduled job passes
+  `CHARIOX_ACCESS_JOB_FILE=<file>`, which the CLI sends in the `x-chariox-access-job` header
+  over `ws+unix://` only (same-UID `SO_PEERCRED` required; rejected on TCP and for
+  kernel-launched processes). Covered jobs enforce the parent grant's exact boundaries
+  (`HumanOnly` refused; recursive `CoverKernelAccessJob`, `CoverKernelAccessProcess`, and
+  `RequestKernelAccess` refused), appear in `KernelAccessGrant.covered_jobs` (`{ job_id, name }`,
+  no secret or file path), survive kernel restarts for `--until-exit` grants while the holder
+  lives, and are unlinked and invalidated (`kernel_access_ended`) when the grant or run ends.
+  CLI: `chariox access cover --job NAME`.
 
   Protocol 1012: a grant holder answers the person's cards for them. `RespondToInteraction`
   from a local grant holder, from the same agent forwarded through the person's gateway, or
@@ -5904,15 +5942,16 @@ clears the list. `browser-mirror2-font-absent-567.json` pins the shape (Rust has
 `browser_mirror2_font_absent_567_shape_is_pinned`). Older kernels never send the field; older
 viewers refuse it, so they must stay below 567 or negotiate the same wire.
 
-Allocated 603/209 extends the original594/200 `Dictation` request with service and setup state.
+Allocated 603/209 extends the original594/200 `Dictation` request with service and setup state
+(updated in 1041 for per-person recognition languages).
 The original594 fixture remains immutable. The expanded contract uses the `Dictation` request (terminal callers only, like `Notes`): kernel
 dictation, speech-to-text on the kernel the person is connected to. `status` reports the model as
-`not_downloaded`, `downloading` (`received_bytes` of `total_bytes`), `ready` or `failed` (`reason`)
-and the saved `language`, explicit `configured` flag, selected `service`, owner-scoped `vault_key`
+`not_downloaded`, `downloading` (`received_bytes` of `total_bytes`), `ready` or `failed` (`reason`),
+the person's recognition `languages`, `auto_detect` and `languages_chosen`, explicit `configured` flag, selected `service`, owner-scoped `vault_key`
 handle and `key_state` (`not_required`, `locked`, `missing` or `saved`; never a key value).
 `set_service` selects local/OpenAI/ElevenLabs and marks the kernel configured; `clear_service` resets
 configuration to Not set up without deleting the model. `download_model` starts or resumes the pinned download (it never starts
-without this explicit request); `set_language` saves an ISO 639-1 code or `null` (detect);
+without this explicit request); `set_languages` saves `{ languages, auto_detect }` (1 to 8 ISO 639-1 codes, primary first, or empty with `auto_detect: true`);
 `append_audio` adds 16 kHz mono 16-bit little-endian PCM at the `offset` the kernel already holds
 (chunks of at most 256 KiB, a recording of at most 120 s, four recordings at a time, discarded after
 120 s idle); `transcribe` returns `{ text, language }` and discards the recording. Refusals use the
@@ -5930,18 +5969,27 @@ the reply is `Device { result }` with the state after the command. `areas` lists
 `bluetooth`, `modem`, `sound`, `display`, `power` and `contacts`, each `available` with its
 `service` or `absent` with a `reason` (off Linux every area is absent: "Device services need
 Linux."). `wifi` (NetworkManager): `status`, `set_enabled { enabled }`, `scan`,
-`connect { ssid, password? }` and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
+`connect { ssid, selection_id?, password_ref?, request_password? }` (1041) and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
 one network per name with `strength`, `security` (`open`, `password`, `enterprise`), `connected`
-and `saved`. `connect` answers once the network is joined or refused (at most 30 s); a `password`
-for a saved network replaces the saved one, and a first join that fails saves nothing.
+and `saved`. `connect` answers once the network is joined or refused. NetworkManager has 30 s.
+1041 replaces inline passwords with the ID of a Password entry bound to `{ kind: "wifi", ssid }`.
+When a person selects a scanned name, the client sends a fresh UUID as `selection_id`. This requires
+an exact SSID even after the password prompt. The terminal matches only its own Vault card by the
+`secret-request-wifi-<selection_id>-` prefix. A typed name with no selection still refuses ambiguous matches.
+Without a password ID, a secured join uses the saved profile or the unique entry for the scanned SSID.
+If none exists, the owner has 90 s to answer a masked Vault card. For correction,
+`request_password: true` asks again. Include the chosen ID to correct only that matching entry. See [Device settings](DEVICE_SETTINGS.md).
 `bluetooth` (BlueZ): `status`, `set_enabled { enabled }`, `set_discovering { on }` (a scan ends by
 itself after two minutes), `pair`, `connect`, `disconnect` and `forget`, each with the device's
 `address`, answer `{ enabled, discovering, devices }`, each device with `address`, `name`, `kind`,
 `paired`, `connected` and, when it reports one, `battery_percent`. `mobile` (ModemManager and
 NetworkManager): `status`, `set_data_enabled { on }`, `set_data_roaming { allowed }`,
-`unlock_sim { pin }` and `unlock_sim_puk { puk, new_pin }` answer `{ sim, operator?, registration, access_technology?, signal_percent,
+`unlock_sim { pin }` and `unlock_sim_puk { puk, new_pin }` answer `{ sim, own_number?, operator?, registration, access_technology?, signal_percent,
 data_enabled, data_connected, data_roaming_allowed }`, where `sim.state` is `ready`, `missing`,
 `pin_required`, `puk_required` (both with `retries_left` when the modem tells) or `carrier_locked`.
+For a ready SIM, `own_number` is the first nonblank number the selected modem reports in
+`OwnNumbers`, trimmed of surrounding whitespace. It is omitted if unavailable or when the
+request comes from the device's locked screen.
 `sound` (PipeWire, through its own tools `pw-dump` and `wpctl`): `status`,
 `set_volume { target, percent }` (0 to 100), `set_muted { target, muted }` and
 `set_default { target, id }`, with `target` `output` or `input`, answer `{ outputs, inputs }`, each
@@ -5953,29 +6001,35 @@ read only): `status` answers `{ battery_percent, state, seconds_to_empty?, secon
 on_external_power, warning }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
 or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`. `contacts`
 (evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
-read): `list { query?, limit? }` (`limit` 1 to 200, 50 when absent) answers
-`{ kind: "list", contacts, total }`, the contacts as `{ id, name, phones, emails }` sorted by name
-and `total` counting every match; `query` keeps the contacts whose name or email address contains
+read): `list { query?, limit?, offset? }` (`limit` 1 to 2000, 50 when absent; `offset` 0 when absent) answers
+`{ kind: "list", contacts, total, next_offset? }`, the contacts as `{ id, name, phones, emails, organization?, favorite, is_me, photo_data_url? }` sorted by name,
+`total` counting every match and `next_offset` present when more contacts remain beyond the page; `query` keeps the contacts whose name, organization or email address contains
 it or one of whose phone numbers it is, where spaces, dashes and brackets do not count and a
 national number finds its `+` country-code form. `get { id }`,
-`create { name, phones, emails, note?, organization? }` and `update { id, name, phones, emails,
-note?, organization? }` answer `{ kind: "contact", contact }`, the contact with its `note` and
-`organization`; `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
+`create { name, phones, emails, note?, organization?, favorite?, is_me? }` and `update { id, name, phones, emails,
+note?, organization?, favorite?, is_me? }` answer `{ kind: "contact", contact }`, the contact with its `note`,
+`organization`, `favorite` (`X-FOLKS-FAVOURITE`), `is_me` (`X-CHARIOX-MY-CARD`, atomically cleared on all other contacts when set true) and inline `photo_data_url` (validated JPEG/PNG/WebP/GIF up to 256 KiB); `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
 with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
 `home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
-contact's vCard (photo, addresses, `X-` fields) as it was.
-The Wi-Fi `password` and SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
-NetworkManager or the SIM, redacts them in command records and keeps them out of receipt
+contact's vCard (photo, addresses, `X-` fields) as it was. Protocol 1041 (row 1145) adds
+`preview_import { vcard_text?, path? }` (read-only dry run returning `{ kind: "import_preview", total_in_file, new_count, merge_count, unchanged_count, skipped_count, items }`),
+`import_vcard { vcard_text?, path? }` (imports vCard 2.1/3.0/4.0, merges duplicates by normalized phone or case-insensitive email, stores a memory-only undo batch, and returns `{ kind: "imported", batch_id, total_in_file, created, merged, unchanged, skipped }`),
+`undo_import { batch_id }` (removes created contacts and restores merged contacts byte-for-byte, returning `{ kind: "import_undone", batch_id, removed, restored }`),
+and `export_vcard { ids? }` (read-only export of all contacts or named ids returning `{ kind: "exported", vcard_text, count }`). `device-contacts-1041.json` pins the 1041 shapes (Rust hash test `device_1041_contacts_snapshot`).
+The target kernel resolves the Wi-Fi entry locally and passes its value only to NetworkManager.
+The SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
+the SIM, redacts them in command records and keeps them out of receipt
 fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
-holds the step and the contact's `id` only, the contact fields and a `query` are redacted in it and
+holds the step and the contact's `id` only, the contact fields, `vcard_text`/`path` and a `query` are redacted in it and
 so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
 and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
-The reads (`areas`, each `status`, and the contacts `list` and `get`) run again on a retry and are
-neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 30 s longer for
+The reads (`areas`, each `status`, and the contacts `list`, `get`, `preview_import` and `export_vcard`) run again on a retry and are
+neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 120 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
 `device_permission_denied`, `device_unsupported`; `wifi_absent`, `wifi_off`,
-`wifi_network_not_in_range`, `wifi_network_not_saved`, `wifi_password_required`,
+`wifi_network_not_in_range`, `wifi_network_ambiguous`, `wifi_vault_locked`, `wifi_password_ambiguous`,
+`wifi_network_not_saved`, `wifi_password_required`,
 `wifi_password_wrong`, `wifi_password_not_needed`, `wifi_security_unsupported`, `wifi_join_failed`,
 `wifi_join_timeout`, `wifi_refused`, `wifi_unavailable`; `bluetooth_absent`, `bluetooth_off`,
 `bluetooth_blocked`, `bluetooth_device_unknown`, `bluetooth_device_unreachable`,
@@ -6056,6 +6110,15 @@ The card is stored first, and each call to the shell ends within five seconds, s
 stuck shell delays nothing. A kernel that starts under a running shell shows only what arrives
 after; a shell that starts later is shown everything that waits. The notification carries no
 action: tapping it brings the Chariox app forward by its desktop entry and opens nothing in it.
+
+Allocated 1041 (relay peer unchanged) updates `Dictation` for per-person recognition languages
+(row 1246). `DictationCommand::SetLanguage` is replaced by `set_languages { languages, auto_detect }`
+(1 to 8 ISO 639-1 codes, primary first, no duplicates; `auto_detect` is an explicit choice, and
+empty `languages` is allowed only when `auto_detect` is true; invalid input is refused with
+`dictation_language_invalid`). `DictationStatus` replaces `language` with `languages`,
+`auto_detect`, and `languages_chosen`; before the person chooses, status reports the kernel host's
+locale language (`en` fallback) with `auto_detect: false` and `languages_chosen: false`.
+`dictation-603.json` pins the updated shape (Rust hash test `dictation_603_snapshot`).
 
 MP-08 / MP-10 / MP-11: allocated 596/202 makes two changes for clients that draw a Room from its first reply.
 `GetSessionState` (and the `state` of `AttachSessionView`) reads `agent_activity_revision` before it reads
@@ -6269,9 +6332,9 @@ authority for its own sessions, agents, terminals and files.
   including when the opener must replace a stale untrusted staging name.
   The first chunk replaces whatever is at the staging name; later chunks continue only a private regular file of the
   kernel's user, never a link or another user's file (`file_staging_untrusted`: remove it and upload again).
-  A file is at most 2 GiB (`file_too_large`). Reads and write chunks name their offset, so a retry is safe and they
+  Files have no size cap; whole-file hashing requests (`StatKernelFile { with_sha256: true }` and a final `WriteKernelFile`) allow up to 5 minutes. Reads and write chunks name their offset, so a retry is safe and they
   skip the at-most-once ledger. Typed errors: `file_path_invalid`, `file_not_found`, `file_permission_denied`,
-  `file_not_a_file`, `file_too_large`, `file_chunk_too_large`, `file_offset_mismatch`, `file_hash_mismatch`,
+  `file_not_a_file`, `file_chunk_too_large`, `file_offset_mismatch`, `file_hash_mismatch`,
   `file_staging_untrusted`, `file_upload_changed`, `file_exists`, `file_io_failed`; each message already says what to do next.
 - Self-hosted kernels (no Cloud profile): the kernels are the kernels this kernel paired with. Human-only requests,
   refused for grant holders and forwarded requests: `JoinKernelLink { link, relay_token? }` -> `GatewayKernelJoined
@@ -8557,6 +8620,31 @@ copied from its registration and absent when the kernel did not say. A kernel th
 another start is told as one `restarted` (`since_ms` is the new start), never as `offline` and `online`.
 Focused check: `cargo test -p chariox-relay --lib a_listed_kernel_carries_the_start_of_its_process`.
 
+### The person's cards as a notification source — local 1041, peer 464
+
+Row 1223: `NotificationSourceKind` gains `person_cards`, in `ListNotificationSources` answers, in a followed
+source of `GetEventSubscription`, as the `source_kind` of a `notification` event and in the source list a
+peer reads (relay peer 464). Each kernel has one such source for its owner ("Cards that need you": `name` and
+`workflow_id` are `person_cards`, `session_id` is the kernel id, `exit_node_id` is `event`), registered at the
+owner's first listing or first card. Unlike the presence source it is followed from the owner's other kernels
+too: an outside agent follows it with `SubscribeEvents{sources}` on the kernel that holds the cards (through
+the gateway's `kernel`), the owner's agents and workflows with `chariox.notification_subscribe` over the peer
+subscription path. A caller who is not this kernel's owner is neither offered it nor may follow it.
+
+It fires for exactly the cards that need the person, the needs-you cards of the person's Inbox (a decision
+another agent holds does not), once when a card opens and once when it ends. The occurrence's
+`output.data` is `{state, card_id, kernel_id, session_id, agent_id?, card_type, title, deadline_ms?,
+choice_id?}`: `state` is `opened | answered | withdrawn | expired` (an answer from a terminal, an outside
+agent or a parent agent is `answered`; a timeout `expired`; a card withdrawn by its asker or replaced
+`withdrawn`), `deadline_ms` comes with `opened` when the card has a timeout, `choice_id` with `answered`.
+The event never carries the card's message, its input or a Vault value; a follower reads the card itself
+where it may (`RespondToInteraction` answers it). `output.message` is one sentence ("<title> needs you").
+The source declares one option, `state`, so a follower may take only `opened`. The occurrence id is
+`card:<card_id>:<state>`, so a card's change seen twice (a restart, a second path) is delivered once, and a
+card's end is told only after its opening was. An outside event names the card's Room as `session_id`, its
+agent as `agent_id` and the card as `refs.interaction_id`. Focused check:
+`cargo test -p chariox-kernel --lib person_cards`.
+
 ### A tool call's picture count in the outline preview — local 1000
 
 MP-08 / MP-10: a `ProviderTool` blob's `preview` in `SessionHistoryOutline` leaves the call's `images`
@@ -8976,8 +9064,9 @@ like `CancelAgentWork`) stops what the wait is on (its timers, watched processes
 registered for the wait. The wait's `provider_tool` row (which now also carries `task_id`) is rewritten in place as
 `"status":"completed"` with `woken_by {kind:"cancelled"}`. A goal's wait is refused (stop the goal), and so is a task that has
 other open work. `RoomListItemActivitySummary.waiting` and `AgentRuntimeActivity.waiting` (omitted when false) say that
-an agent has armed waits or events (a task in a wait, or a scheduled, starting or running timer or source); the Room summary
-carries the count as `waiting_agent_count`. A `SessionHistoryOutlineTurn` the kernel started itself (an inbox wake of a
+an agent is registered for an event the kernel controls (a task in a wait, a scheduled, starting or running timer or source,
+or a card it asked that waits on an answer); the Room summary carries the count as `waiting_agent_count`. In the Room list an
+agent whose turn runs is `working` and never `waiting`: waiting is the time between turns. A `SessionHistoryOutlineTurn` the kernel started itself (an inbox wake of a
 waiting agent, or a schedule, HTTP or notification trigger) carries `system_prompt: true`; the outline now keeps the text of a
 wake prompt, which it used to blank. Focused check: `cargo test -p chariox-kernel --lib -- owner_wait system_prompt r16_ protocol_shapes`.
 
@@ -9143,6 +9232,18 @@ only when its run lists it. Their execution id is
 skills again. Only the focused run decides how a skill reaches a turn: the
 `skills` rows resolve delivery from its inventory alone. Only the owner imports
 them.
+
+Local 1040 (relay peer unchanged) adds paged `native_details_batch`
+(`SkillsV2 { action: "native_details_batch", project_id, agent_id, cursor?, limit? }` ->
+`SkillsV2 { result: { kind: "native_details_batch", revision, details, next_cursor } }`)
+to return `NativeSkillDetails` for every native skill of a Project (and optional
+focused agent, matching `catalog` ordering and visibility) in one request or across
+cursor-bound pages (default limit 100, max 200, soft 4 MiB page budget; per-skill read
+errors are isolated in `unavailable_reason`; stale cursors after an inventory or catalog
+change are rejected). Forwarded read-only `SkillsV2` actions (`catalog`, `get`,
+`native_inventory`, `native_details`, `native_details_batch`, `loads`, `list`) skip the
+gateway at-most-once ledger so multi-Project audits are fast and never truncated by
+ledger receipt bounds.
 
 `resolve_repository` (the home owner from Skills, or an agent through
 `chariox.manage_skills` request action `resolve_repository`) fetches a public git
@@ -9532,11 +9633,11 @@ Vault entry the card names, before the card closes; a store the Vault refuses le
 - Outside a running turn the call keeps its earlier blocking form.
 
 `secret_card.rs` pins the card shape.
-### Privileged run — Landing 15 (the union sets the local number)
+### Privileged run — local 1040 / peer 463
 `OwnerVault` takes `{action: "run_privileged", id, argv, machine?, timeout_seconds?}` and answers
 `{result: {action: "privileged_run", id, outcome}}`. The kernel runs `argv` as root with `sudo -S` as its own user,
 outside the agent sandbox, typing the sudo password from the Vault entry `id` on sudo's stdin; the entry must be a
-`command_stdin` entry for this machine (`https://<kernel id>.machine.chariox.invalid`). `outcome` is `{status
+`Machine login` entry bound to this kernel (`use_binding.target: {kind: "machine_login", kernel_id: "<kernel id>"}`). `outcome` is `{status
 (exited, timed_out, lost), exit_code?, stdout, stderr, machine, ran_as, truncated}` with the password read
 `[vault:<id>]`. Only the owner's own client may send it; an agent uses the runtime tool `chariox.privileged.run`
 with the same fields. Refusals name the next step (`wrong_password`, `not_in_sudoers`, `command_not_allowed`,
@@ -9692,3 +9793,66 @@ release.
 `chariox` row: `installed_version` is the kernel's own version (the release it was built as), `install_method`
 `unknown`, `status` `current`. No source of Chariox releases exists for a kernel to read, so it is never offered one; a
 Setup-installed kernel is updated with `chariox-setup --upgrade --release-version <version>` outside the kernel.
+
+## Assistants (local 1041, rows 1134 and 1162)
+
+`docs/ASSISTANTS.md` is the design. One request keeps the person's assistants on a machine:
+`Assistants { action: list | create | ensure_default | set_default | rename | delete, ... }`, answered by
+`Assistants { result: { kind: listed | created | ensured | updated | deleted, ... } }`. Only the machine's owner, or an
+agent acting as the owner (an assistant included, itself too), may send it (`assistant_refused` otherwise).
+`ensure_default` is atomic: it returns the machine's default assistant, or makes one with the given choices and makes it
+the default, so two clients sending a first prompt at once get the same assistant.
+
+`AssistantView` names the assistant, its provider, model, account and effort, whether it is this machine's default and
+since when (`default_since_ms`; the person's default is the newest across machines), the machine's name, its activity
+(`idle | working | waiting`) and its `thread { session_id, agent_id }`. The thread is a hidden Room: prompt it and read
+it with the Room requests (`AttachToSession`, `SubmitPrompt`, history). It never appears in Room lists; owner clients
+see the machine's assistants in `RoomListSnapshot.assistants`, and a change to one changes the snapshot's versions, so
+every client following the Room list hears of it. In that Room `SpawnAgent` and workflow creation are refused.
+
+### Managed machine billed cost — local 1041
+
+`ControlPlaneResponse::Machine` and `ControlPlaneMachineRow` carry optional `billed_cost`:
+`{amount_micros, currency, measurement, final}` (`MachineBilledCost`, strict `deny_unknown_fields`), reporting what a
+managed machine rental has cost so far (`final: false`) or its final settled cost (`final: true`) in the account's
+currency (millionths), matching Spend per day (`accountUsage`). `chariox.machines.status` and `chariox machine status`
+preserve `billed_cost` for both live and released (`state: "deleted"`) allocations.
+
+Minimum-client decision: no client minimum-version bump is required. `billed_cost` is optional and Cloud gates it on
+`relayTargetLocalDaemonProtocolVersion >= 1041` (`kernelReadsBilledCost`), so kernels below 1041 (`deny_unknown_fields`)
+never receive the field. `machine-billed-cost-1041.json` and its SHA-256 test pin the shapes.
+
+### Covered kernels in access status — local 1041 / relay peer 464
+
+When `GetKernelAccessStatus` (or a `--no-wait` `RequestKernelAccess`) answers `state: "granted"`,
+`KernelAccessStatus.kernels` lists the kernels this grant or owner-agent reach already covers:
+`{ kernel_id, name, reason, via?, status? }` for this local kernel plus every active owner, rented or paired kernel
+currently reachable through the kernel gateway (omitting duplicate entries for this kernel and excluding revoked
+`unpaired` pairings). When `state` is
+`not_requested`, `pending` or `ended`, `kernels` is omitted so uncovered callers learn nothing about kernel
+inventory. Sending `RequestKernelAccess` from an already-covered grant or owner-agent reach—whether locally
+(`kernel` absent) or naming a covered kernel (`kernel` matching this kernel or a non-`unpaired` gateway kernel by
+`kernel_id`, `name` or `machine_alias`)—returns `kernel_access_already_granted` without raising an approval card.
+
+### Headless Archived Rooms — local 1041
+
+Local 1041 adds headless archived Room listing and restoration (row 1144):
+
+- `ListArchivedSessions` (`{"ListArchivedSessions": null}`) → `ArchivedSessionsListed { sessions: ArchivedSessionSummary[] }`:
+  lists the caller's ended, non-hidden Rooms whose Project is not archived, newest archive first (`id`, optional `alias`,
+  `project_id`, optional `archived_at_ms`).
+- `RestoreSession { session_id }` → `SessionRestored { session }`: restores an ended Room owned by the caller with its
+  saved agents when its Project is not archived (a Room of an archived Project comes back with `RestoreProject` instead).
+- Kernel resource `archived_rooms` (`params: {}`) pushes `{"rooms": ArchivedSessionSummary[]}` whenever a Room or Project
+  is ended, archived, restored, or deleted.
+- Room command `archived-rooms list|restore ['{"session_id":…,"machine":…}']`, found through `chariox.commands.search`/`docs`
+  and run with `chariox.room.run_command` (not a listed tool), executes `ListArchivedSessions` and `RestoreSession`
+  through the same owner-agent request path.
+- `archived-rooms-1041.json` pins the request and summary shapes (`archived_rooms_1041_snapshot_and_hash`).
+### Local protocol 1041: `ExecOutcome::TimedOut.phase`
+
+Local protocol 1041 adds an optional `phase` field (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`)
+to `RunCommand` `exec_output` outcomes of kind `timed_out` so callers see which execution phase the command was stuck in
+when its deadline elapsed. Client minimum version is unchanged: older clients ignore the additive field and newer
+clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
+the populated wire shape.

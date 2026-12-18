@@ -561,3 +561,82 @@ async fn a_denial_cloud_did_not_get_is_applied_again_without_a_second_card() {
         "the owner was asked again"
     );
 }
+
+/// A stand-in that answers every request with one fixed raw HTTP response, the way a gate in
+/// front of Cloud (Cloudflare Access on staging) answers instead of the application.
+async fn fixed_answer(response: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            let _ = socket.read(&mut chunk).await;
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    api_url
+}
+
+fn error_code(error: &DaemonError) -> &str {
+    match error {
+        DaemonError::MachineRequest { code, .. } => code,
+        other => panic!("not a typed enrollment error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_that_sends_the_request_to_a_sign_in_page_says_so_and_raises_no_card() {
+    let api_url = fixed_answer(
+        "HTTP/1.1 302 Found\r\nLocation: https://crimson-night-6bcd.cloudflareaccess.com/cdn-cgi/access/login/staging.chariox.com?kid=1&meta=x&redirect_url=%2Fv1%2Fkernel-device-approvals\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 23\r\nConnection: close\r\n\r\n<html>302 Found</html>\n",
+    )
+    .await;
+    let (state, token, _workspace) =
+        super::super::machine_acquisition::tool_tests::agent_kernel(api_url).await;
+    let room = room_of(&state, &token);
+    let error = state
+        .kernel_enrollment_tool(&token, args())
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&error), "enrollment_unreachable");
+    let message = error.to_string();
+    for part in [
+        "sign-in page",
+        "crimson-night-6bcd.cloudflareaccess.com",
+        "/v1/kernel-device-approvals",
+    ] {
+        assert!(message.contains(part), "{part} missing: {message}");
+    }
+    assert!(
+        !message.contains("did not answer") && !message.contains("meta="),
+        "{message}"
+    );
+    assert!(state
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .active_interactions()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_page_instead_of_clouds_json_answer_is_named_not_retried() {
+    let api_url = fixed_answer(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html></html>\r\n",
+    )
+    .await;
+    let (state, token, _workspace) =
+        super::super::machine_acquisition::tool_tests::agent_kernel(api_url).await;
+    let error = state
+        .kernel_enrollment_tool(&token, args())
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&error), "enrollment_unreachable");
+    let message = error.to_string();
+    assert!(
+        message.contains("text/html") && message.contains("/v1/kernel-device-approvals"),
+        "{message}"
+    );
+    assert!(!message.contains("did not answer"), "{message}");
+}

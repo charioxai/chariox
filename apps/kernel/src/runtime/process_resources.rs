@@ -467,6 +467,11 @@ impl Run {
         self.0.poll_end()
     }
 
+    /// As `RunRecord::others_alive`.
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        self.0.others_alive(leader)
+    }
+
     /// Whether the leader's owner may reap it (`RunRecord::may_reap`).
     pub(crate) fn may_reap(&self) -> bool {
         self.0.may_reap()
@@ -896,8 +901,6 @@ impl PreparedDomain {
         let oom_baseline = cgroup.as_deref().map_or(0, cgroup::oom_kills);
         #[cfg(not(target_os = "linux"))]
         let cgroup = None;
-        #[cfg(not(target_os = "linux"))]
-        let oom_baseline = 0;
         let handed_over = listing.is_some();
         // Preserve the inherited listing before admitting the first client;
         // the asynchronous worker may not have reached its first tick yet.
@@ -921,6 +924,7 @@ impl PreparedDomain {
             cap: self.cap,
             in_cgroup,
             cgroup,
+            #[cfg(target_os = "linux")]
             oom_baseline,
             listed: listing,
             released: handed_over,
@@ -991,6 +995,10 @@ impl PreparedDomain {
                     .iter()
                     .map(|sample| (sample.pid, sample.deleted_open_bytes))
                     .collect::<std::collections::BTreeMap<_, _>>();
+                let written = samples
+                    .iter()
+                    .map(|sample| (sample.pid, sample.disk_written_bytes.unwrap_or(0)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
                 let mut disk_writes = std::collections::BTreeMap::new();
                 // A stopped command measures no growth: its minute is what it
                 // grew while it ran.
@@ -1006,7 +1014,7 @@ impl PreparedDomain {
                     .commands(&samples)
                     .into_iter()
                     .map(|(pid, (resident, pids))| {
-                        let writes = pids.iter().map(|pid| admission::written(*pid)).sum();
+                        let writes = pids.iter().filter_map(|pid| written.get(pid)).sum();
                         let rate = |now: u64, before: u64, at: u64, rate: u64| {
                             (now.saturating_sub(before).saturating_mul(1000) / (sampled_at - at))
                                 .max(rate / 2)
@@ -1709,7 +1717,8 @@ struct Observation {
     /// The memory domain directory, which a hot reload hands to the next program.
     cgroup: Option<std::path::PathBuf>,
     /// OOM kills the owner's unit had counted when this workload began, so
-    /// only kills since then are told as its own.
+    /// only kills since then are told as its own. Only Linux cgroups count them.
+    #[cfg(target_os = "linux")]
     oom_baseline: u64,
     /// The workload's own process.
     root: u32,
@@ -1988,8 +1997,10 @@ pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
             reap();
             continue;
         };
-        if let LeftRun::Run(run) = &run {
-            run.request_end(EndKind::Whole);
+        match &run {
+            LeftRun::Run(run) => run.request_end(EndKind::Whole),
+            #[cfg(target_os = "linux")]
+            LeftRun::Unopened(_) => {}
         }
         EndHandover {
             run,
@@ -2108,6 +2119,11 @@ impl ProcessDomain {
     /// only its own process, which its owner ends.
     pub(crate) fn end_processes(&self) -> bool {
         self.run.as_ref().is_none_or(Run::end)
+    }
+
+    /// The workload's processes still alive besides `leader` (`Run::others_alive`).
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        self.run.as_ref().map_or(0, |run| run.others_alive(leader))
     }
 
     pub(crate) fn run(&self) -> Option<Run> {

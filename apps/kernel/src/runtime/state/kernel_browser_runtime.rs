@@ -48,6 +48,7 @@ pub(crate) enum KernelBrowserDisplayRequest {
         tab_display: bool,
         viewer_density_stills: bool,
         resize_rebind: bool,
+        focused: Option<bool>,
     },
     EncodedCapture {
         subscription_id: String,
@@ -70,6 +71,12 @@ pub(crate) enum KernelBrowserDisplayRequest {
         generation: u64,
         parked: bool,
         watch: bool,
+    },
+    /// Row 871: updates whether a watched Browser display's view is focused for CPU-bound fallback.
+    Focus {
+        subscription_id: String,
+        generation: u64,
+        focused: bool,
     },
     Resume {
         subscription_id: String,
@@ -124,6 +131,7 @@ fn browser_tool_params(arguments: serde_json::Value) -> Result<serde_json::Value
             | KernelBrowserCommand::DisplaySuspend { .. }
             | KernelBrowserCommand::DisplayResume { .. }
             | KernelBrowserCommand::DisplayPark { .. }
+            | KernelBrowserCommand::DisplayFocus { .. }
             | KernelBrowserCommand::DisplayAck { .. }
             | KernelBrowserCommand::DisplayInput { .. }
             | KernelBrowserCommand::DisplayTakeover { .. }
@@ -258,9 +266,20 @@ impl KernelRuntimeState {
                         | C::Input { .. }
                         | C::MirrorInput { .. }
                         | C::DisplayInput { .. }
+                        | C::State
+                        | C::StateWait { .. }
+                        | C::ShowTab { .. }
+                        | C::Close { .. }
+                        | C::DisplaySubscribe { .. }
+                        | C::DisplayFocus { .. }
+                        | C::DisplayPark { .. }
+                        | C::DisplaySuspend { .. }
+                        | C::DisplayResume { .. }
+                        | C::Unsubscribe { .. }
+                        | C::MirrorSubscribe { .. }
                 ) {
                     return Err(host_error(
-                        "Room browser scope requires navigation or input".into(),
+                        "Room browser scope requires a Room browser command".into(),
                     ));
                 }
                 self.room_downloads_owner(caller, &session_id)?;
@@ -304,11 +323,26 @@ impl KernelRuntimeState {
             after,
             wait_ms,
             known_favicons,
+            owner_scope,
         } = command
         {
+            let owner_filter = match (&download_room, owner_scope) {
+                (Some(_), Some(_)) => {
+                    return Err(host_error(
+                        "Room browser scope cannot also request person owner_scope".into(),
+                    ));
+                }
+                (Some(room), None) => {
+                    crate::runtime::kernel_browser_actors::TabOwnerFilter::Room(room.clone())
+                }
+                (None, Some(crate::local::KernelBrowserOwnerScope::Person)) => {
+                    crate::runtime::kernel_browser_actors::TabOwnerFilter::Person
+                }
+                (None, None) => crate::runtime::kernel_browser_actors::TabOwnerFilter::All,
+            };
             let known = super::kernel_browser_favicons::known_favicons(&known_favicons)?;
             return self
-                .kernel_browser_state_wait(caller, &after, wait_ms, known)
+                .kernel_browser_state_wait(caller, &after, wait_ms, known, &owner_filter)
                 .await;
         }
         if matches!(
@@ -337,6 +371,7 @@ impl KernelRuntimeState {
                 tab_display,
                 viewer_density_stills,
                 resize_rebind,
+                focused,
             } => KernelBrowserDisplayRequest::NegotiatedSubscribe {
                 tab_id,
                 generation,
@@ -348,6 +383,7 @@ impl KernelRuntimeState {
                 tab_display,
                 viewer_density_stills,
                 resize_rebind,
+                focused,
             },
             KernelBrowserCommand::DisplayNext {
                 subscription_id,
@@ -382,6 +418,15 @@ impl KernelRuntimeState {
                 generation,
                 parked,
                 watch: false,
+            },
+            KernelBrowserCommand::DisplayFocus {
+                subscription_id,
+                generation,
+                focused,
+            } => KernelBrowserDisplayRequest::Focus {
+                subscription_id,
+                generation,
+                focused,
             },
             // MP-08/MP-10: acknowledgements belong to a relay display
             // subscription's push pump; no other transport owns one.
@@ -467,6 +512,7 @@ impl KernelRuntimeState {
                 }
                 if let Some(room) = &download_room {
                     params["_download_session"] = serde_json::json!(room);
+                    params["_owner_scope"] = serde_json::json!({"room": room});
                 }
                 let admission = self
                     .owned
@@ -618,6 +664,21 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.direct_frames(&user)
     }
 
+    /// L3: keeps a display subscription and browser activity fresh while direct frames stream
+    /// or hand over back to Node without crossing `protected_request_admitted`.
+    pub(crate) fn touch_kernel_browser_display_subscription(
+        &self,
+        caller: &crate::runtime::command::KernelCommand,
+        subscription_id: &str,
+    ) {
+        let user = self.provider_account_authority_owner_user_id(
+            &crate::runtime::command::command_caller_user_id(caller),
+        );
+        self.owned
+            .kernel_browser_host
+            .touch_display_subscription(&user, subscription_id);
+    }
+
     pub(crate) async fn kernel_browser_display_request(
         &self,
         caller: &crate::runtime::command::KernelCommand,
@@ -716,6 +777,7 @@ impl KernelRuntimeState {
                 tab_display,
                 viewer_density_stills,
                 resize_rebind,
+                focused,
             } => {
                 let mut params = serde_json::json!({"op":"display_subscribe","tab_id":tab_id,"generation":generation,"codecs":codecs,"bitrate":bitrate,"device_scale_factor":device_scale_factor});
                 if tab_display {
@@ -726,6 +788,9 @@ impl KernelRuntimeState {
                 }
                 if resize_rebind {
                     params["resize_rebind"] = true.into();
+                }
+                if let Some(focused) = focused {
+                    params["focused"] = focused.into();
                 }
                 if let Some(target) = target {
                     params["target"] = serde_json::to_value(target)
@@ -774,6 +839,13 @@ impl KernelRuntimeState {
                 watch,
             } => {
                 serde_json::json!({"op":"display_park","subscription_id":subscription_id,"generation":generation,"parked":parked,"watch":watch})
+            }
+            KernelBrowserDisplayRequest::Focus {
+                subscription_id,
+                generation,
+                focused,
+            } => {
+                serde_json::json!({"op":"display_focus","subscription_id":subscription_id,"generation":generation,"focused":focused})
             }
             KernelBrowserDisplayRequest::Capture { tab_id, generation } => {
                 serde_json::json!({"op":"screenshot","tab_id":tab_id,"generation":generation,"bound_frames":true})
@@ -1067,6 +1139,7 @@ impl KernelRuntimeState {
         let op = params["op"].as_str().unwrap_or_default().to_owned();
         let acting_tab = params["tab_id"].as_str().map(str::to_owned);
         params["_download_session"] = serde_json::json!(agent.session_id());
+        apply_assistant_browser_scope(&mut params, &op, run.is_assistant());
         let mut payload = if params["op"] == "wait" {
             self.kernel_browser_wait(&user, admission, params).await?
         } else {
@@ -1127,6 +1200,22 @@ impl KernelRuntimeState {
             already_loaded,
             serde_json::json!({"loaded": BROWSER}),
         ))
+    }
+}
+
+/// Row 1373: an Assistant works directly for the person, so tabs it opens belong to the
+/// person's Browser scope (`owner_room_id: null`) and come to front rather than hiding
+/// behind the person's current tab. Regular Room agents stay Room-scoped and backgrounded.
+fn apply_assistant_browser_scope(params: &mut serde_json::Value, op: &str, is_assistant: bool) {
+    if let Some(object) = params.as_object_mut() {
+        object.remove("_person_tab");
+        object.remove("_bring_to_front");
+    }
+    if is_assistant {
+        params["_person_tab"] = serde_json::json!(true);
+        if op == "open" {
+            params["_bring_to_front"] = serde_json::json!(true);
+        }
     }
 }
 
@@ -1465,6 +1554,38 @@ mod document_tests {
             error.contains("terminal display adapter required"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn row_1373_callers_cannot_inject_person_tab_or_bring_to_front() {
+        for bad in [
+            serde_json::json!({"command":{"op":"open","url":"https://wikipedia.org","_bring_to_front":true}}),
+            serde_json::json!({"command":{"op":"open","url":"https://wikipedia.org","_person_tab":true}}),
+            serde_json::json!({"command":{"op":"navigate","tab_id":"t","generation":1,"url":"https://wikipedia.org","_bring_to_front":true}}),
+        ] {
+            assert!(
+                browser_tool_params(bad.clone()).is_err(),
+                "untrusted MCP arguments must not accept private kernel flags: {bad}"
+            );
+        }
+
+        // Assistant open sets both `_person_tab` and `_bring_to_front`; navigate sets `_person_tab`
+        // (and `KernelBrowserHost` promotes `_bring_to_front` only if the tab is person-scoped).
+        let mut assistant_open = serde_json::json!({"op":"open","url":"https://wikipedia.org"});
+        super::apply_assistant_browser_scope(&mut assistant_open, "open", true);
+        assert_eq!(assistant_open["_person_tab"], true);
+        assert_eq!(assistant_open["_bring_to_front"], true);
+
+        let mut assistant_nav = serde_json::json!({"op":"navigate","tab_id":"t","generation":1,"url":"https://wikipedia.org"});
+        super::apply_assistant_browser_scope(&mut assistant_nav, "navigate", true);
+        assert_eq!(assistant_nav["_person_tab"], true);
+        assert!(assistant_nav.get("_bring_to_front").is_none());
+
+        // Regular Room agents never receive `_person_tab` or `_bring_to_front` (even if forged in params).
+        let mut room_open = serde_json::json!({"op":"open","url":"https://docs.example","_person_tab":true,"_bring_to_front":true});
+        super::apply_assistant_browser_scope(&mut room_open, "open", false);
+        assert!(room_open.get("_person_tab").is_none());
+        assert!(room_open.get("_bring_to_front").is_none());
     }
 
     #[test]

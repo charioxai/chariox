@@ -49,7 +49,7 @@ impl DaemonConfig {
             .find(|id| *id != self.daemon_id);
         if let Some(id) = foreign_kernel_id {
             return Err(format!(
-                "This home's Cloud link belongs to kernel {id:?}, and this address starts kernel {:?}. Start it at its original address, or use a new kernel home and link it to Cloud.",
+                "This state root's Cloud link belongs to kernel {id:?}, and this kernel is {:?}. Use that kernel's home, or use a new kernel home and link it to Cloud.",
                 self.daemon_id,
             ));
         }
@@ -117,15 +117,28 @@ impl DaemonConfig {
 mod tests {
     use super::*;
     #[test]
-    fn config_loading_refuses_a_cloud_link_at_a_different_address() {
+    fn config_loading_keeps_cloud_link_across_ports_and_refuses_foreign_kernel() {
         crate::test_support::isolated_env_test!();
         let home = crate::test_support::TestTempDir::new("foreign-cloud-link");
+        let shared_root = std::env::temp_dir().join(format!(
+            "chariox-cloud-link-shared-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&shared_root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(shared_root.clone());
+        let shared_state = shared_root.join("state.db");
         std::env::set_var("CHARIOX_HOME", home.path());
         std::env::set_var("CHARIOX_KERNEL_HOST", "127.0.0.1");
         std::env::set_var("CHARIOX_KERNEL_PORT", "43118");
         std::fs::write(
             home.join("config.toml"),
-            "[state]\npath = \"~/.chariox/shared/state.db\"\n",
+            format!("[state]\npath = \"{}\"\n", shared_state.display()),
         )
         .unwrap();
         let mut original = DaemonConfig::load_from_env().unwrap();
@@ -139,10 +152,23 @@ mod tests {
             original.cloud_relay
         );
 
+        // Restarting the same CHARIOX_HOME on a different port preserves identity and Cloud link.
         std::env::set_var("CHARIOX_KERNEL_PORT", "43119");
+        let restarted = DaemonConfig::load_from_env().unwrap();
+        assert_eq!(restarted.daemon_id, original.daemon_id);
+        assert_eq!(restarted.cloud_relay, original.cloud_relay);
+
+        // A genuinely different CHARIOX_HOME pointing at the same state root is still refused.
+        let other_home = crate::test_support::TestTempDir::new("foreign-cloud-link-other");
+        std::fs::write(
+            other_home.join("config.toml"),
+            format!("[state]\npath = \"{}\"\n", shared_state.display()),
+        )
+        .unwrap();
+        std::env::set_var("CHARIOX_HOME", other_home.path());
         let error = DaemonConfig::load_from_env().err().unwrap().to_string();
         assert!(error.contains(&original.daemon_id));
-        assert!(error.contains("Start it at its original address"));
+        assert!(error.contains("Use that kernel's home"));
     }
 
     #[test]

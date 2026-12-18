@@ -17,14 +17,32 @@ impl ClaudeUsageCapture {
 
     pub(super) fn command(&self) -> String {
         format!(
-            "CHARIOX_CLAUDE_USAGE_FILE={} node {}",
+            "CHARIOX_CLAUDE_USAGE_FILE={} {} {}",
             shell_quote_path(&self.usage_file),
+            claude_hook_node_command(),
             shell_quote_path(&self.handler_file),
         )
     }
 }
 
-fn shell_quote_path(path: &Path) -> String {
+pub(super) fn claude_hook_node_command() -> String {
+    match chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
+    ) {
+        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Explicit(path)) => {
+            shell_quote_path(&path)
+        }
+        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Discovered(
+            candidates,
+        )) => candidates
+            .into_iter()
+            .next()
+            .map(|path| shell_quote_path(&path))
+            .unwrap_or_else(|| "node".to_string()),
+        Err(_) => "node".to_string(),
+    }
+}
+
+pub(super) fn shell_quote_path(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
@@ -119,5 +137,39 @@ mod tests {
             shell_quote_path(Path::new("/tmp/a'b$(`unsafe`)")),
             "'/tmp/a'\\''b$(`unsafe`)'"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_capture_command_runs_under_empty_path_with_resolved_node_binary() {
+        use std::io::Write;
+        let root = super::super::mcp_config::create_claude_runtime_files_root().unwrap();
+        let capture = materialize_claude_usage_capture(&root).unwrap();
+        let command = capture.command();
+        let mut child = crate::process_spawn::command("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("PATH", "/nonexistent")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = serde_json::json!({ "context_window": { "context_window_size": 200000 } });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "usage hook must resolve Node outside /bin/sh PATH (cmd={command}, stderr={})",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let captured: serde_json::Value =
+            serde_json::from_slice(&fs::read(capture.usage_file()).unwrap()).unwrap();
+        assert_eq!(captured, payload);
     }
 }

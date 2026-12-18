@@ -46,6 +46,7 @@ export type WorkflowDefinition = {
   archived_at_ms?: number | null
   revision?: number
   code_source?: WorkflowCodeSourceBinding | null
+  registry_source?: WorkflowRegistrySource | null
   flush_agent_context_before_run?: boolean
   max_concurrent?: number
   run_output_schema_ref?: string | null
@@ -420,9 +421,18 @@ export type WorkflowRegistryEntrySummary = {
   default_endpoint?: string | null
 }
 
+export type WorkflowRegistrySource = {
+  entry_name: string
+  version: string
+  source_scope: WorkflowRegistrySourceScope
+  source_sha256: string
+  definition_sha256: string
+}
+
 export type WorkflowRegistryEntryMetadata = {
   created_by_agent_id?: string | null
   name: string
+  version?: string | null
   source_scope: WorkflowRegistrySourceScope
   source_kind: WorkflowRegistrySourceKind
   source_path: string
@@ -1092,6 +1102,7 @@ export type WorkflowRun = {
   outcome?: WorkflowRunOutcome
   workflow_id: string
   workflow_revision?: number
+  registry_source?: WorkflowRegistrySource | null
   endpoint_id: string
   entry_node_id: string
   runtime_instance_id?: string | null
@@ -1188,6 +1199,7 @@ export type RoomWorkflowRunSummary = {
   created_before_ownership_tracking?: boolean
   run_id: string
   endpoint_id: string
+  registry_source?: WorkflowRegistrySource | null
   status: WorkflowRun["status"]
   can_pause: boolean
   can_resume: boolean

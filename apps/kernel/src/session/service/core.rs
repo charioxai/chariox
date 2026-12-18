@@ -100,6 +100,7 @@ impl SessionService {
         );
         session.set_owner_user_id(request.owner_user_id);
         session.set_hidden(request.hidden);
+        session.set_assistant(request.assistant.clone());
         session.set_created_by_agent_id(request.created_by_agent_id);
         if let Some(agent_defaults) = request.agent_defaults {
             session.set_agent_defaults(agent_defaults);
@@ -136,6 +137,22 @@ impl SessionService {
 
     pub(crate) fn is_ephemeral_session(&self, session_id: &str) -> bool {
         self.ephemeral_session_ids.contains(session_id)
+    }
+
+    /// Row 1134: an assistant's Room hosts its thread and nothing else; it reaches Rooms, agents and
+    /// workflows elsewhere as a client does.
+    pub(crate) fn refuse_in_assistant_room(
+        &self,
+        session_id: &str,
+        what: &str,
+    ) -> Result<(), DaemonError> {
+        match self.store.get(session_id) {
+            Some(session) if session.assistant().is_some() => Err(crate::room_exec::error(
+                "assistant_refused",
+                format!("an assistant has no {what} of its own; make it in a Room"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn has_session(&self, session_id: &str) -> bool {
@@ -579,6 +596,24 @@ impl SessionService {
         self.durable_state.as_ref().map_or(Ok(Vec::new()), |state| {
             state.project_archive_ended_sessions(&self.host_daemon_id, project_id)
         })
+    }
+
+    /// Every ended Room, resident or retired to durable state.
+    pub fn ended_sessions(&self) -> Result<Vec<RuntimeSession>, DaemonError> {
+        let mut sessions = BTreeMap::new();
+        if let Some(state) = &self.durable_state {
+            for session in state.retired_sessions(&self.host_daemon_id)? {
+                sessions.insert(session.id().to_owned(), session);
+            }
+        }
+        for session in self
+            .store
+            .iter()
+            .filter(|session| session.status() == SessionStatus::Ended)
+        {
+            sessions.insert(session.id().to_owned(), session.clone());
+        }
+        Ok(sessions.into_values().collect())
     }
 
     pub fn set_project_pinned(
@@ -1368,6 +1403,7 @@ impl SessionService {
         default_base: &str,
         controlled_by_metaagent_id: Option<String>,
     ) -> Result<WorkflowDefinition, DaemonError> {
+        self.refuse_in_assistant_room(session_id, "workflow")?;
         let alias = self.workflow_alias_for_create(session_id, alias, default_base)?;
         let workflow = match controlled_by_metaagent_id {
             Some(metaagent_id) => WorkflowDefinition::new_controlled_by_metaagent(
@@ -1939,11 +1975,14 @@ pub(super) fn normalize_project_name(name: &str) -> Result<String, DaemonError> 
     Ok(normalized.to_string())
 }
 
-fn project_name_key(name: &str) -> String {
+pub(crate) fn project_name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-fn unique_project_name_from_keys(desired_name: &str, occupied: &BTreeSet<String>) -> String {
+pub(crate) fn unique_project_name_from_keys(
+    desired_name: &str,
+    occupied: &BTreeSet<String>,
+) -> String {
     let base = truncate_project_name(desired_name.trim(), MAX_PROJECT_NAME_CHARS);
     let base = if base.is_empty() {
         "Project".to_string()

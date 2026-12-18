@@ -1,4 +1,6 @@
 mod agent_config;
+mod assistant;
+pub use assistant::SessionAssistant;
 mod agent_trigger_http_options;
 mod agent_triggers;
 mod internal_prompts;
@@ -99,6 +101,7 @@ pub use service::{
     WorkflowHandoffValidationFailure, WorkflowHandoffValidationWarning,
     WorkflowMissingOutputFailure, WorkflowRunOutputValidationFailure, WorkflowWatchdogTickPlan,
 };
+pub(crate) use service::{project_name_key, unique_project_name_from_keys};
 pub use service::{PromptIdAllocator, SessionService};
 pub use store::SessionStore;
 pub use types::WorkflowHandoffValidationPolicy;
@@ -127,12 +130,12 @@ pub use types::{
     WorkflowNodeWaitingReason, WorkflowOrigin, WorkflowOriginReason, WorkflowOriginSurface,
     WorkflowOutputPayload, WorkflowPromptQueueDefinition, WorkflowPublicationDefinition,
     WorkflowPublicationInvocationEnvelope, WorkflowQueuedPrompt, WorkflowQueuedPromptSource,
-    WorkflowQueuedPromptStatus, WorkflowResponsible, WorkflowRun, WorkflowRunOutcome,
-    WorkflowRunOutputSubmission, WorkflowRunStatus, WorkflowRuntimeToolCallEvent,
-    WorkflowScheduleDefinition, WorkflowScheduleOverlapPolicy, WorkflowScheduleTrigger,
-    WorkflowSchemaDefinition, WorkflowTurnEnvelope, WorkflowTurnOutputSubmissions,
-    WorkflowTurnRuntimeState, WorkflowTurnSubmissionKind, WorkflowWaitingOn,
-    WorkflowWatchdogDefinition, WorkflowWatchdogPolicy, WorkspaceLinkAttachment,
+    WorkflowQueuedPromptStatus, WorkflowRegistrySource, WorkflowResponsible, WorkflowRun,
+    WorkflowRunOutcome, WorkflowRunOutputSubmission, WorkflowRunStatus,
+    WorkflowRuntimeToolCallEvent, WorkflowScheduleDefinition, WorkflowScheduleOverlapPolicy,
+    WorkflowScheduleTrigger, WorkflowSchemaDefinition, WorkflowTurnEnvelope,
+    WorkflowTurnOutputSubmissions, WorkflowTurnRuntimeState, WorkflowTurnSubmissionKind,
+    WorkflowWaitingOn, WorkflowWatchdogDefinition, WorkflowWatchdogPolicy, WorkspaceLinkAttachment,
     WorkspaceLinkDefinition, WorktreeIsolationMode, DEFAULT_LOCAL_USER_ID,
     DEFAULT_WORKFLOW_CODE_MAX_AGENTS, DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT,
     DEFAULT_WORKFLOW_CODE_MAX_EDGES, DEFAULT_WORKFLOW_CODE_MAX_ENDPOINTS,

@@ -77,12 +77,12 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
             toolchain: "node-lts@24".into(),
             sdk_version: "0.1.0".into(),
         },
-        ui: Ui {
+        ui: Some(Ui {
             entry: "ui/index.html".into(),
             agent_panel: None,
             links: Default::default(),
             window_mode: Default::default(),
-        },
+        }),
         tools: Some("schemas/tools.json".into()),
         events: None,
         actions: None,
@@ -459,12 +459,12 @@ fn node_v2_app_exercises_brokered_folders_and_harnesses_with_revocation() {
             toolchain: "node-lts@24".into(),
             sdk_version: "0.1.0".into(),
         },
-        ui: Ui {
+        ui: Some(Ui {
             entry: "ui/index.html".into(),
             agent_panel: None,
             links: Default::default(),
             window_mode: Default::default(),
-        },
+        }),
         tools: Some("schemas/tools.json".into()),
         events: None,
         actions: None,

@@ -7,11 +7,12 @@ use super::runtime_vault_unlock_state::CloseInteractionOnDrop;
 use super::KernelRuntimeState;
 use crate::local::{
     AppAccountAuthKind, AppAccountEndpoint, AppOAuthBindOnComplete, AppOAuthBindingStatus,
-    GrantAppAccountRequest, LocalDaemonRequest, LocalDaemonResponse,
+    GrantAppAccountRequest, LocalDaemonRequest, LocalDaemonResponse, UiActionAgent,
 };
 use crate::runtime::app_oauth::{
     OAuthError, OAuthErrorCode, OAuthFlowSnapshot, OAuthFlowState, OAuthVaultFlowStore,
 };
+use crate::runtime::ui_surface::{UiAudience, UiClient, UiTarget};
 use crate::session::{
     RuntimeInteraction, RuntimeInteractionBrowserRegion, RuntimeInteractionChoice,
     RuntimeInteractionChoiceStyle, RuntimeInteractionView,
@@ -23,15 +24,31 @@ type FlowReceiver = tokio::sync::watch::Receiver<OAuthFlowSnapshot>;
 
 /// How long the sign-in page may take to show a region before the flow ends as `browser_unavailable`.
 const OAUTH_CONSENT_PAGE_WAIT: Duration = Duration::from_secs(30);
+/// Best-effort deadline for bringing Browser forward or returning focus to the calling App.
+const OAUTH_UI_SURFACE_DEADLINE: Duration = Duration::from_secs(5);
 
-async fn wait_for_oauth_flow_end(flow_rx: &mut FlowReceiver) -> OAuthFlowState {
+async fn wait_for_oauth_flow_end(flow_rx: &mut FlowReceiver) -> OAuthFlowSnapshot {
     loop {
-        let state = flow_rx.borrow().state;
-        if matches!(state, OAuthFlowState::Completed | OAuthFlowState::Failed)
-            || flow_rx.changed().await.is_err()
+        let snap = flow_rx.borrow().clone();
+        if matches!(
+            snap.state,
+            OAuthFlowState::Completed | OAuthFlowState::Failed
+        ) || flow_rx.changed().await.is_err()
         {
-            return flow_rx.borrow().state;
+            return flow_rx.borrow().clone();
         }
+    }
+}
+
+/// Only return focus to the calling App when sign-in actually finished or was explicitly
+/// cancelled/denied — never steal focus 5 minutes later after an abandoned `callback_timeout`.
+fn should_return_to_calling_app(snapshot: &OAuthFlowSnapshot) -> bool {
+    match snapshot.state {
+        OAuthFlowState::Completed => true,
+        OAuthFlowState::Failed => {
+            snapshot.error_code.as_deref() != Some(OAuthErrorCode::CallbackTimeout.as_str())
+        }
+        OAuthFlowState::AwaitingCallback | OAuthFlowState::Exchanging => false,
     }
 }
 
@@ -63,9 +80,13 @@ enum OAuthRegionObservation {
 
 pub(super) struct AppOAuthPresentationSpec {
     pub(super) owner: String,
+    pub(super) origin_client: Option<UiClient>,
     pub(super) session_id: String,
     pub(super) installation_id: String,
+    pub(super) app_id: Option<String>,
+    pub(super) app_display_name: String,
     pub(super) provider_id: String,
+    pub(super) login_hint: Option<String>,
     pub(super) flow_id: String,
     pub(super) authorization_url: String,
     pub(super) vault_credential_id: String,
@@ -85,12 +106,58 @@ fn provider_display_name(provider_id: &str) -> String {
     }
 }
 
-fn format_endpoints_for_card(endpoints: &[AppAccountEndpoint]) -> String {
-    endpoints
-        .iter()
-        .map(|ep| format!("{}:{}", ep.host, ep.port))
-        .collect::<Vec<_>>()
-        .join(", ")
+pub(super) fn friendly_app_name_from_id(app_id: &str) -> String {
+    let segment = app_id.trim().rsplit('.').next().unwrap_or("").trim();
+    if segment.is_empty() {
+        return "this app".to_owned();
+    }
+    let mut chars = segment.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "this app".to_owned(),
+    }
+}
+
+fn is_mail_oauth(app_id: Option<&str>, endpoints: &[AppAccountEndpoint]) -> bool {
+    app_id.is_some_and(|id| id.eq_ignore_ascii_case("com.chariox.mail"))
+        || endpoints
+            .iter()
+            .any(|ep| matches!(ep.port, 143 | 465 | 587 | 993 | 2525))
+}
+
+fn format_oauth_binding_card(
+    app_display_name: &str,
+    provider_label: &str,
+    login_hint: Option<&str>,
+    is_mail: bool,
+) -> (String, String) {
+    let app_name = if app_display_name.trim().is_empty() {
+        "this app"
+    } else {
+        app_display_name.trim()
+    };
+    let title = format!("Connect {provider_label} to {app_name}");
+    let account_phrase = match login_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
+        Some(email) => format!("your {provider_label} account {email}"),
+        None => format!("your {provider_label} account"),
+    };
+    let body = if is_mail {
+        format!("Let {app_name} use {account_phrase} for email?")
+    } else {
+        format!("Let {app_name} use {account_phrase}?")
+    };
+    (title, body)
+}
+
+fn oauth_surface_agent(spec: &AppOAuthPresentationSpec) -> UiActionAgent {
+    UiActionAgent {
+        id: spec
+            .app_id
+            .clone()
+            .unwrap_or_else(|| spec.installation_id.clone()),
+        name: spec.app_display_name.clone(),
+        colour: crate::session::EnvironmentActorColor::Blue,
+    }
 }
 
 impl KernelRuntimeState {
@@ -146,16 +213,31 @@ impl KernelRuntimeState {
             return;
         };
 
-        let final_state = match self
-            .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
-            .await
-        {
-            Ok(region) => {
-                self.present_oauth_consent_card(&spec, &card_id, &tab_id, region, &mut flow_rx)
-                    .await
-            }
-            Err(state) => state,
+        let browser_fronted = self.bring_oauth_browser_to_front(&spec).await;
+
+        let (final_state, return_focus) = if browser_fronted {
+            let final_snapshot = wait_for_oauth_flow_end(&mut flow_rx).await;
+            let should_return = should_return_to_calling_app(&final_snapshot);
+            (final_snapshot.state, should_return)
+        } else {
+            let state = match self
+                .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
+                .await
+            {
+                Ok(region) => {
+                    self.present_oauth_consent_card(&spec, &card_id, &tab_id, region, &mut flow_rx)
+                        .await
+                }
+                Err(state) => state,
+            };
+            (state, false)
         };
+
+        // Return focus to the calling App right before closing the OAuth tab so the user
+        // never sees an empty/previous Browser tab flash on screen before returning.
+        if return_focus {
+            let _ = self.return_to_calling_app(&spec).await;
+        }
         self.cleanup_oauth_browser_tab(&spec.owner, &card_id, &tab_id)
             .await;
 
@@ -165,6 +247,71 @@ impl KernelRuntimeState {
                     .await;
             }
         }
+    }
+
+    async fn invoke_oauth_ui_action(
+        &self,
+        spec: &AppOAuthPresentationSpec,
+        action: &str,
+        input: serde_json::Value,
+    ) -> bool {
+        let persons_screen = |person: &str| self.same_owner(person, &spec.owner);
+        let audience = UiAudience {
+            origin: spec.origin_client.as_ref(),
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return false;
+        };
+        let Ok(registered) = self.ui_surfaces.registrations(&surface_id) else {
+            return false;
+        };
+        if registered.iter().all(|decl| decl.name != action) {
+            return false;
+        }
+        match self
+            .ui_surfaces
+            .call(
+                &surface_id,
+                oauth_surface_agent(spec),
+                action,
+                input,
+                OAUTH_UI_SURFACE_DEADLINE,
+                std::future::pending(),
+            )
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(
+                    flow_id = %spec.flow_id,
+                    action,
+                    code = %error.code,
+                    "best-effort OAuth UI surface call did not complete"
+                );
+                false
+            }
+        }
+    }
+
+    async fn bring_oauth_browser_to_front(&self, spec: &AppOAuthPresentationSpec) -> bool {
+        self.invoke_oauth_ui_action(spec, "app.open", serde_json::json!({ "app": "browser" }))
+            .await
+    }
+
+    async fn return_to_calling_app(&self, spec: &AppOAuthPresentationSpec) -> bool {
+        let target_app = Some(spec.installation_id.as_str())
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| spec.app_id.as_deref().filter(|id| !id.trim().is_empty()))
+            .unwrap_or(spec.app_display_name.as_str());
+        let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+        let input = if daemon_id.trim().is_empty() {
+            serde_json::json!({ "app": target_app })
+        } else {
+            serde_json::json!({ "app": target_app, "machine": daemon_id })
+        };
+        self.invoke_oauth_ui_action(spec, "app.open_installed", input)
+            .await
     }
 
     fn fail_oauth_flow_browser(&self, spec: &AppOAuthPresentationSpec, message: &str) {
@@ -234,7 +381,7 @@ impl KernelRuntimeState {
             format!("app_oauth:{}", spec.flow_id),
             format!("Sign in with {provider_label}"),
             format!(
-                "Finish {provider_label} sign-in in the browser view below. This card closes automatically once sign-in finishes."
+                "Finish signing in with {provider_label} in Browser. This closes automatically once sign-in finishes."
             ),
             vec![RuntimeInteractionChoice::new(
                 "cancel",
@@ -265,7 +412,7 @@ impl KernelRuntimeState {
                     %error,
                     "failed to register OAuth popup_browser_region card"
                 );
-                return wait_for_oauth_flow_end(flow_rx).await;
+                return wait_for_oauth_flow_end(flow_rx).await.state;
             }
         };
         let _close_consent_card = CloseInteractionOnDrop {
@@ -340,15 +487,17 @@ impl KernelRuntimeState {
 
         let bind_card_id = format!("app-oauth-bind-{}", spec.flow_id);
         let provider_label = provider_display_name(&spec.provider_id);
-        let endpoints_text = format_endpoints_for_card(&spec.tcp_endpoints);
+        let (bind_title, bind_body) = format_oauth_binding_card(
+            &spec.app_display_name,
+            &provider_label,
+            spec.login_hint.as_deref(),
+            is_mail_oauth(spec.app_id.as_deref(), &spec.tcp_endpoints),
+        );
         let bind_interaction = RuntimeInteraction::for_kernel_operation(
             bind_card_id.clone(),
             format!("app_oauth_bind:{}", spec.flow_id),
-            format!("Allow {provider_label} account binding"),
-            format!(
-                "Allow App installation `{}` to bind OAuth account `{}` ({provider_label}, auth_kind: oauth2) for endpoints: {endpoints_text}?\n\nTokens remain exclusively in Chariox Vault.",
-                spec.installation_id, bind.account
-            ),
+            bind_title,
+            bind_body,
             vec![
                 RuntimeInteractionChoice::new(
                     "allow",
@@ -655,5 +804,228 @@ mod tests {
             .await
             .expect("the binding wait ends")
             .unwrap();
+    }
+
+    /// Row 1380: post-OAuth binding card uses plain words instead of installation_id/auth_kind/host:port jargon.
+    #[test]
+    fn the_binding_card_uses_plain_words_without_technical_jargon() {
+        let mail_endpoints = vec![
+            AppAccountEndpoint {
+                host: "imap.gmail.com".into(),
+                port: 993,
+                starttls: false,
+            },
+            AppAccountEndpoint {
+                host: "smtp.gmail.com".into(),
+                port: 465,
+                starttls: false,
+            },
+        ];
+        let (title, body) = format_oauth_binding_card(
+            "Mail",
+            "Google",
+            Some("miguel@gmail.com"),
+            is_mail_oauth(Some("com.chariox.mail"), &mail_endpoints),
+        );
+        assert_eq!(title, "Connect Google to Mail");
+        assert_eq!(
+            body,
+            "Let Mail use your Google account miguel@gmail.com for email?"
+        );
+        assert!(!body.contains("auth_kind"));
+        assert!(!body.contains("imap.gmail.com"));
+        assert!(!body.contains("993"));
+        assert!(!body.contains("phone-9-1"));
+
+        let (_, no_hint) = format_oauth_binding_card("Mail", "Google", None, true);
+        assert_eq!(no_hint, "Let Mail use your Google account for email?");
+
+        assert_eq!(friendly_app_name_from_id("com.chariox.mail"), "Mail");
+    }
+
+    struct NoopVaultStore;
+    impl OAuthVaultFlowStore for NoopVaultStore {
+        fn load_client_config(
+            &self,
+            _vault_key: &str,
+        ) -> Option<crate::runtime::app_oauth::OAuthClientVaultConfig> {
+            None
+        }
+        fn store_oauth_credential(
+            &self,
+            _credential_id: &str,
+            _allowed_hosts: &[String],
+            _username: Option<&str>,
+            _credential: &crate::runtime::app_oauth::StoredOAuthCredential,
+        ) -> Result<(), OAuthError> {
+            Ok(())
+        }
+        fn delete_oauth_credential(&self, _credential_id: &str) -> Result<(), OAuthError> {
+            Ok(())
+        }
+    }
+
+    fn sample_oauth_spec(origin_client: Option<UiClient>) -> AppOAuthPresentationSpec {
+        AppOAuthPresentationSpec {
+            owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            origin_client,
+            session_id: String::new(),
+            installation_id: "app_374e367c".into(),
+            app_id: Some("com.chariox.mail".into()),
+            app_display_name: "Mail".into(),
+            provider_id: "google".into(),
+            login_hint: Some("miguel@gmail.com".into()),
+            flow_id: "oauth-r1379".into(),
+            authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            vault_credential_id: "mail-oauth-google".into(),
+            tcp_endpoints: vec![],
+            bind_on_complete: None,
+            pre_existing_credential: false,
+            vault_store: Arc::new(NoopVaultStore),
+        }
+    }
+
+    /// Row 1379: OAuth brings Browser forward via UiSurfaces and returns focus to Mail when done,
+    /// while remaining best-effort when no screen is open.
+    #[tokio::test]
+    async fn oauth_ui_surface_brings_browser_to_front_and_returns_to_calling_app() {
+        let worktree = crate::test_support::TestWorktree::new("oauth-r1379");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let app = crate::DaemonApp::bootstrap(config).unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            2,
+        );
+        let state = router.runtime_state().clone();
+
+        // With no open screen, best-effort calls return false without failing or blocking.
+        let spec_without_screen = sample_oauth_spec(None);
+        assert!(
+            !state
+                .bring_oauth_browser_to_front(&spec_without_screen)
+                .await
+        );
+        assert!(!state.return_to_calling_app(&spec_without_screen).await);
+
+        let client = UiClient {
+            id: "phone-client-1".into(),
+            person: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+        };
+        let mut stream = state
+            .ui_surfaces
+            .open_stream("sub-r1379", &client, "pub-key-1")
+            .expect("open ui surface stream");
+        let registrations: Vec<_> = crate::runtime::ui_surface::catalogue()
+            .iter()
+            .filter(|a| a.name == "app.open" || a.name == "app.open_installed")
+            .cloned()
+            .collect();
+        state
+            .ui_surfaces
+            .register(
+                &client,
+                crate::local::RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-r1379".into(),
+                    name: "Phone".into(),
+                    kind: crate::local::UiSurfaceKind::Phone,
+                    registrations,
+                    state: serde_json::json!({ "focused_at_ms": 100 }),
+                },
+            )
+            .expect("register phone ui surface");
+
+        let spec = sample_oauth_spec(Some(client.clone()));
+        let surfaces = state.ui_surfaces.clone();
+        let responder = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let Some(event) = stream.events.recv().await else {
+                    break;
+                };
+                if let crate::transport::kernel_protocol::KernelEvent::UiActionRequested {
+                    call_id,
+                    action,
+                    input,
+                    ..
+                } = event
+                {
+                    seen.push((action, input));
+                    surfaces
+                        .answer(
+                            &client,
+                            crate::local::AnswerUiActionRequest {
+                                call_id,
+                                ok: true,
+                                value: Some(serde_json::json!({ "opened": true })),
+                                code: None,
+                                message: None,
+                            },
+                        )
+                        .expect("answer ui action");
+                }
+            }
+            seen
+        });
+
+        assert!(state.bring_oauth_browser_to_front(&spec).await);
+        assert!(state.return_to_calling_app(&spec).await);
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), responder)
+            .await
+            .expect("responder finishes")
+            .unwrap();
+        let expected_daemon_id = state.owned.config_projection.snapshot().daemon_id;
+        assert!(!expected_daemon_id.trim().is_empty());
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "app.open".to_owned(),
+                    serde_json::json!({ "app": "browser" })
+                ),
+                (
+                    "app.open_installed".to_owned(),
+                    serde_json::json!({
+                        "app": "app_374e367c",
+                        "machine": expected_daemon_id,
+                    })
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn oauth_return_to_calling_app_skips_abandoned_callback_timeout() {
+        let base_snapshot = |state: OAuthFlowState, error_code: Option<&str>| OAuthFlowSnapshot {
+            flow_id: "oauth-r1379".into(),
+            installation_id: "app_374e367c".into(),
+            provider_id: "google".into(),
+            state,
+            authorization_url: String::new(),
+            redirect_uri: String::new(),
+            vault_credential_id: None,
+            error_code: error_code.map(str::to_owned),
+            error_message: None,
+            binding_status: None,
+            bound_account: None,
+        };
+
+        assert!(should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::Completed,
+            None,
+        )));
+        assert!(should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::Failed,
+            Some(OAuthErrorCode::AccessDenied.as_str()),
+        )));
+        assert!(!should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::Failed,
+            Some(OAuthErrorCode::CallbackTimeout.as_str()),
+        )));
+        assert!(!should_return_to_calling_app(&base_snapshot(
+            OAuthFlowState::AwaitingCallback,
+            None,
+        )));
     }
 }

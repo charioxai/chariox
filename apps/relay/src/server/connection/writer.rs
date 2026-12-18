@@ -200,6 +200,41 @@ struct SentFrame {
     _bulk: Option<BulkCharge>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BadReceipt {
+    reason: &'static str,
+    received_transfer_id: u32,
+    received_offset: u32,
+    expected_transfer_id: Option<u32>,
+    expected_offset: Option<u32>,
+    pending_frames: usize,
+    active_transfers: usize,
+}
+
+fn log_bad_receipt(peer_addr: Option<std::net::SocketAddr>, bad: BadReceipt) {
+    super::support::relay_log(
+        "warn",
+        "relay_bad_receipt",
+        serde_json::json!({
+            "peer_addr": peer_addr.map(|addr| addr.to_string()),
+            "reason": bad.reason,
+            "received_transfer_id": bad.received_transfer_id,
+            "received_offset": bad.received_offset,
+            "expected_transfer_id": bad.expected_transfer_id,
+            "expected_offset": bad.expected_offset,
+            "pending_frames": bad.pending_frames,
+            "active_transfers": bad.active_transfers,
+        }),
+    );
+}
+
+fn bad_receipt_close_frame(reason: &'static str) -> Message {
+    Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+        reason: format!("bad transport receipt: {reason}").into(),
+    }))
+}
+
 impl WireCredit {
     fn new() -> Self {
         Self {
@@ -224,18 +259,47 @@ impl WireCredit {
             _bulk: bulk,
         });
     }
-    fn receipt(&mut self, id: u32, offset: u32, active: &mut VecDeque<Transfer>) -> bool {
+    fn check_receipt(
+        &mut self,
+        id: u32,
+        offset: u32,
+        active: &mut VecDeque<Transfer>,
+    ) -> Result<(), BadReceipt> {
         let Some(frame) = self.pending.front() else {
-            return false;
+            return Err(BadReceipt {
+                reason: "unexpected_empty_pending",
+                received_transfer_id: id,
+                received_offset: offset,
+                expected_transfer_id: None,
+                expected_offset: None,
+                pending_frames: 0,
+                active_transfers: active.len(),
+            });
         };
         if (id, offset) != (frame.id, frame.offset) {
-            return false;
+            return Err(BadReceipt {
+                reason: "order_or_offset_mismatch",
+                received_transfer_id: id,
+                received_offset: offset,
+                expected_transfer_id: Some(frame.id),
+                expected_offset: Some(frame.offset),
+                pending_frames: self.pending.len(),
+                active_transfers: active.len(),
+            });
         }
         // A fully written transfer already released its assembly/lane slot.
         // Only an exact receipt for the oldest written chunk can release credit.
         if let Some(transfer) = active.iter_mut().find(|t| t.id == id) {
             if transfer.waiting == 0 {
-                return false;
+                return Err(BadReceipt {
+                    reason: "no_waiting_chunks",
+                    received_transfer_id: id,
+                    received_offset: offset,
+                    expected_transfer_id: Some(frame.id),
+                    expected_offset: Some(frame.offset),
+                    pending_frames: self.pending.len(),
+                    active_transfers: active.len(),
+                });
             }
             transfer.waiting -= 1;
         }
@@ -246,7 +310,7 @@ impl WireCredit {
         }
         self.drain
             .received(Instant::now(), frame.bytes, frame.stamp, !frame.small);
-        true
+        Ok(())
     }
 }
 async fn write<S: Sink<Message> + Unpin>(writer: &mut S, message: Message) -> bool {
@@ -346,17 +410,20 @@ pub(super) struct WriterUsage {
     scope_of: ScopeOf,
     /// What the writer has taken off this connection's queue.
     queue: Arc<OutgoingQueue>,
+    peer_addr: Option<std::net::SocketAddr>,
 }
 impl WriterUsage {
     pub(super) fn new(
         meter: ConnectionMeter,
         scope_of: impl Fn(&str) -> Option<Arc<str>> + Send + 'static,
         queue: Arc<OutgoingQueue>,
+        peer_addr: Option<std::net::SocketAddr>,
     ) -> Self {
         Self {
             meter,
             scope_of: Box::new(scope_of),
             queue,
+            peer_addr,
         }
     }
     /// Display subscriptions keep their own queue per stream.
@@ -378,6 +445,7 @@ impl WriterUsage {
             ConnectionMeter::detached(),
             move |_| display.then(|| Arc::from(crate::frame_transport::DISPLAY_EVENT_SCOPE)),
             queue,
+            None,
         )
     }
     fn scope(&self, stream: Option<&Stream>) -> Arc<str> {
@@ -514,7 +582,9 @@ where
             bulk_needs_flush = false;
         }
         while let Ok((id, offset)) = receipts.try_recv() {
-            if !credit.receipt(id, offset, &mut active) {
+            if let Err(bad) = credit.check_receipt(id, offset, &mut active) {
+                log_bad_receipt(usage.peer_addr, bad);
+                let _ = write(&mut writer, bad_receipt_close_frame(bad.reason)).await;
                 return "bad_receipt";
             }
         }
@@ -761,7 +831,11 @@ where
             }
             receipt=receipts.recv(),if receipts_open=>{
                 let Some((id,offset))=receipt else{receipts_open=false;continue;};
-                if !credit.receipt(id,offset,&mut active){return "bad_receipt";}
+                if let Err(bad)=credit.check_receipt(id,offset,&mut active){
+                    log_bad_receipt(usage.peer_addr,bad);
+                    let _=write(&mut writer,bad_receipt_close_frame(bad.reason)).await;
+                    return "bad_receipt";
+                }
             }
             message=outgoing.recv(),if open && pending.len()<capacity=>{
                 match message {
@@ -926,11 +1000,11 @@ mod tests {
         let mut credit = WireCredit::new();
         credit.sent(1, 1, 100, false, None);
         credit.sent(2, 1, 200, false, None);
-        assert!(!credit.receipt(2, 1, &mut active));
+        assert!(credit.check_receipt(2, 1, &mut active).is_err());
         assert_eq!(credit.bytes, 300);
-        assert!(credit.receipt(1, 1, &mut active));
-        assert!(!credit.receipt(1, 1, &mut active));
-        assert!(credit.receipt(2, 1, &mut active));
+        assert!(credit.check_receipt(1, 1, &mut active).is_ok());
+        assert!(credit.check_receipt(1, 1, &mut active).is_err());
+        assert!(credit.check_receipt(2, 1, &mut active).is_ok());
         assert_eq!(credit.bytes, 0);
     }
 
@@ -965,12 +1039,14 @@ mod tests {
             sender.try_send_peer_reply(second_len, &second),
             Err(SendRefused::Backlogged)
         );
-        assert!(!credit.receipt(1, (written - 1) as u32, &mut active));
+        assert!(credit
+            .check_receipt(1, (written - 1) as u32, &mut active)
+            .is_err());
         assert_eq!(
             sender.try_send_peer_reply(second_len, &second),
             Err(SendRefused::Backlogged)
         );
-        assert!(credit.receipt(1, written as u32, &mut active));
+        assert!(credit.check_receipt(1, written as u32, &mut active).is_ok());
         sender.try_send_peer_reply(second_len, &second).unwrap();
         assert_eq!(queue.queued_bytes(), RECEIVER_BULK_BUDGET);
         assert!(
@@ -1778,17 +1854,17 @@ mod tests {
         let mut credit = WireCredit::new();
         credit.sent(1, 10, 100, false, None);
         credit.sent(2, 0, 200, false, None);
-        assert!(!credit.receipt(2, 0, &mut active));
+        assert!(credit.check_receipt(2, 0, &mut active).is_err());
         assert_eq!(credit.bytes, 300);
-        assert!(!credit.receipt(1, 11, &mut active));
+        assert!(credit.check_receipt(1, 11, &mut active).is_err());
         assert_eq!(credit.bytes, 300);
-        assert!(credit.receipt(1, 10, &mut active));
+        assert!(credit.check_receipt(1, 10, &mut active).is_ok());
         assert_eq!(credit.bytes, 200);
-        assert!(!credit.receipt(1, 10, &mut active));
+        assert!(credit.check_receipt(1, 10, &mut active).is_err());
         assert_eq!(credit.bytes, 200);
-        assert!(credit.receipt(2, 0, &mut active));
+        assert!(credit.check_receipt(2, 0, &mut active).is_ok());
         assert_eq!(credit.bytes, 0);
-        assert!(!credit.receipt(3, 0, &mut active));
+        assert!(credit.check_receipt(3, 0, &mut active).is_err());
     }
     #[tokio::test]
     async fn mp08_mp10_mp11_small_binary_event_checkpoint_and_window_stop() {
@@ -2400,6 +2476,142 @@ mod tests {
         assert!(
             ended.is_ok(),
             "the writer kept running after the close was due"
+        );
+    }
+
+    #[test]
+    fn bad_receipt_reports_structured_content_free_mismatch_diagnostics() {
+        let mut credit = WireCredit::new();
+        let mut active = VecDeque::new();
+        assert_eq!(
+            credit.check_receipt(1, 123, &mut active),
+            Err(BadReceipt {
+                reason: "unexpected_empty_pending",
+                received_transfer_id: 1,
+                received_offset: 123,
+                expected_transfer_id: None,
+                expected_offset: None,
+                pending_frames: 0,
+                active_transfers: 0,
+            })
+        );
+        credit.sent(1, 16_368, 16_384, false, None);
+        credit.sent(1, 32_736, 16_384, false, None);
+        assert_eq!(
+            credit.check_receipt(1, 32_736, &mut active),
+            Err(BadReceipt {
+                reason: "order_or_offset_mismatch",
+                received_transfer_id: 1,
+                received_offset: 32_736,
+                expected_transfer_id: Some(1),
+                expected_offset: Some(16_368),
+                pending_frames: 2,
+                active_transfers: 0,
+            })
+        );
+        active.push_back(Transfer {
+            id: 1,
+            scope: CONTROL_SCOPE.into(),
+            key: None,
+            small: false,
+            text: "x".into(),
+            binary: None,
+            peer_reply: None,
+            offset: 16_368,
+            lane: Lane::Reply,
+            waiting: 0,
+            bulk: None,
+        });
+        assert_eq!(
+            credit.check_receipt(1, 16_368, &mut active),
+            Err(BadReceipt {
+                reason: "no_waiting_chunks",
+                received_transfer_id: 1,
+                received_offset: 16_368,
+                expected_transfer_id: Some(1),
+                expected_offset: Some(16_368),
+                pending_frames: 2,
+                active_transfers: 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn run_writer_rejects_out_of_order_receipt_with_bad_receipt_and_clear_close_frame() {
+        let (server, mut client) = sockets().await;
+        let (outgoing_tx, outgoing_rx) = mpsc::channel::<Message>(4);
+        let (receipt_tx, receipt_rx) = mpsc::channel(8);
+        let (_control_tx, control_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_writer(
+            server,
+            outgoing_rx,
+            true,
+            false,
+            false,
+            receipt_rx,
+            control_rx,
+            WriterUsage::fixture(false),
+        ));
+        let large = format!(
+            r#"{{"kind":"client_response","request_id":"r1","error":null,"pad":"{}"}}"#,
+            "a".repeat(36_000)
+        );
+        outgoing_tx.send(Message::Text(large.into())).await.unwrap();
+        let mut first_end = None;
+        let mut second_end = None;
+        while second_end.is_none() {
+            let Message::Text(text) = tokio::time::timeout(Duration::from_secs(3), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected text chunk");
+            };
+            let TransportFrame::TransportChunk {
+                transfer_id,
+                offset,
+                payload,
+                ..
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("expected transport chunk");
+            };
+            let end = offset + payload.len() as u32;
+            if first_end.is_none() {
+                first_end = Some((transfer_id, end));
+            } else {
+                second_end = Some((transfer_id, end));
+            }
+        }
+        // Send the second chunk's receipt ahead of the first chunk's receipt.
+        let (transfer_id, out_of_order_offset) = second_end.unwrap();
+        receipt_tx
+            .send((transfer_id, out_of_order_offset))
+            .await
+            .unwrap();
+        let end_reason = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end_reason, "bad_receipt");
+        let mut saw_clear_close = false;
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(2), client.next()).await
+        {
+            if let Message::Close(Some(frame)) = message {
+                assert_eq!(u16::from(frame.code), 1008);
+                assert_eq!(
+                    frame.reason.as_str(),
+                    "bad transport receipt: order_or_offset_mismatch"
+                );
+                saw_clear_close = true;
+                break;
+            }
+        }
+        assert!(
+            saw_clear_close,
+            "forced bad receipt must close with a clear policy reason"
         );
     }
 }

@@ -14,6 +14,7 @@ const hookRoot =
 const pendingDir = join(hookRoot, "pending");
 const claimedDir = join(hookRoot, "claimed");
 const stopAllowedPath = join(hookRoot, "stop-allowed");
+const continuationPausedPath = join(hookRoot, "continuation-paused");
 
 function readInput() {
   try {
@@ -118,16 +119,26 @@ function clearStopAllowed() {
   }
 }
 
+function clearContinuationPaused() {
+  try {
+    unlinkSync(continuationPausedPath);
+  } catch {
+    // Fence file was not present or was already cleared.
+  }
+}
+
 const input = readInput();
 const eventName =
   typeof input.hookEventName === "string" ? input.hookEventName : "";
 
 if (eventName === "PreInvocation") {
   clearStopAllowed();
+  clearContinuationPaused();
   const steps = buildInjectSteps(claimPendingSteers());
   emit(steps.length > 0 ? { injectSteps: steps } : {});
 } else if (eventName === "PostInvocation") {
   clearStopAllowed();
+  clearContinuationPaused();
   const steps = buildInjectSteps(claimPendingSteers());
   emit(
     steps.length > 0
@@ -145,6 +156,7 @@ if (eventName === "PreInvocation") {
     const reason = formatStopReason(claimPendingSteers());
     if (reason.length > 0) {
       clearStopAllowed();
+      clearContinuationPaused();
       emit({ decision: "continue", reason });
       process.exit(0);
     }
@@ -152,10 +164,27 @@ if (eventName === "PreInvocation") {
 
   if (!isFinalStop) {
     clearStopAllowed();
+    // Publish continuation-paused before a final pending re-check so the kernel
+    // knows model generation ended and only an internal background task/timer
+    // keeps session/prompt open.
+    try {
+      writeFileSync(continuationPausedPath, "1");
+    } catch {
+      // Hook directory was removed during shutdown.
+    }
+    if (canContinue) {
+      const lateReason = formatStopReason(claimPendingSteers());
+      if (lateReason.length > 0) {
+        clearContinuationPaused();
+        emit({ decision: "continue", reason: lateReason });
+        process.exit(0);
+      }
+    }
     emit({ decision: "allow" });
     process.exit(0);
   }
 
+  clearContinuationPaused();
   // Publish stop-allowed before a final pending re-check so a concurrent
   // kernel steer either gets claimed here or retracts itself into the queue.
   try {

@@ -36,6 +36,11 @@ struct World {
 }
 
 fn world() -> World {
+    world_of(false)
+}
+
+/// `assistant`: the run is the person's Assistant, not a Room agent.
+fn world_of(assistant: bool) -> World {
     let worktree = crate::test_support::TestWorktree::new("ui-agent-tools");
     let config = crate::config::DaemonConfig::for_tests()
         .with_session_history_root(worktree.path().join("history"));
@@ -63,9 +68,12 @@ fn world() -> World {
     let attachment = attach("prompt-bar-1", &owner);
     let phone_attachment = attach("prompt-bar-phone", &owner);
     let member_attachment = attach("prompt-bar-member", MEMBER);
-    let request =
+    let mut request =
         LaunchProviderRequest::new(room.id(), "dev-stub", "dev-stub", "default", "default")
             .with_agent_id(actor.id());
+    if assistant {
+        request = request.with_assistant();
+    }
     let mut run = RuntimeProviderRun::new(
         "ui-agent-run",
         &request,
@@ -934,5 +942,88 @@ fn a_call_with_no_active_turn_is_not_reported_as_stopped() {
             read["client"], "relay-client-9",
             "reads see the queued prompt's sender"
         );
+    });
+}
+
+/// What the Assistant's `kernel_browser open` asks of the person's screen, and the screen's answer.
+async fn assistant_opens_a_page(
+    world: &World,
+    screen: Option<&mut UiSurfaceStream>,
+) -> Option<bool> {
+    let state = world.router.runtime_state();
+    let open = state.show_browser_for_assistant_open(BEARER);
+    let Some(screen) = screen else {
+        return open.await;
+    };
+    let answer = async {
+        let (call_id, action, input) =
+            match tokio::time::timeout(Duration::from_secs(10), screen.events.recv()).await {
+                Ok(Some(KernelEvent::UiActionRequested {
+                    call_id,
+                    action,
+                    input,
+                    ..
+                })) => (call_id, action, input),
+                other => panic!("expected ui_action_requested, got {other:?}"),
+            };
+        assert_eq!(action, "app.open");
+        assert_eq!(input, json!({"app": "browser"}));
+        state
+            .ui_surfaces()
+            .answer(
+                &owners_client("relay-client-7"),
+                AnswerUiActionRequest {
+                    call_id,
+                    ok: true,
+                    value: Some(json!({"opened": "browser"})),
+                    code: None,
+                    message: None,
+                },
+            )
+            .unwrap();
+    };
+    tokio::join!(open, answer).0
+}
+
+#[test]
+fn the_assistants_browser_open_shows_the_browser_once_per_turn() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        assert_eq!(
+            assistant_opens_a_page(&world, Some(&mut screen)).await,
+            Some(true),
+            "the first open of the turn shows the Browser on the screen the prompt came from"
+        );
+        assert_eq!(
+            assistant_opens_a_page(&world, None).await,
+            Some(true),
+            "a second open in the same turn asks nothing of the screen again"
+        );
+        assert!(screen.events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn a_room_agents_browser_open_never_touches_the_screen() {
+    run_in_large_stack(async {
+        let world = world_of(false);
+        let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        assert_eq!(assistant_opens_a_page(&world, None).await, None);
+        assert!(screen.events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn the_assistants_browser_open_without_a_screen_says_so_and_is_not_refused() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        world.person_prompts("relay-client-7").await;
+
+        assert_eq!(assistant_opens_a_page(&world, None).await, Some(false));
     });
 }

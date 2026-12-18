@@ -653,3 +653,273 @@ async fn native_provider_interaction_wakes_subscription_projection_across_router
         .expect("dispatch task should join")
         .expect("request should resolve");
 }
+
+#[test]
+fn respond_to_interaction_completes_promptly_while_session_lane_is_blocked() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("interaction isolation test runtime should build")
+        .block_on(respond_to_interaction_completes_promptly_while_session_lane_is_blocked_impl());
+}
+
+async fn respond_to_interaction_completes_promptly_while_session_lane_is_blocked_impl() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let worktree = std::env::temp_dir().join(format!(
+        "chariox-interaction-lane-isolation-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&worktree).expect("worktree creates");
+    let worktree_path = worktree.display().to_string();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(&worktree_path, &worktree_path))
+        .expect("session should be created");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let provider_run = launch_test_provider(
+        &mut app,
+        &session_id,
+        &agent_id,
+        "dev-stub",
+        "claude-code",
+        "sonnet",
+    );
+
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    router.active_turns.start(crate::app::ActiveTurnState::new(
+        session_id.clone(),
+        agent_id.clone(),
+        "prompt-blocked-lane".to_string(),
+        provider_run.id().to_string(),
+    ));
+    let interaction = RuntimeInteraction::new(
+        "interaction-blocked-lane",
+        &agent_id,
+        RuntimeInteractionKind::Permission,
+        RuntimeInteractionLevel::Info,
+        Some("Approve while room lane is busy?".to_string()),
+        "Approve while room lane is busy?",
+        vec![RuntimeInteractionChoice::new(
+            "allow_once",
+            "Allow once",
+            "allow",
+            Some(RuntimeInteractionChoiceStyle::Primary),
+        )],
+        None,
+        None,
+        None,
+    );
+    let resolution_rx = router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &session_id,
+            interaction,
+        )
+        .await
+        .expect("interaction should register");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    crate::agent::authority_limit::set_hook_before_spawn_commit(&session_id, move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let spawn_request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        session_id: session_id.clone(),
+        alias: Some("busy-lane-agent".to_string()),
+        provider: Some("dev-stub".to_string()),
+        model: Some("sonnet".to_string()),
+        effort: None,
+        service_tier: None,
+        account_profile: None,
+        execution_mode: None,
+        permission_level: None,
+        worktree_id: None,
+        kernel_ref: None,
+        slice_ref: None,
+        max_context_tokens: None,
+        no_subscribe: false,
+        initial_task: None,
+        peer_spawn: None,
+        worktree_placement: None,
+        metaagent: false,
+    });
+    let spawn_command =
+        KernelCommand::from_local_request("cmd-block-session-lane", None, None, &spawn_request);
+    let spawn_router = router.clone();
+    let spawn_task =
+        tokio::spawn(async move { spawn_router.dispatch(spawn_command, spawn_request).await });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("spawn command should occupy the session lane");
+
+    let answer_request =
+        LocalDaemonRequest::RespondToInteraction(crate::local::RespondToInteractionRequest {
+            session_id: session_id.clone(),
+            interaction_id: "interaction-blocked-lane".to_string(),
+            choice_id: "allow_once".to_string(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+    let answer_command = KernelCommand::from_local_request_with_caller(
+        "cmd-answer-under-load",
+        crate::runtime::command::KernelCommandSource::LocalIpc,
+        crate::runtime::command::KernelCaller {
+            connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+            ..Default::default()
+        },
+        None,
+        None,
+        &answer_request,
+    );
+
+    let answer_result = timeout(
+        Duration::from_millis(500),
+        router.dispatch(answer_command, answer_request),
+    )
+    .await
+    .expect("RespondToInteraction must not queue behind busy work on the session lane")
+    .expect("RespondToInteraction should succeed");
+    assert!(matches!(
+        answer_result,
+        LocalDaemonResponse::InteractionResponded {
+            interaction_id,
+            choice_id,
+            ..
+        } if interaction_id == "interaction-blocked-lane" && choice_id == "allow_once"
+    ));
+
+    let resolution = timeout(Duration::from_millis(500), resolution_rx)
+        .await
+        .expect("pending interaction receiver should resolve promptly")
+        .expect("pending interaction channel should stay open");
+    assert_eq!(resolution.status, "answered");
+    assert_eq!(resolution.choice_id.as_deref(), Some("allow_once"));
+
+    let _ = release_tx.send(());
+    spawn_task
+        .await
+        .expect("spawn task should join")
+        .expect("spawn should complete after release");
+    let _ = std::fs::remove_dir_all(worktree);
+}
+
+#[tokio::test]
+async fn respond_to_interaction_builds_at_most_one_session_snapshot() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let worktree = std::env::temp_dir().join(format!(
+        "chariox-interaction-single-snapshot-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&worktree).expect("worktree creates");
+    let worktree_path = worktree.display().to_string();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(&worktree_path, &worktree_path))
+        .expect("session should be created");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let provider_run = launch_test_provider(
+        &mut app,
+        &session_id,
+        &agent_id,
+        "dev-stub",
+        "claude-code",
+        "sonnet",
+    );
+
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    router.active_turns.start(crate::app::ActiveTurnState::new(
+        session_id.clone(),
+        agent_id.clone(),
+        "prompt-single-snapshot".to_string(),
+        provider_run.id().to_string(),
+    ));
+    let interaction = RuntimeInteraction::new(
+        "interaction-single-snapshot",
+        &agent_id,
+        RuntimeInteractionKind::Permission,
+        RuntimeInteractionLevel::Info,
+        Some("Approve once?".to_string()),
+        "Approve once?",
+        vec![RuntimeInteractionChoice::new(
+            "allow_once",
+            "Allow once",
+            "allow",
+            Some(RuntimeInteractionChoiceStyle::Primary),
+        )],
+        None,
+        None,
+        None,
+    );
+    let _resolution_rx = router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &session_id,
+            interaction,
+        )
+        .await
+        .expect("interaction should register");
+
+    let _ = crate::runtime::state::KernelRuntimeState::take_session_snapshot_builds();
+    let answer_request =
+        LocalDaemonRequest::RespondToInteraction(crate::local::RespondToInteractionRequest {
+            session_id: session_id.clone(),
+            interaction_id: "interaction-single-snapshot".to_string(),
+            choice_id: "allow_once".to_string(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+    let answer_command = KernelCommand::from_local_request_with_caller(
+        "cmd-answer-single-snapshot",
+        crate::runtime::command::KernelCommandSource::LocalIpc,
+        crate::runtime::command::KernelCaller {
+            connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+            ..Default::default()
+        },
+        None,
+        None,
+        &answer_request,
+    );
+    router
+        .dispatch(answer_command, answer_request)
+        .await
+        .expect("RespondToInteraction should succeed");
+
+    let builds = crate::runtime::state::KernelRuntimeState::take_session_snapshot_builds();
+    assert!(
+        builds <= 1,
+        "RespondToInteraction must not rebuild a redundant second full session snapshot (built {builds})"
+    );
+    assert_eq!(
+        router
+            .session_projection
+            .get(&session_id)
+            .unwrap()
+            .active_interactions()
+            .len(),
+        0,
+        "session projection must clear the answered interaction"
+    );
+    assert_eq!(
+        router
+            .session_projection
+            .get(&session_id)
+            .unwrap()
+            .focused_agent_id(),
+        Some(agent_id.as_str()),
+        "answering an interaction must preserve the focused agent"
+    );
+    let _ = std::fs::remove_dir_all(worktree);
+}

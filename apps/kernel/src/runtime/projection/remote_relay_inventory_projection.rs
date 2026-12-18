@@ -436,6 +436,32 @@ impl RemoteRelayInventoryProjectionStore {
         ]);
     }
 
+    /// Restores a forgotten offline machine entry so `ListRemoteMachines` shows it again at once.
+    pub(crate) fn restore_offline_machine(&self, entry: crate::local::OfflineMachineRecord) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.registry_revision += 1;
+        if state
+            .remote_machines
+            .iter()
+            .any(|machine| machine.machine_id == entry.machine_id)
+        {
+            return;
+        }
+        state
+            .offline_machines
+            .retain(|machine| machine.machine_id != entry.machine_id);
+        state.offline_machines.push(entry);
+        state.offline_machines.sort_by_key(|machine| {
+            (
+                std::cmp::Reverse(machine.last_seen_ms),
+                machine.machine_id.clone(),
+            )
+        });
+    }
+
     /// Holds the projection so a test can stop a writer just before its write.
     #[cfg(test)]
     pub(crate) fn hold(&self) -> HeldRemoteRelayInventoryProjection<'_> {

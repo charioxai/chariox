@@ -31,6 +31,7 @@ export async function setBrowserPermission({
   permission,
   setting,
   signal,
+  blockedPermissions = null,
 }) {
   assertNotCancelled(signal);
   const descriptor = PERMISSION_DESCRIPTORS.get(permission);
@@ -38,6 +39,14 @@ export async function setBrowserPermission({
     throw new BrowserPermissionError(
       "browser_permission_invalid",
       "browser permission name or setting is not supported",
+    );
+  }
+  // Row 1346 (MP-11 privacy): in the kernel browser, microphone/camera/display-capture are never
+  // grantable (CDP overrides bypass Chromium's AudioCaptureAllowed/VideoCaptureAllowed policies).
+  if (blockedPermissions?.has(permission) && setting !== "denied") {
+    throw new BrowserPermissionError(
+      "browser_permission_invalid",
+      `${permission} permission cannot be granted in this browser`,
     );
   }
   const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);

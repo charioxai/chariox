@@ -104,6 +104,10 @@ impl KernelGateway {
     }
 
     pub(crate) async fn kernels(&self) -> Result<Vec<GatewayKernel>, GatewayError> {
+        #[cfg(test)]
+        if let Some(kernels) = self.test_kernels_override() {
+            return Ok(kernels);
+        }
         if !self.is_self_hosted() {
             return self.directory.kernels().await;
         }

@@ -336,9 +336,9 @@ impl SessionService {
         if alias_matches.len() == 1 {
             return Ok(alias_matches[0].clone());
         }
-        Err(DaemonError::LocalTransport {
-            operation: "resolve workflow publication",
-            message: format!("workflow publication `{publication_ref}` was not found"),
+        Err(DaemonError::WorkflowPublicationNotFound {
+            session_id: session_id.to_string(),
+            publication_ref: publication_ref.to_string(),
         })
     }
 

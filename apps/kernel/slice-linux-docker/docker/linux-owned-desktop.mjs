@@ -1,5 +1,6 @@
 // MP-08 / MP-11: one lazy owned desktop per kernel user, never the login session.
 import { spawn } from 'node:child_process';
+import { lstatSync } from 'node:fs';
 import { access, mkdtemp, mkdir, rm, open } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -14,12 +15,53 @@ const readyDesktops = new WeakSet();
 export const ownsDesktopDisplay = desktop => readyDesktops.has(desktop) && Boolean(desktop.binding()) &&
   Number.isSafeInteger(desktop.child?.pid) && desktop.child.pid > 1 && desktop.child.exitCode === null && desktop.child.signalCode === null;
 
-export function desktopEnvironment(source, runtime, uid = process.getuid?.()) {
+function isSafeAbsolutePath(value) {
+  return typeof value === 'string' && value.startsWith('/') && !/[\s\x00-\x1f\x7f]/.test(value) && !value.split('/').includes('..');
+}
+
+function isOwnerPrivateDir(info, uid) {
+  return Boolean(info && info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0);
+}
+
+// Row 1346 (MP-11): pass only a verified local PulseAudio/PipeWire Unix socket for a same-UID
+// non-root kernel user so local Linux/phone Browser audio reaches the speaker without exposing
+// the host's XDG_RUNTIME_DIR, D-Bus session bus, or root->browserUser isolation boundary.
+export function verifiedPulseServer(source, runtime, uid, { effectiveUid = process.geteuid?.(), lstat = lstatSync } = {}) {
+  if (!Number.isInteger(uid) || uid <= 0 || effectiveUid !== uid) return null;
+  let socketPath = null;
+  let xdgRoot = null;
+  if (typeof source.PULSE_SERVER === 'string' && source.PULSE_SERVER.length > 0) {
+    if (!source.PULSE_SERVER.startsWith('unix:')) return null;
+    socketPath = source.PULSE_SERVER.slice('unix:'.length);
+    if (!isSafeAbsolutePath(socketPath) || path.posix.normalize(socketPath) !== socketPath) return null;
+  } else if (isSafeAbsolutePath(source.XDG_RUNTIME_DIR)) {
+    xdgRoot = path.posix.normalize(source.XDG_RUNTIME_DIR).replace(/\/+$/, '') || '/';
+    socketPath = path.posix.join(xdgRoot, 'pulse', 'native');
+  } else {
+    return null;
+  }
+  const runtimeNorm = typeof runtime === 'string' ? path.posix.normalize(runtime).replace(/\/+$/, '') : '';
+  if (runtimeNorm && (socketPath === runtimeNorm || socketPath.startsWith(`${runtimeNorm}/`))) return null;
+  try {
+    if (xdgRoot && !isOwnerPrivateDir(lstat(xdgRoot), uid)) return null;
+    const parent = path.posix.dirname(socketPath);
+    if (!isOwnerPrivateDir(lstat(parent), uid)) return null;
+    const info = lstat(socketPath);
+    if (!info || !info.isSocket() || info.uid !== uid) return null;
+    return `unix:${socketPath}`;
+  } catch {
+    return null;
+  }
+}
+
+export function desktopEnvironment(source, runtime, uid = process.getuid?.(), { effectiveUid = process.geteuid?.(), lstat = lstatSync, allowHostAudio = true } = {}) {
   if (!Number.isInteger(uid) || uid <= 0) throw new Error('MP-11: owned desktop requires a non-root kernel user');
   const env = {};
   for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'CHARIOX_KERNEL_BROWSER_EXECUTABLE', 'CHARIOX_KERNEL_BROWSER_HEADLESS', 'CHARIOX_KERNEL_BROWSER_DISPLAY', 'CHARIOX_KERNEL_BROWSER_MIRROR', 'CHARIOX_BROWSER_DISPLAY_PYTHON', 'CHARIOX_BROWSER_DISPLAY_TIMING', 'CHARIOX_BROWSER_DISPLAY_OPENH264', 'CHARIOX_BROWSER_DISPLAY_CODEC_DIR', 'CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER', 'CHARIOX_BROWSER_DISPLAY_SOFTWARE', 'LIBVA_DRIVER_NAME', 'CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS']) if (source[key] !== undefined) env[key] = source[key];
   // Root capture/supervisor helpers share the browser HOME, which cannot supply Python startup code.
   if (process.geteuid?.() === 0) env.PYTHONNOUSERSITE = '1';
+  const pulseServer = allowHostAudio ? verifiedPulseServer(source, runtime, uid, { effectiveUid, lstat }) : null;
+  if (pulseServer) env.PULSE_SERVER = pulseServer;
   // MP-08 / MP-11: Chromium's native ATK bridge has a separate enablement
   // check from renderer accessibility. Keep both on this owned desktop.
   return { ...env, CHARIOX_OWNED_VIRTUAL_DISPLAY: '1', TMPDIR: runtime, XAUTHORITY: path.join(runtime, 'Xauthority'), XDG_RUNTIME_DIR: runtime, NO_AT_BRIDGE: '0', GTK_A11Y: 'always', ACCESSIBILITY_ENABLED: '1' };
@@ -157,7 +199,7 @@ export class LinuxOwnedDesktop {
       this.browserUser=await rootBrowserUser(this.root);
       this.root=this.browserUser.root; this.uid=this.browserUser.uid;
     }
-    desktopEnvironment(this.source, this.root, this.uid);
+    desktopEnvironment(this.source, this.root, this.uid, { allowHostAudio: false });
     // MP-08/MP-10/MP-11: the Python supervisor otherwise hides a missing
     // executable behind a child-readiness exit. Name only fixed prerequisites,
     // never the operator's command overrides or private PATH entries.
@@ -177,7 +219,12 @@ export class LinuxOwnedDesktop {
         const directory=await open(this.runtime,'r');
         try{await directory.chown(this.browserUser.uid,this.browserUser.gid);}finally{await directory.close();}
       }
-      const env = desktopEnvironment(this.browserUser ? {...this.source,...this.browserUser.environment(this.source)} : this.source, this.runtime, this.uid);
+      const env = desktopEnvironment(
+        this.browserUser ? { ...this.source, ...this.browserUser.environment(this.source) } : this.source,
+        this.runtime,
+        this.uid,
+        { allowHostAudio: !this.browserUser },
+      );
       if(this.browserUser)env.CHARIOX_OWNED_DESKTOP_UID=String(this.browserUser.uid);
       const cookie = randomBytes(16);
       let display;

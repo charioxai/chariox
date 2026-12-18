@@ -187,7 +187,7 @@ fn scan_runtime_command_path(relative: &Path) -> bool {
             relative.to_str(),
             Some(
                 "runtime/state/remote_prompt_dispatch_runtime/inline_acknowledgement.rs"
-                    | "runtime/state/remote_prompt_dispatch_runtime/rejection_settlement.rs"
+                    | "runtime/state/remote_prompt_dispatch_runtime/rejection_settlement_tests.rs"
             )
         )
     {

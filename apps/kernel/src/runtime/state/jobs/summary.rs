@@ -48,50 +48,7 @@ pub(super) fn command_hash(command: &crate::local::JobCommand) -> String {
 impl Summary {
     pub(super) fn new(record: &Record, record_bytes: u64, record_modified_ns: String) -> Self {
         Self {
-            view: crate::local::JobView {
-                job_id: record.job_id.clone(),
-                agent_id: record.agent_id.clone(),
-                command: validate(&record.request)
-                    .map(|argv| crate::runtime::process_resources::command_line(&argv))
-                    .unwrap_or_else(|_| "Job".into())
-                    .chars()
-                    .take(200)
-                    .collect(),
-                state: record.state.clone(),
-                placement: record.placement,
-                started_at_ms: record.started_at_ms,
-                machine_label: record.machine_label.clone(),
-                address: record.address.clone(),
-                class_id: record.class_id.clone(),
-                rate_per_minute: record.rate_per_minute.clone(),
-                estimate_micros: record.estimate_micros,
-                deleted: record.deleted,
-                result: record
-                    .result
-                    .as_ref()
-                    .map(|result| crate::local::JobResultSummary {
-                        exit_code: result.exit_code,
-                        reason: ((record.placement == JobPlacement::Remote
-                            && record.machine_label.is_none())
-                            || result.outcome == crate::local::JobOutcome::MachineLost)
-                            .then(|| {
-                                let reason =
-                                    if result.output_tail.starts_with(super::local::RESTART_REASON)
-                                    {
-                                        super::local::RESTART_REASON
-                                    } else {
-                                        &result.output_tail
-                                    };
-                                reason.chars().take(512).collect()
-                            }),
-                        files_back_count: result.files_back.len() as u64,
-                        conflicts_count: result.conflicts.len() as u64,
-                        ran_on: result.ran_on.clone(),
-                        duration_ms: result.duration_ms,
-                        outcome: result.outcome,
-                    }),
-                read_error: None,
-            },
+            view: view(record),
             workspace: record.workspace.clone(),
             cwd: record.cwd.clone(),
             command_hash: command_hash(&record.request.command),
@@ -120,6 +77,53 @@ impl Summary {
         self.workspace == record.workspace
             && self.cwd == record.cwd
             && self.command_hash == command_hash
+    }
+}
+
+/// What a list shows of `record`.
+pub(super) fn view(record: &Record) -> crate::local::JobView {
+    crate::local::JobView {
+        job_id: record.job_id.clone(),
+        agent_id: record.agent_id.clone(),
+        command: validate(&record.request)
+            .map(|argv| crate::runtime::process_resources::command_line(&argv))
+            .unwrap_or_else(|_| "Job".into())
+            .chars()
+            .take(200)
+            .collect(),
+        state: record.state.clone(),
+        placement: record.placement,
+        started_at_ms: record.started_at_ms,
+        machine_label: record.machine_label.clone(),
+        address: record.address.clone(),
+        class_id: record.class_id.clone(),
+        rate_per_minute: record.rate_per_minute.clone(),
+        estimate_micros: record.estimate_micros,
+        deleted: record.deleted,
+        result: record
+            .result
+            .as_ref()
+            .map(|result| crate::local::JobResultSummary {
+                exit_code: result.exit_code,
+                reason: ((record.placement == JobPlacement::Remote
+                    && record.machine_label.is_none())
+                    || result.outcome == crate::local::JobOutcome::MachineLost)
+                    .then(|| {
+                        let reason = if result.output_tail.starts_with(super::local::RESTART_REASON)
+                        {
+                            super::local::RESTART_REASON
+                        } else {
+                            &result.output_tail
+                        };
+                        reason.chars().take(512).collect()
+                    }),
+                files_back_count: result.files_back.len() as u64,
+                conflicts_count: result.conflicts.len() as u64,
+                ran_on: result.ran_on.clone(),
+                duration_ms: result.duration_ms,
+                outcome: result.outcome,
+            }),
+        read_error: None,
     }
 }
 

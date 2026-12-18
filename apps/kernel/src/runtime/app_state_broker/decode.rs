@@ -1,8 +1,8 @@
 use super::{errors, events, AppStateOperation};
 use chariox_app_runtime::{
     managed_state::{
-        StateChanges, StateCheck, StateWrite, WakeChange, MAX_CHANGES, MAX_CHECKS, MAX_KEY_BYTES,
-        MAX_WAKE_CHANGES,
+        CommitWindow, StateChanges, StateCheck, StateWrite, WakeChange, MAX_CHANGES, MAX_CHECKS,
+        MAX_KEY_BYTES, MAX_WAKE_CHANGES,
     },
     wire::RemoteError,
 };
@@ -29,12 +29,28 @@ pub(super) fn operation(method: &str, params: Value) -> Result<AppStateOperation
         "state.transaction" => {
             let mut object = fields(
                 params,
-                &["schemaVersion", "checks", "writes", "occurrences", "wakes"],
+                &[
+                    "schemaVersion",
+                    "checks",
+                    "writes",
+                    "occurrences",
+                    "wakes",
+                    "commitNotBeforeMs",
+                    "commitBeforeMs",
+                ],
             )?;
             let schema = take(&mut object, "schemaVersion")?
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or_else(errors::invalid)?;
+            let commit_not_before_ms = match object.remove("commitNotBeforeMs") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_u64().ok_or_else(errors::invalid)?),
+            };
+            let commit_before_ms = match object.remove("commitBeforeMs") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_u64().ok_or_else(errors::invalid)?),
+            };
             let occurrences = match object.remove("occurrences") {
                 Some(value) => events::occurrences(value)?,
                 None => Vec::new(),
@@ -67,7 +83,14 @@ pub(super) fn operation(method: &str, params: Value) -> Result<AppStateOperation
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let changes = StateChanges::new(schema, checks, writes).map_err(errors::changes)?;
+            let changes = StateChanges::new(schema, checks, writes)
+                .and_then(|c| {
+                    c.with_commit_window(CommitWindow {
+                        not_before_ms: commit_not_before_ms,
+                        before_ms: commit_before_ms,
+                    })
+                })
+                .map_err(errors::changes)?;
             Ok(AppStateOperation::Transaction {
                 changes,
                 occurrences,

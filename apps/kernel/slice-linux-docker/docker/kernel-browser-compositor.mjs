@@ -1,6 +1,7 @@
 // MD-DISPLAY-02/04: private latest-only compositor source, empty-policy only.
 // A document-bound CSS screenshot attests the first compositor image. Main-frame
 // navigation fences the source synchronously; no raw pixels after Vault use.
+import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {PortableEncoder} from './kernel-browser-display.mjs';
 import {decodePng,displayMaskRegions} from './kernel-browser-pixels.mjs';
@@ -24,15 +25,20 @@ export function jpegDimensions(bytes) {
   return null;
 }
 export class CompositorSource {
-  constructor({connection,sessionId,tab,scale,policy,screenshot,protect,allowed,width=1280,height=800,format='png',hasher=new PortableEncoder(),acquire=async()=>async()=>{},timing=()=>{},now=()=>performance.now()}) {
-    Object.assign(this,{connection,sessionId,tab,scale,policy,screenshot,protect,allowed,width,height,format,hasher,acquire,timing,now});
-    this.listeners=new Set();this.latest=null;this.serial=0;this.regionRevision=0;this.attested=false;this.closed=false;this.changedAt=now();this.fenced=false;this.sampling=0;this.ignoreUntil=-Infinity;this.motionStreak=0;this.ignoreIdleUntil=-Infinity;this.pendingImage=null;this.hashing=false;
+  constructor({connection,sessionId,tab,scale,policy,screenshot,protect,allowed,width=1280,height=800,format='png',quality=80,unprotectedRaw=false,hasher=unprotectedRaw?null:new PortableEncoder(),acquire=async()=>async()=>{},timing=()=>{},now=()=>performance.now(),nowWall=()=>Date.now()}) {
+    Object.assign(this,{connection,sessionId,tab,scale,policy,screenshot,protect:unprotectedRaw?null:protect,allowed,width,height,format,quality,unprotectedRaw:Boolean(unprotectedRaw),hasher,acquire,timing,now,nowWall});
+    this.listeners=new Set();this.latest=null;this.serial=0;this.regionRevision=0;this.attested=false;this.closed=false;this.changedAt=now();this.fenced=false;this.fenceAt=0;this.sampling=0;this.ignoreUntil=-Infinity;this.motionStreak=0;this.ignoreIdleUntil=-Infinity;this.pendingImage=null;this.hashing=false;
   }
   subscribe(listener){this.listeners.add(listener);return()=>this.listeners.delete(listener)}
   async start() {
     if(this.fenced||!this.allowed(this.policy))throw Error('MD-DISPLAY: compositor policy fenced');
     this.off=this.connection.subscribe(message=>{
       if(message.sessionId!==this.sessionId||this.closed)return;
+      if(message.method==='Page.frameNavigated'&&!message.params?.frame?.parentId){this.attested=false;this.latest=null;this.fenced=true;return;}
+      if(this.attested&&this.unprotectedRaw&&regionProtectionChanged(message,this.sessionId,{targets:true})){
+        // Row 1218 (matching RegionScreencast orch14 11-22 rule): fence synchronously on protection/document change.
+        this.regionRevision++;this.fenceAt=this.nowWall();this.latest=null;return;
+      }
       if(this.attested&&this.protect&&regionProtectionChanged(message,this.sessionId,{targets:Boolean(this.masks&&this.masks!=='[]')})){
         // MP-11: retire old pixels without stopping a hidden renderer between
         // mouse press/release. A fresh masked capture wakes even without paint;
@@ -41,7 +47,6 @@ export class CompositorSource {
         this.pendingImage={receivedAt:performance.timeOrigin+this.now(),format:'png'};
         void this.processLatest();return;
       }
-      if(message.method==='Page.frameNavigated'&&!message.params?.frame?.parentId){this.attested=false;this.latest=null;this.fenced=true;return;}
       if(message.method!=='Page.screencastFrame')return;
       // ACK the one shared source immediately; never let viewer credit delay CDP.
       void this.connection.send('Page.screencastFrameAck',{sessionId:message.params?.sessionId},this.sessionId).catch(()=>{});
@@ -55,12 +60,32 @@ export class CompositorSource {
       if(!geometry||geometry.width!==this.width||geometry.height!==this.height){this.latest=null;return;}
       // Each protected capture makes Chrome send one more frame of the unchanged page: only a changed frame wakes a capture.
       if(this.latest&&data===this.lastFrame)return;
+      if(this.unprotectedRaw){
+        const stamp=message.params?.metadata?.timestamp;
+        if(Number.isFinite(stamp)&&stamp*1000<this.fenceAt)return;
+        if(!this.attested||this.closed||this.fenced||!this.allowed(this.policy))return;
+        const signature=createHash('sha256').update(data).digest('hex');
+        this.masks='[]';
+        if(this.latest?.signature!==signature){this.motionStreak=this.now()-this.changedAt<90?this.motionStreak+1:1;this.serial++;this.changedAt=this.now();}
+        this.latest={data_base64:data,[displayMaskRegions]:[],signature,width:this.width,height:this.height,motion:true,tab_id:this.tab.tab_id,document_id:this.tab.document_id,serial:this.serial};
+        this.lastFrame=data;
+        for(const listener of this.listeners)if(!this.closed&&!this.fenced&&this.attested&&this.allowed(this.policy))listener(this.latest);
+        return;
+      }
       this.pendingImage={data,receivedAt:performance.timeOrigin+this.now(),format:png?'png':'jpeg'};
       void this.processLatest();
     });
     try {
       this.release=await this.acquire();
       if(this.closed||this.fenced||!this.allowed(this.policy)){await this.release();this.release=null;throw Error('MD-DISPLAY: source admission retired')}
+      if(this.unprotectedRaw){
+        await assertCurrentDocument(this.connection,this.sessionId,this.tab.target_id,this.tab.document_id);
+        if(this.closed||this.fenced||!this.allowed(this.policy))throw Error('MD-DISPLAY: compositor source changed');
+        this.fenceAt=this.nowWall();
+        this.attested=true;
+        await this.connection.send('Page.startScreencast',{format:'jpeg',quality:this.quality,maxWidth:this.width,maxHeight:this.height,everyNthFrame:1},this.sessionId);
+        return this;
+      }
       await this.connection.send('Page.startScreencast',{format:'png',maxWidth:this.width,maxHeight:this.height,everyNthFrame:1},this.sessionId);
       const deadline=this.now()+2000;
       while(!this.latest&&!this.closed&&this.now()<deadline)await delay(10);
@@ -110,7 +135,7 @@ export class CompositorSource {
     if(this.closing)return this.closing;
     this.closed=true;this.attested=false;this.latest=null;this.pendingImage=null;this.off?.();this.off=null;this.listeners.clear();
     this.closing=(async()=>{try{
-      const results=await Promise.allSettled([this.connection.send('Page.stopScreencast',{},this.sessionId).catch(()=>{}),this.hasher.close()]);
+      const results=await Promise.allSettled([this.connection.send('Page.stopScreencast',{},this.sessionId).catch(()=>{}),this.hasher?.close?.()]);
       const failed=results.find(result=>result.status==='rejected');if(failed)throw failed.reason;
     }finally{await this.release?.()}})();
     return this.closing;

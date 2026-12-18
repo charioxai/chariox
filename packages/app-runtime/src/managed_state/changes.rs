@@ -14,6 +14,23 @@ pub enum StateWrite {
     Delete { key: String },
 }
 
+/// Optional commit-time wall-clock window `[not_before_ms, before_ms)` enforced
+/// by the kernel against its own fresh clock immediately before SQLite commit.
+/// Apps that do not request a window leave both bounds `None` and pay zero cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitWindow {
+    /// Commit requires `kernel_now_ms >= not_before_ms`.
+    pub not_before_ms: Option<u64>,
+    /// Commit requires `kernel_now_ms < before_ms`.
+    pub before_ms: Option<u64>,
+}
+
+impl CommitWindow {
+    pub fn is_empty(&self) -> bool {
+        self.not_before_ms.is_none() && self.before_ms.is_none()
+    }
+}
+
 /// Prevalidated bounded changes. No occurrence is silently dropped here: this
 /// is the structured-state part used by the broker's encompassing transaction.
 #[derive(Debug, Clone)]
@@ -21,6 +38,7 @@ pub struct StateChanges {
     pub(super) schema_version: u32,
     pub(super) checks: Vec<StateCheck>,
     pub(super) writes: Vec<(String, Option<String>)>,
+    pub(super) commit_window: CommitWindow,
 }
 
 impl StateChanges {
@@ -75,7 +93,28 @@ impl StateChanges {
             schema_version,
             checks,
             writes: encoded,
+            commit_window: CommitWindow::default(),
         })
+    }
+
+    /// Attaches an explicit commit-time clock window `[not_before_ms, before_ms)`.
+    pub fn with_commit_window(mut self, window: CommitWindow) -> Result<Self> {
+        if window.not_before_ms.is_some_and(|v| v > MAX_REVISION)
+            || window.before_ms.is_some_and(|v| v > MAX_REVISION)
+        {
+            return Err(StateError::Invalid);
+        }
+        if let (Some(lo), Some(hi)) = (window.not_before_ms, window.before_ms) {
+            if lo >= hi {
+                return Err(StateError::Invalid);
+            }
+        }
+        self.commit_window = window;
+        Ok(self)
+    }
+
+    pub fn commit_window(&self) -> CommitWindow {
+        self.commit_window
     }
 }
 

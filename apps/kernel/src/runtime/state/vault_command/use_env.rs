@@ -8,7 +8,155 @@ use super::*;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
 pub(crate) const VAULT_USE_ENV: &str = "chariox.vault.use_env";
-pub(super) const MAX_VARIABLES: usize = 16;
+pub(in crate::runtime::state) const MAX_VARIABLES: usize = 16;
+
+/// Non-secret Vault handle bindings for a command (`use_env` or watched `events.process`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::runtime::state) struct VaultCommandSpec {
+    pub(in crate::runtime::state) origin: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(in crate::runtime::state) env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::runtime::state) stdin: Option<String>,
+}
+
+/// Resolved secret values and output masks for one command launch; kept in kernel memory only.
+#[derive(Default)]
+pub(in crate::runtime::state) struct VaultCommandInjection {
+    pub(in crate::runtime::state) env: Vec<(String, zeroize::Zeroizing<String>)>,
+    pub(in crate::runtime::state) stdin: Option<zeroize::Zeroizing<String>>,
+    pub(in crate::runtime::state) masks: Vec<(String, zeroize::Zeroizing<String>)>,
+}
+
+impl VaultCommandSpec {
+    pub(in crate::runtime::state) fn validate(mut self) -> Result<Self, DaemonError> {
+        if self.env.is_empty() && self.stdin.is_none() {
+            return Err(error("name at least one credential in env or stdin"));
+        }
+        if self.env.len() > MAX_VARIABLES {
+            return Err(error(format!(
+                "at most {MAX_VARIABLES} environment variables"
+            )));
+        }
+        if let Some(name) = self.env.keys().find(|name| !variable_name(name)) {
+            return Err(error(format!(
+                "`{name}` is not an environment variable name"
+            )));
+        }
+        if self.stdin.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(error("stdin must name a credential_id or description"));
+        }
+        self.origin = crate::config::vault_use::vault_origin(&self.origin)?;
+        Ok(self)
+    }
+
+    /// Serializes non-secret handle metadata for `AgentWake.detail["vault"]`.
+    /// Env entries use `[name, credential_id]` pairs rather than a JSON map keyed
+    /// by env var name so `redact_json_secrets` never rewrites handles whose var
+    /// names contain `TOKEN`, `KEY`, `SECRET`, or `PASSWORD`.
+    pub(in crate::runtime::state) fn to_wake_detail(&self) -> serde_json::Value {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "origin".into(),
+            serde_json::Value::String(self.origin.clone()),
+        );
+        if !self.env.is_empty() {
+            object.insert(
+                "env".into(),
+                serde_json::Value::Array(
+                    self.env
+                        .iter()
+                        .map(|(name, id)| serde_json::json!([name, id]))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(stdin) = &self.stdin {
+            object.insert("stdin".into(), serde_json::Value::String(stdin.clone()));
+        }
+        serde_json::Value::Object(object)
+    }
+
+    pub(in crate::runtime::state) fn from_wake_detail(
+        value: &serde_json::Value,
+    ) -> Result<Self, DaemonError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Detail {
+            origin: String,
+            #[serde(default)]
+            env: Vec<(String, String)>,
+            #[serde(default)]
+            stdin: Option<String>,
+        }
+        let detail: Detail = serde_json::from_value(value.clone())
+            .map_err(|e| error(format!("invalid watched process Vault detail: {e}")))?;
+        let mut env = std::collections::BTreeMap::new();
+        for (name, id) in detail.env {
+            env.insert(name, id);
+        }
+        Self {
+            origin: detail.origin,
+            env,
+            stdin: detail.stdin,
+        }
+        .validate()
+    }
+
+    pub(in crate::runtime::state) fn uses(&self) -> Vec<(&str, crate::config::VaultUseTarget)> {
+        self.env
+            .iter()
+            .map(|(name, id)| {
+                (
+                    id.as_str(),
+                    crate::config::VaultUseTarget::CommandEnvironment {
+                        name: name.clone(),
+                        origin: self.origin.clone(),
+                    },
+                )
+            })
+            .chain(self.stdin.iter().map(|id| {
+                (
+                    id.as_str(),
+                    crate::config::VaultUseTarget::CommandStdin {
+                        origin: self.origin.clone(),
+                    },
+                )
+            }))
+            .collect()
+    }
+}
+
+pub(in crate::runtime::state) fn parse_optional_vault_command_spec(
+    args: &serde_json::Value,
+) -> Result<Option<VaultCommandSpec>, DaemonError> {
+    let origin = args.get("origin").filter(|v| !v.is_null());
+    let env = args.get("env").filter(|v| !v.is_null());
+    let stdin = args.get("stdin").filter(|v| !v.is_null());
+    if origin.is_none() && env.is_none() && stdin.is_none() {
+        return Ok(None);
+    }
+    let origin = origin
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| error("origin is required when passing Vault credentials in env or stdin"))?
+        .to_owned();
+    let env: std::collections::BTreeMap<String, String> = match env {
+        None => std::collections::BTreeMap::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|e| error(format!("invalid Vault env map: {e}")))?,
+    };
+    let stdin = match stdin {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| error("stdin must be a credential_id or description string"))?
+                .to_owned(),
+        ),
+    };
+    VaultCommandSpec { origin, env, stdin }.validate().map(Some)
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +190,80 @@ pub(crate) fn use_env_spec() -> RuntimeToolSpec {
 }
 
 impl KernelRuntimeState {
+    pub(in crate::runtime::state) async fn resolve_vault_command_spec(
+        &self,
+        home: Option<&crate::transport::relay_peer::RemoteExtensionInvocationContext>,
+        mut spec: VaultCommandSpec,
+    ) -> Result<VaultCommandSpec, DaemonError> {
+        let names: Vec<String> = spec.env.keys().cloned().collect();
+        let mut ids = self
+            .resolve_entry_refs(
+                home,
+                spec.env
+                    .values()
+                    .map(String::as_str)
+                    .chain(spec.stdin.as_deref()),
+                None,
+            )
+            .await?
+            .into_iter();
+        for name in names {
+            spec.env.insert(name, ids.next().unwrap_or_default());
+        }
+        if spec.stdin.is_some() {
+            spec.stdin = ids.next();
+        }
+        Ok(spec)
+    }
+
+    pub(in crate::runtime::state) async fn read_vault_command_injection(
+        &self,
+        context: &VaultAgentContext,
+        spec: &VaultCommandSpec,
+        operation: &'static str,
+    ) -> Result<VaultCommandInjection, DaemonError> {
+        let uses = spec.uses();
+        let _unlock = self
+            .prepare_workspace_vault_uses(context, &uses, operation)
+            .await?;
+        self.recheck_vault_command_context(context)?;
+        let mut env = Vec::with_capacity(spec.env.len());
+        for (name, id) in &spec.env {
+            let target = crate::config::VaultUseTarget::CommandEnvironment {
+                name: name.clone(),
+                origin: spec.origin.clone(),
+            };
+            env.push((
+                name.clone(),
+                self.read_workspace_vault_value(context, id, &target)
+                    .await?,
+            ));
+        }
+        let stdin = match &spec.stdin {
+            Some(id) => {
+                let target = crate::config::VaultUseTarget::CommandStdin {
+                    origin: spec.origin.clone(),
+                };
+                Some(
+                    self.read_workspace_vault_value(context, id, &target)
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        self.recheck_vault_command_context(context)?;
+        let mut masks = spec
+            .env
+            .values()
+            .zip(env.iter().map(|(_, v)| v))
+            .chain(spec.stdin.iter().zip(stdin.iter()))
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        // Longest first, so a value containing another is masked whole.
+        masks.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        Ok(VaultCommandInjection { env, stdin, masks })
+    }
+
     pub(crate) async fn vault_use_env(
         &self,
         token: &str,
@@ -49,92 +271,24 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context(token).await?;
         self.recheck_vault_command_context(&context)?;
-        let mut args: UseArgs = serde_json::from_value(arguments)
+        let args: UseArgs = serde_json::from_value(arguments)
             .map_err(|e| error(format!("invalid Vault use arguments: {e}")))?;
-        {
-            let names: Vec<String> = args.env.keys().cloned().collect();
-            let mut ids = self
-                .resolve_entry_refs(
-                    context.home.as_ref(),
-                    args.env
-                        .values()
-                        .map(String::as_str)
-                        .chain(args.stdin.as_deref()),
-                    None,
-                )
-                .await?
-                .into_iter();
-            for name in names {
-                args.env.insert(name, ids.next().unwrap_or_default());
-            }
-            if args.stdin.is_some() {
-                args.stdin = ids.next();
-            }
+        let spec = VaultCommandSpec {
+            origin: args.origin,
+            env: args.env,
+            stdin: args.stdin,
         }
-        if args.env.is_empty() && args.stdin.is_none() {
-            return Err(error("name at least one credential in env or stdin"));
-        }
-        if args.env.len() > MAX_VARIABLES {
-            return Err(error(format!(
-                "at most {MAX_VARIABLES} environment variables"
-            )));
-        }
-        if let Some(name) = args.env.keys().find(|name| !variable_name(name)) {
-            return Err(error(format!(
-                "`{name}` is not an environment variable name"
-            )));
-        }
+        .validate()?;
+        let spec = self
+            .resolve_vault_command_spec(context.home.as_ref(), spec)
+            .await?;
         let argv = super::super::agent_process_watch::command_argv(&args.argv, true)?;
         let timeout = command_timeout(args.timeout_seconds)?;
         let cwd =
             super::super::agent_process_watch::workspace_cwd(&context.run, args.cwd.as_deref())?;
-        let origin = crate::config::vault_use::vault_origin(&args.origin)?;
-        let env_target = |name: &str| crate::config::VaultUseTarget::CommandEnvironment {
-            name: name.into(),
-            origin: origin.clone(),
-        };
-        let stdin_target = crate::config::VaultUseTarget::CommandStdin {
-            origin: origin.clone(),
-        };
-        let uses = args
-            .env
-            .iter()
-            .map(|(name, id)| (id.as_str(), env_target(name)))
-            .chain(
-                args.stdin
-                    .iter()
-                    .map(|id| (id.as_str(), stdin_target.clone())),
-            )
-            .collect::<Vec<_>>();
-        let _unlock = self
-            .prepare_workspace_vault_uses(&context, &uses, "vault_use_env")
+        let injection = self
+            .read_vault_command_injection(&context, &spec, "vault_use_env")
             .await?;
-        self.recheck_vault_command_context(&context)?;
-        let mut env = Vec::new();
-        for (name, id) in &args.env {
-            env.push((
-                name.clone(),
-                self.read_workspace_vault_value(&context, id, &env_target(name))
-                    .await?,
-            ));
-        }
-        let stdin = match &args.stdin {
-            Some(id) => Some(
-                self.read_workspace_vault_value(&context, id, &stdin_target)
-                    .await?,
-            ),
-            None => None,
-        };
-        self.recheck_vault_command_context(&context)?;
-        let mut masks = args
-            .env
-            .values()
-            .zip(env.iter().map(|(_, v)| v))
-            .chain(args.stdin.iter().zip(stdin.iter()))
-            .map(|(id, value)| (id.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        // Longest first, so a value containing another is masked whole.
-        masks.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
         let output = run_command(
             self,
             Some(context.clone()),
@@ -142,8 +296,8 @@ impl KernelRuntimeState {
                 launch: super::super::agent_process_watch::KernelLaunch::Isolated,
                 argv,
                 cwd,
-                env,
-                stdin,
+                env: injection.env,
+                stdin: injection.stdin,
                 timeout,
             },
         )
@@ -154,8 +308,8 @@ impl KernelRuntimeState {
             KernelCommandExit::TimedOut => ("timed_out", None),
             KernelCommandExit::Lost => ("lost", None),
         };
-        let (stdout, stdout_cut) = masked(&output.stdout, &masks, output.truncated);
-        let (stderr, stderr_cut) = masked(&output.stderr, &masks, output.truncated);
+        let (stdout, stdout_cut) = masked(&output.stdout, &injection.masks, output.truncated);
+        let (stderr, stderr_cut) = masked(&output.stderr, &injection.masks, output.truncated);
         Ok(RuntimeToolResult {
             ok: true,
             payload: serde_json::json!({"status": status, "exit_code": exit_code,

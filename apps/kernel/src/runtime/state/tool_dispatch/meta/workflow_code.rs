@@ -547,7 +547,10 @@ impl KernelRuntimeState {
                 ok: true,
                 payload: serde_json::json!({
                     "WorkflowRegistryEntryRun": {
-                        "entry": { "name": entry.name },
+                        "entry": {
+                            "name": entry.name,
+                            "version": entry.effective_version(),
+                        },
                         "result": workflow_code_run_result(result),
                     }
                 }),

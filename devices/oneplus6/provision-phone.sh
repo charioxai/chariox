@@ -37,6 +37,11 @@ set -euo pipefail
 umask 022
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Updating an existing phone never runs the image provisioning or enrollment steps.
+if [[ ${1:-} == --update ]]; then
+  shift
+  exec /usr/bin/python3 -I -B "$here/phone_update.py" "$@"
+fi
 # Full-screen scale: Chromium's window is never narrower than about 500 logical pixels, so the OnePlus 6 panel
 # (1080 px) needs a scale of at most 2.16 for the page to fit its width; 2.5 cut the page off on the right.
 U=mobian; DRY=0; HEADLESS=0; SCALE=2; ENROLL=; LOCKDOWN=; APP_URL=; AUTOLOGIN=
@@ -88,8 +93,12 @@ PROVIDERS=(
 )
 # Node Apps need Node.js >= 22 (Debian trixie ships 20): the official arm64 build, pinned by its nodejs.org SHASUMS256 entry.
 NODE_VERSION=v22.22.1; NODE_SHA256=0f3550d58d45e5d3cf7103d9e3f69937f09fe82fb5dd474c66a5d816fa58c9ee
-PACKAGES=(bubblewrap chromium grim ca-certificates curl python3 git openssh-server libglib2.0-bin
-          modemmanager libqmi-utils mobile-broadband-provider-info tzdata python3-gi gir1.2-glib-2.0)
+# Browser runs its own desktop alongside the kiosk. Install its input and accessibility
+# dependencies explicitly because provisioning skips recommended packages.
+PACKAGES=(chromium xvfb openbox bubblewrap dbus-daemon x11-xkb-utils
+          python3 python3-xlib python3-pil python3-gi python3-pyatspi at-spi2-core
+          grim ca-certificates curl git openssh-server libglib2.0-bin
+          modemmanager libqmi-utils mobile-broadband-provider-info tzdata gir1.2-glib-2.0)
 SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
 
 # --- 1. Preflight (read-only) ---------------------------------------------------------------
@@ -109,14 +118,18 @@ ok "kernel owner $U uid $UID_ home $HOME_"
 ( cd "$here" && sha256sum --quiet -c SHA256SUMS ) || die "bundle checksum mismatch (SHA256SUMS)"
 for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-worker bin/chariox \
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
-         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/cx-monogram.png autologin.sh \
+         local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/kiosk_wifi.py lockdown/cx-monogram.png autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
          ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
-         udev/70-chariox-volume-keys.rules \
+         lockdown/kiosk_proximity.py lockdown/kiosk_screen.py lockdown/kiosk_toplevel.py lockdown/squeekboard/us.yaml lockdown/squeekboard/email/us.yaml udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
-         network/nm-connectivity.sh network/nm-connectivity.conf; do
+         audio/chariox-voice-stream audio/chariox-voice-stream.conf \
+         network/nm-connectivity.sh network/nm-connectivity.conf \
+         network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
+         network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
+         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf network/install-usb-fallback.sh camera/camera-access.sh; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -139,6 +152,10 @@ for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | gr
 if (( ${#missing[@]} )); then
   act "apt-get install ${missing[*]}" bash -c "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ${missing[*]}"
 else ok "packages present: ${PACKAGES[*]}"; fi
+
+# --- 2b. Camera: the kernel's owner is in the groups that open the cameras and the torch (row 1157). Before step 3 starts
+# the owner's user manager (lingering), so a first provision's kernel starts holding them.
+if (( DRY )); then bash "$here/camera/camera-access.sh" --user "$U" --dry-run; else bash "$here/camera/camera-access.sh" --user "$U"; fi
 
 # --- 3. Owner's user manager: lingering, memory protection, bwrap ------------------------------
 if [[ -e /var/lib/systemd/linger/$U ]]; then ok "lingering on for $U"; else act "enable lingering for $U" loginctl enable-linger "$U"; fi
@@ -209,6 +226,61 @@ fi
 # OnePlus 6 UCM VoiceCall fix: enables RX INT0_1 INTERP (RX INT0_1 MIX1) so WCD934x RX0 reaches EAR PA,
 # and defines Speaker (QUAT_MI2S_RX / MAX98927 amp) in Voice Call mode.
 if [[ $model == "OnePlus 6" ]]; then
+  # One owner for VoiceMMode1. Keep the distribution unit so removing
+  # this override and restarting q6voiced restores its original executable.
+  voice_bin=/usr/local/libexec/chariox/chariox-voice-stream
+  voice_override=/etc/systemd/system/q6voiced.service.d/chariox.conf
+  voice_socket=/run/chariox-voice-stream/reopen
+  voice_tmp=$(mktemp -d)
+  TMP_ROOT+=("$voice_tmp")
+  install -m 0755 "$here/audio/chariox-voice-stream" "$voice_tmp/bin"
+  sed "s/@KIOSK_USER@/$U/g" "$here/audio/chariox-voice-stream.conf" > "$voice_tmp/override"
+  # Ready means the unit runs and its owner listens; anything less is a failed install.
+  voice_ready() {
+    local _
+    for _ in $(seq 1 20); do
+      systemctl is-active --quiet q6voiced.service && [[ -S $voice_socket ]] && return 0
+      sleep 0.5
+    done
+    return 1
+  }
+  # Both files move together: a failure anywhere puts back the previous pair (or none, which
+  # returns q6voiced to the distribution unit) and restarts that.
+  install_voice_stream() {
+    local file saved=() target
+    for target in "$voice_bin" "$voice_override"; do
+      if [[ -e $target ]]; then cp -p -- "$target" "$voice_tmp/prev-${target##*/}"; saved+=("$target"); fi
+    done
+    restore_voice_stream() {
+      for target in "$voice_bin" "$voice_override"; do
+        if [[ -e $voice_tmp/prev-${target##*/} ]]; then mv -f -- "$voice_tmp/prev-${target##*/}" "$target"
+        else rm -f -- "$target"; fi
+      done
+      systemctl daemon-reload && systemctl restart q6voiced.service
+    }
+    mkdir -p "${voice_bin%/*}" "${voice_override%/*}"
+    for file in bin:"$voice_bin" override:"$voice_override"; do
+      target=${file#*:}
+      install -m "$([[ ${file%%:*} == bin ]] && echo 0755 || echo 0644)" "$voice_tmp/${file%%:*}" "$target.new" &&
+        mv -f -- "$target.new" "$target" || { rm -f -- "$target.new"; restore_voice_stream; die "could not install $target; the previous voice stream owner is back"; }
+    done
+    if ! { systemctl daemon-reload && systemctl restart q6voiced.service && voice_ready; }; then
+      restore_voice_stream || die "the voice stream owner failed and the previous one did not start again: check q6voiced.service"
+      die "the new voice stream owner did not start; the previous one is back"
+    fi
+  }
+  if ! cmp -s "$voice_tmp/bin" "$voice_bin" || [[ ! -x $voice_bin ]] || ! cmp -s "$voice_tmp/override" "$voice_override"; then
+    # The owner holds the call's voice paths: never replace it during a call.
+    if (( ! DRY )) && systemctl is-active --quiet q6voiced.service && ! python3 -I "$voice_tmp/bin" --idle; then
+      die "a call may be in progress (or the modem cannot be read); end any call, then run provisioning again"
+    fi
+    act "install voice stream owner and q6voiced override" install_voice_stream
+  fi
+  act "enable voice stream owner" systemctl enable --now q6voiced.service
+  if (( ! DRY )) && ! voice_ready; then
+    act "restart voice stream owner" systemctl restart q6voiced.service
+    voice_ready || die "q6voiced.service is not ready: its voice stream owner does not listen on $voice_socket"
+  fi
   ucm_dst=/usr/share/alsa/ucm2/OnePlus/enchilada/VoiceCall.conf
   if [[ -f $ucm_dst ]] && cmp -s "$here/ucm2/OnePlus/enchilada/VoiceCall.conf" "$ucm_dst"; then
     ok "OnePlus 6 VoiceCall.conf up to date"
@@ -274,6 +346,20 @@ if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash
 # --- 3g. Re-provision Qualcomm Primary GW UIM session after a SIM hot-swap (row 1104).
 if (( DRY )); then bash "$here/network/install-sim-provision.sh" --dry-run; else bash "$here/network/install-sim-provision.sh"; fi
 
+# --- 3h. A mobile data connection exists (Wi-Fi first, mobile data when Wi-Fi cannot carry traffic): row 1309.
+# CHARIOX_PHONE_MOBILE_DATA=off creates it switched off; an existing connection keeps its switch.
+if (( DRY )); then bash "$here/network/install-mobile-data.sh" --dry-run; else bash "$here/network/install-mobile-data.sh"; fi
+
+# --- 3i. Repair a Wi-Fi that stays associated but passes no traffic, and start mobile data when the link is bad (row 1309).
+if (( DRY )); then bash "$here/network/install-link-watch.sh" --dry-run; else bash "$here/network/install-link-watch.sh"; fi
+
+# --- 3j. A resolver that survives restarts on every link: a DNS server set at run time (on the USB link) is lost when
+# a service restarts, and the restarted kernel then cannot resolve the relay (row 1309).
+if (( DRY )); then bash "$here/network/install-resolver-fallback.sh" --dry-run; else bash "$here/network/install-resolver-fallback.sh"; fi
+
+# --- 3k. Keep Wi-Fi power save off for WCN3990 stability without locking out 2.4 GHz (row 1309).
+if (( DRY )); then bash "$here/network/nm-wifi-5ghz.sh" --dry-run; else bash "$here/network/nm-wifi-5ghz.sh"; fi
+
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
 for spec in "${PROVIDERS[@]}"; do
@@ -293,15 +379,42 @@ for spec in "${PROVIDERS[@]}"; do
   as_user rm -rf -- "${dest:?}"; as_user chmod 0755 "$new"; as_user mv -- "$new" "$dest"; rm -rf "${tmp:?}"
   say "installed $name $version: $(as_user "$dest/$binary" --version 2>&1 | head -1)"
 done
-# Only this script's own CHARIOX_<PROVIDER>_BIN lines are replaced (in place; a new one is added at the end).
+# The worker uses the system Python in isolated mode. Keep its three ARM64 wheels together
+# and separate from distro packages. The model itself downloads only after the person agrees.
+speech="$HOME_/.local/share/chariox/speech/sherpa-onnx-2.0.4-cp313"
+envlines+=("CHARIOX_PHONE_STT_RUNTIME=$speech")
+if (( DRY )); then
+  say "would: install the phone speech runtime under $speech"
+else
+  python3 -I -c 'import sys; sys.exit(sys.version_info[:2] != (3, 13))' || die "the phone speech runtime requires Python 3.13"
+  if [[ ! -d $speech ]]; then
+    as_user mkdir -p "$(dirname "$speech")"
+    new=$(as_user mktemp -d "$(dirname "$speech")/.staging.XXXXXX"); TMP_USER+=("$new")
+    tmp=$(mktemp -d); TMP_ROOT+=("$tmp"); chmod 0755 "$tmp"
+    while read -r name url sha; do
+      curl -fsSL --retry 3 -o "$tmp/$name.whl" "$url"
+      echo "$sha  $tmp/$name.whl" | sha256sum --check --status || die "$name package integrity mismatch"
+      chmod 0644 "$tmp/$name.whl"
+      as_user python3 -IB -m zipfile -e "$tmp/$name.whl" "$new"
+    done <<'WHEELS'
+sherpa-onnx https://files.pythonhosted.org/packages/1d/98/85fec18177d519e7a78f5dfea45455334785c65a99017c4231559c0aaac4/sherpa_onnx-2.0.4-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl e6d37cbc0c68f944e22dd920b26dcabf7a83c395ed05d99165c06ab8c1fc83e8
+sherpa-onnx-core https://files.pythonhosted.org/packages/5a/70/2f2e7e829a55e445dd63ab1833e4fdb7853f22eb35d165dff7175356ffec/sherpa_onnx_core-2.0.4-py3-none-manylinux2014_aarch64.whl a3660eb06de68740740877fc9362ef871f2ea37f9bc4b9daf1b6309f5ede54a0
+numpy https://files.pythonhosted.org/packages/57/06/de83b859944409bb9058bc6110581a3d7fc1f54d6df1222744911d7f6b19/numpy-2.5.5-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl ae2b8285d0b4eed24739c3ca9ec0fa424a0247489c01e1d5fe2815a599e11d33
+WHEELS
+    as_user env LD_LIBRARY_PATH="$new/sherpa_onnx/lib" python3 -ISB -c 'import sys; sys.path.insert(0,sys.argv[1]); import numpy,sherpa_onnx' "$new"
+    as_user mv -T -- "$new" "$speech"
+  fi
+  ok "phone speech runtime present"
+fi
+# Only this script's own provider and speech runtime paths are replaced.
 # Every other line of kernel.env is the owner's and stays as it is.
 old=$(as_user cat "$envfile" 2>/dev/null || true)
 want=$(printf '%s' "$old" | ENVLINES=$(printf '%s\n' "${envlines[@]}") awk '
   BEGIN { n = split(ENVIRON["ENVLINES"], l, "\n"); for (i = 1; i <= n; i++) { k = l[i]; sub(/=.*/, "", k); key[i] = k; new[k] = l[i] } }
   { k = $0; sub(/=.*/, "", k); if (k in new) { if (!(k in seen)) print new[k]; seen[k] = 1; next } print }
   END { for (i = 1; i <= n; i++) if (!(key[i] in seen)) print new[key[i]] }')
-if [[ $want == "$old" ]]; then ok "kernel.env names the provider CLIs"
-else act "write the provider CLI paths in $envfile" put_user "$want" "$envfile" 0600 0700; env_changed=1; fi
+if [[ $want == "$old" ]]; then ok "kernel.env names the provider CLIs and speech runtime"
+else act "write the provider CLI and speech runtime paths in $envfile" put_user "$want" "$envfile" 0600 0700; env_changed=1; fi
 
 # --- 5. Kernel: the product's systemd --user unit (Delegate + DelegateSubgroup=kernel) -------------
 stage="$HOME_/.cache/chariox-phone-bundle"
@@ -477,6 +590,12 @@ sub=$(cat "/sys/fs/cgroup$cg/cgroup.subtree_control")
 [[ $(stat -c %U "/sys/fs/cgroup$cg/cgroup.subtree_control") == "$U" ]] || die "kernel cgroup $cg is not delegated to $U"
 [[ -d /sys/fs/cgroup$cg/apps ]] || die "kernel cgroup has no apps subtree"
 ok "kernel active, cgroup $cg delegated to $U (subtree: $sub; apps: $(cat "/sys/fs/cgroup$cg/apps/cgroup.subtree_control"))"
+# The Camera needs the groups in the running kernel too. A kernel started before this run keeps the groups it had: that is
+# said, not failed, because this script never restarts the phone's session; a missing group is a failure.
+kernel_pid=$(as_user systemctl --user show -p MainPID --value chariox-kernel.service)
+cam_rc=0; bash "$here/camera/camera-access.sh" --user "$U" --check --pid "$kernel_pid" || cam_rc=$?
+(( cam_rc == 0 || cam_rc == 3 )) || die "camera access check failed (see above)"
+CAMERA=; (( cam_rc == 3 )) && CAMERA="restart $U's user manager once (reboot, or systemctl restart user@$UID_.service) so the running kernel holds the camera groups"
 for t in "${SLEEP_TARGETS[@]}"; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || die "$t is not masked: the phone can still suspend"; done
 ok "suspend off"
 if [[ -n $LOCKDOWN ]]; then
@@ -496,4 +615,5 @@ else
   fi
 fi
 [[ -n $CALL_AUDIO ]] && say "$CALL_AUDIO"
+[[ -n $CAMERA ]] && say "$CAMERA"
 [[ -n $ENROLL ]] && say "provisioned and enrolled." || say "provisioned. A kernel not linked to an owner account yet links with --enroll <Chariox web app address>; a linked one stays linked."

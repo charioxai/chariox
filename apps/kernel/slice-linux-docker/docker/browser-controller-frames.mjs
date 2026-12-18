@@ -99,9 +99,10 @@ export class BrowserFrameTargets {
 // Only iframe targets are attached. A paused child is always resumed, including
 // setup failure, overflow, root removal and controller shutdown.
 export class BrowserFrameSessions {
-  constructor(registry, rootTargetForSession) {
+  constructor(registry, rootTargetForSession, onSessionInit = null) {
     this.registry = registry;
     this.rootTargetForSession = rootTargetForSession;
+    this.onSessionInit = onSessionInit;
     this.sessions = new Map();
     this.workerSessions = new Set();
     this.pending = new Set();
@@ -191,6 +192,7 @@ export class BrowserFrameSessions {
       const { frameTree } = await connection.send("Page.getFrameTree", {}, sessionId);
       if (this.sessions.get(sessionId) !== entry) return;
       this.registry.merge(entry.targetId, [frameTree]);
+      if (this.onSessionInit) await this.onSessionInit(connection, sessionId);
       await this.start(connection, sessionId);
     } catch {
       failed = true;

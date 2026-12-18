@@ -246,6 +246,7 @@ impl KernelRuntimeState {
             };
             self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
                 .await;
+            self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
             expected_active_prompt = Some(active_prompt);
             expected_completion = Some(completion);
         } else if self
@@ -373,6 +374,7 @@ impl KernelRuntimeState {
         if expected_prompt_id.is_none() {
             self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
                 .await;
+            self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
         }
         Box::pin(self.finish_failed_agent_task_settlement(
             task_settlement,
@@ -406,14 +408,19 @@ impl KernelRuntimeState {
         }
         // A turn still held for its settlement moves the queue on from its retry, after its
         // thread is retired; no provider run is made ready for the queue before that.
-        let queued_prompt_pending = owned
+        let held_ended = owned
             .prompt_state_owner
             .held_ended_turn(session_id, &agent_id)
-            .is_none()
+            .is_some();
+        let queued_prompt_pending = !held_ended
             && owned
                 .prompt_state_owner
                 .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
                 .is_some();
+        if !held_ended {
+            self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
+                .await;
+        }
         if queued_prompt_pending {
             let session_for_retry = session_id.to_owned();
             let agent_for_retry = agent_id.clone();

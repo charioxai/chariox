@@ -173,14 +173,21 @@ impl KernelRuntimeState {
         recheck()?;
         let now = crate::session::unix_epoch_ms();
         let (binding, allowed_host, allowed_use, injection) = destination.entry()?;
+        let mut allowed_hosts = vec![allowed_host];
+        let mut allowed_uses = vec![allowed_use];
+        super::vault_command::append_extra_target_permissions(
+            &mut allowed_hosts,
+            &mut allowed_uses,
+            &binding.extra_targets,
+        )?;
         let credential = UserCredentialConfig {
             id: handle.clone(),
             description: args.description,
             source: crate::config::UserCredentialSourceConfig::Vault {
                 key: handle.clone(),
             },
-            allowed_hosts: vec![allowed_host],
-            allowed_uses: vec![allowed_use],
+            allowed_hosts,
+            allowed_uses,
             injection,
             metadata: Some(UserCredentialMetadataConfig {
                 payment_card: None,
@@ -243,10 +250,7 @@ impl Destination {
     > {
         Ok(match self {
             Destination::Site(origin) => (
-                VaultUseBinding {
-                    target: VaultUseTarget::site(origin)?,
-                    value_kind: crate::config::VaultValueKind::Secret,
-                },
+                VaultUseBinding::single(VaultUseTarget::site(origin)?),
                 origin.clone(),
                 UserCredentialUse::Browser,
                 UserCredentialInjectionConfig::Browser,

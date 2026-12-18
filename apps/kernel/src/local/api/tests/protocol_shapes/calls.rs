@@ -9,7 +9,7 @@ fn calls_1040_snapshot() {
     let bytes = include_bytes!("calls-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "2747ffc75bff42f45199914d1df6a4fd29545742850acc84d63e743fd3204530"
+        "87bf797d89daf83ce4cf5faa55137ae37b4cd9f0128e060211a2fae352018162"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let card: crate::session::RuntimeInteraction =
@@ -51,4 +51,26 @@ fn call_requests_refuse_unknown_fields() {
             "{request}"
         );
     }
+}
+
+#[test]
+fn call_mark_missed_seen_and_missed_count_round_trip() {
+    let request = serde_json::json!({"Call": {"command": {"op": "mark_missed_seen"}}});
+    let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+
+    let status = crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 2,
+    };
+    let encoded = serde_json::to_value(&status).unwrap();
+    assert_eq!(encoded["missed_count"], serde_json::json!(2));
+    assert_eq!(
+        serde_json::from_value::<crate::local::CallServiceStatus>(encoded).unwrap(),
+        status
+    );
 }

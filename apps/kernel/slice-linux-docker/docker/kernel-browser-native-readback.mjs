@@ -12,6 +12,24 @@ import {ownsDisplay} from './kernel-browser-owned-display.mjs';
 export function nativeReadbackFailure(capture,message){
  return Object.assign(Error(message),{nativeStage:capture.helperStage});
 }
+export function attachNativeWorkerHooks(capture,raw,header,now=Date.now){
+ if(!capture.nativeWorker)return;
+ const presentationStable=()=>!capture.connection?.presentationFence||capture.connection.presentationFence.stable(now());
+ raw.nativeEncode=values=>capture.nativeWorker.request('encode',{...values,serial:raw.serial});
+ raw.nativeExact=values=>capture.nativeWorker.request('exact',{...values,serial:raw.serial});
+ raw.nativeRetire=encoder=>capture.nativeWorker.retire(encoder);
+ raw.nativeDelivered=(encoder,revision)=>capture.nativeWorker.delivered(encoder,revision);
+ raw.nativeCommit=(encoder,admit)=>capture.nativeWorker.commit(encoder,raw.serial,admit);
+ // L3: this readback was already encoded under state generation header.auto.
+ if(header.auto!=null){const worker=capture.nativeWorker,serial=raw.serial;worker.autoEntry(serial);raw.auto={generation:header.auto,take:()=>worker.takeAuto(serial)};}
+ // Row 532: never arm speculative auto-encode or grant L3 direct leases while screenshot presentation is fenced.
+ raw.nativeArm=record=>presentationStable()?capture.nativeWorker.arm(record):null;
+ raw.nativeAutoCurrent=()=>capture.nativeWorker.auto;
+ raw.nativeRetireState=encoder=>capture.nativeWorker.retireState(encoder);
+ raw.nativeGrant=lease=>presentationStable()?capture.nativeWorker.grant(lease):null;
+ // MP-11: a lease needs no protected target anywhere (none can scroll into view).
+ raw.nativeUntargeted=()=>presentationStable()&&capture.regions?.tracker?.().targets===false;
+}
 function assertOwnedReadback(capture){
  if(!ownsDisplay(capture.display)||!Number.isSafeInteger(capture.pid)||capture.pid<=1||!capture.valid())
   throw Error('MP-11: native readback source not owned');
@@ -59,21 +77,7 @@ export async function startNativeReadback(capture,config){
     }
     if(Number.isFinite(header.damage_ms))capture.timing('native_pipe',header.damage_ms,received);
     const at=performance.timeOrigin+performance.now(),raw=header.slot==null?raster.apply(header,pixels):pool.apply(header);capture.timing('native_raster_copy',at);
-    if(capture.nativeWorker){
-     raw.nativeEncode=values=>capture.nativeWorker.request('encode',{...values,serial:raw.serial});
-     raw.nativeExact=values=>capture.nativeWorker.request('exact',{...values,serial:raw.serial});
-     raw.nativeRetire=encoder=>capture.nativeWorker.retire(encoder);
-     raw.nativeDelivered=(encoder,revision)=>capture.nativeWorker.delivered(encoder,revision);
-     raw.nativeCommit=(encoder,admit)=>capture.nativeWorker.commit(encoder,raw.serial,admit);
-     // L3: this readback was already encoded under state generation header.auto.
-     if(header.auto!=null){const worker=capture.nativeWorker,serial=raw.serial;worker.autoEntry(serial);raw.auto={generation:header.auto,take:()=>worker.takeAuto(serial)};}
-     raw.nativeArm=record=>capture.nativeWorker.arm(record);
-     raw.nativeAutoCurrent=()=>capture.nativeWorker.auto;
-     raw.nativeRetireState=encoder=>capture.nativeWorker.retireState(encoder);
-     raw.nativeGrant=lease=>capture.nativeWorker.grant(lease);
-     // MP-11: a lease needs no protected target anywhere (none can scroll into view).
-     raw.nativeUntargeted=()=>capture.regions?.tracker?.().targets===false;
-    }
+    attachNativeWorkerHooks(capture,raw,header);
     if(capture.valid()){raw.format='bgr0';if(capture.pending)capture.rejected('serial_skipped');capture.pending?.release?.();capture.pending=raw;void capture.publish()}else raw.release?.()
    });
    child.stdout.on('data',b=>{try{pipe.push(b)}catch{capture.fence()}});

@@ -588,6 +588,7 @@ fn schema_v3_pruned_import_recovers_launch_target_from_confirmed_publication() {
                 publication_id: stale_publication_id,
                 archive_sha256: sha256_bytes(b"stale archive"),
                 project_id: "project-1".to_string(),
+                project_name: None,
                 destination_root: stale_destination_root.clone(),
                 primary_repository_id: "stale-repository".to_string(),
                 source_repository_binding_sha256s: vec![source_binding_sha256(
@@ -632,6 +633,7 @@ fn schema_v3_pruned_import_recovers_launch_target_from_confirmed_publication() {
                 publication_id: publication_id.clone(),
                 archive_sha256: sha256_bytes(b"pruned archive"),
                 project_id: "project-1".to_string(),
+                project_name: None,
                 destination_root: destination_root.clone(),
                 primary_repository_id: "repository-1".to_string(),
                 source_repository_binding_sha256s: vec![source_binding_sha256(
@@ -739,6 +741,7 @@ fn schema_v3_pruned_import_rejects_legacy_publication_without_source_bindings() 
             publication_id,
             archive_sha256: sha256_bytes(b"legacy archive"),
             project_id: "project-1".to_string(),
+            project_name: None,
             destination_root: destination_root.clone(),
             primary_repository_id: "repository-legacy".to_string(),
             source_repository_binding_sha256s: vec![source_binding_sha256(
@@ -2008,6 +2011,7 @@ fn managed_package_receipt(
                     publication_id: transfer_id.to_string(),
                     archive_sha256: sha256_bytes(archive),
                     project_id: "project-1".to_string(),
+                    project_name: None,
                     destination_root: destination_root.to_path_buf(),
                     primary_repository_id: "repository-1".to_string(),
                     source_repository_binding_sha256s: vec![source_binding_sha256(
@@ -2096,6 +2100,7 @@ fn large_managed_package_receipt(
                             publication_id: transfer_id.to_string(),
                             archive_sha256: sha256_bytes(archive),
                             project_id: "project-1".to_string(),
+                            project_name: None,
                             destination_root: destination_root.to_path_buf(),
                             primary_repository_id: repositories[0].repository_id.clone(),
                             source_repository_binding_sha256s: (0..repositories.len())

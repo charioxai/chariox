@@ -56,7 +56,8 @@ pub(crate) use credential_environment::{
 };
 mod executable_resolution;
 pub(crate) use executable_resolution::{
-    provider_catalog_executables_revision, provider_executable_revision,
+    cached_provider_version_probe, provider_catalog_executables_revision,
+    provider_executable_revision, ProviderCliEnvironment,
 };
 mod external_observation;
 pub(crate) use account_handoff::encode_account_handoff;
@@ -101,7 +102,7 @@ pub(crate) use account_credential::{
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
-    ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
+    ANTIGRAVITY_APP_DATA_DIR_NAME, ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
@@ -250,10 +251,11 @@ pub use registry::{AgentEndpointAdapter, ProviderRegistry};
 pub(crate) use run_actor::{codex_accounting_runs_for_test, ProviderSubmitProbe};
 pub(crate) use run_actor::{
     run_room_commands_on_fresh_claude, setup_turn_origin, CodexApprovalHandover,
-    CodexApprovalOutcome, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
-    FinishedProviderPromptSubmitJob, NativeApprovalGoal, OutputPublicationClaim,
-    ProviderNativeInteractionBridge, ProviderNativeInteractionResolution,
-    ProviderOutputPromptIdentity, ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
+    CodexApprovalOutcome, DeliveryFailureReport, FinishedProviderOutputPollJob,
+    FinishedProviderPromptAbortJob, FinishedProviderPromptSubmitJob, LocalDeliveryFailure,
+    NativeApprovalGoal, OutputPublicationClaim, ProviderNativeInteractionBridge,
+    ProviderNativeInteractionResolution, ProviderOutputPromptIdentity,
+    ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
     ProviderRunActorCompletionSignal, ProviderRunActorMailbox, ProviderRunOperationLanes,
     ProviderRunOperationPermit,
 };

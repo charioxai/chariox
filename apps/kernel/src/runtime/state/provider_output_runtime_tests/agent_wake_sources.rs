@@ -5474,7 +5474,7 @@ async fn an_agents_question_is_a_reply_card_and_the_reply_resumes_the_task() {
             .iter()
             .map(|choice| choice.id())
             .collect::<Vec<_>>(),
-        vec!["cancel", "stop"],
+        vec!["dismiss", "stop"],
         "a question offers a reply, Dismiss or Stop, never Resume"
     );
     assert_eq!(card.choices()[0].label(), "Dismiss");

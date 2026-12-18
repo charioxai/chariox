@@ -443,6 +443,7 @@ impl KernelRuntimeOwnedState {
         let agent = self.ensure_agent_owner(agent_id, caller_user_id, "destroy agent")?;
         self.kernel_browser_host.revoke_agent(agent.id());
         let session_id = agent.session_id().to_string();
+        self.withdraw_removed_agent_cards(&session_id, agent_id)?;
         self.cancel_owned_agent_wakes(&session_id, Some(agent_id));
         self.announce_agent_gone(
             &session_id,

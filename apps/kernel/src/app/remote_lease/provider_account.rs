@@ -590,6 +590,277 @@ exit 2
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Row 718: an ordinary worker with no configured Cloud user (`cloud_relay == None`) can still
+    // receive incoming leases over `ordinary_lease_caller`, so it must keep refusing foreign or
+    // unknown Cloud-user leases for Claude and Codex (with or without native credentials) while
+    // allowing `local` leases to reuse local transferred copies or metadata-only Codex replicas.
+    #[test]
+    fn an_unenrolled_worker_refuses_foreign_cloud_leases_and_allows_local_leases() {
+        let root = crate::test_support::TestTempDir::new("row718-unenrolled-worker");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        config.cloud_relay = None;
+        config.user_config.state.path =
+            Some(root.path().join("kernel/state.db").display().to_string());
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+        assert!(app.config().cloud_relay.is_none());
+
+        // Install authenticated local transferred copies for both Claude and Codex under `local`
+        // to prove foreign Cloud leases cannot reach or shadow them while `local` leases reuse them.
+        let registry = app.provider_account_profile_registry();
+        let install_local_copy = |provider: &str, label: &str, hash_char: &str| {
+            let copy = registry
+                .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, provider, label)
+                .unwrap();
+            let receipt = crate::account_profile::ManagedContextProviderAccountReceipt {
+                context_id: format!("context-local-{provider}"),
+                package_sha256: hash_char.repeat(64),
+                materialization_sha256: hash_char.repeat(64),
+                provider: provider.to_string(),
+                profile_id: copy.profile_id.clone(),
+            };
+            registry
+                .record_transfer_origin(
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    &receipt,
+                    "home-kernel",
+                    "work",
+                )
+                .unwrap();
+            crate::test_support::authenticate_provider_account(
+                &registry,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                provider,
+                &copy.profile_id,
+            )
+            .unwrap();
+            copy.profile_id
+        };
+        let local_claude_copy_id = install_local_copy("claude", "Local Claude Copy", "a");
+        let local_codex_copy_id = install_local_copy("codex", "Local Codex Copy", "b");
+        let local_claude_before: Vec<String> = registry
+            .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.profile_id)
+            .collect();
+        let local_codex_before: Vec<String> = registry
+            .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("codex"))
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.profile_id)
+            .collect();
+
+        // 1. A foreign/unknown Cloud user's lease on an unenrolled worker is refused for both
+        //    Claude and Codex, with or without native credential files, and leaves no replica.
+        let foreign_lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "home-session",
+                "home-agent-foreign",
+                false,
+                "owner-b",
+            )
+            .unwrap();
+        let foreign_context = RemoteProviderAccountSyncContext {
+            home_kernel_id: "home-kernel".to_string(),
+            home_session_id: "home-session".to_string(),
+            home_agent_id: "home-agent-foreign".to_string(),
+            execution_lease_id: foreign_lease.id,
+        };
+        for (provider, secret_path, canary, expected_message) in [
+            (
+                "claude",
+                ".credentials.json",
+                "bmV2ZXItbG9nLWNsYXVkZQ==",
+                "Claude provider credentials cannot be materialized on a remote worker",
+            ),
+            (
+                "codex",
+                "auth.json",
+                "bmV2ZXItbG9nLWNvZGV4",
+                "Codex provider credentials cannot be materialized on a remote worker",
+            ),
+        ] {
+            for profile_id in ["work", "other"] {
+                for files in [
+                    Vec::new(),
+                    vec![crate::account_profile::ProviderAccountMaterializationFile {
+                        relative_path: secret_path.to_string(),
+                        contents_base64: canary.to_string(),
+                    }],
+                ] {
+                    let materialization = ProviderAccountMaterialization {
+                        profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                            provider_account_id: None,
+                            owner_user_id: "owner-b".to_string(),
+                            provider: provider.to_string(),
+                            profile_id: profile_id.to_string(),
+                            label: "Foreign Work".to_string(),
+                            origin:
+                                crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                            is_default: false,
+                        },
+                        files,
+                        generated_at_ms: 1,
+                    };
+                    let error = RemoteLeaseRuntime::new(&mut app)
+                        .ensure_remote_provider_account(foreign_context.clone(), materialization)
+                        .expect_err("unenrolled worker must refuse foreign Cloud-user lease");
+                    let refusal = error.to_string();
+                    assert!(
+                        refusal.contains(expected_message),
+                        "{provider}/{profile_id}: {refusal}"
+                    );
+                    assert!(
+                        !refusal.contains(canary),
+                        "{provider}/{profile_id}: {refusal}"
+                    );
+                    assert!(app
+                        .provider_account_profile_registry()
+                        .list("owner-b", Some(provider))
+                        .unwrap()
+                        .is_empty());
+                }
+            }
+        }
+        assert_eq!(
+            app.provider_account_profile_registry()
+                .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+                .unwrap()
+                .into_iter()
+                .map(|profile| profile.profile_id)
+                .collect::<Vec<_>>(),
+            local_claude_before
+        );
+        assert_eq!(
+            app.provider_account_profile_registry()
+                .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("codex"))
+                .unwrap()
+                .into_iter()
+                .map(|profile| profile.profile_id)
+                .collect::<Vec<_>>(),
+            local_codex_before
+        );
+
+        // 2. A `local` lease on the same unenrolled worker is allowed: it reuses transferred copies
+        //    under `local`, reports missing-copy (not foreign-lease) for uncopied Claude profiles,
+        //    allows metadata-only Codex replicas, and still refuses raw native credentials.
+        let local_lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "home-session",
+                "home-agent-local",
+                false,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .unwrap();
+        let local_context = RemoteProviderAccountSyncContext {
+            home_kernel_id: "home-kernel".to_string(),
+            home_session_id: "home-session".to_string(),
+            home_agent_id: "home-agent-local".to_string(),
+            execution_lease_id: local_lease.id,
+        };
+        let local_materialization =
+            |provider: &str, profile_id: &str, files| ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                    provider: provider.to_string(),
+                    profile_id: profile_id.to_string(),
+                    label: "Local Work".to_string(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                    is_default: false,
+                },
+                files,
+                generated_at_ms: 1,
+            };
+
+        let reused_claude = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(
+                local_context.clone(),
+                local_materialization("claude", "work", Vec::new()),
+            )
+            .expect("local lease must reuse transferred Claude copy on unenrolled worker");
+        assert_eq!(reused_claude.profile_id, local_claude_copy_id);
+
+        let missing_claude = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(
+                local_context.clone(),
+                local_materialization("claude", "uncopied", Vec::new()),
+            )
+            .expect_err("uncopied local Claude profile must report missing transferred copy");
+        assert!(
+            matches!(
+                &missing_claude,
+                DaemonError::LocalTransport { operation, .. }
+                    if *operation
+                        == crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION
+            ),
+            "expected missing transferred-copy error, got: {missing_claude}"
+        );
+
+        let native_claude_err = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(
+                local_context.clone(),
+                local_materialization(
+                    "claude",
+                    "uncopied",
+                    vec![crate::account_profile::ProviderAccountMaterializationFile {
+                        relative_path: ".credentials.json".to_string(),
+                        contents_base64: "bmV2ZXItbG9nLWxvY2FsLWNsYXVkZQ==".to_string(),
+                    }],
+                ),
+            )
+            .expect_err("local lease must still refuse native Claude .credentials.json");
+        assert!(
+            native_claude_err
+                .to_string()
+                .contains("Claude provider credentials cannot be materialized on a remote worker"),
+            "{native_claude_err}"
+        );
+
+        let reused_codex = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(
+                local_context.clone(),
+                local_materialization("codex", "work", Vec::new()),
+            )
+            .expect("local lease must reuse transferred Codex copy on unenrolled worker");
+        assert_eq!(reused_codex.profile_id, local_codex_copy_id);
+
+        let metadata_codex = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(
+                local_context.clone(),
+                local_materialization("codex", "uncopied", Vec::new()),
+            )
+            .expect("local lease must allow metadata-only Codex placement on unenrolled worker");
+        assert_eq!(
+            metadata_codex.owner_user_id,
+            crate::session::DEFAULT_LOCAL_USER_ID
+        );
+        assert_eq!(metadata_codex.profile_id, "uncopied");
+
+        let native_codex_err = RemoteLeaseRuntime::new(&mut app)
+            .ensure_remote_provider_account(
+                local_context,
+                local_materialization(
+                    "codex",
+                    "uncopied-auth",
+                    vec![crate::account_profile::ProviderAccountMaterializationFile {
+                        relative_path: "auth.json".to_string(),
+                        contents_base64: "bmV2ZXItbG9nLWxvY2FsLWNvZGV4".to_string(),
+                    }],
+                ),
+            )
+            .expect_err("local lease must still refuse raw Codex auth.json");
+        assert!(
+            native_codex_err
+                .to_string()
+                .contains("Codex provider credentials cannot be materialized on a remote worker"),
+            "{native_codex_err}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn credentialless_opencode_placement_can_later_receive_a_login() {

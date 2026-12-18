@@ -140,6 +140,22 @@ impl RunRecord {
         }
     }
 
+    /// How many of the run's processes are still alive besides `leader`: what ending the run now
+    /// would end. Linux reads the run's cgroup; elsewhere none are counted.
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        #[cfg(target_os = "linux")]
+        return self
+            .domain
+            .pids()
+            .map(|pids| pids.into_iter().filter(|pid| *pid != leader).count())
+            .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = leader;
+            0
+        }
+    }
+
     /// Whether the leader's owner may reap it: once the end is over, or
     /// nothing was asked. On Linux a selective end's members are recorded by
     /// identity, so the leader may go once they are chosen. On macOS the

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::config::DaemonConfig;
@@ -42,8 +41,10 @@ pub(crate) struct LocalKernelPresenceLease {
 }
 
 impl LocalKernelPresenceLease {
-    pub(crate) async fn start(router: &Arc<CommandRouter>, listener: &TcpListener) -> Option<Self> {
-        let local_addr = listener.local_addr().ok()?;
+    pub(crate) async fn start_for_addr(
+        router: &Arc<CommandRouter>,
+        local_addr: SocketAddr,
+    ) -> Option<Self> {
         // Watch before the first read, so a connection made in between is not missed.
         let mut relay_connection = router.relay_connection_changes().await;
         let relay_status = router.transport_relay_status_snapshot().await;

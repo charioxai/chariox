@@ -84,6 +84,9 @@ pub fn read_home_provider_auth(home_dir: &Path) -> Vec<SliceProviderAuthSummary>
             summaries.push(summary);
         }
     }
+    if let Some(summary) = inspect_antigravity_home_auth(home_dir) {
+        summaries.push(summary);
+    }
     merge_provider_auth_summaries(summaries)
 }
 
@@ -314,6 +317,29 @@ pub fn parse_claude_settings_json(text: &str) -> Option<SliceProviderAuthSummary
     })
 }
 
+pub fn inspect_antigravity_home_auth(home_dir: &Path) -> Option<SliceProviderAuthSummary> {
+    let token_path = home_dir
+        .join(".gemini")
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    let metadata = std::fs::metadata(&token_path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+    Some(SliceProviderAuthSummary {
+        provider: "antigravity".to_string(),
+        account_profile: "default".to_string(),
+        state: SliceProviderAuthState::Configured,
+        auth_type: Some("oauth".to_string()),
+        account_id: None,
+        email: None,
+        organization_id: None,
+        organization_name: None,
+        subscription_type: None,
+        source: "home_antigravity_oauth_token".to_string(),
+    })
+}
+
 pub fn merge_provider_auth_summaries(
     summaries: Vec<SliceProviderAuthSummary>,
 ) -> Vec<SliceProviderAuthSummary> {
@@ -530,6 +556,34 @@ mod tests {
         // Clearing the cache forces a fresh read that sees the removal.
         clear_home_provider_auth_cache();
         assert!(inspect_home_provider_auth(&home).is_empty());
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn antigravity_home_auth_detects_non_empty_token_without_exposing_secret() {
+        let home = unique_test_home("slice-provider-auth-antigravity");
+        let auth_dir = home.join(".gemini").join("antigravity-acp");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let token_path = auth_dir.join("antigravity-oauth-token");
+
+        assert!(inspect_antigravity_home_auth(&home).is_none());
+
+        std::fs::write(&token_path, "").unwrap();
+        assert!(inspect_antigravity_home_auth(&home).is_none());
+
+        std::fs::write(&token_path, "secret-antigravity-oauth-token").unwrap();
+        let summaries = read_home_provider_auth(&home);
+        let antigravity = summaries
+            .iter()
+            .find(|summary| summary.provider == "antigravity")
+            .expect("antigravity summary should be present");
+        assert_eq!(antigravity.state, SliceProviderAuthState::Configured);
+        assert_eq!(antigravity.auth_type.as_deref(), Some("oauth"));
+        assert_eq!(antigravity.source, "home_antigravity_oauth_token");
+        assert!(!serde_json::to_string(&summaries)
+            .unwrap()
+            .contains("secret-antigravity-oauth-token"));
 
         let _ = std::fs::remove_dir_all(home);
     }

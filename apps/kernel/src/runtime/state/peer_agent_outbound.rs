@@ -16,6 +16,33 @@ const PEER_AGENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// A subscription id names one follow, used once: it has one generation.
 const PEER_FOLLOW_GENERATION: u64 = 1;
 
+/// Parameters for starting a room workflow on another kernel of the same owner.
+pub(crate) struct PeerRoomWorkflowStart<'a> {
+    pub(crate) kernel: &'a str,
+    pub(crate) room: &'a str,
+    pub(crate) workflow_ref: &'a str,
+    pub(crate) endpoint_ref: &'a str,
+    pub(crate) prompt: Option<String>,
+    pub(crate) request_id: String,
+}
+
+/// Outcome of a workflow start initiated on another kernel of the same owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoomWorkflowStartedOnPeer {
+    pub(crate) kernel_id: String,
+    pub(crate) room: String,
+    pub(crate) duplicate: bool,
+    pub(crate) disposition: String,
+    pub(crate) workflow_run_id: String,
+    pub(crate) queued_prompt_id: Option<String>,
+    pub(crate) queue_id: Option<String>,
+    pub(crate) workflow_id: String,
+    pub(crate) workflow_alias: Option<String>,
+    pub(crate) endpoint_id: String,
+    pub(crate) endpoint_alias: Option<String>,
+    pub(crate) status: Option<String>,
+}
+
 fn refusal(reason: &str, detail: impl std::fmt::Display) -> DaemonError {
     denied(format!("{reason}: {detail}"))
 }
@@ -113,6 +140,9 @@ fn refused(kernel: &str, refusal_reason: PeerAgentRefusal) -> DaemonError {
             code: crate::error::AGENT_DEADLINE_REACHED.into(),
             message,
         },
+        PeerAgentRefusal::WorkflowStartRefused { message } => {
+            refusal("workflow_start_refused", message)
+        }
     }
 }
 
@@ -716,6 +746,63 @@ impl KernelRuntimeState {
     ) -> Result<String, DaemonError> {
         self.peer_agent_caller(sender, kernel)
             .map(|caller| caller.owner)
+    }
+
+    /// Starts a workflow run in a room on another kernel of the same owner.
+    pub(crate) async fn start_room_workflow_on_peer(
+        &self,
+        caller: &crate::agent::AgentInstance,
+        start: PeerRoomWorkflowStart<'_>,
+    ) -> Result<RoomWorkflowStartedOnPeer, DaemonError> {
+        self.authorize_current_external_command()?;
+        let (owner, sender) = self.peer_caller_of_agent(caller, start.kernel)?;
+        match self
+            .peer_agent_link(
+                &owner,
+                start.kernel,
+                RelayPeerRequest::StartRoomWorkflow {
+                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    request_id: start.request_id,
+                    sender,
+                    room: start.room.into(),
+                    workflow_ref: start.workflow_ref.into(),
+                    endpoint_ref: start.endpoint_ref.into(),
+                    prompt: start.prompt,
+                },
+            )
+            .await?
+        {
+            RelayPeerResponse::RoomWorkflowStarted {
+                duplicate,
+                disposition,
+                workflow_run_id,
+                queued_prompt_id,
+                queue_id,
+                workflow_id,
+                workflow_alias,
+                endpoint_id,
+                endpoint_alias,
+                status,
+                ..
+            } => Ok(RoomWorkflowStartedOnPeer {
+                kernel_id: start.kernel.to_string(),
+                room: start.room.to_string(),
+                duplicate,
+                disposition,
+                workflow_run_id,
+                queued_prompt_id,
+                queue_id,
+                workflow_id,
+                workflow_alias,
+                endpoint_id,
+                endpoint_alias,
+                status,
+            }),
+            RelayPeerResponse::PeerAgentRefused { refusal, .. } => {
+                Err(refused(start.kernel, refusal))
+            }
+            _ => Err(kernel_unreachable(start.kernel)),
+        }
     }
 
     /// The one link to a kernel of the same owner. A kernel that is gone before it takes the

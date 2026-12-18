@@ -80,6 +80,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         LocalDaemonRequest::Call(_) => LocalRequestMetadata::new("call", Normal),
         LocalDaemonRequest::Messages(_) => LocalRequestMetadata::new("messages", Normal),
         LocalDaemonRequest::Voice(_) => LocalRequestMetadata::new("voice", Normal),
+        LocalDaemonRequest::VoiceConversation(_) => {
+            LocalRequestMetadata::new("voice_conversation", Normal)
+        }
         LocalDaemonRequest::KernelBrowser(_) => LocalRequestMetadata::new("kernel_browser", Normal),
         LocalDaemonRequest::CaptureVisibleRegion(_) => {
             LocalRequestMetadata::new("screenshot.capture", Normal)
@@ -235,6 +238,8 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
         }
         LocalDaemonRequest::OwnerVault(_) => LocalRequestMetadata::new("vault.owner", Normal),
+        // Creating an assistant makes its thread's Room, as CreateSession does.
+        LocalDaemonRequest::Assistants(_) => LocalRequestMetadata::new("assistants", Interactive),
         LocalDaemonRequest::SetProjectEnvironmentSecret(_) => {
             LocalRequestMetadata::new("project.environment.secret.set", Normal)
         }
@@ -300,6 +305,7 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         LocalDaemonRequest::MachineAcquisition(_) => {
             LocalRequestMetadata::new("machine_acquire", Interactive)
         }
+        LocalDaemonRequest::Store(_) => LocalRequestMetadata::new("store", Interactive),
         LocalDaemonRequest::ObserveKernelRuntimeIdentity(_) => {
             LocalRequestMetadata::new("kernel.runtime_identity.observe", Interactive)
         }
@@ -431,6 +437,9 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         LocalDaemonRequest::RespondToInteraction(request) => {
             LocalRequestMetadata::new("interaction.respond", Interactive)
                 .session(&request.session_id)
+        }
+        LocalDaemonRequest::AnswerUserDomainInteraction(_) => {
+            LocalRequestMetadata::new("app.user_view.answer", Interactive)
         }
         LocalDaemonRequest::RespondToHandoff(request) => {
             LocalRequestMetadata::new("interaction.handoff", Interactive)
@@ -722,11 +731,13 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::CloudAccountKernels(request) => account_kernels_command_type(request),
         LocalDaemonRequest::ControlPlane(_) => "control_plane",
         LocalDaemonRequest::MachineAcquisition(_) => "machine_acquire",
+        LocalDaemonRequest::Store(_) => "store",
         LocalDaemonRequest::SetRoomPinned(_) => "room.pin",
         LocalDaemonRequest::IssueOwnMachineEnrollment(_) => "machine.enroll",
         LocalDaemonRequest::RequestKernelAccess(_) => "kernel_access.request",
         LocalDaemonRequest::GetKernelAccessStatus(_) => "kernel_access.status",
         LocalDaemonRequest::CoverKernelAccessProcess(_) => "kernel_access.cover",
+        LocalDaemonRequest::CoverKernelAccessJob(_) => "kernel_access.cover_job",
         LocalDaemonRequest::RequestKernelSudo(_) => "kernel_access.sudo_request",
         LocalDaemonRequest::RequestVaultSecret(_) => "kernel_access.vault_secret_request",
         LocalDaemonRequest::GetVaultSecretStatus(_) => "kernel_access.vault_secret_status",
@@ -758,6 +769,11 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetFileTransfer(_) => "machine_file.transfer_get",
         LocalDaemonRequest::ListFileTransfers => "machine_file.transfer_list",
         LocalDaemonRequest::CancelFileTransfer(_) => "machine_file.transfer_cancel",
+        LocalDaemonRequest::CreateFolderSync(_) => "machine_file.folder_sync_create",
+        LocalDaemonRequest::ListFolderSyncs(_) => "machine_file.folder_sync_list",
+        LocalDaemonRequest::GetFolderSyncStatus(_) => "machine_file.folder_sync_status",
+        LocalDaemonRequest::SetFolderSyncPaused(_) => "machine_file.folder_sync_pause",
+        LocalDaemonRequest::RemoveFolderSync(_) => "machine_file.folder_sync_remove",
         LocalDaemonRequest::KernelBrowser(_) => "kernel_browser",
         LocalDaemonRequest::Notes(_) => "notes",
         LocalDaemonRequest::Dictation(_) => "dictation",
@@ -772,6 +788,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::Device(_) => "device",
         LocalDaemonRequest::Call(_) => "call",
         LocalDaemonRequest::Voice(_) => "voice",
+        LocalDaemonRequest::VoiceConversation(_) => "voice.conversation",
         LocalDaemonRequest::CaptureVisibleRegion(_) => "screenshot.capture",
         LocalDaemonRequest::BeginAppPublisherEnrollment(_) => "app.publisher.begin",
         LocalDaemonRequest::GetAppPublisherEnrollment(_) => "app.publisher.status",
@@ -865,6 +882,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::ArchiveProject(_) => "project.archive",
         LocalDaemonRequest::DeleteProject(_) => "project.delete",
         LocalDaemonRequest::RestoreProject(_) => "project.restore",
+        LocalDaemonRequest::ListArchivedSessions(_) => "session.list_archived",
+        LocalDaemonRequest::RestoreSession(_) => "session.restore",
         LocalDaemonRequest::LaunchProviderRun(_) => "provider_run.launch",
         LocalDaemonRequest::LaunchProviderRuns(_) => "provider_runs.launch",
         LocalDaemonRequest::UpdateProviderRunSelection(_) => "provider_run.selection.update",
@@ -997,6 +1016,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SetUserConfigValue(_) => "config.set",
         LocalDaemonRequest::UnsetUserConfigValue(_) => "config.unset",
         LocalDaemonRequest::OwnerVault(_) => "vault.owner",
+        LocalDaemonRequest::Assistants(_) => "assistants",
         LocalDaemonRequest::SetCredentialSecret(_) => "credential.secret.set",
         LocalDaemonRequest::DeleteCredentialSecret(_) => "credential.secret.delete",
         LocalDaemonRequest::SetProviderAccountCredential(_) => "provider_account.credential.set",
@@ -1058,6 +1078,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetPersonInbox(_) => "person_inbox.get",
         LocalDaemonRequest::SetInboxCardState(_) => "person_inbox.set_card_state",
         LocalDaemonRequest::SetInboxMute(_) => "person_inbox.set_mute",
+        LocalDaemonRequest::SetAppNotificationRule(_) => "person_inbox.set_app_rule",
         LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
         LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
         LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",

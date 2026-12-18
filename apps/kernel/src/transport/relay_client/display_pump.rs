@@ -38,6 +38,7 @@ struct PumpState {
     sent: VecDeque<(u64, Instant)>,
     rtt: VecDeque<(Instant, Duration)>,
     timed_ack: bool,
+    presentation_hold: Duration,
     last_frame_at: Option<Instant>,
     frame_interval: Option<Duration>,
     gated_at: Option<Instant>,
@@ -136,11 +137,16 @@ impl PumpState {
             .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
         // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer on paced region
         // delivery holds up to three frames (~50ms) ahead of presentation before acknowledging;
-        // give sustained paced 60fps lanes 60ms of pacing headroom so the gate never spuriously
-        // drops frames, while unpaced lanes (e.g. Chrome UI band) and wire congestion checks
-        // stay on the tighter wire allowance.
-        let pacing = if self.paced && interval < Duration::from_millis(22) {
-            Duration::from_millis(60)
+        // give sustained paced 25-60fps lanes 60ms of pacing headroom so brief dips (e.g.
+        // 40-50fps during quality changes or heavy scenes) never slam the ACK gate shut into
+        // recurring 1s stalls, while unpaced lanes (e.g. Chrome UI band) and wire congestion
+        // checks stay on the tighter wire allowance.
+        let pacing = if self.paced && interval < Duration::from_millis(40) {
+            // Sustained paced playback can hold a frame up to ~150 ms in the viewer
+            // decode/present pipeline while ACKs keep arriving at 60 Hz. Bound the
+            // last measured hold to [60 ms, 160 ms] so one slow presentation cannot
+            // disable backpressure or raise wire_allowance.
+            Duration::from_millis(60).max(self.presentation_hold.min(Duration::from_millis(160)))
         } else {
             interval.max(Duration::from_nanos(1_000_000_000 / 30))
         };
@@ -211,6 +217,7 @@ impl PumpState {
         self.paused = true;
         self.pauses += 1;
         self.sent.clear();
+        self.presentation_hold = Duration::ZERO;
         self.gated_at = None;
         self.synced_at = None;
         self.reset = true;
@@ -260,13 +267,14 @@ impl PumpState {
                     None => None,
                 };
                 if let Some(sample) = sample {
-                    if held_ms.is_some() {
+                    if let Some(held) = held_ms {
                         // Old, untimed samples include decoder/ACK hold. Once
                         // the receiver supplies a clock, use only wire samples.
                         if !self.timed_ack {
                             self.rtt.clear();
                         }
                         self.timed_ack = true;
+                        self.presentation_hold = Duration::from_millis(u64::from(held));
                         self.mark(
                             "push_ack_rtt",
                             Instant::now().checked_sub(sample).unwrap_or(now),
@@ -652,12 +660,20 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
     let mut last_sent = pump.with(|state| state.acked);
     let (mut idle, mut faults) = (Duration::ZERO, Faults::default());
     let mut direct = DirectLease(None);
+    let mut last_lease_touch = Instant::now();
+    let touch_lease = |route: &PumpRoute| {
+        route
+            .router
+            .runtime_state()
+            .touch_kernel_browser_display_subscription(&route.caller, &route.display_id);
+    };
     loop {
         let Some(route) = pump.leased_route().await else {
             return;
         };
         if let Some(park) = pump.with(|state| state.next_host_park()) {
-            if park.parked {
+            if park.parked && direct.0.is_some() {
+                touch_lease(&route);
                 direct.end();
             }
             match park_host(&route, generation, park.parked).await {
@@ -676,6 +692,10 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
             }
             continue;
         }
+        if direct.0.is_some() && last_lease_touch.elapsed() >= Duration::from_secs(20) {
+            touch_lease(&route);
+            last_lease_touch = Instant::now();
+        }
         let credit = match pump.with(|state| state.admit(Instant::now())) {
             Gate::Closed => {
                 let _ = timeout(Duration::from_millis(20), pump.wake.notified()).await;
@@ -687,6 +707,7 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
         // reset or congestion ends it and this credit goes to Node, which resumes on a key.
         if let Some((frames, token)) = &direct.0 {
             if credit.reset || credit.congested {
+                touch_lease(&route);
                 direct.end();
             } else {
                 match frames
@@ -694,13 +715,18 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
                     .await
                 {
                     DirectFrame::Idle => continue,
-                    DirectFrame::Ended => direct.0 = None,
+                    DirectFrame::Ended => {
+                        touch_lease(&route);
+                        direct.0 = None;
+                    }
                     DirectFrame::Frame(frame, revision) => {
                         let Some(sequence) = frame["sequence"].as_u64() else {
+                            touch_lease(&route);
                             direct.end();
                             continue;
                         };
                         let Ok(encrypted_event) = seal(&route, &daemon_private_key, frame) else {
+                            touch_lease(&route);
                             direct.end();
                             continue;
                         };
@@ -758,6 +784,7 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
             if let Some(frames) = state.kernel_browser_direct_frames(&route.caller) {
                 if frames.bind(&token, &route.display_id, generation, sequence) {
                     direct.0 = Some((frames, token));
+                    last_lease_touch = Instant::now();
                 }
             }
         }
@@ -905,7 +932,7 @@ mod tests {
     // distinguishes closure transitions from repeated closed polling.
     #[test]
     fn retired_source_ends_the_pump_at_once_but_one_stale_credit_does_not() {
-        use crate::error::UserDomainRefusalReason::{NotGranted, StaleReference};
+        use crate::error::UserDomainRefusalReason::{NotGranted, StaleEpoch, StaleReference};
         let stale = DaemonError::UserDomainRefused {
             reason: StaleReference,
         };
@@ -925,6 +952,9 @@ mod tests {
             Faults::default().error(&stale, t0 + STALE_LIMIT),
             Next::Retry { .. }
         ));
+        // Confirmed dead subscription / retired region returns StaleEpoch and stops on credit #1.
+        let retired = DaemonError::UserDomainRefused { reason: StaleEpoch };
+        assert!(matches!(Faults::default().error(&retired, t0), Next::Fail));
         let refused = DaemonError::UserDomainRefused { reason: NotGranted };
         assert!(matches!(Faults::default().error(&refused, t0), Next::Fail));
     }
@@ -1409,5 +1439,100 @@ mod tests {
                 "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
             );
         }
+    }
+
+    #[test]
+    fn row1218_paced_40fps_dip_keeps_pacing_headroom_without_gate_stall() {
+        let start = Instant::now();
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
+        state.acknowledge(0, false, start, None);
+        let mut arrivals = VecDeque::new();
+        let mut closures = 0;
+        let mut sequence = 0;
+        // 40fps (25ms frame interval) with 62ms RTT and 50ms VideoSink pacing hold:
+        // previously 25ms >= 22ms dropped gate_allowance to ~38ms and closed the gate on every burst.
+        for ms in 0..2000u64 {
+            let now = start + Duration::from_millis(ms);
+            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
+                let (_, seq) = arrivals.pop_front().unwrap();
+                let hold = if seq > 4 { 50 } else { 8 };
+                state.acknowledge(seq, false, now, Some(hold));
+            }
+            if matches!(state.admit(now), Gate::Closed) {
+                closures += 1;
+            } else if ms % 25 == 0 {
+                sequence += 1;
+                state.sent_frame(sequence, now);
+                let hold = if sequence > 4 { 50 } else { 8 };
+                arrivals.push_back((ms + 62 + hold, sequence));
+            }
+        }
+        assert_eq!(
+            closures, 0,
+            "paced 40fps video must retain 60ms VideoSink pacing headroom without spurious ACK gate closures"
+        );
+    }
+
+    fn paced_video_with_viewer_hold(wire_ms: u64) {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
+        // The viewer holds 150 ms of video, but ACKs keep arriving one frame apart.
+        for n in 0..10 {
+            state.sent_frame(n + 1, start + ms(17 * n));
+        }
+        for n in 0..8 {
+            let at = start + ms(wire_ms + 150 + 17 * n);
+            state.acknowledge(n + 1, false, at, Some(150));
+            assert_eq!(state.rtt_floor(), ms(wire_ms));
+            assert!(state.wire_allowance() < ms(45));
+            assert!(matches!(state.admit(at), Gate::Open(_)));
+        }
+        // The next missing ACK still closes the gate.
+        assert_eq!(state.admit(start + ms(136 + wire_ms + 185)), Gate::Closed);
+        state.acknowledge(9, false, start + ms(136 + wire_ms + 800), Some(800));
+        assert_eq!(state.gate_allowance(), ms(165));
+        state.sent_frame(11, start + ms(1300));
+        state.acknowledge(11, false, start + ms(1300 + wire_ms), Some(0));
+        assert_eq!(state.gate_allowance(), ms(65));
+        // Pausing clears the last measured viewer hold so resume starts from the 60 ms floor.
+        state.sent_frame(12, start + ms(1317));
+        state.acknowledge(12, false, start + ms(1317 + wire_ms + 150), Some(150));
+        assert_eq!(state.gate_allowance(), ms(155));
+        state.pause();
+        assert_eq!(state.gate_allowance(), ms(65));
+    }
+
+    #[test]
+    fn row1218_paced_hold_at_30ms_rtt() {
+        paced_video_with_viewer_hold(30);
+    }
+
+    #[test]
+    fn row1218_paced_hold_at_180ms_rtt() {
+        paced_video_with_viewer_hold(180);
+    }
+
+    #[test]
+    fn row1218_unpaced_lane_ignores_viewer_hold_headroom() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut state = PumpState {
+            paced: false,
+            ..Default::default()
+        };
+        for n in 0..4 {
+            state.sent_frame(n + 1, start + ms(17 * n));
+        }
+        let at = start + ms(30 + 150);
+        state.acknowledge(1, false, at, Some(150));
+        assert!(state.gate_allowance() < ms(45));
+        assert_eq!(state.admit(at), Gate::Closed);
     }
 }

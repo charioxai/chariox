@@ -33,7 +33,8 @@ pub(super) async fn update_focus_projection_after_session_command(
         | Ok(LocalDaemonResponse::SessionDeleted { .. }) => {
             focus_projection.remove(session_id).await;
         }
-        Ok(LocalDaemonResponse::SessionDetached { .. }) => {}
+        Ok(LocalDaemonResponse::SessionDetached { .. })
+        | Ok(LocalDaemonResponse::InteractionResponded { .. }) => {}
         Ok(_) => {
             focus_projection.update(session_id, focused_agent_id).await;
         }

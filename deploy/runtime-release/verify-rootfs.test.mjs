@@ -43,7 +43,7 @@ async function shaTree(dir) {
 }
 
 async function makeRootfsFixture(t, {
-  codecNames = ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'],
+  codecNames = ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'],
   attestedCodecNames = codecNames,
   includeBuiltinApps = true,
   attestedBuiltinApps = includeBuiltinApps,
@@ -74,7 +74,11 @@ async function makeRootfsFixture(t, {
     ['chariox-relay', Buffer.from('relay-bytes\n')],
     ['libavcodec.so.61', Buffer.from('avcodec-bytes\n')],
     ['libavutil.so.59', Buffer.from('avutil-bytes\n')],
+    ['libva.so.2', Buffer.from('libva-bytes\n')],
+    ['libva-drm.so.2', Buffer.from('libva-drm-bytes\n')],
+    ['libdrm.so.2', Buffer.from('libdrm-bytes\n')],
     ['COPYING.LGPLv2.1', Buffer.from('GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n')],
+    ['COPYING.VAAPI-MIT', Buffer.from('Permission is hereby granted, free of charge\n')],
     ['FFMPEG-NOTICE.txt', Buffer.from('FFmpeg 7.1.6 notice\n')],
   ])
 
@@ -156,7 +160,8 @@ test('verify-rootfs refuses incomplete display codec or license sets and digest 
     ['libavcodec.so.61'],
     ['libavutil.so.59'],
     ['libavcodec.so.61', 'libavutil.so.59'],
-    ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1'],
+    ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'],
+    ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'],
   ]
   for (const codecNames of incompleteSets) {
     const run = await makeRootfsFixture(t, { codecNames })

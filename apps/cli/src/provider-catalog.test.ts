@@ -56,11 +56,11 @@ test("catalogModelOptions uses remote machine qualified provider names", () => {
   assert.equal(options[0]?.providerName, "Codex (builder-west)")
 })
 
-test("a kernel catalog exposes Claude headless and Claude -p as isolated backends", () => {
+test("a kernel catalog exposes Claude interactive and Claude as isolated backends", () => {
   const catalog = kernelShapedCatalog()
 
-  assert.equal(backendProviderLabel("claude-headless"), "Claude headless")
-  assert.equal(backendProviderLabel("claude-p"), "Claude -p")
+  assert.equal(backendProviderLabel("claude-headless"), "Claude interactive")
+  assert.equal(backendProviderLabel("claude-p"), "Claude")
   assert.equal(normalizeBackendProviderId("claude"), "claude-p")
 
   const claudeHeadlessOptions = catalogModelOptions(catalog, "claude-headless")
@@ -136,7 +136,7 @@ test("M4: the fallback catalog names no Claude model and no Claude default", () 
 test("picker preserves native provider names, ids and model display names", () => {
   const catalog: ProviderCatalog = {
     all: [provider("codex", "Codex", "gpt-6-luna"),
-      provider("claude-p", "Claude -p", "claude-haiku-5-5"),
+      provider("claude-p", "Claude", "claude-haiku-5-5"),
       provider("opencode", "OpenCode Zen", "deepseek-v4-flash-free")],
     connected: ["codex", "claude-p", "opencode"], default: {},
   }
