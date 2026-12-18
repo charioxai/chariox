@@ -122,6 +122,7 @@ impl SessionStateProjectionStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(current) = state.session_states.get(&session_id) {
                 session.preserve_newer_attachment_membership(current);
+                session.preserve_projected_agent_lifecycle(current);
             }
             let session = Arc::new(session);
             let external_activity_changed =
@@ -237,6 +238,7 @@ impl SessionStateProjectionStore {
             for session in &mut sessions {
                 if let Some(current) = state.session_states.get(session.id()) {
                     session.preserve_newer_attachment_membership(current);
+                    session.preserve_projected_agent_lifecycle(current);
                 }
             }
             let sessions = sessions.into_iter().map(Arc::new).collect::<Vec<_>>();
@@ -1196,5 +1198,71 @@ mod tests {
             "provider-session-1",
             Some(prompt),
         ));
+    }
+
+    #[test]
+    fn row_1396_unhydrated_session_update_preserves_projected_wakes_and_tasks() {
+        use crate::durable_state::agent_lifecycle::AgentWake;
+        use crate::runtime::projection::AgentWaitKind;
+
+        let store = SessionStateProjectionStore::default();
+        let mut hydrated = session("session-1");
+        hydrated.set_agents(vec![agent("session-1", "agent-1")]);
+        hydrated.set_agent_wakes(vec![AgentWake {
+            id: "wake-1".into(),
+            task_id: "task-1".into(),
+            room_id: "session-1".into(),
+            agent_id: "agent-1".into(),
+            registration_id: "reg-1".into(),
+            kind: "process".into(),
+            label: "farm build".into(),
+            state: "running".into(),
+            created_at_ms: 50_000,
+            verified_at_ms: Some(50_000),
+            next_due_ms: None,
+            interval_ms: None,
+            command: vec!["cargo".into(), "test".into()],
+            match_text: None,
+            matched_at_ms: None,
+            pid: Some(1234),
+            exit_code: None,
+            summary: String::new(),
+            detail: serde_json::Value::Null,
+            fire_count: 0,
+            missed_fires: 0,
+            last_fired_at_ms: None,
+            last_sequence: None,
+            last_delivery: None,
+            last_delivered_at_ms: None,
+            last_acknowledged_at_ms: None,
+            alerted_sequence: None,
+        }]);
+        assert!(store.update(hydrated));
+
+        // Turn settlement pushes an unhydrated SessionStore copy whose agent_wakes is empty.
+        let mut unhydrated = session("session-1");
+        unhydrated.set_agents(vec![agent("session-1", "agent-1")]);
+        store.update(unhydrated.clone());
+        let after_update = store.get("session-1").expect("projected session");
+        let waiting = after_update
+            .agent_waiting_on("agent-1")
+            .expect("unhydrated update must not wipe projected process wake");
+        assert_eq!(waiting.kind, AgentWaitKind::BackgroundCommand);
+        assert_eq!(waiting.detail, "farm build");
+        assert_eq!(waiting.since_ms, 50_000);
+
+        // Same for update_list with an unhydrated copy.
+        store.update_list(vec![unhydrated]);
+        let after_list = store.get("session-1").expect("projected session");
+        assert!(after_list.agent_is_waiting("agent-1"));
+
+        // A freshly hydrated snapshot with zero wakes clears the wait cleanly.
+        let mut cleared = session("session-1");
+        cleared.set_agents(vec![agent("session-1", "agent-1")]);
+        cleared.set_agent_wakes(Vec::new());
+        store.update(cleared);
+        let after_clear = store.get("session-1").expect("projected session");
+        assert!(!after_clear.agent_is_waiting("agent-1"));
+        assert!(after_clear.agent_waiting_on("agent-1").is_none());
     }
 }

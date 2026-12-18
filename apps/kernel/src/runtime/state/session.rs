@@ -118,6 +118,7 @@ impl KernelRuntimeOwnedState {
             None,
             crate::session::unix_epoch_ms(),
         )?);
+        session.mark_lifecycle_projected();
         self.project_session_runtime_view(&mut session);
         Ok(session)
     }

@@ -1395,6 +1395,9 @@ impl KernelRuntimeState {
                 .session_store
                 .clear_agent_unread_output(&task.room_id, &task.agent_id)?;
         }
+        // Publish the post-settlement waiting tasks and wakes into the Room-list projection so
+        // yielded agents immediately appear as waiting instead of plain idle.
+        let _ = self.owned.session_snapshot(&task.room_id);
         // A followed agent's end is owed to its followers on other kernels now.
         self.spawn_peer_agent_outcome_delivery();
         // A retried settlement changed nothing: the sweep that found it would

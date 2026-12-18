@@ -17,6 +17,9 @@ pub(crate) fn room_list_agent_activity_summary(
         .unwrap_or(0);
     let error = agent.state() == AgentState::Error;
     let working = active_prompt_count > 0;
+    let waiting_on = (!working)
+        .then(|| session.agent_waiting_on(agent.id()))
+        .flatten();
     RoomListItemActivitySummary {
         working,
         active_prompt_count,
@@ -24,7 +27,8 @@ pub(crate) fn room_list_agent_activity_summary(
         error,
         unread_idle_output: active_prompt_count == 0
             && session.agent_has_unread_output(caller_user_id, agent.id()),
-        waiting: session.agent_is_waiting(agent.id()),
+        waiting: waiting_on.is_some(),
+        waiting_on,
     }
 }
 
@@ -52,6 +56,7 @@ pub(crate) fn room_list_workflow_activity_summary(
         error,
         unread_idle_output: false,
         waiting: false,
+        waiting_on: None,
     }
 }
 
@@ -773,5 +778,176 @@ mod tests {
                 .unread_idle_agent_count,
             0
         );
+    }
+
+    #[test]
+    fn row_1396_waiting_agent_projects_waiting_on_for_process_timer_source_and_card() {
+        use crate::durable_state::agent_lifecycle::{
+            AgentObligation, AgentTaskExecution, AgentWait, AgentWake, ExecutionState,
+        };
+        use crate::runtime::projection::AgentWaitKind;
+        use crate::session::{
+            RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel,
+        };
+
+        let mut helper = agent("sub-1", AgentState::Idle, false);
+        helper.set_alias(Some("helper".to_string()));
+        helper.set_parent_agent(Some(crate::agent::AgentRef::local("delegator")));
+
+        let mut session = session_with_agents(vec![
+            agent("builder", AgentState::Idle, false),
+            agent("timed", AgentState::Idle, false),
+            agent("delegator", AgentState::Idle, false),
+            helper,
+            agent("blocked-card", AgentState::Idle, false),
+            agent("busy", AgentState::Working, true),
+        ]);
+
+        let wake = |id: &str, agent_id: &str, kind: &str, label: &str, created: u64| AgentWake {
+            id: id.into(),
+            task_id: format!("task-{agent_id}"),
+            room_id: "session".into(),
+            agent_id: agent_id.into(),
+            registration_id: format!("reg-{id}"),
+            kind: kind.into(),
+            label: label.into(),
+            state: "running".into(),
+            created_at_ms: created,
+            verified_at_ms: Some(created),
+            next_due_ms: (kind == "timer").then_some(created + 60_000),
+            interval_ms: None,
+            command: if kind == "process" {
+                vec!["cargo".into(), "build".into(), "--release".into()]
+            } else {
+                Vec::new()
+            },
+            match_text: None,
+            matched_at_ms: None,
+            pid: (kind == "process").then_some(4242),
+            exit_code: None,
+            summary: String::new(),
+            detail: serde_json::Value::Null,
+            fire_count: 0,
+            missed_fires: 0,
+            last_fired_at_ms: None,
+            last_sequence: None,
+            last_delivery: None,
+            last_delivered_at_ms: None,
+            last_acknowledged_at_ms: None,
+            alerted_sequence: None,
+        };
+
+        session.set_agent_wakes(vec![
+            wake(
+                "w-build",
+                "builder",
+                "process",
+                "cargo build --release",
+                10_000,
+            ),
+            wake("w-timer", "timed", "timer", "check deploy", 20_000),
+            wake("w-busy", "busy", "process", "background job", 15_000),
+        ]);
+        session.set_agent_tasks(vec![AgentTaskExecution {
+            goal: None,
+            task_id: "task-delegator".into(),
+            room_id: "session".into(),
+            owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            agent_id: "delegator".into(),
+            prompt_id: "p-del".into(),
+            provider_run_id: None,
+            revision: 1,
+            blocked_revision: 0,
+            state: ExecutionState::Waiting,
+            reason: "waiting for helper".into(),
+            owner_action: None,
+            question_reply: None,
+            unblock: None,
+            obligations: vec![AgentObligation {
+                id: "ob-1".into(),
+                kind: "delegate".into(),
+                resource_id: Some("sub-1".into()),
+                completion_task_id: Some("task-sub-1".into()),
+                status: "open".into(),
+                dispatch_state: "dispatched".into(),
+            }],
+            wait: Some(AgentWait {
+                registration_ids: vec!["reg-sub-1".into()],
+                deadline_ms: Some(90_000),
+                started_at_ms: 30_000,
+                inbox_cursor: 0,
+                last_checked_at_ms: 30_000,
+            }),
+            last_progress_at_ms: 30_000,
+            correction_used: false,
+            pending_prompt_id: None,
+        }]);
+        session.add_interaction_fixture(RuntimeInteraction::new(
+            "card-1",
+            "blocked-card",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Info,
+            Some("Approve deploy".into()),
+            "Approve deploy?",
+            vec![RuntimeInteractionChoice::new("yes", "Yes", "yes", None)],
+            None,
+            None,
+            None,
+        ));
+        session.mirror_agent_prompt_state(
+            "busy",
+            Some(PromptQueueItem::new(
+                "p-busy",
+                "att-1",
+                "busy",
+                "run",
+                PromptStatus::Running,
+            )),
+            Default::default(),
+        );
+
+        let find = |id: &str| {
+            let a = session.agents().iter().find(|a| a.id() == id).unwrap();
+            room_list_agent_activity_summary(&session, a, crate::session::DEFAULT_LOCAL_USER_ID)
+        };
+
+        let builder = find("builder");
+        assert!(!builder.working && builder.waiting);
+        let builder_wait = builder.waiting_on.expect("process wake waiting_on");
+        assert_eq!(builder_wait.kind, AgentWaitKind::BackgroundCommand);
+        assert_eq!(builder_wait.detail, "cargo build --release");
+        assert_eq!(builder_wait.since_ms, 10_000);
+        assert_eq!(builder_wait.due_at_ms, None);
+
+        let timed = find("timed");
+        assert!(timed.waiting);
+        let timed_wait = timed.waiting_on.expect("timer wake waiting_on");
+        assert_eq!(timed_wait.kind, AgentWaitKind::Timer);
+        assert_eq!(timed_wait.detail, "check deploy");
+        assert_eq!(timed_wait.since_ms, 20_000);
+        assert_eq!(timed_wait.due_at_ms, Some(80_000));
+
+        let delegator = find("delegator");
+        assert!(delegator.waiting);
+        let del_wait = delegator.waiting_on.expect("delegate waiting_on");
+        assert_eq!(del_wait.kind, AgentWaitKind::Source);
+        assert_eq!(del_wait.detail, "sub-agent helper");
+        assert_eq!(del_wait.since_ms, 30_000);
+
+        let card = find("blocked-card");
+        assert!(card.waiting);
+        let card_wait = card.waiting_on.expect("card waiting_on");
+        assert_eq!(card_wait.kind, AgentWaitKind::Card);
+        assert_eq!(card_wait.detail, "Approve deploy");
+
+        let busy = find("busy");
+        assert!(busy.working);
+        assert!(!busy.waiting);
+        assert!(busy.waiting_on.is_none());
+
+        let room =
+            room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
+        assert_eq!(room.waiting_agent_count, 4);
     }
 }

@@ -185,6 +185,9 @@ pub struct RuntimeSession {
     /// Messages from other agents waiting for their recipients' next turn, projected from the inbox; never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     queued_agent_messages: Arc<Vec<super::QueuedAgentMessage>>,
+    /// True once `agent_work`, `agent_wakes` and `queued_agent_messages` were hydrated from durable state.
+    #[serde(skip)]
+    lifecycle_projected: bool,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     queued_metaagent_tasks: VecDeque<QueuedMetaagentTask>,
     #[serde(default, skip_serializing_if = "AgentTriggers::is_empty")]
@@ -242,6 +245,7 @@ impl RuntimeSession {
         &mut self,
         tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     ) {
+        self.lifecycle_projected = true;
         self.agent_work = Arc::new(
             tasks
                 .into_iter()
@@ -268,6 +272,7 @@ impl RuntimeSession {
         &self.queued_agent_messages
     }
     pub(crate) fn set_queued_agent_messages(&mut self, messages: Vec<super::QueuedAgentMessage>) {
+        self.lifecycle_projected = true;
         self.queued_agent_messages = Arc::new(messages);
     }
     pub(crate) fn agent_wakes(&self) -> &[crate::durable_state::agent_lifecycle::AgentWake] {
@@ -277,7 +282,11 @@ impl RuntimeSession {
         &mut self,
         wakes: Vec<crate::durable_state::agent_lifecycle::AgentWake>,
     ) {
+        self.lifecycle_projected = true;
         self.agent_wakes = Arc::new(wakes);
+    }
+    pub(crate) fn mark_lifecycle_projected(&mut self) {
+        self.lifecycle_projected = true;
     }
 
     pub(crate) fn durable_workflow_hot_state(&self) -> DurableWorkflowHotState {
@@ -387,6 +396,7 @@ impl RuntimeSession {
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
+            lifecycle_projected: false,
             queued_metaagent_tasks: VecDeque::new(),
             agent_triggers: AgentTriggers::default(),
             trigger_deliveries: Vec::new(),
@@ -822,16 +832,128 @@ impl RuntimeSession {
         previous != state.latest_output_sequence
     }
 
-    /// The agent has armed work to be woken by: a task in a wait, or a timer or watched source it keeps.
+    /// The agent has armed work to be woken by: a task in a wait, a live wake, or an open card.
     pub fn agent_is_waiting(&self, agent_id: &str) -> bool {
-        self.agent_work.iter().any(|task| {
-            task.agent_id == agent_id
-                && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
-                && task.wait.is_some()
-        }) || self.agent_wakes.iter().any(|wake| {
-            wake.agent_id == agent_id
-                && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
-        })
+        self.agent_waiting_on(agent_id).is_some()
+    }
+
+    /// The oldest armed wait for `agent_id` in this Room snapshot (live wake, waiting task, or open card).
+    pub(crate) fn agent_waiting_on(
+        &self,
+        agent_id: &str,
+    ) -> Option<crate::runtime::projection::AgentWaitingOn> {
+        use crate::runtime::projection::{AgentWaitKind, AgentWaitingOn};
+
+        let live_wakes: Vec<_> = self
+            .agent_wakes
+            .iter()
+            .filter(|wake| {
+                wake.agent_id == agent_id
+                    && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+            })
+            .collect();
+
+        let wake_waits = live_wakes.iter().map(|wake| {
+            let kind = match wake.kind.as_str() {
+                "process" | "adopted_process" | "terminal" => AgentWaitKind::BackgroundCommand,
+                "timer" if wake.detail["declared"] == true => AgentWaitKind::Declared,
+                "timer" => AgentWaitKind::Timer,
+                _ => AgentWaitKind::Source,
+            };
+            let label = wake.label.trim();
+            let detail = if !label.is_empty() {
+                label.to_owned()
+            } else {
+                wake.command.join(" ")
+            };
+            AgentWaitingOn {
+                kind,
+                detail,
+                resource: None,
+                since_ms: wake.created_at_ms,
+                due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
+            }
+        });
+
+        let task_waits = self.agent_work.iter().filter_map(|task| {
+            if task.agent_id != agent_id
+                || task.state != crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+            {
+                return None;
+            }
+            let wait = task.wait.as_ref()?;
+            if live_wakes.iter().any(|wake| wake.task_id == task.task_id) {
+                return None;
+            }
+            Some(AgentWaitingOn {
+                kind: AgentWaitKind::Source,
+                detail: self.waiting_task_detail(task),
+                resource: None,
+                since_ms: wait.started_at_ms,
+                due_at_ms: None,
+            })
+        });
+
+        let card_waits = self.active_interactions.iter().filter_map(|interaction| {
+            if !interaction.is_card() {
+                return None;
+            }
+            let belongs = interaction.agent_id() == Some(agent_id)
+                || interaction.related_agent_id() == Some(agent_id);
+            if !belongs {
+                return None;
+            }
+            Some(AgentWaitingOn {
+                kind: AgentWaitKind::Card,
+                detail: interaction.title().unwrap_or_default().trim().to_owned(),
+                resource: None,
+                since_ms: interaction.requested_at_ms(),
+                due_at_ms: None,
+            })
+        });
+
+        wake_waits
+            .chain(task_waits)
+            .chain(card_waits)
+            .min_by_key(|wait| wait.since_ms)
+    }
+
+    fn waiting_task_detail(
+        &self,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    ) -> String {
+        for obligation in task
+            .obligations
+            .iter()
+            .filter(|obligation| obligation.needs_live_source())
+        {
+            if obligation.kind == "delegate" {
+                if let Some(child_id) = obligation.resource_id.as_deref() {
+                    if let Some(agent) = self.agents.iter().find(|agent| agent.id() == child_id) {
+                        let name = agent.alias().unwrap_or_else(|| agent.agent_ref());
+                        let role = if agent.parent_agent_id().is_some() {
+                            "sub-agent"
+                        } else {
+                            "agent"
+                        };
+                        return format!("{role} {name}");
+                    }
+                }
+            } else if obligation.tracks_workflow_run() {
+                if let Some(run_id) = obligation.resource_id.as_deref() {
+                    if let Some(run) = self.workflow_runs.iter().find(|run| run.id() == run_id) {
+                        let name = self
+                            .workflows
+                            .iter()
+                            .find(|wf| wf.id() == run.workflow_id())
+                            .and_then(|wf| wf.alias())
+                            .unwrap_or_else(|| run.workflow_id());
+                        return format!("workflow {name}");
+                    }
+                }
+            }
+        }
+        task.reason.trim().to_owned()
     }
 
     pub(crate) fn clear_agent_unread_output(&mut self, agent_id: &str) {
@@ -1624,6 +1746,21 @@ impl RuntimeSession {
         self.attachment_revision = newer.attachment_revision;
         self.attachment_ids.clone_from(&newer.attachment_ids);
         self.last_used_at_ms = self.last_used_at_ms.max(newer.last_used_at_ms);
+        true
+    }
+
+    /// Durable agent tasks, wakes and queued messages are hydrated from SQLite by
+    /// `KernelRuntimeState::build_session_snapshot`. An unhydrated `SessionStore` copy pushed
+    /// on turn settlement must keep the last projected waits/wakes instead of wiping them empty.
+    pub(crate) fn preserve_projected_agent_lifecycle(&mut self, current: &Self) -> bool {
+        if self.lifecycle_projected || !current.lifecycle_projected {
+            return false;
+        }
+        self.agent_work.clone_from(&current.agent_work);
+        self.agent_wakes.clone_from(&current.agent_wakes);
+        self.queued_agent_messages
+            .clone_from(&current.queued_agent_messages);
+        self.lifecycle_projected = true;
         true
     }
 

@@ -321,6 +321,8 @@ export type RoomListItemActivitySummary = {
   queued_prompt_count: number
   error: boolean
   unread_idle_output?: boolean
+  waiting?: boolean
+  waiting_on?: import("./kernel-types-runtime.js").AgentWaitingOn
 }
 
 export type RoomListAgentSummary = {
