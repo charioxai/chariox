@@ -33,7 +33,7 @@ cd /tmp/fake
 if [[ $1 == --user ]]; then shift; fi
 unit=${!#}
 case "$1" in
- show) if [[ $unit == chariox-sim-provision.service && ! -f /etc/systemd/system/$unit ]]; then echo not-found; else echo loaded; fi;;
+ show) if [[ ($unit == chariox-sim-provision.service || $unit == chariox-link-watch.service) && ! -f /etc/systemd/system/$unit ]]; then echo not-found; else echo loaded; fi;;
  is-enabled) if [[ -f $unit.enabled ]]; then echo enabled; else echo disabled; exit 1; fi;;
  is-active) if [[ -f $unit.active ]]; then echo active; else echo inactive; exit 3; fi;;
  enable) touch "$unit.enabled";;

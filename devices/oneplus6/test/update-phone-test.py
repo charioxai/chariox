@@ -73,6 +73,45 @@ class PhoneUpdate(unittest.TestCase):
     def apply(self):
         update.apply(self.bundle, self.items, self.system, owner=None)
 
+    def test_link_watch_and_service_ship_and_roll_back_together(self):
+        network = self.bundle / "network"
+        (network / "chariox-link-watch").write_bytes(b"#!/usr/bin/python3\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing application files.*chariox-link-watch.service"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+        (network / "chariox-link-watch.service").write_bytes(b"[Unit]\nDescription=Link watch\n")
+        for extra in (
+            "install-link-watch.sh",
+            "install-mobile-data.sh",
+            "install-resolver-fallback.sh",
+            "chariox-resolver-fallback.conf",
+            "nm-wifi-5ghz.sh",
+            "nm-wifi-5ghz.conf",
+        ):
+            (network / extra).write_bytes(extra.encode())
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        program = self.helper.parent / "chariox-link-watch"
+        unit = self.unit.parent / "chariox-link-watch.service"
+        self.system.failure = ("chariox-link-watch", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertFalse(program.exists())
+        self.assertFalse(unit.exists())
+        self.assertNotIn("chariox-link-watch", self.system.enabled)
+        self.assertNotIn("chariox-link-watch", self.system.running)
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"#!/usr/bin/python3\n")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=Link watch\n")
+        self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+        self.assertIn("chariox-link-watch", self.system.running & self.system.enabled)
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
     def test_voice_stream_and_override_ship_and_roll_back_together(self):
         audio = self.bundle / "audio"
         (audio / "chariox-voice-stream").write_bytes(b"stream")
