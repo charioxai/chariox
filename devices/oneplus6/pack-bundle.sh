@@ -39,13 +39,13 @@ install -m 0644 "$CALL_AUDIO"/*.ko "$CALL_AUDIO/MANIFEST" "$CALL_AUDIO/SHA256SUM
 git -C "$repo" archive --format=tar "$rev:deploy/local-linux" \
   install-user.sh start-kernel.sh chariox-kernel.service chariox-app-bwrap.apparmor | tar -xf - -C "${B:?}/local-linux"
 git -C "$repo" archive --format=tar "$rev:devices/oneplus6/bundle" | tar -xf - -C "${B:?}"
-git -C "$repo" archive --format=tar "$rev:devices/oneplus6" provision-phone.sh lockdown.sh autologin.sh call-audio/call-audio-modules.sh | tar -xf - -C "${B:?}"
+git -C "$repo" archive --format=tar "$rev:devices/oneplus6" provision-phone.sh phone_update.py lockdown.sh autologin.sh call-audio/call-audio-modules.sh | tar -xf - -C "${B:?}"
 {
   echo "oss_head=$rev"
   echo "target=aarch64-unknown-linux-gnu (Debian trixie glibc)"
   echo "call_audio=$(grep -E '^(release|build)=' "$CALL_AUDIO/MANIFEST" | tr '\n' ' ')"
   echo "packed=$(date -u +%FT%TZ)"
 } > "$B/BUILD_INFO"
-(cd "$B" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+(cd "$B" && find . -type f ! -path ./SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
 tar -C "${OUT:?}" -cf - chariox-phone-arm64 | xz -T0 -6 > "${OUT:?}/chariox-phone-arm64.tar.xz"
 sha256sum "$OUT/chariox-phone-arm64.tar.xz"

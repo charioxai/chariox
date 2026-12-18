@@ -847,6 +847,7 @@ fn workspace_fixture() -> Fixture {
             path: "/user".into(),
             safety: crate::RouteSafety::Read,
             redirect_hosts: Vec::new(),
+            graphql: None,
         }],
     }];
     fixture.manifest.required_features = fixture.manifest.derive_features();

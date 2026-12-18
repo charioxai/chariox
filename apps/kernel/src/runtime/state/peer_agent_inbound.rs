@@ -151,6 +151,9 @@ impl KernelRuntimeState {
             RelayPeerRequest::SpawnRoomPeer { .. } => Err(ledger::error(
                 "a peer spawn from another kernel runs through the command router",
             )),
+            RelayPeerRequest::StartRoomWorkflow { .. } => Err(ledger::error(
+                "a peer workflow start from another kernel runs through the command router",
+            )),
             _ => Err(ledger::error("not a peer agent request")),
         }
     }
@@ -274,18 +277,15 @@ impl KernelRuntimeState {
             .map_err(|_| PeerAgentRefusal::AgentUnavailable)
     }
 
-    /// A room of `owner` named by its id or alias on this kernel, through the visible, non-ended
-    /// room resolver a spawn on this kernel uses.
+    /// A room of `owner` named by its id or alias on this kernel: a visible, non-ended room, or an
+    /// assistant's thread Room by its id (`room_for_messages`).
     pub(super) fn peer_room(
         &self,
         owner: &str,
         room: &str,
     ) -> Result<crate::session::RuntimeSession, PeerAgentRefusal> {
         let room = self
-            .owned
-            .session_store
-            .read()
-            .resolve_session_ref(room, None)
+            .room_for_messages(room)
             .map_err(|_| PeerAgentRefusal::RoomUnavailable)?;
         if !self.acts_for_room_owner(&room, owner) {
             return Err(PeerAgentRefusal::RoomUnavailable);
@@ -296,6 +296,14 @@ impl KernelRuntimeState {
     /// A peer spawn from another kernel: the room is one of `owner`'s, and the new agent gets
     /// what it asks for lowered to the caller's authority, itself lowered to this kernel's own
     /// record of the room. Answers the room's id with it.
+    pub(crate) fn admit_room_peer_workflow_start(
+        &self,
+        owner: &str,
+        room: &str,
+    ) -> Result<String, PeerAgentRefusal> {
+        Ok(self.peer_room(owner, room)?.id().to_string())
+    }
+
     pub(crate) fn admit_room_peer_spawn(
         &self,
         owner: &str,

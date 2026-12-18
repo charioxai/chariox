@@ -497,6 +497,7 @@ impl ProviderAccountProfileRegistry {
                 public,
                 locator,
                 provider_account_id: None,
+                antigravity_account_id: None,
                 label_source: Some(ProviderAccountLabelSource::Explicit),
                 materialized_replica: false,
                 pending_native_validation: false,

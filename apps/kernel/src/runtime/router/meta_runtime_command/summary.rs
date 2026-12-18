@@ -50,6 +50,7 @@ pub(super) fn summarize_meta_workflow(
         "responsible": workflow.responsible(),
         "responsible_notice": workflow.responsible_notice(),
         "revision": workflow.revision(),
+        "registry_source": workflow.registry_source(),
         "archived_at_ms": workflow.archived_at_ms(),
         "nodes": workflow
             .nodes()
@@ -135,6 +136,7 @@ pub(super) fn summarize_meta_workflow_run(run: &crate::session::WorkflowRun) -> 
         "attention": run.attention(),
         "created_by_agent_id": run.created_by_agent_id(),
         "workflow_id": run.workflow_id(),
+        "registry_source": run.registry_source(),
         "endpoint_id": run.endpoint_id(),
         "entry_node_id": run.entry_node_id(),
         "status": run.status(),
@@ -314,4 +316,19 @@ fn trim_meta_text(value: &str, max_chars: usize) -> String {
     } else {
         trimmed
     }
+}
+
+/// A waiting workflow invocation, named by the id `workflow queue move` takes. The prompt is
+/// shortened: a queued event's text can be long.
+pub(super) fn summarize_meta_queued_prompt(
+    queued: &crate::session::WorkflowQueuedPrompt,
+) -> serde_json::Value {
+    serde_json::json!({
+        "queued_prompt_id": queued.id(),
+        "workflow_id": queued.workflow_id(),
+        "queue_id": queued.queue_id(),
+        "status": queued.status(),
+        "prompt": queued.prompt().map(|prompt| prompt.chars().take(200).collect::<String>()),
+        "created_at_ms": queued.created_at_ms(),
+    })
 }

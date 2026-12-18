@@ -1,0 +1,1136 @@
+//! Kernel Camera service: single authority for the built-in Camera App and agents.
+//! Owns camera discovery, settings persistence, active in-use tracking, photo/video capture
+//! into the machine's Files (`~/Pictures/Camera`), gallery browsing, and agent access rules.
+use super::camera_linux::LinuxCameraBackend;
+use super::camera_mock::VirtualCameraBackend;
+use super::panel::{Followed, Panels};
+use crate::error::DaemonError;
+use crate::local::{
+    CameraActivity, CameraAgentPolicy, CameraCaptureMode, CameraCommand, CameraDevice,
+    CameraFacing, CameraFlashMode, CameraMediaItem, CameraMediaKind, CameraPolicy,
+    CameraPreviewFrame, CameraResolution, CameraResult, CameraSettings, CameraState, DeviceArea,
+    DeviceAvailability,
+};
+use crate::session::unix_epoch_ms;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::sync::watch;
+
+const MAX_TIMER_SECONDS: u8 = 10;
+const MIN_VIDEO_SECONDS: u8 = 1;
+const MAX_VIDEO_SECONDS: u8 = 30;
+const DEFAULT_VIDEO_SECONDS: u8 = 3;
+const DEFAULT_GALLERY_LIMIT: usize = 60;
+const MAX_GALLERY_LIMIT: usize = 200;
+const MAX_MEDIA_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) struct CaptureOutput {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mime_type: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+pub(crate) trait CameraBackend: Send + Sync {
+    fn service_name(&self) -> &'static str;
+    /// Let go of the camera when the viewfinder closes (a backend that keeps a pipeline running closes it).
+    fn stop_preview(&self) {}
+    fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError>;
+    fn set_torch(&self, enabled: bool) -> Result<(), DaemonError>;
+    fn preview_frame(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        flash: CameraFlashMode,
+    ) -> Result<CaptureOutput, DaemonError>;
+    fn capture_photo(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        flash: CameraFlashMode,
+        output_path: &Path,
+    ) -> Result<CaptureOutput, DaemonError>;
+    fn capture_video(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        flash: CameraFlashMode,
+        duration_seconds: u8,
+        output_path: &Path,
+    ) -> Result<CaptureOutput, DaemonError>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCameraConfig {
+    settings: CameraSettings,
+    policy: CameraPolicy,
+}
+
+impl Default for PersistedCameraConfig {
+    fn default() -> Self {
+        Self {
+            settings: CameraSettings {
+                camera_id: None,
+                resolution: None,
+                flash: CameraFlashMode::Off,
+                timer_seconds: 0,
+                zoom_tenths: 10,
+                mode: CameraCaptureMode::Photo,
+            },
+            policy: CameraPolicy {
+                allow_agents: CameraAgentPolicy::Allow,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MediaSidecar {
+    width: u32,
+    height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    facing: Option<CameraFacing>,
+}
+
+struct InnerState {
+    config: PersistedCameraConfig,
+    active: CameraActivity,
+    in_flight_captures: u32,
+    viewfinder_epoch: u64,
+}
+
+pub(crate) struct CameraController {
+    backend: Arc<dyn CameraBackend>,
+    settings_path: PathBuf,
+    save_dir: PathBuf,
+    inner: Mutex<InnerState>,
+    revision: AtomicU64,
+    change_tx: watch::Sender<u64>,
+    capture_seq: AtomicU64,
+    capture_lock: tokio::sync::Mutex<()>,
+}
+
+impl CameraController {
+    pub(crate) fn for_environment(
+        settings_dir: &Path,
+        runtime_dir: Option<PathBuf>,
+        tool_path: Option<OsString>,
+        capture_timeout: Duration,
+    ) -> Self {
+        let use_mock = std::env::var("CHARIOX_CAMERA_MOCK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let backend: Arc<dyn CameraBackend> = if use_mock {
+            Arc::new(VirtualCameraBackend::new())
+        } else {
+            Arc::new(LinuxCameraBackend::new(
+                runtime_dir,
+                tool_path,
+                capture_timeout,
+            ))
+        };
+        let save_dir = resolve_save_dir(settings_dir);
+        Self::with_backend(backend, settings_dir.join("camera.json"), save_dir)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_backend(settings_dir: &Path, save_dir: PathBuf) -> Self {
+        Self::with_backend(
+            Arc::new(VirtualCameraBackend::new()),
+            settings_dir.join("camera.json"),
+            save_dir,
+        )
+    }
+
+    pub(crate) fn with_backend(
+        backend: Arc<dyn CameraBackend>,
+        settings_path: PathBuf,
+        save_dir: PathBuf,
+    ) -> Self {
+        let config = load_persisted_config(&settings_path);
+        let (change_tx, _) = watch::channel(1u64);
+        Self {
+            backend,
+            settings_path,
+            save_dir,
+            inner: Mutex::new(InnerState {
+                config,
+                active: CameraActivity::default(),
+                in_flight_captures: 0,
+                viewfinder_epoch: 0,
+            }),
+            revision: AtomicU64::new(1),
+            change_tx,
+            capture_seq: AtomicU64::new(1),
+            capture_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
+    pub(crate) fn stop_preview(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active.viewfinder_open = false;
+            guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+        }
+        self.backend.stop_preview();
+    }
+
+    pub(crate) fn current_revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_change(
+        &self,
+        since_revision: u64,
+        timeout: Duration,
+    ) -> (bool, u64) {
+        let current = self.current_revision();
+        if current > since_revision {
+            return (true, current);
+        }
+        let mut rx = self.subscribe();
+        let wait = async {
+            loop {
+                if *rx.borrow() > since_revision {
+                    return (true, *rx.borrow());
+                }
+                if rx.changed().await.is_err() {
+                    return (false, self.current_revision());
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(outcome) => outcome,
+            Err(_) => (false, self.current_revision()),
+        }
+    }
+
+    pub(crate) fn policy(&self) -> CameraPolicy {
+        self.inner
+            .lock()
+            .map(|guard| guard.config.policy)
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn availability(&self) -> DeviceAvailability {
+        let backend = self.backend.clone();
+        let discovered = tokio::task::spawn_blocking(move || backend.discover_cameras()).await;
+        match discovered {
+            Ok(Ok(cameras)) if !cameras.is_empty() => DeviceAvailability::Available {
+                service: self.backend.service_name().into(),
+            },
+            Ok(Ok(_)) => DeviceAvailability::Absent {
+                reason: "No camera detected on this machine.".into(),
+            },
+            Ok(Err(error)) => DeviceAvailability::Absent {
+                reason: error.to_string(),
+            },
+            Err(_) => DeviceAvailability::Absent {
+                reason: "Camera discovery stopped unexpectedly.".into(),
+            },
+        }
+    }
+
+    fn bump_revision(&self, panels: &Panels) -> u64 {
+        let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.change_tx.send(next);
+        panels.tell(Followed::Area(DeviceArea::Camera));
+        next
+    }
+
+    async fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || backend.discover_cameras())
+            .await
+            .map_err(|_| DaemonError::MachineRequest {
+                code: "camera_unavailable".into(),
+                message: "Camera discovery stopped unexpectedly.".into(),
+            })?
+    }
+
+    pub(crate) async fn run(
+        &self,
+        command: CameraCommand,
+        actor: &str,
+        panels: &Panels,
+    ) -> Result<CameraResult, DaemonError> {
+        match command {
+            CameraCommand::Status {} => {
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::State { state })
+            }
+            CameraCommand::List {} => {
+                let cameras = self.discover_cameras().await?;
+                Ok(CameraResult::Cameras { cameras })
+            }
+            CameraCommand::SetSettings {
+                camera_id,
+                lens,
+                resolution,
+                flash,
+                timer_seconds,
+                zoom_tenths,
+                mode,
+            } => {
+                let cameras = self.discover_cameras().await?;
+                let mut torch_change: Option<bool> = None;
+                {
+                    let mut guard = self.lock_inner()?;
+                    let selected = resolve_camera(
+                        &cameras,
+                        camera_id.as_deref(),
+                        lens,
+                        guard.config.settings.camera_id.as_deref(),
+                    )?;
+                    let prev_flash = guard.config.settings.flash;
+                    if camera_id.is_some() || lens.is_some() {
+                        guard.config.settings.camera_id = Some(selected.id.clone());
+                        if guard.active.viewfinder_open {
+                            guard.active.active_camera_id = Some(selected.id.clone());
+                        }
+                        if !selected.has_flash {
+                            guard.config.settings.flash = CameraFlashMode::Off;
+                        }
+                        if guard.config.settings.zoom_tenths > selected.max_zoom_tenths {
+                            guard.config.settings.zoom_tenths = selected.max_zoom_tenths;
+                        }
+                        if guard.config.settings.zoom_tenths < selected.min_zoom_tenths {
+                            guard.config.settings.zoom_tenths = selected.min_zoom_tenths;
+                        }
+                    } else if guard.config.settings.camera_id.is_none() {
+                        guard.config.settings.camera_id = Some(selected.id.clone());
+                    }
+
+                    if let Some(res) = resolution {
+                        validate_resolution(selected, res)?;
+                        guard.config.settings.resolution = Some(res);
+                    } else if guard
+                        .config
+                        .settings
+                        .resolution
+                        .is_some_and(|r| !selected.resolutions.contains(&r))
+                    {
+                        guard.config.settings.resolution = default_resolution(selected);
+                    }
+
+                    if let Some(next_flash) = flash {
+                        if next_flash != CameraFlashMode::Off && !selected.has_flash {
+                            return Err(DaemonError::MachineRequest {
+                                code: "camera_flash_unavailable".into(),
+                                message: format!("{} does not have a flash LED.", selected.name),
+                            });
+                        }
+                        guard.config.settings.flash = next_flash;
+                    }
+                    if prev_flash != guard.config.settings.flash {
+                        if guard.config.settings.flash == CameraFlashMode::Torch {
+                            torch_change = Some(true);
+                        } else if prev_flash == CameraFlashMode::Torch {
+                            torch_change = Some(false);
+                        }
+                    }
+
+                    if let Some(timer) = timer_seconds {
+                        if timer > MAX_TIMER_SECONDS {
+                            return Err(DaemonError::MachineRequest {
+                                code: "camera_invalid_setting".into(),
+                                message: format!(
+                                    "Timer must be between 0 and {MAX_TIMER_SECONDS} seconds."
+                                ),
+                            });
+                        }
+                        guard.config.settings.timer_seconds = timer;
+                    }
+
+                    if let Some(zoom) = zoom_tenths {
+                        if zoom < selected.min_zoom_tenths || zoom > selected.max_zoom_tenths {
+                            return Err(DaemonError::MachineRequest {
+                                code: "camera_invalid_setting".into(),
+                                message: format!(
+                                    "Zoom must be between {:.1}x and {:.1}x for {}.",
+                                    f32::from(selected.min_zoom_tenths) / 10.0,
+                                    f32::from(selected.max_zoom_tenths) / 10.0,
+                                    selected.name
+                                ),
+                            });
+                        }
+                        guard.config.settings.zoom_tenths = zoom;
+                    }
+
+                    if let Some(next_mode) = mode {
+                        guard.config.settings.mode = next_mode;
+                    }
+                    save_persisted_config(&self.settings_path, &guard.config)?;
+                }
+                if let Some(torch_on) = torch_change {
+                    let backend = self.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.set_torch(torch_on)).await;
+                }
+                self.bump_revision(panels);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::State { state })
+            }
+            CameraCommand::StartViewfinder { camera_id, lens } => {
+                let cameras = self.discover_cameras().await?;
+                {
+                    let mut guard = self.lock_inner()?;
+                    let selected = resolve_camera(
+                        &cameras,
+                        camera_id.as_deref(),
+                        lens,
+                        guard.config.settings.camera_id.as_deref(),
+                    )?;
+                    guard.config.settings.camera_id = Some(selected.id.clone());
+                    if guard.config.settings.resolution.is_none() {
+                        guard.config.settings.resolution = default_resolution(selected);
+                    }
+                    guard.active.viewfinder_open = true;
+                    guard.active.in_use = true;
+                    guard.active.active_camera_id = Some(selected.id.clone());
+                    guard.active.actor = Some(actor.to_owned());
+                    if guard.active.since_ms.is_none() {
+                        guard.active.since_ms = Some(unix_epoch_ms());
+                    }
+                    save_persisted_config(&self.settings_path, &guard.config)?;
+                }
+                self.bump_revision(panels);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::State { state })
+            }
+            CameraCommand::StopViewfinder {} => {
+                let mut disable_torch = false;
+                {
+                    let mut guard = self.lock_inner()?;
+                    guard.active.viewfinder_open = false;
+                    if guard.in_flight_captures == 0 {
+                        guard.active.in_use = false;
+                        guard.active.recording = false;
+                        guard.active.active_camera_id = None;
+                        guard.active.actor = None;
+                        guard.active.since_ms = None;
+                    }
+                    if guard.config.settings.flash == CameraFlashMode::Torch {
+                        guard.config.settings.flash = CameraFlashMode::Off;
+                        disable_torch = true;
+                        let _ = save_persisted_config(&self.settings_path, &guard.config);
+                    }
+                }
+                let _capture_guard = self.capture_lock.lock().await;
+                {
+                    let mut guard = self.lock_inner()?;
+                    guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
+                }
+                if disable_torch {
+                    let backend = self.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
+                }
+                {
+                    let backend = self.backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || backend.stop_preview()).await;
+                }
+                self.bump_revision(panels);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::State { state })
+            }
+            CameraCommand::PreviewFrame {} => {
+                let epoch = {
+                    let guard = self.lock_inner()?;
+                    if !guard.active.viewfinder_open {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_viewfinder_closed".into(),
+                            message: "Camera viewfinder closed.".into(),
+                        });
+                    }
+                    guard.viewfinder_epoch
+                };
+                let cameras = self.discover_cameras().await?;
+                let (selected, resolution, zoom_tenths, flash) = {
+                    let guard = self.lock_inner()?;
+                    let selected = resolve_camera(
+                        &cameras,
+                        None,
+                        None,
+                        guard.config.settings.camera_id.as_deref(),
+                    )?
+                    .clone();
+                    let res = guard
+                        .config
+                        .settings
+                        .resolution
+                        .filter(|r| selected.resolutions.contains(r))
+                        .or_else(|| default_resolution(&selected))
+                        .unwrap_or(CameraResolution {
+                            width: 640,
+                            height: 480,
+                        });
+                    let zoom = guard
+                        .config
+                        .settings
+                        .zoom_tenths
+                        .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
+                    (selected, res, zoom, guard.config.settings.flash)
+                };
+                let _capture_guard = self.capture_lock.lock().await;
+                {
+                    let guard = self.lock_inner()?;
+                    if guard.viewfinder_epoch != epoch || !guard.active.viewfinder_open {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_viewfinder_closed".into(),
+                            message: "Camera viewfinder closed.".into(),
+                        });
+                    }
+                }
+                let backend = self.backend.clone();
+                let cam_clone = selected.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    backend.preview_frame(&cam_clone, resolution, zoom_tenths, flash)
+                })
+                .await
+                .map_err(|_| DaemonError::MachineRequest {
+                    code: "camera_capture_failed".into(),
+                    message: "Camera preview failed unexpectedly.".into(),
+                })??;
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                let frame = CameraPreviewFrame {
+                    camera_id: selected.id,
+                    mime_type: output.mime_type,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&output.bytes),
+                    width: output.width,
+                    height: output.height,
+                    timestamp_ms: unix_epoch_ms(),
+                    revision: state.revision,
+                };
+                Ok(CameraResult::Preview { frame, state })
+            }
+            CameraCommand::CapturePhoto {
+                camera_id,
+                lens,
+                resolution,
+                flash,
+                timer_seconds,
+                zoom_tenths,
+            } => {
+                let cameras = self.discover_cameras().await?;
+                let (selected, res, eff_flash, eff_zoom, eff_timer) = {
+                    let guard = self.lock_inner()?;
+                    let selected = resolve_camera(
+                        &cameras,
+                        camera_id.as_deref(),
+                        lens,
+                        guard.config.settings.camera_id.as_deref(),
+                    )?
+                    .clone();
+                    let res = match resolution {
+                        Some(r) => {
+                            validate_resolution(&selected, r)?;
+                            r
+                        }
+                        None => guard
+                            .config
+                            .settings
+                            .resolution
+                            .filter(|r| selected.resolutions.contains(r))
+                            .or_else(|| default_resolution(&selected))
+                            .unwrap_or(CameraResolution {
+                                width: 1280,
+                                height: 720,
+                            }),
+                    };
+                    let eff_flash = flash.unwrap_or(guard.config.settings.flash);
+                    if eff_flash != CameraFlashMode::Off && !selected.has_flash {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_flash_unavailable".into(),
+                            message: format!("{} does not have a flash LED.", selected.name),
+                        });
+                    }
+                    let eff_zoom = zoom_tenths
+                        .unwrap_or(guard.config.settings.zoom_tenths)
+                        .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
+                    let eff_timer = timer_seconds.unwrap_or(guard.config.settings.timer_seconds);
+                    if eff_timer > MAX_TIMER_SECONDS {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_invalid_setting".into(),
+                            message: format!(
+                                "Timer must be between 0 and {MAX_TIMER_SECONDS} seconds."
+                            ),
+                        });
+                    }
+                    (selected, res, eff_flash, eff_zoom, eff_timer)
+                };
+
+                let _in_use = self.acquire_capture(&selected.id, actor, false, panels)?;
+                if eff_timer > 0 {
+                    tokio::time::sleep(Duration::from_secs(u64::from(eff_timer))).await;
+                }
+
+                let _capture_guard = self.capture_lock.lock().await;
+                std::fs::create_dir_all(&self.save_dir).map_err(|error| {
+                    DaemonError::MachineRequest {
+                        code: "camera_storage_unavailable".into(),
+                        message: format!("Could not prepare camera folder: {error}"),
+                    }
+                })?;
+                let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed);
+                let created_at_ms = unix_epoch_ms();
+                let ext = if self.backend.service_name().contains("virtual") {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let filename = format!("IMG_{created_at_ms}_{seq:04}.{ext}");
+                let output_path = self.save_dir.join(&filename);
+                let backend = self.backend.clone();
+                let cam_clone = selected.clone();
+                let path_clone = output_path.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    backend.capture_photo(&cam_clone, res, eff_zoom, eff_flash, &path_clone)
+                })
+                .await
+                .map_err(|_| DaemonError::MachineRequest {
+                    code: "camera_capture_failed".into(),
+                    message: "Photo capture stopped unexpectedly.".into(),
+                })??;
+                write_sidecar(
+                    &output_path,
+                    &MediaSidecar {
+                        width: output.width,
+                        height: output.height,
+                        duration_ms: None,
+                        camera_id: Some(selected.id.clone()),
+                        facing: Some(selected.facing),
+                    },
+                );
+                let item = CameraMediaItem {
+                    path: output_path.display().to_string(),
+                    name: filename,
+                    kind: CameraMediaKind::Photo,
+                    mime_type: output.mime_type,
+                    size_bytes: output.bytes.len() as u64,
+                    created_at_ms,
+                    width: output.width,
+                    height: output.height,
+                    duration_ms: None,
+                    camera_id: Some(selected.id),
+                    facing: Some(selected.facing),
+                };
+                drop(_in_use);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::Captured { item, state })
+            }
+            CameraCommand::CaptureVideo {
+                duration_seconds,
+                camera_id,
+                lens,
+                resolution,
+                flash,
+                zoom_tenths,
+            } => {
+                let dur = duration_seconds.unwrap_or(DEFAULT_VIDEO_SECONDS);
+                if !(MIN_VIDEO_SECONDS..=MAX_VIDEO_SECONDS).contains(&dur) {
+                    return Err(DaemonError::MachineRequest {
+                        code: "camera_invalid_setting".into(),
+                        message: format!(
+                            "Video duration must be between {MIN_VIDEO_SECONDS} and {MAX_VIDEO_SECONDS} seconds."
+                        ),
+                    });
+                }
+                let cameras = self.discover_cameras().await?;
+                let (selected, res, eff_flash, eff_zoom) = {
+                    let guard = self.lock_inner()?;
+                    let selected = resolve_camera(
+                        &cameras,
+                        camera_id.as_deref(),
+                        lens,
+                        guard.config.settings.camera_id.as_deref(),
+                    )?
+                    .clone();
+                    let res = match resolution {
+                        Some(r) => {
+                            validate_resolution(&selected, r)?;
+                            r
+                        }
+                        None => guard
+                            .config
+                            .settings
+                            .resolution
+                            .filter(|r| selected.resolutions.contains(r))
+                            .or_else(|| default_resolution(&selected))
+                            .unwrap_or(CameraResolution {
+                                width: 1280,
+                                height: 720,
+                            }),
+                    };
+                    let eff_flash = flash.unwrap_or(guard.config.settings.flash);
+                    if eff_flash != CameraFlashMode::Off && !selected.has_flash {
+                        return Err(DaemonError::MachineRequest {
+                            code: "camera_flash_unavailable".into(),
+                            message: format!("{} does not have a flash LED.", selected.name),
+                        });
+                    }
+                    let eff_zoom = zoom_tenths
+                        .unwrap_or(guard.config.settings.zoom_tenths)
+                        .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
+                    (selected, res, eff_flash, eff_zoom)
+                };
+
+                let _in_use = self.acquire_capture(&selected.id, actor, true, panels)?;
+                let _capture_guard = self.capture_lock.lock().await;
+                std::fs::create_dir_all(&self.save_dir).map_err(|error| {
+                    DaemonError::MachineRequest {
+                        code: "camera_storage_unavailable".into(),
+                        message: format!("Could not prepare camera folder: {error}"),
+                    }
+                })?;
+                let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed);
+                let created_at_ms = unix_epoch_ms();
+                let filename = format!("VID_{created_at_ms}_{seq:04}.mp4");
+                let output_path = self.save_dir.join(&filename);
+                let backend = self.backend.clone();
+                let cam_clone = selected.clone();
+                let path_clone = output_path.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    backend.capture_video(&cam_clone, res, eff_zoom, eff_flash, dur, &path_clone)
+                })
+                .await
+                .map_err(|_| DaemonError::MachineRequest {
+                    code: "camera_capture_failed".into(),
+                    message: "Video capture stopped unexpectedly.".into(),
+                })??;
+                write_sidecar(
+                    &output_path,
+                    &MediaSidecar {
+                        width: output.width,
+                        height: output.height,
+                        duration_ms: output.duration_ms,
+                        camera_id: Some(selected.id.clone()),
+                        facing: Some(selected.facing),
+                    },
+                );
+                let item = CameraMediaItem {
+                    path: output_path.display().to_string(),
+                    name: filename,
+                    kind: CameraMediaKind::Video,
+                    mime_type: output.mime_type,
+                    size_bytes: output.bytes.len() as u64,
+                    created_at_ms,
+                    width: output.width,
+                    height: output.height,
+                    duration_ms: output.duration_ms,
+                    camera_id: Some(selected.id),
+                    facing: Some(selected.facing),
+                };
+                drop(_in_use);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::Captured { item, state })
+            }
+            CameraCommand::Gallery { limit } => {
+                let lim = limit
+                    .map(|l| (l as usize).clamp(1, MAX_GALLERY_LIMIT))
+                    .unwrap_or(DEFAULT_GALLERY_LIMIT);
+                let items = self.scan_gallery(lim);
+                Ok(CameraResult::Gallery {
+                    items,
+                    save_dir: self.save_dir.display().to_string(),
+                    revision: self.current_revision(),
+                })
+            }
+            CameraCommand::ReadMedia { path } => {
+                let canonical = self.resolve_media_path(&path)?;
+                let meta =
+                    std::fs::metadata(&canonical).map_err(|_| DaemonError::MachineRequest {
+                        code: "camera_media_not_found".into(),
+                        message: "That photo or video could not be found.".into(),
+                    })?;
+                if meta.len() > MAX_MEDIA_READ_BYTES {
+                    return Err(DaemonError::MachineRequest {
+                        code: "camera_media_too_large".into(),
+                        message: "That media file is too large to inline; open it from Files."
+                            .into(),
+                    });
+                }
+                let bytes =
+                    std::fs::read(&canonical).map_err(|error| DaemonError::MachineRequest {
+                        code: "camera_media_unreadable".into(),
+                        message: format!("Could not read media file: {error}"),
+                    })?;
+                let item = media_item_from_path(&canonical, &meta).ok_or_else(|| {
+                    DaemonError::MachineRequest {
+                        code: "camera_media_not_found".into(),
+                        message: "Unsupported camera media file.".into(),
+                    }
+                })?;
+                Ok(CameraResult::Media {
+                    item,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                })
+            }
+            CameraCommand::DeleteMedia { path } => {
+                let canonical = self.resolve_media_path(&path)?;
+                std::fs::remove_file(&canonical).map_err(|error| DaemonError::MachineRequest {
+                    code: "camera_media_delete_failed".into(),
+                    message: format!("Could not delete media file: {error}"),
+                })?;
+                let _ = std::fs::remove_file(sidecar_path(&canonical));
+                self.bump_revision(panels);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::Deleted {
+                    path: canonical.display().to_string(),
+                    state,
+                })
+            }
+            CameraCommand::SetPolicy { allow_agents } => {
+                {
+                    let mut guard = self.lock_inner()?;
+                    guard.config.policy.allow_agents = allow_agents;
+                    save_persisted_config(&self.settings_path, &guard.config)?;
+                }
+                self.bump_revision(panels);
+                let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
+                Ok(CameraResult::State { state })
+            }
+        }
+    }
+
+    async fn build_state(&self, gallery_limit: usize) -> Result<CameraState, DaemonError> {
+        let cameras = self.discover_cameras().await?;
+        let (settings, active, policy) = {
+            let mut guard = self.lock_inner()?;
+            if guard
+                .config
+                .settings
+                .camera_id
+                .as_deref()
+                .is_none_or(|id| !cameras.iter().any(|c| c.id == id))
+            {
+                if let Some(first) = cameras.first() {
+                    guard.config.settings.camera_id = Some(first.id.clone());
+                    if guard.config.settings.resolution.is_none() {
+                        guard.config.settings.resolution = default_resolution(first);
+                    }
+                }
+            } else if guard.config.settings.resolution.is_none() {
+                if let Some(cam) = guard
+                    .config
+                    .settings
+                    .camera_id
+                    .as_deref()
+                    .and_then(|id| cameras.iter().find(|c| c.id == id))
+                {
+                    guard.config.settings.resolution = default_resolution(cam);
+                }
+            }
+            (
+                guard.config.settings.clone(),
+                guard.active.clone(),
+                guard.config.policy,
+            )
+        };
+        let gallery = self.scan_gallery(gallery_limit);
+        Ok(CameraState {
+            revision: self.current_revision(),
+            cameras,
+            settings,
+            active,
+            policy,
+            save_dir: self.save_dir.display().to_string(),
+            gallery,
+        })
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, InnerState>, DaemonError> {
+        self.inner.lock().map_err(|_| DaemonError::MachineRequest {
+            code: "camera_unavailable".into(),
+            message: "Camera state lock was interrupted.".into(),
+        })
+    }
+
+    fn acquire_capture<'a>(
+        &'a self,
+        camera_id: &str,
+        actor: &str,
+        recording: bool,
+        panels: &'a Panels,
+    ) -> Result<CaptureInUseGuard<'a>, DaemonError> {
+        {
+            let mut guard = self.lock_inner()?;
+            guard.in_flight_captures = guard.in_flight_captures.saturating_add(1);
+            guard.active.in_use = true;
+            if recording {
+                guard.active.recording = true;
+            }
+            guard.active.active_camera_id = Some(camera_id.to_owned());
+            guard.active.actor = Some(actor.to_owned());
+            if guard.active.since_ms.is_none() {
+                guard.active.since_ms = Some(unix_epoch_ms());
+            }
+        }
+        self.bump_revision(panels);
+        Ok(CaptureInUseGuard {
+            controller: self,
+            panels,
+            recording,
+        })
+    }
+
+    fn scan_gallery(&self, limit: usize) -> Vec<CameraMediaItem> {
+        let Ok(entries) = std::fs::read_dir(&self.save_dir) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if let Some(item) = media_item_from_path(&path, &meta) {
+                items.push(item);
+            }
+        }
+        items.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.name.cmp(&a.name))
+        });
+        items.truncate(limit);
+        items
+    }
+
+    fn resolve_media_path(&self, raw: &str) -> Result<PathBuf, DaemonError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::MachineRequest {
+                code: "camera_media_invalid_path".into(),
+                message: "Specify a camera media file path.".into(),
+            });
+        }
+        let save_root =
+            std::fs::canonicalize(&self.save_dir).map_err(|_| DaemonError::MachineRequest {
+                code: "camera_media_not_found".into(),
+                message: "No camera media folder exists yet.".into(),
+            })?;
+        let candidate = Path::new(trimmed);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            save_root.join(candidate)
+        };
+        let canonical =
+            std::fs::canonicalize(&resolved).map_err(|_| DaemonError::MachineRequest {
+                code: "camera_media_not_found".into(),
+                message: "That photo or video could not be found.".into(),
+            })?;
+        if canonical.parent() != Some(save_root.as_path()) {
+            return Err(DaemonError::MachineRequest {
+                code: "camera_media_invalid_path".into(),
+                message: "Camera media path must stay inside the Camera folder.".into(),
+            });
+        }
+        Ok(canonical)
+    }
+}
+
+struct CaptureInUseGuard<'a> {
+    controller: &'a CameraController,
+    panels: &'a Panels,
+    recording: bool,
+}
+
+impl Drop for CaptureInUseGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.controller.inner.lock() {
+            guard.in_flight_captures = guard.in_flight_captures.saturating_sub(1);
+            if self.recording {
+                guard.active.recording = false;
+            }
+            if guard.in_flight_captures == 0 && !guard.active.viewfinder_open {
+                guard.active.in_use = false;
+                guard.active.active_camera_id = None;
+                guard.active.actor = None;
+                guard.active.since_ms = None;
+            }
+        }
+        self.controller.bump_revision(self.panels);
+    }
+}
+
+fn resolve_save_dir(settings_dir: &Path) -> PathBuf {
+    if let Ok(explicit) = std::env::var("CHARIOX_CAMERA_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home).join("Pictures").join("Camera");
+    }
+    settings_dir.join("camera-media")
+}
+
+fn load_persisted_config(path: &Path) -> PersistedCameraConfig {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_persisted_config(path: &Path, config: &PersistedCameraConfig) -> Result<(), DaemonError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| DaemonError::MachineRequest {
+            code: "device_settings_unavailable".into(),
+            message: format!("Could not create camera settings folder: {error}"),
+        })?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec(config).map_err(|error| DaemonError::MachineRequest {
+        code: "device_settings_unavailable".into(),
+        message: format!("Could not serialize camera settings: {error}"),
+    })?;
+    std::fs::write(&tmp, data).map_err(|error| DaemonError::MachineRequest {
+        code: "device_settings_unavailable".into(),
+        message: format!("Could not save camera settings: {error}"),
+    })?;
+    std::fs::rename(tmp, path).map_err(|error| DaemonError::MachineRequest {
+        code: "device_settings_unavailable".into(),
+        message: format!("Could not finalize camera settings: {error}"),
+    })
+}
+
+fn resolve_camera<'a>(
+    cameras: &'a [CameraDevice],
+    explicit_id: Option<&str>,
+    lens: Option<CameraFacing>,
+    current_id: Option<&str>,
+) -> Result<&'a CameraDevice, DaemonError> {
+    if cameras.is_empty() {
+        return Err(DaemonError::MachineRequest {
+            code: "camera_unavailable".into(),
+            message: "No camera is available on this machine.".into(),
+        });
+    }
+    if let Some(id) = explicit_id {
+        return cameras
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| DaemonError::MachineRequest {
+                code: "camera_not_found".into(),
+                message: format!("Camera '{id}' was not found on this machine."),
+            });
+    }
+    if let Some(facing) = lens {
+        return cameras.iter().find(|c| c.facing == facing).ok_or_else(|| {
+            DaemonError::MachineRequest {
+                code: "camera_not_found".into(),
+                message: format!("No {facing:?} camera was found on this machine."),
+            }
+        });
+    }
+    if let Some(id) = current_id {
+        if let Some(found) = cameras.iter().find(|c| c.id == id) {
+            return Ok(found);
+        }
+    }
+    Ok(&cameras[0])
+}
+
+fn default_resolution(camera: &CameraDevice) -> Option<CameraResolution> {
+    camera
+        .resolutions
+        .iter()
+        .copied()
+        .find(|r| r.width == 1280 && r.height == 720)
+        .or_else(|| camera.resolutions.first().copied())
+}
+
+fn validate_resolution(
+    camera: &CameraDevice,
+    resolution: CameraResolution,
+) -> Result<(), DaemonError> {
+    if resolution.width == 0 || resolution.height == 0 {
+        return Err(DaemonError::MachineRequest {
+            code: "camera_invalid_setting".into(),
+            message: "Resolution width and height must be positive.".into(),
+        });
+    }
+    if !camera.resolutions.is_empty() && !camera.resolutions.contains(&resolution) {
+        return Err(DaemonError::MachineRequest {
+            code: "camera_invalid_setting".into(),
+            message: format!(
+                "{} does not support {}x{}.",
+                camera.name, resolution.width, resolution.height
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn sidecar_path(media_path: &Path) -> PathBuf {
+    let mut name = media_path.as_os_str().to_os_string();
+    name.push(".meta.json");
+    PathBuf::from(name)
+}
+
+fn write_sidecar(media_path: &Path, sidecar: &MediaSidecar) {
+    if let Ok(bytes) = serde_json::to_vec(sidecar) {
+        let _ = std::fs::write(sidecar_path(media_path), bytes);
+    }
+}
+
+fn read_sidecar(media_path: &Path) -> Option<MediaSidecar> {
+    std::fs::read(sidecar_path(media_path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn media_item_from_path(path: &Path, meta: &std::fs::Metadata) -> Option<CameraMediaItem> {
+    let name = path.file_name()?.to_str()?.to_owned();
+    if name.ends_with(".meta.json") || name.starts_with('.') {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let (kind, mime_type) = match ext.as_str() {
+        "jpg" | "jpeg" => (CameraMediaKind::Photo, "image/jpeg"),
+        "png" => (CameraMediaKind::Photo, "image/png"),
+        "mp4" => (CameraMediaKind::Video, "video/mp4"),
+        "webm" => (CameraMediaKind::Video, "video/webm"),
+        _ => return None,
+    };
+    let created_at_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sidecar = read_sidecar(path);
+    Some(CameraMediaItem {
+        path: path.display().to_string(),
+        name,
+        kind,
+        mime_type: mime_type.into(),
+        size_bytes: meta.len(),
+        created_at_ms,
+        width: sidecar.as_ref().map(|s| s.width).unwrap_or(0),
+        height: sidecar.as_ref().map(|s| s.height).unwrap_or(0),
+        duration_ms: sidecar.as_ref().and_then(|s| s.duration_ms),
+        camera_id: sidecar.as_ref().and_then(|s| s.camera_id.clone()),
+        facing: sidecar.as_ref().and_then(|s| s.facing),
+    })
+}

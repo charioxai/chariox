@@ -6,9 +6,26 @@
   "sha256": "d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f",
   "libavcodec_major": 61,
   "libavutil_major": 59,
+  "libva": {
+    "version": "2.24.1",
+    "license": "MIT",
+    "url": "https://github.com/intel/libva/releases/download/2.24.1/libva-2.24.1.tar.bz2",
+    "sha256": "eec6050b52876f229bd35e9df17cd31a06785e18e6f7990c445b584628483d67",
+    "major": 2
+  },
+  "libdrm": {
+    "version": "2.4.134",
+    "license": "MIT",
+    "url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz",
+    "sha256": "ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95",
+    "major": 2
+  },
   "libraries": [
     "libavcodec.so.61",
-    "libavutil.so.59"
+    "libavutil.so.59",
+    "libva.so.2",
+    "libva-drm.so.2",
+    "libdrm.so.2"
   ],
-  "notes": "Minimal LGPL-clean H.264 decoder only (no --enable-gpl, no --enable-nonfree, no libx264, no host libva/libdrm DT_NEEDED). Linked with DT_RPATH=$ORIGIN so libavcodec always resolves its bundled sibling libavutil."
+  "notes": "Minimal LGPL-clean H.264 decoder + VAAPI hardware H.264 encoder (no --enable-gpl, no --enable-nonfree, no libx264), bundled with MIT-licensed libva, libva-drm, and libdrm. Every library is linked with DT_RPATH=$ORIGIN so sibling libraries resolve strictly from the release display-codecs directory."
 }

@@ -157,7 +157,7 @@ impl KernelRuntimeState {
             link: Some(format!("{TARGET}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&action)
                 .map_err(|_| refused("The account sign-in action could not be saved; refresh the account and try again"))?))),
             priority: PersonInboxPriority::High,
-            created_at_ms: now, read: false, folded: 0,
+            created_at_ms: now, read: false, seen_at_ms: None, folded: 0,
         })?;
         self.record_person_inbox_change();
         Ok(())
@@ -190,6 +190,7 @@ mod tests {
             priority: PersonInboxPriority::High,
             created_at_ms: 1,
             read: false,
+            seen_at_ms: None,
             folded: 0,
         };
         assert_eq!(action(&notice), None, "agent links always belong to a Room");

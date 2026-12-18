@@ -546,17 +546,17 @@ impl ClientAppViews {
         let VerifiedAppPackage::Wasm(package) = &verified else {
             return Err(Error::InvalidRequest);
         };
-        let entry = package
+        let ui = package
             .manifest()
             .ui
+            .as_ref()
+            .ok_or(Error::InvalidRequest)?;
+        let entry = ui
             .entry
             .strip_prefix("ui/")
             .ok_or(Error::InvalidRequest)?
             .to_owned();
-        let size = package
-            .file(&package.manifest().ui.entry)
-            .ok_or(Error::Conflict)?
-            .len();
+        let size = package.file(&ui.entry).ok_or(Error::Conflict)?.len();
         if size == 0 || size > MAX_ENTRY_BYTES {
             return Err(Error::LimitExceeded);
         }

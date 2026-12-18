@@ -6,12 +6,12 @@ use crate::local::{
     EndSessionRequest, FocusAgentRequest, ListProjectsRequest, LocalDaemonRequest,
     LocalDaemonResponse, ReadRoomEnvironmentClipboardRequest, ReleaseRoomEnvironmentInputRequest,
     RenameProjectRequest, RequestRoomEnvironmentInputTakeoverRequest, RespondToInteractionRequest,
-    RestoreProjectRequest, RetryRoomEnvironmentRequest, RetryRoomSetupRequest,
-    SetRoomBrowserBarRequest, StartRoomEnvironmentRequest, StopRoomEnvironmentRequest,
-    SubmitRoomEnvironmentActionRequest, SubmitRoomEnvironmentBrowserActionRequest,
-    SuggestSessionAliasRequest, UpdateProjectWorkspacesRequest,
-    UpdateRoomEnvironmentPointerRequest, UpdateRoomEnvironmentViewportRequest,
-    UpdateSessionConfigRequest,
+    RestoreProjectRequest, RestoreSessionRequest, RetryRoomEnvironmentRequest,
+    RetryRoomSetupRequest, SetRoomBrowserBarRequest, StartRoomEnvironmentRequest,
+    StopRoomEnvironmentRequest, SubmitRoomEnvironmentActionRequest,
+    SubmitRoomEnvironmentBrowserActionRequest, SuggestSessionAliasRequest,
+    UpdateProjectWorkspacesRequest, UpdateRoomEnvironmentPointerRequest,
+    UpdateRoomEnvironmentViewportRequest, UpdateSessionConfigRequest,
 };
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::CreateSessionRequest;
@@ -820,6 +820,22 @@ impl SessionRuntimeStore {
         (result, None)
     }
 
+    pub(super) async fn restore_session(
+        &self,
+        request: RestoreSessionRequest,
+        caller_user_id: String,
+    ) -> (
+        Result<LocalDaemonResponse, DaemonError>,
+        Option<SessionProjectionAction>,
+    ) {
+        let result = self
+            .state
+            .restore_session(&request.session_id, &caller_user_id)
+            .await
+            .map(|session| LocalDaemonResponse::SessionRestored { session });
+        (result, None)
+    }
+
     pub(super) async fn attach_to_session(
         &self,
         request: AttachToSessionRequest,
@@ -1099,7 +1115,7 @@ impl SessionRuntimeStore {
             passkey_remember_minutes,
         } = request;
         let custom_reply = custom_reply.map(zeroize::Zeroizing::new);
-        if let Err(error) = self
+        let outcome = match self
             .state
             .answer_terminal_runtime_interaction(
                 &session_id,
@@ -1113,23 +1129,19 @@ impl SessionRuntimeStore {
             )
             .await
         {
-            return (Err(error), None);
-        }
+            Ok(outcome) => outcome,
+            Err(error) => return (Err(error), None),
+        };
         // The Room state reaches every client through the projection and its events; the
-        // reply only says what happened to this answer.
-        let projection_action = self
-            .state
-            .session_snapshot(&session_id)
-            .await
-            .ok()
-            .map(SessionProjectionAction::Update);
+        // reply only says what happened to this answer. `answer_terminal_runtime_interaction`
+        // already refreshed the session projection, so avoid rebuilding a duplicate snapshot.
         (
             Ok(LocalDaemonResponse::InteractionResponded {
                 interaction_id,
                 choice_id,
-                outcome: crate::local::InteractionOutcome::Answered,
+                outcome,
             }),
-            projection_action,
+            None,
         )
     }
 

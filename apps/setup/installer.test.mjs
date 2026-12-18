@@ -463,3 +463,21 @@ test("Setup's completion text names the full CLI path, the PATH step and the fir
   assert.match(text, /`chariox guide`, then `chariox access request --no-wait`/)
   assert.match(cliCompletionText("/home/ada", "md"), /^Chariox CLI: \/home\/ada\/\.local\/bin\/chariox-md$/m)
 })
+
+test("Row 1164: Setup writes [store] url when --store-url is passed, preserves owner config, and writes nothing by default", async t => {
+  const h1 = await harness(t)
+  await installLocal({ ...h1.options, installOnly: true, storeUrl: "https://store.example.test/" })
+  const cfgPath1 = join(h1.home, ".chariox/dev/machines/local/config.toml")
+  assert.equal(await readFile(cfgPath1, "utf8"), '[store]\nurl = "https://store.example.test"\n')
+
+  // Preserves existing sections and never overwrites an owner-configured [store] url.
+  await writeFile(cfgPath1, 'version = 1\n\n[store]\nurl = "https://custom.example.test"\n')
+  await installLocal({ ...h1.options, action: "repair", installOnly: true, storeUrl: "https://store.example.test" })
+  assert.equal(await readFile(cfgPath1, "utf8"), 'version = 1\n\n[store]\nurl = "https://custom.example.test"\n')
+
+  // Without --store-url, OSS Setup writes no Store URL.
+  const h2 = await harness(t)
+  await installLocal({ ...h2.options, installOnly: true })
+  const cfgPath2 = join(h2.home, ".chariox/dev/machines/local/config.toml")
+  await assert.rejects(readFile(cfgPath2, "utf8"), { code: "ENOENT" })
+})

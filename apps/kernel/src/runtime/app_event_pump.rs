@@ -1,15 +1,15 @@
 //! One bounded background pass shared by every clone of AppControl. The existing
 //! transport pump supplies ticks; this component owns no scheduler or thread.
-//! While a wake or backlog is pending, the pump tells the transport pump when
-//! its next pass is due, so passes follow the one-second floor instead of the
-//! idle tick.
+//! A wake rouses the transport pump at once, and while a wake or backlog is
+//! pending the pump tells it when its next pass is due, so passes follow the
+//! one-second floor instead of the idle tick.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) type AppCursor = (String, String);
 #[derive(Clone)]
-pub(crate) struct AppEventPump(Arc<Mutex<State>>);
+pub(crate) struct AppEventPump(Arc<Mutex<State>>, Arc<tokio::sync::Notify>);
 struct State {
     in_flight: bool,
     gate_due: Option<Instant>,
@@ -35,17 +35,20 @@ pub(crate) struct AppEventPass {
 }
 impl AppEventPump {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(State {
-            in_flight: false,
-            gate_due: None,
-            wake: true,
-            more: false,
-            next: Instant::now(),
-            delivery: None,
-            maintenance: None,
-            dispatch: None,
-            refusal_logged: HashMap::new(),
-        })))
+        Self(
+            Arc::new(Mutex::new(State {
+                in_flight: false,
+                gate_due: None,
+                wake: true,
+                more: false,
+                next: Instant::now(),
+                delivery: None,
+                maintenance: None,
+                dispatch: None,
+                refusal_logged: HashMap::new(),
+            })),
+            Arc::new(tokio::sync::Notify::new()),
+        )
     }
     pub(crate) fn set_gate_due(&self, due: Option<Instant>) {
         self.0
@@ -58,6 +61,14 @@ impl AppEventPump {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .wake = true;
+        // The transport pump may be asleep for its whole idle tick: a card change
+        // otherwise waits up to five seconds to leave this kernel. A wake while it
+        // is awake stays stored for its next wait.
+        self.1.notify_one();
+    }
+    /// Resolves on the next wake, or at once for a wake no one waited for yet.
+    pub(crate) async fn woken(&self) {
+        self.1.notified().await;
     }
     /// When the next pass should run: only while a wake or backlog waits, and
     /// never before the one-second floor. A pass runs on its own task, so while

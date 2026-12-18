@@ -174,9 +174,7 @@
             "call_agent": {
               "provider": "claude",
               "model": "claude-sonnet-5-5",
-              "account_id": "work",
-              "voice_engine": "auto",
-              "require_matching_agent_provider": true
+              "account_id": "work"
             }
           }
         }
@@ -220,9 +218,7 @@
             "call_agent": {
               "provider": "codex",
               "model": "gpt-5.5",
-              "account_id": null,
-              "voice_engine": "auto",
-              "require_matching_agent_provider": true
+              "account_id": null
             }
           }
         }
@@ -440,7 +436,20 @@
               ],
               "disclosure_played": true,
               "tools_used": [],
-              "audio_kept": false
+              "audio_kept": false,
+              "voice_fallback": "The OpenAI live voice stopped (voice_duplex_closed). The call went on with the voices on this phone.",
+              "voice_timing": {
+                "replies": 3,
+                "greetings": 1,
+                "interrupted": 1,
+                "unanswered": 0,
+                "stages": [
+                  { "from": "speech_end", "to": "endpoint", "count": 3, "p50_ms": 420, "p95_ms": 610 },
+                  { "from": "endpoint", "to": "synth_first_audio", "count": 3, "p50_ms": 380, "p95_ms": 520 },
+                  { "from": "synth_first_audio", "to": "first_audio_out", "count": 3, "p50_ms": 40, "p95_ms": 60 },
+                  { "from": "speech_end", "to": "first_audio_out", "count": 3, "p50_ms": 840, "p95_ms": 1190 }
+                ]
+              }
             }
           },
           "lines": [
@@ -484,9 +493,7 @@
               "call_agent": {
                 "provider": "claude",
                 "model": "claude-sonnet-5-5",
-                "account_id": "work",
-                "voice_engine": "auto",
-                "require_matching_agent_provider": true
+                "account_id": "work"
               }
             },
             "call_agent": {
@@ -600,9 +607,7 @@
               "call_agent": {
                 "provider": "claude",
                 "model": "claude-sonnet-5-5",
-                "account_id": null,
-                "voice_engine": "auto",
-                "require_matching_agent_provider": true
+                "account_id": null
               }
             },
             "call_agent": {
@@ -642,9 +647,7 @@
               "call_agent": {
                 "provider": "claude",
                 "model": "claude-sonnet-5-5",
-                "account_id": null,
-                "voice_engine": "auto",
-                "require_matching_agent_provider": true
+                "account_id": null
               }
             },
             "call_agent": {

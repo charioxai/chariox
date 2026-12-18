@@ -121,25 +121,6 @@ pub(crate) fn owns_object(
         })
 }
 
-/// The actor made the object, or an agent below it did, in any Room: `agent spawn --room` keeps
-/// the parent edge across Rooms, so an ancestor in another Room still sits above its descendant.
-/// `owns_object` stays same-Room for the workflow objects that share it.
-pub(crate) fn owns_object_across_rooms(
-    actor: &AgentInstance,
-    creator: Option<&str>,
-    agents: &[AgentInstance],
-) -> bool {
-    creator == Some(actor.id())
-        || creator.is_some_and(|id| {
-            agents.iter().any(|child| {
-                child.id() == id
-                    && crate::agent::authority_limit::ancestors(child, agents)
-                        .iter()
-                        .any(|parent| parent.id() == actor.id())
-            })
-        })
-}
-
 /// PR1 admits only room commands. Later capability/sudo PRs expand the typed policy.
 pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
     match tokens.first().map(String::as_str) {
@@ -149,6 +130,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
                 Some(
                     "list"
                         | "ls"
+                        | "status"
                         | "spawn"
                         | "move"
                         | "alias"
@@ -184,6 +166,21 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
             Ok(())
         }
         Some("prompt") => Ok(()),
+        // The person's own buttons, as service commands.
+        Some(first)
+            if crate::runtime::state::service_parity_tools::service_family(first).is_some() =>
+        {
+            Ok(())
+        }
+        // Row 1064: multi-use Vault secret bindings via on-demand room command.
+        Some(first)
+            if first.eq_ignore_ascii_case("vault")
+                && tokens
+                    .get(1)
+                    .is_some_and(|word| word.eq_ignore_ascii_case("uses")) =>
+        {
+            Ok(())
+        }
         // The room's own Project Environment: names and states, and what the user's other machines can hand over.
         Some("environment")
             if matches!(
@@ -234,7 +231,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
-        // What `--room` and `--slice` accept for the caller, and the Rooms it makes and deletes itself; the slice lifecycle stays out.
+        // What `--room` and `--slice` accept for the caller, and the owner's Rooms it creates or deletes; the slice lifecycle stays out.
         Some("room")
             if matches!(
                 tokens.get(1).map(String::as_str),
@@ -243,6 +240,7 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
+        Some("camera") => Ok(()),
         Some("slice") if tokens.len() == 2 && matches!(tokens[1].as_str(), "list" | "ls") => Ok(()),
         _ => Err(denied("command is outside the regular room surface")),
     }
@@ -279,6 +277,12 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
             } else if matches!(tokens.as_slice(), [a, b, c] if a == "agent" && b == "settings" && c == "set")
             {
                 "the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)"
+            } else if tokens.first().and_then(|first| crate::runtime::state::service_parity_tools::service_family(first)).is_some() {
+                "the owner's machines, as the person's own buttons"
+            } else if tokens.first().map(String::as_str) == Some("camera") {
+                "the owner's machines, governed by Settings > Camera agent access rules"
+            } else if tokens.first().is_some_and(|first| first.eq_ignore_ascii_case("vault")) {
+                "the owner's Vault, for ordinary secrets"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {

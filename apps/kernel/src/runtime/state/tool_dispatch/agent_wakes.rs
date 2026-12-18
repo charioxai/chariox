@@ -63,10 +63,20 @@ pub(in crate::runtime::state) fn new_wake(
 
 impl KernelRuntimeState {
     /// The agent's armed watch of exactly this command, label, match text and directory, if any.
+    #[cfg(test)]
     pub(in crate::runtime::state) fn process_already_watched(
         &self,
         task: &AgentTaskExecution,
         args: &serde_json::Value,
+    ) -> Result<Option<AgentWake>, DaemonError> {
+        self.process_already_watched_with_vault(task, args, None)
+    }
+
+    fn process_already_watched_with_vault(
+        &self,
+        task: &AgentTaskExecution,
+        args: &serde_json::Value,
+        vault_spec: Option<&super::super::vault_command::VaultCommandSpec>,
     ) -> Result<Option<AgentWake>, DaemonError> {
         let Ok(argv) = serde_json::from_value::<Vec<String>>(args["argv"].clone()) else {
             return Ok(None);
@@ -76,6 +86,12 @@ impl KernelRuntimeState {
         };
         let pattern = args["match_text"].as_str().map(metadata);
         let cwd = args["cwd"].as_str();
+        let Ok(confinement) =
+            super::super::agent_process_watch::ProcessConfinement::parse(args.get("confinement"))
+        else {
+            return Ok(None);
+        };
+        let vault = vault_spec.map(|spec| spec.to_wake_detail());
         let store = &self.owned.durable_state_store;
         // Only a watch this task can wait on: its own, or one whose task has ended. An earlier
         // task that still waits keeps its watch (a later wait takes it over at its yield), so
@@ -99,6 +115,10 @@ impl KernelRuntimeState {
                     && w.label == label
                     && w.match_text == pattern
                     && w.detail["cwd"].as_str() == cwd
+                    && super::super::agent_process_watch::ProcessConfinement::from_wake_detail(
+                        &w.detail,
+                    ) == confinement
+                    && w.detail.get("vault") == vault.as_ref()
             }))
     }
 
@@ -185,10 +205,25 @@ impl KernelRuntimeState {
                 self.arm_terminal_wake(task, wake, detail).await?
             }
             "chariox.events.process" => {
+                use super::super::agent_process_watch::ProcessConfinement;
+                let confinement = ProcessConfinement::parse(args.get("confinement"))?;
                 if let Some(pid) = args.get("pid").filter(|pid| !pid.is_null()) {
+                    if args.get("confinement").is_some_and(|v| !v.is_null()) {
+                        return Err(ledger::error(
+                            "confinement applies only when starting argv, not when handing over a pid",
+                        ));
+                    }
                     if args.get("argv").is_some_and(|argv| !argv.is_null()) {
                         return Err(ledger::error(
                             "pass argv to start a command, or pid to hand over one you started, not both",
+                        ));
+                    }
+                    if args.get("origin").is_some_and(|v| !v.is_null())
+                        || args.get("env").is_some_and(|v| !v.is_null())
+                        || args.get("stdin").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(ledger::error(
+                            "Vault credentials (origin, env, stdin) require argv, not pid",
                         ));
                     }
                     let pid = pid
@@ -213,25 +248,49 @@ impl KernelRuntimeState {
                     }
                     return self.adopt_handed_over_process(task, run, pid, label(args)?);
                 }
-                // Row 470: a second watcher of the same command and label is the first one; its
-                // registration is the one to wait on, and a wait takes it over from its task.
-                if let Some(first) = self.process_already_watched(task, args)? {
+                let vault_spec =
+                    match super::super::vault_command::parse_optional_vault_command_spec(args)? {
+                        Some(spec) => Some(self.resolve_vault_command_spec(None, spec).await?),
+                        None => None,
+                    };
+                // Row 470: a second watcher of the same command, label and Vault handles is the
+                // first one; its registration is the one to wait on, and a wait takes it over from
+                // its task.
+                if let Some(first) =
+                    self.process_already_watched_with_vault(task, args, vault_spec.as_ref())?
+                {
                     return Ok(
-                        serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true}),
+                        serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true,"confinement":ProcessConfinement::from_wake_detail(&first.detail).as_str()}),
                     );
                 }
+                let make_detail = |cwd: Option<&str>, confinement: ProcessConfinement| {
+                    let mut detail =
+                        serde_json::json!({"cwd": cwd, "confinement": confinement.as_str()});
+                    if let Some(spec) = &vault_spec {
+                        detail["vault"] = spec.to_wake_detail();
+                    }
+                    detail
+                };
                 let agent = self.owned.agent_store.get_agent(&task.agent_id)?;
                 if agent.remote_execution().is_some() {
+                    if confinement == ProcessConfinement::Unconfined {
+                        return Err(ledger::error(
+                            "unconfined watched processes are not supported on leased workers; run on the owner's local host kernel or use default confined mode",
+                        ));
+                    }
                     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())
                         .ok()
                         .filter(|a: &Vec<String>| {
-                            !a.is_empty()
-                                && a.len() <= 64
-                                && !a[0].is_empty()
-                                && a.iter()
-                                    .all(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+                            crate::room_exec::validate_command_argv(a)
+                                && a.iter().all(|s| !s.chars().any(char::is_control))
                         })
-                        .ok_or_else(|| ledger::error("argv of 1-64 arguments required"))?;
+                        .ok_or_else(|| {
+                            ledger::error(format!(
+                                "argv of 1-{} arguments (at most {} bytes total) required",
+                                crate::room_exec::MAX_COMMAND_ARGS,
+                                crate::room_exec::MAX_COMMAND_TOTAL_BYTES,
+                            ))
+                        })?;
                     let pattern = args["match_text"].as_str().map(metadata);
                     if pattern
                         .as_ref()
@@ -239,10 +298,15 @@ impl KernelRuntimeState {
                     {
                         return Err(ledger::error("match_text of 1-200 bytes required"));
                     }
+                    if let Some(spec) = &vault_spec {
+                        for (id, target) in spec.uses() {
+                            self.preflight_workspace_vault_use(&task.agent_id, id, &target)?;
+                        }
+                    }
                     let mut wake = new_wake(task, "process", label(args)?, now);
                     wake.command = argv;
                     wake.match_text = pattern;
-                    wake.detail = serde_json::json!({"cwd": args["cwd"].as_str()});
+                    wake.detail = make_detail(args["cwd"].as_str(), ProcessConfinement::Confined);
                     let wake = self
                         .start_home_leased_process(
                             wake,
@@ -253,7 +317,7 @@ impl KernelRuntimeState {
                         )
                         .await?;
                     return Ok(
-                        serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"execution":"leased_worker"}),
+                        serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"execution":"leased_worker","confinement":ProcessConfinement::Confined.as_str()}),
                     );
                 }
                 if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -275,6 +339,14 @@ impl KernelRuntimeState {
                     ));
                 };
                 let run = self.watched_process_run(run.id())?;
+                if confinement == ProcessConfinement::Unconfined {
+                    self.authorize_unconfined_watched_process(
+                        &task.room_id,
+                        &task.agent_id,
+                        &task.owner_user_id,
+                        &run,
+                    )?;
+                }
                 let cwd = super::super::agent_process_watch::watched_process_cwd(
                     &run,
                     args["cwd"].as_str(),
@@ -294,16 +366,49 @@ impl KernelRuntimeState {
                 let mut wake = new_wake(task, "process", label(args)?, now);
                 wake.command = argv.clone();
                 wake.match_text = match_text;
-                wake.detail = serde_json::json!({"cwd": args["cwd"].as_str()});
+                wake.detail = make_detail(args["cwd"].as_str(), confinement);
                 self.approve_agent_process(&run, &wake, &cwd, &task.prompt_id)
                     .await?;
                 let run = self.watched_process_run(run.id())?;
+                if confinement == ProcessConfinement::Unconfined {
+                    self.authorize_unconfined_watched_process(
+                        &task.room_id,
+                        &task.agent_id,
+                        &task.owner_user_id,
+                        &run,
+                    )?;
+                }
                 self.authorize_current_external_command()?;
+                let (run, vault) = match &vault_spec {
+                    Some(spec) => {
+                        let context = self.vault_agent_context_for_run(&run)?;
+                        let injection = self
+                            .read_vault_command_injection(&context, spec, "events_process")
+                            .await?;
+                        let run = self.watched_process_run(run.id())?;
+                        self.authorize_current_external_command()?;
+                        (run, injection)
+                    }
+                    None => (
+                        run,
+                        super::super::vault_command::VaultCommandInjection::default(),
+                    ),
+                };
                 let wake = self
-                    .start_agent_process(wake, argv, cwd, &task.task_id, &task.prompt_id, &run)
+                    .start_agent_process_with_vault(
+                        wake,
+                        &run,
+                        super::super::agent_process_watch::WatchedProcessStart {
+                            argv,
+                            cwd,
+                            task: &task.task_id,
+                            prompt: &task.prompt_id,
+                            vault,
+                        },
+                    )
                     .await?;
                 self.refresh_wake_projection(&task.room_id);
-                serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms})
+                serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"confinement":confinement.as_str()})
             }
             "chariox.events.cancel_wake" => {
                 let id = args["wake_id"]
@@ -337,6 +442,35 @@ impl KernelRuntimeState {
                         })
                         .ok_or_else(|| ledger::error("wake unavailable"))?,
                 };
+                // Row 1216: a card outlives the work that raised it; its asker withdraws it from
+                // any later turn.
+                if wake.task_id != task.task_id
+                    && matches!(
+                        wake.kind.as_str(),
+                        super::super::interaction_wake::KIND | super::super::owner_wait::KIND
+                    )
+                {
+                    let card = wake.detail["interaction_id"]
+                        .as_str()
+                        .unwrap_or(&wake.id)
+                        .to_owned();
+                    let status = self
+                        .withdraw_agent_card(&task.room_id, &task.agent_id, &card)
+                        .await?;
+                    if status == WithdrawCardStatus::NotRaiser {
+                        return Err(ledger::error("wake unavailable"));
+                    }
+                    let state = store
+                        .agent_wake(&wake.id)?
+                        .map(|w| w.state)
+                        .unwrap_or_default();
+                    return Ok(serde_json::json!({
+                        "cancel_requested": id,
+                        "process_signalled": false,
+                        "settled": true,
+                        "final_state": state,
+                    }));
+                }
                 let wake_id = wake.id.clone();
                 let terminated = self
                     .cancel_agent_wake(&wake, &task.task_id, Some(&task.prompt_id))
@@ -410,7 +544,11 @@ impl KernelRuntimeState {
                 }
                 return Ok(WithdrawCardStatus::AlreadyClosed);
             }
-            if let Ok(task) = self.asking_task_for_turn(room, caller_agent_id) {
+            if let Some(task) = self
+                .asking_task_for_turn(room, caller_agent_id)
+                .ok()
+                .filter(|task| task.task_id == wake.task_id)
+            {
                 self.cancel_agent_wake(&wake, &task.task_id, Some(&task.prompt_id))
                     .await?;
             } else {
@@ -683,3 +821,6 @@ mod security_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod sibling_worktree_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod confinement_tests;

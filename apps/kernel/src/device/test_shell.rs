@@ -21,7 +21,18 @@ pub(crate) struct Sent {
     pub(crate) body: String,
     pub(crate) actions: Vec<String>,
     pub(crate) desktop_entry: Option<String>,
+    pub(crate) urgency: Option<u8>,
+    pub(crate) category: Option<String>,
+    pub(crate) fb_profile: Option<String>,
     pub(crate) expire_timeout: i32,
+}
+
+/// One `org.sigxcpu.Feedback.TriggerFeedback` call recorded by the stand-in phone shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FeedbackCall {
+    pub(crate) app_id: String,
+    pub(crate) event: String,
+    pub(crate) timeout: i32,
 }
 
 #[derive(Default)]
@@ -34,6 +45,10 @@ pub(crate) struct World {
     pub(crate) calls: u32,
     pub(crate) sent: Vec<Sent>,
     pub(crate) closed: Vec<u32>,
+    /// Number of `org.gnome.ScreenSaver.SimulateUserActivity` wake calls received.
+    pub(crate) screen_wakes: u32,
+    /// `org.sigxcpu.Feedback.TriggerFeedback` sound/vibration calls received.
+    pub(crate) feedback: Vec<FeedbackCall>,
     last_id: u32,
 }
 
@@ -88,13 +103,41 @@ impl ShellWorld {
         }
     }
 
-    /// Runs the service on `bus` for as long as the returned connection lives.
+    /// Waits until at least `count` `SimulateUserActivity` wake calls have arrived.
+    pub(crate) async fn screen_wakes(&self, count: u32) -> u32 {
+        self.until(|world| (world.screen_wakes >= count).then_some(world.screen_wakes))
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "the shell recorded {} screen wakes",
+                    self.get().screen_wakes
+                )
+            })
+    }
+
+    /// Waits until at least `count` `feedbackd` calls have arrived.
+    pub(crate) async fn feedback(&self, count: usize) -> Vec<FeedbackCall> {
+        self.until(|world| (world.feedback.len() >= count).then(|| world.feedback.clone()))
+            .await
+            .unwrap_or_else(|| panic!("the shell recorded feedback {:?}", self.get().feedback))
+    }
+
+    /// Runs the notification, screensaver wake, and feedbackd stand-ins on `bus` for as long as
+    /// the returned connection lives.
     pub(crate) async fn serve(&self, bus: &PrivateBus) -> zbus::Connection {
         zbus::connection::Builder::address(bus.address.as_str())
             .unwrap()
             .serve_at("/org/freedesktop/Notifications", Service(self.clone()))
             .unwrap()
+            .serve_at("/org/gnome/ScreenSaver", ScreenSaverStandIn(self.clone()))
+            .unwrap()
+            .serve_at("/org/sigxcpu/Feedback", FeedbackStandIn(self.clone()))
+            .unwrap()
             .name("org.freedesktop.Notifications")
+            .unwrap()
+            .name("org.gnome.ScreenSaver")
+            .unwrap()
+            .name("org.sigxcpu.Feedback")
             .unwrap()
             .build()
             .await
@@ -157,6 +200,17 @@ impl Service {
             .get("desktop-entry")
             .and_then(|value| value.downcast_ref::<&str>().ok())
             .map(str::to_owned);
+        let urgency = hints
+            .get("urgency")
+            .and_then(|value| value.downcast_ref::<u8>().ok());
+        let category = hints
+            .get("category")
+            .and_then(|value| value.downcast_ref::<&str>().ok())
+            .map(str::to_owned);
+        let fb_profile = hints
+            .get("x-phosh-fb-profile")
+            .and_then(|value| value.downcast_ref::<&str>().ok())
+            .map(str::to_owned);
         world.sent.push(Sent {
             id,
             app_name,
@@ -166,6 +220,9 @@ impl Service {
             body,
             actions,
             desktop_entry,
+            urgency,
+            category,
+            fb_profile,
             expire_timeout,
         });
         id
@@ -174,5 +231,35 @@ impl Service {
     async fn close_notification(&self, id: u32) {
         self.answer_or_hang().await;
         self.0.get().closed.push(id);
+    }
+}
+
+struct ScreenSaverStandIn(ShellWorld);
+
+#[zbus::interface(name = "org.gnome.ScreenSaver")]
+impl ScreenSaverStandIn {
+    async fn simulate_user_activity(&self) {
+        self.0.get().screen_wakes += 1;
+    }
+}
+
+struct FeedbackStandIn(ShellWorld);
+
+#[zbus::interface(name = "org.sigxcpu.Feedback")]
+impl FeedbackStandIn {
+    async fn trigger_feedback(
+        &self,
+        app_id: String,
+        event: String,
+        _hints: HashMap<String, OwnedValue>,
+        timeout: i32,
+    ) -> u32 {
+        let mut world = self.0.get();
+        world.feedback.push(FeedbackCall {
+            app_id,
+            event,
+            timeout,
+        });
+        world.feedback.len() as u32
     }
 }

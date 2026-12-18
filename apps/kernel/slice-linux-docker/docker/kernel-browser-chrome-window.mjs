@@ -57,10 +57,25 @@ const noInventory = async () => { throw new UserDomainRefusal('stale_reference')
 
 /** The inventory poll is a backstop: the worker announces its changes. */
 const INVENTORY_BACKSTOP_MS = 1000;
+// Row 1341: the window manager places the window, so where Chrome believes it is can differ from where X put it
+// (openbox framed it at 10,10 on the phone while Chrome reported 0,0, and every resize was refused). Chrome's size
+// (with or without its GTK shadow insets) identifies the window; the position only tells apart two of that size.
+function matchTabbedWindow(rows, physical) {
+  const sized = rows.filter(r => r.visible && !r.override_redirect && r.transient_for === 0 && (
+    r.width === physical.width && r.height === physical.height ||
+    Array.isArray(r.frame_insets) && r.frame_insets.length === 4 &&
+      r.width - r.frame_insets[0] - r.frame_insets[1] === physical.width &&
+      r.height - r.frame_insets[2] - r.frame_insets[3] === physical.height));
+  const placed = sized.filter(r =>
+    r.x === physical.x && r.y === physical.y ||
+    Array.isArray(r.frame_insets) && r.frame_insets.length === 4 &&
+      r.x + r.frame_insets[0] === physical.x && r.y + r.frame_insets[2] === physical.y);
+  return placed.length === 1 ? placed : sized;
+}
 export class ChromeWindows {
   constructor(host, {inventory = noInventory} = {}) {
     this.host = host; this.inventory = inventory;
-    this.windowGeneration = 0; this.pageEpoch = 0; this.omniboxSeen = new Map(); this.bound = null; this.listeners = new Set();
+    this.windowGeneration = 0; this.pageEpoch = 0; this.omniboxSeen = new Map(); this.bound = null; this.byWindowId = new Map(); this.listeners = new Set();
     this.auxiliaryIds = new Map(); this.auxiliarySequence = 0;
   }
   onRetire(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -72,11 +87,31 @@ export class ChromeWindows {
     return () => { if (!finished) { finished = true; this.uiInputs--; this.occlusionRevision++; } };
   }
   retire(reason) {
-    if (!this.bound) return;
+    const hadMain = Boolean(this.bound);
+    const extra = [...this.byWindowId.values()];
+    if (!hadMain && !extra.length) return;
     retireNativeStates();
-    const {window_generation} = this.bound.tabbed; this.bound = null;
+    const mainGen = this.bound?.tabbed.window_generation;
+    this.bound = null;
+    this.byWindowId.clear();
     this.host.timing?.(`chrome_window_retired ${reason}`, performance.timeOrigin + performance.now());
-    for (const listener of this.listeners) listener({window_generation, reason});
+    if (hadMain) for (const listener of this.listeners) listener({window_generation: mainGen, reason});
+    for (const entry of extra) {
+      if (entry.tabbed.window_generation !== mainGen) {
+        for (const listener of this.listeners) listener({window_generation: entry.tabbed.window_generation, chrome_window_id: entry.tabbed.chrome_window_id, reason});
+      }
+    }
+    this.host.stateSignal?.notify();
+  }
+  /** Row 871: retire one watched Chrome window without disturbing other watched windows. */
+  retireWindow(windowId, reason) {
+    if (windowId === undefined) return;
+    if (this.bound?.tabbed.chrome_window_id === windowId) return this.retire(reason);
+    const entry = this.byWindowId.get(windowId);
+    if (!entry) return;
+    this.byWindowId.delete(windowId);
+    this.host.timing?.(`chrome_window_retired ${reason}`, performance.timeOrigin + performance.now());
+    for (const listener of this.listeners) listener({window_generation: entry.tabbed.window_generation, chrome_window_id: windowId, reason});
     this.host.stateSignal?.notify();
   }
   /** The page rect moved under an unchanged band: page-bound bindings go stale, the band keeps its generation. */
@@ -106,14 +141,13 @@ export class ChromeWindows {
     const viewport = await host.tabGroups?.viewport();
     const page = [...host.tabs.values()].find(tab => tab.target_id === viewport?.target_id);
     if (!page) { this.retire('last_tab_closed'); throw new UserDomainRefusal('stale_reference'); }
-    const {bounds} = await connection.send('Browser.getWindowForTarget', {targetId: page.target_id});
+    const {windowId, bounds} = await connection.send('Browser.getWindowForTarget', {targetId: page.target_id});
     // Fullscreen/maximized windows hide or resize the band; only the launch geometry binds.
     if (bounds?.windowState !== 'normal') throw new UserDomainRefusal('stale_reference');
     const rows = await this.inventory(display, pid, live);
     this.rows = rows;
     const physical = {x: bounds.left * scale, y: bounds.top * scale, width: bounds.width * scale, height: bounds.height * scale};
-    const tabbed = rows.filter(r => r.visible && !r.override_redirect && r.transient_for === 0 &&
-      r.x === physical.x && r.y === physical.y && r.width === physical.width && r.height === physical.height);
+    const tabbed = matchTabbedWindow(rows, physical);
     // Exactly one match or no binding: never the "closest" window.
     if (tabbed.length !== 1 || !live()) throw new UserDomainRefusal('stale_reference');
     const row = tabbed[0];
@@ -134,7 +168,7 @@ export class ChromeWindows {
     if (!sameBand) { if (previous) this.retire('window_changed'); this.windowGeneration++; }
     else if (previous.isCurrent() && JSON.stringify(previous.page_rect) !== JSON.stringify(pageRect)) this.retirePage();
     const windowGeneration = this.windowGeneration, pageEpoch = this.pageEpoch;
-    const isBandCurrent = () => live() && this.windowGeneration === windowGeneration && this.bound?.tabbed.xid === row.id;
+    const isBandCurrent = () => live() && this.bound?.tabbed.window_generation === windowGeneration && this.bound?.tabbed.xid === row.id;
     const isCurrent = () => isBandCurrent() && this.pageEpoch === pageEpoch;
     // MP-08/MP-10/MP-11: identity and geometry share one fresh native query.
     const isPageCurrent = async target_id => {
@@ -155,13 +189,65 @@ export class ChromeWindows {
     // MP-11: source publication reuses the native owner snapshot only while no extension, resize or
     // detach event has retired it (same window generation, same Tab, same page rect); a miss reads fresh.
     const isPagePublishable=isPageCurrentCached?async target_id=>isPageCurrentCached(target_id)||isPageCurrent(target_id):isPageCurrent;
-    const binding = role => r => Object.freeze({browser_generation: browserGeneration, window_generation: windowGeneration, role, xid: r.id,
+    const binding = role => r => Object.freeze({browser_generation: browserGeneration, window_generation: windowGeneration, chrome_window_id: windowId ?? null, role, xid: r.id,
       parent_xid: role === 'auxiliary' ? row.id : null, bounds: Object.freeze({x: r.x, y: r.y, width: r.width, height: r.height}),
       content_top: role === 'tabbed' ? contentTop : null, page_rect: role === 'tabbed' ? pageRect : null,
       scale, pid, isCurrent: role === 'tabbed' ? isCurrent : isBandCurrent, isBandCurrent, isPageCurrent,isPageCurrentCached,isPagePublishable});
     const tabbedBinding = binding('tabbed')(row);
     this.bound = Object.freeze({tabbed: tabbedBinding, auxiliary: this.auxiliaryOf(tabbedBinding, rows, binding('auxiliary'))});
+    if (windowId !== undefined) this.byWindowId.set(windowId, {tabbed: tabbedBinding, pageEpoch});
     return this.bound;
+  }
+  /** Row 871: resolve the normal Chrome window currently showing `targetId` (main or dedicated watched window). */
+  async resolveForTarget(targetId) {
+    const host = this.host, chromium = host.chromium, display = chromium.display, pid = chromium.browserPid ?? chromium.child?.pid, scale = chromium.scale;
+    const browserGeneration = host.generation;
+    const live = () => host.generation === browserGeneration && ownsDisplay(display) && (chromium.browserPid ?? chromium.child?.pid) === pid;
+    if (!live() || !Number.isSafeInteger(pid) || pid <= 1) throw new UserDomainRefusal('stale_reference');
+    const connection = host.browser.connection;
+    const info = typeof host.tabGroups?.tabWindow === 'function' ? await host.tabGroups.tabWindow(targetId) : await host.tabGroups?.viewport?.(targetId);
+    if (!info) throw new UserDomainRefusal('stale_reference');
+    const {windowId, bounds} = await connection.send('Browser.getWindowForTarget', {targetId});
+    if (windowId === undefined || (this.bound?.tabbed?.chrome_window_id === windowId && this.bound.tabbed.isCurrent())) {
+      if (this.bound?.tabbed?.isCurrent()) return this.bound.tabbed;
+      return (await this.resolve()).tabbed;
+    }
+    if (bounds?.windowState !== 'normal') throw new UserDomainRefusal('stale_reference');
+    const rows = await this.inventory(display, pid, live);
+    const physical = {x: bounds.left * scale, y: bounds.top * scale, width: bounds.width * scale, height: bounds.height * scale};
+    const tabbed = matchTabbedWindow(rows, physical);
+    if (tabbed.length !== 1 || !live()) throw new UserDomainRefusal('stale_reference');
+    const row = tabbed[0];
+    const pageRect = nativePageRect(row, info, scale);
+    const contentTop = Math.floor(pageRect.top / 2) * 2;
+    if (!(contentTop > 0 && contentTop < row.height)) throw new UserDomainRefusal('stale_reference');
+    const prev = this.byWindowId.get(windowId);
+    const prevTab = prev?.tabbed;
+    const sameWindow = prevTab && prevTab.xid === row.id && prevTab.bounds.width === row.width && prevTab.bounds.height === row.height && prevTab.content_top === contentTop && prevTab.browser_generation === browserGeneration && JSON.stringify(prevTab.page_rect) === JSON.stringify(pageRect);
+    if (sameWindow && prevTab.isCurrent()) return prevTab;
+    if (prevTab) this.retireWindow(windowId, 'window_changed');
+    const windowGeneration = ++this.windowGeneration;
+    const isBandCurrent = () => live() && this.byWindowId.get(windowId)?.tabbed.window_generation === windowGeneration && this.byWindowId.get(windowId)?.tabbed.xid === row.id;
+    const isCurrent = isBandCurrent;
+    const isPageCurrent = async expectedTarget => {
+      if (!isCurrent()) return false;
+      const checkTarget = expectedTarget ?? targetId;
+      try {
+        const next = typeof host.tabGroups?.tabWindow === 'function' ? await host.tabGroups.tabWindow(checkTarget) : await host.tabGroups?.viewport?.(checkTarget);
+        if (!next || (next.window_id !== undefined && next.window_id !== windowId) || next.active === false) return false;
+        if (JSON.stringify(nativePageRect(row, next, scale)) === JSON.stringify(pageRect)) return isCurrent();
+      } catch {}
+      if (isCurrent()) this.retireWindow(windowId, 'page_geometry_changed');
+      return false;
+    };
+    const tabbedBinding = Object.freeze({
+      browser_generation: browserGeneration, window_generation: windowGeneration, chrome_window_id: windowId, role: 'tabbed', xid: row.id,
+      parent_xid: null, bounds: Object.freeze({x: row.x, y: row.y, width: row.width, height: row.height}),
+      content_top: contentTop, page_rect: pageRect, scale, pid,
+      isCurrent, isBandCurrent, isPageCurrent, isPagePublishable: isPageCurrent,
+    });
+    this.byWindowId.set(windowId, {tabbed: tabbedBinding, pageEpoch: 0});
+    return tabbedBinding;
   }
   // Menus, the omnibox dropdown, extension popups and bubbles: same PID (the inventory's
   // filter), visible, transient for or anchored inside the tabbed window. Protocol 530: each
@@ -493,15 +579,19 @@ export class InputArbiter {
   static agent(command) { return command._agent_input === true || command.focused_agent === true; }
   /** A native click into the page puts the keys back in the page. */
   pageFocused() { this.chromeFocus = null; }
-  /** The kernel-observed active Tab of the tabbed window, or null (fail closed). */
-  async activeTab() {
+  /** The kernel-observed active Tab of the tabbed window (or specific `windowId`), or null (fail closed). */
+  async activeTab(windowId) {
+    const mainWin = this.windows?.bound?.tabbed?.chrome_window_id;
+    const isMain = windowId == null || (mainWin != null && windowId === mainWin);
     // The native observer's own record stands while no window event retired it: a busy browser process need not answer a key.
-    const target = this.host.tabGroups?.cachedActive?.() ?? await this.host.tabGroups?.active().catch(() => null);
+    const target = isMain
+      ? (this.host.tabGroups?.cachedActive?.() ?? await this.host.tabGroups?.active().catch(() => null))
+      : await this.host.tabGroups?.active(windowId).catch(() => null);
     return target ? [...this.host.tabs.values()].find(tab => tab.target_id === target) ?? null : null;
   }
   async isActiveTab(tab, binding) {
     if (!binding?.isCurrent?.()) return false;
-    const active = await this.activeTab();
+    const active = await this.activeTab(binding.chrome_window_id ?? undefined);
     return !!active && active.target_id === tab?.target_id && binding.isCurrent();
   }
   /** BrowserChrome input acts on the active Tab: the ledger admits it against that Tab. */

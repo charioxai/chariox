@@ -1844,12 +1844,19 @@ impl AttestedReleaseFixture {
         let source_tree = "b".repeat(40);
         let app_package = b"verified App package";
         let app_worker = b"verified App worker";
-        let codec_entries: [(&str, &[u8]); 4] = [
+        let codec_entries: [(&str, &[u8]); 8] = [
             ("libavcodec.so.61", b"verified libavcodec"),
             ("libavutil.so.59", b"verified libavutil"),
+            ("libva.so.2", b"verified libva"),
+            ("libva-drm.so.2", b"verified libva-drm"),
+            ("libdrm.so.2", b"verified libdrm"),
             (
                 "COPYING.LGPLv2.1",
                 b"GNU LESSER GENERAL PUBLIC LICENSE Version 2.1",
+            ),
+            (
+                "COPYING.VAAPI-MIT",
+                b"Permission is hereby granted, free of charge",
             ),
             ("FFMPEG-NOTICE.txt", b"FFmpeg 7.1.6 notice"),
         ];
@@ -3050,7 +3057,11 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
         ("chariox-app-node-worker", "#!/bin/sh\nexit 0\n"),
         ("libavcodec.so.61", "synthetic libavcodec\n"),
         ("libavutil.so.59", "synthetic libavutil\n"),
+        ("libva.so.2", "synthetic libva\n"),
+        ("libva-drm.so.2", "synthetic libva-drm\n"),
+        ("libdrm.so.2", "synthetic libdrm\n"),
         ("COPYING.LGPLv2.1", "LGPL 2.1\n"),
+        ("COPYING.VAAPI-MIT", "MIT\n"),
         ("FFMPEG-NOTICE.txt", "FFmpeg notice\n"),
         ("enrollment-observer.mjs", "export {}\n"),
         (
@@ -3184,8 +3195,16 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
             inputs.join("libavcodec.so.61").to_str().unwrap(),
             "--avutil",
             inputs.join("libavutil.so.59").to_str().unwrap(),
+            "--libva",
+            inputs.join("libva.so.2").to_str().unwrap(),
+            "--libva-drm",
+            inputs.join("libva-drm.so.2").to_str().unwrap(),
+            "--libdrm",
+            inputs.join("libdrm.so.2").to_str().unwrap(),
             "--ffmpeg-license",
             inputs.join("COPYING.LGPLv2.1").to_str().unwrap(),
+            "--vaapi-license",
+            inputs.join("COPYING.VAAPI-MIT").to_str().unwrap(),
             "--ffmpeg-notice",
             inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
             "--builtin-apps-dir",

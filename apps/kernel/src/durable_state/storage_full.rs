@@ -14,7 +14,7 @@
 //! and each write fails on its own. The writer logs the condition once and
 //! probes with backoff until a write commits again, then logs the recovery.
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// The probe waits for this much free space on the database's volume before
 /// it writes, so reused WAL space cannot report a recovery that the next
@@ -32,6 +32,83 @@ thread_local! {
     /// Shared error mapping may also set it on a query thread, where it is
     /// never read.
     static OBSERVED: Cell<bool> = const { Cell::new(false) };
+    static VOLUME_LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn client_message(volume: Option<&str>) -> String {
+    let target = volume.unwrap_or("the machine's storage volume");
+    format!(
+        "Kernel storage is full: free space on {target} (the machine's disk is full), then try again. The kernel resumes saving changes automatically once space is available."
+    )
+}
+
+pub(crate) fn current_volume_label() -> Option<String> {
+    VOLUME_LABEL.with(|label| label.borrow().clone())
+}
+
+pub(crate) fn volume_label(database: Option<&Path>) -> Option<String> {
+    let directory = database?.parent().filter(|p| !p.as_os_str().is_empty())?;
+    #[cfg(target_os = "linux")]
+    if let Some(mount) = linux_mount_point(directory) {
+        return Some(mount);
+    }
+    Some(directory.display().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount_point(directory: &Path) -> Option<String> {
+    let canonical = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut best: Option<PathBuf> = None;
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace();
+        let mount_raw = fields.nth(4)?;
+        let mount = PathBuf::from(unescape_mountinfo_path(mount_raw));
+        if canonical.starts_with(&mount)
+            && best
+                .as_ref()
+                .is_none_or(|current| mount.as_os_str().len() > current.as_os_str().len())
+        {
+            best = Some(mount);
+        }
+    }
+    best.map(|path| path.display().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+pub(crate) fn storage_full_error(
+    operation: &'static str,
+    detail: &str,
+    volume: Option<String>,
+) -> DaemonError {
+    crate::logging::error_with_fields(
+        "durable_state.storage",
+        "durable write refused because kernel storage is full",
+        serde_json::json!({
+            "operation": operation,
+            "volume": volume,
+            "error": detail,
+        }),
+    );
+    DaemonError::StorageFull { volume }
+}
+
+pub(crate) fn daemon_error(operation: &'static str, error: &rusqlite::Error) -> DaemonError {
+    if observe(error) {
+        storage_full_error(operation, &error.to_string(), current_volume_label())
+    } else {
+        DaemonError::LocalTransport {
+            operation,
+            message: error.to_string(),
+        }
+    }
 }
 
 pub(crate) fn is_storage_full(error: &rusqlite::Error) -> bool {
@@ -145,11 +222,14 @@ pub(super) struct StorageProbe {
 
 impl StorageProbe {
     pub(super) fn new(connection: &Connection) -> Self {
+        let database = connection
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        let label = volume_label(database.as_deref());
+        VOLUME_LABEL.with(|slot| *slot.borrow_mut() = label);
         Self {
-            database: connection
-                .path()
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from),
+            database,
             attempt: 0,
             next: None,
         }

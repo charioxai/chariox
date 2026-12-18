@@ -1,7 +1,5 @@
 use super::*;
 
-/// Protocol 568: one file is at most this large.
-pub const KERNEL_FILE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Protocol 568: one read or write request moves at most this many bytes. One reply is one
 /// indivisible relay message, about 117 KB on the wire at this size, so it never holds the link
 /// for long. Smaller than this a reply would ride the priority lane, which the per-client bound on
@@ -14,7 +12,7 @@ pub const KERNEL_FILE_MAX_CHUNK_BYTES: u64 = 64 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct StatKernelFileRequest {
     pub path: String,
-    /// Also hash the file (up to the size cap); a hash is how a transfer is verified.
+    /// Also hash the file; a hash is how a transfer is verified.
     #[serde(default)]
     pub with_sha256: bool,
 }

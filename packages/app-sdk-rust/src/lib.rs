@@ -1,6 +1,7 @@
 //! Async App bindings. Host capabilities still come from the signed manifest
 //! and the kernel's admission policy, never from this SDK.
 
+#[cfg(not(feature = "world-1-1"))]
 pub mod bindings {
     wit_bindgen::generate!({
         world: "app",
@@ -10,9 +11,22 @@ pub mod bindings {
     });
 }
 
+#[cfg(feature = "world-1-1")]
+pub mod bindings {
+    wit_bindgen::generate!({
+        world: "chariox:app/app@1.1.0",
+        path: "../app-wit/wit",
+        generate_all,
+        pub_export_macro: true,
+    });
+}
+
+pub mod editor_lease;
 pub mod view;
 
 pub use bindings::chariox::app1_0_0::*;
+#[cfg(feature = "world-1-1")]
+pub use bindings::chariox::app1_1_0::*;
 pub use bindings::exports::chariox::app1_0_0::handlers::Guest;
 pub use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 

@@ -198,7 +198,7 @@ impl ReviewCopyWait {
         let fake = root.join("claude");
         std::fs::write(&fake, r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"OK"}'
 "#).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("CHARIOX_CLAUDE_BIN", &fake);
@@ -794,7 +794,7 @@ if [ -f '{root}/reject' ]; then
  printf '{{"type":"result","is_error":true,"api_error_status":401,"result":"%s"}}\n' "$CLAUDE_CODE_OAUTH_TOKEN"
  exit 1
 fi
-printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"OK"}}'
 "#, root=root.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("CHARIOX_CLAUDE_BIN", &fake);
@@ -3185,6 +3185,638 @@ fn row1003_copy_offers_name_each_kernel_machine_in_full() {
         let _ = stop_cloud.send(true);
         let _ = cloud_task.await;
         let _ = stop_relay.send(());
+        let _ = relay_task.await;
+    });
+}
+
+#[test]
+fn row_1312_copy_offers_skip_and_report_one_failing_peer_among_two_good_ones() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+
+        let mut local = config(&root, "kernel-local-1312");
+        local.host_machine_id = "machine-local-1312".into();
+        local.machine_name_for_tests = Some("mac-20a7".into());
+        local.cloud_relay.as_mut().unwrap().machine_id = Some("machine-local-1312".into());
+
+        let mut peer_a = config(&root, "kernel-good-a");
+        peer_a.host_machine_id = "machine-good-a".into();
+
+        let mut peer_bad = config(&root, "kernel-bad-lima");
+        peer_bad.host_machine_id = "machine-bad-lima".into();
+
+        let mut peer_b = config(&root, "kernel-good-b");
+        peer_b.host_machine_id = "machine-good-b".into();
+
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+        local.cloud_relay.as_mut().unwrap().api_url = cloud_url;
+
+        let peers_json: Vec<_> = [
+            (&local, "mac-20a7"),
+            (&peer_a, "good-peer-a"),
+            (&peer_bad, "lima-phoneusb"),
+            (&peer_b, "good-peer-b"),
+        ]
+        .into_iter()
+        .map(|(cfg, full_label)| {
+            serde_json::json!({
+                "targetId": cfg.daemon_id,
+                "label": full_label,
+                "peer": {
+                    "relayRealmId": "copy-realm",
+                    "machineId": cfg.host_machine_id,
+                    "kernelId": cfg.daemon_id,
+                    "relayPublicKey": cfg.relay_public_key,
+                    "keyThumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&cfg.relay_public_key),
+                }
+            })
+        })
+        .collect();
+        let (stop_cloud, mut stopped_cloud) = watch::channel(false);
+        let cloud_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = stopped_cloud.changed() => break,
+                    accepted = cloud.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf).await.unwrap();
+                        let body = serde_json::json!({ "peers": peers_json }).to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", relay_listener.local_addr().unwrap());
+        let peer_a_clone = peer_a.clone();
+        let peer_b_clone = peer_b.clone();
+        let (stop_relay, mut stopped_relay) = watch::channel(false);
+        let relay_task = tokio::spawn(async move {
+            let make_kernel = |cfg: &DaemonConfig, alias: &str, acct: &str| {
+                chariox_relay::protocol::RelayKernelPresence {
+                    kernel_id: cfg.daemon_id.clone(),
+                    machine_id: cfg.host_machine_id.clone(),
+                    machine_alias: Some(alias.into()),
+                    relay_alias: Some(alias.into()),
+                    kernel_alias: Some(alias.into()),
+                    available_providers: vec!["antigravity".into()],
+                    provider_accounts: vec![chariox_relay::protocol::RelayProviderAccountSummary {
+                        copyable: true,
+                        provider: "antigravity".into(),
+                        state: "authenticated".into(),
+                        auth_type: None,
+                        account_id: Some(acct.into()),
+                        email: Some(format!("{acct}@example.invalid")),
+                        organization_id: None,
+                        organization_name: None,
+                        subscription_type: None,
+                        alias: Some(acct.into()),
+                    }],
+                    capabilities: vec![
+                        "kernel_websocket".into(),
+                        "relay_peer_transport".into(),
+                        crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_CAPABILITY.into(),
+                        crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY.into(),
+                        crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_ANTIGRAVITY_CAPABILITY
+                            .into(),
+                    ],
+                    accepting_remote_leases: false,
+                    leased_agent_count: 0,
+                    local_session_count: 0,
+                    public_key: cfg.relay_public_key.clone(),
+                    local_protocol: Some(
+                        chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+                    ),
+                    kernel_started_at_ms: Some(crate::session::unix_epoch_ms()),
+                }
+            };
+            let kernel_a = make_kernel(&peer_a_clone, "good-peer-a", "agy-a");
+            let kernel_b = make_kernel(&peer_b_clone, "good-peer-b", "agy-b");
+            let mut conns = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = stopped_relay.changed() => break,
+                    accepted = relay_listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let kernel_a = kernel_a.clone();
+                        let kernel_b = kernel_b.clone();
+                        conns.push(tokio::spawn(async move {
+                            let Ok(mut socket) = crate::transport::relay_socket_connect::accept_as_relay(stream).await else { return };
+                            while let Some(Ok(msg)) = socket.next().await {
+                                let Message::Text(text) = msg else { continue };
+                                let Ok(env) = serde_json::from_str::<chariox_relay::protocol::RelayEnvelope>(&text) else { continue };
+                                match env {
+                                    chariox_relay::protocol::RelayEnvelope::DaemonRegister { .. } => {
+                                        let _ = socket.send(Message::Text(
+                                            serde_json::to_string(&chariox_relay::protocol::RelayEnvelope::DaemonRegistered).unwrap().into()
+                                        )).await;
+                                    }
+                                    chariox_relay::protocol::RelayEnvelope::ClientMetadataRequest { request_id, query, .. } => {
+                                        let response = match query {
+                                            chariox_relay::protocol::RelayMetadataQuery::ListLiveMachines => {
+                                                chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                    request_id,
+                                                    machines: Some(vec![
+                                                        chariox_relay::protocol::RelayMachinePresence {
+                                                            machine_id: "machine-good-a".into(),
+                                                            machine_alias: Some("good-peer-a".into()),
+                                                            os_machine_name: None,
+                                                            machine_name_chosen: false,
+                                                            kernel_count: 1,
+                                                            available_providers: vec!["antigravity".into()],
+                                                            provider_accounts: vec![],
+                                                            update_needed_kernels: vec![],
+                                                        },
+                                                        chariox_relay::protocol::RelayMachinePresence {
+                                                            machine_id: "machine-bad-lima".into(),
+                                                            machine_alias: Some("lima-phoneusb".into()),
+                                                            os_machine_name: None,
+                                                            machine_name_chosen: false,
+                                                            kernel_count: 1,
+                                                            available_providers: vec![],
+                                                            provider_accounts: vec![],
+                                                            update_needed_kernels: vec![],
+                                                        },
+                                                        chariox_relay::protocol::RelayMachinePresence {
+                                                            machine_id: "machine-good-b".into(),
+                                                            machine_alias: Some("good-peer-b".into()),
+                                                            os_machine_name: None,
+                                                            machine_name_chosen: false,
+                                                            kernel_count: 1,
+                                                            available_providers: vec!["antigravity".into()],
+                                                            provider_accounts: vec![],
+                                                            update_needed_kernels: vec![],
+                                                        },
+                                                    ]),
+                                                    kernels: None,
+                                                    kernel: None,
+                                                    error: None,
+                                                }
+                                            }
+                                            chariox_relay::protocol::RelayMetadataQuery::ListLiveKernelsForMachine { machine_ref } => {
+                                                match machine_ref.as_str() {
+                                                    "machine-good-a" => chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: Some(vec![kernel_a.clone()]),
+                                                        kernel: None,
+                                                        error: None,
+                                                    },
+                                                    "machine-bad-lima" => chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: None,
+                                                        kernel: None,
+                                                        error: Some(chariox_relay::protocol::RelayError {
+                                                            code: "rate_limited".into(),
+                                                            message: "rate limit exceeded".into(),
+                                                            retryable: false,
+                                                        }),
+                                                    },
+                                                    "machine-good-b" => chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: Some(vec![kernel_b.clone()]),
+                                                        kernel: None,
+                                                        error: None,
+                                                    },
+                                                    _ => chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: Some(vec![]),
+                                                        kernel: None,
+                                                        error: None,
+                                                    },
+                                                }
+                                            }
+                                            _ => continue,
+                                        };
+                                        let _ = socket.send(Message::Text(
+                                            serde_json::to_string(&response).unwrap().into()
+                                        )).await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }));
+                    }
+                }
+            }
+            for conn in conns {
+                conn.abort();
+            }
+        });
+
+        local.relay_url = Some(url.clone());
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(local.clone()).unwrap()));
+        let local_state = app.lock().await.relay_client_state();
+        let local_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(app, 16));
+
+        let (stop_local, stopped_local) = watch::channel(false);
+        let local_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            local_router.clone(),
+            local_state.clone(),
+            stopped_local,
+            url.clone(),
+            local.relay_token.clone().unwrap(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !local_state.read().await.connected() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("local daemon must register on stand-in relay");
+
+        let listed = source_request(
+            &local_router,
+            serde_json::json!({"ListProviderAccountCopyOffers":{}}),
+        )
+        .await
+        .expect("one failing peer must not abort offers from healthy peers");
+
+        let offers = listed["ProviderAccountCopyOffers"]["offers"]
+            .as_array()
+            .expect("offers array");
+        let offered_kernels: std::collections::BTreeSet<&str> = offers
+            .iter()
+            .map(|o| o["source_kernel_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            offered_kernels,
+            std::collections::BTreeSet::from([peer_a.daemon_id.as_str(), peer_b.daemon_id.as_str()]),
+            "both healthy peers must still be offered: {offers:?}"
+        );
+
+        let unavailable = listed["ProviderAccountCopyOffers"]["unavailable_peers"]
+            .as_array()
+            .expect("unavailable_peers must report the skipped peer");
+        assert_eq!(
+            unavailable.len(),
+            1,
+            "expected 1 skipped peer: {unavailable:?}"
+        );
+        assert_eq!(unavailable[0]["machine_id"], "machine-bad-lima");
+        assert_eq!(unavailable[0]["peer_label"], "lima-phoneusb");
+        assert_eq!(unavailable[0]["code"], "provider_account_copy_unavailable");
+        let msg = unavailable[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("lima-phoneusb") && !msg.to_ascii_lowercase().contains("the target"),
+            "must name the failing peer instead of 'the target': {msg}"
+        );
+
+        // Pulling directly from the failing peer must report that peer as unavailable (not missing profile).
+        let pull_bad = source_request(
+            &local_router,
+            serde_json::json!({"CopyProviderAccountFromKernel":{
+                "provider":"antigravity",
+                "account_profile":"agy-bad",
+                "operation_id":"pull-bad-1312",
+                "source_kernel_id": peer_bad.daemon_id,
+                "source_key_thumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&peer_bad.relay_public_key),
+                "replace":false
+            }}),
+        )
+        .await;
+        match pull_bad {
+            Err(DaemonError::ProviderAccountCopy { code, message, .. }) => {
+                assert_eq!(code, "provider_account_copy_unavailable");
+                assert!(
+                    message.contains("lima-phoneusb")
+                        && !message.to_ascii_lowercase().contains("the target"),
+                    "pull failure must name lima-phoneusb, not 'the target': {message}"
+                );
+            }
+            other => panic!("expected unavailable error naming lima-phoneusb, got {other:?}"),
+        }
+
+        let _ = stop_local.send(true);
+        let _ = local_task.await;
+        let _ = stop_cloud.send(true);
+        let _ = cloud_task.await;
+        let _ = stop_relay.send(true);
+        let _ = relay_task.await;
+    });
+}
+
+#[test]
+fn row_1312_copy_offers_reports_old_protocol_peer_and_names_peer_on_total_failure() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+
+        let mut local = config(&root, "kernel-local-1312b");
+        local.host_machine_id = "machine-local-1312b".into();
+        local.cloud_relay.as_mut().unwrap().machine_id = Some("machine-local-1312b".into());
+
+        let mut peer_old = config(&root, "kernel-old-1022");
+        peer_old.host_machine_id = "machine-old-1022".into();
+
+        let mut peer_good = config(&root, "kernel-good-only");
+        peer_good.host_machine_id = "machine-good-only".into();
+
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+        local.cloud_relay.as_mut().unwrap().api_url = cloud_url;
+
+        let peers_json: Vec<_> = [
+            (&local, "mac-20a7"),
+            (&peer_old, "lima-phoneusb"),
+            (&peer_good, "good-peer-1"),
+        ]
+        .into_iter()
+        .map(|(cfg, full_label)| {
+            serde_json::json!({
+                "targetId": cfg.daemon_id,
+                "label": full_label,
+                "peer": {
+                    "relayRealmId": "copy-realm",
+                    "machineId": cfg.host_machine_id,
+                    "kernelId": cfg.daemon_id,
+                    "relayPublicKey": cfg.relay_public_key,
+                    "keyThumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&cfg.relay_public_key),
+                }
+            })
+        })
+        .collect();
+        let (stop_cloud, mut stopped_cloud) = watch::channel(false);
+        let cloud_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = stopped_cloud.changed() => break,
+                    accepted = cloud.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf).await.unwrap();
+                        let body = serde_json::json!({ "peers": peers_json }).to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let fail_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queried_old = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", relay_listener.local_addr().unwrap());
+        let peer_old_id = peer_old.daemon_id.clone();
+        let peer_good_clone = peer_good.clone();
+        let fail_all_srv = fail_all.clone();
+        let queried_old_srv = queried_old.clone();
+        let (stop_relay, mut stopped_relay) = watch::channel(false);
+        let relay_task = tokio::spawn(async move {
+            let kernel_good = chariox_relay::protocol::RelayKernelPresence {
+                kernel_id: peer_good_clone.daemon_id.clone(),
+                machine_id: peer_good_clone.host_machine_id.clone(),
+                machine_alias: Some("good-peer-1".into()),
+                relay_alias: Some("good-peer-1".into()),
+                kernel_alias: Some("good-peer-1".into()),
+                available_providers: vec!["antigravity".into()],
+                provider_accounts: vec![chariox_relay::protocol::RelayProviderAccountSummary {
+                    copyable: true,
+                    provider: "antigravity".into(),
+                    state: "authenticated".into(),
+                    auth_type: None,
+                    account_id: Some("agy-1".into()),
+                    email: Some("agy-1@example.invalid".into()),
+                    organization_id: None,
+                    organization_name: None,
+                    subscription_type: None,
+                    alias: Some("agy-1".into()),
+                }],
+                capabilities: vec![
+                    "kernel_websocket".into(),
+                    "relay_peer_transport".into(),
+                    crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_CAPABILITY.into(),
+                    crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY.into(),
+                    crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_ANTIGRAVITY_CAPABILITY
+                        .into(),
+                ],
+                accepting_remote_leases: false,
+                leased_agent_count: 0,
+                local_session_count: 0,
+                public_key: peer_good_clone.relay_public_key.clone(),
+                local_protocol: Some(
+                    chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+                ),
+                kernel_started_at_ms: Some(crate::session::unix_epoch_ms()),
+            };
+            let mut conns = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = stopped_relay.changed() => break,
+                    accepted = relay_listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let peer_old_id = peer_old_id.clone();
+                        let kernel_good = kernel_good.clone();
+                        let fail_all_srv = fail_all_srv.clone();
+                        let queried_old_srv = queried_old_srv.clone();
+                        conns.push(tokio::spawn(async move {
+                            let Ok(mut socket) = crate::transport::relay_socket_connect::accept_as_relay(stream).await else { return };
+                            while let Some(Ok(msg)) = socket.next().await {
+                                let Message::Text(text) = msg else { continue };
+                                let Ok(env) = serde_json::from_str::<chariox_relay::protocol::RelayEnvelope>(&text) else { continue };
+                                match env {
+                                    chariox_relay::protocol::RelayEnvelope::DaemonRegister { .. } => {
+                                        let _ = socket.send(Message::Text(
+                                            serde_json::to_string(&chariox_relay::protocol::RelayEnvelope::DaemonRegistered).unwrap().into()
+                                        )).await;
+                                    }
+                                    chariox_relay::protocol::RelayEnvelope::ClientMetadataRequest { request_id, query, .. } => {
+                                        let response = match query {
+                                            chariox_relay::protocol::RelayMetadataQuery::ListLiveMachines => {
+                                                if fail_all_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                                                    chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: None,
+                                                        kernel: None,
+                                                        error: Some(chariox_relay::protocol::RelayError {
+                                                            code: "rate_limited".into(),
+                                                            message: "relay busy".into(),
+                                                            retryable: false,
+                                                        }),
+                                                    }
+                                                } else {
+                                                    chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: Some(vec![
+                                                            chariox_relay::protocol::RelayMachinePresence {
+                                                                machine_id: "machine-old-1022".into(),
+                                                                machine_alias: Some("lima-phoneusb".into()),
+                                                                os_machine_name: None,
+                                                                machine_name_chosen: false,
+                                                                kernel_count: 0,
+                                                                available_providers: vec![],
+                                                                provider_accounts: vec![],
+                                                                update_needed_kernels: vec![
+                                                                    chariox_relay::protocol::RelayUpdateNeededKernel {
+                                                                        kernel_id: peer_old_id.clone(),
+                                                                        local_protocol: Some(1022),
+                                                                    }
+                                                                ],
+                                                            },
+                                                            chariox_relay::protocol::RelayMachinePresence {
+                                                                machine_id: "machine-good-only".into(),
+                                                                machine_alias: Some("good-peer-1".into()),
+                                                                os_machine_name: None,
+                                                                machine_name_chosen: false,
+                                                                kernel_count: 1,
+                                                                available_providers: vec!["antigravity".into()],
+                                                                provider_accounts: vec![],
+                                                                update_needed_kernels: vec![],
+                                                            },
+                                                        ]),
+                                                        kernels: None,
+                                                        kernel: None,
+                                                        error: None,
+                                                    }
+                                                }
+                                            }
+                                            chariox_relay::protocol::RelayMetadataQuery::ListLiveKernelsForMachine { machine_ref } => {
+                                                if machine_ref == "machine-old-1022" {
+                                                    queried_old_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                                                    chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: None,
+                                                        kernel: None,
+                                                        error: Some(chariox_relay::protocol::RelayError {
+                                                            code: "unsupported".into(),
+                                                            message: "old protocol 1022".into(),
+                                                            retryable: false,
+                                                        }),
+                                                    }
+                                                } else {
+                                                    chariox_relay::protocol::RelayEnvelope::ClientMetadataResponse {
+                                                        request_id,
+                                                        machines: None,
+                                                        kernels: Some(vec![kernel_good.clone()]),
+                                                        kernel: None,
+                                                        error: None,
+                                                    }
+                                                }
+                                            }
+                                            _ => continue,
+                                        };
+                                        let _ = socket.send(Message::Text(
+                                            serde_json::to_string(&response).unwrap().into()
+                                        )).await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }));
+                    }
+                }
+            }
+            for conn in conns {
+                conn.abort();
+            }
+        });
+
+        local.relay_url = Some(url.clone());
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(local.clone()).unwrap()));
+        let local_state = app.lock().await.relay_client_state();
+        let local_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(app, 16));
+
+        let (stop_local, stopped_local) = watch::channel(false);
+        let local_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            local_router.clone(),
+            local_state.clone(),
+            stopped_local,
+            url.clone(),
+            local.relay_token.clone().unwrap(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !local_state.read().await.connected() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("local daemon must register on stand-in relay");
+
+        // Part 1: old protocol peer (1022) is skipped & reported, healthy peer stays listed.
+        let listed = source_request(
+            &local_router,
+            serde_json::json!({"ListProviderAccountCopyOffers":{}}),
+        )
+        .await
+        .expect("old-protocol peer must not block healthy peer offers");
+        assert!(
+            !queried_old.load(std::sync::atomic::Ordering::SeqCst),
+            "kernel_count == 0 old-protocol machine must not be queried with ListLiveKernelsForMachine"
+        );
+        let offers = listed["ProviderAccountCopyOffers"]["offers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["source_kernel_id"], peer_good.daemon_id);
+        let unavailable = listed["ProviderAccountCopyOffers"]["unavailable_peers"]
+            .as_array()
+            .expect("old-protocol peer must be reported in unavailable_peers");
+        assert_eq!(unavailable.len(), 1);
+        assert_eq!(unavailable[0]["peer_label"], "lima-phoneusb");
+        assert_eq!(unavailable[0]["code"], "provider_account_copy_unsupported");
+        let old_msg = unavailable[0]["message"].as_str().unwrap();
+        assert!(
+            old_msg.contains("lima-phoneusb")
+                && old_msg.contains("1022")
+                && !old_msg.to_ascii_lowercase().contains("the target"),
+            "unexpected old-protocol peer message: {old_msg}"
+        );
+
+        // Part 2: total discovery failure with 0 local offers names the failing peers, not "the target".
+        fail_all.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = source_request(
+            &local_router,
+            serde_json::json!({"ListProviderAccountCopyOffers":{}}),
+        )
+        .await;
+        match failed {
+            Err(DaemonError::ProviderAccountCopy { code, message, .. }) => {
+                assert_eq!(code, "provider_account_copy_unavailable");
+                assert!(
+                    message.contains("lima-phoneusb")
+                        && message.contains("good-peer-1")
+                        && !message.to_ascii_lowercase().contains("the target"),
+                    "total discovery failure must name the unchecked peers, not 'the target': {message}"
+                );
+            }
+            other => panic!("expected peer-named unavailable error, got {other:?}"),
+        }
+
+        let _ = stop_local.send(true);
+        let _ = local_task.await;
+        let _ = stop_cloud.send(true);
+        let _ = cloud_task.await;
+        let _ = stop_relay.send(true);
         let _ = relay_task.await;
     });
 }

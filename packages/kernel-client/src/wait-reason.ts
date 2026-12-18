@@ -8,6 +8,8 @@ export interface WaitReasonOptions {
 }
 
 const COMMAND_WIDTH = 48
+/** How long a running tool may stay silent before its wait line flags no output. */
+export const TOOL_SILENT_AFTER_MS = 30_000
 
 /** "30 s", "12 min", "1 h 30 min", "2 h", "1 d 3 h". */
 export function formatWaitAge(ms: number): string {
@@ -57,7 +59,9 @@ function waitOf(liveness: AgentLiveness): { readonly first: Wait; readonly more:
 function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
   const age = formatWaitAge(now - wait.since_ms)
   switch (wait.kind) {
-    case "background_command": return `${short(withoutNoun(wait.text, ["command", "terminal"]))} (${age})`
+    // A command or process the agent yielded on runs beside it, not in its turn: the person reads it as a wait in the
+    // background, never as the agent's own foreground command stuck for this long (row 1282).
+    case "background_command": return `${short(withoutNoun(wait.text, ["command", "terminal"]))}, in background (${age})`
     case "command_held": return `${short(wait.text)} held for ${wait.resource ?? "room"} (${age})`
     case "command_paused": return `${short(wait.text)} paused for ${wait.resource ?? "room"} (${age})`
     case "timer": {
@@ -89,8 +93,18 @@ export function waitReasonText(liveness: AgentLiveness | undefined, now: number,
   }
   const wait = waitOf(liveness)
   if (!wait) return undefined
-  // A tool the provider runs is work, not a wait: "running Bash since 09:41 (20m)".
-  if (wait.first.kind === "tool" && wait.more === 0) return `running ${sentence(wait.first, now, options)}`
+  // A tool the provider runs is work, not a wait: stay quiet for brief calls, flag long silent ones, and otherwise read "running Bash since 09:41 (20 min)".
+  if (wait.first.kind === "tool" && wait.more === 0) {
+    const runMs = now - wait.first.since_ms
+    if (runMs < TOOL_SILENT_AFTER_MS) return undefined
+    const quietMs = liveness.last_activity_at_ms !== undefined
+      ? now - Math.max(liveness.last_activity_at_ms, wait.first.since_ms)
+      : undefined
+    if (quietMs !== undefined && quietMs >= TOOL_SILENT_AFTER_MS) {
+      return `Running ${short(wait.first.text || "tool")} · ${formatWaitAge(runMs)}, no output for ${formatWaitAge(quietMs)}`
+    }
+    return `running ${sentence(wait.first, now, options)}`
+  }
   return `Waiting on: ${sentence(wait.first, now, options)}${wait.more > 0 ? `, and ${wait.more} more` : ""}`
 }
 

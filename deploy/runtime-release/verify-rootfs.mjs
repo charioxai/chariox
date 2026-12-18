@@ -221,7 +221,16 @@ async function verifyBuilderAttestation(
   // A release with the App artifact set attests its three App binaries after the runtime binaries,
   // and a release with bundled display codecs attests its pinned FFmpeg libraries and LGPL notices.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
-  const codecNames = ["libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"]
+  const codecNames = [
+    "libavcodec.so.61",
+    "libavutil.so.59",
+    "libva.so.2",
+    "libva-drm.so.2",
+    "libdrm.so.2",
+    "COPYING.LGPLv2.1",
+    "COPYING.VAAPI-MIT",
+    "FFMPEG-NOTICE.txt",
+  ]
   const codecCount = codecNames.filter((name) => verifiedArtifactDigests.has(name)).length
   if (codecCount !== 0 && codecCount !== codecNames.length) {
     fail("release manifest contains an incomplete display codec artifact set")

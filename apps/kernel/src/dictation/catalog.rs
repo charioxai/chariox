@@ -24,6 +24,16 @@ impl ModelSpec {
         }
     }
 
+    pub(crate) fn parakeet() -> Self {
+        Self {
+            id: super::parakeet::ID.into(),
+            file_name: super::parakeet::ID.into(),
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2".into(),
+            sha256: "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1".into(),
+            size_bytes: 488_251_891,
+        }
+    }
+
     pub(crate) fn path(&self, dir: &Path) -> PathBuf {
         dir.join(&self.file_name)
     }

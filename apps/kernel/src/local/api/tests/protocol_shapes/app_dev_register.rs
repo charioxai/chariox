@@ -53,6 +53,7 @@ fn app_dev_register_snapshot_and_default_source() {
             icon: None,
             window_mode: None,
             links: vec![],
+            has_view: true,
             pending_generation: Some("2".into()),
             admission_paused: false,
             data_kept: true,
@@ -77,6 +78,6 @@ fn app_dev_register_snapshot_and_default_source() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "6b71e5fd2785d68c903ef688f29f7f8151679c9752c0e93b34d8500c0477858c"
+        "f1c04c1cd430297e6accb204f14d71df67bf37459881c92e726ed8d6b68c7990"
     );
 }

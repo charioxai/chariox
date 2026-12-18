@@ -354,7 +354,26 @@ fn replacing_or_new(
     requested: crate::config::UserCredentialConfig,
     overwrite: bool,
 ) -> Result<crate::config::UserCredentialConfig, DaemonError> {
-    let Some(existing) = registry.get(&requested.id)? else {
+    let existing = registry.get(&requested.id)?;
+    // Wi-Fi entries have no allowed_hosts. The owner might have reassigned or
+    // removed the entry while the password card was open. Recheck under the
+    // Vault write guard, including the exact SSID, before replacing any value.
+    if overwrite
+        && (matches!(
+            requested.injection,
+            crate::config::UserCredentialInjectionConfig::Wifi
+        ) || existing.as_ref().is_some_and(|c| {
+            matches!(
+                c.injection,
+                crate::config::UserCredentialInjectionConfig::Wifi
+            )
+        }))
+    {
+        return existing
+            .filter(|current| current == &requested)
+            .ok_or_else(|| refusal("secret_request_invalid"));
+    }
+    let Some(existing) = existing else {
         // The new handle stores under its own id. Another handle may keep its value there, and
         // a value may stay in the Vault after its handle was removed or without ever having one:
         // only an explicit `overwrite` replaces that.

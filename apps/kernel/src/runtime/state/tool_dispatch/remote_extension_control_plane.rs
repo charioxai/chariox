@@ -702,8 +702,15 @@ fn origin_rejected(
         ok: false,
         payload: serde_json::json!({
             "error": if skill_tool {
-                "skill tool belongs to a different or finished turn; use the current prompt_id"
-                    .to_string()
+                match current {
+                    // Row 1274: the leased agent's own running turn on this worker.
+                    Some(current) => crate::runtime::state::earlier_turn_id_refusal(
+                        "skill tool belongs to an earlier turn",
+                        current,
+                    ),
+                    None => "skill tool belongs to a different or finished turn; use the current prompt_id"
+                        .to_string(),
+                }
             } else {
                 crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal(current)
             }
@@ -725,7 +732,15 @@ mod origin_rejection_tests {
                 .as_str()
                 .unwrap()
                 .to_string();
-            assert!(skill.contains("skill tool") && skill.contains("current prompt_id"));
+            assert!(
+                skill.contains("skill tool")
+                    && skill.contains("Retry with origin_prompt_id `prompt-now`")
+            );
+            let ended = origin_rejected(true, None).payload["error"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(ended.contains("skill tool") && ended.contains("current prompt_id"));
             // Row 30: a leased agent's stale message names its current turn and the retry, as on home.
         }
         {

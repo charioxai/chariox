@@ -37,16 +37,32 @@ pub(crate) fn home_provider_credential_sources(
             ),
         ]
     };
+    let antigravity = || {
+        vec![
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN",
+                home.join(".gemini/antigravity-acp/antigravity-oauth-token"),
+                "antigravity-oauth-token.txt",
+            ),
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE",
+                home.join(".gemini/antigravity-acp/jetski_state.pbtxt"),
+                "antigravity-jetski-state.txt",
+            ),
+        ]
+    };
     match provider {
         Some("codex") => codex(),
         Some("opencode") => opencode(),
         Some(value) if value.starts_with("opencode:") => opencode(),
         Some("claude") => claude(),
+        Some("antigravity") => antigravity(),
         Some("github") => Vec::new(),
         Some("all") | None => codex()
             .into_iter()
             .chain(opencode())
             .chain(claude())
+            .chain(antigravity())
             .collect(),
         Some(_) => Vec::new(),
     }
@@ -73,6 +89,31 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_import_only_stages_antigravity_home_credentials() {
+        let sources =
+            home_provider_credential_sources(Path::new("/home/managed"), Some("antigravity"));
+
+        assert_eq!(
+            sources
+                .iter()
+                .map(|(environment, path, name)| (*environment, path.as_path(), *name))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN",
+                    Path::new("/home/managed/.gemini/antigravity-acp/antigravity-oauth-token"),
+                    "antigravity-oauth-token.txt",
+                ),
+                (
+                    "CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE",
+                    Path::new("/home/managed/.gemini/antigravity-acp/jetski_state.pbtxt"),
+                    "antigravity-jetski-state.txt",
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn provider_imports_only_stage_their_home_credentials() {
         let home = Path::new("/home/managed");
 
@@ -91,10 +132,17 @@ mod tests {
                 "CHARIOX_SLICE_CLAUDE_STATS",
             ]
         );
+        assert_eq!(
+            environments(home_provider_credential_sources(home, Some("antigravity"))),
+            vec![
+                "CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN",
+                "CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE",
+            ]
+        );
         assert!(home_provider_credential_sources(home, Some("github")).is_empty());
         assert_eq!(
             environments(home_provider_credential_sources(home, Some("all"))).len(),
-            5
+            7
         );
     }
 

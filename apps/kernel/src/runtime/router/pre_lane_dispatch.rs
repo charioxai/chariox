@@ -44,6 +44,17 @@ impl CommandRouter {
             .map(Some);
         }
 
+        if let LocalDaemonRequest::Store(request) = request {
+            return crate::runtime::store::execute(
+                &self.config_projection.snapshot(),
+                &self.runtime_state,
+                command,
+                request,
+            )
+            .await
+            .map(Some);
+        }
+
         if let Some(actor) = command.caller.metaagent_id.as_deref() {
             self.runtime_state
                 .authorize_room_provider_epoch(Some(actor), command.provider_run_id.as_deref())?;

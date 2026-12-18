@@ -224,3 +224,9 @@ test('row 634: ResizeRefusal diagnostics preserve retired inventory reason witho
  assert(!hostErrorLabel(error).includes('private-canary'));
  assert(!hostFailureMessage(error).includes('private-canary'));
 });
+
+test('row 1218 fix 7: region_excluded refusal labels as region_subscribe_excluded instead of navigation_race region_retired',async()=>{
+ const {UserDomainRefusal}=await import('./kernel-browser-refusal.mjs');
+ assert.equal(hostErrorLabel(new UserDomainRefusal('stale_reference','region_excluded')),'region_subscribe_excluded');
+ assert.equal(hostErrorLabel(new UserDomainRefusal('stale_reference','region_retired')),'navigation_race region_retired');
+});

@@ -151,6 +151,7 @@ impl Fixture {
                 Some(class),
             )
             .await
+            .map(|_| ())
     }
 }
 

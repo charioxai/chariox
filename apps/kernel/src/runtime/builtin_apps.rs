@@ -8,8 +8,8 @@ use crate::durable_state::app_publishers::AppPublisherMutation;
 use crate::durable_state::apps::AppRegistryMutation;
 use crate::durable_state::DurableKernelStateStore;
 use crate::local::{
-    BeginAppPackageUploadRequest, LocalDaemonRequest, LocalDaemonResponse,
-    PutAppPackageUploadChunkRequest, LOCAL_DAEMON_PROTOCOL_VERSION,
+    AppPackageUploadSummary, AppRequestErrorCode, BeginAppPackageUploadRequest, LocalDaemonRequest,
+    LocalDaemonResponse, PutAppPackageUploadChunkRequest, LOCAL_DAEMON_PROTOCOL_VERSION,
 };
 use crate::runtime::app_control::AppControlService;
 use crate::runtime::app_operation_budget::AppOperationBudget;
@@ -23,6 +23,54 @@ use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+const BUILTIN_BUSY_MAX_ATTEMPTS: usize = 20;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+const BUILTIN_BUSY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Retries transient `Busy` responses from `AppPackageUploadControl` (for example
+/// while initial boot maintenance holds the upload store lock) instead of skipping
+/// built-in App bootstrap on that boot.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+async fn execute_builtin_upload_step(
+    control: &AppControlService,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    step_name: &str,
+) -> Result<AppPackageUploadSummary, String> {
+    for attempt in 0..BUILTIN_BUSY_MAX_ATTEMPTS {
+        let response = control
+            .execute(command, request)
+            .await
+            .ok_or_else(|| format!("{step_name} unsupported"))?;
+        match response {
+            LocalDaemonResponse::AppPackageUploadStatus { upload } => return Ok(upload),
+            LocalDaemonResponse::AppRequestFailed {
+                code: AppRequestErrorCode::Busy,
+            } if attempt + 1 < BUILTIN_BUSY_MAX_ATTEMPTS => {
+                tokio::time::sleep(BUILTIN_BUSY_BACKOFF).await;
+            }
+            other => return Err(format!("{step_name} failed: {other:?}")),
+        }
+    }
+    Err(format!("{step_name} failed: Busy"))
+}
+
+/// System Apps shipped by Chariox that cannot be uninstalled by clients or agents.
+pub(crate) const SYSTEM_APP_IDS: &[&str] = &[
+    "com.chariox.mail",
+    "com.chariox.contacts",
+    "com.chariox.phone",
+    "com.chariox.camera",
+    "com.chariox.files",
+];
+
+/// Returns true when `app_id` is a Chariox system App that cannot be uninstalled.
+pub(crate) fn is_system_app_id(app_id: &str) -> bool {
+    SYSTEM_APP_IDS.contains(&app_id)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -309,101 +357,21 @@ async fn install_one_builtin_app(
     })
     .await;
 
-    // Upload the signed package via normal chunked upload.
     let request_id = format!(
         "builtin-{}-{:08x}",
         app_id.replace('.', "-"),
         rand::random::<u32>()
     );
-    let begin_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
-        request_id: request_id.clone(),
-        expected_size: bytes.len() as u64,
-        sha256: archive_sha256,
-    });
-    let mut begin_cmd = KernelCommand::from_local_request("builtin-upload", None, None, &begin_req);
-    begin_cmd.caller.user_id = Some(owner.to_owned());
-    let LocalDaemonResponse::AppPackageUploadStatus { upload } = control
-        .execute(&begin_cmd, &begin_req)
-        .await
-        .ok_or("upload begin unsupported")?
-    else {
-        return Err("upload begin failed".into());
-    };
-    const CHUNK_SIZE: usize = 512 * 1024;
-    let mut offset = 0u64;
-    for chunk in bytes.chunks(CHUNK_SIZE) {
-        let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
-        let put_req =
-            LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
-                handle: upload.handle.clone(),
-                offset,
-                data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
-                chunk_sha256: chunk_sha,
-            });
-        let mut put_cmd = KernelCommand::from_local_request("builtin-chunk", None, None, &put_req);
-        put_cmd.caller.user_id = Some(owner.to_owned());
-        let _ = control.execute(&put_cmd, &put_req).await;
-        offset += chunk.len() as u64;
-    }
-
-    let upload_handle = upload.handle.clone();
-    let permit = control
-        .try_admit()
-        .map_err(|_| "app control busy during builtin install".to_owned())?;
-    let prepared = control
-        .preparation()
-        .prepare(
-            owner.to_owned(),
-            upload.handle,
-            permit,
-            PreparationSource::Publisher,
-        )
-        .await
-        .map_err(|error| format!("builtin prepare failed: {error:?}"))?;
-
-    let install_store = store.clone();
-    let install_owner = owner.to_owned();
-    let install_req_id = request_id.clone();
-    let operation = tokio::task::spawn_blocking(move || {
-        let candidate = prepared
-            .candidate(&install_owner)
-            .map_err(|error| format!("candidate failed: {error:?}"))?
-            .clone();
-        let budget = || AppOperationBudget::from_supervisor(|| false);
-        if let Some(target) = update_target {
-            let digest = candidate.release_metadata().package_digest.clone();
-            install_store
-                .reserve_app_install(
-                    &install_owner,
-                    &install_req_id,
-                    crate::durable_state::app_installation_operations::InstallInput {
-                        source: Default::default(),
-                        expected_upload_digest: None,
-                        session_id: "builtin".into(),
-                        upload_handle,
-                        update: Some(target),
-                        deployment: None,
-                    },
-                    &digest,
-                    budget(),
-                )
-                .map_err(|error| format!("reserve_app_install upgrade failed: {error:?}"))?;
-            install_store
-                .complete_app_install_preparation(
-                    &install_owner,
-                    &install_req_id,
-                    candidate,
-                    budget(),
-                )
-                .map_err(|error| format!("complete_app_install_preparation failed: {error:?}"))
-        } else {
-            install_store
-                .begin_first_app_install(&install_owner, &install_req_id, candidate, budget())
-                .map_err(|error| format!("begin_first_app_install failed: {error:?}"))
-        }
-    })
-    .await
-    .map_err(|_| "builtin install task panicked".to_owned())??;
+    let operation = stage_builtin_archive(
+        store,
+        control,
+        owner,
+        &request_id,
+        &bytes,
+        archive_sha256,
+        update_target,
+    )
+    .await?;
 
     // Approve built-in install and start via lifecycle service.
     let approve_store = store.clone();
@@ -444,6 +412,126 @@ async fn install_one_builtin_app(
     Ok(())
 }
 
+/// Uploads, verifies, and stages one built-in App archive, then immediately
+/// releases the upload slot (on both success and failure) so finalized or
+/// abandoned built-in uploads do not exhaust `max_uploads_per_owner` (8) across
+/// restarts within the 30-minute upload TTL.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+async fn stage_builtin_archive(
+    store: &DurableKernelStateStore,
+    control: &AppControlService,
+    owner: &str,
+    request_id: &str,
+    bytes: &[u8],
+    archive_sha256: String,
+    update_target: Option<crate::durable_state::app_installation_operations::UpdateTarget>,
+) -> Result<crate::durable_state::app_installation_operations::InstallOperation, String> {
+    let begin_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+        request_id: request_id.to_owned(),
+        expected_size: bytes.len() as u64,
+        sha256: archive_sha256,
+    });
+    let mut begin_cmd = KernelCommand::from_local_request("builtin-upload", None, None, &begin_req);
+    begin_cmd.caller.user_id = Some(owner.to_owned());
+    let upload =
+        execute_builtin_upload_step(control, &begin_cmd, &begin_req, "upload begin").await?;
+    let cleanup_handle = upload.handle.clone();
+    let staged = async {
+        const CHUNK_SIZE: usize = 512 * 1024;
+        let mut offset = 0u64;
+        for chunk in bytes.chunks(CHUNK_SIZE) {
+            let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
+            let put_req =
+                LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
+                    handle: upload.handle.clone(),
+                    offset,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                    chunk_sha256: chunk_sha,
+                });
+            let mut put_cmd =
+                KernelCommand::from_local_request("builtin-chunk", None, None, &put_req);
+            put_cmd.caller.user_id = Some(owner.to_owned());
+            execute_builtin_upload_step(control, &put_cmd, &put_req, "upload chunk").await?;
+            offset += chunk.len() as u64;
+        }
+
+        let upload_handle = upload.handle.clone();
+        let mut permit = None;
+        for attempt in 0..BUILTIN_BUSY_MAX_ATTEMPTS {
+            if let Ok(acquired) = control.try_admit() {
+                permit = Some(acquired);
+                break;
+            }
+            if attempt + 1 < BUILTIN_BUSY_MAX_ATTEMPTS {
+                tokio::time::sleep(BUILTIN_BUSY_BACKOFF).await;
+            }
+        }
+        let permit = permit.ok_or_else(|| "app control busy during builtin install".to_owned())?;
+        let prepared = control
+            .preparation()
+            .prepare(
+                owner.to_owned(),
+                upload.handle,
+                permit,
+                PreparationSource::Publisher,
+            )
+            .await
+            .map_err(|error| format!("builtin prepare failed: {error:?}"))?;
+
+        let install_store = store.clone();
+        let install_owner = owner.to_owned();
+        let install_req_id = request_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let candidate = prepared
+                .candidate(&install_owner)
+                .map_err(|error| format!("candidate failed: {error:?}"))?
+                .clone();
+            let budget = || AppOperationBudget::from_supervisor(|| false);
+            if let Some(target) = update_target {
+                let digest = candidate.release_metadata().package_digest.clone();
+                install_store
+                    .reserve_app_install(
+                        &install_owner,
+                        &install_req_id,
+                        crate::durable_state::app_installation_operations::InstallInput {
+                            source: Default::default(),
+                            expected_upload_digest: None,
+                            session_id: "builtin".into(),
+                            upload_handle,
+                            update: Some(target),
+                            deployment: None,
+                        },
+                        &digest,
+                        budget(),
+                    )
+                    .map_err(|error| format!("reserve_app_install upgrade failed: {error:?}"))?;
+                install_store
+                    .complete_app_install_preparation(
+                        &install_owner,
+                        &install_req_id,
+                        candidate,
+                        budget(),
+                    )
+                    .map_err(|error| format!("complete_app_install_preparation failed: {error:?}"))
+            } else {
+                install_store
+                    .begin_first_app_install(&install_owner, &install_req_id, candidate, budget())
+                    .map_err(|error| format!("begin_first_app_install failed: {error:?}"))
+            }
+        })
+        .await
+        .map_err(|_| "builtin install task panicked".to_owned())?
+    }
+    .await;
+    let preparation = control.preparation().clone();
+    let release_owner = owner.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        preparation.release_upload(&release_owner, &cleanup_handle)
+    })
+    .await;
+    staged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +552,7 @@ mod tests {
             links: Default::default(),
             window_mode: Default::default(),
             icon: None,
+            has_view: true,
         }
     }
 
@@ -655,5 +744,280 @@ mod tests {
             classify_builtin_state(&store, owner, "com.chariox.mail", digest).unwrap(),
             BuiltinState::UninstalledByOwner
         );
+    }
+
+    #[test]
+    fn row1152_builtin_upgrade_from_0_1_0_to_derived_version_commits_gen_2() {
+        let root = crate::test_support::TestTempDir::new("builtin-upgrade-derived-version");
+        let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite"))
+            .expect("open durable store");
+        let owner = "owner-1";
+        let digest_v1 = format!("sha256:{}", "a".repeat(64));
+        let digest_v2 = format!("sha256:{}", "b".repeat(64));
+
+        // 1. Install initial 0.1.0 built-in release (generation 1).
+        let staged1 = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::CreateAndStage {
+                    installation_id: "inst-mail".into(),
+                    release: sample_release(&digest_v1),
+                    now_ms: 100,
+                },
+            )
+            .expect("stage v1");
+        let token1 = match staged1 {
+            AppRegistryOutcome::Update(record) => record.token,
+            other => panic!("expected update record, got {other:?}"),
+        };
+        for mutation in [
+            AppRegistryMutation::Decide {
+                token: token1.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "dec-v1".into(),
+                        authority_ref: "kernel_builtin_install".into(),
+                    },
+                },
+                now_ms: 101,
+            },
+            AppRegistryMutation::Quiesce {
+                token: token1.clone(),
+                now_ms: 102,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: token1.clone(),
+                now_ms: 103,
+            },
+            AppRegistryMutation::Commit {
+                token: token1,
+                now_ms: 104,
+            },
+        ] {
+            store
+                .mutate_app_installation(owner, mutation)
+                .expect("commit v1 step");
+        }
+
+        // 2. Newer built-in digest classifies as NeedsUpgrade targeting generation 1.
+        assert_eq!(
+            classify_builtin_state(&store, owner, "com.chariox.mail", &digest_v2).unwrap(),
+            BuiltinState::NeedsUpgrade {
+                installation_id: "inst-mail".into(),
+                expected_generation: 1,
+            }
+        );
+
+        // 3. Upgrade using content-derived SemVer version commits generation 2 cleanly.
+        let mut release_v2 = sample_release(&digest_v2);
+        release_v2.version = "0.1.0+b.123456789abc".into();
+        let staged2 = store
+            .mutate_app_installation(
+                owner,
+                AppRegistryMutation::Stage {
+                    installation_id: "inst-mail".into(),
+                    expected_generation: 1,
+                    release: release_v2,
+                    now_ms: 200,
+                },
+            )
+            .expect("stage v2 derived version");
+        let token2 = match staged2 {
+            AppRegistryOutcome::Update(record) => record.token,
+            other => panic!("expected update record, got {other:?}"),
+        };
+        assert_eq!(token2.generation, 2);
+        for mutation in [
+            AppRegistryMutation::Decide {
+                token: token2.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "dec-v2".into(),
+                        authority_ref: "kernel_builtin_install".into(),
+                    },
+                },
+                now_ms: 201,
+            },
+            AppRegistryMutation::Quiesce {
+                token: token2.clone(),
+                now_ms: 202,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: token2.clone(),
+                now_ms: 203,
+            },
+            AppRegistryMutation::Commit {
+                token: token2,
+                now_ms: 204,
+            },
+        ] {
+            store
+                .mutate_app_installation(owner, mutation)
+                .expect("commit v2 step");
+        }
+        assert_eq!(
+            classify_builtin_state(&store, owner, "com.chariox.mail", &digest_v2).unwrap(),
+            BuiltinState::UpToDate
+        );
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test]
+    async fn row1152_builtin_upload_step_retries_transient_busy_then_succeeds() {
+        let root = crate::test_support::TestTempDir::new("builtin-upload-busy-retry");
+        let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite"))
+            .expect("open durable store");
+        let control = AppControlService::new(store);
+        // Saturate all 8 admission permits so the first upload attempt receives `Busy`.
+        let mut held = Vec::new();
+        while let Ok(permit) = control.try_admit() {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "expected admission permits to saturate");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            drop(held);
+        });
+
+        let payload = b"builtin-archive-bytes";
+        let req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+            request_id: "builtin-busy-test".into(),
+            expected_size: payload.len() as u64,
+            sha256: format!("sha256:{:x}", Sha256::digest(payload)),
+        });
+        let mut cmd = KernelCommand::from_local_request("builtin-upload", None, None, &req);
+        cmd.caller.user_id = Some("local".into());
+        let upload = execute_builtin_upload_step(&control, &cmd, &req, "upload begin")
+            .await
+            .expect("upload begin should succeed after transient Busy clears");
+        assert_eq!(upload.expected_size, payload.len() as u64);
+        releaser.await.expect("releaser joined");
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test]
+    async fn builtin_staging_releases_upload_slots_across_repeated_upgrades_and_failures() {
+        let root = crate::test_support::TestTempDir::new("builtin-upload-release");
+        let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite"))
+            .expect("open durable store");
+        let control = AppControlService::new(store.clone());
+        let owner = "owner-builtin-slots";
+        let (bytes, publisher) = crate::durable_state::app_state::fixture_event_package();
+        let archive_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
+        store
+            .mutate_app_publisher(
+                owner,
+                AppPublisherMutation::Enroll {
+                    publisher,
+                    expected_revision: 0,
+                    decision: TrustDecision {
+                        decision_id: "builtin-test-pin".into(),
+                        authority_ref: "kernel_test".into(),
+                    },
+                    now_ms: 1,
+                },
+            )
+            .expect("enroll publisher");
+
+        // Stage 5 real built-in installs and then open all 8 per-owner upload slots
+        // (`UploadLimits::default().max_uploads_per_owner == 8`) simultaneously. If even
+        // one built-in upload leaked its active slot, the 8th simultaneous upload fails
+        // with `LimitExceeded`.
+        for cycle in 0..5u64 {
+            let operation = stage_builtin_archive(
+                &store,
+                &control,
+                owner,
+                &format!("builtin-cycle-{cycle}"),
+                &bytes,
+                archive_sha256.clone(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("cycle {cycle} should succeed: {error}"));
+            store
+                .mutate_app_installation(
+                    owner,
+                    AppRegistryMutation::Abort {
+                        token: operation.token,
+                        reason: "test-cycle-reset".into(),
+                        now_ms: 100 + cycle * 10,
+                    },
+                )
+                .expect("abort staged cycle so next cycle can stage again");
+        }
+
+        async fn assert_all_eight_slots_free(
+            control: &AppControlService,
+            owner: &str,
+            size: u64,
+            archive_sha256: &str,
+            tag: &str,
+        ) {
+            let mut handles = Vec::with_capacity(8);
+            for slot in 0..8u64 {
+                let req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+                    request_id: format!("probe-{tag}-{slot}"),
+                    expected_size: size,
+                    sha256: archive_sha256.to_owned(),
+                });
+                let mut cmd = KernelCommand::from_local_request("probe-upload", None, None, &req);
+                cmd.caller.user_id = Some(owner.to_owned());
+                match control.execute(&cmd, &req).await {
+                    Some(LocalDaemonResponse::AppPackageUploadStatus { upload }) => {
+                        handles.push(upload.handle);
+                    }
+                    other => panic!(
+                        "slot {slot} after {tag} must be free (leaked built-in upload?): {other:?}"
+                    ),
+                }
+            }
+            for handle in handles {
+                let abort_req = LocalDaemonRequest::AbortAppPackageUpload(
+                    crate::local::AppPackageUploadRequest { handle },
+                );
+                let mut cmd =
+                    KernelCommand::from_local_request("probe-abort", None, None, &abort_req);
+                cmd.caller.user_id = Some(owner.to_owned());
+                let _ = control.execute(&cmd, &abort_req).await;
+            }
+        }
+        assert_all_eight_slots_free(
+            &control,
+            owner,
+            bytes.len() as u64,
+            &archive_sha256,
+            "staged",
+        )
+        .await;
+
+        // Failed prepare attempts must also release their upload slot rather than stranding it.
+        let bad_bytes = b"not-a-valid-chariox-app-archive";
+        let bad_sha = format!("sha256:{:x}", Sha256::digest(bad_bytes));
+        for fail_cycle in 0..10u64 {
+            let err = stage_builtin_archive(
+                &store,
+                &control,
+                owner,
+                &format!("builtin-bad-{fail_cycle}"),
+                bad_bytes,
+                bad_sha.clone(),
+                None,
+            )
+            .await
+            .expect_err("corrupt archive must fail prepare");
+            assert!(
+                err.contains("builtin prepare failed"),
+                "fail cycle {fail_cycle} hit wrong error (upload slot leaked?): {err}"
+            );
+        }
+        assert_all_eight_slots_free(
+            &control,
+            owner,
+            bytes.len() as u64,
+            &archive_sha256,
+            "failed-prepare",
+        )
+        .await;
     }
 }

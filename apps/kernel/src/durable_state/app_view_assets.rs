@@ -7,6 +7,7 @@ use chariox_app_package::VerifiedApp;
 pub(crate) enum AppViewAssetsError {
     NotFound,
     Inactive { data_kept: bool },
+    NoView,
     Release(ActiveReleaseError),
     TooLarge,
 }
@@ -18,6 +19,7 @@ impl AppViewAssetsError {
             Self::NotFound => "App installation not found for this user. Use /app list to check the installation id.",
             Self::Inactive { data_kept: true } => "This App is uninstalled; its data is kept. Reinstall with /app update <installation-id> <package> before opening it.",
             Self::Inactive { data_kept: false } => "This App has no active release or retained data. Check /app status <installation-id> for a pending installation; otherwise install the package again with /app install <package>.",
+            Self::NoView => "This App has no view and runs in the background.",
             Self::Release(ActiveReleaseError::Untrusted) => "The App publisher is no longer trusted. Review publisher trust before opening it.",
             Self::Release(ActiveReleaseError::Invalid) => "The App's stored release failed verification. Reinstall a valid signed package before opening it.",
             Self::Release(ActiveReleaseError::Unavailable) => "The App is installed, but its stored package is unavailable. Reinstall the package with /app update <installation-id> <package> before opening it.",
@@ -82,18 +84,20 @@ impl DurableKernelStateStore {
                     ) => AppViewAssetsError::NotFound,
                     _ => AppViewAssetsError::Release(ActiveReleaseError::Storage),
                 })?;
-        if record.active.is_none() {
+        let Some(active) = record.active.as_ref() else {
             return Err(AppViewAssetsError::Inactive {
                 data_kept: record.retained.is_some(),
             });
+        };
+        if !active.release.has_view {
+            return Err(AppViewAssetsError::NoView);
         }
         let release = self
             .active_app_release(owner, installation)
             .map_err(AppViewAssetsError::Release)?;
         let verified = release.verify().map_err(AppViewAssetsError::Release)?;
-        let entry = verified
-            .manifest()
-            .ui
+        let ui = verified.manifest().ui.ok_or(AppViewAssetsError::NoView)?;
+        let entry = ui
             .entry
             .strip_prefix("ui/")
             .ok_or(AppViewAssetsError::Release(ActiveReleaseError::Invalid))?

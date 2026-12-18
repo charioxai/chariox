@@ -61,6 +61,16 @@ export function restoreProjectRequest(projectId: string) {
   return { RestoreProject: { project_id: projectId } }
 }
 
+// Requires local protocol 1041.
+export function listArchivedSessionsRequest() {
+  return { ListArchivedSessions: null }
+}
+
+// Requires local protocol 1041.
+export function restoreSessionRequest(sessionId: string) {
+  return { RestoreSession: { session_id: sessionId } }
+}
+
 export function listSessionsRequest() {
   return { ListSessions: null }
 }

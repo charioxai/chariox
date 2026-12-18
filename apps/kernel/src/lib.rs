@@ -19,9 +19,11 @@ pub mod connector;
 pub mod credential;
 pub(crate) mod debug_trace;
 // Device services run on the Linux services a phone's shell uses; elsewhere every area is absent.
-#[cfg(target_os = "linux")]
+// `--cfg chariox_device_unsupported` builds the off-Linux module on Linux, so CI without a Mac
+// type-checks it against the shared code that calls into `crate::device`.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub mod device;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
 #[path = "device/unsupported.rs"]
 pub mod device;
 pub mod dictation;
@@ -36,6 +38,7 @@ pub(crate) mod event_connection;
 pub mod execution_lease;
 pub mod extension;
 mod extension_package_security;
+pub(crate) mod folder_sync;
 pub(crate) mod git_observer;
 pub(crate) mod git_worktree_placement;
 pub mod history;

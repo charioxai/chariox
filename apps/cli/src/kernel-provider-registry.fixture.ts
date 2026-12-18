@@ -22,7 +22,7 @@ function entry(
 export function kernelProviderCommandCatalogs(): ProviderCommandCatalogs {
   return {
     antigravity: entry("antigravity", "Antigravity", [["antigravity", "Antigravity"]]),
-    claude: entry("claude", "Claude", [["claude-p", "Claude -p"], ["claude-headless", "Claude headless"]]),
+    claude: entry("claude", "Claude", [["claude-p", "Claude"], ["claude-headless", "Claude interactive"]]),
     codex: entry("codex", "Codex", [["codex", "Codex"]]),
     opencode: entry("opencode", "OpenCode", [["opencode", "OpenCode"]], true),
   }

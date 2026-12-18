@@ -1,0 +1,287 @@
+{
+  "contacts_list_paginated_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "list",
+        "query": "Harbour",
+        "limit": 500,
+        "offset": 50
+      }
+    }
+  },
+  "contacts_create_favorite_me_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "create",
+        "name": "Ana García",
+        "phones": [
+          {
+            "number": "+1 555 0101",
+            "label": "mobile"
+          }
+        ],
+        "emails": [
+          {
+            "address": "ana@example.org",
+            "label": "home"
+          }
+        ],
+        "organization": "Harbour Ltd",
+        "favorite": true,
+        "is_me": true
+      }
+    }
+  },
+  "contacts_update_favorite_me_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "update",
+        "id": "pas-id-675F1A2B00000001",
+        "name": "Ana García",
+        "phones": [
+          {
+            "number": "+1 555 0101",
+            "label": "mobile"
+          }
+        ],
+        "emails": [],
+        "favorite": true,
+        "is_me": false
+      }
+    }
+  },
+  "contacts_preview_import_text_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "preview_import",
+        "vcard_text": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana García\r\nEND:VCARD"
+      }
+    }
+  },
+  "contacts_preview_import_path_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "preview_import",
+        "path": "/home/mobian/Downloads/contacts.vcf"
+      }
+    }
+  },
+  "contacts_import_vcard_text_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "import_vcard",
+        "vcard_text": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana García\r\nEND:VCARD"
+      }
+    }
+  },
+  "contacts_import_vcard_path_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "import_vcard",
+        "path": "/home/mobian/Downloads/contacts.vcf"
+      }
+    }
+  },
+  "contacts_undo_import_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "undo_import",
+        "batch_id": "imp-0196e7a0-1234-4567-89ab-0123456789ab"
+      }
+    }
+  },
+  "contacts_export_vcard_all_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "export_vcard"
+      }
+    }
+  },
+  "contacts_export_vcard_ids_request": {
+    "Device": {
+      "command": {
+        "op": "contacts",
+        "action": "export_vcard",
+        "ids": [
+          "pas-id-675F1A2B00000001"
+        ]
+      }
+    }
+  },
+  "contacts_list_paginated": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "list",
+          "contacts": [
+            {
+              "id": "pas-id-675F1A2B00000001",
+              "name": "Ana García",
+              "phones": [
+                {
+                  "number": "+1 555 0101",
+                  "label": "mobile"
+                }
+              ],
+              "emails": [
+                {
+                  "address": "ana@example.org",
+                  "label": "home"
+                }
+              ],
+              "organization": "Harbour Ltd",
+              "favorite": true,
+              "is_me": true,
+              "photo_data_url": "data:image/png;base64,iVBORw0KGgo="
+            }
+          ],
+          "total": 120,
+          "next_offset": 51
+        }
+      }
+    }
+  },
+  "contacts_contact_extended": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "contact",
+          "contact": {
+            "id": "pas-id-675F1A2B00000001",
+            "name": "Ana García",
+            "phones": [
+              {
+                "number": "+1 555 0101",
+                "label": "mobile"
+              }
+            ],
+            "emails": [
+              {
+                "address": "ana@example.org",
+                "label": "home"
+              }
+            ],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd",
+            "favorite": true,
+            "is_me": true,
+            "photo_data_url": "data:image/png;base64,iVBORw0KGgo="
+          }
+        }
+      }
+    }
+  },
+  "contacts_import_preview": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "import_preview",
+          "total_in_file": 4,
+          "new_count": 1,
+          "merge_count": 1,
+          "unchanged_count": 1,
+          "skipped_count": 1,
+          "items": [
+            {
+              "action": "create",
+              "name": "Ben Okafor",
+              "phones": [
+                {
+                  "number": "+44 20 7946 0018",
+                  "label": "mobile"
+                }
+              ],
+              "emails": [],
+              "has_photo": true
+            },
+            {
+              "action": "merge",
+              "name": "Ana García",
+              "existing_id": "pas-id-675F1A2B00000001",
+              "existing_name": "Ana García",
+              "phones": [
+                {
+                  "number": "+1 555 0101",
+                  "label": "mobile"
+                }
+              ],
+              "emails": [
+                {
+                  "address": "ana@work.example",
+                  "label": "work"
+                }
+              ],
+              "has_photo": false
+            },
+            {
+              "action": "unchanged",
+              "name": "Clara Diaz",
+              "existing_id": "pas-id-675F1A2B00000002",
+              "existing_name": "Clara Diaz",
+              "phones": [],
+              "emails": [
+                {
+                  "address": "clara@example.org"
+                }
+              ],
+              "has_photo": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "contacts_imported": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "imported",
+          "batch_id": "imp-0196e7a0-1234-4567-89ab-0123456789ab",
+          "total_in_file": 4,
+          "created": 1,
+          "merged": 1,
+          "unchanged": 1,
+          "skipped": 1
+        }
+      }
+    }
+  },
+  "contacts_import_undone": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "import_undone",
+          "batch_id": "imp-0196e7a0-1234-4567-89ab-0123456789ab",
+          "removed": 1,
+          "restored": 1
+        }
+      }
+    }
+  },
+  "contacts_exported": {
+    "Device": {
+      "result": {
+        "op": "contacts",
+        "contacts": {
+          "kind": "exported",
+          "vcard_text": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana García\r\nEND:VCARD",
+          "count": 1
+        }
+      }
+    }
+  }
+}

@@ -126,6 +126,8 @@ impl KernelRuntimeState {
                     .as_u64()
             })
             .unwrap_or_else(crate::session::unix_epoch_ms);
+        let delivered_at_ms = crate::session::unix_epoch_ms();
+        let finish_to_inbox_ms = delivered_at_ms.saturating_sub(finished_at_ms);
         let event_answer = child_finished_answer(task, &outcome, deadline_reached, public_answer);
         let mut event = ledger::occurrence(
             parent.session_id(),
@@ -143,6 +145,8 @@ impl KernelRuntimeState {
                 ),
                 "outcome": outcome,
                 "finished_at_ms": finished_at_ms,
+                "delivered_at_ms": delivered_at_ms,
+                "finish_to_inbox_ms": finish_to_inbox_ms,
                 "deadline_reached": deadline_reached,
                 "resumes_at_ms": child.usage_limit_stop().and_then(|stop| match stop.state {
                     crate::agent::UsageLimitStopState::Armed { at_ms } => Some(at_ms),
@@ -153,6 +157,21 @@ impl KernelRuntimeState {
         );
         event.urgent = true;
         self.child_end_told(task, told_claim, Some(event))?;
+        crate::logging::info_with_fields(
+            "runtime.agent_lifecycle",
+            "delivered child_finished to parent inbox",
+            serde_json::json!({
+                "room_id": parent.session_id(),
+                "parent_agent_id": parent.id(),
+                "child_agent_id": child.id(),
+                "child_task_id": task.task_id,
+                "outcome_kind": outcome.kind,
+                "finished_at_ms": finished_at_ms,
+                "delivered_at_ms": delivered_at_ms,
+                "finish_to_inbox_ms": finish_to_inbox_ms,
+                "remote_execution": child.remote_execution().is_some(),
+            }),
+        );
         if parent.session_id() != task.room_id {
             // The delegate registration belongs to the parent Room. Its original receipt stays
             // with the child's task in its own Room.

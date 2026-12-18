@@ -26,8 +26,7 @@ pub(crate) fn error(message: impl Into<String>) -> DaemonError {
     }
 }
 fn sql(e: rusqlite::Error) -> DaemonError {
-    super::storage_full::observe(&e);
-    error(e.to_string())
+    super::storage_full::daemon_error("workflow.gate", &e)
 }
 fn encode(v: &impl Serialize) -> Result<String> {
     serde_json::to_string(v).map_err(|_| error("gate encoding failed"))
@@ -513,7 +512,7 @@ pub(super) fn execute(db: &mut Connection, request: Request) -> bool {
                     event_id:&format!("state_evt_{now}_{}",super::rand_suffix()),event_kind:"workflow.runtime.updated",timestamp_ms:now,
                     payload_json:&serde_json::json!({"reason":"workflow_gate_schedule_accepted","entry_id":entry.entry_id}).to_string(),
                     owner_id:session.host_daemon_id(),source_owner_id:session.owner_user_id(),session_id:session.id(),hot_entities:&encoded.hot_entities,
-                    workflow_runs:&encoded.workflow_runs,delivery_receipts:&encoded.delivery_receipts,prompt_state_jsons:&[],invocation_creator:None,
+                    workflow_runs:&encoded.workflow_runs,delivery_receipts:&encoded.delivery_receipts,prompt_state_jsons:&[],invocation_creator:None,peer_workflow_start:None,
                 }).map_err(sql)?;
                 Outcome::Scheduled(session)
             }
@@ -539,7 +538,7 @@ pub(super) fn execute(db: &mut Connection, request: Request) -> bool {
                     event_id:&format!("state_evt_{now}_{}",super::rand_suffix()),event_kind:"workflow.runtime.updated",timestamp_ms:now,
                     payload_json:&serde_json::json!({"reason":"workflow_gate_owner_enrolled","owner_id":session.owner_user_id()}).to_string(),
                     owner_id:session.host_daemon_id(),source_owner_id:session.owner_user_id(),session_id:session.id(),hot_entities:&encoded.hot_entities,
-                    workflow_runs:&encoded.workflow_runs,delivery_receipts:&encoded.delivery_receipts,prompt_state_jsons:&[],invocation_creator:None,
+                    workflow_runs:&encoded.workflow_runs,delivery_receipts:&encoded.delivery_receipts,prompt_state_jsons:&[],invocation_creator:None,peer_workflow_start:None,
                 }).map_err(sql)?;
                 Outcome::Unit
             }

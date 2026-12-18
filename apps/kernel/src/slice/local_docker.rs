@@ -305,54 +305,17 @@ pub fn run_local_docker_slice_action(
     if let Some(provider) = provider {
         command.env("CHARIOX_SLICE_AUTH_PROVIDER", provider);
     }
+    if matches!(
+        action,
+        LocalDockerSliceAction::ImportProviderAuth | LocalDockerSliceAction::RemoveProviderAuth
+    ) {
+        if let Some(account) = provider_account {
+            configure_account_identity_env(&mut command, account);
+        }
+    }
     if action == LocalDockerSliceAction::ImportProviderAuth {
         if let Some(account) = provider_account {
-            command
-                .env("CHARIOX_SLICE_ACCOUNT_OWNER", &account.owner_path_component)
-                .env("CHARIOX_SLICE_ACCOUNT_PROFILE", &account.profile_id);
-            if let Some(codex_home) = account.environment.get("CODEX_HOME") {
-                let source = Path::new(codex_home).join("auth.json");
-                configure_provider_input(
-                    &mut command,
-                    &mut broker_inputs,
-                    "CHARIOX_SLICE_CODEX_AUTH",
-                    &source,
-                    "codex-auth.json",
-                )?;
-            }
-            if let Some(data_home) = account.environment.get("XDG_DATA_HOME") {
-                let source = Path::new(data_home).join("opencode").join("auth.json");
-                configure_provider_input(
-                    &mut command,
-                    &mut broker_inputs,
-                    "CHARIOX_SLICE_OPENCODE_AUTH",
-                    &source,
-                    "opencode-auth.json",
-                )?;
-            }
-            if let Some(claude_config_dir) = account.environment.get("CLAUDE_CONFIG_DIR") {
-                let root = Path::new(claude_config_dir);
-                for (environment, source, name) in [
-                    (
-                        "CHARIOX_SLICE_CLAUDE_SETTINGS",
-                        root.join("settings.json"),
-                        "claude-settings.json",
-                    ),
-                    (
-                        "CHARIOX_SLICE_CLAUDE_STATS",
-                        root.join("stats-cache.json"),
-                        "claude-stats.json",
-                    ),
-                ] {
-                    configure_provider_input(
-                        &mut command,
-                        &mut broker_inputs,
-                        environment,
-                        &source,
-                        name,
-                    )?;
-                }
-            }
+            stage_account_provider_inputs(&mut command, &mut broker_inputs, account)?;
         }
         if broker::configured() && matches!(provider, Some("all" | "github")) {
             let github_token =
@@ -483,6 +446,78 @@ pub fn run_local_docker_slice_action(
             command_log_preview(&log_path)
         ),
     })
+}
+
+fn configure_account_identity_env(command: &mut Command, account: &LocalDockerProviderAccount) {
+    command
+        .env("CHARIOX_SLICE_ACCOUNT_OWNER", &account.owner_path_component)
+        .env("CHARIOX_SLICE_ACCOUNT_PROFILE", &account.profile_id);
+}
+
+fn stage_account_provider_inputs(
+    command: &mut Command,
+    broker_inputs: &mut Vec<broker::ProvisionerInput>,
+    account: &LocalDockerProviderAccount,
+) -> Result<(), DaemonError> {
+    configure_account_identity_env(command, account);
+    if let Some(codex_home) = account.environment.get("CODEX_HOME") {
+        let source = Path::new(codex_home).join("auth.json");
+        configure_provider_input(
+            command,
+            broker_inputs,
+            "CHARIOX_SLICE_CODEX_AUTH",
+            &source,
+            "codex-auth.json",
+        )?;
+    }
+    if let Some(data_home) = account.environment.get("XDG_DATA_HOME") {
+        let source = Path::new(data_home).join("opencode").join("auth.json");
+        configure_provider_input(
+            command,
+            broker_inputs,
+            "CHARIOX_SLICE_OPENCODE_AUTH",
+            &source,
+            "opencode-auth.json",
+        )?;
+    }
+    if let Some(claude_config_dir) = account.environment.get("CLAUDE_CONFIG_DIR") {
+        let root = Path::new(claude_config_dir);
+        for (environment, source, name) in [
+            (
+                "CHARIOX_SLICE_CLAUDE_SETTINGS",
+                root.join("settings.json"),
+                "claude-settings.json",
+            ),
+            (
+                "CHARIOX_SLICE_CLAUDE_STATS",
+                root.join("stats-cache.json"),
+                "claude-stats.json",
+            ),
+        ] {
+            configure_provider_input(command, broker_inputs, environment, &source, name)?;
+        }
+    }
+    if let Some(gemini_dir) = account
+        .environment
+        .get(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+    {
+        let auth_dir = Path::new(gemini_dir).join(crate::provider::ANTIGRAVITY_APP_DATA_DIR_NAME);
+        for (environment, source, name) in [
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN",
+                auth_dir.join("antigravity-oauth-token"),
+                "antigravity-oauth-token.txt",
+            ),
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE",
+                auth_dir.join("jetski_state.pbtxt"),
+                "antigravity-jetski-state.txt",
+            ),
+        ] {
+            configure_provider_input(command, broker_inputs, environment, &source, name)?;
+        }
+    }
+    Ok(())
 }
 
 fn configure_provider_input(
@@ -765,10 +800,17 @@ pub fn start_local_docker_slice_provider_login(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderAuthPaths {
+    codex: String,
+    opencode: String,
+    antigravity: String,
+}
+
 fn provider_auth_paths(
     account: Option<&LocalDockerProviderAccount>,
     protected: bool,
-) -> (String, String) {
+) -> ProviderAuthPaths {
     let root = if protected {
         "/var/lib/chariox/slice-private/provider-accounts"
     } else {
@@ -781,15 +823,19 @@ fn provider_auth_paths(
         .map(|account| account.profile_id.as_str())
         .unwrap_or("default");
     if protected || account.is_some() {
-        (
-            format!("{root}/{owner}/codex/{profile}/codex/auth.json"),
-            format!("{root}/{owner}/opencode/{profile}/data/opencode/auth.json"),
-        )
+        ProviderAuthPaths {
+            codex: format!("{root}/{owner}/codex/{profile}/codex/auth.json"),
+            opencode: format!("{root}/{owner}/opencode/{profile}/data/opencode/auth.json"),
+            antigravity: format!(
+                "{root}/{owner}/antigravity/{profile}/antigravity/antigravity-acp/antigravity-oauth-token"
+            ),
+        }
     } else {
-        (
-            "/home/slice/.codex/auth.json".to_string(),
-            "/home/slice/.local/share/opencode/auth.json".to_string(),
-        )
+        ProviderAuthPaths {
+            codex: "/home/slice/.codex/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
+        }
     }
 }
 
@@ -814,19 +860,21 @@ pub fn inspect_local_docker_slice_provider_auth(
             message: format!("failed to verify provider auth layout: {error}"),
         }
     })?;
-    let (codex_path, opencode_path) = provider_auth_paths(provider_account, protected);
+    let paths = provider_auth_paths(provider_account, protected);
     let checks = match provider {
         "all" => vec![
-            ("codex", codex_path.as_str()),
-            ("opencode", opencode_path.as_str()),
+            ("codex", paths.codex.as_str()),
+            ("opencode", paths.opencode.as_str()),
+            ("antigravity", paths.antigravity.as_str()),
         ],
-        "codex" => vec![("codex", codex_path.as_str())],
-        "opencode" => vec![("opencode", opencode_path.as_str())],
+        "codex" => vec![("codex", paths.codex.as_str())],
+        "opencode" => vec![("opencode", paths.opencode.as_str())],
+        "antigravity" => vec![("antigravity", paths.antigravity.as_str())],
         // Claude setup tokens are launch-scoped vault values, not worker files.
         "claude" => Vec::new(),
         "github" => Vec::new(),
         value if value.starts_with("opencode:") => {
-            vec![("opencode", opencode_path.as_str())]
+            vec![("opencode", paths.opencode.as_str())]
         }
         _ => {
             return Err(DaemonError::LocalTransport {

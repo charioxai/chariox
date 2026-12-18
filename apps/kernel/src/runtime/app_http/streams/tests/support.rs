@@ -41,8 +41,6 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-static NO_VAULT: crate::runtime::app_http::FixtureVault =
-    crate::runtime::app_http::FixtureVault(None);
 impl Fixture {
     /// Accounts of an installation that has none and a Vault that holds nothing.
     pub(super) fn accounts(&self) -> crate::runtime::app_http::account::Accounts<'_> {
@@ -50,7 +48,7 @@ impl Fixture {
             store: &self.store,
             owner: "owner",
             installation: "installation",
-            vault: &NO_VAULT,
+            vault: Arc::new(crate::runtime::app_http::FixtureVault(None)),
         }
     }
     pub(super) fn new() -> Self {

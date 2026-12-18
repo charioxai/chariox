@@ -152,14 +152,21 @@ impl KernelRuntimeState {
         Ok(PeerFiles::new(format!("The machine `{name}`"), link))
     }
 
-    /// The Cloud account whose kernels this one may reach.
+    /// The Cloud account (or private relay owner) whose kernels this one may reach.
     pub(super) fn file_peer_owner(&self) -> Result<String, DaemonError> {
         let config = self.owned.config_projection.snapshot();
         let owner = config
             .cloud_relay
             .as_ref()
             .map(|profile| profile.user_id.clone())
-            .filter(|owner| !owner.is_empty());
+            .filter(|owner| !owner.is_empty())
+            .or_else(|| {
+                config
+                    .relay_url
+                    .as_ref()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(|_| self.owned.config_projection.local_owner_user_id())
+            });
         #[cfg(test)]
         let owner = owner.or_else(|| Some("test-owner".to_owned()));
         owner.ok_or_else(|| {

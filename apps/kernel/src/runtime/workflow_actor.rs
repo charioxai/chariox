@@ -25,6 +25,7 @@ struct WorkflowCommandEnvelope {
     telemetry: LaneCommandTrace,
     caller_user_id: String,
     caller_metaagent_id: Option<String>,
+    idempotency_key: Option<String>,
     command_state: KernelRuntimeState,
     request: LocalDaemonRequest,
     /// A revocable transport's mark that this command has not begun: a cancelled one is skipped.
@@ -88,6 +89,7 @@ impl WorkflowRuntime {
         let (result_tx, result_rx) = oneshot::channel();
         let caller_user_id = command_workflow_actor_user_id(&command);
         let caller_metaagent_id = command.caller.metaagent_id.clone();
+        let idempotency_key = command.idempotency_key.clone();
         let command_state = self
             .store
             .state
@@ -108,6 +110,7 @@ impl WorkflowRuntime {
             telemetry: telemetry.clone(),
             caller_user_id,
             caller_metaagent_id,
+            idempotency_key,
             command_state,
             request,
             start_gate,
@@ -236,9 +239,15 @@ impl WorkflowRuntimeStore {
         request: LocalDaemonRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        idempotency_key: Option<String>,
     ) -> WorkflowStoreExecutionResult {
         self.state
-            .execute_workflow_request(request, caller_user_id, caller_metaagent_id)
+            .execute_workflow_request_with_idempotency(
+                request,
+                caller_user_id,
+                caller_metaagent_id,
+                idempotency_key,
+            )
             .await
     }
 }
@@ -296,6 +305,7 @@ async fn run_workflow_command_lane(
                                 envelope.request,
                                 envelope.caller_user_id,
                                 envelope.caller_metaagent_id,
+                                envelope.idempotency_key,
                             )
                             .await;
                         // MP-08 / MP-11: the interrupt handler checks authority through
@@ -356,10 +366,16 @@ impl WorkflowRuntimeCommandExecutor {
         request: LocalDaemonRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        idempotency_key: Option<String>,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let (result, projected_session) = self
             .store
-            .execute_workflow_request(request, caller_user_id, caller_metaagent_id)
+            .execute_workflow_request(
+                request,
+                caller_user_id,
+                caller_metaagent_id,
+                idempotency_key,
+            )
             .await;
         if let Some(session) = projected_session {
             publish_session_runtime_projection(

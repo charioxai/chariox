@@ -354,10 +354,13 @@ async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and
 {
     let phone = Phone::new("calls-book-place").await;
     let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
         session_id: "room".into(),
         agent_id: "agent".into(),
         instruction: "ask for help".into(),
         opening: None,
+        context: Default::default(),
     };
     for number in ["112", "+112", "911", " 1 1 0 "] {
         let outcome = phone
@@ -460,4 +463,74 @@ async fn a_call_already_answered_when_the_kernel_starts_is_the_persons_without_p
     );
     assert!(phone.bridge.started_history().is_empty());
     assert!(phone.service.reconcile(12 * 60).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sim_loss_blocks_ordinary_dialing_until_fresh_registration() {
+    let phone = Phone::new("calls-book-sim-loss").await;
+    for state in ["locked", "failed", "searching", "enabled", "unknown"] {
+        phone.modem.simulate_service_state(state);
+        let refused = phone
+            .service
+            .place("12345", person("phone"))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), "call_service_unavailable");
+        assert!(phone.modem.list_calls("0").await.unwrap().is_empty());
+    }
+    phone.modem.simulate_service_state("registered");
+    phone.service.place("12345", person("phone")).await.unwrap();
+    assert_eq!(phone.modem.list_calls("0").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sim_loss_never_blocks_a_persons_emergency_dial_on_the_mock_modem() {
+    let phone = Phone::new("calls-book-emergency-service").await;
+    phone.modem.simulate_service_state("searching");
+    phone.service.place("112", person("phone")).await.unwrap();
+    assert_eq!(phone.modem.list_calls("0").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn row_1371_contact_lookup_runs_at_most_once_per_unknown_caller() {
+    let phone = Phone::new("calls-book-contact-lookup-once").await;
+    let placed = phone
+        .service
+        .place("+491709999999", person("phone"))
+        .await
+        .unwrap();
+    assert!(phone.service.needs_contact_lookup(&placed.call_id));
+    phone.service.record_contact_lookup(&placed.call_id, None);
+    assert!(
+        !phone.service.needs_contact_lookup(&placed.call_id),
+        "unknown caller must not trigger repeated Contacts fetches on subsequent call updates"
+    );
+    assert_eq!(
+        phone
+            .service
+            .open_call(&placed.call_id)
+            .unwrap()
+            .contact_name,
+        None
+    );
+
+    let known = phone
+        .service
+        .place("+491708888888", person("phone"))
+        .await
+        .unwrap();
+    assert!(phone.service.needs_contact_lookup(&known.call_id));
+    phone
+        .service
+        .record_contact_lookup(&known.call_id, Some("Ana Silva"));
+    assert!(!phone.service.needs_contact_lookup(&known.call_id));
+    assert_eq!(
+        phone
+            .service
+            .open_call(&known.call_id)
+            .unwrap()
+            .contact_name
+            .as_deref(),
+        Some("Ana Silva")
+    );
 }

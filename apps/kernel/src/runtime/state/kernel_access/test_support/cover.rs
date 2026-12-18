@@ -42,7 +42,7 @@ fn ready_pid(file: &std::path::Path) -> u32 {
 /// A process the test process did not start (the kernel's own descendants are never
 /// covered): the launcher exits at once, so `script` is orphaned, and `file` receives
 /// its pid. `script` ends in `exec sleep`; the pid is returned once it has.
-fn detached(dir: &std::path::Path, name: &str, script: &str) -> u32 {
+pub(super) fn detached(dir: &std::path::Path, name: &str, script: &str) -> u32 {
     let file = dir.join(name);
     let status = Command::new("sh")
         .args(["-c", "sh -c \"$0\" >/dev/null 2>&1 &"])
@@ -58,7 +58,7 @@ fn background_pid(dir: &std::path::Path) -> u32 {
     ready_pid(&dir.join("background"))
 }
 
-fn kill_pid(pid: u32) {
+pub(super) fn kill_pid(pid: u32) {
     assert!(pid > 1);
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     let started = Instant::now();
@@ -70,6 +70,7 @@ fn kill_pid(pid: u32) {
 fn summary(holder: &ProcessIdentity) -> KernelAccessGrant {
     KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: "cover".into(),
         owner_user_id: "local".into(),
         holder_pid: holder.pid,

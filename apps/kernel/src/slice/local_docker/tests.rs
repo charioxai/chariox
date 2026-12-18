@@ -8,20 +8,112 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         profile_id: "profile-synthetic".to_string(),
         environment: Default::default(),
     };
-    assert_eq!(provider_auth_paths(Some(&account),true),
-        ("/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
-         "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string()));
     assert_eq!(
-        provider_auth_paths(None, true).0,
+        provider_auth_paths(Some(&account), true),
+        ProviderAuthPaths {
+            codex: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
+            opencode: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string(),
+            antigravity: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity-oauth-token".to_string(),
+        }
+    );
+    assert_eq!(
+        provider_auth_paths(None, true).codex,
         "/var/lib/chariox/slice-private/provider-accounts/local-user/codex/default/codex/auth.json"
     );
-    assert_eq!(provider_auth_paths(Some(&account),false).0,"/home/slice/.chariox/daemon/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json");
+    assert_eq!(
+        provider_auth_paths(None, true).antigravity,
+        "/var/lib/chariox/slice-private/provider-accounts/local-user/antigravity/default/antigravity/antigravity-acp/antigravity-oauth-token"
+    );
+    assert_eq!(
+        provider_auth_paths(Some(&account), false).codex,
+        "/home/slice/.chariox/daemon/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json"
+    );
+    assert_eq!(
+        provider_auth_paths(Some(&account), false).antigravity,
+        "/home/slice/.chariox/daemon/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity-oauth-token"
+    );
     assert_eq!(
         provider_auth_paths(None, false),
-        (
-            "/home/slice/.codex/auth.json".to_string(),
-            "/home/slice/.local/share/opencode/auth.json".to_string()
-        )
+        ProviderAuthPaths {
+            codex: "/home/slice/.codex/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
+        }
+    );
+}
+
+#[test]
+fn antigravity_account_staging_binds_oauth_token_and_jetski_state() {
+    let root = test_root("antigravity-account-staging");
+    let gemini_dir = root.join("antigravity");
+    let auth_dir = gemini_dir.join(crate::provider::ANTIGRAVITY_APP_DATA_DIR_NAME);
+    std::fs::create_dir_all(&auth_dir).expect("auth dir should create");
+    let token_path = auth_dir.join("antigravity-oauth-token");
+    let state_path = auth_dir.join("jetski_state.pbtxt");
+    std::fs::write(&token_path, b"synthetic-oauth-token").expect("oauth token should write");
+    std::fs::write(&state_path, b"tier: \"pro\"\n").expect("jetski state should write");
+
+    let account = LocalDockerProviderAccount {
+        owner_path_component: "owner-synthetic".to_string(),
+        profile_id: "agy-work".to_string(),
+        environment: std::collections::BTreeMap::from([(
+            crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            gemini_dir.display().to_string(),
+        )]),
+    };
+
+    let mut command = Command::new("slice-provisioner");
+    let mut broker_inputs = Vec::new();
+    stage_account_provider_inputs(&mut command, &mut broker_inputs, &account)
+        .expect("antigravity account staging should succeed");
+
+    let envs = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_OWNER").map(String::as_str),
+        Some("owner-synthetic")
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_PROFILE")
+            .map(String::as_str),
+        Some("agy-work")
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN")
+            .map(PathBuf::from),
+        Some(token_path)
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE")
+            .map(PathBuf::from),
+        Some(state_path)
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remove_provider_auth_sets_account_owner_and_profile_env() {
+    let account = LocalDockerProviderAccount {
+        owner_path_component: "owner-synthetic".to_string(),
+        profile_id: "agy-work".to_string(),
+        environment: Default::default(),
+    };
+    let mut command = Command::new("slice-provisioner");
+    configure_account_identity_env(&mut command, &account);
+    let envs = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_OWNER").map(String::as_str),
+        Some("owner-synthetic")
+    );
+    assert_eq!(
+        envs.get("CHARIOX_SLICE_ACCOUNT_PROFILE")
+            .map(String::as_str),
+        Some("agy-work")
     );
 }
 
@@ -1597,10 +1689,14 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-node-worker /chariox-app-node-worker",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libva.so.2 /libva.so.2",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libva-drm.so.2 /libva-drm.so.2",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libdrm.so.2 /libdrm.so.2",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /COPYING.VAAPI-MIT",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt",
         ],
-        "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg libraries with their license and notice"
+        "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg and MIT VAAPI/DRM libraries with their licenses and notice"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
     assert!(script.contains("because its worker image is stale"));
@@ -3541,4 +3637,119 @@ fn browser_admission_http_fixture_replies_before_input_eof() {
         .unwrap();
     assert!(response.starts_with("HTTP/1.1 404"));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn row319_second_restore_of_quarantined_backup_gives_plain_reason_without_raw_enoent() {
+    crate::test_support::isolated_env_test!();
+    use sha2::Digest as _;
+
+    let _environment = crate::env_lock::lock();
+    let root = test_root("row319-quarantined-second-restore");
+    let bad_dir = root.join("bad");
+    let good_dir = root.join("good");
+    std::fs::create_dir_all(&bad_dir).expect("bad backup directory should create");
+    std::fs::create_dir_all(&good_dir).expect("good backup directory should create");
+
+    let good_manifest = good_dir.join("manifest.json");
+    let good_archive = good_dir.join("home.tar.zst");
+    std::fs::write(&good_archive, b"known-good").expect("good archive should write");
+    let mut good_backup = backup_record(good_manifest.display().to_string());
+    good_backup.id = "backup-good".to_string();
+    good_backup.name = "good-snap".to_string();
+    good_backup.created_at_ms = 1_000;
+    good_backup.home_archive_path = good_archive.display().to_string();
+    good_backup.size_bytes = Some(10);
+    good_backup.home_archive_sha256 = Some(format!("{:x}", sha2::Sha256::digest(b"known-good")));
+    good_backup.image_id = Some(format!("sha256:{}", "a".repeat(64)));
+    std::fs::write(
+        &good_manifest,
+        serde_json::to_vec_pretty(&good_backup).expect("good backup should encode"),
+    )
+    .expect("good manifest should write");
+
+    let manifest = bad_dir.join("manifest.json");
+    let archive = bad_dir.join("home.tar.zst");
+    std::fs::write(&archive, b"corrupt").expect("corrupt archive should write");
+    let mut backup = backup_record(manifest.display().to_string());
+    backup.id = "backup-damaged".to_string();
+    backup.name = "damaged-snap".to_string();
+    backup.created_at_ms = 2_000;
+    backup.home_archive_path = archive.display().to_string();
+    backup.size_bytes = Some(7);
+    backup.home_archive_sha256 = Some(format!("{:x}", sha2::Sha256::digest(b"correct")));
+    backup.image_id = Some(format!("sha256:{}", "0".repeat(64)));
+    std::fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&backup).expect("backup should encode"),
+    )
+    .expect("backup manifest should write");
+
+    let first_error = validate_local_docker_slice_backup(&test_record(), &backup)
+        .expect_err("first restore of corrupt backup must quarantine it");
+    assert!(
+        first_error.to_string().contains("quarantined"),
+        "{first_error}"
+    );
+
+    let stale_corrupt_dir = root.join("newer-corrupt");
+    std::fs::create_dir_all(&stale_corrupt_dir).expect("newer corrupt dir should create");
+    let stale_corrupt_manifest = stale_corrupt_dir.join("manifest.json");
+    let stale_corrupt_archive = stale_corrupt_dir.join("home.tar.zst");
+    std::fs::write(&stale_corrupt_archive, b"tampered-bytes")
+        .expect("newer corrupt archive should write");
+    let mut newer_corrupt_backup = backup_record(stale_corrupt_manifest.display().to_string());
+    newer_corrupt_backup.id = "backup-newer-corrupt".to_string();
+    newer_corrupt_backup.name = "newer-corrupt-snap".to_string();
+    newer_corrupt_backup.created_at_ms = 1_500;
+    newer_corrupt_backup.home_archive_path = stale_corrupt_archive.display().to_string();
+    newer_corrupt_backup.size_bytes = Some(14);
+    newer_corrupt_backup.home_archive_sha256 =
+        Some(format!("{:x}", sha2::Sha256::digest(b"expected-bytes")));
+    newer_corrupt_backup.image_id = Some(format!("sha256:{}", "a".repeat(64)));
+    std::fs::write(
+        &stale_corrupt_manifest,
+        serde_json::to_vec_pretty(&newer_corrupt_backup)
+            .expect("newer corrupt backup should encode"),
+    )
+    .expect("newer corrupt manifest should write");
+
+    let with_good_error = state::validate_local_docker_slice_backup_with_fallbacks(
+        &test_record(),
+        &backup,
+        &[good_backup.clone(), newer_corrupt_backup],
+    )
+    .expect_err("second restore of already-quarantined backup must fail clearly");
+    let with_good_message = with_good_error.to_string();
+    assert!(
+        with_good_message.contains("set aside as damaged"),
+        "expected plain quarantined reason, got: {with_good_message}"
+    );
+    assert!(
+        with_good_message.contains("good-snap") && with_good_message.contains("backup-good"),
+        "expected error to skip newer corrupt candidate and name older intact backup, got: {with_good_message}"
+    );
+    assert!(
+        !with_good_message.contains("newer-corrupt-snap")
+            && !with_good_message.contains("backup-newer-corrupt"),
+        "corrupt local candidate must not be recommended as last good backup: {with_good_message}"
+    );
+    assert!(
+        !with_good_message.contains("ENOENT")
+            && !with_good_message.contains("/proc/")
+            && !with_good_message.contains("os error 2"),
+        "raw OS/procfs error must not leak: {with_good_message}"
+    );
+
+    let without_good_error = validate_local_docker_slice_backup(&test_record(), &backup)
+        .expect_err("second restore with no fallback backup must still fail clearly");
+    let without_good_message = without_good_error.to_string();
+    assert!(
+        without_good_message.contains("set aside as damaged")
+            && without_good_message.contains("no earlier good backup"),
+        "expected plain no-fallback reason, got: {without_good_message}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

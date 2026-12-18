@@ -108,12 +108,32 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 20);
+    assert_eq!(catalogue().len(), 21);
     assert_eq!(
         names.len(),
         catalogue().len(),
         "every catalogue name is unique"
     );
+}
+
+#[test]
+fn an_agent_can_open_an_installed_app_by_name_or_id() {
+    let open = declared("app.open_installed");
+    assert_eq!(open.effect, chariox_app_package::v2::UiActionEffect::Write);
+    assert_eq!(open.input_schema["required"], json!(["app"]));
+    assert_eq!(open.input_schema["additionalProperties"], json!(false));
+    let properties = open.input_schema["properties"].as_object().unwrap();
+    assert_eq!(
+        properties.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["app", "machine"],
+        "an App by name or id, on a machine by name or id"
+    );
+    // The dock's own `app.open` keeps its fixed list: Camera is an installed App, not a dock tile.
+    let dock = declared("app.open");
+    let dock_apps = dock.input_schema["properties"]["app"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!dock_apps.iter().any(|app| app == "camera"));
 }
 
 #[test]

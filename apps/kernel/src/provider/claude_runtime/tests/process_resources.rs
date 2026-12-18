@@ -116,8 +116,9 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     let reason = result.terminal_failure.unwrap_or_default();
     if memory_limit {
         assert!(
-            reason.contains("memory limit") && reason.contains("33554432"),
-            "the stream must name its 32 MiB limit: {reason}"
+            reason.contains("owner-set memory cap of 32 MiB")
+                && reason.contains("set by the owner"),
+            "the stream must name its owner-set 32 MiB memory cap: {reason}"
         );
     } else {
         assert!(
@@ -164,8 +165,11 @@ fn claude_the_memory_controller_killed_ends_its_turn_naming_the_limit() {
             endpoint_mode: AgentEndpointMode::External,
             process_label: "claude:stream-json".into(),
             pty_target: None,
-            pty_program: Some("/bin/sleep".into()),
-            pty_args: vec!["30".into()],
+            // `initialize_claude_runtime` appends `--session-id <uuid>`; `exec /bin/sleep 30`
+            // ignores those extra shell args and keeps one PID for the SIGKILL below instead
+            // of letting GNU/uutils `sleep` exit 1 on an unknown flag.
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec!["-c".into(), "exec /bin/sleep 30".into(), "claude".into()],
             pty_env: Default::default(),
             pty_env_remove: Vec::new(),
             working_directory: None,

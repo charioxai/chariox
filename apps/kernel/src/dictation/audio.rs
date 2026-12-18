@@ -190,11 +190,68 @@ impl AudioUploads {
     }
 }
 
-/// Converts little-endian signed 16-bit PCM to the float samples whisper expects.
+/// Target RMS level for utterance-level AGC before local recognition (-18 dBFS), capped so
+/// quiet mic speech becomes clear without clipping loud speech or amplifying silence.
+const SPEECH_AGC_MIN_RMS: f32 = 0.001_259; // -58 dBFS
+const SPEECH_AGC_TARGET_RMS: f32 = 0.125_893; // -18 dBFS
+const SPEECH_AGC_MAX_GAIN: f32 = 7.943_282; // +18 dB
+const SPEECH_AGC_PEAK_CEILING: f32 = 0.891_251; // -1 dBFS
+
+/// Leading/trailing silence padding (250 ms at 16 kHz) added before Whisper inference so
+/// tightly-cropped utterances keep clean acoustic boundaries.
+pub(crate) const WHISPER_PAD_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 4;
+
+/// Converts little-endian signed 16-bit PCM to the float samples local engines expect.
 pub(crate) fn pcm16_to_f32(pcm: &[u8]) -> Vec<f32> {
     pcm.as_chunks::<2>()
         .0
         .iter()
         .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
         .collect()
+}
+
+/// Applies peak-safe utterance-level AGC to lift quiet speech toward `-18 dBFS` RMS before
+/// local recognition. Returns the applied gain in dB (`0.0` when unchanged).
+pub(crate) fn normalize_speech_pcm(samples: &mut [f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &sample in samples.iter() {
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += f64::from(sample) * f64::from(sample);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    if rms <= SPEECH_AGC_MIN_RMS || rms >= SPEECH_AGC_TARGET_RMS || peak <= 0.0 {
+        return 0.0;
+    }
+    let desired = (SPEECH_AGC_TARGET_RMS / rms).min(SPEECH_AGC_MAX_GAIN);
+    let safe_peak_gain = SPEECH_AGC_PEAK_CEILING / peak;
+    let gain = desired.min(safe_peak_gain).max(1.0);
+    if gain <= 1.01 {
+        return 0.0;
+    }
+    for sample in samples.iter_mut() {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+    20.0 * gain.log10()
+}
+
+/// Converts 16 kHz mono s16le PCM to float, applies peak-safe AGC, and optionally pads
+/// 250 ms of leading and trailing silence for Whisper.
+pub(crate) fn prepare_local_samples(pcm: &[u8], pad_whisper_silence: bool) -> Vec<f32> {
+    let mut speech = pcm16_to_f32(pcm);
+    normalize_speech_pcm(&mut speech);
+    if !pad_whisper_silence {
+        return speech;
+    }
+    let mut padded = Vec::with_capacity(speech.len() + WHISPER_PAD_SAMPLES * 2);
+    padded.resize(WHISPER_PAD_SAMPLES, 0.0);
+    padded.append(&mut speech);
+    padded.resize(padded.len() + WHISPER_PAD_SAMPLES, 0.0);
+    padded
 }

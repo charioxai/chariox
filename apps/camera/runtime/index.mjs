@@ -1,0 +1,110 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import deviceCamera from 'chariox:app/device-camera@1.2.0';
+
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function loadUiActions() {
+  try {
+    const raw = fs.readFileSync(path.join(APP_ROOT, 'schemas', 'ui-actions.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed?.uiActions) ? parsed.uiActions : [];
+  } catch {
+    return [];
+  }
+}
+
+const uiActions = loadUiActions();
+
+// The window the person sees (viewfinder or album) belongs to the open Camera view, so an agent asks for it here and the
+// view follows on its next poll: every answer that carries the camera state also carries the latest request.
+const VIEWS = new Set(['viewfinder', 'album']);
+let viewRequest = null;
+
+function withViewRequest(result) {
+  if (!viewRequest || !result || typeof result !== 'object' || !result.state || typeof result.state !== 'object') return result;
+  return { ...result, state: { ...result.state, view_request: { seq: viewRequest.seq, view: viewRequest.view, age_ms: Date.now() - viewRequest.at } } };
+}
+
+const camera = async (payload) => withViewRequest(await deviceCamera.call(payload));
+
+function cleanObject(obj) {
+  if (!obj || typeof obj !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && v !== null) out[k] = v;
+  }
+  return out;
+}
+
+export default {
+  tools: {
+    view_actions: async () => ({ actions: uiActions }),
+    view_state: async () => {
+      const res = await camera({ action: 'status' });
+      return {
+        revision: res?.state?.revision ?? 0,
+        state: res?.state ?? null,
+      };
+    },
+    view_changes: async (input) => {
+      const since = Number(input?.since ?? 0);
+      // Keep worker RPC non-blocking: return immediately if already changed, or wait briefly.
+      const waitMs = Math.max(0, Math.min(Number(input?.waitMs ?? 0), 250));
+      const res = await deviceCamera.waitChange(since, waitMs);
+      return {
+        latest: res?.revision ?? since,
+        dropped: false,
+        changes: res?.changed ? [{ kind: 'camera_state', revision: res.revision }] : [],
+      };
+    },
+    camera_status: async () => camera({ action: 'status' }),
+    camera_list: async () => deviceCamera.call({ action: 'list' }),
+    camera_set_settings: async (input) =>
+      camera({ action: 'set_settings', ...cleanObject(input) }),
+    camera_viewfinder_start: async (input) =>
+      camera({ action: 'start_viewfinder', ...cleanObject(input) }),
+    camera_viewfinder_stop: async () => deviceCamera.call({ action: 'stop_viewfinder' }),
+    camera_preview_frame: async () => camera({ action: 'preview_frame' }),
+    camera_capture_photo: async (input) =>
+      camera({ action: 'capture_photo', ...cleanObject(input) }),
+    camera_capture_video: async (input) =>
+      camera({ action: 'capture_video', ...cleanObject(input) }),
+    camera_gallery: async (input) =>
+      camera({ action: 'gallery', ...cleanObject(input) }),
+    camera_read_media: async (input) =>
+      deviceCamera.call({ action: 'read_media', path: String(input?.path ?? '') }),
+    camera_delete_media: async (input) =>
+      deviceCamera.call({ action: 'delete_media', path: String(input?.path ?? '') }),
+    camera_open_view: async (input) => {
+      const view = typeof input?.view === 'string' ? input.view : '';
+      if (!VIEWS.has(view)) {
+        const err = new Error('camera_open_view needs view "viewfinder" or "album"');
+        err.code = 'INVALID_INPUT';
+        throw err;
+      }
+      viewRequest = { seq: (viewRequest?.seq ?? 0) + 1, view, at: Date.now() };
+      return { ok: true, view };
+    },
+    camera_set_policy: async (input) =>
+      deviceCamera.call({ action: 'set_policy', allow_agents: input?.allow_agents }),
+  },
+  events: {},
+  lifecycle: {
+    async startup() {
+      return { started: true };
+    },
+    async health_check() {
+      return { status: 'ok' };
+    },
+    async shutdown() {
+      try {
+        await deviceCamera.call({ action: 'stop_viewfinder' });
+      } catch {
+        // Ignore shutdown errors if viewfinder was already closed.
+      }
+      return { stopped: true };
+    },
+  },
+};

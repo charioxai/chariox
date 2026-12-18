@@ -208,9 +208,19 @@ fn summarize_meta_command_response(
             "type": "AgentFocused",
             "agent": summarize_meta_agent(agent),
         }),
-        LocalDaemonResponse::ProviderAccountCopyOffers { offers } => serde_json::json!({
-            "type": "ProviderAccountCopyOffers", "offers": offers,
-        }),
+        LocalDaemonResponse::ProviderAccountCopyOffers {
+            offers,
+            unavailable_peers,
+        } => {
+            let mut payload = serde_json::json!({
+                "type": "ProviderAccountCopyOffers",
+                "offers": offers,
+            });
+            if !unavailable_peers.is_empty() {
+                payload["unavailable_peers"] = serde_json::json!(unavailable_peers);
+            }
+            payload
+        }
         LocalDaemonResponse::ProviderAccountCopied { receipt } => serde_json::json!({
             "type": "ProviderAccountCopied", "receipt": receipt,
         }),
@@ -410,6 +420,20 @@ fn summarize_meta_command_response(
             "workflow": summarize_meta_workflow(workflow),
             "endpoint": summarize_meta_workflow_endpoint(endpoint),
         }),
+        // Waiting invocations name their ids, so an agent can raise one with `workflow queue move`.
+        LocalDaemonResponse::QueuedWorkflowPromptsListed { queued_prompts } => serde_json::json!({
+            "type": "QueuedWorkflowPromptsListed",
+            "queued_prompts": queued_prompts
+                .iter()
+                .map(summarize_meta_queued_prompt)
+                .collect::<Vec<_>>(),
+        }),
+        LocalDaemonResponse::QueuedWorkflowPromptUpdated { queued_prompt, .. } => {
+            serde_json::json!({
+                "type": "QueuedWorkflowPromptUpdated",
+                "queued_prompt": summarize_meta_queued_prompt(queued_prompt),
+            })
+        }
         LocalDaemonResponse::WorkflowRunsListed {
             workflow_runs,
             next_cursor,

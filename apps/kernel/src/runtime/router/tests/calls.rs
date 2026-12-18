@@ -608,7 +608,7 @@ fn agent_answers_is_offered_and_until_agents_take_calls_it_leaves_the_call_ringi
         .iter()
         .find(|choice| choice.id() == "agent_answers")
         .expect("Agent answers is offered");
-    assert_eq!(agent_answers.label(), "Agent answers");
+    assert_eq!(agent_answers.label(), "Let agent answer");
 
     harness
         .dispatch_with_caller(

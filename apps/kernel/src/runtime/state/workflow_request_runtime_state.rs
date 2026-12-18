@@ -18,8 +18,32 @@ impl KernelRuntimeState {
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
     ) {
+        self.execute_workflow_request_with_idempotency(
+            request,
+            caller_user_id,
+            caller_metaagent_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_workflow_request_with_idempotency(
+        &self,
+        request: LocalDaemonRequest,
+        caller_user_id: String,
+        caller_metaagent_id: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> (
+        Result<LocalDaemonResponse, DaemonError>,
+        Option<crate::session::RuntimeSession>,
+    ) {
         self.with_room_request_origin(caller_metaagent_id.as_deref(), &request)
-            .boxed_admitted_workflow_request(request, caller_user_id, caller_metaagent_id)
+            .boxed_admitted_workflow_request(
+                request,
+                caller_user_id,
+                caller_metaagent_id,
+                idempotency_key,
+            )
             .await
     }
 
@@ -39,11 +63,13 @@ impl KernelRuntimeState {
         request: LocalDaemonRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        idempotency_key: Option<String>,
     ) -> AdmittedWorkflowRequestFuture {
         Box::pin(self.execute_admitted_workflow_request(
             request,
             caller_user_id,
             caller_metaagent_id,
+            idempotency_key,
         ))
     }
 
@@ -52,6 +78,7 @@ impl KernelRuntimeState {
         request: LocalDaemonRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        idempotency_key: Option<String>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
@@ -527,7 +554,14 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::UpdateWorkflowPromptQueue(request) => {
+                let session_id = request.session_id.clone();
                 let result = owned.workflow_update_prompt_queue(request);
+                // A queue that opens or rises may hold invocations that can start now.
+                if result.is_ok() {
+                    self.spawn_workflow_prompt_dispatches(
+                        owned.workflow_maybe_start_next_queued_prompt(&session_id),
+                    );
+                }
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -540,7 +574,14 @@ impl KernelRuntimeState {
                 (owned.workflow_list_queued_prompts(request), None)
             }
             LocalDaemonRequest::UpdateQueuedWorkflowPrompt(request) => {
+                let session_id = request.session_id.clone();
                 let result = owned.workflow_update_queued_prompt(request);
+                // A raised invocation may now be the one that starts next.
+                if result.is_ok() {
+                    self.spawn_workflow_prompt_dispatches(
+                        owned.workflow_maybe_start_next_queued_prompt(&session_id),
+                    );
+                }
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -559,11 +600,12 @@ impl KernelRuntimeState {
                 None,
             ),
             LocalDaemonRequest::InvokeWorkflowEndpoint(request) => {
-                self.execute_workflow_invoke_endpoint_request(
+                self.execute_workflow_invoke_endpoint_request_with_dedupe(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
                     None,
+                    idempotency_key.as_deref(),
                 )
                 .await
             }
