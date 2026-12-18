@@ -12,7 +12,7 @@
   "claude_worker_core_json_bytes": 2885,
   "claude_worker_server_instructions_bytes": 538,
   "claude_worker_runtime_note_bytes": 685,
-  "hidden_runtime_note_bytes": 5264,
+  "hidden_runtime_note_bytes": 5263,
   "codex_tools_listed": 157,
   "codex_tools_list_json_bytes": 132516,
   "opencode_tools_listed": 4,
