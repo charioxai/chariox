@@ -152,9 +152,15 @@ fn strip_agent_ids_and_phone_numbers(input: &str) -> String {
 fn split_sentences_preserving_punct(input: &str) -> Vec<String> {
     let mut sentences = Vec::new();
     let mut current = String::new();
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
         current.push(ch);
-        if matches!(ch, '.' | '!' | '?' | '\n') {
+        let at_sentence_end = match ch {
+            '\n' => true,
+            '.' | '!' | '?' => chars.peek().is_none_or(|next| next.is_whitespace()),
+            _ => false,
+        };
+        if at_sentence_end {
             let trimmed = current.trim();
             if !trimmed.is_empty() {
                 sentences.push(trimmed.to_owned());

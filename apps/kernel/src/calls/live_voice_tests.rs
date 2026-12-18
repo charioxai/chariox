@@ -1372,6 +1372,18 @@ fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoke
         ),
         "Ask when they open."
     );
+    assert_eq!(
+        super::live_voice::sanitize_live_voice_instruction(
+            "Ask whether the price is $19.99 and email sales@example.com or check https://example.com/status.html."
+        ),
+        "Ask whether the price is $19.99 and email sales@example.com or check https://example.com/status.html."
+    );
+    assert_eq!(
+        super::live_voice::sanitize_live_voice_instruction(
+            "Confirm $19.99 with sales@example.com. Then summarize the call."
+        ),
+        "Confirm $19.99 with sales@example.com."
+    );
 }
 
 #[test]
