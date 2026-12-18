@@ -551,20 +551,78 @@ export class KernelBrowserHost {
       if (rethrow) throw error;
     }
   }
+  isForegroundTarget(tab) {
+    if (!tab) return false;
+    if (this.pendingActive?.tab_id) return this.pendingActive.tab_id === tab.tab_id;
+    return this.activeTarget === tab.target_id;
+  }
+  hasUnparkedDisplay(tabId) {
+    const now = Date.now();
+    for (const stream of this.displays.values()) {
+      if (stream.tab_id === tabId && !stream.parked && stream.expires > now) return true;
+    }
+    return false;
+  }
+  async freeMainWatchedSlot(forTabId) {
+    const mainHolder = [...this.watchedWindows.entries()].find(([id, entry]) => id !== forTabId && entry.slotIndex === 0);
+    if (!mainHolder) return;
+    const [otherTabId, otherEntry] = mainHolder;
+    const otherTab = this.tabs instanceof Map ? this.tabs.get(otherTabId) : null;
+    if (!otherTab || !this.hasUnparkedDisplay(otherTabId)) {
+      this.watchedWindows.delete(otherTabId);
+      return;
+    }
+    const usedSlots = new Set([...this.watchedWindows.values()].map(entry => entry.slotIndex));
+    let freeSlot = 1;
+    while (usedSlots.has(freeSlot)) freeSlot++;
+    const otherSize = this.pageSize?.(otherTabId) ?? geometry;
+    try {
+      const moved = await this.tabGroups.assignWatchedWindow(
+        otherTab.target_id,
+        freeSlot,
+        otherSize.width,
+        otherSize.height + chromeBandHeight,
+        pageBound.headed.side,
+        pageBound.headed.side + chromeBandHeight,
+      );
+      if (moved && !moved.main && this.watchedWindows.get(otherTabId) === otherEntry) {
+        otherEntry.slotIndex = freeSlot;
+        otherEntry.windowId = moved.window_id;
+      } else {
+        if (moved && !moved.main && typeof this.tabGroups?.releaseWatchedWindow === 'function') {
+          await this.tabGroups.releaseWatchedWindow(otherTab.target_id).catch(() => {});
+        }
+        if (this.watchedWindows.get(otherTabId) === otherEntry) this.watchedWindows.delete(otherTabId);
+      }
+    } catch {
+      if (this.watchedWindows.get(otherTabId) === otherEntry) this.watchedWindows.delete(otherTabId);
+    }
+  }
   // Row 871: every watched Browser view gets its own normal Chrome window (same profile) so its front Tab paints
   // and streams natively at full rate. Only human display subscriptions call this; agents never open or front windows.
+  // Row 1374: the active foreground Tab keeps Chrome's main window (slot 0) so tabGroups.active() / reconcile()
+  // never sees an evicted foreground Tab as inactive and snaps active_tab_id back to a retained background Tab.
   async ensureWatchedWindow(tab, holderId) {
     if (!tab?.target_id || !this.chromium?.display || typeof this.tabGroups?.assignWatchedWindow !== 'function') return null;
+    const isForeground = this.isForegroundTarget(tab);
     const existing = this.watchedWindows.get(tab.tab_id);
-    if (existing) {
+    if (existing && (!isForeground || existing.slotIndex === 0)) {
       existing.holders.add(holderId);
       return existing;
     }
-    const usedSlots = new Set([...this.watchedWindows.values()].map(entry => entry.slotIndex));
-    let slotIndex = 0;
-    while (usedSlots.has(slotIndex)) slotIndex++;
-    const size = this.pageSize?.(tab.tab_id) ?? geometry;
     const tabGone = () => this.tabs instanceof Map && this.tabs.get(tab.tab_id)?.target_id !== tab.target_id;
+    let slotIndex;
+    if (isForeground) {
+      await this.freeMainWatchedSlot(tab.tab_id);
+      if (tabGone()) throw new UserDomainRefusal('stale_reference', 'region_retired');
+      slotIndex = 0;
+    } else {
+      const usedSlots = new Set([...this.watchedWindows.values()].map(entry => entry.slotIndex));
+      const activeHeldElsewhere = this.tabs instanceof Map && [...this.tabs.values()].some(other => other.tab_id !== tab.tab_id && this.isForegroundTarget(other));
+      slotIndex = activeHeldElsewhere ? 1 : 0;
+      while (usedSlots.has(slotIndex)) slotIndex++;
+    }
+    const size = this.pageSize?.(tab.tab_id) ?? geometry;
     let assigned;
     try {
       assigned = await this.tabGroups.assignWatchedWindow(
@@ -587,6 +645,15 @@ export class KernelBrowserHost {
         await this.tabGroups.releaseWatchedWindow(tab.target_id).catch(() => {});
       }
       throw new UserDomainRefusal('stale_reference', 'region_retired');
+    }
+    if (existing && this.watchedWindows.get(tab.tab_id) === existing) {
+      const previousWindowId = existing.windowId;
+      const wasSecondary = existing.slotIndex > 0;
+      existing.slotIndex = assigned.main ? 0 : slotIndex;
+      existing.windowId = assigned.window_id;
+      existing.holders.add(holderId);
+      if (wasSecondary && assigned.main) this.chromeWindows?.retireWindow?.(previousWindowId, 'view_promoted');
+      return existing;
     }
     const entry = { slotIndex: assigned.main ? 0 : slotIndex, windowId: assigned.window_id, holders: new Set([holderId]) };
     this.watchedWindows.set(tab.tab_id, entry);
@@ -2257,6 +2324,26 @@ export class KernelBrowserHost {
       if (agentRequest) throw new UserDomainRefusal("not_granted");
       await this.retireNativeForeground(tab.target_id);
       await this.tabGroups?.personSelection?.();
+      const watchedEntry = this.watchedWindows.get(tab.tab_id);
+      if (watchedEntry && watchedEntry.slotIndex > 0 && typeof this.tabGroups?.assignWatchedWindow === "function") {
+        const previousWindowId = watchedEntry.windowId;
+        await this.freeMainWatchedSlot(tab.tab_id);
+        if (this.tabs.get(tab.tab_id)?.target_id !== tab.target_id) throw new UserDomainRefusal("stale_reference", "display_retired");
+        const size = this.pageSize?.(tab.tab_id) ?? geometry;
+        const promoted = await this.tabGroups.assignWatchedWindow(
+          tab.target_id,
+          0,
+          size.width,
+          size.height + chromeBandHeight,
+          pageBound.headed.side,
+          pageBound.headed.side + chromeBandHeight,
+        ).catch(() => null);
+        if (promoted?.main && this.watchedWindows.get(tab.tab_id) === watchedEntry) {
+          watchedEntry.slotIndex = 0;
+          watchedEntry.windowId = promoted.window_id;
+          this.chromeWindows?.retireWindow?.(previousWindowId, "view_promoted");
+        }
+      }
       try { await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id }); }
       catch (error) { throw /no target/i.test(error?.message) ? new UserDomainRefusal("stale_reference", "display_retired") : error; }
       this.pendingActive = null;

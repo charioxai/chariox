@@ -6423,3 +6423,115 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
   assert.equal(mediaPlaying, false, "delayed autoplay started after initial check is paused on later pass");
   assert.equal(host.frozenTargets.has(targetId), true, "delayed autoplay tab freezes once paused");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
+
+test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab in Chrome's main window (slot 0) so reconcile never snaps active_tab_id back to a background tab", () => using(async ({ host }) => {
+  await host.request({ op: "start" });
+  const tab1Open = await host.request({ op: "open", url: "https://www.google.com/" });
+  const tab1 = host.tabs.get(tab1Open.tab_id);
+  const tab2Open = await host.request({ op: "open", url: "https://example.com/" });
+  const tab2 = host.tabs.get(tab2Open.tab_id);
+  host.chromium.display = {};
+  host.chromium.desktop = { binding: () => ({ surface_id: "desktop-1", generation: 1 }) };
+
+  // Simulate Chrome's main window (10) and secondary watched windows (10 + slotIndex).
+  const tabWindow = new Map([[tab1.target_id, 10], [tab2.target_id, 10]]);
+  let mainActiveTarget = tab2.target_id;
+  const assignCalls = [];
+  const nextMainActive = () => {
+    if (tabWindow.get(mainActiveTarget) === 10) return mainActiveTarget;
+    for (const [target, win] of tabWindow) if (win === 10) return target;
+    return null;
+  };
+  host.tabGroups = {
+    async personSelection() {},
+    async active() { return nextMainActive(); },
+    async assignWatchedWindow(target, slotIndex) {
+      assignCalls.push({ target, slotIndex });
+      if (slotIndex === 0) {
+        tabWindow.set(target, 10);
+        mainActiveTarget = target;
+        return { window_id: 10, created: false, main: true };
+      }
+      const winId = 10 + slotIndex;
+      tabWindow.set(target, winId);
+      if (mainActiveTarget === target) mainActiveTarget = nextMainActive();
+      return { window_id: winId, created: true, main: false };
+    },
+    async releaseWatchedWindow(target) {
+      tabWindow.set(target, 10);
+      return { released: true, window_id: 10 };
+    },
+  };
+
+  // 1. Exact P6.3 repro: background Tab 1 (google.com) still holds slot 0 (parked/warm in recent)
+  //    while newly opened foreground Tab 2 (example.com) subscribes its display.
+  host.watchedWindows.set(tab1.tab_id, { slotIndex: 0, windowId: 10, holders: new Set(["visible-page-tab1"]) });
+  host.displays.set("disp-tab1", { subscription_id: "disp-tab1", tab_id: tab1.tab_id, parked: true, expires: Date.now() + 60_000, close: async () => {} });
+  host.activeTarget = tab2.target_id;
+
+  const entry2 = await host.ensureWatchedWindow(tab2, "visible-page-tab2");
+  assert.equal(entry2?.slotIndex, 0, "active foreground Tab 2 must stay in main window (slot 0)");
+  assert.equal(entry2?.windowId, 10);
+  assert.equal(tabWindow.get(tab2.target_id), 10, "foreground Tab 2 must never be ripped out of main window");
+  assert.equal(host.watchedWindows.has(tab1.tab_id), false, "parked background Tab 1 releases slot 0 without creating a second window");
+  assert.deepEqual(assignCalls, [{ target: tab2.target_id, slotIndex: 0 }]);
+
+  const stateAfterSubscribe = await host.reconcile();
+  assert.equal(stateAfterSubscribe.active_tab_id, tab2.tab_id, "reconcile must keep active_tab_id on Tab 2");
+  assert.equal(host.activeTarget, tab2.target_id);
+  const saved = JSON.parse(await readFile(path.join(host.root, "tabs.json"), "utf8"));
+  assert.equal(saved.active_tab_id, tab2.tab_id, "tabs.json must keep active_tab_id on Tab 2");
+
+  // 2. Active multi-view (unparked Tab 1 holds slot 0 when foreground Tab 2 calls ensureWatchedWindow):
+  //    demote Tab 1 to slot 1 so foreground Tab 2 keeps main (slot 0).
+  assignCalls.length = 0;
+  host.watchedWindows.clear();
+  tabWindow.set(tab1.target_id, 10);
+  tabWindow.set(tab2.target_id, 10);
+  mainActiveTarget = tab2.target_id;
+  host.watchedWindows.set(tab1.tab_id, { slotIndex: 0, windowId: 10, holders: new Set(["visible-page-tab1"]) });
+  host.displays.set("disp-tab1", { subscription_id: "disp-tab1", tab_id: tab1.tab_id, parked: false, expires: Date.now() + 60_000, close: async () => {} });
+  host.activeTarget = tab2.target_id;
+
+  const entry2Multi = await host.ensureWatchedWindow(tab2, "visible-page-tab2-multi");
+  assert.equal(entry2Multi?.slotIndex, 0, "foreground Tab 2 takes main (slot 0) even when Tab 1 is unparked");
+  assert.equal(host.watchedWindows.get(tab1.tab_id)?.slotIndex, 1, "unparked background Tab 1 moves to dedicated slot 1");
+  assert.equal(tabWindow.get(tab1.target_id), 11);
+  assert.equal(tabWindow.get(tab2.target_id), 10);
+  assert.equal((await host.reconcile()).active_tab_id, tab2.tab_id);
+
+  // 3. Background Tab 1 subscribing while foreground Tab 2 is activeTarget and watchedWindows is empty
+  //    must take slot 1 rather than stealing main (slot 0) from Tab 2.
+  assignCalls.length = 0;
+  host.watchedWindows.clear();
+  host.displays.clear();
+  tabWindow.set(tab1.target_id, 10);
+  tabWindow.set(tab2.target_id, 10);
+  mainActiveTarget = tab2.target_id;
+  host.activeTarget = tab2.target_id;
+
+  const bgEntry1 = await host.ensureWatchedWindow(tab1, "visible-page-bg");
+  assert.equal(bgEntry1?.slotIndex, 1, "background tab must not steal main (slot 0) from active foreground tab");
+  assert.equal(tabWindow.get(tab2.target_id), 10);
+  assert.equal(await host.tabGroups.active(), tab2.target_id);
+
+  // 4. show_tab on a tab currently in a secondary watched window (slot 1) promotes it back into main (slot 0)
+  //    so nativeFront/reconcile confirms it as the active tab.
+  host.watchedWindows.set(tab2.tab_id, { slotIndex: 0, windowId: 10, holders: new Set(["visible-page-tab2"]) });
+  const shown = await host.request({ op: "show_tab", tab_id: tab1.tab_id, generation: tab1Open.generation });
+  assert.equal(shown.active_tab_id, tab1.tab_id, "show_tab promotes secondary watched tab back into main");
+  assert.equal(host.activeTarget, tab1.target_id);
+  assert.equal(tabWindow.get(tab1.target_id), 10);
+  assert.equal(host.watchedWindows.get(tab1.tab_id)?.slotIndex, 0);
+
+  // 5. Foreground Tab 2 already tracked in a secondary slot promotes back to main (slot 0) on ensureWatchedWindow.
+  host.watchedWindows.set(tab2.tab_id, { slotIndex: 1, windowId: 11, holders: new Set(["visible-page-tab2"]) });
+  tabWindow.set(tab2.target_id, 11);
+  host.activeTarget = tab2.target_id;
+  const promoted = await host.ensureWatchedWindow(tab2, "visible-page-tab2-promoted");
+  assert.equal(promoted?.slotIndex, 0, "ensureWatchedWindow promotes a foreground tab out of secondary slot 1 into main");
+  assert.equal(promoted?.windowId, 10);
+  assert.equal(tabWindow.get(tab2.target_id), 10);
+  assert.equal(promoted?.holders.has("visible-page-tab2"), true);
+  assert.equal(promoted?.holders.has("visible-page-tab2-promoted"), true);
+}));
