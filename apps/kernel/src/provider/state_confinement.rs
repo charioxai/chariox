@@ -55,8 +55,7 @@ const OWN_PATH_ENVIRONMENT: &[&str] = &[
     "XDG_RUNTIME_DIR",
 ];
 
-/// Set inside every confined Linux process; it also marks the wrapper's arguments.
-#[cfg(target_os = "linux")]
+/// Set inside every confined process; on Linux it also marks the wrapper's arguments.
 pub(crate) const STATE_CONFINEMENT_MARKER_ENV: &str = "CHARIOX_KERNEL_STATE_CONFINED";
 
 /// Secret folders the kernel's configuration may place anywhere.
@@ -278,6 +277,10 @@ pub(crate) fn confine_launch(
     )?;
     launch.pty_program = Some(program);
     launch.pty_args = args;
+    #[cfg(target_os = "macos")]
+    launch
+        .pty_env
+        .insert(STATE_CONFINEMENT_MARKER_ENV.to_string(), "1".to_string());
     Ok(launch)
 }
 
@@ -287,10 +290,13 @@ pub(crate) fn confine_launch(
 pub(crate) fn confine_command(
     program: String,
     args: Vec<String>,
-    environment: &BTreeMap<String, String>,
+    environment: &mut BTreeMap<String, String>,
     own: Vec<PathBuf>,
 ) -> Result<(String, Vec<String>), DaemonError> {
-    confine_command_with_read_only(program, args, environment, own, &[])
+    let confined = confine_command_with_read_only(program, args, environment, own, &[])?;
+    #[cfg(target_os = "macos")]
+    environment.insert(STATE_CONFINEMENT_MARKER_ENV.to_string(), "1".to_string());
+    Ok(confined)
 }
 
 fn confine_command_with_read_only(
@@ -312,6 +318,7 @@ fn confine_command_around(
     own: Vec<PathBuf>,
     read_only: &[PathBuf],
 ) -> Result<(String, Vec<String>), DaemonError> {
+    let effective = effective_program(&program, &args);
     let named = own
         .into_iter()
         .map(|path| {
@@ -326,9 +333,9 @@ fn confine_command_around(
                 .map(|path| (format!("its {name}"), PathBuf::from(path)))
         }))
         .chain(
-            Path::new(&program)
+            Path::new(effective)
                 .parent()
-                .map(|folder| (format!("the folder of {program}"), folder.to_path_buf())),
+                .map(|folder| (format!("the folder of {effective}"), folder.to_path_buf())),
         )
         .collect::<Vec<_>>();
     if let Some((name, path)) = named.iter().find(|(_, path)| {
@@ -352,6 +359,17 @@ fn confine_command_around(
         })?);
     }
     platform::wrap(program, args, &secrets, &own, &shared)
+}
+
+fn effective_program<'a>(program: &'a str, args: &'a [String]) -> &'a str {
+    #[cfg(target_os = "macos")]
+    if program == macos_seatbelt::SANDBOX_EXEC
+        && super::workspace_write_fence::workspace_write_fence_prefix_len(args) == Some(3)
+    {
+        return &args[2];
+    }
+    let _ = args;
+    program
 }
 
 /// The length of a confinement prefix at the start of `args`, through the program.
@@ -805,32 +823,46 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod platform {
+#[cfg(any(test, target_os = "macos"))]
+mod macos_seatbelt {
     use std::path::{Path, PathBuf};
 
     use super::{confinement_error, Secrets};
     use crate::error::DaemonError;
 
-    const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
-    const PROFILE_HEADER: &str = ";; chariox kernel state confinement\n";
+    pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+    pub(super) const PROFILE_HEADER: &str = ";; chariox kernel state confinement\n";
 
-    /// Seatbelt denies the secret folders by path. The last matching
-    /// rule wins, so the agent's own and the CLI's paths are allowed back after
-    /// the denials.
-    pub(super) fn wrap(
+    /// Seatbelt forbids nested `sandbox_init()` calls (`EPERM`), so when a
+    /// launch already carries a macOS workspace write fence (`sandbox-exec -f
+    /// <workspace-*.sb> <program> ...`), its rules are merged into this single
+    /// profile before kernel secret confinement. Because SBPL evaluates matching
+    /// rules last-rule-wins, placing kernel secret denials after the workspace
+    /// fence rules keeps kernel secrets authoritative.
+    pub(super) fn wrap_with_merged_fence(
         program: String,
         args: Vec<String>,
         secrets: &Secrets,
         own: &[PathBuf],
         shared: &[PathBuf],
     ) -> Result<(String, Vec<String>), DaemonError> {
-        if !Path::new(SANDBOX_EXEC).exists() {
-            return Err(confinement_error(format!(
-                "agents run inside Seatbelt so they cannot read the kernel's secrets, and {SANDBOX_EXEC} is missing"
-            )));
-        }
+        let (effective_program, effective_args, fence_rules) = if program == SANDBOX_EXEC
+            && super::super::workspace_write_fence::workspace_write_fence_prefix_len(&args)
+                == Some(3)
+        {
+            let rules = extract_workspace_fence_rules(&args[1])?;
+            let inner_program = args[2].clone();
+            let inner_args = args[3..].to_vec();
+            (inner_program, inner_args, Some(rules))
+        } else {
+            (program, args, None)
+        };
+
         let mut profile = format!("{PROFILE_HEADER}(version 1)\n(allow default)\n");
+        if let Some(rules) = fence_rules {
+            profile.push_str(&rules);
+            profile.push('\n');
+        }
         for folder in &secrets.folders {
             profile.push_str(&format!(
                 "(deny file-read* file-write* (regex #\"^{}(/|$)\"))\n",
@@ -849,23 +881,39 @@ mod platform {
                 "(allow file-read* (regex #\"^{path}(/|$)\"))\n(deny file-write* (regex #\"^{path}(/|$)\"))\n",
             ));
         }
-        let mut wrapped = vec!["-p".to_string(), profile, program];
-        wrapped.extend(args);
+        let mut wrapped = vec!["-p".to_string(), profile, effective_program];
+        wrapped.extend(effective_args);
         Ok((SANDBOX_EXEC.to_string(), wrapped))
+    }
+
+    fn extract_workspace_fence_rules(fence_path: &str) -> Result<String, DaemonError> {
+        let raw = std::fs::read_to_string(fence_path).map_err(|error| {
+            confinement_error(format!(
+                "could not read workspace write fence profile `{fence_path}` to merge into macOS Seatbelt confinement: {error}"
+            ))
+        })?;
+        let trimmed = raw.trim();
+        let Some(without_version) = trimmed.strip_prefix("(version 1)") else {
+            return Err(confinement_error(format!(
+                "workspace write fence profile `{fence_path}` is malformed: missing leading `(version 1)`"
+            )));
+        };
+        let Some(body) = without_version.trim().strip_suffix("(allow default)") else {
+            return Err(confinement_error(format!(
+                "workspace write fence profile `{fence_path}` is malformed: missing trailing `(allow default)`"
+            )));
+        };
+        let rules = body.trim();
+        if rules.is_empty() {
+            return Err(confinement_error(format!(
+                "workspace write fence profile `{fence_path}` is malformed: contains no fence rules"
+            )));
+        }
+        Ok(rules.to_string())
     }
 
     pub(super) fn prefix_len(args: &[String]) -> Option<usize> {
         (args.len() >= 3 && args[0] == "-p" && args[1].starts_with(PROFILE_HEADER)).then_some(3)
-    }
-
-    /// sandbox-exec becomes the program it confines.
-    pub(super) fn confined_program(leader: u32) -> Option<u32> {
-        Some(leader)
-    }
-
-    pub(super) fn confined_program_signal(status: &std::process::ExitStatus) -> Option<i32> {
-        use std::os::unix::process::ExitStatusExt as _;
-        status.signal()
     }
 
     fn escaped(path: &Path) -> String {
@@ -877,6 +925,44 @@ mod platform {
             escaped.push(character);
         }
         escaped
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::path::{Path, PathBuf};
+
+    use super::{confinement_error, macos_seatbelt, Secrets};
+    use crate::error::DaemonError;
+
+    pub(super) fn wrap(
+        program: String,
+        args: Vec<String>,
+        secrets: &Secrets,
+        own: &[PathBuf],
+        shared: &[PathBuf],
+    ) -> Result<(String, Vec<String>), DaemonError> {
+        if !Path::new(macos_seatbelt::SANDBOX_EXEC).exists() {
+            return Err(confinement_error(format!(
+                "agents run inside Seatbelt so they cannot read the kernel's secrets, and {} is missing",
+                macos_seatbelt::SANDBOX_EXEC
+            )));
+        }
+        macos_seatbelt::wrap_with_merged_fence(program, args, secrets, own, shared)
+    }
+
+    pub(super) fn prefix_len(args: &[String]) -> Option<usize> {
+        macos_seatbelt::prefix_len(args)
+    }
+
+    /// sandbox-exec becomes the program it confines.
+    pub(super) fn confined_program(leader: u32) -> Option<u32> {
+        Some(leader)
+    }
+
+    pub(super) fn confined_program_signal(status: &std::process::ExitStatus) -> Option<i32> {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal()
     }
 }
 
@@ -916,3 +1002,157 @@ mod platform {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "state_confinement_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod macos_seatbelt_tests {
+    use std::path::PathBuf;
+
+    use crate::test_temp_dir::TestTempDir;
+
+    use super::{macos_seatbelt, Secrets};
+
+    #[test]
+    fn macos_state_confinement_merges_workspace_write_fence_into_single_sandbox_exec() {
+        let temp = TestTempDir::new("macos-seatbelt-merge");
+        let fence_dir = temp.path().join("chariox-workspace-write-fences");
+        std::fs::create_dir_all(&fence_dir).unwrap();
+        let fence_path = fence_dir.join("workspace-deadbeef.sb");
+        let fence_profile = super::super::workspace_write_fence::macos_seatbelt_profile(
+            &[PathBuf::from("/repo/selected")],
+            &[PathBuf::from("/repo/selected/nested-git")],
+        );
+        std::fs::write(&fence_path, &fence_profile).unwrap();
+
+        let secrets = Secrets {
+            folders: vec![
+                PathBuf::from("/Users/test/.chariox/state"),
+                PathBuf::from("/Users/test/.chariox/vault"),
+            ],
+        };
+        let own = vec![PathBuf::from(
+            "/Users/test/.chariox/state/provider-accounts/own",
+        )];
+        let shared = vec![PathBuf::from("/Users/test/.chariox/kernels/active")];
+
+        let (program, args) = macos_seatbelt::wrap_with_merged_fence(
+            macos_seatbelt::SANDBOX_EXEC.to_string(),
+            vec![
+                "-f".to_string(),
+                fence_path.display().to_string(),
+                "/opt/claude".to_string(),
+                "--print".to_string(),
+            ],
+            &secrets,
+            &own,
+            &shared,
+        )
+        .expect("merged Seatbelt profile should succeed");
+
+        assert_eq!(program, macos_seatbelt::SANDBOX_EXEC);
+        assert_eq!(args[0], "-p");
+        assert_eq!(args[2], "/opt/claude");
+        assert_eq!(args[3], "--print");
+        assert!(
+            args.iter().all(|arg| arg != macos_seatbelt::SANDBOX_EXEC),
+            "macOS Seatbelt cannot nest sandbox-exec: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "-f"),
+            "inner -f workspace fence wrapper must be merged into -p profile: {args:?}"
+        );
+        assert_eq!(macos_seatbelt::prefix_len(&args), Some(3));
+
+        let merged = &args[1];
+        assert!(
+            merged.starts_with(macos_seatbelt::PROFILE_HEADER),
+            "{merged}"
+        );
+        let fence_deny = merged
+            .find("(deny file-write* (subpath \"/repo/selected\"))")
+            .expect("merged profile must preserve workspace write denial");
+        let fence_allow = merged
+            .find("(allow file-write* (subpath \"/repo/selected/nested-git\"))")
+            .expect("merged profile must preserve nested git exception");
+        let secret_deny = merged
+            .find("(deny file-read* file-write* (regex #\"^/Users/test/\\.chariox/state(/|$)\"))")
+            .expect("merged profile must preserve kernel secret denial");
+        let own_allow = merged
+            .find("(allow file-read* file-write* (regex #\"^/Users/test/\\.chariox/state/provider-accounts/own(/|$)\"))")
+            .expect("merged profile must preserve agent-owned path allowance");
+        let shared_read = merged
+            .find("(allow file-read* (regex #\"^/Users/test/\\.chariox/kernels/active(/|$)\"))")
+            .expect("merged profile must preserve shared read-only path");
+        assert!(
+            fence_deny < fence_allow && fence_allow < secret_deny && secret_deny < own_allow,
+            "SBPL last-rule-wins ordering must keep kernel secret confinement authoritative:\n{merged}"
+        );
+        assert!(shared_read > secret_deny);
+    }
+
+    #[test]
+    fn macos_state_confinement_fails_closed_on_missing_or_malformed_workspace_fence_profile() {
+        let temp = TestTempDir::new("macos-seatbelt-malformed");
+        let fence_dir = temp.path().join("chariox-workspace-write-fences");
+        std::fs::create_dir_all(&fence_dir).unwrap();
+        let missing = fence_dir.join("workspace-missing.sb");
+        let secrets = Secrets {
+            folders: vec![PathBuf::from("/Users/test/.chariox/state")],
+        };
+
+        let missing_err = macos_seatbelt::wrap_with_merged_fence(
+            macos_seatbelt::SANDBOX_EXEC.to_string(),
+            vec![
+                "-f".to_string(),
+                missing.display().to_string(),
+                "/opt/claude".to_string(),
+            ],
+            &secrets,
+            &[],
+            &[],
+        )
+        .expect_err("missing workspace fence profile must fail closed");
+        assert!(
+            missing_err.to_string().contains("workspace write fence"),
+            "{missing_err}"
+        );
+
+        let malformed = fence_dir.join("workspace-bad.sb");
+        std::fs::write(&malformed, "(deny default)\n").unwrap();
+        let bad_err = macos_seatbelt::wrap_with_merged_fence(
+            macos_seatbelt::SANDBOX_EXEC.to_string(),
+            vec![
+                "-f".to_string(),
+                malformed.display().to_string(),
+                "/opt/claude".to_string(),
+            ],
+            &secrets,
+            &[],
+            &[],
+        )
+        .expect_err("malformed workspace fence profile must fail closed");
+        assert!(
+            bad_err.to_string().contains("workspace write fence"),
+            "{bad_err}"
+        );
+    }
+
+    #[test]
+    fn macos_state_confinement_without_workspace_fence_emits_single_sandbox_exec() {
+        let secrets = Secrets {
+            folders: vec![PathBuf::from("/Users/test/.chariox/vault")],
+        };
+        let (program, args) = macos_seatbelt::wrap_with_merged_fence(
+            "/opt/claude".to_string(),
+            vec!["--version".to_string()],
+            &secrets,
+            &[],
+            &[],
+        )
+        .expect("ordinary macOS confinement should succeed");
+        assert_eq!(program, macos_seatbelt::SANDBOX_EXEC);
+        assert_eq!(args[0], "-p");
+        assert_eq!(args[2], "/opt/claude");
+        assert_eq!(args[3], "--version");
+        assert_eq!(macos_seatbelt::prefix_len(&args), Some(3));
+    }
+}
