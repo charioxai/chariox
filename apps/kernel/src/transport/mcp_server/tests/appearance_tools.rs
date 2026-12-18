@@ -441,8 +441,32 @@ async fn a_room_members_agent_is_not_offered_the_tools_and_is_refused_not_owner(
                 .count()
         }
     };
-    assert_eq!(listed(OWNER).await, 8);
+    let discoverable = |token: &'static str| {
+        let router = Arc::clone(&kernel.router);
+        async move {
+            let reply = rpc(
+                &router,
+                token,
+                "tools/call",
+                json!({"name": "chariox.tools.find", "arguments": {}}),
+            )
+            .await;
+            reply["result"]["structuredContent"]["available"]
+                .as_array()
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|name| name.contains("appearance"))
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+    };
+    assert_eq!(listed(OWNER).await, 0);
     assert_eq!(listed(MEMBER).await, 0);
+    assert_eq!(discoverable(OWNER).await, 8);
+    assert_eq!(discoverable(MEMBER).await, 0);
     for (tool, arguments) in [
         ("chariox.appearance_read", json!({})),
         (
@@ -854,13 +878,34 @@ async fn appearance_export_and_import_are_deferred_not_upfront_for_claude() {
         .unwrap()
         .clone();
     for name in ["chariox.appearance_export", "chariox.appearance_import"] {
-        let tool = tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("{name} must be listed for owner's agent"));
-        assert_ne!(
-            tool["_meta"]["anthropic/alwaysLoad"], true,
-            "{name} must stay deferred/on-demand"
+        assert!(
+            tools.iter().all(|tool| tool["name"] != name),
+            "{name} must not be listed upfront for Claude"
+        );
+    }
+    let found = super::tool_loading::call_text(
+        &kernel.router,
+        OWNER,
+        "chariox.tools.find",
+        json!({
+            "names": ["chariox.appearance_export", "chariox.appearance_import"]
+        }),
+    )
+    .await;
+    assert!(
+        found.contains("notifications/tools/list_changed")
+            && found.contains("chariox.appearance_export")
+            && found.contains("chariox.appearance_import"),
+        "chariox.tools.find should load appearance tools for owner: {found}"
+    );
+    let after = rpc(&kernel.router, OWNER, "tools/list", json!({})).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for name in ["chariox.appearance_export", "chariox.appearance_import"] {
+        assert!(
+            after.iter().any(|tool| tool["name"] == name),
+            "{name} should be listed after chariox.tools.find"
         );
     }
 }
