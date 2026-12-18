@@ -500,12 +500,10 @@ fn trim_remote_pcm_handles_boundaries_quiet_speech_and_existing_fixtures() {
         Some(quiet_speech.as_slice())
     );
 
-    // Ultra-quiet speech between -50 and -46 dBFS (amplitude 190 -> peak 190 >= 160) -> preserved intact!
-    let whisper_soft = pcm_tone(1000, 190);
-    assert_eq!(
-        remote::trim_remote_pcm(&whisper_soft),
-        Some(whisper_soft.as_slice())
-    );
+    // Sub-threshold room noise (-47.7 dBFS RMS, peak -44.7 dBFS) is rejected locally to prevent
+    // remote hallucination on quiet ambient mic noise.
+    let room_noise = pcm_tone(1000, 190);
+    assert!(remote::trim_remote_pcm(&room_noise).is_none());
 
     // Pure ambient floor (-56 dBFS, amplitude 50) -> None (fast-path skip).
     let silence = pcm_tone(1000, 50);

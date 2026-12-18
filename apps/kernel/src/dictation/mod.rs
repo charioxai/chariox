@@ -675,6 +675,12 @@ impl DictationService {
         let fallback_reason_inner = fallback_reason_slot.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
+                if !engine::has_local_speech_pcm(&pcm) {
+                    return Ok(Transcription {
+                        text: String::new(),
+                        language: language.label(),
+                    });
+                }
                 let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
                 let heard = service
                     .engine
@@ -683,13 +689,14 @@ impl DictationService {
                 return Ok(heard);
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
+            let remote_languages = service.resolve_remote_languages(&pcm, &language);
             match service
                 .services
-                .transcribe(provider, &key, &pcm, language.forced())
+                .transcribe(provider, &key, &pcm, &remote_languages)
             {
                 Ok(text) => Ok(Transcription {
                     text,
-                    language: language.label(),
+                    language: remote_languages.label(),
                 }),
                 Err(remote_err)
                     if auto_selected
@@ -702,6 +709,12 @@ impl DictationService {
                         fallback_error_code(&remote_err).map(str::to_owned);
                     local_attempted_inner.store(true, Ordering::SeqCst);
                     service.model_use.fetch_add(1, Ordering::SeqCst);
+                    if !engine::has_local_speech_pcm(&pcm) {
+                        return Ok(Transcription {
+                            text: String::new(),
+                            language: language.label(),
+                        });
+                    }
                     let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
                     let heard = service
                         .engine
@@ -930,14 +943,22 @@ impl DictationService {
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if let Some(key) = remote_key {
+                let remote_languages =
+                    service.resolve_remote_languages(&window_pcm, &model_language);
                 let text = service.services.transcribe_partial(
                     provider,
                     &key,
                     &window_pcm,
-                    model_language.forced(),
+                    &remote_languages,
                 )?;
                 return Ok(Transcription {
                     text,
+                    language: remote_languages.label(),
+                });
+            }
+            if !engine::has_local_speech_pcm(&window_pcm) {
+                return Ok(Transcription {
+                    text: String::new(),
                     language: model_language.label(),
                 });
             }
@@ -1009,6 +1030,35 @@ impl DictationService {
 }
 
 impl DictationService {
+    /// When the person configured 2+ specific languages and local Whisper is ready, picks the
+    /// highest-probability configured language so remote OpenAI/ElevenLabs can force that exact
+    /// ISO code instead of unconstrained auto-detect.
+    fn resolve_remote_languages(
+        &self,
+        pcm: &[u8],
+        languages: &languages::RecognitionLanguages,
+    ) -> languages::RecognitionLanguages {
+        if let languages::RecognitionLanguages::Only(candidates) = languages {
+            if candidates.len() >= 2 && self.model_ready() && !self.uses_parakeet() {
+                let window = &pcm[..pcm.len().min(PARTIAL_WINDOW_BYTES) & !1];
+                if engine::has_local_speech_pcm(window) {
+                    let samples = prepare_local_samples(window, false);
+                    self.model_use.fetch_add(1, Ordering::SeqCst);
+                    let detected = self.engine.detect_language(
+                        &self.spec.path(&self.dir),
+                        &samples,
+                        candidates,
+                    );
+                    self.release_model_when_idle();
+                    if let Some(detected) = detected {
+                        return languages::RecognitionLanguages::Only(vec![detected]);
+                    }
+                }
+            }
+        }
+        languages.clone()
+    }
+
     fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider) {
         if provider == DictationProvider::Local {
             if !self.model_ready() {
