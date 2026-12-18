@@ -137,6 +137,9 @@ while IFS= read -r request; do
   *'"op":"wait"'*) if test -e "$1/matched"; then m=true; else m=false; fi; printf '{"id":%s,"ok":true,"result":{"generation":1,"matched":%s,"waited_ms":0,"tabs":[{"tab_id":"host-tab-fixture","document_id":"document"}]}}\n' "$id" "$m" ;;
   *'"op":"save"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-fixture","document_id":"document","path":"images/logo.png","bytes":4,"mime_type":"image/png","sha256":"00"}}\n' "$id" ;;
   *'"op":"input"'*) printf 'input\n' > "$1/input"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"op":"audio_subscribe"'*) printf 'subscribe\n' >> "$1/audio-subscribes"; printf '{"id":%s,"ok":true,"result":{"subscription_id":"host-audio-fixture","tab_id":"host-tab-fixture","generation":1,"codec":"opus","sample_rate_hz":48000,"channels":2,"frame_duration_us":20000}}\n' "$id" ;;
+  *'"op":"audio_next"'*) ( n=0; while test ! -e "$1/audio-frame.b64" && test ! -e "$1/audio-end" && test "$n" -lt 40; do sleep 0.01; n=$((n+1)); done; if test -e "$1/audio-frame.b64"; then frame=$(cat "$1/audio-frame.b64"); rm -f "$1/audio-frame.b64"; printf '{"id":%s,"ok":true,"result":{"frames":[{"seq":1,"timestamp_us":20000,"duration_us":20000,"codec":"opus","sample_rate_hz":48000,"channels":2,"data_base64":"%s"}],"dropped":0,"ended":false}}\n' "$id" "$frame"; elif test -e "$1/audio-end"; then printf '{"id":%s,"ok":true,"result":{"frames":[],"dropped":0,"ended":true,"reason":"tab_closed"}}\n' "$id"; else printf '{"id":%s,"ok":true,"result":{"frames":[],"dropped":0,"ended":false}}\n' "$id"; fi ) & ;;
+  *'"op":"audio_unsubscribe"'*) printf 'unsubscribe\n' >> "$1/audio-unsubscribes"; printf '{"id":%s,"ok":true,"result":{"unsubscribed":true}}\n' "$id" ;;
   *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
  esac
 done
