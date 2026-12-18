@@ -106,12 +106,23 @@ class MockWaylandServer:
 
 
 class KioskScreenTests(unittest.TestCase):
-    def _make_controller(self):
+    def _make_controller(self, *, auto_commit=True, **kwargs):
         events = []
         scheduled = []
+        cover_releases = []
+        ctrl_ref = [None]
 
-        def set_screen_off(off, absorb):
-            events.append(("screen_off" if off else "screen_on", absorb))
+        def show_cover():
+            events.append("show_cover")
+            if auto_commit:
+                events.append("cover_committed")
+                ctrl_ref[0].on_cover_committed(0.0)
+
+        def hide_cover():
+            events.append("hide_cover")
+
+        def set_display_power(on):
+            events.append("display_on" if on else "display_off")
 
         def schedule_idle(secs):
             scheduled.append(("schedule", secs))
@@ -119,85 +130,416 @@ class KioskScreenTests(unittest.TestCase):
         def cancel_idle():
             scheduled.append(("cancel", None))
 
+        def schedule_cover_release(secs):
+            cover_releases.append(("schedule", secs))
+
+        def cancel_cover_release():
+            cover_releases.append(("cancel", None))
+
         ctrl = ks.ScreenController(
-            set_screen_off=set_screen_off,
+            show_cover=show_cover,
+            hide_cover=hide_cover,
+            set_display_power=set_display_power,
             schedule_idle=schedule_idle,
             cancel_idle=cancel_idle,
+            schedule_cover_release=schedule_cover_release,
+            cancel_cover_release=cancel_cover_release,
             idle_secs=7.0,
             short_press_max_secs=1.5,
+            **kwargs,
         )
-        return ctrl, events, scheduled
+        ctrl_ref[0] = ctrl
+        return ctrl, events, scheduled, cover_releases
+
+    def test_cover_commits_before_display_power_off_on_lock_and_power_key(self):
+        # Fail-first proof: DPMS off MUST NEVER happen before the opaque cover is committed.
+        ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=False)
+        ctrl.set_initial_lock(False, True, 0.0)
+
+        # Lock from UI (Lock now / auto-lock): cover shown first, display stays ON until commit.
+        ctrl.on_lock_changed(True, True, 5.0)
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertFalse(ctrl.cover_committed)
+        self.assertFalse(ctrl.display_off)
+        self.assertEqual(events, ["show_cover"])
+
+        # Only after Wayland surface commit completes does display power off run.
+        ctrl.on_cover_committed(5.016)
+        self.assertTrue(ctrl.cover_committed)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(events, ["show_cover", "display_off"])
+
+        # Unlock cleanly restores display and hides cover.
+        ctrl.on_lock_changed(False, True, 6.0)
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.display_off)
+        self.assertFalse(ctrl.cover_visible)
+
+        # Hardware power-key press while unlocked also commits cover BEFORE display_off.
+        events.clear()
+        self.assertIsNone(ctrl.on_power_key(1, 10.0))
+        self.assertEqual(ctrl.on_power_key(0, 10.1), "blank")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertFalse(ctrl.display_off)
+        self.assertEqual(events, ["show_cover"])
+        ctrl.on_cover_committed(10.12)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(events, ["show_cover", "display_off"])
+
+    def test_rapid_wake_at_0_5s_1s_2s_after_lock_keeps_cover_up_with_zero_flash(self):
+        # Fail-first proof: rapid wake at 0.5 s, 1.0 s, and 2.0 s after lock MUST NOT
+        # lift the cover blindly after 180 ms while unlocked UI may still be on Chromium's surface.
+        for wake_offset in (0.5, 1.0, 2.0):
+            with self.subTest(wake_offset_s=wake_offset):
+                ctrl, events, scheduled, releases = self._make_controller(auto_commit=True)
+                ctrl.set_initial_lock(False, True, 0.0)
+
+                # Press hardware power key at t=10.0 -> locks + commits cover -> DPMS off.
+                self.assertIsNone(ctrl.on_power_key(1, 10.0))
+                self.assertEqual(ctrl.on_power_key(0, 10.1), "blank")
+                ctrl.on_lock_changed(True, True, 10.15)
+                self.assertTrue(ctrl.cover_visible)
+                self.assertTrue(ctrl.display_off)
+
+                # Wake rapidly at +0.5 s / +1.0 s / +2.0 s after lock.
+                t_wake = 10.1 + wake_offset
+                self.assertIsNone(ctrl.on_power_key(1, t_wake - 0.05))
+                self.assertEqual(ctrl.on_power_key(0, t_wake), "wake")
+                self.assertFalse(ctrl.display_off)
+                self.assertTrue(ctrl.cover_visible, "cover must remain opaque immediately on wake")
+
+                # 180 ms (WAKE_ABSORB_MS) later: cover MUST STILL BE UP (zero unlocked UI flash)!
+                self.assertIsNone(ctrl.on_cover_release_timeout(t_wake + ks.WAKE_ABSORB_SECS))
+                self.assertTrue(ctrl.cover_visible, "must not lift blindly at 180 ms after rapid lock")
+
+                # Even at +0.6 s after wake (matching live 08b capture), cover MUST STILL BE UP!
+                self.assertIsNone(ctrl.on_cover_release_timeout(t_wake + 0.6))
+                self.assertTrue(ctrl.cover_visible, "must still cover Chromium at +0.6 s after rapid wake")
+
+                # Cover release timer must extend at least to LOCK_COVER_MIN_LOCK_AGE_SECS after lock.
+                scheduled_wait = releases[-1][1]
+                release_at = t_wake + scheduled_wait
+                self.assertGreaterEqual(release_at, 10.1 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS - 1e-6)
+                self.assertGreaterEqual(scheduled_wait, ks.LOCK_COVER_WAKE_PAINT_SECS - 1e-6)
+
+                # Once the lock-paint settle deadline arrives, cover lifts and 7 s idle timer arms.
+                self.assertEqual(ctrl.on_cover_release_timeout(release_at), "hide_cover")
+                self.assertFalse(ctrl.cover_visible)
+                self.assertEqual(scheduled[-1], ("schedule", 7.0))
+
+    def test_explicit_lock_screen_paint_confirmation_lifts_cover_after_absorb(self):
+        ctrl, _events, scheduled, releases = self._make_controller(auto_commit=True)
+        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.on_lock_changed(True, True, 10.0)
+
+        # Wake at +0.5 s -> cover held for lock-paint window.
+        self.assertEqual(ctrl.on_touch(True, 10.5), "wake")
+        self.assertTrue(ctrl.cover_visible)
+
+        # Explicit lock-screen paint confirmation arrives at +0.55 s (inside 180 ms absorb):
+        # cover stays up for remaining absorb, then lifts at 10.68 s.
+        self.assertEqual(ctrl.on_lock_screen_painted(10.55), "reschedule_absorb")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertAlmostEqual(releases[-1][1], 0.13, places=2)
+        self.assertIsNone(ctrl.on_cover_release_timeout(10.60))
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_cover_release_timeout(10.68), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+
+        # Subsequent idle-blank + wake while already locked uses snappy 180 ms absorb (already painted).
+        self.assertEqual(ctrl.on_idle_timeout(17.68), "blank")
+        self.assertEqual(ctrl.on_touch(True, 20.0), "wake")
+        self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
+        self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.WAKE_ABSORB_SECS), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+
+    def test_delayed_lock_file_after_rapid_power_wake_does_not_reblank_screen(self):
+        # User presses KEY_POWER (pin configured), wakes at +0.2 s before device-lock.json arrives.
+        ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=True)
+        ctrl.set_initial_lock(False, True, 0.0)
+
+        self.assertIsNone(ctrl.on_power_key(1, 10.0))
+        self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
+        self.assertEqual(ctrl.on_power_key(1, 10.20), "wake" if False else None)
+        self.assertEqual(ctrl.on_power_key(0, 10.25), "wake")
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.display_off)
+        self.assertTrue(ctrl.cover_visible)
+
+        # Kernel writes device-lock.json at t=10.30: must NOT re-blank the freshly woken display,
+        # and must keep cover up until lock-paint settle completes.
+        ctrl.on_lock_changed(True, True, 10.30)
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.display_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertIsNone(ctrl.on_cover_release_timeout(10.50))
+        self.assertTrue(ctrl.cover_visible)
+
+    def test_double_power_press_before_cover_commit_cancels_pending_power_off(self):
+        ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=False)
+        ctrl.set_initial_lock(False, True, 0.0)
+
+        # Power press 1 starts blanking (cover shown, awaiting Wayland commit).
+        ctrl.on_power_key(1, 10.0)
+        self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
+        self.assertEqual(events, ["show_cover"])
+
+        # Power press 2 arrives 10 ms later BEFORE cover commit finishes.
+        ctrl.on_power_key(1, 10.06)
+        self.assertEqual(ctrl.on_power_key(0, 10.07), "wake")
+        # Late cover commit callback must NOT power off the display now that we woke.
+        ctrl.on_cover_committed(10.08)
+        self.assertFalse(ctrl.display_off)
+        self.assertNotIn("display_off", events)
+        self.assertTrue(ctrl.cover_visible)
+
+    def test_screen_guard_syncs_wayland_cover_commit_before_dpms_off(self):
+        # Integration test of ScreenGuard GTK/Wayland ordering without a live compositor.
+        trace = []
+        idle_callbacks = []
+        timeout_callbacks = []
+        next_source = [1]
+
+        class FakeDisplay:
+            def sync(self):
+                trace.append("display.sync")
+
+            def flush(self):
+                trace.append("display.flush")
+
+        class FakeWindow:
+            def __init__(self):
+                self.handlers = {}
+                self.display = FakeDisplay()
+
+            def connect(self, sig, fn):
+                self.handlers.setdefault(sig, []).append(fn)
+
+            def show(self):
+                trace.append("window.show")
+
+            def hide(self):
+                trace.append("window.hide")
+
+            def queue_draw(self):
+                trace.append("window.queue_draw")
+
+            def get_display(self):
+                return self.display
+
+            def get_frame_clock(self):
+                return None
+
+            def destroy(self):
+                trace.append("window.destroy")
+
+        class FakeGLib:
+            @staticmethod
+            def idle_add(fn):
+                sid = next_source[0]
+                next_source[0] += 1
+                idle_callbacks.append((sid, fn))
+                return sid
+
+            @staticmethod
+            def timeout_add(ms, fn):
+                sid = next_source[0]
+                next_source[0] += 1
+                timeout_callbacks.append((sid, ms, fn))
+                return sid
+
+            @staticmethod
+            def source_remove(sid):
+                idle_callbacks[:] = [x for x in idle_callbacks if x[0] != sid]
+                timeout_callbacks[:] = [x for x in timeout_callbacks if x[0] != sid]
+
+        class FakeOutputPower:
+            def set_power(self, on):
+                trace.append("dpms:on" if on else "dpms:off")
+                return True
+
+            def close(self):
+                trace.append("output_power.close")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard._GLib = FakeGLib
+            guard.lock_state_path = pathlib.Path(tmp) / "device-lock.json"
+            guard.screen_state_path = pathlib.Path(tmp) / "screen.json"
+            guard.window = FakeWindow()
+            guard.output_power = FakeOutputPower()
+            guard._idle_source = None
+            guard._release_source = None
+            guard._commit_fallback_source = None
+            guard._commit_idle_source = None
+            guard._commit_frame_clock = None
+            guard._commit_after_paint_id = None
+            guard._awaiting_cover_commit = False
+            guard._retry_source = None
+            guard._input_watches = {}
+            guard._file_monitors = []
+            guard.window.connect("draw", guard._on_cover_draw)
+            guard.controller = ks.ScreenController(
+                show_cover=guard._show_cover,
+                hide_cover=guard._hide_cover,
+                set_display_power=guard._set_display_power,
+                schedule_idle=guard._schedule_idle,
+                cancel_idle=guard._cancel_idle,
+                schedule_cover_release=guard._schedule_cover_release,
+                cancel_cover_release=guard._cancel_cover_release,
+            )
+
+            # Lock triggers cover show + queue_draw; dpms:off has NOT fired yet.
+            guard.controller.on_lock_changed(True, True, 1.0)
+            self.assertEqual(trace, ["window.show", "window.queue_draw"])
+
+            # Simulate GTK "draw" signal followed by GLib idle commit flush.
+            for fn in guard.window.handlers["draw"]:
+                fn(guard.window, None)
+            self.assertEqual(trace, ["window.show", "window.queue_draw"])
+            self.assertEqual(len(idle_callbacks), 1)
+            idle_callbacks.pop(0)[1]()
+
+            # Proof: display.sync() ran BEFORE dpms:off, and screen state is now blanked.
+            self.assertEqual(trace, ["window.show", "window.queue_draw", "display.sync", "dpms:off"])
+            self.assertEqual(json.loads(guard.screen_state_path.read_text())["screen_blanked"], True)
+
+            # Frame-clock after-paint path + fallback timeout + clean dispose.
+            trace.clear()
+            guard.controller.on_lock_changed(False, True, 2.0)
+            self.assertEqual(trace, ["dpms:on", "window.hide", "display.flush"])
+
+            class FakeClock:
+                def __init__(self):
+                    self.handlers = {}
+                    self.disconnected = []
+
+                def connect(self, sig, fn):
+                    self.handlers[sig] = fn
+                    return 77
+
+                def disconnect(self, hid):
+                    self.disconnected.append(hid)
+
+            clock = FakeClock()
+            guard.window.get_frame_clock = lambda: clock
+            trace.clear()
+            guard.controller.on_lock_changed(True, True, 3.0)
+            self.assertEqual(trace, ["window.show", "window.queue_draw"])
+            for fn in guard.window.handlers["draw"]:
+                fn(guard.window, None)
+            # Duplicate draw before after-paint must not schedule extra idle callbacks.
+            for fn in guard.window.handlers["draw"]:
+                fn(guard.window, None)
+            self.assertEqual(idle_callbacks, [])
+            self.assertIn("after-paint", clock.handlers)
+            clock.handlers["after-paint"](clock)
+            self.assertEqual(trace, ["window.show", "window.queue_draw", "display.sync", "dpms:off"])
+            self.assertEqual(clock.disconnected, [77])
+
+            guard.dispose()
+            self.assertIn("dpms:on", trace)
+            self.assertIn("window.destroy", trace)
+            self.assertEqual(json.loads(guard.screen_state_path.read_text())["screen_blanked"], False)
+
+    def test_unlocked_no_pin_blank_and_wake_uses_snappy_absorb(self):
+        ctrl, events, _scheduled, releases = self._make_controller(auto_commit=True)
+        ctrl.set_initial_lock(False, False, 0.0)
+        ctrl.on_power_key(1, 5.0)
+        self.assertEqual(ctrl.on_power_key(0, 5.1), "blank")
+        self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
+        ctrl.on_power_key(1, 5.5)
+        self.assertEqual(ctrl.on_power_key(0, 5.6), "wake")
+        self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
+        self.assertEqual(ctrl.on_cover_release_timeout(5.6 + ks.WAKE_ABSORB_SECS), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
 
     def test_short_power_press_blanks_and_wakes_while_long_press_ignored(self):
-        ctrl, events, scheduled = self._make_controller()
-        # Unlocked screen ON -> short power press blanks screen.
+        ctrl, events, scheduled, releases = self._make_controller()
+        ctrl.set_initial_lock(False, True, 0.0)
+        # Unlocked screen ON -> short power press commits cover then blanks screen.
         self.assertIsNone(ctrl.on_power_key(1, 10.0))
         self.assertEqual(ctrl.on_power_key(0, 10.15), "blank")
         self.assertTrue(ctrl.screen_off)
-        self.assertEqual(events, [("screen_off", False)])
+        self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
         # Kernel writes device-lock.json (locked=True) right after power press: stays off.
         ctrl.on_lock_changed(True, True, 10.2)
         self.assertTrue(ctrl.screen_off)
-        self.assertEqual(events, [("screen_off", False)])
+        self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
         # Long press (>= 1.5s) is ignored so logind HandlePowerKeyLongPress=poweroff works.
         self.assertIsNone(ctrl.on_power_key(1, 20.0))
         self.assertEqual(ctrl.on_power_key(0, 22.0), "long_press_ignored")
         self.assertTrue(ctrl.screen_off)
 
-        # Short press while OFF wakes to lock screen with wake-absorb guard and arms 7s idle off.
+        # Short press while OFF wakes display with cover held until lock-paint settle, then arms 7s idle off.
         self.assertIsNone(ctrl.on_power_key(1, 30.0))
         self.assertEqual(ctrl.on_power_key(0, 30.12), "wake")
         self.assertFalse(ctrl.screen_off)
-        self.assertEqual(events[-1], ("screen_on", True))
+        self.assertFalse(ctrl.display_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(events[-1], "display_on")
+        release_wait = releases[-1][1]
+        self.assertGreaterEqual(release_wait, ks.LOCK_COVER_WAKE_PAINT_SECS - 1e-6)
+        self.assertEqual(ctrl.on_cover_release_timeout(30.12 + release_wait), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
         self.assertEqual(scheduled[-1], ("schedule", 7.0))
 
-        # Untouched for 7s -> auto-blanks back to black.
-        self.assertIsNone(ctrl.on_idle_timeout(36.0))
+        # Untouched for 7s after cover lifts -> auto-blanks back to black.
+        t_visible = 30.12 + release_wait
+        self.assertIsNone(ctrl.on_idle_timeout(t_visible + 6.0))
         self.assertFalse(ctrl.screen_off)
-        self.assertEqual(ctrl.on_idle_timeout(37.12), "blank")
+        self.assertEqual(ctrl.on_idle_timeout(t_visible + 7.0), "blank")
         self.assertTrue(ctrl.screen_off)
 
     def test_touch_wakes_locked_screen_and_resets_idle_while_typing_pin(self):
-        ctrl, events, scheduled = self._make_controller()
-        # Locking from UI while screen is ON turns screen off immediately (Row 1387).
+        ctrl, events, scheduled, releases = self._make_controller()
+        # Locking from UI while screen is ON commits cover then turns screen off (Row 1387).
         ctrl.on_lock_changed(True, True, 5.0)
         self.assertTrue(ctrl.screen_off)
-        self.assertEqual(events, [("screen_off", False)])
+        self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
-        # Touch-down wakes with absorb_touch=True and arms 7s idle timer.
+        # Touch-down wakes display with cover held for lock-paint settle.
         self.assertEqual(ctrl.on_touch(True, 10.0), "wake")
         self.assertFalse(ctrl.screen_off)
-        self.assertEqual(events[-1], ("screen_on", True))
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(events[-1], "display_on")
+        release_wait = releases[-1][1]
+        t_visible = 10.0 + release_wait
+        self.assertEqual(ctrl.on_cover_release_timeout(t_visible), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
         self.assertEqual(scheduled[-1], ("schedule", 7.0))
 
         # Touch within coalesce window (50ms) does not spam schedule.
         count_before = len(scheduled)
-        self.assertIsNone(ctrl.on_touch(True, 10.05))
+        self.assertIsNone(ctrl.on_touch(True, t_visible + 0.05))
         self.assertEqual(len(scheduled), count_before)
 
-        # Touching PIN digits at t=14s resets the 7s timer to t=21s.
-        self.assertEqual(ctrl.on_touch(True, 14.0), "reset_idle")
-        self.assertIsNone(ctrl.on_idle_timeout(17.5))
+        # Touching PIN digits at +4s resets the 7s timer to +11s.
+        self.assertEqual(ctrl.on_touch(True, t_visible + 4.0), "reset_idle")
+        self.assertIsNone(ctrl.on_idle_timeout(t_visible + 7.5))
         self.assertFalse(ctrl.screen_off)
 
         # Correct PIN unlocks -> cancels idle timer and stays ON.
-        ctrl.on_lock_changed(False, True, 15.0)
+        ctrl.on_lock_changed(False, True, t_visible + 5.0)
         self.assertFalse(ctrl.screen_off)
         self.assertEqual(scheduled[-1], ("cancel", None))
-        self.assertIsNone(ctrl.on_idle_timeout(30.0))
+        self.assertIsNone(ctrl.on_idle_timeout(t_visible + 20.0))
         self.assertFalse(ctrl.screen_off)
 
     def test_incoming_call_wakes_black_screen_and_pauses_idle_blank(self):
-        ctrl, events, scheduled = self._make_controller()
+        ctrl, events, scheduled, _releases = self._make_controller()
         ctrl.on_lock_changed(True, True, 1.0)
         self.assertTrue(ctrl.screen_off)
 
-        # Incoming call wakes immediately without touch absorption so Answer is instant.
+        # Incoming call wakes immediately and hides cover without delay so Answer is instant.
         self.assertEqual(ctrl.on_call_ringing(True, 10.0), "wake_call")
         self.assertFalse(ctrl.screen_off)
-        self.assertEqual(events[-1], ("screen_on", False))
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(events[-2:], ["display_on", "hide_cover"])
         self.assertIsNone(ctrl.on_idle_timeout(30.0))
         self.assertFalse(ctrl.screen_off)
 
