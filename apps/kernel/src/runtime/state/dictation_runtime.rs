@@ -452,7 +452,7 @@ esac
         );
         local_caller.same_computer = true;
         let err = rt
-            .block_on(state.dictation_request(&local_caller, "local", local_append))
+            .block_on(state.dictation_request(&local_caller, "local", local_append, false))
             .expect_err("local dictation must fail immediately when default mic is muted");
         assert!(
             matches!(&err, DaemonError::RelayTransport { code, message, .. } if code == "dictation_mic_muted" && message.contains("Microphone is muted")),
@@ -480,10 +480,10 @@ esac
             &relay_req,
         );
         relay_caller.source = crate::runtime::command::KernelCommandSource::RelayClient;
-        rt.block_on(state.dictation_request(&relay_caller, "local", relay_append))
+        rt.block_on(state.dictation_request(&relay_caller, "local", relay_append, false))
             .unwrap();
         let err = rt
-            .block_on(state.dictation_request(&relay_caller, "local", relay_transcribe))
+            .block_on(state.dictation_request(&relay_caller, "local", relay_transcribe, false))
             .expect_err("silent relay dictation with muted kernel mic must not return empty text");
         assert!(
             matches!(&err, DaemonError::RelayTransport { code, message, .. } if code == "dictation_mic_muted" && message.contains("Microphone is muted")),
@@ -496,7 +496,7 @@ esac
             offset: 0,
             pcm_base64: speech_pcm,
         };
-        rt.block_on(state.dictation_request(&relay_caller, "local", remote_speech_append))
+        rt.block_on(state.dictation_request(&relay_caller, "local", remote_speech_append, false))
             .unwrap();
         let remote_speech_err = rt
             .block_on(state.dictation_request(
@@ -506,6 +506,7 @@ esac
                     upload_id: "remote-speech".into(),
                     context: None,
                 },
+                false,
             ))
             .expect_err("uninstalled test model errors on missing model, not mic muted");
         assert!(
@@ -547,6 +548,7 @@ esac
                     offset: 0,
                     pcm_base64: silent_pcm,
                 },
+                false,
             ))
             .expect("local dictation succeeds once default input is unmuted");
         assert!(matches!(
