@@ -121,7 +121,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/kiosk_wifi.py lockdown/cx-monogram.png autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
          ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
-         lockdown/kiosk_proximity.py lockdown/kiosk_screen.py udev/70-chariox-volume-keys.rules \
+         lockdown/kiosk_proximity.py lockdown/kiosk_screen.py lockdown/kiosk_toplevel.py lockdown/squeekboard/us.yaml lockdown/squeekboard/email/us.yaml udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \

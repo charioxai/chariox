@@ -19,7 +19,8 @@ import time
 from dataclasses import dataclass, replace
 
 
-KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_wifi.py")
+KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py", "kiosk_wifi.py")
+SQUEEKBOARD_LAYOUTS = ("us.yaml", "email/us.yaml")
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,11 @@ def release_files(user, home, root, *, kiosk, bundle):
         for name in KIOSK_MODULES:
             if (bundle / "lockdown" / name).is_file():
                 files.append(File("lockdown/" + name, lib / name, "chariox-kiosk"))
+        for layout in SQUEEKBOARD_LAYOUTS:
+            if (bundle / "lockdown/squeekboard" / layout).is_file():
+                files.append(File("lockdown/squeekboard/" + layout,
+                                  root / "usr/local/share/chariox/squeekboard/keyboards" / layout,
+                                  "chariox-kiosk"))
         files.append(File("lockdown/cx-monogram.png", root / "etc/chariox/cx-monogram.png", "chariox-kiosk"))
         headless = units / "chariox-kiosk.service.d/headless.conf"
         if headless.exists():
@@ -134,6 +140,7 @@ def verify_bundle(bundle, items):
     })
     known.add("lockdown/cx-monogram.png")
     known.update("lockdown/" + name for name in KIOSK_MODULES)
+    known.update("lockdown/squeekboard/" + layout for layout in SQUEEKBOARD_LAYOUTS)
     expected = {name: sums[name] for name in required}
     for path in bundle.rglob("*"):
         name = path.relative_to(bundle).as_posix()

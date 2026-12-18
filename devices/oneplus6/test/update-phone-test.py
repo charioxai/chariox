@@ -130,14 +130,14 @@ class PhoneUpdate(unittest.TestCase):
     def test_imported_kiosk_modules_install_and_roll_back_together(self):
         lockdown = self.bundle / "lockdown"
         (lockdown / "kiosk-start").write_text(
-            "from kiosk_proximity import Proximity\nfrom kiosk_screen import ScreenGuard\nimport kiosk_wifi\n"
+            "from kiosk_proximity import Proximity\nfrom kiosk_screen import ScreenGuard\nfrom kiosk_toplevel import ToplevelWatcher\nimport kiosk_wifi\n"
         )
-        for name in ("kiosk_wifi.py", "kiosk_proximity.py", "kiosk_screen.py"):
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py"):
             (lockdown / name).write_bytes(b"first")
         self.manifest()
         self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
         self.apply()
-        for name in ("kiosk_wifi.py", "kiosk_proximity.py", "kiosk_screen.py"):
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py"):
             installed = self.helper.parent / name
             self.assertEqual(installed.read_bytes(), b"first")
             self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
@@ -157,6 +157,7 @@ class PhoneUpdate(unittest.TestCase):
         lockdown = self.bundle / "lockdown"
         for statement, name in (("from kiosk_proximity import Proximity", "kiosk_proximity.py"),
                                 ("from kiosk_screen import ScreenGuard", "kiosk_screen.py"),
+                                ("from kiosk_toplevel import ToplevelWatcher", "kiosk_toplevel.py"),
                                 ("import kiosk_wifi as wifi", "kiosk_wifi.py")):
             with self.subTest(statement=statement):
                 (lockdown / "kiosk-start").write_text(statement)
@@ -242,6 +243,7 @@ class PhoneUpdate(unittest.TestCase):
         (self.bundle / "lockdown/kiosk_wifi.py").touch()
         (self.bundle / "lockdown/kiosk_proximity.py").touch()
         (self.bundle / "lockdown/kiosk_screen.py").touch()
+        (self.bundle / "lockdown/kiosk_toplevel.py").touch()
         self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=False, bundle=self.bundle)
         self.manifest()
         self.apply()
@@ -253,6 +255,7 @@ class PhoneUpdate(unittest.TestCase):
         self.assertFalse((self.helper.parent / "kiosk_wifi.py").exists())
         self.assertFalse((self.helper.parent / "kiosk_proximity.py").exists())
         self.assertFalse((self.helper.parent / "kiosk_screen.py").exists())
+        self.assertFalse((self.helper.parent / "kiosk_toplevel.py").exists())
 
     def test_existing_phone_missing_helper_is_repaired_and_idempotent(self):
         self.apply()
