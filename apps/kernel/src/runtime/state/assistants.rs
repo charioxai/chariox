@@ -167,10 +167,12 @@ impl KernelRuntimeState {
             .collect()
     }
 
-    /// This machine's default assistant, if it has one.
+    /// This machine's default assistant, if it has one (resolved across all assistant rooms,
+    /// including hidden ones, so hiding the default never clobbers its default status).
     pub(crate) fn default_assistant(&self) -> Option<AssistantView> {
-        self.list_assistants()
-            .into_iter()
+        self.assistant_rooms()
+            .iter()
+            .filter_map(|room| self.assistant_view(room))
             .find(|assistant| assistant.is_default)
     }
 
