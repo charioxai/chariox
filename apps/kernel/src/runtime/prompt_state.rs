@@ -350,6 +350,7 @@ pub struct PromptStateOwner {
     prompt_state_writes: Arc<StdMutex<()>>,
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
     has_provider_launch_waiters: Arc<std::sync::atomic::AtomicBool>,
+    provider_launch_waiter_notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -444,12 +445,35 @@ impl PromptStateOwner {
     }
 
     pub(crate) fn set_provider_launch_wait(&self, wait: Option<String>) {
-        let mut admission = self
-            .provider_launch_admission
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        admission.wait = wait;
-        admission.held_turns_ready = false;
+        let should_wake = {
+            let mut admission = self
+                .provider_launch_admission
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = admission.wait != wait;
+            let active = wait.is_some();
+            admission.wait = wait;
+            admission.held_turns_ready = false;
+            changed || active
+        };
+        if should_wake {
+            self.provider_launch_waiter_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn has_provider_launch_waiters(&self) -> bool {
+        self.has_provider_launch_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn provider_launch_waiter_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.provider_launch_waiter_notify
+    }
+
+    fn mark_provider_launch_waiters(&self) {
+        self.has_provider_launch_waiters
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.provider_launch_waiter_notify.notify_waiters();
     }
 
     pub(crate) fn set_held_provider_turns_ready(&self, ready: bool) {
@@ -542,8 +566,7 @@ impl PromptStateOwner {
             changed = true;
         }
         if changed {
-            self.has_provider_launch_waiters
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.mark_provider_launch_waiters();
         }
         changed
     }
@@ -628,8 +651,7 @@ impl PromptStateOwner {
             return Ok(None);
         }
         if settled.launch_wait().is_some() {
-            self.has_provider_launch_waiters
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.mark_provider_launch_waiters();
         }
         state.set_active_prompt(next);
         state.queued_prompts = queued;
@@ -1099,8 +1121,7 @@ impl PromptStateOwner {
             );
             prompt = prompt.into_pending_queue_item(pending_prompt_id);
             if prompt.launch_wait().is_some() {
-                self.has_provider_launch_waiters
-                    .store(true, std::sync::atomic::Ordering::Release);
+                self.mark_provider_launch_waiters();
             }
             if prompt.launch_wait().is_some() && prompt.comes_from_person() {
                 let after_submitted_steer = state
@@ -2432,8 +2453,7 @@ impl PromptStateOwner {
                 .expect("prompt state owner lock should not be poisoned");
         let queue = &mut owner.ensure_agent_state(session, agent_id).queued_prompts;
         if prompt.launch_wait().is_some() {
-            self.has_provider_launch_waiters
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.mark_provider_launch_waiters();
         }
         queue.insert(position.min(queue.len()), prompt);
     }
@@ -2591,8 +2611,7 @@ impl PromptStateOwner {
                 .iter()
                 .any(|prompt| prompt.launch_wait().is_some())
             {
-                self.has_provider_launch_waiters
-                    .store(true, std::sync::atomic::Ordering::Release);
+                self.mark_provider_launch_waiters();
             }
             // A live sudo hold is kernel memory, not mirror state: keep the fence.
             if let Some(previous) = owner

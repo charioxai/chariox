@@ -6,6 +6,23 @@ use std::collections::BTreeSet;
 const MAX_PROVIDER_OUTPUT_PUMPS: usize = 64;
 // A poll lasts milliseconds; this bounds a starved host, not a normal stop.
 const PROVIDER_OUTPUT_POLLS_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const ACTIVE_PROVIDER_OUTPUT_PUMP_CAP_MS: u64 = 500;
+const IDLE_PROVIDER_OUTPUT_PUMP_INTERVAL_MS: u64 = 5_000;
+
+fn provider_output_pump_delay_ms(active: bool, now_ms: u64, next_due_ms: [Option<u64>; 3]) -> u64 {
+    if !active {
+        return IDLE_PROVIDER_OUTPUT_PUMP_INTERVAL_MS;
+    }
+    next_due_ms
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|due| {
+            due.saturating_sub(now_ms)
+                .min(ACTIVE_PROVIDER_OUTPUT_PUMP_CAP_MS)
+        })
+        .unwrap_or(IDLE_PROVIDER_OUTPUT_PUMP_INTERVAL_MS)
+}
 
 impl KernelRuntimeState {
     pub(super) fn take_ready_provider_output_run_ids(&self, now_ms: u64) -> BTreeSet<String> {
@@ -127,7 +144,9 @@ impl KernelRuntimeState {
                 });
             }
             let now = crate::session::unix_epoch_ms();
-            let delay = if self.owned.publication_activation.is_active() {
+            let delay = provider_output_pump_delay_ms(
+                self.owned.publication_activation.is_active(),
+                now,
                 [
                     self.owned.structured_output_records.next_poll_due_at_ms(),
                     self.owned.provider_output_deadlines.next_due_at_ms(),
@@ -135,15 +154,8 @@ impl KernelRuntimeState {
                         .provider_store
                         .output_ready_signal()
                         .next_due_at_ms(),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-                .map(|due| due.saturating_sub(now).min(500))
-                .unwrap_or(500)
-            } else {
-                500
-            };
+                ],
+            );
             let has_jobs = !jobs.is_empty();
             tokio::select! {
                 () = &mut stop => {
@@ -168,5 +180,33 @@ impl KernelRuntimeState {
                 _ = self.wait_for_transport_runtime_pump_change_after(change_sequence) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        provider_output_pump_delay_ms, ACTIVE_PROVIDER_OUTPUT_PUMP_CAP_MS,
+        IDLE_PROVIDER_OUTPUT_PUMP_INTERVAL_MS,
+    };
+
+    #[test]
+    fn idle_provider_output_pump_waits_for_coarse_fallback_when_nothing_is_due() {
+        assert_eq!(
+            provider_output_pump_delay_ms(true, 1_000, [None, None, None]),
+            IDLE_PROVIDER_OUTPUT_PUMP_INTERVAL_MS
+        );
+        assert_eq!(
+            provider_output_pump_delay_ms(false, 1_000, [Some(1_050), None, None]),
+            IDLE_PROVIDER_OUTPUT_PUMP_INTERVAL_MS
+        );
+        assert_eq!(
+            provider_output_pump_delay_ms(true, 1_000, [Some(1_120), Some(1_800), None]),
+            120
+        );
+        assert_eq!(
+            provider_output_pump_delay_ms(true, 1_000, [None, Some(2_500), None]),
+            ACTIVE_PROVIDER_OUTPUT_PUMP_CAP_MS
+        );
     }
 }

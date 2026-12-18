@@ -5,6 +5,8 @@ use crate::session::{PromptQueueItem, RuntimeSession};
 
 const PROVIDER_MEMORY_WAIT: &str = "provider_memory_wait";
 const HELD_TURN_MEMORY_STABILITY: Duration = Duration::from_secs(1);
+const ACTIVE_PROVIDER_ADMISSION_INTERVAL: Duration = Duration::from_millis(250);
+const IDLE_PROVIDER_ADMISSION_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) fn provider_memory_wait_error(message: String) -> DaemonError {
     DaemonError::RelayTransport {
@@ -65,22 +67,22 @@ impl KernelRuntimeState {
 
     pub(crate) async fn run_provider_turn_admission(&self) {
         let admission = LaunchAdmission::default();
-        let sample = async {
-            let mut interval = provider_admission_interval();
-            loop {
-                interval.tick().await;
-                self.sample_provider_turn_pressure(&admission);
-            }
-        };
-        let promote = async {
-            let mut interval = provider_admission_interval();
-            let mut next_worker_retry = tokio::time::Instant::now();
-            let mut memory_available_since = None;
-            loop {
-                interval.tick().await;
-                if !self.owned.publication_activation.is_active() {
-                    continue;
-                }
+        self.run_provider_turn_admission_with(|| self.sample_provider_turn_pressure(&admission))
+            .await;
+    }
+
+    async fn run_provider_turn_admission_with(&self, mut sample_pressure: impl FnMut() -> bool) {
+        let mut next_worker_retry = tokio::time::Instant::now();
+        let mut memory_available_since = None;
+        let waiter_notify = self
+            .owned
+            .prompt_state_owner
+            .provider_launch_waiter_notify()
+            .clone();
+        loop {
+            let memory_short = sample_pressure();
+            let mut resume_local = true;
+            if self.owned.publication_activation.is_active() {
                 let now = tokio::time::Instant::now();
                 let retry_workers = now >= next_worker_retry;
                 if retry_workers {
@@ -88,7 +90,7 @@ impl KernelRuntimeState {
                 }
                 // A replacement can briefly release its old process memory while it
                 // rebuilds its state. Resume held turns only after headroom persists.
-                let mut resume_local = if self
+                resume_local = if self
                     .owned
                     .prompt_state_owner
                     .provider_launch_wait()
@@ -127,7 +129,7 @@ impl KernelRuntimeState {
                             .prompt_state_owner
                             .has_idle_queue_promotion(&session_id, &agent_id)
                     {
-                        if self.sample_provider_turn_pressure(&admission) {
+                        if sample_pressure() {
                             memory_available_since = None;
                             resume_local = false;
                             continue;
@@ -142,15 +144,36 @@ impl KernelRuntimeState {
                     }
                 }
             }
-        };
-        tokio::join!(sample, promote);
+            // Register the waiter notification before inspecting the flags so
+            // a waiter or memory wait added concurrently never misses a wake.
+            let notified = waiter_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let has_waiters = self.owned.prompt_state_owner.has_provider_launch_waiters();
+            let memory_wait_active = memory_short
+                || self
+                    .owned
+                    .prompt_state_owner
+                    .provider_launch_wait()
+                    .is_some();
+            let sleep_duration = if memory_wait_active
+                || has_waiters
+                || (self.owned.publication_activation.is_active() && !resume_local)
+            {
+                ACTIVE_PROVIDER_ADMISSION_INTERVAL
+            } else {
+                IDLE_PROVIDER_ADMISSION_INTERVAL
+            };
+            if sleep_duration == IDLE_PROVIDER_ADMISSION_INTERVAL {
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_duration) => {}
+                    _ = &mut notified => {}
+                }
+            } else {
+                tokio::time::sleep(sleep_duration).await;
+            }
+        }
     }
-}
-
-fn provider_admission_interval() -> tokio::time::Interval {
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval
 }
 
 #[cfg(test)]
@@ -374,5 +397,72 @@ mod tests {
         let mut admitted = queued[0].clone();
         admitted.set_status(PromptStatus::Running);
         assert_eq!(admitted.launch_wait(), None);
+    }
+
+    #[test]
+    fn idle_provider_turn_admission_backs_off_and_wakes_immediately_for_waiter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let harness = LocalRouterTestHarness::new();
+        let runtime = harness.runtime_state().clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let samples = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&samples);
+            let task_runtime = runtime.clone();
+            let handle = tokio::spawn(async move {
+                task_runtime
+                    .run_provider_turn_admission_with(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        false
+                    })
+                    .await;
+            });
+
+            // Pass the 1 s initial stability window so the loop enters steady idle.
+            tokio::task::yield_now().await;
+            for _ in 0..8 {
+                tokio::time::advance(Duration::from_millis(250)).await;
+                tokio::task::yield_now().await;
+            }
+            let baseline = samples.load(Ordering::SeqCst);
+
+            // Over 10 s of idle with no waiters or pressure, the loop ticks every 2 s (5x), not 4 Hz (40x).
+            for _ in 0..40 {
+                tokio::time::advance(Duration::from_millis(250)).await;
+                tokio::task::yield_now().await;
+            }
+            let idle_ticks = samples.load(Ordering::SeqCst) - baseline;
+            assert!(
+                (4..=6).contains(&idle_ticks),
+                "idle admission loop should tick at ~0.5 Hz instead of 4 Hz (observed {idle_ticks} ticks in 10 s)"
+            );
+
+            // Advance one short step into the current 2 s idle sleep, then set a
+            // provider launch wait and verify it wakes immediately without waiting 2 s.
+            tokio::time::advance(Duration::from_millis(250)).await;
+            tokio::task::yield_now().await;
+            let before_wake = samples.load(Ordering::SeqCst);
+            runtime
+                .owned
+                .prompt_state_owner
+                .set_provider_launch_wait(Some(WAIT.into()));
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                samples.load(Ordering::SeqCst) > before_wake,
+                "admission loop must wake immediately when memory wait becomes active"
+            );
+
+            handle.abort();
+            let _ = handle.await;
+        });
+        drop(rt);
+        drop(harness);
     }
 }
