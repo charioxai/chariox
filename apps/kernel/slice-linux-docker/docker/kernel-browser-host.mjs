@@ -103,7 +103,23 @@ export const BACKGROUND_IDLE_MS = 30_000;
 // The shown Tab renders into the owned window at full rate whether or not anyone watches it. With no viewer stream
 // and no request for this long it is frozen (hidden: no frames, no page tasks) until the next request wakes it.
 export const SHOWN_IDLE_MS = 120_000;
+// Unwatched Tabs that are neither viewed by a person nor driven by an agent pause active media after this grace.
+export const UNWATCHED_MEDIA_PAUSE_MS = 5_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
+const PAUSE_MEDIA_EXPRESSION = `(() => {
+  let paused = 0;
+  const pauseDocument = (doc) => {
+    if (!doc) return;
+    for (const media of doc.querySelectorAll('video, audio')) {
+      try { if (!media.paused) { media.pause(); paused++; } } catch {}
+    }
+    for (const frame of doc.querySelectorAll('iframe')) {
+      try { pauseDocument(frame.contentDocument); } catch {}
+    }
+  };
+  pauseDocument(document);
+  return paused;
+})()`;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
 // How long a spinner stays after an agent's last action in a Tab, so a short action is still seen.
@@ -134,10 +150,13 @@ export function navigationUrl(raw) {
 }
 
 export class KernelBrowserHost {
-  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS } = {}) {
+  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS } = {}) {
     this.root = root;
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
-    this.shownIdleMs = shownIdleMs; this.usedAt = Date.now(); this.running = 0; this.frozen = null; this.freezing = null;
+    this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
+    this.usedAt = Date.now(); this.running = 0; this.frozen = null; this.freezing = null;
+    this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
+    this.frozenTargets = new Map(); this.mediaPausedTargets = new Set();
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
     this.shownTimer.unref?.();
     this.timing = displayTiming(root);
@@ -397,6 +416,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
+    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
     this.popupEvidence.clear();
@@ -1761,18 +1781,103 @@ export class KernelBrowserHost {
   watched() {
     return this.mirror.streams.size > 0 || this.audio.size > 0 || [...this.displays.values()].some(stream => !stream.parked);
   }
+  isTabActiveOrProtected(tab, now = Date.now()) {
+    if (!tab) return true;
+    if (this.isTabWatched(tab.tab_id)) return true;
+    if ([...this.displays.values()].some(stream => !stream.parked && stream.source_kind === 'desktop')) return true;
+    if (this.agentBusy.has(tab.tab_id)) return true;
+    if (this.backgroundHolds.has(tab.target_id)) return true;
+    if ([...this.cardAnchors.values()].some(anchor => anchor.tab_id === tab.tab_id)) return true;
+    const lastAgent = this.agentActivity.get(tab.tab_id);
+    if (lastAgent !== undefined && now - lastAgent < this.backgroundIdleMs) return true;
+    return false;
+  }
+  noteAgentTabActivity(tab, now = Date.now()) {
+    if (!tab) return;
+    this.agentActivity.set(tab.tab_id, now);
+    this.tabUnwatchedAt.delete(tab.tab_id);
+    this.mediaPausedTargets.delete(tab.target_id);
+  }
+  noteTabUnwatched(tabId, now = Date.now()) {
+    if (!tabId) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab || this.isTabActiveOrProtected(tab, now)) return;
+    if (!this.tabUnwatchedAt.has(tabId)) this.tabUnwatchedAt.set(tabId, now);
+  }
+  async wakeTarget(targetId) {
+    if (!targetId) return;
+    await this.freezing;
+    this.mediaPausedTargets.delete(targetId);
+    for (const tab of this.tabs.values()) {
+      if (tab.target_id === targetId) this.tabUnwatchedAt.delete(tab.tab_id);
+    }
+    const frozen = this.frozenTargets.get(targetId);
+    if (frozen) {
+      this.frozenTargets.delete(targetId);
+      if (this.frozen?.targetId === targetId) this.frozen = null;
+      await frozen.connection.send('Page.setWebLifecycleState', { state: 'active' }, frozen.sessionId).catch(() => {});
+    }
+  }
+  async pauseUnwatchedMedia() {
+    if (this.running || !this.browser) return;
+    const now = Date.now();
+    const liveTabIds = new Set(this.tabs.keys());
+    const liveTargets = new Set([...this.tabs.values()].map(tab => tab.target_id));
+    for (const id of this.tabUnwatchedAt.keys()) if (!liveTabIds.has(id)) this.tabUnwatchedAt.delete(id);
+    for (const id of this.agentActivity.keys()) if (!liveTabIds.has(id)) this.agentActivity.delete(id);
+    for (const targetId of this.mediaPausedTargets) if (!liveTargets.has(targetId)) this.mediaPausedTargets.delete(targetId);
+    for (const targetId of this.frozenTargets.keys()) if (!liveTargets.has(targetId)) this.frozenTargets.delete(targetId);
+    for (const tab of this.tabs.values()) {
+      if (this.running || !this.browser) return;
+      if (this.isTabActiveOrProtected(tab, now)) {
+        this.tabUnwatchedAt.delete(tab.tab_id);
+        this.mediaPausedTargets.delete(tab.target_id);
+        continue;
+      }
+      const unwatchedSince = this.tabUnwatchedAt.get(tab.tab_id);
+      if (unwatchedSince === undefined) {
+        this.tabUnwatchedAt.set(tab.tab_id, now);
+        continue;
+      }
+      if (now - unwatchedSince < this.unwatchedMediaPauseMs || this.mediaPausedTargets.has(tab.target_id)) continue;
+      try {
+        const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
+        if (this.running || this.isTabActiveOrProtected(tab)) continue;
+        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_MEDIA_EXPRESSION, returnByValue: true }, sessionId);
+        const pausedCount = Number(evalResult?.result?.value ?? 0);
+        if (pausedCount > 0 && !this.running && !this.isTabActiveOrProtected(tab)) {
+          await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+          const entry = { connection, sessionId, targetId: tab.target_id };
+          this.mediaPausedTargets.add(tab.target_id);
+          this.frozenTargets.set(tab.target_id, entry);
+          if (tab.target_id === this.activeTarget) this.frozen = entry;
+        }
+      } catch {
+        // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
+      }
+    }
+  }
   async freezeIdleShown() {
+    await this.pauseUnwatchedMedia();
     const target = this.activeTarget;
     if (this.frozen || this.running || !this.browser || !target || this.watched() || Date.now() - this.usedAt < this.shownIdleMs) return;
+    const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
+    if (activeTab && this.isTabActiveOrProtected(activeTab)) return;
     const { connection, sessionId } = await this.browser.resolvePageTarget(target);
     await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
-    this.frozen = { connection, sessionId };
+    const entry = { connection, sessionId, targetId: target };
+    this.frozen = entry;
+    this.frozenTargets.set(target, entry);
   }
   async wakeShown() {
     await this.freezing;
     const frozen = this.frozen;
     if (!frozen) return;
     this.frozen = null;
+    if (frozen.targetId) {
+      this.frozenTargets.delete(frozen.targetId);
+      this.mediaPausedTargets.delete(frozen.targetId);
+    }
     await frozen.connection.send('Page.setWebLifecycleState', { state: 'active' }, frozen.sessionId).catch(() => {});
   }
   async releaseBackground(targetId) {
@@ -1883,6 +1988,7 @@ export class KernelBrowserHost {
           else void this.rebindWindows().catch(() => {});
         }
         const tab = this.tabs.get(opened.tab_id);
+        if (agentRequest && tab) this.noteAgentTabActivity(tab);
         if (background && tab) await this.holdBackground(tab).catch(() => {});
         if (wantInlineMirror && !deferredSession && tab) {
           if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
@@ -1934,9 +2040,15 @@ export class KernelBrowserHost {
     if(['display_suspend','display_resume'].includes(command.op)){
       if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
       const binding=stream=>this.displayResumeBinding(stream,signal);
-      return command.op==='display_resume'
-        ?this.displaySessions.resume(command.subscription_id,scope,command.generation,binding)
-        :this.displaySessions.suspend(command.subscription_id,scope,command.generation,binding);
+      if (command.op === 'display_resume') {
+        const stream = this.displays.get(command.subscription_id);
+        if (stream?.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
+        return this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
+      }
+      const stream = this.displays.get(command.subscription_id);
+      const suspended = await this.displaySessions.suspend(command.subscription_id,scope,command.generation,binding);
+      this.noteTabUnwatched(stream?.tab_id);
+      return suspended;
     }
     // P1 (protocol 720): the viewer parks its Tab display while the DOM mirror paints; a commit unparks it.
     if(command.op==='display_park'){
@@ -1955,6 +2067,8 @@ export class KernelBrowserHost {
       if(stream.source_kind==='desktop')await this.desktopDisplay.park(stream,command.parked);
       else stream.park(command.parked,command.watch===true);
       this.cpuGovernor.setParked(stream.subscription_id, Boolean(stream.parked));
+      if (command.parked) this.noteTabUnwatched(stream.tab_id);
+      else if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
@@ -1966,6 +2080,9 @@ export class KernelBrowserHost {
       stream.viewFocused=command.focused;
       this.cpuGovernor.setFocused(stream.subscription_id, command.focused);
       return {generation:this.generation,focused:stream.viewFocused};
+    }
+    if (command.op === 'display_subscribe' && typeof command.tab_id === 'string') {
+      await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
     }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
@@ -1988,16 +2105,25 @@ export class KernelBrowserHost {
       const {regionInput,regionInputTarget}=await import('./kernel-browser-display-regions.mjs');
       return command.op==='display_input_target'?regionInputTarget(this,command,scope,signal):regionInput(this,command,scope,signal);
     }
-    if(command.op==='mirror_subscribe') return this.mirror.subscribe(command,scope);
+    if(command.op==='mirror_subscribe') {
+      if (typeof command.tab_id === 'string') await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
+      return this.mirror.subscribe(command,scope);
+    }
     if(command.op==='mirror_next') return this.mirror.next(command,scope,{signal});
-    if(command.op==='mirror_close') {this.mirror.require(command.subscription_id,scope,command.generation);this.mirror.drop(command.subscription_id);return {closed:true};}
+    if(command.op==='mirror_close') {
+      const stream = this.mirror.require(command.subscription_id,scope,command.generation);
+      const tabId = stream?.tab_id;
+      this.mirror.drop(command.subscription_id);
+      this.noteTabUnwatched(tabId);
+      return {closed:true};
+    }
     const encodedCapture = command.op === "screenshot" && typeof command.display_subscription_id === "string";
     if (encodedCapture || command.op === "display_attach" || (command.op === "unsubscribe" && this.displays.has(command.subscription_id))) {
       const stream = this.displays.get(command.display_subscription_id ?? command.subscription_id);
       if (stream && stream.observed_by !== scope) throw new UserDomainRefusal("not_granted");
       if (!stream || command.generation !== this.generation) throw new UserDomainRefusal(command.push ? 'stale_epoch' : 'stale_reference', 'display_retired');
       if(stream.source_kind==='desktop')return this.desktopDisplay.request(command,scope,{signal});
-      if (command.op === "unsubscribe") { await this.removeDisplay(stream); return { generation: this.generation, unsubscribed: true }; }
+      if (command.op === "unsubscribe") { const tabId = stream.tab_id; await this.removeDisplay(stream); this.noteTabUnwatched(tabId); return { generation: this.generation, unsubscribed: true }; }
       if(stream.suspended)throw new UserDomainRefusal('stale_reference','display_suspended');
       stream.lastCreditAt=Date.now();
       stream.expires = Date.now() + 60_000;
@@ -2018,6 +2144,11 @@ export class KernelBrowserHost {
     // The wait re-reads its Tab on every look, so it follows a navigation instead of binding to one document.
     if (command.op === "wait") {
       if (!agentRequest) throw new UserDomainRefusal("not_granted");
+      if (typeof command.tab_id === "string") {
+        const waitTab = this.tabs.get(command.tab_id);
+        this.noteAgentTabActivity(waitTab);
+        await this.wakeTarget(waitTab?.target_id);
+      }
       return waitForPage(this, command, scope, signal);
     }
     const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
@@ -2026,8 +2157,10 @@ export class KernelBrowserHost {
       // Show tab, native mute, and audio subscribe need only the owned Tab under its generation, never a read of every page's renderer.
       : ['show_tab', 'mute', 'audio_subscribe'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
+    await this.wakeTarget(tab.target_id);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
+    if (agentRequest) this.noteAgentTabActivity(tab);
     // Row 1373: skip the background hold on an Assistant foreground `navigate` (matching `open`).
     if (agentRequest && !(command.op === "navigate" && command._bring_to_front === true)) {
       await this.holdBackground(tab).catch(() => {});

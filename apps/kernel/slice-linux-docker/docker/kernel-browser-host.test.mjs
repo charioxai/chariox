@@ -15,7 +15,7 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { KernelBrowserHost, SHOWN_IDLE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -34,7 +34,7 @@ test('MP-08 / MP-11: Chromium temporary sockets use the held private directory t
   for (const pid of [0, 1, -1, NaN]) assert.throws(() => chromiumTemporaryEnvironment(environment, 5, pid));
 });
 
-function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs } = {}) {
+function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs } = {}) {
   fixture.popups = [];
   const pages = new Map();
   let next = 0;
@@ -84,7 +84,7 @@ function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownI
     clearViewport: async target => connection.send('Emulation.clearDeviceMetricsOverride', {}, `session-${target}`),
     inputCapture: { hold: async()=>async()=>{}, run: async (_connection, _session, operation) => operation() },
   });
-  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), browserFactory: realCdp
+  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), browserFactory: realCdp
     ? () => new BrowserCdpClient({ connectionFactory: async () => connection }) : browserFactory }), chromium, handlers, sent, pages, connection };
 }
 
@@ -6294,3 +6294,132 @@ test("row 1348: display_subscribe and ensureWatchedWindow convert transient tabG
     else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
   }
 }));
+
+test("unwatched hidden video tab pauses media and freezes after grace, then wakes cleanly on viewer return", () => using(async ({ host, sent, connection }) => {
+  assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 5_000);
+  const opened = await host.request({ op: "open", url: "https://video.example/watch" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  let mediaPlaying = true;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      const paused = mediaPlaying ? 1 : 0;
+      mediaPlaying = false;
+      return { result: { value: paused } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const lifecycleStates = () => sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
+  const pauseCalls = () => sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+
+  // While watched by a person viewer, media is NEVER paused or frozen.
+  host.mirror.streams.set("viewer-1", { tab_id: tabId });
+  await host.pauseUnwatchedMedia();
+  await new Promise(resolve => setTimeout(resolve, 70));
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, true, "watched tab keeps playing");
+  assert.equal(pauseCalls(), 0);
+  assert.deepEqual(lifecycleStates(), []);
+
+  // Viewer disconnects: grace clock starts, media pauses + tab freezes once unwatchedMediaPauseMs elapses.
+  host.mirror.streams.delete("viewer-1");
+  host.noteTabUnwatched(tabId);
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, true, "grace window protects quick switches before unwatchedMediaPauseMs");
+  await new Promise(resolve => setTimeout(resolve, 70));
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, false, "unwatched video tab pauses active media after grace");
+  assert.equal(pauseCalls(), 1);
+  assert.deepEqual(lifecycleStates(), ["frozen"], "unwatched media tab freezes immediately after pausing media");
+
+  // Returning viewer / request wakes the frozen tab cleanly.
+  await host.wakeTarget(targetId);
+  assert.deepEqual(lifecycleStates(), ["frozen", "active"], "returning viewer wakes frozen tab immediately");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
+
+test("off-screen agent task and projected browser_region card are NEVER paused or frozen while unwatched", () => using(async ({ host, sent, connection }) => {
+  const agentTab = await host.request({ op: "open", url: "https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/examples/dialog/", focused_agent: true });
+  const cardTab = await host.request({ op: "open", url: "https://example.com/consent" });
+  const agentTarget = host.tabs.get(agentTab.tab_id).target_id;
+  const cardTarget = host.tabs.get(cardTab.tab_id).target_id;
+  host.activeTarget = agentTarget;
+  // Simulate an active request_popup view.browser_region card anchor on cardTab.
+  host.cardAnchors.set("card-1", { tab_id: cardTab.tab_id, scope: "terminal:phone" });
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      return { result: { value: 1 } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Even with ZERO person viewers and elapsed time past unwatchedMediaPauseMs + shownIdleMs,
+  // neither the agent-driven tab nor the projected card tab is touched.
+  assert.equal(host.watched(), false);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await host.freezeIdleShown();
+  const pauseCalls = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')"));
+  const frozenCalls = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.params?.state === "frozen");
+  assert.equal(pauseCalls.length, 0, "must never pause media on an agent-driven or card-anchored tab");
+  assert.equal(frozenCalls.length, 0, "must never freeze an agent-driven or card-anchored tab");
+
+  // Agent continues working off-screen (navigate + state) with zero interruption.
+  const nav = await host.request({ op: "navigate", tab_id: agentTab.tab_id, generation: host.generation, url: "https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/examples/dialog/#done", focused_agent: true });
+  assert.ok(nav.tabs.some(t => t.tab_id === agentTab.tab_id && t.url.includes("#done")), "agent completes off-screen navigation cleanly");
+
+  // Once cardAnchor is released and grace elapses, cardTab CAN pause & freeze while agentTab STILL stays protected!
+  host.cardAnchors.delete("card-1");
+  host.noteTabUnwatched(cardTab.tab_id);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.frozenTargets.has(cardTarget), true, "released non-agent tab freezes after grace");
+  assert.equal(host.frozenTargets.has(agentTarget), false, "active agent tab stays unfrozen");
+}, { shownIdleMs: 50, unwatchedMediaPauseMs: 40, backgroundIdleMs: 30_000 }));
+
+test("Computer desktop viewer protects visible browser video and delayed autoplay is caught on later pass", () => using(async ({ host, sent, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/delayed" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  let mediaPlaying = true;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      const paused = mediaPlaying ? 1 : 0;
+      mediaPlaying = false;
+      return { result: { value: paused } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // 1. Live Computer desktop stream (source_kind: 'desktop', tab_id is surface_id, not browser tab_id) protects the browser tab.
+  host.displays.set("desktop-1", { subscription_id: "desktop-1", source_kind: "desktop", tab_id: "desktop-surface-1", parked: false });
+  await host.pauseUnwatchedMedia();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.freezeIdleShown();
+  assert.equal(mediaPlaying, true, "live Computer desktop viewer must protect visible browser video");
+  assert.equal(host.frozenTargets.has(targetId), false, "live Computer desktop viewer must not freeze browser tab");
+
+  // 2. Desktop viewer detaches while video has NOT started yet (first check returns 0), then delayed autoplay starts later.
+  host.displays.delete("desktop-1");
+  mediaPlaying = false;
+  host.noteTabUnwatched(tabId);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.frozenTargets.has(targetId), false, "non-playing tab is not media-frozen when first check returns 0");
+  assert.equal(host.mediaPausedTargets.has(targetId), false, "tab with 0 paused media stays eligible for later autoplay checks");
+
+  mediaPlaying = true;
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, false, "delayed autoplay started after initial check is paused on later pass");
+  assert.equal(host.frozenTargets.has(targetId), true, "delayed autoplay tab freezes once paused");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
