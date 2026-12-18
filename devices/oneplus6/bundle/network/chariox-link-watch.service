@@ -1,0 +1,17 @@
+[Unit]
+Description=Keep the phone online: repair a Wi-Fi that stops passing traffic and start mobile data (row 1309)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/libexec/chariox/chariox-link-watch
+Restart=always
+RestartSec=10s
+RuntimeDirectory=chariox
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
