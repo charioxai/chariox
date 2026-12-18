@@ -283,6 +283,23 @@ export function bootstrap() {
   // the document loads; the page never holds the client's connection. Messages sent early wait for it.
   const calls = new Map(), waiting = [];
   let port = null, next = 0, nextDraftSeq = 0;
+  const CHANGE_POLL_MIN_MS = 1000;
+  const CHANGE_POLL_MAX_MS = 5000;
+  let hostVisible = true;
+  let quietPollMs = CHANGE_POLL_MIN_MS;
+  const visibilityWaiters = new Set();
+  const isViewVisible = () => hostVisible && (typeof document === 'undefined' || document.hidden !== true);
+  const wakeVisibilityWaiters = () => {
+    for (const wake of [...visibilityWaiters]) wake();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (isViewVisible()) {
+        quietPollMs = CHANGE_POLL_MIN_MS;
+        wakeVisibilityWaiters();
+      }
+    });
+  }
 
   const footerListeners = new Set();
   const dictationListeners = new Set();
@@ -500,6 +517,7 @@ export function bootstrap() {
       reject(error);
       return;
     }
+    if (method !== 'view_changes') quietPollMs = CHANGE_POLL_MIN_MS;
     const id = next++;
     calls.set(id, { resolve, reject });
     const send = () => {
@@ -1019,21 +1037,63 @@ export function bootstrap() {
           if (bufferedHandoffInputs[i].handoffId === data.handoff_id) bufferedHandoffInputs.splice(i, 1);
         }
         notifyListeners(handoffAbortListeners, Object.freeze({ handoffId: data.handoff_id }));
+        return;
+      }
+      if (data.type === 'chariox.app-view.visibility') {
+        if (typeof data.visible !== 'boolean') return;
+        const wasVisible = isViewVisible();
+        hostVisible = data.visible;
+        if (!wasVisible && isViewVisible()) {
+          quietPollMs = CHANGE_POLL_MIN_MS;
+          wakeVisibilityWaiters();
+        }
       }
     };
     for (const send of waiting.splice(0)) send();
   });
 
-  // The App backend's change feed (`view_changes`): the changes after `since`, asked again each second until one
-  // arrives or `waitMs` (at most 30 s) is up. A reader that fell behind (`dropped`) is answered at once.
+  const waitWithVisibilityWake = delayMs => new Promise(resolve => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (typeof clearTimeout === 'function') clearTimeout(timer);
+      visibilityWaiters.delete(done);
+      resolve();
+    };
+    const timer = setTimeout(done, delayMs);
+    visibilityWaiters.add(done);
+  });
+
+  // The App backend's change feed (`view_changes`): the changes after `since`, asked again with bounded backoff
+  // while visible (1 s -> 2 s -> 4 s -> 5 s) until one arrives or `waitMs` (at most 30 s) is up. While hidden
+  // (inactive Desk, minimized window, or hidden tab), pauses polling until visible again or `waitMs` expires.
+  // A reader that fell behind (`dropped`) is answered at once.
   const changes = async (since, waitMs = 0) => {
     if (!Number.isSafeInteger(since) || since < 0 || !Number.isFinite(waitMs) || waitMs < 0) throw new TypeError('changes takes a feed position and a wait in milliseconds');
+    if (waitMs === 0) return call('view_changes', { since });
     const until = Date.now() + Math.min(waitMs, 30000);
     for (;;) {
+      if (!isViewVisible()) {
+        const left = until - Date.now();
+        if (left <= 0) return { latest: since, dropped: false, changes: [] };
+        await waitWithVisibilityWake(left);
+        if (!isViewVisible()) {
+          if (until - Date.now() <= 0) return { latest: since, dropped: false, changes: [] };
+          continue;
+        }
+      }
       const answer = await call('view_changes', { since });
+      if (answer.dropped || answer.changes.length) {
+        quietPollMs = CHANGE_POLL_MIN_MS;
+        return answer;
+      }
       const left = until - Date.now();
-      if (answer.dropped || answer.changes.length || left <= 0) return answer;
-      await new Promise(resolve => setTimeout(resolve, Math.min(1000, left)));
+      if (left <= 0) return answer;
+      const delay = Math.min(quietPollMs, left);
+      quietPollMs = Math.min(quietPollMs * 2, CHANGE_POLL_MAX_MS);
+      await waitWithVisibilityWake(delay);
+      if (until - Date.now() <= 0) return answer;
     }
   };
 

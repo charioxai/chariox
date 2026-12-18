@@ -13,6 +13,7 @@ import {
   HANDOFF_RESTORE,
   NAVIGATE,
   UNSAVED_STATE,
+  VISIBILITY,
   filterThemePayload,
   normalizeExternalFilesPayload,
   normalizeThemePayload,
@@ -386,6 +387,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       type: DICTATION,
     }),
     navigate: ({ route, params = {} }) => send({ type: NAVIGATE, route, params }),
+    setVisible: visible => send({ type: VISIBILITY, visible: Boolean(visible) }),
     sendExternalFiles: payload => {
       try {
         return send(normalizeExternalFilesPayload(payload));

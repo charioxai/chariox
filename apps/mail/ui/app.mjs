@@ -1313,11 +1313,32 @@ if (window.chariox?.onNavigate) {
   });
 }
 
+const CHANGE_FEED_ERROR_MIN_MS = 3000;
+const CHANGE_FEED_ERROR_MAX_MS = 30000;
+
+function waitForDocumentVisible() {
+  if (typeof document === 'undefined' || document.hidden !== true) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onVisibility = () => {
+      if (document.hidden !== true) {
+        document.removeEventListener('visibilitychange', onVisibility);
+        resolve();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+  });
+}
+
 async function startChangeFeedLoop() {
   if (!window.chariox?.changes) return;
+  let errorDelayMs = CHANGE_FEED_ERROR_MIN_MS;
   for (;;) {
+    await waitForDocumentVisible();
     try {
       const feed = await window.chariox.changes(state.revision, 25000);
+      errorDelayMs = CHANGE_FEED_ERROR_MIN_MS;
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         state.revision = feed.latest ?? state.revision;
         await refreshAll();
@@ -1326,7 +1347,8 @@ async function startChangeFeedLoop() {
         if (addAccount) settings.open(state, 'setup', { email: addAccount.delta.detail?.email ?? null });
       }
     } catch {
-      await new Promise((r) => setTimeout(r, 3000));
+      await new Promise((r) => setTimeout(r, errorDelayMs));
+      errorDelayMs = Math.min(errorDelayMs * 2, CHANGE_FEED_ERROR_MAX_MS);
     }
   }
 }

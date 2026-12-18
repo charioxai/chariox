@@ -9,6 +9,7 @@ import {
   BEFORE_CLOSE_DONE,
   BEFORE_CLOSE_RESUME,
   EXTERNAL_FILES,
+  VISIBILITY,
   MAX_CALL_ENTITY_ID_CHARS,
   MAX_CALL_OPERATION_ID_CHARS,
   MAX_CALL_REVISION_CHARS,
@@ -27,6 +28,7 @@ import {
   readUnsavedState,
   relayCalls,
   sendExternalFiles,
+  sendHostEvent,
   serveCalls,
 } from '../call-bridge.mjs';
 
@@ -382,4 +384,29 @@ test('before-close-done and unsaved-state frames are validated and relayed clean
 
   stop();
   close(app.port1, app.port2, client.port1, client.port2);
+});
+
+test('readHostEvent and sendHostEvent validate chariox.app-view.visibility strictly', async () => {
+  assert.deepEqual(readHostEvent({ type: VISIBILITY, visible: false }), { type: VISIBILITY, visible: false });
+  assert.deepEqual(readHostEvent({ type: VISIBILITY, visible: true }), { type: VISIBILITY, visible: true });
+  for (const bad of [
+    { type: VISIBILITY },
+    { type: VISIBILITY, visible: 1 },
+    { type: VISIBILITY, visible: 'true' },
+    { type: VISIBILITY, visible: false, extra: 1 },
+  ]) {
+    assert.equal(readHostEvent(bad), null, JSON.stringify(bad));
+  }
+  const { port1: host, port2: peer } = new MessageChannel();
+  const seen = [];
+  peer.onmessage = event => seen.push(event.data);
+  await sendHostEvent(host, { type: VISIBILITY, visible: false });
+  await sendHostEvent(host, { type: VISIBILITY, visible: true });
+  while (seen.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(seen, [
+    { type: VISIBILITY, visible: false },
+    { type: VISIBILITY, visible: true },
+  ]);
+  await assert.rejects(sendHostEvent(host, { type: VISIBILITY, visible: 'nope' }), error => error.code === 'INVALID_HOST_EVENT');
+  close(host, peer);
 });

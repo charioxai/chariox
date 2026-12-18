@@ -3608,4 +3608,18 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('viewChanges marks dropped=true when client revision is ahead of restarted worker changeSeq', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mail-view-changes-'));
+    const db = new MailDatabase(dir);
+    const actions = new MailActions({ db, sync: null, outbox: null, dns: null, fetchFn: null, log: null });
+
+    const res = actions.viewChanges({ since: 5 });
+    assert.equal(res.latest, 0);
+    assert.equal(res.dropped, true);
+    assert.deepEqual(res.changes, []);
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

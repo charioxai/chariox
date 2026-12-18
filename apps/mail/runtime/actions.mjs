@@ -140,7 +140,7 @@ export class MailActions {
 
   viewChanges({ since = 0 } = {}) {
     const earliest = this.changeLog.length > 0 ? this.changeLog[0].seq : this.changeSeq + 1;
-    const dropped = since > 0 && since < earliest - 1;
+    const dropped = since > this.changeSeq || (since > 0 && since < earliest - 1);
     const changes = this.changeLog.filter((c) => c.seq > since).slice(0, 128);
     return { latest: this.changeSeq, dropped, changes };
   }

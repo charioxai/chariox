@@ -19,6 +19,7 @@ export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
 export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
 export const THEME = 'chariox.app-view.theme';
+export const VISIBILITY = 'chariox.app-view.visibility';
 
 // Public App theme contract: light/dark + palette colours only.
 export const APP_PUBLIC_THEME_TOKENS = Object.freeze([
@@ -604,6 +605,11 @@ export function readHostEvent(data) {
   if (data.type === BEFORE_CLOSE_RESUME) {
     if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE_RESUME, id: data.id };
     return null;
+  }
+  if (data.type === VISIBILITY) {
+    const keys = Object.keys(data).sort().join();
+    if (keys !== 'type,visible' || typeof data.visible !== 'boolean') return null;
+    return { type: VISIBILITY, visible: data.visible };
   }
   if (data.type === BEFORE_UPDATE) {
     if (!sameKeys(data, 'deadline_ms,generation,handoff_id,next_generation,type')) return null;
