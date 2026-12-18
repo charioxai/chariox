@@ -274,6 +274,11 @@ impl KernelRuntimeState {
                             "disposable_home is only supported on local host unconfined watched processes",
                         ));
                     }
+                    if timeout_ms.is_some() {
+                        return Err(ledger::error(
+                            "timeout_ms is only supported on local host watched processes, not leased workers",
+                        ));
+                    }
                     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())
                         .ok()
                         .filter(|a: &Vec<String>| {

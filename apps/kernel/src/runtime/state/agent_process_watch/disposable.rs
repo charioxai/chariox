@@ -3,9 +3,13 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::ProcessConfinement;
 use crate::error::DaemonError;
+
+/// Grace period between SIGTERM and SIGKILL when a watched process times out.
+const TIMEOUT_KILL_GRACE: Duration = Duration::from_secs(3);
 
 /// Minimum allowed watched-process timeout (1 second).
 pub(in crate::runtime::state) const MIN_PROCESS_TIMEOUT_MS: u64 = 1_000;
@@ -157,6 +161,60 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// Tracks deadline enforcement for one supervised process after `c.poll()`
+/// confirms the process is still running. Retries transient `false` returns
+/// from `signal_owned_session` for both `SIGTERM` (during the 3 s grace window)
+/// and `SIGKILL` (until signalled, settled, or lost).
+pub(super) struct TimeoutSupervision {
+    deadline_ms: Option<u64>,
+    started: Option<Instant>,
+    term_sent: bool,
+    kill_sent: bool,
+}
+
+impl TimeoutSupervision {
+    pub(super) fn new(deadline_ms: Option<u64>) -> Self {
+        Self {
+            deadline_ms,
+            started: None,
+            term_sent: false,
+            kill_sent: false,
+        }
+    }
+
+    pub(super) fn triggered(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// Call only after confirming the process has not yet settled.
+    pub(super) fn step(
+        &mut self,
+        now_ms: u64,
+        now: Instant,
+        mut send: impl FnMut(libc::c_int) -> bool,
+    ) {
+        let Some(limit_ms) = self.deadline_ms else {
+            return;
+        };
+        if self.started.is_none() {
+            if now_ms < limit_ms {
+                return;
+            }
+            self.started = Some(now);
+            self.term_sent = send(libc::SIGTERM);
+            return;
+        }
+        let started = self.started.unwrap();
+        if now.saturating_duration_since(started) < TIMEOUT_KILL_GRACE {
+            if !self.term_sent {
+                self.term_sent = send(libc::SIGTERM);
+            }
+        } else if !self.kill_sent {
+            self.kill_sent = send(libc::SIGKILL);
+        }
+    }
+}
+
 /// Removes a kernel-created disposable root directory. Refuses any path whose
 /// basename does not carry the `chariox-disposable-` prefix.
 pub(super) fn cleanup_dir(root: &Path) {
@@ -288,5 +346,70 @@ mod tests {
         cleanup_dir(&other);
         assert!(other.is_dir());
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn row1294_timeout_supervision_retries_transient_term_and_kill_failures() {
+        let mut sup = TimeoutSupervision::new(Some(1_000));
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+
+        // Before deadline: no signal, not triggered.
+        sup.step(999, t0, |sig| {
+            sent.push(sig);
+            true
+        });
+        assert!(!sup.triggered());
+        assert!(sent.is_empty());
+
+        // At deadline: SIGTERM fails transiently -> must retry during grace period.
+        sup.step(1_000, t0, |sig| {
+            sent.push(sig);
+            false
+        });
+        assert!(sup.triggered());
+        assert_eq!(sent, vec![libc::SIGTERM]);
+
+        sup.step(1_200, t0 + Duration::from_millis(200), |sig| {
+            sent.push(sig);
+            true
+        });
+        assert_eq!(sent, vec![libc::SIGTERM, libc::SIGTERM]);
+
+        // Already sent SIGTERM during grace -> no duplicate SIGTERM before 3 s.
+        sup.step(2_000, t0 + Duration::from_secs(1), |sig| {
+            sent.push(sig);
+            true
+        });
+        assert_eq!(sent, vec![libc::SIGTERM, libc::SIGTERM]);
+
+        // After 3 s grace: SIGKILL fails transiently twice -> must keep retrying until true!
+        sup.step(4_000, t0 + Duration::from_secs(3), |sig| {
+            sent.push(sig);
+            false
+        });
+        sup.step(4_200, t0 + Duration::from_millis(3_200), |sig| {
+            sent.push(sig);
+            false
+        });
+        sup.step(4_400, t0 + Duration::from_millis(3_400), |sig| {
+            sent.push(sig);
+            true
+        });
+        // Once SIGKILL succeeded, further polls do not re-send SIGKILL.
+        sup.step(4_600, t0 + Duration::from_millis(3_600), |sig| {
+            sent.push(sig);
+            true
+        });
+        assert_eq!(
+            sent,
+            vec![
+                libc::SIGTERM,
+                libc::SIGTERM,
+                libc::SIGKILL,
+                libc::SIGKILL,
+                libc::SIGKILL,
+            ]
+        );
     }
 }

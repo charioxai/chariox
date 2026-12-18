@@ -1638,8 +1638,9 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
    namespace-using commands, disposable test kernels, and browser drills; there is no silent
    fallback, and the tool response, `process_output_matched`, and `process_exited` events report
    the `confinement` mode that ran. Unconfined runs are always time-bounded (`timeout_ms`, default
-   15 minutes, max 30 minutes; preserved across hot-reload handover; exceeding `deadline_ms`
-   terminates the process session and reports `timed_out: true`). Passing `disposable_home: true`
+   15 minutes, max 30 minutes; local host only, refused on leased workers; preserved across
+   hot-reload handover; exceeding `deadline_ms` terminates the process session and reports
+   `timed_out: true`). Passing `disposable_home: true`
    with `confinement: "unconfined"` provisions a private `0700` `CHARIOX_HOME`/`TMPDIR`/`XDG_*`
    tree (and forwards `DISPLAY`/`WAYLAND_DISPLAY`/`XAUTHORITY` on Linux) and removes it once the
    process session physically settles on exit, timeout, cancel, or shutdown.

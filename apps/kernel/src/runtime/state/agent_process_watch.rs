@@ -562,9 +562,9 @@ fn supervise(
     std::thread::spawn(move || {
         let mut alerted = false;
         let mut signalled = None;
-        let deadline_ms = owned.lock().ok().and_then(|c| c.origin.deadline_ms);
-        let mut timeout_started: Option<Instant> = None;
-        let mut timeout_kill_sent = false;
+        let mut timeout = disposable::TimeoutSupervision::new(
+            owned.lock().ok().and_then(|c| c.origin.deadline_ms),
+        );
         let code = loop {
             if owned.lock().is_ok_and(|c| c.handing_over) {
                 // The pipes stay open in the copies the next program reads.
@@ -577,17 +577,8 @@ fn supervise(
                 }
                 return;
             }
-            if let Some(limit_ms) = deadline_ms {
-                if timeout_started.is_none() && crate::session::unix_epoch_ms() >= limit_ms {
-                    timeout_started = Some(Instant::now());
-                    let _ = signal_owned_session(&owned, libc::SIGTERM);
-                } else if let Some(started) = timeout_started {
-                    if !timeout_kill_sent && started.elapsed() >= Duration::from_secs(3) {
-                        timeout_kill_sent = true;
-                        let _ = signal_owned_session(&owned, libc::SIGKILL);
-                    }
-                }
-            }
+            // Poll before checking the deadline so a process that already exited
+            // cleanly before timeout enforcement is never misreported as timed out.
             match owned.lock().map(|mut c| {
                 let confined = c.origin.confinement == ProcessConfinement::Confined;
                 (c.poll(), confined)
@@ -608,7 +599,12 @@ fn supervise(
                             .unwrap_or(-1),
                     );
                 }
-                Ok((Ok(None), _)) => std::thread::sleep(Duration::from_millis(200)),
+                Ok((Ok(None), _)) => {
+                    timeout.step(crate::session::unix_epoch_ms(), Instant::now(), |sig| {
+                        signal_owned_session(&owned, sig)
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                }
                 // A failed ownership check cannot establish physical
                 // settlement. Keep supervision and the obligation live.
                 _ => {
@@ -621,6 +617,11 @@ fn supervise(
                         }
                     }) {
                         break None;
+                    }
+                    if timeout.triggered() {
+                        timeout.step(crate::session::unix_epoch_ms(), Instant::now(), |sig| {
+                            signal_owned_session(&owned, sig)
+                        });
                     }
                     if !alerted {
                         let _ = sender.send(Signal::SupervisionFailed);
@@ -651,7 +652,7 @@ fn supervise(
         let domain = resources
             .as_ref()
             .and_then(|child| child.resources.as_ref());
-        if timeout_started.is_some() {
+        if timeout.triggered() {
             output.push("watched process timed out and was terminated".to_owned());
         } else if let Some(notice) = domain.and_then(|domain| domain.memory_stop_notice()) {
             output.push(notice.trim_end().to_owned());
@@ -665,7 +666,7 @@ fn supervise(
             disposable::cleanup_dir(&root);
         }
         let _ = sender.send(match code {
-                Some(code) if timeout_started.is_some() => Signal::TimedOut(code, output.text()),
+                Some(code) if timeout.triggered() => Signal::TimedOut(code, output.text()),
                 Some(code) => Signal::Exited(code, output.text()),
                 None => Signal::Lost("process_lost: physical settlement could not be confirmed after bounded retries; survivors may still be running and require operator cleanup".into()),
             });
