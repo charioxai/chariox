@@ -366,7 +366,8 @@ async fn row_1406_remote_audio_speaker_toggle_switches_phone_bridge_output() {
         Some(CallAudioUse::KernelVoice)
     );
 
-    // Muting while keeping speaker unchanged drops remote uplink without losing speaker state.
+    // Muting while keeping speaker unchanged drops remote uplink AND keeps the bridge's recorded
+    // route synchronized so handing back to the phone never hot-mics (row 1406 P2).
     let muted = calls.set_audio_route(&call_id, true, true).await.unwrap();
     assert_eq!(
         muted.audio,
@@ -375,6 +376,7 @@ async fn row_1406_remote_audio_speaker_toggle_switches_phone_bridge_output() {
             speaker: true,
         }
     );
+    assert_eq!(bridge.audio_route(&incoming.id), Some((true, true)));
     let laptop_pcm = [0x12u8, 0x34].repeat(160);
     let laptop_b64 = base64::engine::general_purpose::STANDARD.encode(&laptop_pcm);
     calls

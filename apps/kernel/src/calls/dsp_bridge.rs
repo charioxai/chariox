@@ -481,6 +481,18 @@ impl CallAudioBridge for DspCallBridge {
                     false,
                 )
             })?;
+        // Reconcile callaudiod's mic mute state when returning to a person call: a call muted on
+        // the phone (daemon_muted = true) and later unmuted while in KernelVoice must unmute
+        // callaudiod before reopening the handset mic, and a call muted remotely must sync mute.
+        if !current.route.muted && current.daemon_muted {
+            self.call_audio.mute_mic(false)?;
+            current.daemon_muted = false;
+        } else if current.route.muted
+            && !current.daemon_muted
+            && self.call_audio.mute_mic(true).is_ok()
+        {
+            current.daemon_muted = true;
+        }
         // Restore the "Voice Call" verb's live microphone unless the person muted before taking over.
         let target = if current.route.muted {
             MIC_CUT

@@ -946,3 +946,77 @@ fn row_1406_agent_call_speaker_switches_output_while_keeping_handset_mic_cut_and
     assert_eq!(served.join().unwrap(), [SPEAKER_PROFILE, EAR_PROFILE]);
     assert_eq!(phone.mixer(), before);
 }
+
+#[test]
+fn row_1406_p2_reconciles_daemon_muted_and_handset_mic_across_kernel_voice_handback() {
+    let phone = Phone::new("q6-handback-mute", PATCHED_CARD, "b true\n");
+    let before = phone.mixer();
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = None;
+
+    // 1. Mute on phone (daemon_muted=true) -> move to KernelVoice -> unmute -> hand back to phone:
+    // hand_to_person must unmute callaudiod and reopen MIC_MUX.
+    bridge
+        .start_bridge("8", CallAudioUse::Person)
+        .expect("start person bridge");
+    bridge
+        .set_audio_route("8", true, false)
+        .expect("mute on phone");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert!(phone
+        .log("busctl.log")
+        .last()
+        .unwrap()
+        .ends_with("MuteMic b true"));
+
+    bridge
+        .hand_to_kernel_voice("8")
+        .expect("move to kernel voice");
+    bridge
+        .set_audio_route("8", false, false)
+        .expect("unmute remotely without speaker switch");
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "handset mic stays cut while in KernelVoice"
+    );
+
+    bridge
+        .hand_to_person("8")
+        .expect("hand unmuted call back to phone");
+    assert!(
+        phone
+            .log("busctl.log")
+            .last()
+            .unwrap()
+            .ends_with("MuteMic b false"),
+        "hand_to_person must reconcile callaudiod daemon_muted back to false"
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], before[MIC_MUX]);
+
+    // 2. Unmuted on phone -> move to KernelVoice -> mute remotely -> hand back to phone:
+    // hand_to_person must keep MIC_MUX cut (no hot-mic) and sync callaudiod mute.
+    bridge
+        .hand_to_kernel_voice("8")
+        .expect("move back to kernel voice");
+    bridge
+        .set_audio_route("8", true, false)
+        .expect("mute remotely without speaker switch");
+    bridge
+        .hand_to_person("8")
+        .expect("hand muted call back to phone");
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "hand_to_person must not hot-mic a remotely muted call"
+    );
+    assert!(phone
+        .log("busctl.log")
+        .last()
+        .unwrap()
+        .ends_with("MuteMic b true"));
+
+    bridge.stop_bridge("8").expect("stop bridge");
+    assert_eq!(phone.mixer(), before);
+}
