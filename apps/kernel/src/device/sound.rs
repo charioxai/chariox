@@ -154,6 +154,27 @@ impl Sound {
         }
     }
 
+    /// Whether the default PipeWire audio input is muted right now (`wpctl get-volume
+    /// @DEFAULT_AUDIO_SOURCE@` first for low latency, falling back to `pw-dump` + `wpctl`
+    /// when symbolic resolution is unavailable).
+    pub(super) async fn default_input_muted(&self) -> Result<Option<bool>, DaemonError> {
+        if let Ok(printed) = self
+            .read(&self.wpctl, &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .await
+        {
+            let printed = String::from_utf8_lossy(&printed);
+            if let Some((_, muted)) = volume(&printed) {
+                return Ok(Some(muted));
+            }
+        }
+        let state = self.status().await?;
+        Ok(state
+            .inputs
+            .iter()
+            .find(|device| device.default)
+            .map(|device| device.muted))
+    }
+
     async fn status(&self) -> Result<SoundState, DaemonError> {
         let dump = self.read(&self.pw_dump, &[]).await?;
         let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {

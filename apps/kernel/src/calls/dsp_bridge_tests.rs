@@ -72,7 +72,30 @@ echo "$*" >> "$dir/busctl.log"
 if [[ "$*" == *"EnableSpeaker b true"* && -f "$dir/daemon-reselect" ]]; then
     echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
 fi
-cat "$dir/busctl.reply"
+reply=$(cat "$dir/busctl.reply")
+if [ "$reply" = "b true" ]; then
+	case "$*" in
+	*"MuteMic b true"*)
+		echo 1 > "$dir/source.muted"
+		if [ -f "$dir/persist-wireplumber-mute" ]; then
+			echo 1 > "$dir/hifi.source.muted"
+		fi
+		;;
+	*"MuteMic b false"*)
+		if [ -f "$dir/refuse-unmute-mic" ]; then
+			echo "b false"
+			exit 0
+		fi
+		echo 0 > "$dir/source.muted"
+		;;
+	*"SelectMode u 0"*)
+		if [ -f "$dir/hifi.source.muted" ]; then
+			cp "$dir/hifi.source.muted" "$dir/source.muted"
+		fi
+		;;
+	esac
+fi
+printf '%s\n' "$reply"
 "#;
 
 const PACTL: &str = r#"#!/bin/bash
@@ -132,6 +155,25 @@ case "${1:-} ${2:-}" in
 		"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
 	fi
 	;;
+"get-source-mute @DEFAULT_SOURCE@")
+	muted=$(cat "$dir/source.muted" 2>/dev/null || echo 0)
+	if [ "$muted" = "1" ]; then
+		echo "Mute: yes"
+	else
+		echo "Mute: no"
+	fi
+	;;
+"set-source-mute @DEFAULT_SOURCE@")
+	want="$3"
+	if [ -f "$dir/refuse-source-unmute" ] && [ "$want" = "0" ]; then
+		echo "Failure: Access denied" >&2
+		exit 1
+	fi
+	printf '%s\n' "$want" > "$dir/source.muted"
+	if [ -f "$dir/persist-wireplumber-mute" ]; then
+		printf '%s\n' "$want" > "$dir/hifi.source.muted"
+	fi
+	;;
 *)
 	echo "unexpected pactl args: $*" >&2
 	exit 64
@@ -176,6 +218,7 @@ impl Phone {
             "Voice Call (Earpiece, Mic)\n",
         )
         .unwrap();
+        std::fs::write(dir.path().join("source.muted"), "0\n").unwrap();
         for (name, body) in [("amixer", AMIXER), ("busctl", BUSCTL), ("pactl", PACTL)] {
             let path = dir.path().join(name);
             std::fs::write(&path, body).unwrap();
@@ -219,6 +262,21 @@ impl Phone {
 
     fn log(&self, name: &str) -> Vec<String> {
         read_lines(&self.dir.path().join(name))
+    }
+
+    fn source_muted(&self) -> bool {
+        std::fs::read_to_string(self.dir.path().join("source.muted"))
+            .unwrap()
+            .trim()
+            == "1"
+    }
+
+    fn set_source_muted(&self, muted: bool) {
+        std::fs::write(
+            self.dir.path().join("source.muted"),
+            if muted { "1\n" } else { "0\n" },
+        )
+        .unwrap();
     }
 }
 
@@ -1019,4 +1077,78 @@ fn row_1406_p2_reconciles_daemon_muted_and_handset_mic_across_kernel_voice_handb
 
     bridge.stop_bridge("8").expect("stop bridge");
     assert_eq!(phone.mixer(), before);
+}
+
+#[tokio::test]
+async fn call_mute_and_hangup_restores_unmuted_pipewire_default_source() {
+    let phone = Phone::new("calls-dsp-mute-restore-unmuted", PATCHED_CARD, "b true\n");
+    // Simulate WirePlumber persisting Mic2 "mute": true onto the HiFi route when callaudiod mutes
+    // during a call and restoring it when SelectMode(0) switches back to HiFi.
+    std::fs::write(phone.dir.path().join("persist-wireplumber-mute"), "").unwrap();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    assert!(!phone.source_muted());
+
+    service.set_audio_route(&id, true, false).await.unwrap();
+    assert!(phone.source_muted(), "callaudiod MuteMic muted Mic2");
+
+    service.hangup(&id, person()).await.unwrap();
+    assert!(
+        !phone.source_muted(),
+        "hangup must restore the pre-call unmuted PipeWire default source after SelectMode(0)"
+    );
+    assert!(
+        phone
+            .log("pactl.log")
+            .iter()
+            .any(|line| line == "set-source-mute @DEFAULT_SOURCE@ 0"),
+        "expected pactl unmute restore after hangup: {:?}",
+        phone.log("pactl.log")
+    );
+}
+
+#[tokio::test]
+async fn call_hangup_preserves_pre_call_muted_source_when_muted_before_call() {
+    let phone = Phone::new("calls-dsp-mute-restore-muted", PATCHED_CARD, "b true\n");
+    phone.set_source_muted(true);
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+
+    service.set_audio_route(&id, true, false).await.unwrap();
+    service.hangup(&id, person()).await.unwrap();
+
+    assert!(
+        phone.source_muted(),
+        "hangup must restore the pre-call muted state it found"
+    );
+}
+
+#[tokio::test]
+async fn call_unmute_opens_persisted_pipewire_mute_and_refuses_clearly_if_still_muted() {
+    let phone = Phone::new("calls-dsp-unmute-pipewire", PATCHED_CARD, "b true\n");
+    phone.set_source_muted(true);
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+
+    // Unmuting an active call when PipeWire was muted beforehand must unmute the PipeWire source.
+    service.set_audio_route(&id, false, false).await.unwrap();
+    assert!(
+        !phone.source_muted(),
+        "unmuting a call must also clear persisted PipeWire source mute"
+    );
+
+    // If PipeWire refuses to unmute, surface a clear Microphone is muted error instead of silent uplink.
+    phone.set_source_muted(true);
+    std::fs::write(phone.dir.path().join("refuse-source-unmute"), "").unwrap();
+    std::fs::write(phone.dir.path().join("refuse-unmute-mic"), "").unwrap();
+    let error = service
+        .set_audio_route(&id, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&error), "calls_mic_muted");
+    assert!(
+        error.to_string().contains("Microphone is muted"),
+        "expected Microphone is muted error, got: {error}"
+    );
+    service.hangup(&id, person()).await.unwrap();
 }

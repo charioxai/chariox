@@ -80,6 +80,10 @@ impl DeviceServices {
         self.lock.is_screen_thumbprint(thumbprint)
     }
 
+    pub(crate) async fn default_input_muted(&self) -> Option<bool> {
+        None
+    }
+
     /// Only the device-event task runs it, which runs off Linux only in tests.
     #[cfg(test)]
     pub(crate) async fn watch_lock_state(&self) {}

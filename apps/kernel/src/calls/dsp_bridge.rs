@@ -71,6 +71,8 @@ struct ActiveCallAudio {
     route: CallAudioRoute,
     /// callaudiod can refuse microphone control even on a working DSP call.
     daemon_muted: bool,
+    /// PipeWire/PulseAudio default source mute state before the call switched into Voice Call mode.
+    pre_call_source_muted: Option<bool>,
 }
 
 /// What a refused route change had already applied when it stopped.
@@ -397,6 +399,7 @@ impl CallAudioBridge for DspCallBridge {
         }
         // Checked before anything changes: a phone without the modules keeps its state.
         plan(&self.mixer.read()?)?;
+        let pre_call_source_muted = self.speaker_profile.default_source_muted().ok();
         let call_audio_mode = match self.ask_call_audio(call_id, CallAudioMode::Call) {
             Ok(()) => CallAudioModeState::Call,
             Err(reason) => CallAudioModeState::AudioModeRefused { reason },
@@ -406,13 +409,29 @@ impl CallAudioBridge for DspCallBridge {
             Ok(planned) => planned,
             Err(error) => {
                 let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
+                if let Some(was_muted) = pre_call_source_muted {
+                    let _ = self.speaker_profile.restore_default_source_muted(was_muted);
+                }
                 return Err(error);
             }
         };
         if let Err(error) = self.take_over(&saved, &displaced, audio_use) {
             let _ = self.give_back(&saved, &displaced);
             let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
+            if let Some(was_muted) = pre_call_source_muted {
+                let _ = self.speaker_profile.restore_default_source_muted(was_muted);
+            }
             return Err(error);
+        }
+        if audio_use == CallAudioUse::Person
+            && (pre_call_source_muted == Some(true)
+                || self.speaker_profile.default_source_muted().ok() == Some(true))
+        {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "default audio source is muted when call started",
+                serde_json::json!({ "modem_call_id": call_id }),
+            );
         }
         *active = Some(ActiveCallAudio {
             call_id: call_id.to_string(),
@@ -421,6 +440,7 @@ impl CallAudioBridge for DspCallBridge {
             audio_use,
             route: CallAudioRoute::default(),
             daemon_muted: false,
+            pre_call_source_muted,
         });
         Ok(BridgeHandle {
             call_id: call_id.to_string(),
@@ -451,6 +471,34 @@ impl CallAudioBridge for DspCallBridge {
         };
         let restored = self.give_back(&current.saved, &current.displaced);
         let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
+        // Restore the pre-call PipeWire default source mute state AFTER switching back to Default
+        // (HiFi), because callaudiod's MuteMic can persist Mic2 "mute": true in WirePlumber across
+        // profile switches. Never leave an originally unmuted mic muted after hangup; if the mic
+        // started muted and the call never touched mute (e.g. the user explicitly unmuted it via
+        // Device.sound during the call), preserve their explicit unmute.
+        let target_source_muted = match current.pre_call_source_muted {
+            Some(false) => Some(false),
+            Some(true) if current.daemon_muted || current.route.muted => Some(true),
+            Some(true) => None,
+            None if current.daemon_muted || current.route.muted => Some(false),
+            None => None,
+        };
+        if let Some(target_muted) = target_source_muted {
+            if let Err(error) = self
+                .speaker_profile
+                .restore_default_source_muted(target_muted)
+            {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the default audio source mute state was not restored after call end",
+                    serde_json::json!({
+                        "modem_call_id": call_id,
+                        "target_muted": target_muted,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
         if mic.is_err() || speaker.is_err() {
             crate::logging::info_with_fields(
                 "calls.audio",
@@ -595,6 +643,23 @@ impl CallAudioBridge for DspCallBridge {
                 if !muted && previous.muted && daemon_muted {
                     self.call_audio.mute_mic(false)?;
                     daemon_muted = false;
+                }
+                if !muted && self.speaker_profile.default_source_muted().ok() == Some(true) {
+                    if self.call_audio.mute_mic(false).is_ok() {
+                        daemon_muted = false;
+                    }
+                    if self
+                        .speaker_profile
+                        .set_default_source_muted(false)
+                        .is_err()
+                        || self.speaker_profile.default_source_muted().ok() == Some(true)
+                    {
+                        return Err(super::refuse(
+                            "calls_mic_muted",
+                            "Microphone is muted. Unmute it, then try again.",
+                            true,
+                        ));
+                    }
                 }
                 self.set_microphone(current, muted)
             }

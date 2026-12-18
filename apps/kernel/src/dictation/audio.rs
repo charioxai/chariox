@@ -238,6 +238,18 @@ impl AudioUploads {
             .map(|upload| upload.pcm)
             .ok_or(AudioError::Unknown)
     }
+
+    /// Returns the RMS level (in dBFS) of an active upload without consuming it.
+    pub(crate) fn rms_dbfs(&mut self, owner: &str, upload_id: &str) -> Option<f32> {
+        let now = Instant::now();
+        self.uploads
+            .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
+        let upload = self
+            .uploads
+            .get_mut(&(owner.to_string(), upload_id.to_string()))?;
+        upload.touched = now;
+        Some(super::pcm16_rms_dbfs(&upload.pcm))
+    }
 }
 
 /// Target RMS level for utterance-level AGC before local recognition (-18 dBFS), capped so

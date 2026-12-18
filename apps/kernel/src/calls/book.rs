@@ -693,7 +693,8 @@ impl CallService {
                 match error {
                     DaemonError::RelayTransport { ref code, .. }
                         if code == "calls_audio_not_restored"
-                            || code == "calls_audio_stream_failed" =>
+                            || code == "calls_audio_stream_failed"
+                            || code == "calls_mic_muted" =>
                     {
                         Err(error)
                     }

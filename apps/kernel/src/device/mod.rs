@@ -699,6 +699,18 @@ impl DeviceServices {
         )
     }
 
+    /// Best-effort check of whether this machine's default PipeWire audio input is muted.
+    /// Returns `None` when PipeWire or its tools are absent, unavailable, or have no default input.
+    pub(crate) async fn default_input_muted(&self) -> Option<bool> {
+        let sound = sound::Sound::find(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call.min(Duration::from_secs(2)),
+        )
+        .ok()?;
+        sound.default_input_muted().await.ok().flatten()
+    }
+
     async fn bus(&self, bus: Bus) -> Result<DBusProxy<'static>, String> {
         let label = match bus {
             Bus::System => "system",
