@@ -1054,6 +1054,74 @@ async fn cancel_codex_login(
     Ok(())
 }
 
+async fn cancel_running_login_record(
+    runtime_state: &KernelRuntimeState,
+    owner_user_id: &str,
+    record: &crate::runtime::state::ProviderLoginProcessRecord,
+    ignore_codex_cancel_error: bool,
+) -> Result<crate::local::ProviderLoginStatus, DaemonError> {
+    if record.backend == crate::runtime::state::ProviderLoginProcessBackend::CodexAppServer {
+        if let Err(error) = cancel_codex_login(
+            runtime_state,
+            owner_user_id,
+            &record.account_profile,
+            &record.login_id,
+        )
+        .await
+        {
+            if ignore_codex_cancel_error {
+                crate::logging::warn_with_fields(
+                    "daemon.account_profile",
+                    "Ignoring Codex login cancel error while removing account profile",
+                    serde_json::json!({
+                        "account_profile": record.account_profile,
+                        "login_id": record.login_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            } else {
+                return Err(error);
+            }
+        }
+    } else {
+        let _ = runtime_state
+            .retry_process_retirement({
+                let login_id = record.login_id.clone();
+                move |app| app.pty_mut().remove_process(&login_id)
+            })
+            .await?;
+    }
+    runtime_state.provider_login_process_store().set_state(
+        owner_user_id,
+        &record.login_id,
+        ProviderLoginProcessState::Cancelled,
+        crate::session::unix_epoch_ms(),
+    )
+}
+
+pub(crate) async fn cancel_running_provider_logins_for_profile(
+    runtime_state: &KernelRuntimeState,
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+) -> Result<(), DaemonError> {
+    let login_ids = runtime_state
+        .provider_login_process_store()
+        .running_login_ids_for_profile(owner_user_id, provider, profile_id);
+    for login_id in login_ids {
+        let Ok((_serial, record)) =
+            serialized_login_record(runtime_state, owner_user_id, &login_id).await
+        else {
+            continue;
+        };
+        if record.state != ProviderLoginProcessState::Running {
+            continue;
+        }
+        cancel_running_login_record(runtime_state, owner_user_id, &record, true).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute_cancel_provider_login_request(
     runtime_state: &KernelRuntimeState,
     owner_user_id: &str,
@@ -1071,28 +1139,7 @@ pub(crate) async fn execute_cancel_provider_login_request(
             "provider authentication workflow is not running",
         ));
     }
-    if record.backend == crate::runtime::state::ProviderLoginProcessBackend::CodexAppServer {
-        cancel_codex_login(
-            runtime_state,
-            owner_user_id,
-            &record.account_profile,
-            &request.login_id,
-        )
-        .await?;
-    } else {
-        let _ = runtime_state
-            .retry_process_retirement({
-                let login_id = request.login_id.clone();
-                move |app| app.pty_mut().remove_process(&login_id)
-            })
-            .await?;
-    }
-    let login = runtime_state.provider_login_process_store().set_state(
-        owner_user_id,
-        &request.login_id,
-        ProviderLoginProcessState::Cancelled,
-        crate::session::unix_epoch_ms(),
-    )?;
+    let login = cancel_running_login_record(runtime_state, owner_user_id, &record, false).await?;
     Ok(LocalDaemonResponse::ProviderLoginCancelled { login })
 }
 
