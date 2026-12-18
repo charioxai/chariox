@@ -213,7 +213,12 @@ export function createPreviewLoop({
       running = true;
       generation += 1;
       consecutiveErrors = 0;
-      scheduleImmediate(generation);
+      const gen = generation;
+      queueMicrotask(() => {
+        if (running && gen === generation) {
+          void step(gen);
+        }
+      });
     },
     stop() {
       running = false;

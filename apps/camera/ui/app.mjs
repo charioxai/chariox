@@ -3,6 +3,7 @@
  * Talks exclusively through the built-in App runtime -> kernel Camera service
  * (`DeviceCommand::Camera`) so the UI and agents always share one source of truth.
  */
+import { startCameraBoot } from './boot.mjs';
 import { createPreviewLoop, gallerySignature, zoomBarSignature } from './preview-loop.mjs';
 import { createThumbLoader } from './thumb-loader.mjs';
 import { createViewRequestFollower } from './view-request.mjs';
@@ -16,9 +17,15 @@ const ZOOM_PRESETS = [10, 15, 20, 30, 40];
 const state = {
   revision: 0,
   gallerySignature: null,
+  galleryGridSignature: null,
+  shutterThumbSignature: null,
+  galleryItems: [],
   galleryRenderToken: 0,
   zoomBarSignature: null,
   cameraState: null,
+  firstFramePainted: false,
+  changeFeedStarted: false,
+  changeFeedFallbackTimer: null,
   capturing: false,
   grid: false,
   selectedMedia: null,
@@ -241,21 +248,14 @@ function mountPhotoTile(mediaSlot, item, url) {
   mediaSlot.replaceChildren(img);
 }
 
-function renderGallery(items) {
-  const sig = gallerySignature(items);
-  if (sig === state.gallerySignature) return;
-  state.gallerySignature = sig;
-  const renderToken = ++state.galleryRenderToken;
+function isGalleryGridVisible() {
+  return (
+    el('camera-app').dataset.view === 'gallery' ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 820px)').matches)
+  );
+}
 
-  const count = items.length;
-  const countBadge = el('gallery-count');
-  countBadge.textContent = String(count);
-  countBadge.classList.toggle('hidden', count === 0);
-
-  el('gallery-empty').classList.toggle('hidden', count > 0);
-  const grid = el('gallery-grid');
-  grid.innerHTML = '';
-
+function loadShutterThumb(items, renderToken) {
   const latestPhoto = items.find((i) => i.kind === 'photo');
   if (latestPhoto) {
     thumbLoader.load(latestPhoto).then((url) => {
@@ -270,6 +270,11 @@ function renderGallery(items) {
     el('gallery-thumb-img').classList.add('hidden');
     el('gallery-thumb-icon').classList.remove('hidden');
   }
+}
+
+function populateGalleryGrid(items, renderToken) {
+  const grid = el('gallery-grid');
+  grid.innerHTML = '';
 
   for (const item of items) {
     const card = document.createElement('button');
@@ -313,6 +318,50 @@ function renderGallery(items) {
     card.addEventListener('click', () => openLightbox(item));
     grid.appendChild(card);
   }
+}
+
+function flushGalleryMedia(renderToken = state.galleryRenderToken) {
+  const sig = state.gallerySignature;
+  if (sig === null) return;
+  const items = state.galleryItems;
+  if (state.shutterThumbSignature !== sig) {
+    state.shutterThumbSignature = sig;
+    loadShutterThumb(items, renderToken);
+  }
+  if (isGalleryGridVisible() && state.galleryGridSignature !== sig) {
+    state.galleryGridSignature = sig;
+    populateGalleryGrid(items, renderToken);
+  }
+}
+
+function renderGallery(items) {
+  const sig = gallerySignature(items);
+  if (sig === state.gallerySignature) return;
+  state.gallerySignature = sig;
+  state.galleryItems = items;
+  state.galleryGridSignature = null;
+  state.shutterThumbSignature = null;
+  const renderToken = ++state.galleryRenderToken;
+
+  const count = items.length;
+  const countBadge = el('gallery-count');
+  countBadge.textContent = String(count);
+  countBadge.classList.toggle('hidden', count === 0);
+
+  el('gallery-empty').classList.toggle('hidden', count > 0);
+  el('gallery-grid').innerHTML = '';
+
+  const inAlbumView = el('camera-app').dataset.view === 'gallery';
+  if (!inAlbumView && !state.firstFramePainted) {
+    if (!items.some((i) => i.kind === 'photo')) {
+      el('gallery-thumb-img').classList.add('hidden');
+      el('gallery-thumb-icon').classList.remove('hidden');
+      state.shutterThumbSignature = sig;
+    }
+    return;
+  }
+
+  flushGalleryMedia(renderToken);
 }
 
 async function openLightbox(item) {
@@ -390,6 +439,8 @@ function ensureViewfinderOpenAndKick() {
 function showView(view) {
   if (view === 'album') {
     el('camera-app').dataset.view = 'gallery';
+    flushGalleryMedia();
+    ensureChangeFeedStarted();
     previewLoop.kick();
   } else {
     closeLightbox();
@@ -411,6 +462,11 @@ async function paintPreviewFrame(frame) {
     }
   }
   el('viewfinder-empty').classList.add('hidden');
+  if (!state.firstFramePainted) {
+    state.firstFramePainted = true;
+    flushGalleryMedia();
+    ensureChangeFeedStarted();
+  }
 }
 
 const previewLoop = createPreviewLoop({
@@ -500,6 +556,16 @@ async function handleFlipCamera() {
   if (target) {
     await updateSettings({ camera_id: target.id });
   }
+}
+
+function ensureChangeFeedStarted() {
+  if (state.changeFeedStarted) return;
+  state.changeFeedStarted = true;
+  if (state.changeFeedFallbackTimer != null) {
+    window.clearTimeout(state.changeFeedFallbackTimer);
+    state.changeFeedFallbackTimer = null;
+  }
+  startChangeFeedLoop();
 }
 
 async function startChangeFeedLoop() {
@@ -611,23 +677,49 @@ function wireEvents() {
     }
   });
 
+  if (typeof window.matchMedia === 'function') {
+    const wideMedia = window.matchMedia('(min-width: 820px)');
+    wideMedia.addEventListener?.('change', () => {
+      if (state.firstFramePainted || el('camera-app').dataset.view === 'gallery') {
+        flushGalleryMedia();
+      }
+    });
+  }
+
   window.addEventListener('pagehide', () => {
+    if (state.changeFeedFallbackTimer != null) {
+      window.clearTimeout(state.changeFeedFallbackTimer);
+      state.changeFeedFallbackTimer = null;
+    }
     previewLoop.stop();
     call('camera_viewfinder_stop', {}).catch(() => {});
   });
 }
 
-async function boot() {
+function boot() {
   wireEvents();
-  try {
-    const res = await call('camera_viewfinder_start', {});
-    if (res?.state) applyCameraState(res.state);
-    previewLoop.start();
-    startChangeFeedLoop();
-  } catch (err) {
-    el('viewfinder-empty-text').textContent = err?.message || 'No camera available on this machine.';
-    showBanner(err?.message || 'Could not start camera.');
-  }
+  // Ensure deferred gallery/change-feed work still starts if a slow sensor delays frame #1.
+  state.changeFeedFallbackTimer = window.setTimeout(() => {
+    state.changeFeedFallbackTimer = null;
+    flushGalleryMedia();
+    ensureChangeFeedStarted();
+  }, 1500);
+  void startCameraBoot({
+    startViewfinder: () => call('camera_viewfinder_start', {}),
+    fetchStatus: () => call('camera_status', {}),
+    onState: applyCameraState,
+    onViewRequest: followViewRequest,
+    onReady: () => {
+      previewLoop.start();
+    },
+    onError: (err) => {
+      state.firstFramePainted = true;
+      flushGalleryMedia();
+      ensureChangeFeedStarted();
+      el('viewfinder-empty-text').textContent = err?.message || 'No camera available on this machine.';
+      showBanner(err?.message || 'Could not start camera.');
+    },
+  });
 }
 
 boot();
