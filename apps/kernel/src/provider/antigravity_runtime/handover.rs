@@ -280,6 +280,7 @@ pub(super) unsafe fn adopt(
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
         turn_error_banner: None,
         turn_watchdog,
+        steer_rejected_while_paused_at: None,
         cancel_requested_at: None,
         result_number: handover.turn.result_number,
         stdout_closed: handover.turn.stdout_closed,

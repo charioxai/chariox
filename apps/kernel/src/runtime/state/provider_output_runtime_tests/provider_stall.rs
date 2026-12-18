@@ -1110,17 +1110,16 @@ async fn row818_antigravity_ephemeral_background_launch_survives_its_batch_until
     );
 }
 
-/// Row 1154: when an Antigravity `run_command` backgrounds in `status: "in_progress"` and is
-/// reconciled on subsequent model output, `ActivePromptState.active_tools` clears so the kernel's
-/// provider-stall detector (`AgentLiveness.stalled` + rows 818/931 `Agent stalled` card) fires
-/// if the turn then sits silent past `STALLED_AFTER_MS`.
+/// Row 1389: when an Antigravity `run_command` backgrounds in `status: "in_progress"` and is
+/// reconciled (on subsequent model output or `continuation-paused` Stop), `ActivePromptState`
+/// clears its active tool so `AgentLiveness.stalled` and the kernel provider-stall decision card
+/// fire if the turn then sits silent past `STALLED_AFTER_MS`.
 #[tokio::test]
-async fn row1154_reconciled_antigravity_background_command_allows_provider_stall_card() {
-    let team = team_with("row1154-bg-stall-card", None, true).await;
+async fn row1389_reconciled_antigravity_background_command_allows_provider_stall_card() {
+    let team = team_with("row1389-bg-stall-card", None, true).await;
     team.runtime.owned.note_prompt_started(&team.child_run);
     let started_at_ms = crate::session::unix_epoch_ms();
 
-    // 1. `run_command` starts `in_progress` (and backgrounds without emitting a completed update).
     team.runtime
         .apply_owned_structured_output_batch(
             &team.room,
@@ -1129,13 +1128,13 @@ async fn row1154_reconciled_antigravity_background_command_allows_provider_stall
             crate::provider::ProviderPromptSignalBatch {
                 chunks: vec![crate::provider::ProviderPromptChunk {
                     kind: crate::terminal::TerminalOutputKind::ProviderTool,
-                    merge_key: Some("antigravity-tool:call_bg_1154".into()),
+                    merge_key: Some("antigravity-tool:call_cat_3180".into()),
                     bytes: serde_json::to_vec(&serde_json::json!({
-                        "id": "call_bg_1154",
+                        "id": "call_cat_3180",
                         "tool": "run_command",
                         "status": "in_progress",
-                        "title": "sleep 120",
-                        "input": {"CommandLine": "sleep 120", "WaitMsBeforeAsync": 500},
+                        "title": "cat",
+                        "input": {"CommandLine": "cat", "WaitMsBeforeAsync": 5000},
                         "output": null,
                         "started_at_ms": started_at_ms,
                     }))
@@ -1148,7 +1147,6 @@ async fn row1154_reconciled_antigravity_background_command_allows_provider_stall
         .await
         .unwrap();
 
-    // 2. Model resumes with text output; adapter reconciles the superseded tool chunk.
     let reconciled_at_ms = started_at_ms + 3_000;
     team.runtime
         .apply_owned_structured_output_batch(
@@ -1159,14 +1157,14 @@ async fn row1154_reconciled_antigravity_background_command_allows_provider_stall
                 chunks: vec![
                     crate::provider::ProviderPromptChunk {
                         kind: crate::terminal::TerminalOutputKind::ProviderTool,
-                        merge_key: Some("antigravity-tool:call_bg_1154".into()),
+                        merge_key: Some("antigravity-tool:call_cat_3180".into()),
                         bytes: serde_json::to_vec(&serde_json::json!({
-                            "id": "call_bg_1154",
+                            "id": "call_cat_3180",
                             "tool": "run_command",
                             "status": "completed",
                             "background": true,
-                            "title": "sleep 120",
-                            "input": {"CommandLine": "sleep 120", "WaitMsBeforeAsync": 500},
+                            "title": "cat",
+                            "input": {"CommandLine": "cat", "WaitMsBeforeAsync": 5000},
                             "output": null,
                             "started_at_ms": started_at_ms,
                             "finished_at_ms": reconciled_at_ms,
@@ -1176,7 +1174,7 @@ async fn row1154_reconciled_antigravity_background_command_allows_provider_stall
                     crate::provider::ProviderPromptChunk {
                         kind: crate::terminal::TerminalOutputKind::ProviderOutput,
                         merge_key: None,
-                        bytes: b"BG_STALL_OK".to_vec(),
+                        bytes: b"PUBLISHED_C1624_YIELDING".to_vec(),
                     },
                 ],
                 provider_activity: true,
@@ -1186,7 +1184,6 @@ async fn row1154_reconciled_antigravity_background_command_allows_provider_stall
         .await
         .unwrap();
 
-    // 3. Turn now sits silent past STALLED_AFTER_MS: kernel must flag stalled and raise card.
     let stalled_at = crate::session::unix_epoch_ms() + 11 * 60 * 1000;
     team.runtime
         .sweep_agent_lifecycle_at_for_test(stalled_at)
@@ -1203,7 +1200,7 @@ async fn row1154_reconciled_antigravity_background_command_allows_provider_stall
     assert_eq!(
         stall_cards(&room, &team.child).len(),
         1,
-        "provider-stall decision card (rows 818/931) must be raised"
+        "provider-stall decision card must be raised"
     );
 }
 

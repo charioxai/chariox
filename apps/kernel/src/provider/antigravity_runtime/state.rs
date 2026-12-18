@@ -44,9 +44,9 @@ pub(super) struct AntigravityToolCallMeta {
     pub(super) input: Value,
     pub(super) started_at_ms: u64,
     pub(super) background: bool,
-    /// True once subsequent model generation (`agent_thought_chunk` / `agent_message_chunk`)
-    /// arrived while this tool still had no terminal ACP update (e.g., `run_command`
-    /// backgrounded after `WaitMsBeforeAsync` while ACP keeps `status: "in_progress"`).
+    /// True once later model generation (`agent_thought_chunk` / `agent_message_chunk`) or a
+    /// non-final `Stop` (`continuation-paused`) proves control already returned to the model
+    /// while ACP never sent a terminal `tool_call_update` for this backgrounded tool.
     #[serde(default)]
     pub(super) superseded: bool,
 }
@@ -92,6 +92,7 @@ pub struct AntigravityRuntimeState {
     /// message while it is the turn's last output, so the turn fails with it.
     pub(super) turn_error_banner: Option<String>,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
+    pub(super) steer_rejected_while_paused_at: Option<std::time::Instant>,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) stdout_closed: bool,

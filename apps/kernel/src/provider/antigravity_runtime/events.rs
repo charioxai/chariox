@@ -33,7 +33,9 @@ pub(super) fn apply_antigravity_message(
         if state.active_prompt_request_id.is_some() {
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_stop_allowed();
+                channel.clear_continuation_paused();
             }
+            state.steer_rejected_while_paused_at = None;
             state.turn_watchdog.record_runtime_message(Instant::now());
         }
         let result = handle_server_request(run, state, &message, native_interaction_bridge, batch);
@@ -52,6 +54,10 @@ pub(super) fn apply_antigravity_message(
             state.active_tool_ids.clear();
             state.turn_emitted_assistant_output = false;
             state.turn_watchdog.settle();
+            if let Some(channel) = state.steer_channel.as_ref() {
+                channel.clear_continuation_paused();
+            }
+            state.steer_rejected_while_paused_at = None;
             apply_prompt_response(run, state, &message, was_cancelling, previous_retry, batch);
         }
         return Ok(());
@@ -94,10 +100,12 @@ fn apply_session_update(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    // Only turn-progress notifications reset the stall watchdog or count as provider activity;
-    // session metadata notifications (`config_option_update`, `available_commands_update`,
-    // `session_info_update`) can arrive periodically while a turn is otherwise silent.
-    if is_turn_progress_session_update(kind) {
+    // Only real turn progress resets the stall watchdog, clears Stop fences, or marks
+    // provider_activity. Session metadata notifications (`config_option_update`,
+    // `available_commands_update`, `session_info_update`) and trailing non-terminal updates for
+    // already-superseded background tools must not mask a silent stall.
+    let turn_progress = is_turn_progress_session_update(state, kind, update);
+    if turn_progress {
         batch.provider_activity = true;
         if state.active_prompt_request_id.is_some() {
             state.turn_watchdog.record_runtime_message(Instant::now());
@@ -109,7 +117,8 @@ fn apply_session_update(
         .unwrap_or(state.result_number);
 
     // Further active turn progress after a mid-turn Stop proves the turn did not end.
-    if state.active_prompt_request_id.is_some()
+    if turn_progress
+        && state.active_prompt_request_id.is_some()
         && matches!(
             kind,
             "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
@@ -117,7 +126,9 @@ fn apply_session_update(
     {
         if let Some(channel) = state.steer_channel.as_ref() {
             channel.clear_stop_allowed();
+            channel.clear_continuation_paused();
         }
+        state.steer_rejected_while_paused_at = None;
     }
 
     match kind {
@@ -259,7 +270,9 @@ fn apply_prompt_response(
                     if let Some(session_id) = state.session_id.clone() {
                         if let Some(channel) = state.steer_channel.as_ref() {
                             channel.clear_stop_allowed();
+                            channel.clear_continuation_paused();
                         }
+                        state.steer_rejected_while_paused_at = None;
                         match send_request(
                             state,
                             "session/prompt",
@@ -899,15 +912,40 @@ fn is_terminal_tool_status(status: &str) -> bool {
     )
 }
 
-fn is_turn_progress_session_update(kind: &str) -> bool {
-    matches!(
-        kind,
-        "agent_message_chunk"
-            | "agent_thought_chunk"
-            | "tool_call"
-            | "tool_call_update"
-            | "usage_update"
-    )
+fn is_superseded_tool_update(state: &AntigravityRuntimeState, update: &Value) -> bool {
+    update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| state.tool_calls.get(id))
+        .is_some_and(|meta| meta.superseded)
+}
+
+fn is_terminal_tool_update(update: &Value) -> bool {
+    update
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(is_terminal_tool_status)
+}
+
+fn is_turn_progress_session_update(
+    state: &AntigravityRuntimeState,
+    kind: &str,
+    update: &Value,
+) -> bool {
+    match kind {
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            extract_content_text(update.get("content")).is_some_and(|text| !text.is_empty())
+        }
+        "usage_update" => true,
+        "tool_call" => !is_superseded_tool_update(state, update),
+        "tool_call_update" => {
+            !is_superseded_tool_update(state, update) || is_terminal_tool_update(update)
+        }
+        _ => false,
+    }
 }
 
 fn is_background_capable_tool(name: &str) -> bool {
@@ -924,11 +962,12 @@ fn is_background_capable_tool(name: &str) -> bool {
 
 /// When `agy acp` backgrounds a `run_command` after `WaitMsBeforeAsync`, it keeps that tool call
 /// in `status: "in_progress"` without emitting a `completed` `tool_call_update` when control
-/// returns to the model. Subsequent model generation (`agent_thought_chunk` /
-/// `agent_message_chunk`) proves every earlier still-open tool call has already returned to the
-/// model, so clear it from `active_tool_ids` and close its active-tool row so neither the adapter
-/// watchdog nor the kernel provider-stall detector is permanently suppressed.
-fn reconcile_superseded_active_tools(
+/// returns to the model. Later model generation (`agent_thought_chunk` / `agent_message_chunk`)
+/// or a non-final `Stop` (`continuation-paused`) proves every earlier still-open tool call has
+/// already returned to the model, so clear it from `active_tool_ids` and close its active-tool
+/// row so neither the adapter watchdog nor the kernel provider-stall detector is permanently
+/// suppressed.
+pub(super) fn reconcile_superseded_active_tools(
     state: &mut AntigravityRuntimeState,
     batch: &mut ProviderPromptSignalBatch,
 ) {
@@ -989,7 +1028,7 @@ fn track_active_tool(state: &mut AntigravityRuntimeState, kind: &str, update: &V
         (_, Some(status)) if is_terminal_tool_status(status) => {
             state.active_tool_ids.remove(tool_call_id);
         }
-        // A tool already superseded by later model generation (backgrounded command) must not
+        // A tool already superseded by later model generation or non-final Stop must not
         // re-enter `active_tool_ids` on trailing non-terminal `tool_call_update` frames.
         (_, Some(_)) if superseded => {}
         (_, Some(_)) => {
@@ -1070,7 +1109,7 @@ fn emit_tool_update(
         .and_then(Value::as_str)
         .unwrap_or("in_progress");
     // Do not re-open `ActivePromptState.active_tools` if ACP emits a trailing non-terminal
-    // update for a backgrounded tool already superseded by later model generation.
+    // update for a backgrounded tool already superseded by later model generation or Stop.
     let status = if superseded && !is_terminal_tool_status(raw_status) {
         "completed"
     } else {
