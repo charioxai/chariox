@@ -326,8 +326,10 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
          chariox.call.hang_up summary (which delivers a notification to {owner}); only call chariox.notify_person \
          directly if something urgent must reach {owner} mid-call."
     );
+    let system_prompt =
+        crate::calls::compose_call_agent_system_prompt(binding.system_prompt_additions.as_deref());
     format!(
-        "{how} (call {}). {}{}\n\n{context_block}\n\nYou are on the call now. {role}\n\n{messages_guidance}\n\n{}",
+        "{how} (call {}). {}{}\n\n{context_block}\n\nYou are on the call now. {role}\n\n{messages_guidance}\n\n{system_prompt}",
         call.call_id,
         binding.instruction,
         if call.audit.guidance.is_empty() {
@@ -338,7 +340,6 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
                 call.audit.guidance.join(" / ")
             )
         },
-        crate::calls::agent_call::CALL_RULES,
     )
 }
 
@@ -388,6 +389,9 @@ impl KernelRuntimeState {
                         policy: calls.policy(),
                         policy_warning: calls.policy_warning(),
                         call_agent: self.call_agent_status(),
+                        default_system_prompt: Some(
+                            crate::local::CallDefaultSystemPrompt::current(),
+                        ),
                         missed_count: self
                             .owned
                             .durable_state_store
@@ -592,6 +596,9 @@ impl KernelRuntimeState {
                         policy: calls.policy(),
                         policy_warning: calls.policy_warning(),
                         call_agent: self.call_agent_status(),
+                        default_system_prompt: Some(
+                            crate::local::CallDefaultSystemPrompt::current(),
+                        ),
                         missed_count: 0,
                         open_calls: calls
                             .open_calls()
@@ -860,6 +867,12 @@ impl KernelRuntimeState {
                     .get_session(&bound.session_id)
                     .map(|session| session.owner_user_id().to_string())
                     .unwrap_or_else(|_| self.kernel_owner_user_id());
+                let system_prompt_additions = self
+                    .owned
+                    .calls
+                    .policy()
+                    .prompt_additions_for_agent(&bound.agent_id)
+                    .map(str::to_owned);
                 Ok(AgentBinding {
                     live_voice: self.owned.voice.live_voice(&owner_id),
                     owner_id,
@@ -868,6 +881,7 @@ impl KernelRuntimeState {
                     instruction: instruction.trim().to_string(),
                     opening,
                     context,
+                    system_prompt_additions,
                 })
             }
             (_, refusal) => Err(refusal.unwrap_or(Cow::Borrowed(CALL_AGENT_NOT_SET_UP))),
@@ -924,6 +938,7 @@ impl KernelRuntimeState {
                 policy: calls.policy(),
                 policy_warning: calls.policy_warning(),
                 call_agent: self.call_agent_status(),
+                default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
                 missed_count: self
                     .owned
                     .durable_state_store
@@ -1643,7 +1658,15 @@ impl KernelRuntimeState {
         chosen: &Option<crate::calls::CallAgentChoice>,
         block: crate::calls::CallAgentStartBlock,
     ) {
-        if self.owned.calls.policy().call_agent == *chosen {
+        let same_choice = match (
+            self.owned.calls.policy().call_agent.as_ref(),
+            chosen.as_ref(),
+        ) {
+            (Some(current), Some(target)) => current.same_runtime_target(target),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_choice {
             self.owned.calls.set_start_block(Some(block));
         }
     }
@@ -1776,6 +1799,7 @@ mod card_copy_tests {
                 guidance: Vec::new(),
                 voice_fallback: None,
                 voice_timing: None,
+                system_prompt_version: None,
             },
             agent_unavailable: None,
         };
@@ -1787,6 +1811,7 @@ mod card_copy_tests {
             opening: None,
             live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
             context: crate::calls::CallContext::default(),
+            system_prompt_additions: None,
         };
         let prompt = call_prompt(&call, &binding, true);
         assert!(

@@ -75,6 +75,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
             guidance: Vec::new(),
             voice_fallback: None,
             voice_timing: None,
+            system_prompt_version: None,
         },
         agent_unavailable: None,
     }

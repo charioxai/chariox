@@ -19,6 +19,7 @@ pub mod policy;
 pub mod remote_audio;
 pub mod resampler;
 pub mod speaker_profile;
+pub mod system_prompt;
 pub mod turn_timing;
 mod voice_driver;
 mod voice_stream;
@@ -86,6 +87,11 @@ pub use remote_audio::{
     decode_remote_uplink_pcm, AlsaRemoteAudioFactory, AttachedRemoteAudio,
     LoopbackRemoteAudioFactory, RemoteAudioEvent, RemoteAudioFactory, RemoteAudioSession,
     MAX_REMOTE_AUDIO_FRAME_BYTES, REMOTE_DOWNLINK_FRAME_BYTES,
+};
+pub use system_prompt::{
+    compose_call_agent_system_prompt, compose_live_voice_prompt_additions,
+    validate_and_normalize_prompt_additions, CALL_AGENT_DEFAULT_PROMPT,
+    CALL_AGENT_DEFAULT_PROMPT_VERSION, MAX_PROMPT_ADDITIONS_CHARS,
 };
 
 use crate::error::DaemonError;
@@ -474,7 +480,12 @@ impl CallService {
     ) -> Result<CallPolicy, DaemonError> {
         let mut state = self.lock();
         policy::save_call_agent_ref(&self.dir, call_agent.as_ref())?;
-        if state.call_agent != call_agent || state.policy.call_agent != policy.call_agent {
+        let runtime_changed = match (&state.policy.call_agent, &policy.call_agent) {
+            (Some(old), Some(new)) => !old.same_runtime_target(new),
+            (None, None) => false,
+            _ => true,
+        };
+        if state.call_agent != call_agent || runtime_changed {
             state.discovered_run = None;
             state.start_block = None;
         }

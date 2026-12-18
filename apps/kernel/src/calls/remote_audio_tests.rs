@@ -135,6 +135,7 @@ async fn r1052_k2_remote_take_over_stops_agent_and_keeps_handset_mic_cut() {
         instruction: "Screen the call.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let (agent_call, conversation) = calls
         .answer_by_agent(&call_id, binding, actor("phone"))

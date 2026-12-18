@@ -58,6 +58,7 @@ fn call_agent() -> CallAgentChoice {
         provider: "claude".into(),
         model: "claude-haiku-5-5".into(),
         account_id: None,
+        system_prompt_additions: None,
     }
 }
 
@@ -283,6 +284,7 @@ impl Phone {
             instruction: "Take the order.".into(),
             opening: None,
             context,
+            system_prompt_additions: None,
         };
         let person = CallActor::Person {
             client: "phone".into(),
@@ -1039,12 +1041,31 @@ fn row_1371_live_voice_instructions_allow_taking_appointment_requests_without_ag
         incoming: true,
         instruction: "Screen the call.",
         context: &context,
+        system_prompt_additions: None,
     };
     let instructions = super::live_voice::live_voice_instructions(&brief);
     assert!(
         instructions.to_ascii_lowercase().contains("appointment")
             && instructions.to_ascii_lowercase().contains("take messages"),
         "live voice must be told to take messages and appointment requests without agreeing: {instructions}"
+    );
+    assert!(
+        !instructions.contains("Additional instructions from the person"),
+        "no additions section when unset: {instructions}"
+    );
+
+    let with_additions = super::live_voice::LiveVoiceBrief {
+        system_prompt_additions: Some("Speak Finnish if the caller starts in Finnish."),
+        ..brief
+    };
+    let composed = super::live_voice::live_voice_instructions(&with_additions);
+    let rules_pos = composed.find(super::agent_call::CALL_RULES).unwrap();
+    let extra_pos = composed
+        .find("Speak Finnish if the caller starts in Finnish.")
+        .unwrap();
+    assert!(
+        rules_pos < extra_pos,
+        "Chariox rules must come before person additions in live voice instructions: {composed}"
     );
 }
 

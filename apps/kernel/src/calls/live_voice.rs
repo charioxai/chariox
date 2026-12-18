@@ -52,6 +52,8 @@ pub struct LiveVoiceBrief<'a> {
     pub incoming: bool,
     pub instruction: &'a str,
     pub context: &'a CallContext,
+    /// Optional person-editable call-agent additions composed after Chariox's default rules (row 1281).
+    pub system_prompt_additions: Option<&'a str>,
 }
 
 /// The voice's instructions: the disclosure first, who the call is for and who is on the line
@@ -81,6 +83,8 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
     };
     let party = brief.context.live_voice_party_note();
     let instruction = brief.instruction.trim();
+    let additions =
+        super::system_prompt::compose_live_voice_prompt_additions(brief.system_prompt_additions);
     format!(
         "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
          What {owner} asked for this call: {}\n\
@@ -91,7 +95,7 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
          {owner}'s schedule or private details. When you need a contact, a fact, a decision or anything you do not \
          know, tell the caller you are checking and call ask_chariox_agent with the question; then use its answer. \
          The assistant supervising this call may send you guidance as system messages: follow it and never read it \
-         aloud.",
+         aloud.{additions}",
         brief.greeting.trim(),
         if instruction.is_empty() {
             "Take a message."
