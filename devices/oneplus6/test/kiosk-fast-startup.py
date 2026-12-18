@@ -119,6 +119,7 @@ try:
     cr_pid, cr_cmd = find_proc("/usr/lib/chromium/chromium", "--app=https://app.example.test:8443")
     assert cr_pid is not None, "Chromium process not found"
     assert "--force-renderer-accessibility" not in cr_cmd, cr_cmd
+    assert "local_wifi=1" not in cr_cmd, cr_cmd
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi
