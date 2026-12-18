@@ -439,3 +439,132 @@ test('Row 1383: pre-existing provider labels and bare email echoes are stripped 
   });
   assert.equal(db.getDefaultIdentity('acc-legacy')?.name, '');
 });
+
+test('Row 1383 (Mail 0.1.2): reopening pre-existing mail.db with stale provider labels cleans accounts & identities on boot and read', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-012-boot-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const db1 = new MailDatabase(dir);
+  const actions1 = new MailActions({ db: db1, sync: {}, outbox: {}, uiActions: [] });
+  await actions1.mailAccountRegister({
+    id: 'acc-gmail',
+    email: 'miguel@gmail.com',
+    displayName: 'Miguel',
+    vaultAccountLabel: 'gmail-main',
+    imap: { host: 'imap.gmail.com', port: 993, tls: true },
+    smtp: { host: 'smtp.gmail.com', port: 465, tls: true },
+  });
+  await actions1.mailAccountRegister({
+    id: 'acc-work',
+    email: 'miguel@chariox.com',
+    displayName: 'Miguel Silva',
+    vaultAccountLabel: 'work-mail',
+    imap: { host: 'imap.example.com', port: 993, tls: true },
+    smtp: { host: 'smtp.example.com', port: 465, tls: true },
+  });
+  // Simulate pre-o#2448 phone SQLite rows containing stale "Gmail / Google Workspace"
+  db1.db
+    .prepare("UPDATE accounts SET display_name = 'Gmail / Google Workspace' WHERE id = 'acc-gmail'")
+    .run();
+  db1.db
+    .prepare("UPDATE identities SET name = 'Gmail / Google Workspace' WHERE account_id = 'acc-gmail'")
+    .run();
+  db1.close();
+
+  // Reopen MailDatabase as happens on Mail 0.1.2 startup after OTA upgrade
+  const db2 = new MailDatabase(dir);
+  t.after(() => db2.close());
+  const actions2 = new MailActions({ db: db2, sync: {}, outbox: {}, uiActions: [] });
+
+  const view = actions2.viewState();
+  const gmailAcc = view.accounts.find((a) => a.id === 'acc-gmail');
+  const workAcc = view.accounts.find((a) => a.id === 'acc-work');
+  assert.equal(gmailAcc.displayName, 'miguel@gmail.com', 'stale provider label must be cleaned in viewState.accounts');
+  assert.equal(workAcc.displayName, 'Miguel Silva', 'real human display name must be preserved');
+  assert.equal(view.identitiesByAccount['acc-gmail'][0].name, '', 'stale provider label must be cleaned in viewState.identitiesByAccount');
+  assert.equal(view.identitiesByAccount['acc-work'][0].name, 'Miguel Silva');
+  assert.equal(db2.getDefaultIdentity('acc-gmail')?.name, '');
+
+  // Verify cleanup persisted to SQLite on disk
+  const rawAcc = db2.db.prepare("SELECT display_name FROM accounts WHERE id = 'acc-gmail'").get();
+  const rawIdent = db2.db.prepare("SELECT name FROM identities WHERE account_id = 'acc-gmail'").get();
+  assert.equal(rawAcc.display_name, '');
+  assert.equal(rawIdent.name, '');
+});
+
+test('Row 1382 (Mail 0.1.2): local assistant drafts appear in Drafts folder search ([Gmail]/Drafts & drafts) and open pre-filled in Compose', async (t) => {
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => fakeEl(tag),
+  };
+  t.after(() => {
+    globalThis.document = prevDocument;
+  });
+
+  const db = makeTempDb(t);
+  const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [] });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'miguel@gmail.com',
+    displayName: 'Gmail / Google Workspace',
+    vaultAccountLabel: 'gmail-main',
+    imap: { host: 'imap.gmail.com', port: 993, tls: true },
+    smtp: { host: 'smtp.gmail.com', port: 465, tls: true },
+  });
+  db.upsertFolder({ accountId: 'acc-1', path: '[Gmail]/Drafts', specialUse: 'drafts' });
+
+  const staged = actions.mailAttachmentStage({
+    stagedPartId: 'inline-cid-012',
+    filename: 'chart.png',
+    contentType: 'image/png',
+    disposition: 'inline',
+    contentId: 'chart1',
+    offset: 0,
+    dataBase64: Buffer.from('pngbytes').toString('base64'),
+    final: true,
+  });
+
+  const created = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['test@example.com'],
+    subject: 'Demo check',
+    textBody: 'Drafted by assistant for Drafts folder.',
+    htmlBody: '<p>Drafted <img src="cid:chart1"></p>',
+    parts: [
+      {
+        stagedPartId: staged.part.id,
+        filename: 'chart.png',
+        contentType: 'image/png',
+        disposition: 'inline',
+        contentId: 'chart1',
+      },
+    ],
+  });
+
+  const folders = actions.mailFolders({ accountId: 'acc-1' }).folders;
+  const draftsFolder = folders.find((f) => f.specialUse === 'drafts');
+  assert.ok(draftsFolder, '[Gmail]/Drafts folder must exist');
+  assert.equal(draftsFolder.totalCount, 1, 'Drafts folder totalCount must include local drafts');
+
+  const byPath = actions.mailSearch({ accountId: 'acc-1', folder: '[Gmail]/Drafts' });
+  const bySpecialUse = actions.mailSearch({ accountId: 'acc-1', folder: 'drafts' });
+  const inInbox = actions.mailSearch({ accountId: 'acc-1', folder: 'INBOX' });
+
+  assert.equal(byPath.messages.length, 1, 'local draft must appear in [Gmail]/Drafts');
+  assert.equal(bySpecialUse.messages.length, 1, 'local draft must appear in specialUse=drafts');
+  assert.equal(inInbox.messages.length, 0, 'local draft must not appear in INBOX');
+
+  const item = byPath.messages[0];
+  assert.equal(item.isLocalDraft, true);
+  assert.equal(item.draftId, created.draftId);
+  assert.equal(item.subject, 'Demo check');
+  assert.equal(item.hasAttachments, true);
+  assert.equal(item.from.name, '', 'local draft summary must never leak provider label');
+  assert.equal(item.from.address, 'miguel@gmail.com');
+
+  // Clicking the local draft item hydrates Compose via mail_draft_get with inline contentId intact.
+  const hydrated = actions.mailDraftGet({ draftId: item.draftId });
+  assert.deepEqual(hydrated.to, ['test@example.com']);
+  assert.equal(hydrated.subject, 'Demo check');
+  assert.equal(hydrated.stagedParts[0].contentId, 'chart1');
+});

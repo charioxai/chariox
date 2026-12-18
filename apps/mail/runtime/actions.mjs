@@ -6,7 +6,7 @@ import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
-import { sanitizeSenderDisplayName } from './sender-name.mjs';
+import { parseSanitizedFromAddress, sanitizeSenderDisplayName } from './sender-name.mjs';
 
 /**
  * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
@@ -292,9 +292,61 @@ export class MailActions {
     return { results: await this.sync.syncAllAccounts() };
   }
 
+  #isDraftsFolderQuery(input = {}) {
+    const folder = String(input.folder ?? '').trim();
+    if (!folder) return false;
+    if (folder.toLowerCase() === 'drafts') return true;
+    const folders = this.db.listFolders(input.accountId ?? null);
+    return folders.some(
+      (f) => f.specialUse === 'drafts' && (f.path === folder || f.path.toLowerCase() === folder.toLowerCase()),
+    );
+  }
+
   mailSearch(input = {}) {
-    const messages = this.db.searchMessages(input);
-    return { messages: messages.map(summarizeMessage) };
+    const messages = this.db.searchMessages(input).map(summarizeMessage);
+    if (!input.unreadOnly && !input.starredOnly && this.#isDraftsFolderQuery(input)) {
+      const drafts = this.db.listDrafts(input);
+      if (drafts.length > 0) {
+        const accountsById = new Map(this.db.listAccounts().map((a) => [a.id, a]));
+        const folders = this.db.listFolders(input.accountId ?? null);
+        const draftFolderPathByAccount = new Map();
+        for (const f of folders) {
+          if (f.specialUse === 'drafts' && !draftFolderPathByAccount.has(f.accountId)) {
+            draftFolderPathByAccount.set(f.accountId, f.path);
+          }
+        }
+        const draftSummaries = drafts.map((d) => {
+          const acc = accountsById.get(d.accountId);
+          const env = d.envelope ?? {};
+          const folderPath = draftFolderPathByAccount.get(d.accountId) || String(input.folder || 'Drafts');
+          return {
+            id: d.id,
+            draftId: d.id,
+            draftVersion: d.version,
+            isLocalDraft: true,
+            occurrenceId: `local-draft:${d.id}`,
+            threadId: `local-draft:${d.id}`,
+            accountId: d.accountId,
+            folder: folderPath,
+            subject: env.subject || '(no subject)',
+            from: parseSanitizedFromAddress(env.from, acc?.email || ''),
+            to: (env.to ?? []).map((addr) => ({ name: '', address: String(addr) })),
+            dateMs: d.updatedAtMs,
+            snippet: String(d.textBody || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+            unread: false,
+            starred: false,
+            labels: ['Draft'],
+            hasAttachments: Array.isArray(d.parts) && d.parts.length > 0,
+          };
+        });
+        const limit = Math.min(Math.max(1, Number(input.limit ?? 150)), 500);
+        const merged = [...draftSummaries, ...messages]
+          .sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0))
+          .slice(0, limit);
+        return { messages: merged };
+      }
+    }
+    return { messages };
   }
 
   mailRead(input = {}) {

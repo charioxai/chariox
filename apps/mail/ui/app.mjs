@@ -933,9 +933,23 @@ function advanceAfterRemoval(removedId) {
   }
 }
 
+async function openDraftById(draftId) {
+  if (!draftId) return;
+  try {
+    const hydrated = await callBackend('mail_draft_get', { draftId });
+    composer.open(state, { restoreDraft: hydrated });
+  } catch (err) {
+    showToast(err?.message || 'Draft is no longer available');
+  }
+}
+
 async function openConversation(msg) {
   imageLoader.reset();
   if (!msg) return;
+  if (msg.isLocalDraft && msg.draftId) {
+    await openDraftById(msg.draftId);
+    return;
+  }
   setStatus('Opening…');
   try {
     const isThread = state.uiPrefs.threadedView !== false && Boolean(msg.threadId);
@@ -1358,12 +1372,7 @@ const triageDrawer = createTriageDrawerView({
   callBackend,
   onToast: (msg, opts) => showToast(msg, opts),
   onOpenDraft: async (draftId) => {
-    try {
-      const hydrated = await callBackend('mail_draft_get', { draftId });
-      composer.open(state, { restoreDraft: hydrated });
-    } catch (err) {
-      showToast(err?.message || 'Draft is no longer available');
-    }
+    await openDraftById(draftId);
   },
 });
 el('btn-triage-drawer')?.addEventListener('click', () => {
