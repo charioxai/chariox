@@ -89,6 +89,7 @@ class PhoneUpdate(unittest.TestCase):
             "chariox-resolver-fallback.conf",
             "nm-wifi-5ghz.sh",
             "nm-wifi-5ghz.conf",
+            "install-usb-fallback.sh",
         ):
             (network / extra).write_bytes(extra.encode())
         self.manifest()
