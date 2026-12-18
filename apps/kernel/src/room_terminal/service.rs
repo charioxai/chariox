@@ -368,7 +368,7 @@ impl RoomTerminalService {
                 match crate::provider::state_confinement::confine_command(
                     spawn_program,
                     args,
-                    &env,
+                    &mut env,
                     own,
                 ) {
                     Ok(confined) => confined,
