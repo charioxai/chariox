@@ -1,0 +1,19 @@
+[Unit]
+Description=Auto-restore cellular (WWAN + modem + Mobile data) and Wi-Fi after a 5-minute outage
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Environment=CHARIOX_FAILSAFE_URL=http://network-test.debian.org/nm
+Environment=CHARIOX_CELLULAR_FAILSAFE_SECS=300
+ExecStart=/usr/local/libexec/chariox/chariox-cellular-failsafe
+Restart=always
+RestartSec=10s
+RuntimeDirectory=chariox
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

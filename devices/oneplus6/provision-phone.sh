@@ -37,6 +37,11 @@ set -euo pipefail
 umask 022
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Updating an existing phone never runs the image provisioning or enrollment steps.
+if [[ ${1:-} == --update ]]; then
+  shift
+  exec /usr/bin/python3 -I -B "$here/phone_update.py" "$@"
+fi
 # Full-screen scale: Chromium's window is never narrower than about 500 logical pixels, so the OnePlus 6 panel
 # (1080 px) needs a scale of at most 2.16 for the page to fit its width; 2.5 cut the page off on the right.
 U=mobian; DRY=0; HEADLESS=0; SCALE=2; ENROLL=; LOCKDOWN=; APP_URL=; AUTOLOGIN=
@@ -116,7 +121,10 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
-         network/nm-connectivity.sh network/nm-connectivity.conf; do
+         network/nm-connectivity.sh network/nm-connectivity.conf \
+         network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
+         network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
+         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -273,6 +281,20 @@ if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash
 
 # --- 3g. Re-provision Qualcomm Primary GW UIM session after a SIM hot-swap (row 1104).
 if (( DRY )); then bash "$here/network/install-sim-provision.sh" --dry-run; else bash "$here/network/install-sim-provision.sh"; fi
+
+# --- 3h. A mobile data connection exists (Wi-Fi first, mobile data when Wi-Fi cannot carry traffic): row 1309.
+# CHARIOX_PHONE_MOBILE_DATA=off creates it switched off; an existing connection keeps its switch.
+if (( DRY )); then bash "$here/network/install-mobile-data.sh" --dry-run; else bash "$here/network/install-mobile-data.sh"; fi
+
+# --- 3i. Repair a Wi-Fi that stays associated but passes no traffic, and start mobile data when the link is bad (row 1309).
+if (( DRY )); then bash "$here/network/install-link-watch.sh" --dry-run; else bash "$here/network/install-link-watch.sh"; fi
+
+# --- 3j. A resolver that survives restarts on every link: a DNS server set at run time (on the USB link) is lost when
+# a service restarts, and the restarted kernel then cannot resolve the relay (row 1309).
+if (( DRY )); then bash "$here/network/install-resolver-fallback.sh" --dry-run; else bash "$here/network/install-resolver-fallback.sh"; fi
+
+# --- 3k. Keep Wi-Fi power save off for WCN3990 stability without locking out 2.4 GHz (row 1309).
+if (( DRY )); then bash "$here/network/nm-wifi-5ghz.sh" --dry-run; else bash "$here/network/nm-wifi-5ghz.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
