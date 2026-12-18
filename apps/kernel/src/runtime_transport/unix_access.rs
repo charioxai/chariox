@@ -671,6 +671,47 @@ pub(super) async fn admit_frame(
         }
         (grant, verdict)
     };
+    // A same-machine owner/root diagnostic shell may read local GetDaemonHealth without
+    // requesting a grant, while unapproved provider agents, sandboxes, kernel-launched
+    // children, revoked holders, remote kernels, and all other requests stay refused.
+    if matches!(
+        (&verdict, frame),
+        (
+            Err(Refusal::NotCovered),
+            KernelIncomingFrame::Request {
+                request: crate::local::LocalDaemonRequest::GetDaemonHealth(_),
+                kernel: None,
+                ..
+            }
+        )
+    ) {
+        match runtime_state.is_local_owner_diagnostic_peer(peer) {
+            Ok(true) => {
+                let mut caller = router
+                    .local_command_caller(
+                        KernelCommandSource::LocalIpc,
+                        KernelConnectionClass::Unauthenticated,
+                    )
+                    .await;
+                caller.caller_id = format!("local-owner-health:{}", peer.pid);
+                caller.user_id = None;
+                return Ok(caller);
+            }
+            Ok(false) => {}
+            Err(refusal) => {
+                deny_frame(
+                    runtime,
+                    outgoing_tx,
+                    close_tx,
+                    close_requested,
+                    frame,
+                    refusal,
+                    peer,
+                );
+                return Err(());
+            }
+        }
+    }
     if let Err(refusal) = verdict {
         deny_frame(
             runtime,
@@ -2192,6 +2233,199 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
             .expect("server task exits cleanly")
+            .unwrap();
+    }
+
+    #[test]
+    fn same_namespace_owner_peer_reads_local_daemon_health_without_grant_but_not_other_requests() {
+        crate::test_support::isolated_env_test!();
+        // Point all provider harness overrides at non-matching dummy paths so host provider
+        // binaries in the test runner's ancestry cannot masquerade as an external agent.
+        let dummy = crate::test_temp_dir::TestTempDir::new("owner-health-dummy-bins");
+        for (var, name) in [
+            ("CHARIOX_CODEX_BIN", "codex"),
+            ("CHARIOX_CLAUDE_BIN", "claude"),
+            ("CHARIOX_OPENCODE_BIN", "opencode"),
+            ("CHARIOX_ANTIGRAVITY_BIN", "agy"),
+        ] {
+            let bin = dummy.path().join(name);
+            std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::env::set_var(var, &bin);
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (runtime, router, admission) = test_transport_parts();
+                let (client, server) = tokio::net::UnixStream::pair().unwrap();
+                let server_task =
+                    tokio::spawn(serve_connection(runtime, router, admission, server));
+
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_async("ws://localhost/", client),
+                )
+                .await
+                .expect("handshake should not hang")
+                .expect("same-namespace same-UID peer should complete websocket handshake");
+
+                let health_req = serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-local-health",
+                    "request": { "GetDaemonHealth": null }
+                });
+                socket
+                    .send(Message::Text(health_req.to_string().into()))
+                    .await
+                    .unwrap();
+                let reply = read_json_response(&mut socket).await;
+                assert_eq!(reply["type"], "response", "{reply}");
+                assert_eq!(reply["request_id"], "req-local-health", "{reply}");
+                assert!(
+                    reply["error"].is_null(),
+                    "same-machine owner diagnostic shell must be able to read local GetDaemonHealth, got: {reply}"
+                );
+                assert!(
+                    reply["response"]["DaemonHealth"]["projection"].is_object(),
+                    "expected DaemonHealth projection payload, got: {reply}"
+                );
+
+                // Non-health requests on the same socket must still be refused without a grant.
+                let list_req = serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-list-after-health",
+                    "request": { "ListSessions": null }
+                });
+                socket
+                    .send(Message::Text(list_req.to_string().into()))
+                    .await
+                    .unwrap();
+                let list_reply = read_json_response(&mut socket).await;
+                assert_eq!(
+                    list_reply["error"]["code"], "kernel_access_not_covered",
+                    "local diagnostic health must not grant access to ListSessions: {list_reply}"
+                );
+
+                // Remote gateway GetDaemonHealth must still require an active grant.
+                let remote_health_req = serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-remote-health",
+                    "kernel": "other-kernel",
+                    "request": { "GetDaemonHealth": null }
+                });
+                socket
+                    .send(Message::Text(remote_health_req.to_string().into()))
+                    .await
+                    .unwrap();
+                let remote_reply = read_json_response(&mut socket).await;
+                assert_eq!(
+                    remote_reply["error"]["code"], "kernel_access_not_covered",
+                    "remote GetDaemonHealth must still require grant coverage: {remote_reply}"
+                );
+
+                let _ = socket.close(None).await;
+                tokio::time::timeout(Duration::from_secs(5), server_task)
+                    .await
+                    .expect("server task should exit promptly after close")
+                    .unwrap();
+            });
+    }
+
+    #[test]
+    fn uncovered_provider_harness_peer_cannot_read_local_daemon_health_without_grant() {
+        crate::test_support::isolated_env_test!();
+        // Configure the current test binary as the installed Codex harness so the peer sits
+        // inside an unapproved external agent process.
+        let current_exe = std::env::current_exe().unwrap();
+        std::env::set_var("CHARIOX_CODEX_BIN", &current_exe);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (runtime, router, admission) = test_transport_parts();
+                let (client, server) = tokio::net::UnixStream::pair().unwrap();
+                let server_task =
+                    tokio::spawn(serve_connection(runtime, router, admission, server));
+
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_async("ws://localhost/", client),
+                )
+                .await
+                .expect("handshake should not hang")
+                .expect("same-namespace same-UID peer should complete websocket handshake");
+
+                let health_req = serde_json::json!({
+                    "type": "request",
+                    "request_id": "req-agent-health",
+                    "request": { "GetDaemonHealth": null }
+                });
+                socket
+                    .send(Message::Text(health_req.to_string().into()))
+                    .await
+                    .unwrap();
+                let reply = read_json_response(&mut socket).await;
+                assert_eq!(
+                    reply["error"]["code"], "kernel_access_not_covered",
+                    "unapproved provider harness must remain refused for GetDaemonHealth: {reply}"
+                );
+
+                let _ = socket.close(None).await;
+                tokio::time::timeout(Duration::from_secs(5), server_task)
+                    .await
+                    .expect("server task should exit promptly after close")
+                    .unwrap();
+            });
+    }
+
+    #[tokio::test]
+    async fn separate_pid_namespace_refuses_daemon_health_with_local_only() {
+        let (runtime, router, admission) = test_transport_parts();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection_with_peer(
+            runtime,
+            router,
+            admission,
+            server,
+            Err(PeerIdentityError::SeparatePidNamespace),
+        ));
+
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake should not hang")
+        .expect("handshake should succeed");
+
+        let health_req = serde_json::json!({
+            "type": "request",
+            "request_id": "req-sep-ns-health",
+            "request": { "GetDaemonHealth": null }
+        });
+        socket
+            .send(Message::Text(health_req.to_string().into()))
+            .await
+            .unwrap();
+        let reply = read_json_response(&mut socket).await;
+        assert_eq!(
+            reply["error"]["code"], "kernel_access_local_only",
+            "separate PID namespace must stay refused for GetDaemonHealth: {reply}"
+        );
+
+        let _ = socket.close(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task should exit promptly after close")
             .unwrap();
     }
 }
