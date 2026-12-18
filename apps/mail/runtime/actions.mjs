@@ -5,6 +5,7 @@ import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
+import { sanitizeSenderDisplayName } from './sender-name.mjs';
 
 /**
  * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
@@ -235,10 +236,11 @@ export class MailActions {
     if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
+    const senderName = sanitizeSenderDisplayName(input.displayName, input.email);
     const account = this.db.upsertAccount({
       id: input.id,
       email: input.email,
-      displayName: input.displayName || input.email,
+      displayName: senderName,
       color: input.color || '#2563eb',
       authKind: input.authKind || 'app_password',
       vaultAccountLabel: input.vaultAccountLabel,
@@ -581,7 +583,8 @@ export class MailActions {
         : this.db.getDefaultIdentity(account.id);
     const identityId = identity?.id || input.identityId || `id-${account.id}-default`;
     const fromEmail = identity?.email || account.email;
-    const from = identity?.name ? `${identity.name} <${fromEmail}>` : fromEmail;
+    const safeSenderName = sanitizeSenderDisplayName(identity?.name, fromEmail);
+    const from = safeSenderName ? `${safeSenderName} <${fromEmail}>` : fromEmail;
     const prefs = this.db.getPreferences();
 
     let inReplyTo = input.inReplyTo ?? undefined;
@@ -692,6 +695,55 @@ export class MailActions {
         messageDigest,
       },
     };
+  }
+
+  mailDraftGet({ draftId } = {}) {
+    const id = String(draftId ?? '').trim();
+    if (!id) {
+      const err = new Error('draftId is required');
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+    const draft = this.db.getDraft(id);
+    if (!draft) {
+      const err = new Error(`Draft not found: ${id}`);
+      err.code = 'DRAFT_NOT_FOUND';
+      throw err;
+    }
+    const env = draft.envelope ?? {};
+    const stagedParts = (draft.parts ?? []).map((p) => ({
+      stagedPartId: p.stagedPartId || p.id,
+      filename: p.filename,
+      contentType: p.contentType,
+      disposition: p.disposition,
+      ...(p.contentId ? { contentId: p.contentId } : {}),
+      ...(p.sizeBytes != null ? { sizeBytes: p.sizeBytes } : {}),
+    }));
+    const response = {
+      draftId: draft.id,
+      draftVersion: draft.version,
+      accountId: draft.accountId,
+      identityId: draft.identityId,
+      to: Array.isArray(env.to) ? env.to : [],
+      cc: Array.isArray(env.cc) ? env.cc : [],
+      bcc: Array.isArray(env.bcc) ? env.bcc : [],
+      subject: env.subject ?? '',
+      replyTo: env.replyTo ?? '',
+      inReplyTo: env.inReplyTo ?? null,
+      references: Array.isArray(env.references) ? env.references : [],
+      textBody: draft.textBody ?? '',
+      htmlBody: draft.htmlBody ?? null,
+      isHtmlMode: Boolean(draft.htmlBody),
+      stagedParts,
+      updatedAtMs: draft.updatedAtMs,
+    };
+    const MAX_SERIALIZED_DRAFT_RESPONSE_BYTES = 192 * 1024;
+    if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MAX_SERIALIZED_DRAFT_RESPONSE_BYTES) {
+      const err = new Error('Serialized draft response exceeds 192 KiB App view result budget');
+      err.code = 'SNAPSHOT_TOO_LARGE';
+      throw err;
+    }
+    return response;
   }
 
   async mailSend(input) {
