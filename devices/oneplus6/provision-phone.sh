@@ -129,7 +129,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          network/nm-connectivity.sh network/nm-connectivity.conf \
          network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
          network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
-         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf camera/camera-access.sh; do
+         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf network/install-usb-fallback.sh camera/camera-access.sh; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).

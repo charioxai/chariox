@@ -19,6 +19,8 @@ umask 022
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 files=$here/bundle/lockdown
 [[ -d $files ]] || files=$here/lockdown   # the unpacked phone image carries bundle/ at its top level
+network_files=$here/bundle/network
+[[ -d $network_files ]] || network_files=$here/network
 # Chromium's window is never narrower than about 500 logical pixels: on the 1080 px OnePlus 6 panel a scale above
 # 2.16 lays the page out wider than the screen. 2 fits (540 logical pixels).
 # --page-scale zooms the page inside that window (Chromium --force-device-scale-factor): 1.25 on the OnePlus 6 lays the
@@ -313,6 +315,9 @@ PYTHON
       if booted && systemctl is-active --quiet ssh.service; then act "reload sshd (keys only)" systemctl reload ssh.service; fi
     fi
     if booted && ! systemctl is-active --quiet ssh.service; then act "start ssh.service" systemctl start ssh.service; fi
+    if [[ -f $network_files/install-usb-fallback.sh ]]; then
+      if (( DRY )); then bash "$network_files/install-usb-fallback.sh" --dry-run; else bash "$network_files/install-usb-fallback.sh"; fi
+    fi
   fi
 
   # --- 5. Boot screen: the Chariox Plymouth theme and a quiet kernel ---------------------------------------------

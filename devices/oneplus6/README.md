@@ -114,7 +114,9 @@ Chariox Phone App for calls first: it removes the phone shell (phosh, gnome-call
   lets the session go) is answered by `chariox-vt-guard`, which waits for the kernel's switch event (VT_WAITEVENT)
   and switches straight back to tty1.
 - Login: the passwords of root and the owner are locked. product: sshd masked and stopped. dev: sshd with keys only
-  (refused when no authorized key exists).
+  on IPv4 and IPv6 including `usb0` (`AddressFamily any`, `ListenAddress 0.0.0.0` and `::`; refused when no authorized
+  key exists), plus a persistent NetworkManager `USB` fallback connection (`10.66.0.1/24` shared, IPv6 auto, route
+  metric 1500) so the phone stays reachable by cable when Wi-Fi or mobile data is down (row 1400).
 - Boot screen: Plymouth theme `chariox` in the initramfs, and `quiet splash loglevel=3` in the kernel command line.
   On the OnePlus 6 the command line is part of the Android boot image: the active slot's image is kept once under
   `/var/lib/chariox/boot-backup/`, its command line edited, and Mobian's `zz-qcom-bootimg` writes the rebuilt

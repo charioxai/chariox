@@ -124,7 +124,9 @@ L=(bash /src/lockdown.sh --user mobian --app-url 'https://other.example.test/ter
 "${L[@]}" --profile dev > /tmp/dev1.txt 2>&1; rc=$?
 check "dev run 1 exits 0" "[ $rc = 0 ]"
 check "changed app URL reaches the managed policy intact" "app_policy 'https://other.example.test/terminal?ui=os&view=phone&kiosk=1#start'"
-check "dev: sshd enabled, keys only" "systemctl is-enabled --quiet ssh.service && [ \"\$(sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication) ' | sort | tr '\n' ' ')\" = 'kbdinteractiveauthentication no passwordauthentication no ' ]"
+# shellcheck disable=SC2034  # read inside the eval'd check
+sshd_out=$(sshd -T 2>/dev/null || true)
+check "dev: sshd enabled, keys only, IPv4+IPv6 listeners" "systemctl is-enabled --quiet ssh.service && [ \"\$(grep -E '^(passwordauthentication|kbdinteractiveauthentication|addressfamily) ' <<<\"\$sshd_out\" | sort | tr '\n' ' ')\" = 'addressfamily any kbdinteractiveauthentication no passwordauthentication no ' ] && grep -Fxq 'listenaddress 0.0.0.0:22' <<<\"\$sshd_out\" && grep -Fxq 'listenaddress [::]:22' <<<\"\$sshd_out\""
 # shellcheck disable=SC2034  # read inside the eval'd checks
 after2=$(snap)
 "${L[@]}" --profile dev > /tmp/dev2.txt 2>&1; rc=$?
