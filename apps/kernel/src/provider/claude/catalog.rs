@@ -75,8 +75,12 @@ pub fn claude_provider_catalog() -> OpenCodeProviderCatalog {
     }
 }
 
-/// Use the selected product profile, never an ambient provider login.
-pub(crate) fn claude_provider_catalog_with_environment(
+/// Cached variant of Claude's native model catalog probe keyed on executable
+/// revision and profile config/credential stamps under `state_root`.
+pub(crate) fn claude_provider_catalog_cached(
+    state_root: &std::path::Path,
+    owner_user_id: &str,
+    account_profile: &str,
     environment: &BTreeMap<String, String>,
 ) -> OpenCodeProviderCatalog {
     let fallback = claude_provider_catalog();
@@ -86,10 +90,18 @@ pub(crate) fn claude_provider_catalog_with_environment(
     let Ok(executable) = resolve_claude_executable() else {
         return fallback;
     };
-    match super::usage_probe::probe_claude_models(&executable, environment)
-        .ok()
-        .and_then(|models| catalog_from_native_models(&models))
-    {
+    match super::catalog_cache::load_or_probe_claude_catalog(
+        state_root,
+        &executable,
+        owner_user_id,
+        account_profile,
+        environment,
+        || {
+            super::usage_probe::probe_claude_models(&executable, environment)
+                .ok()
+                .and_then(|models| catalog_from_native_models(&models))
+        },
+    ) {
         Some(catalog) => catalog,
         None => {
             if !crate::shutdown::cancelled() {
