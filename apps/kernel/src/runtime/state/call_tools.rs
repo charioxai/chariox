@@ -440,18 +440,22 @@ impl KernelRuntimeState {
             .owned
             .calls
             .place_for_agent(&number, binding, actor)
-            .await?
+            .await
         {
-            PlaceOutcome::Placed(call) => {
+            Ok(PlaceOutcome::Placed(call)) => {
                 let call = *call;
                 self.publish_calls(vec![call.clone()]).await;
                 Ok(serde_json::json!({ "event": "dialing", "call": call }))
             }
-            PlaceOutcome::EmergencyNumber(number) => Ok(serde_json::json!({
+            Ok(PlaceOutcome::EmergencyNumber(number)) => Ok(serde_json::json!({
                 "event": "emergency_number",
                 "number": number,
                 "offer": "An agent never calls an emergency number. The person can call it themselves from the phone.",
             })),
+            Err(error) => {
+                self.publish_calls(Vec::new()).await;
+                Err(error)
+            }
         }
     }
 

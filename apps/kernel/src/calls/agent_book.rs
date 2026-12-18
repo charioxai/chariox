@@ -507,7 +507,7 @@ impl CallService {
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
         let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
-        let mut snapshot =
+        let (mut snapshot, adopted_existing) =
             self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, true, |s| {
                 s.audit.handler_chosen_by = Some(actor);
                 bind(s, &binding);
@@ -524,8 +524,10 @@ impl CallService {
         {
             Ok(handle) => handle,
             Err(error) => {
-                self.cancel_outgoing_tracked(&snapshot.call_id);
-                let _ = self.backend.hangup_call(&modem_id, &call.id).await;
+                // Keep the reservation while hanging up so reconcile cannot spawn a second ID;
+                // then publish an ended record under the adopted ID if reconcile already saw it.
+                let terminated = self.backend.hangup_call(&modem_id, &call.id).await.is_ok();
+                self.abort_outgoing_tracked(&snapshot.call_id, adopted_existing, terminated);
                 return Err(error);
             }
         };

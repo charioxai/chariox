@@ -428,17 +428,18 @@ impl KernelRuntimeState {
                 // The person's own Agent calls request is the instruction; only the call agent dials.
                 let context = self.resolve_call_context(Some(&dial)).await;
                 let binding = self.person_call_agent_binding(&instruction, context)?;
-                match calls
-                    .place_for_agent(&number, binding.clone(), actor)
-                    .await?
-                {
-                    PlaceOutcome::Placed(call) => {
+                match calls.place_for_agent(&number, binding.clone(), actor).await {
+                    Ok(PlaceOutcome::Placed(call)) => {
                         self.mark_missed_calls_handled_for_callback(&number);
                         self.submit_call_prompt(&binding, &call).await?;
                         *call
                     }
-                    PlaceOutcome::EmergencyNumber(number) => {
+                    Ok(PlaceOutcome::EmergencyNumber(number)) => {
                         return Ok(CallResult::EmergencyNumber { number })
+                    }
+                    Err(error) => {
+                        self.publish_calls(Vec::new()).await;
+                        return Err(error);
                     }
                 }
             }
@@ -1098,11 +1099,15 @@ impl KernelRuntimeState {
             .owned
             .calls
             .place_for_agent(&dial, binding.clone(), actor)
-            .await?
+            .await
         {
-            PlaceOutcome::Placed(call) => *call,
-            PlaceOutcome::EmergencyNumber(number) => {
+            Ok(PlaceOutcome::Placed(call)) => *call,
+            Ok(PlaceOutcome::EmergencyNumber(number)) => {
                 return Ok(CallResult::EmergencyNumber { number })
+            }
+            Err(error) => {
+                self.publish_calls(Vec::new()).await;
+                return Err(error);
             }
         };
         if let Some(requester) = requester {

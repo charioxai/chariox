@@ -712,8 +712,9 @@ impl CallService {
     /// before any audio-setup `.await`, so `reconcile` can never spawn a second `call_id` for the
     /// same `(modem_id, modem_call_id)` (row 1370).
     ///
-    /// If `reconcile` already saw the call on the modem while `dial()` awaited, this reuses that
-    /// entry's `call_id` so call history updates the same row instead of duplicating it.
+    /// Returns `(snapshot, adopted_existing)`. When `adopted_existing` is true, `reconcile` already
+    /// saw and published this `call_id` while `dial()` awaited, so any later update or abort must
+    /// keep updating or ending that same `call_id` instead of dropping or duplicating it.
     pub(super) fn reserve_outgoing_tracked(
         &self,
         modem_id: &str,
@@ -722,7 +723,7 @@ impl CallService {
         now_ms: u64,
         contact_lookup_attempted: bool,
         configure: impl FnOnce(&mut CallSnapshot),
-    ) -> CallSnapshot {
+    ) -> (CallSnapshot, bool) {
         let mut state = self.lock();
         if let Some(existing_id) = state.calls.iter().find_map(|(call_id, tracked)| {
             (tracked.modem_id == modem_id && tracked.modem_call_id == call.id)
@@ -743,7 +744,7 @@ impl CallService {
             configure(&mut tracked.snapshot);
             tracked.acting = true;
             tracked.contact_lookup_attempted |= contact_lookup_attempted;
-            return tracked.snapshot.clone();
+            return (tracked.snapshot.clone(), true);
         }
         let mut snapshot = outgoing_snapshot(call, number, now_ms);
         configure(&mut snapshot);
@@ -758,7 +759,7 @@ impl CallService {
                 contact_lookup_attempted,
             },
         );
-        snapshot
+        (snapshot, false)
     }
 
     pub(super) fn finish_outgoing_tracked(&self, call_id: &str) {
@@ -767,8 +768,35 @@ impl CallService {
         }
     }
 
-    pub(super) fn cancel_outgoing_tracked(&self, call_id: &str) {
-        self.lock().calls.remove(call_id);
+    /// Cleans up a reserved outgoing `TrackedCall` after audio setup failed and hangup was attempted.
+    ///
+    /// - When hangup succeeded (`terminated == true`): removes the entry from `state.calls`; if it
+    ///   had been adopted from an earlier `reconcile`, marks it ended and queues it in `unpublished`
+    ///   so the already-persisted Recents row receives its terminal state and end timestamp.
+    /// - When hangup failed (`terminated == false`): clears `acting` so subsequent `reconcile` keeps
+    ///   tracking and ends that same `call_id` when the modem terminates it.
+    pub(super) fn abort_outgoing_tracked(
+        &self,
+        call_id: &str,
+        adopted_existing: bool,
+        terminated: bool,
+    ) {
+        if !terminated {
+            self.finish_outgoing_tracked(call_id);
+            return;
+        }
+        let removed = self.lock().calls.remove(call_id);
+        if adopted_existing {
+            if let Some(mut tracked) = removed {
+                let now_ms = crate::session::unix_epoch_ms();
+                end(&mut tracked.snapshot, CallEndReason::Dropped, None, now_ms);
+                self.unpublished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(tracked.snapshot);
+                self.changes.record_change();
+            }
+        }
     }
 
     /// Dials a number for the person. An agent never calls an emergency number; other agent calls come with the
@@ -784,7 +812,7 @@ impl CallService {
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
         let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
-        let snapshot =
+        let (snapshot, _) =
             self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, false, |s| {
                 s.handler = CallHandler::Person;
                 s.audio_owner = Some(CallAudioOwner::Phone);
