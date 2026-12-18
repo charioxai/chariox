@@ -26,6 +26,7 @@ done
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 rev=$(git -C "$repo" rev-parse --verify --quiet "$REV^{commit}") || { echo "pack-bundle: $REV is not a commit" >&2; exit 2; }
+node "$repo/scripts/check-kernel-browser-embedded-assets.mjs" --repo "$repo" --rev "$rev" || { echo "pack-bundle: $rev has incomplete embedded browser controller assets" >&2; exit 1; }
 (cd "$CALL_AUDIO" && sha256sum --quiet -c SHA256SUMS) || { echo "pack-bundle: $CALL_AUDIO does not match its SHA256SUMS" >&2; exit 1; }
 
 B="${OUT:?}/chariox-phone-arm64"

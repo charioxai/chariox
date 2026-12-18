@@ -643,6 +643,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-refusal.mjs"),
     ),
     (
+        "kernel-browser-audio.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-audio.mjs"),
+    ),
+    (
         "kernel-browser-screenshot.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-screenshot.mjs"),
     ),
