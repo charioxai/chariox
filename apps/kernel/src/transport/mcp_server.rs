@@ -463,12 +463,12 @@ async fn handle_json_rpc_value_with_handover(
                 .and_then(Value::as_str)
                 .filter(|version| matches!(*version, "2025-03-26" | "2025-06-18" | "2025-11-25"))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            let instructions = tool_loading::ClaudeLoading::for_run(&router, auth_token)
-                .map(tool_loading::ClaudeLoading::instructions)
-                .or_else(|| {
-                    antigravity_names::is_antigravity_run(&router, auth_token)
-                        .then_some(antigravity_names::SERVER_INSTRUCTIONS)
-                });
+            let instructions = if antigravity_names::is_antigravity_run(&router, auth_token) {
+                Some(antigravity_names::SERVER_INSTRUCTIONS)
+            } else {
+                lean_tools::LeanListing::for_run(&router, auth_token)
+                    .map(|lean| lean.instructions())
+            };
             let mut result = serde_json::json!({
                         "protocolVersion": protocol_version,
                         "capabilities": {
@@ -510,7 +510,6 @@ async fn handle_json_rpc_value_with_handover(
             let tools = router
                 .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
                 .await?;
-            let claude_loading = tool_loading::ClaudeLoading::for_run(&router, auth_token);
             let tools = tool_loading::without_alias_twins(tools);
             let tools = match lean_tools::LeanListing::for_run(&router, auth_token) {
                 Some(lean) => lean.view(auth_token, tools),
@@ -545,17 +544,11 @@ async fn handle_json_rpc_value_with_handover(
                         "tools": tools
                             .into_iter()
                             .map(|tool| {
-                                let mut entry = serde_json::json!({
+                                serde_json::json!({
                                     "name": tool.name,
                                     "description": tool.description,
                                     "inputSchema": crate::transport::runtime_tools::normalize_provider_tool_input_schema(tool.input_schema),
-                                });
-                                if claude_loading.is_some_and(|loading| loading.loads_upfront(&tool.name)) {
-                                    entry["_meta"] = serde_json::json!({
-                                        tool_loading::ALWAYS_LOAD_META_KEY: true
-                                    });
-                                }
-                                entry
+                                })
                             })
                             .collect::<Vec<_>>()
                     }
