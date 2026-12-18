@@ -684,13 +684,6 @@ impl KernelRuntimeState {
             .await
     }
 
-    pub(crate) fn is_default_project(&self, project_id: &str) -> bool {
-        self.owned
-            .session_store
-            .get_project(project_id)
-            .is_ok_and(|project| project.kind() == crate::session::RuntimeProjectKind::Default)
-    }
-
     pub(crate) fn resolve_app_prompt_target(
         &self,
         owner: &str,
@@ -705,12 +698,16 @@ impl KernelRuntimeState {
         if agent.archived() {
             return Err(("AGENT_UNAVAILABLE", "Target agent is archived"));
         }
+        if agent.hidden() || agent.parent_agent_id().is_some() {
+            return Err(("AGENT_NOT_FOUND", "Target agent not found"));
+        }
         let session = self
             .owned
             .session_store
             .get_session(agent.session_id())
             .map_err(|_| ("AGENT_NOT_FOUND", "Target Room not found"))?;
         if session.status() == crate::session::SessionStatus::Ended
+            || (session.is_hidden() && session.assistant().is_none())
             || !self.acts_for_room_owner(&session, owner)
         {
             return Err(("AGENT_NOT_FOUND", "Target agent not found"));
