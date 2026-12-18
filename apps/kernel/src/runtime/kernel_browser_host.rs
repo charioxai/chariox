@@ -1,7 +1,7 @@
 //! MD-2: kernel authority for Chromium running directly on the host.
 use super::browser_controller_process::{
     BrowserCancellation, BrowserControllerProcessBackend, BrowserControllerProcessStdioBackend,
-    RetireLane,
+    RetireLane, ShutdownHandle,
 };
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
 use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
@@ -15,8 +15,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Row 1392: strict wall-clock budget for stopping browser hosts during kernel restart / shutdown.
+const KERNEL_BROWSER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
+/// Bounded grace period to drain in-flight App presence gates before forcing browser teardown.
+const KERNEL_BROWSER_GATE_DRAIN_CAP: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct KernelBrowserHost {
@@ -33,6 +38,7 @@ pub(crate) struct KernelBrowserHost {
 struct HostState {
     browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
     retire_lanes: BTreeMap<String, RetireLane>,
+    shutdown_handles: BTreeMap<String, ShutdownHandle>,
     stopped: bool,
     /// Row 61: profile purges in progress. No controller is admitted until they finish.
     purges: usize,
@@ -347,6 +353,9 @@ impl KernelBrowserHost {
                 .retire_lanes
                 .insert(user.into(), backend.retire_lane());
             state
+                .shutdown_handles
+                .insert(user.into(), backend.shutdown_handle());
+            state
                 .browsers
                 .insert(user.into(), Arc::new(Mutex::new(backend)));
         }
@@ -359,16 +368,29 @@ impl KernelBrowserHost {
         script: &std::path::Path,
         root: &std::path::Path,
     ) {
+        self.install_fixture_backend_with_timeout(user, script, root, Duration::from_secs(2));
+    }
+    #[cfg(test)]
+    pub(crate) fn install_fixture_backend_with_timeout(
+        &self,
+        user: &str,
+        script: &std::path::Path,
+        root: &std::path::Path,
+        timeout: Duration,
+    ) {
         let backend = BrowserControllerProcessStdioBackend::new(
             "/bin/sh",
             vec![script.display().to_string(), root.display().to_string()],
-            Duration::from_secs(2),
+            timeout,
         )
         .for_host();
         let mut state = self.inner.lock().unwrap();
         state
             .retire_lanes
             .insert(user.into(), backend.retire_lane());
+        state
+            .shutdown_handles
+            .insert(user.into(), backend.shutdown_handle());
         state
             .browsers
             .insert(user.into(), Arc::new(Mutex::new(backend)));
@@ -1403,8 +1425,17 @@ impl KernelBrowserHost {
     }
 
     pub(crate) fn shutdown(&self) -> Result<(), String> {
+        self.shutdown_with_budget(KERNEL_BROWSER_SHUTDOWN_BUDGET)
+    }
+
+    /// Row 1392: strictly bounded browser host shutdown. Drains in-flight presence gates and stops
+    /// each browser controller within `budget`; if a lock or graceful `"shutdown"` hangs (for
+    /// example on a saturated/wedged controller), force-kills the owned controller process group
+    /// out-of-band, logs clearly, and returns `Ok(())` so kernel restart / hot reload continues.
+    pub(crate) fn shutdown_with_budget(&self, budget: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + budget;
         let mut gates = Vec::new();
-        let browsers = {
+        let (browsers, mut shutdown_handles) = {
             let mut state = self
                 .inner
                 .lock()
@@ -1416,22 +1447,114 @@ impl KernelBrowserHost {
             }
             state.loaded.clear();
             state.retire_lanes.clear();
-            std::mem::take(&mut state.browsers)
+            (
+                std::mem::take(&mut state.browsers),
+                std::mem::take(&mut state.shutdown_handles),
+            )
         };
-        // An App call between its last check and its submission finishes before the host goes down.
+        // An App call between its last check and its submission finishes before the host goes down,
+        // bounded so a stuck App call can never deadlock kernel restart.
+        let gate_deadline = Instant::now() + budget.min(KERNEL_BROWSER_GATE_DRAIN_CAP);
         for gate in gates {
-            drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-        let mut first = None;
-        for (_, browser) in browsers {
-            let mut backend = browser
-                .lock()
-                .map_err(|_| "MD-2: browser operation lock poisoned")?;
-            if let Err(error) = backend.stop() {
-                first.get_or_insert(error);
+            loop {
+                match gate.try_lock() {
+                    Ok(guard) => {
+                        drop(guard);
+                        break;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        drop(poisoned.into_inner());
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if Instant::now() >= gate_deadline {
+                            crate::logging::warn_with_fields(
+                                "kernel_browser.shutdown",
+                                "timed out waiting for in-flight browser App presence gate during shutdown; continuing teardown",
+                                serde_json::json!({ "budget_ms": budget.as_millis() as u64 }),
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
             }
         }
-        first.map_or(Ok(()), Err)
+        for (user, browser) in browsers {
+            let handle = shutdown_handles.remove(&user);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                crate::logging::warn_with_fields(
+                    "kernel_browser.shutdown",
+                    "kernel browser host shutdown budget exhausted; force-killing browser controller and continuing restart",
+                    serde_json::json!({ "budget_ms": budget.as_millis() as u64 }),
+                );
+                if let Some(handle) = &handle {
+                    handle.force_kill();
+                }
+                continue;
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let spawn = std::thread::Builder::new()
+                .name("chariox-browser-host-shutdown".into())
+                .spawn(move || {
+                    let result = browser
+                        .lock()
+                        .map_err(|_| "MD-2: browser operation lock poisoned".to_string())
+                        .and_then(|mut backend| {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            backend.stop_within(remaining)
+                        });
+                    let _ = tx.send(result);
+                });
+            if let Err(error) = spawn {
+                crate::logging::warn_with_fields(
+                    "kernel_browser.shutdown",
+                    "failed to spawn bounded browser host shutdown worker; force-killing browser controller",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                if let Some(handle) = &handle {
+                    handle.force_kill();
+                }
+                continue;
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    crate::logging::warn_with_fields(
+                        "kernel_browser.shutdown",
+                        "browser host stop returned an error during shutdown; force-killing any live controller and continuing restart",
+                        serde_json::json!({ "error": error }),
+                    );
+                    if let Some(handle) = &handle {
+                        handle.force_kill();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    crate::logging::warn_with_fields(
+                        "kernel_browser.shutdown",
+                        "kernel browser host shutdown timed out; force-killing browser controller and continuing restart",
+                        serde_json::json!({ "timeout_ms": budget.as_millis() as u64 }),
+                    );
+                    if let Some(handle) = &handle {
+                        handle.force_kill();
+                    }
+                    // Give the worker thread a brief window to notice the broken pipes and unwind cleanly.
+                    let _ = rx.recv_timeout(Duration::from_millis(200));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    crate::logging::warn_with_fields(
+                        "kernel_browser.shutdown",
+                        "browser host shutdown worker exited unexpectedly; force-killing browser controller and continuing restart",
+                        serde_json::json!({}),
+                    );
+                    if let Some(handle) = &handle {
+                        handle.force_kill();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 /// MP-08/MP-10: kernel-only preflight that reads the request's own Tab live (the typed
@@ -1813,6 +1936,8 @@ mod actor_tests;
 mod dialog_tests;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 mod person_input;
 mod presence;
