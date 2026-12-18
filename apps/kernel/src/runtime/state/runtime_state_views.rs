@@ -121,6 +121,7 @@ impl KernelRuntimeState {
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
         let prompt_activity = self.owned.prompt_activity.read();
         let active_turns = self.owned.active_turns.snapshot();
+        let now_ms = crate::session::unix_epoch_ms();
         let mut activity = crate::runtime::projection::agent_activity_for_session_projection(
             session,
             |agent_id| {
@@ -135,11 +136,16 @@ impl KernelRuntimeState {
             },
             &prompt_activity,
             &active_turns,
-            crate::session::unix_epoch_ms(),
+            now_ms,
             None,
             |_| None,
         );
         drop(prompt_activity);
+        crate::runtime::projection::floor_unattached_provider_waits(
+            &mut activity,
+            self.owned.agent_wakes.started_at_ms,
+            now_ms,
+        );
         self.owned
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);

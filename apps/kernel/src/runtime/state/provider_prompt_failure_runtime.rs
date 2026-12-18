@@ -334,11 +334,14 @@ impl KernelRuntimeState {
                     .ok_or_else(|| {
                         crate::durable_state::agent_lifecycle::error("failed turn has no task")
                     })?;
-                // Row 1389: if the turn already had a valid open `chariox.events.yield` accepted
-                // before the provider stalled/failed to close the turn, commit that wait cleanly
-                // into `ExecutionState::Waiting` rather than marking the task `Blocked` and
-                // swallowing pending wakes.
-                if owned.task_has_open_accepted_yield(&task) {
+                // Row 1389: if a non-workflow turn already had a valid open `chariox.events.yield`
+                // accepted before the provider stalled/failed to close the turn, commit that wait
+                // cleanly into `ExecutionState::Waiting` rather than marking the task `Blocked`
+                // and swallowing pending wakes. Workflow turns are excluded because
+                // `fail_turn_of_provider_run` already failed the workflow step/run.
+                if active_prompt.workflow_run_id().is_none()
+                    && owned.task_has_open_accepted_yield(&task)
+                {
                     let crate::durable_state::agent_lifecycle::Outcome::Settled {
                         task: settled,
                         correction,
@@ -405,8 +408,10 @@ impl KernelRuntimeState {
         // The turn's removal carried its workflow step's failure.
         let workflow_failed = active_prompt.workflow_run_id().is_some();
         let completion = expected_completion;
-        self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
-            .await;
+        if !settled_to_waiting {
+            self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
+                .await;
+        }
         Box::pin(self.finish_failed_agent_task_settlement(
             task_settlement,
             &active_prompt,
@@ -1033,8 +1038,10 @@ impl KernelRuntimeOwnedState {
             return false;
         };
         inbox.iter().any(|event| {
-            event.kind != "message"
-                && !matches!(event.state.as_str(), "handled" | "expired" | "failed")
+            matches!(
+                event.kind.as_str(),
+                "source_completed" | "source_lost" | "child_finished" | "peer_event"
+            ) && !matches!(event.state.as_str(), "handled" | "expired" | "failed")
                 && (event.payload["task_id"].as_str() == Some(task.task_id.as_str())
                     || event.payload["task_ids"].as_array().is_some_and(|ids| {
                         ids.iter()

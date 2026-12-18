@@ -37,9 +37,12 @@ impl KernelRuntimeState {
             return Ok(SubstituteRerun::NotApplicable);
         }
         let session_id = failed_run.session_id();
-        if self
-            .owned
-            .turn_has_open_accepted_yield(session_id, attempt.agent_id, active_prompt.id())
+        if active_prompt.workflow_run_id().is_none()
+            && self.owned.turn_has_open_accepted_yield(
+                session_id,
+                attempt.agent_id,
+                active_prompt.id(),
+            )
         {
             return Ok(SubstituteRerun::NotApplicable);
         }

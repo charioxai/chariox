@@ -1460,6 +1460,27 @@ async fn row1389_cold_restarted_running_prompt_without_live_provider_run_does_no
         !activity[&agent_id].liveness.stalled,
         "liveness.stalled must be false while recovering right after cold boot"
     );
+    let status_activity = runtime.agent_activity_status_for_session(&room);
+    assert!(
+        !status_activity[&agent_id].liveness.stalled,
+        "agent_activity_status_for_session must floor pre-boot provider waits when provider_run is None"
+    );
+    let snapshot_projection = {
+        let mut app_guard = app.lock().await;
+        crate::runtime::projection::SessionSnapshotProjection::from_daemon_app_for_user(
+            &mut app_guard,
+            &session_id,
+            0,
+            None,
+        )
+        .expect("session snapshot projection should build")
+    };
+    assert!(
+        !snapshot_projection.agent_activity[&agent_id]
+            .liveness
+            .stalled,
+        "SessionSnapshotProjection::from_daemon_app_for_user must floor pre-boot provider waits when provider_run is None"
+    );
 
     // Starting durable prompt recovery must also refresh updated_at_ms so recovery gets a fresh
     // STALLED_AFTER_MS window even if Vault unlock delays recovery past boot + 10 min.
@@ -1488,9 +1509,8 @@ async fn row1389_cold_restarted_running_prompt_without_live_provider_run_does_no
     );
 }
 
-/// Row 1389: an Antigravity turn that runs past STALLED_AFTER_MS from turn start while continuing
-/// to emit real progress (after a reconciled backgrounded `run_command`) must NOT false-fire
-/// "Agent stalled".
+/// Row 1389: an Antigravity turn that emits real model progress after a reconciled backgrounded
+/// `run_command` must NOT false-fire "Agent stalled" when swept 30 s after fresh progress.
 #[tokio::test]
 async fn row1389_active_antigravity_progress_after_reconciled_background_command_does_not_false_stall(
 ) {

@@ -754,3 +754,297 @@ async fn row1389_stalled_turn_after_accepted_yield_delivers_already_pending_wake
     assert_ne!(relaunched.id(), f.run);
     let _ = f.app.lock().await.end_agent_provider_run(&f.room, &f.agent);
 }
+
+/// Row 1389 r4 regression (P2 #1): a workflow turn whose provider stalls/fails after
+/// `chariox.events.yield` already fails the workflow run in `fail_turn_of_provider_run`;
+/// it must NOT commit the failed workflow node's task into `ExecutionState::Waiting` or
+/// wake a continuation into the already-failed workflow run.
+#[tokio::test]
+async fn row1389_stalled_workflow_turn_with_open_yield_does_not_settle_to_waiting() {
+    let worktree = crate::test_support::TestWorktree::new("row1389-workflow-yield-stall");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(session.id(), Some("wf-r1389".to_string()))
+        .unwrap();
+    let node = app
+        .sessions_mut()
+        .add_workflow_node(session.id(), workflow.id(), agent.id())
+        .unwrap();
+    app.sessions_mut()
+        .set_workflow_node_can_complete_run(session.id(), workflow.id(), node.id(), true)
+        .unwrap();
+    let endpoint = app
+        .sessions_mut()
+        .create_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            node.id(),
+            Some("entry".to_string()),
+        )
+        .unwrap();
+    let workflow_run = app
+        .sessions_mut()
+        .invoke_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            endpoint.id(),
+            Some("go".into()),
+        )
+        .unwrap();
+    let node_run_id = workflow_run.node_runs()[0].id().to_string();
+    app.sessions_mut()
+        .prepare_workflow_turn(
+            session.id(),
+            workflow_run.id(),
+            &node_run_id,
+            format!("wf-ack:{node_run_id}"),
+            "workflow prompt".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+    app.sessions_mut()
+        .start_workflow_node_run(session.id(), workflow_run.id(), &node_run_id)
+        .unwrap();
+    let prompt_item = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run.id()),
+        agent.id(),
+        "workflow prompt",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_workflow_context(workflow_run.id(), &node_run_id);
+    let prompt_id = prompt_item.id().to_string();
+    app.prompt_owner_submit_prepared_prompt(session.id(), prompt_item, false)
+        .unwrap();
+    spawn_inert_pty_for_run(&mut app, run.id());
+    let room_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let run_id = run.id().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let driver = Arc::new(TestDriver {
+        sink: runtime.wake_sink(KIND),
+        armed: Default::default(),
+        fail_arm: AtomicBool::new(false),
+        cancel_pending: AtomicBool::new(false),
+        lost: AtomicBool::new(false),
+        lost_ids: Default::default(),
+        stall: Default::default(),
+    });
+    runtime.register_wake_driver(Arc::downgrade(&driver) as std::sync::Weak<dyn WakeDriver>);
+    let f = Fixture {
+        runtime,
+        driver,
+        room: room_id,
+        agent: agent_id,
+        parent: None,
+        run: run_id,
+        prompt_id: prompt_id.clone(),
+        _pty: InertPtyCleanup {
+            app: app.clone(),
+            provider_run_id: run.id().into(),
+        },
+        app,
+        _worktree: worktree,
+    };
+    let task = f.begin(&f.prompt_id);
+    let wake = f.arm(&task, "wake-wf-yield").unwrap();
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![wake.registration_id.clone()],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "waiting on workflow child".into(),
+            now,
+        })
+        .unwrap();
+
+    f.runtime
+        .fail_owned_provider_prompt(
+            &f.room,
+            &f.run,
+            "Antigravity stopped emitting runtime events for 120 s without completing the active turn.",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let settled = f.task(&task.task_id);
+    assert_eq!(
+        settled.state,
+        ExecutionState::Blocked,
+        "a failed workflow turn must settle Blocked, never Waiting into a failed workflow run: {settled:?}"
+    );
+    let agent_after = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+    assert_eq!(agent_after.state(), crate::agent::AgentState::Error);
+    let wf_run_after = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .workflow_run(workflow_run.id())
+        .cloned()
+        .expect("workflow run should remain inspectable");
+    assert!(
+        wf_run_after.status().is_terminal(),
+        "workflow run must already be failed/terminal: {:?}",
+        wf_run_after.status()
+    );
+
+    // Even after the yielded source finishes later, no continuation wakes into the dead workflow run.
+    f.runtime
+        .wake_sink(KIND)
+        .occurred(f.occurrence(&wake.id, "late-exit", Some(WakeEnd::Succeeded)))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let session_after = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    assert!(
+        f.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session_after, &f.agent)
+            .is_none(),
+        "late wake must not launch a turn for a failed workflow run"
+    );
+    let _ = f.app.lock().await.end_agent_provider_run(&f.room, &f.agent);
+}
+
+/// Row 1389 r4 regression (P2 #2): when all waited registrations have ended and their completion
+/// outcomes were already handled in-turn, a leftover non-outcome inbox row (such as `timer_fired`)
+/// referencing the same task must NOT make `task_has_open_accepted_yield` return true and allow
+/// `Operation::Settle` to close the stalled/failed turn as `ExecutionState::Done`.
+#[tokio::test]
+async fn row1389_stalled_turn_with_only_non_outcome_inbox_event_does_not_close_as_done() {
+    let f = dev_stub_child_fixture("row1389-non-outcome-inbox").await;
+    let task = f.begin(&f.prompt_id);
+    let wake = f.arm(&task, "wake-handled-before-stall").unwrap();
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![wake.registration_id.clone()],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "waiting on build".into(),
+            now,
+        })
+        .unwrap();
+
+    // The waited wake finishes and is fully handled in the same turn.
+    f.runtime
+        .wake_sink(KIND)
+        .occurred(f.occurrence(&wake.id, "handled-exit", Some(WakeEnd::Succeeded)))
+        .unwrap();
+    let completion_seq = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == wake.id)
+        .expect("completion inbox event")
+        .sequence;
+    f.store()
+        .agent_lifecycle(Operation::MarkShown {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequences: vec![completion_seq],
+            reader: None,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Ack {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: completion_seq,
+            handled: true,
+            now: crate::session::unix_epoch_ms(),
+            reader: None,
+        })
+        .unwrap();
+
+    // Insert an accepted non-outcome inbox row (`timer_fired`) referencing the same task.
+    let Outcome::Event(timer_event) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(
+            crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                "timer-non-outcome",
+                "timer-occ-1",
+                "timer_fired",
+                serde_json::json!({"task_id": task.task_id}),
+            ),
+        ))
+        .unwrap()
+    else {
+        panic!("expected inbox event");
+    };
+    f.store()
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: timer_event.sequence,
+            prompt: f.prompt_id.clone(),
+            target: Some(f.prompt_id.clone()),
+            run: Some(f.run.clone()),
+            now: crate::session::unix_epoch_ms(),
+            work: None,
+            through: timer_event.sequence,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Receipt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: timer_event.sequence,
+            state: "accepted".into(),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    // Now the provider stalls before closing the turn. Because all waited outcomes are already
+    // handled and only a non-outcome `timer_fired` row remains, the task must settle `Blocked`
+    // (via `end_failed_turn`), NOT `ExecutionState::Done`.
+    f.runtime
+        .fail_owned_provider_prompt(
+            &f.room,
+            &f.run,
+            "Antigravity stopped emitting runtime events for 120 s without completing the active turn.",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let settled = f.task(&task.task_id);
+    assert_eq!(
+        settled.state,
+        ExecutionState::Blocked,
+        "non-outcome inbox row must not trigger Operation::Settle -> Done on a stalled turn: {settled:?}"
+    );
+    let _ = f.app.lock().await.end_agent_provider_run(&f.room, &f.agent);
+}
