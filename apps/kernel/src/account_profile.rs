@@ -2595,6 +2595,66 @@ impl ProviderAccountProfileRegistry {
         ensure_no_credential_dependents(&document, index, deletes_data)
     }
 
+    pub(crate) fn ensure_managed_profile_deletable(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+        confirmation_profile_id: &str,
+    ) -> Result<(), DaemonError> {
+        let document = self.read_document()?;
+        self.validate_managed_profile_delete(
+            &document,
+            owner_user_id,
+            provider,
+            profile_id,
+            confirmation_profile_id,
+        )?;
+        Ok(())
+    }
+
+    fn validate_managed_profile_delete(
+        &self,
+        document: &RegistryDocument,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+        confirmation_profile_id: &str,
+    ) -> Result<(&'static str, usize, PathBuf), DaemonError> {
+        if profile_id != confirmation_profile_id {
+            return Err(registry_error(
+                "delete account profile",
+                "destructive confirmation does not match profile id",
+            ));
+        }
+        let provider = normalize_provider(provider)?;
+        let index = resolved_profile_index(document, owner_user_id, provider, profile_id)?;
+        let stored = &document.profiles[index];
+        if stored.public.origin != ProviderAccountProfileOrigin::CharioxCreated {
+            return Err(registry_error(
+                "delete account profile",
+                "only Chariox-created profile data can be deleted",
+            ));
+        }
+        ensure_no_credential_dependents(document, index, true)?;
+        let managed_root = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("provider-accounts")
+            .join(safe_path_component(owner_user_id))
+            .join(provider)
+            .join(&stored.public.profile_id);
+        let expected_locator = ProviderAccountLocator::managed(provider, &managed_root)?;
+        if stored.locator != expected_locator {
+            return Err(registry_error(
+                "delete account profile",
+                "managed profile root does not match its registration",
+            ));
+        }
+        Ok((provider, index, managed_root))
+    }
+
     pub fn remove_registration(
         &self,
         owner_user_id: &str,
@@ -2617,38 +2677,14 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
         confirmation_profile_id: &str,
     ) -> Result<ProviderAccountProfile, DaemonError> {
-        if profile_id != confirmation_profile_id {
-            return Err(registry_error(
-                "delete account profile",
-                "destructive confirmation does not match profile id",
-            ));
-        }
-        let provider = normalize_provider(provider)?;
         let mut document = self.write_document()?;
-        let index = resolved_profile_index(&document, owner_user_id, provider, profile_id)?;
-        let stored = &document.profiles[index];
-        if stored.public.origin != ProviderAccountProfileOrigin::CharioxCreated {
-            return Err(registry_error(
-                "delete account profile",
-                "only Chariox-created profile data can be deleted",
-            ));
-        }
-        ensure_no_credential_dependents(&document, index, true)?;
-        let managed_root = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("provider-accounts")
-            .join(safe_path_component(owner_user_id))
-            .join(provider)
-            .join(&stored.public.profile_id);
-        let expected_locator = ProviderAccountLocator::managed(provider, &managed_root)?;
-        if stored.locator != expected_locator {
-            return Err(registry_error(
-                "delete account profile",
-                "managed profile root does not match its registration",
-            ));
-        }
+        let (provider, index, managed_root) = self.validate_managed_profile_delete(
+            &document,
+            owner_user_id,
+            provider,
+            profile_id,
+            confirmation_profile_id,
+        )?;
         if path_entry_exists(&managed_root)? {
             remove_managed_root(&managed_root, &self.path)?;
         }

@@ -701,6 +701,26 @@ impl ProviderLoginProcessStore {
             })
     }
 
+    pub fn running_login_ids_for_profile(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        account_profile: &str,
+    ) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|record| {
+                record.owner_user_id == owner_user_id
+                    && record.provider == provider
+                    && record.account_profile == account_profile
+                    && record.state == ProviderLoginProcessState::Running
+            })
+            .map(|record| record.login_id.clone())
+            .collect()
+    }
+
     pub fn running_start_for_profile(
         &self,
         owner_user_id: &str,
