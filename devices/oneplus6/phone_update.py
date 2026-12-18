@@ -41,6 +41,10 @@ def release_files(user, home, root, *, kiosk, bundle):
     for name in ("chariox-timezone", "chariox-sim-provision"):
         files.append(File("network/" + name, lib / name, name, 0o755))
         files.append(File(f"network/{name}.service", units / f"{name}.service", name))
+    link_watch = "network/chariox-link-watch"
+    if (bundle / link_watch).is_file() or (bundle / (link_watch + ".service")).is_file():
+        files.append(File(link_watch, lib / "chariox-link-watch", "chariox-link-watch", 0o755))
+        files.append(File(link_watch + ".service", units / "chariox-link-watch.service", "chariox-link-watch"))
     stream = "audio/chariox-voice-stream"
     if (bundle / stream).is_file() or (bundle / (stream + ".conf")).is_file():
         files.append(File(stream, lib / "chariox-voice-stream", "q6voiced", 0o755))
@@ -124,7 +128,10 @@ def verify_bundle(bundle, items):
         "lockdown/dconf-keyboard", "lockdown/dconf-keyboard.locks", "lockdown/logind-lockdown.conf",
         "lockdown/phoc.ini", "lockdown/plymouth/chariox.plymouth", "lockdown/plymouth/chariox.script",
         "lockdown/sign-in-hosts", "lockdown/sshd-dev.conf", "network/install-sim-provision.sh",
-        "network/install-timezone.sh", "network/nm-connectivity.conf", "network/nm-connectivity.sh",
+        "network/install-timezone.sh", "network/install-link-watch.sh", "network/install-mobile-data.sh",
+        "network/install-resolver-fallback.sh", "network/chariox-resolver-fallback.conf",
+        "network/nm-connectivity.conf", "network/nm-connectivity.sh",
+        "network/nm-wifi-5ghz.conf", "network/nm-wifi-5ghz.sh",
         "local-linux/install-user.sh", "local-linux/chariox-app-bwrap.apparmor", "app/chariox.desktop",
     }
     image_only.update({
