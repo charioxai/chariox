@@ -1591,13 +1591,13 @@ for line in sys.stdin:
         let failure_text = err_failure.expect("errored turn must report terminal_failure");
         assert!(
             failure_text.contains("provider internal error")
-                && failure_text.contains("1 accepted steering message was not delivered"),
+                && failure_text.contains("1 follow-up message was not delivered"),
             "terminal_failure must surface both error and undelivered steer: {failure_text}"
         );
         assert!(
             err_notices
                 .iter()
-                .any(|notice| notice.contains("1 accepted steering message was not delivered")),
+                .any(|notice| notice.contains("1 follow-up message was not delivered")),
             "notices must surface undelivered steer: {err_notices:?}"
         );
         assert!(
@@ -1895,7 +1895,38 @@ for line in sys.stdin:
         let second = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 2");
         assert!(second.prompt_completed, "second stall must settle the turn");
         assert!(second.terminal_failure.is_some());
-        assert!(second.turn_outcome.is_some());
+        let outcome = second
+            .turn_outcome
+            .as_ref()
+            .expect("second stall must carry TurnOutcome");
+        assert_eq!(
+            (outcome.kind, outcome.retryable),
+            (crate::provider::TurnOutcomeKind::StreamEnded, true),
+            "second stall must be retryable StreamEnded, not Other: {outcome:?}"
+        );
+        let notice = outcome.notice();
+        let lower = notice.to_ascii_lowercase();
+        for forbidden in [
+            "runtime events",
+            "bounded",
+            "settled",
+            "acp",
+            "kernel",
+            "check the provider account",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "antigravity stall notice leaked `{forbidden}`: `{notice}`"
+            );
+        }
+        assert!(
+            first.chunks.iter().all(|chunk| {
+                !String::from_utf8_lossy(&chunk.bytes)
+                    .to_ascii_lowercase()
+                    .contains("runtime unresponsive")
+            }),
+            "retry status must not contain `runtime unresponsive`"
+        );
 
         drop(binding);
         let _ = fs::remove_file(&script);
@@ -2587,7 +2618,7 @@ for line in sys.stdin:
             .as_deref()
             .expect("empty idle turn must report diagnostic terminal_failure");
         assert!(
-            t2_err.contains("without emitting a final assistant message"),
+            t2_err.contains("finished without sending a reply"),
             "unexpected diagnostic: {t2_err}"
         );
         assert!(t2_settled.turn_outcome.is_some());

@@ -2256,7 +2256,7 @@ pub(in crate::runtime::state) mod tests {
         let failure = claude_native_dispatch_terminal_failure(&run)
             .expect("terminal failure should be classified");
 
-        assert_eq!(failure, "Claude refused YOLO because this kernel runs as root. Run the kernel as a normal user, or update Chariox.");
+        assert_eq!(failure, "Claude cannot run in automatic approval mode as the root user. Run Chariox as a normal user, or update Chariox.");
         let _ = std::fs::remove_dir_all(fixture_root);
     }
 

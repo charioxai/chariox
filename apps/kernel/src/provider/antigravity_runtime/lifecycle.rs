@@ -458,12 +458,21 @@ pub(crate) fn drain_antigravity_events(
                     preserve_antigravity_resume_state(state, &mut batch);
                     batch.prompt_completed = true;
                     if !was_cancelling {
-                        let reason = format!(
-                            "Antigravity ACP exited before completing the active turn: {status}"
+                        crate::logging::warn_with_fields(
+                            "daemon.provider.antigravity",
+                            "Antigravity ACP process exited before completing the active turn",
+                            serde_json::json!({
+                                "provider_run_id": run.id(),
+                                "exit_status": status.to_string(),
+                            }),
                         );
-                        batch.terminal_failure = Some(reason.clone());
-                        batch.turn_outcome =
-                            Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
+                        let reason = "Antigravity stopped unexpectedly before finishing the reply.";
+                        batch.terminal_failure = Some(reason.to_string());
+                        batch.turn_outcome = Some(TurnOutcome::new(
+                            TurnOutcomeKind::ProviderCrashed,
+                            true,
+                            reason,
+                        ));
                         let unclaimed = state
                             .steer_channel
                             .as_ref()
@@ -476,8 +485,15 @@ pub(crate) fn drain_antigravity_events(
                         channel.clear_pending();
                     }
                 } else if !status.success() && !was_cancelling {
-                    batch.terminal_failure =
-                        Some(format!("Antigravity ACP exited unexpectedly: {status}"));
+                    crate::logging::warn_with_fields(
+                        "daemon.provider.antigravity",
+                        "Antigravity ACP process exited unexpectedly while idle",
+                        serde_json::json!({
+                            "provider_run_id": run.id(),
+                            "exit_status": status.to_string(),
+                        }),
+                    );
+                    batch.terminal_failure = Some("Antigravity stopped unexpectedly.".to_string());
                 }
             }
             Ok(None) => {}
@@ -486,13 +502,24 @@ pub(crate) fn drain_antigravity_events(
                 state.stdout_closed = true;
                 let had_active = state.active_prompt_request_id.is_some();
                 clear_active_antigravity_turn(state);
-                let reason = format!("failed to poll Antigravity ACP process: {error}");
-                batch.terminal_failure = Some(reason.clone());
+                crate::logging::warn_with_fields(
+                    "daemon.provider.antigravity",
+                    "failed to poll Antigravity ACP process",
+                    serde_json::json!({
+                        "provider_run_id": run.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                let reason = "Antigravity stopped unexpectedly.";
+                batch.terminal_failure = Some(reason.to_string());
                 if had_active {
                     state.result_number = state.result_number.saturating_add(1);
                     preserve_antigravity_resume_state(state, &mut batch);
-                    batch.turn_outcome =
-                        Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
+                    batch.turn_outcome = Some(TurnOutcome::new(
+                        TurnOutcomeKind::ProviderCrashed,
+                        true,
+                        reason,
+                    ));
                     batch.prompt_completed = true;
                 }
             }
@@ -507,8 +534,13 @@ pub(crate) fn drain_antigravity_events(
                 .as_ref()
                 .map(AntigravitySteerChannel::take_unclaimed_steers)
                 .unwrap_or_default();
+            crate::logging::warn_with_fields(
+                "daemon.provider.antigravity",
+                "Antigravity ACP closed its output stream before completing the active turn",
+                serde_json::json!({ "provider_run_id": run.id() }),
+            );
             let reason =
-                "Antigravity ACP closed its output stream before completing the active turn"
+                "Antigravity stopped responding before finishing the reply, so this request was stopped."
                     .to_string();
             settle_stalled_antigravity_turn(run, state, &mut batch, reason, unclaimed.len());
         } else {
@@ -1091,9 +1123,17 @@ pub(super) fn apply_antigravity_turn_stall_policy(
                     .as_ref()
                     .map(AntigravitySteerChannel::take_unclaimed_steers)
                     .unwrap_or_default();
-                let reason = format!(
-                    "Antigravity stopped responding before acknowledging the turn and its bounded restart failed: {error}"
+                crate::logging::warn_with_fields(
+                    "daemon.provider.antigravity",
+                    "Antigravity stopped responding before acknowledging the turn and its bounded restart failed",
+                    serde_json::json!({
+                        "provider_run_id": run.id(),
+                        "error": error.to_string(),
+                    }),
                 );
+                let reason =
+                    "Antigravity stopped responding and could not be restarted, so this request was stopped."
+                        .to_string();
                 settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
             }
         }
@@ -1103,10 +1143,15 @@ pub(super) fn apply_antigravity_turn_stall_policy(
                 .as_ref()
                 .map(AntigravitySteerChannel::take_unclaimed_steers)
                 .unwrap_or_default();
-            let reason = format!(
-                "Antigravity stopped emitting runtime events for {} s without completing the active turn; the turn was settled so queued messages can continue",
-                stall_timeout.as_secs().max(1)
+            crate::logging::warn_with_fields(
+                "daemon.provider.antigravity",
+                "Antigravity stopped emitting runtime events without completing the active turn",
+                serde_json::json!({
+                    "provider_run_id": run.id(),
+                    "stall_timeout_secs": stall_timeout.as_secs().max(1),
+                }),
             );
+            let reason = "Antigravity stopped responding, so this request was stopped.".to_string();
             settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
         }
     }
@@ -1161,7 +1206,7 @@ fn retry_stalled_antigravity_turn(
     batch.chunks.push(ProviderPromptChunk {
         kind: TerminalOutputKind::ProviderStatus,
         merge_key: Some(crate::provider::PROVIDER_CONNECTION_RETRY_MERGE_KEY.to_string()),
-        bytes: crate::provider::provider_retry_status("Antigravity", Some("runtime unresponsive"))
+        bytes: crate::provider::provider_retry_status("Antigravity", Some("not responding"))
             .into_bytes(),
     });
     Ok(())
@@ -1194,16 +1239,20 @@ fn settle_idle_stopped_antigravity_turn(
         batch.prompt_completed = true;
         return;
     }
+    crate::logging::warn_with_fields(
+        "daemon.provider.antigravity",
+        "Antigravity finished its turn idle after final Stop without completing the active turn",
+        serde_json::json!({
+            "provider_run_id": run.id(),
+            "idle_age_secs": idle_age.as_secs_f64(),
+            "emitted_assistant_output": state.turn_emitted_assistant_output,
+            "unclaimed_steers": unclaimed.len(),
+        }),
+    );
     let reason = if state.turn_emitted_assistant_output {
-        format!(
-            "Antigravity finished its turn idle ({:.1} s after final Stop) without completing the active turn; the turn was settled so queued messages can continue",
-            idle_age.as_secs_f64()
-        )
+        "Antigravity stopped before finishing the reply, so this request was stopped.".to_string()
     } else {
-        format!(
-            "Antigravity finished its turn idle ({:.1} s after final Stop) without emitting a final assistant message; the turn was settled so queued messages can continue",
-            idle_age.as_secs_f64()
-        )
+        "Antigravity finished without sending a reply, so this request was stopped.".to_string()
     };
     settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
 }
@@ -1219,7 +1268,11 @@ fn settle_stalled_antigravity_turn(
     retire_antigravity_child(run, state);
     state.result_number = state.result_number.saturating_add(1);
     batch.terminal_failure = Some(reason.clone());
-    batch.turn_outcome = Some(TurnOutcome::new(TurnOutcomeKind::Other, true, &reason));
+    batch.turn_outcome = Some(TurnOutcome::new(
+        TurnOutcomeKind::StreamEnded,
+        true,
+        &reason,
+    ));
     if unclaimed_steers > 0 {
         report_undelivered_steers(batch, unclaimed_steers, None);
     }
