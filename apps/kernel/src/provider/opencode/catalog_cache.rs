@@ -63,7 +63,7 @@ struct DiskCatalogEntry {
 
 #[derive(Clone)]
 struct MemoryCatalogEntry {
-    observed_at: Instant,
+    expires_at: Instant,
     fingerprint: OpenCodeAccountFingerprint,
     catalog: OpenCodeProviderCatalog,
     disk_path: PathBuf,
@@ -87,7 +87,7 @@ struct DiskSkillsEntry {
 
 #[derive(Clone)]
 struct MemorySkillsEntry {
-    observed_at: Instant,
+    expires_at: Instant,
     fingerprint: OpenCodeAccountFingerprint,
     skills: CachedOpenCodeSkills,
     disk_path: PathBuf,
@@ -97,6 +97,10 @@ struct MemorySkillsEntry {
 struct OpenCodeCacheState {
     catalog: BTreeMap<(PathBuf, String, String), MemoryCatalogEntry>,
     skills: BTreeMap<(PathBuf, String, String, String), MemorySkillsEntry>,
+    /// Monotonic generation counter per `(owner_user_id, account_profile)` incremented on
+    /// invalidation so an in-flight fetch started before invalidation cannot write stale
+    /// data back into memory or disk.
+    profile_generation: BTreeMap<(String, String), u64>,
     /// Floor timestamp per `(owner_user_id, account_profile)` set on explicit
     /// invalidation so a disk entry written at or before invalidation is never
     /// served even if another cache root was not yet loaded into memory.
@@ -191,10 +195,18 @@ fn build_fingerprint(
             "xdg_config_jsonc".into(),
             config_home.join("opencode/opencode.jsonc"),
         );
+        watched_files.insert(
+            "xdg_config_legacy_json".into(),
+            config_home.join("opencode/config.json"),
+        );
     }
     if let Some(config_dir) = env_paths.get("OPENCODE_CONFIG_DIR").map(PathBuf::from) {
         watched_files.insert("dir_config_json".into(), config_dir.join("opencode.json"));
         watched_files.insert("dir_config_jsonc".into(), config_dir.join("opencode.jsonc"));
+        watched_files.insert(
+            "dir_config_legacy_json".into(),
+            config_dir.join("config.json"),
+        );
     }
     if let Some(config_file) = env_paths.get("OPENCODE_CONFIG").map(PathBuf::from) {
         watched_files.insert("explicit_config".into(), config_file);
@@ -208,6 +220,14 @@ fn build_fingerprint(
     if let Some(cwd) = project_cwd {
         watched_files.insert("cwd_config_json".into(), cwd.join("opencode.json"));
         watched_files.insert("cwd_config_jsonc".into(), cwd.join("opencode.jsonc"));
+        watched_files.insert(
+            "cwd_dot_config_json".into(),
+            cwd.join(".opencode/opencode.json"),
+        );
+        watched_files.insert(
+            "cwd_dot_config_jsonc".into(),
+            cwd.join(".opencode/opencode.jsonc"),
+        );
     }
 
     let file_stamps = watched_files
@@ -253,18 +273,30 @@ fn skills_disk_path(
     ]))
 }
 
-fn is_fresh_disk_timestamp(
+fn remaining_disk_ttl(
     cached_at_unix_ms: u64,
     now_unix_ms: u64,
     invalidated_floor_ms: Option<u64>,
-) -> bool {
+) -> Option<Duration> {
     if invalidated_floor_ms.is_some_and(|floor| cached_at_unix_ms <= floor) {
-        return false;
+        return None;
     }
     if cached_at_unix_ms > now_unix_ms {
-        return false;
+        return None;
     }
-    now_unix_ms - cached_at_unix_ms < OPENCODE_CATALOG_CACHE_TTL.as_millis() as u64
+    let elapsed_ms = now_unix_ms - cached_at_unix_ms;
+    let ttl_ms = OPENCODE_CATALOG_CACHE_TTL.as_millis() as u64;
+    (elapsed_ms < ttl_ms).then(|| Duration::from_millis(ttl_ms - elapsed_ms))
+}
+
+pub(crate) fn opencode_cache_profile_generation(owner_user_id: &str, account_profile: &str) -> u64 {
+    let profile_key = (owner_user_id.to_string(), account_profile.to_string());
+    let state = lock_cache();
+    state
+        .profile_generation
+        .get(&profile_key)
+        .copied()
+        .unwrap_or(0)
 }
 
 fn persist_json(path: &Path, payload: &[u8]) {
@@ -305,16 +337,19 @@ where
     let profile_key = (owner_user_id.to_string(), account_profile.to_string());
     let disk_path = catalog_disk_path(state_root, owner_user_id, account_profile);
 
-    {
+    let start_generation = {
         let state = lock_cache();
         if let Some(entry) = state.catalog.get(&mem_key) {
-            if entry.fingerprint == fingerprint
-                && entry.observed_at.elapsed() < OPENCODE_CATALOG_CACHE_TTL
-            {
+            if entry.fingerprint == fingerprint && Instant::now() < entry.expires_at {
                 return Ok(entry.catalog.clone());
             }
         }
-    }
+        state
+            .profile_generation
+            .get(&profile_key)
+            .copied()
+            .unwrap_or(0)
+    };
 
     if let Ok(bytes) = std::fs::read(&disk_path) {
         if let Ok(disk_entry) = serde_json::from_slice::<DiskCatalogEntry>(&bytes) {
@@ -324,54 +359,64 @@ where
             if disk_entry.schema_version == CACHE_SCHEMA_VERSION
                 && disk_entry.fingerprint == fingerprint
                 && !disk_entry.catalog.all.is_empty()
-                && is_fresh_disk_timestamp(disk_entry.cached_at_unix_ms, now_ms, floor)
             {
-                state
-                    .known_disk_paths
-                    .entry(profile_key)
-                    .or_default()
-                    .insert(disk_path.clone());
-                state.catalog.insert(
-                    mem_key,
-                    MemoryCatalogEntry {
-                        observed_at: Instant::now(),
-                        fingerprint,
-                        catalog: disk_entry.catalog.clone(),
-                        disk_path,
-                    },
-                );
-                return Ok(disk_entry.catalog);
+                if let Some(remaining) =
+                    remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor)
+                {
+                    state
+                        .known_disk_paths
+                        .entry(profile_key)
+                        .or_default()
+                        .insert(disk_path.clone());
+                    state.catalog.insert(
+                        mem_key,
+                        MemoryCatalogEntry {
+                            expires_at: Instant::now() + remaining,
+                            fingerprint,
+                            catalog: disk_entry.catalog.clone(),
+                            disk_path,
+                        },
+                    );
+                    return Ok(disk_entry.catalog);
+                }
             }
         }
     }
 
     let catalog = fetch()?;
     if !catalog.all.is_empty() {
-        let now_ms = crate::session::unix_epoch_ms();
-        let disk_entry = DiskCatalogEntry {
-            schema_version: CACHE_SCHEMA_VERSION,
-            cached_at_unix_ms: now_ms,
-            fingerprint: fingerprint.clone(),
-            catalog: catalog.clone(),
-        };
-        if let Ok(payload) = serde_json::to_vec(&disk_entry) {
-            persist_json(&disk_path, &payload);
-        }
         let mut state = lock_cache();
-        state
-            .known_disk_paths
-            .entry(profile_key)
-            .or_default()
-            .insert(disk_path.clone());
-        state.catalog.insert(
-            mem_key,
-            MemoryCatalogEntry {
-                observed_at: Instant::now(),
-                fingerprint,
+        let current_generation = state
+            .profile_generation
+            .get(&profile_key)
+            .copied()
+            .unwrap_or(0);
+        if current_generation == start_generation {
+            let now_ms = crate::session::unix_epoch_ms();
+            let disk_entry = DiskCatalogEntry {
+                schema_version: CACHE_SCHEMA_VERSION,
+                cached_at_unix_ms: now_ms,
+                fingerprint: fingerprint.clone(),
                 catalog: catalog.clone(),
-                disk_path,
-            },
-        );
+            };
+            if let Ok(payload) = serde_json::to_vec(&disk_entry) {
+                persist_json(&disk_path, &payload);
+            }
+            state
+                .known_disk_paths
+                .entry(profile_key)
+                .or_default()
+                .insert(disk_path.clone());
+            state.catalog.insert(
+                mem_key,
+                MemoryCatalogEntry {
+                    expires_at: Instant::now() + OPENCODE_CATALOG_CACHE_TTL,
+                    fingerprint,
+                    catalog: catalog.clone(),
+                    disk_path,
+                },
+            );
+        }
     }
     Ok(catalog)
 }
@@ -400,9 +445,7 @@ pub(crate) fn get_cached_opencode_skills(
     {
         let state = lock_cache();
         if let Some(entry) = state.skills.get(&mem_key) {
-            if entry.fingerprint == fingerprint
-                && entry.observed_at.elapsed() < OPENCODE_CATALOG_CACHE_TTL
-            {
+            if entry.fingerprint == fingerprint && Instant::now() < entry.expires_at {
                 return Some(entry.skills.clone());
             }
         }
@@ -413,29 +456,29 @@ pub(crate) fn get_cached_opencode_skills(
     let now_ms = crate::session::unix_epoch_ms();
     let mut state = lock_cache();
     let floor = state.invalidated_at_unix_ms.get(&profile_key).copied();
-    if disk_entry.schema_version == CACHE_SCHEMA_VERSION
-        && disk_entry.fingerprint == fingerprint
-        && is_fresh_disk_timestamp(disk_entry.cached_at_unix_ms, now_ms, floor)
-    {
-        state
-            .known_disk_paths
-            .entry(profile_key)
-            .or_default()
-            .insert(disk_path.clone());
-        state.skills.insert(
-            mem_key,
-            MemorySkillsEntry {
-                observed_at: Instant::now(),
-                fingerprint,
-                skills: disk_entry.skills.clone(),
-                disk_path,
-            },
-        );
-        return Some(disk_entry.skills);
+    if disk_entry.schema_version == CACHE_SCHEMA_VERSION && disk_entry.fingerprint == fingerprint {
+        if let Some(remaining) = remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor) {
+            state
+                .known_disk_paths
+                .entry(profile_key)
+                .or_default()
+                .insert(disk_path.clone());
+            state.skills.insert(
+                mem_key,
+                MemorySkillsEntry {
+                    expires_at: Instant::now() + remaining,
+                    fingerprint,
+                    skills: disk_entry.skills.clone(),
+                    disk_path,
+                },
+            );
+            return Some(disk_entry.skills);
+        }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_cached_opencode_skills(
     state_root: &Path,
     owner_user_id: &str,
@@ -443,6 +486,7 @@ pub(crate) fn store_cached_opencode_skills(
     execution_id: &str,
     cwd: &Path,
     environment: &BTreeMap<String, String>,
+    expected_generation: u64,
     skills: CachedOpenCodeSkills,
 ) {
     let Some(fingerprint) =
@@ -458,6 +502,15 @@ pub(crate) fn store_cached_opencode_skills(
     );
     let profile_key = (owner_user_id.to_string(), account_profile.to_string());
     let disk_path = skills_disk_path(state_root, owner_user_id, account_profile, execution_id);
+    let mut state = lock_cache();
+    let current_generation = state
+        .profile_generation
+        .get(&profile_key)
+        .copied()
+        .unwrap_or(0);
+    if current_generation != expected_generation {
+        return;
+    }
     let now_ms = crate::session::unix_epoch_ms();
     let disk_entry = DiskSkillsEntry {
         schema_version: CACHE_SCHEMA_VERSION,
@@ -468,7 +521,6 @@ pub(crate) fn store_cached_opencode_skills(
     if let Ok(payload) = serde_json::to_vec(&disk_entry) {
         persist_json(&disk_path, &payload);
     }
-    let mut state = lock_cache();
     state
         .known_disk_paths
         .entry(profile_key)
@@ -477,7 +529,7 @@ pub(crate) fn store_cached_opencode_skills(
     state.skills.insert(
         mem_key,
         MemorySkillsEntry {
-            observed_at: Instant::now(),
+            expires_at: Instant::now() + OPENCODE_CATALOG_CACHE_TTL,
             fingerprint,
             skills,
             disk_path,
@@ -493,6 +545,15 @@ pub(crate) fn invalidate_opencode_catalog_and_skills_cache(
     let now_ms = crate::session::unix_epoch_ms();
     let paths_to_remove: Vec<PathBuf> = {
         let mut state = lock_cache();
+        let next_generation = state
+            .profile_generation
+            .get(&profile_key)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        state
+            .profile_generation
+            .insert(profile_key.clone(), next_generation);
         state
             .invalidated_at_unix_ms
             .insert(profile_key.clone(), now_ms);
@@ -684,6 +745,7 @@ mod tests {
             physical_digests: BTreeMap::new(),
             on_disk_entries: Vec::new(),
         };
+        let generation = opencode_cache_profile_generation("owner-2", "default");
         store_cached_opencode_skills(
             &state_root,
             "owner-2",
@@ -691,6 +753,7 @@ mod tests {
             "installed:opencode:d1:p1",
             &project_dir,
             &env,
+            generation,
             snapshot.clone(),
         );
         // Hit after memory clear (simulating kernel restart).
@@ -703,11 +766,16 @@ mod tests {
             &project_dir,
             &env,
         );
-        assert_eq!(hit, Some(snapshot));
+        assert_eq!(hit, Some(snapshot.clone()));
 
-        // Editing project opencode.json invalidates the skills cache.
-        std::fs::write(project_dir.join("opencode.json"), r#"{"skills":{}}"#).unwrap();
-        let after_config = get_cached_opencode_skills(
+        // Editing project .opencode/opencode.json invalidates the skills cache.
+        std::fs::create_dir_all(project_dir.join(".opencode")).unwrap();
+        std::fs::write(
+            project_dir.join(".opencode/opencode.json"),
+            r#"{"skills":{}}"#,
+        )
+        .unwrap();
+        let after_dot_config = get_cached_opencode_skills(
             &state_root,
             "owner-2",
             "default",
@@ -715,7 +783,98 @@ mod tests {
             &project_dir,
             &env,
         );
-        assert!(after_config.is_none());
+        assert!(after_dot_config.is_none());
+
+        // Re-store and verify editing XDG config.json invalidates too.
+        let generation2 = opencode_cache_profile_generation("owner-2", "default");
+        store_cached_opencode_skills(
+            &state_root,
+            "owner-2",
+            "default",
+            "installed:opencode:d1:p1",
+            &project_dir,
+            &env,
+            generation2,
+            snapshot.clone(),
+        );
+        std::fs::write(config_home.join("opencode/config.json"), r#"{"a":1}"#).unwrap();
+        assert!(get_cached_opencode_skills(
+            &state_root,
+            "owner-2",
+            "default",
+            "installed:opencode:d1:p1",
+            &project_dir,
+            &env,
+        )
+        .is_none());
+
+        // Invalidating while a fetch is in flight prevents stale writes to memory or disk.
+        let gen_before_invalidation = opencode_cache_profile_generation("owner-2", "default");
+        invalidate_opencode_catalog_and_skills_cache("owner-2", "default");
+        store_cached_opencode_skills(
+            &state_root,
+            "owner-2",
+            "default",
+            "installed:opencode:d1:p1",
+            &project_dir,
+            &env,
+            gen_before_invalidation,
+            snapshot,
+        );
+        assert!(get_cached_opencode_skills(
+            &state_root,
+            "owner-2",
+            "default",
+            "installed:opencode:d1:p1",
+            &project_dir,
+            &env,
+        )
+        .is_none());
+
+        match prev_bin {
+            Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),
+            None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
+        }
+    }
+
+    #[test]
+    fn in_flight_invalidation_skips_stale_catalog_write_and_disk_hydration_preserves_ttl() {
+        let _env = crate::env_lock::lock();
+        let prev_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
+        let temp = crate::test_support::TestTempDir::new("opencode-catalog-race-ttl");
+        let state_root = temp.path().join("state");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
+
+        let config_home = temp.path().join("xdg-config");
+        std::fs::create_dir_all(config_home.join("opencode")).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), config_home.display().to_string());
+
+        // In-flight invalidation during fetch() must prevent caching the stale result.
+        let stale = load_or_fetch_opencode_catalog(&state_root, "owner-3", "default", &env, || {
+            invalidate_opencode_catalog_and_skills_cache("owner-3", "default");
+            Ok(sample_catalog("stale-model"))
+        })
+        .unwrap();
+        assert!(stale.all[0].models.contains_key("stale-model"));
+
+        let fetches = AtomicUsize::new(0);
+        let fresh = load_or_fetch_opencode_catalog(&state_root, "owner-3", "default", &env, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(sample_catalog("fresh-model"))
+        })
+        .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert!(fresh.all[0].models.contains_key("fresh-model"));
+
+        // Hydrating a near-expiry disk entry preserves only remaining TTL (not a fresh 6h).
+        let ttl_ms = OPENCODE_CATALOG_CACHE_TTL.as_millis() as u64;
+        let now_ms = crate::session::unix_epoch_ms();
+        let remaining = remaining_disk_ttl(now_ms.saturating_sub(ttl_ms - 1_500), now_ms, None)
+            .expect("entry with 1.5s left should still be fresh");
+        assert!(remaining <= Duration::from_millis(1_500));
+        assert!(remaining_disk_ttl(now_ms.saturating_sub(ttl_ms), now_ms, None).is_none());
 
         match prev_bin {
             Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),

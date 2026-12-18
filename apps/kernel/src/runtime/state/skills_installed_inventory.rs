@@ -248,6 +248,8 @@ impl KernelRuntimeState {
             }
         }
 
+        let opencode_cache_generation = (provider == "opencode")
+            .then(|| crate::provider::opencode_cache_profile_generation(&owner, &account_profile));
         let endpoint = match provider {
             "codex" => Some(crate::provider::ensure_codex_account_endpoint(
                 &owner,
@@ -317,6 +319,7 @@ impl KernelRuntimeState {
                         &execution_id,
                         &root,
                         &account_environment,
+                        opencode_cache_generation.unwrap_or(0),
                         crate::provider::CachedOpenCodeSkills {
                             provider_version,
                             candidates: candidates.to_vec(),

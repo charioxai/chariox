@@ -221,8 +221,8 @@ pub(crate) use opencode::{
     apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
     get_cached_opencode_skills, invalidate_opencode_account_endpoint,
     isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
-    shutdown_opencode_account_endpoints, store_cached_opencode_skills, CachedOpenCodeSkills,
-    OpenCodeDiscoveryConfigDirectory,
+    opencode_cache_profile_generation, shutdown_opencode_account_endpoints,
+    store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
 };
 pub use opencode::{opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable};
 #[cfg(test)]

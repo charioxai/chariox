@@ -11,10 +11,11 @@ use crate::provider::startup_diagnostic::ProviderStartupDiagnostic;
 use crate::provider::OpenCodeClient;
 
 pub(crate) const OPENCODE_CATALOG_START: &str = "start OpenCode catalog";
-// Row 1362: OpenCode's catalog and installed-skills results are cached in memory and on disk,
-// so keep the helper daemon warm only briefly for back-to-back startup reads instead of burning
-// idle Bun CPU for a full minute when no OpenCode agent is running.
-const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+// Row 1362: OpenCode's catalog and installed-skills results are cached in memory and on disk
+// (6 h TTL), so keep the helper daemon warm strictly above the 30 s cold-bootstrap HTTP read
+// timeout in `opencode_client/http.rs` (preventing mid-request kills on slower ARM64 hosts)
+// while retiring it well below the old 60 s window once idle.
+const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const OPENCODE_CATALOG_MAX_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(in crate::provider) struct OpenCodeCatalogStartup {
