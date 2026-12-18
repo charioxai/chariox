@@ -716,6 +716,135 @@ fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     assert_eq!(lease_end(&json!({ "credentials": [] })), None);
 }
 
+#[tokio::test]
+async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
+    let kernel = Kernel::new();
+    let mut feed = Feed {
+        router: Arc::clone(&kernel.router),
+        source: KernelCommandSource::RelayClient,
+        caller: None,
+        same_computer: false,
+        watched: BTreeMap::new(),
+        following: BTreeMap::new(),
+        reads: 0,
+        transcript_sequences: None,
+    };
+    let now_ms = 1_797_588_000_000_u64;
+    let expired_ms = now_ms - 5_000;
+    let now_instant = Instant::now();
+    feed.watched.insert(
+        FeedResource::VaultStatus,
+        Watched {
+            resource: "vault_status".into(),
+            params: json!({}),
+            revision: "rev-vault".into(),
+            lease_ends_at_ms: Some(expired_ms),
+            lease_refreshed_at_ms: None,
+        },
+    );
+    feed.watched.insert(
+        FeedResource::AppInstallations { session_id: None },
+        Watched {
+            resource: "app_installations".into(),
+            params: json!({}),
+            revision: "rev-apps".into(),
+            lease_ends_at_ms: None,
+            lease_refreshed_at_ms: None,
+        },
+    );
+
+    // Before expiry is handled, next_lease_end arms once.
+    assert!(feed.next_lease_end_at(now_ms, now_instant).is_some());
+
+    // Expiry selects ONLY the expired resource, never unrelated AppInstallations.
+    let expired = feed.take_expired_lease_resources(now_ms);
+    assert_eq!(expired, vec![FeedResource::VaultStatus]);
+
+    // If the refreshed payload still reports the same expired lease timestamp,
+    // the feed must NOT re-arm a 50 ms busy-loop.
+    assert_eq!(feed.next_lease_end_at(now_ms, now_instant), None);
+    assert!(feed.take_expired_lease_resources(now_ms).is_empty());
+
+    // A genuinely new future lease timestamp resets the guard and arms cleanly.
+    let future_ms = now_ms + 30_000;
+    let watched = feed.watched.get_mut(&FeedResource::VaultStatus).unwrap();
+    if watched.lease_ends_at_ms != Some(future_ms) {
+        watched.lease_ends_at_ms = Some(future_ms);
+        watched.lease_refreshed_at_ms = None;
+    }
+    let next = feed.next_lease_end_at(now_ms, now_instant).unwrap();
+    assert_eq!(
+        next,
+        now_instant + Duration::from_millis(30_000) + LEASE_END_GRACE
+    );
+}
+
+#[tokio::test]
+async fn app_installations_feed_refresh_verifies_release_archive_once() {
+    let kernel = Kernel::with(|app, _| {
+        crate::durable_state::app_state::fixture_staged_inbox_installation(
+            &app.durable_state_store(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        );
+    });
+    let store = kernel.router.runtime_state().durable_state_store().clone();
+    let (inbox, mut events) = kernel.feed();
+    let caller = owner();
+    let refused = submit_watch_set(
+        &inbox,
+        vec![watch("app_installations", None)],
+        caller.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["installations"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "owner must see the installed App in app_installations"
+    );
+    assert_eq!(store.active_release_verify_count(), 1);
+
+    // Trigger repeated feed refreshes + direct ListAppInstallations calls:
+    // the signed .cxapp archive must not be re-read or re-verified.
+    for i in 0..5 {
+        kernel.router.kernel_resource_changes().notify();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let list = LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
+            session_id: None,
+            after: None,
+            limit: Some(50),
+        });
+        let resp = kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    format!("list-apps-{i}"),
+                    KernelCommandSource::RelayClient,
+                    caller.clone(),
+                    None,
+                    None,
+                    &list,
+                ),
+                list,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            resp,
+            crate::local::LocalDaemonResponse::AppInstallationsListed { .. }
+        ));
+    }
+    assert_eq!(
+        store.active_release_verify_count(),
+        1,
+        "repeated feed refreshes and ListAppInstallations calls must reuse the verified cache"
+    );
+}
+
 #[test]
 fn only_resource_changing_commands_signal_the_feed() {
     for changing in [
@@ -730,14 +859,97 @@ fn only_resource_changing_commands_signal_the_feed() {
     }
     for unrelated in [
         "credential.list",
+        "credential_list",
         "credential_vault.status",
+        "credential_vault_status",
+        "vault.item_get",
         "provider_account.list",
+        "provider_account.profile_status",
+        "machine_file.folder_sync_list",
+        "machine_file.folder_sync_status",
         "kernel_browser",
         "prompt.submit",
         "app.user_view.call",
     ] {
         assert!(!may_change_resources(unrelated), "{unrelated}");
     }
+}
+
+#[tokio::test]
+async fn resource_feed_read_never_self_notifies_kernel_resource_changes() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let request = LocalDaemonRequest::GetCredentialVaultStatus(GetCredentialVaultStatusRequest);
+    let mut command = KernelCommand::from_local_request_with_caller(
+        "kernel-resources-self-notify-guard",
+        KernelCommandSource::RelayClient,
+        owner(),
+        None,
+        None,
+        &request,
+    );
+    // Simulate a future FeedResource read whose command_type accidentally
+    // matches `CHANGING_COMMANDS` (e.g. an underscore read suffix): feed reads
+    // must never self-notify `kernel_resource_changes`.
+    command.command_type = "credential_vault.synthetic_read".into();
+    assert!(may_change_resources(&command.command_type));
+
+    kernel
+        .router
+        .dispatch_resource_feed_read(command.clone(), request.clone())
+        .await
+        .expect("resource feed read should succeed");
+    assert!(
+        !changes.has_changed().unwrap(),
+        "Feed::dispatch reads must never self-notify kernel_resource_changes"
+    );
+
+    kernel
+        .router
+        .dispatch(command, request)
+        .await
+        .expect("ordinary dispatch should succeed");
+    assert!(
+        changes.has_changed().unwrap(),
+        "ordinary changing commands must still notify kernel_resource_changes"
+    );
+}
+
+#[tokio::test]
+async fn person_doc_feed_reads_sequence_without_durable_write_transaction() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty());
+    let (_, initial) = next_change(&mut events).await;
+    assert_eq!(initial["snapshot"]["data"]["sequence"], 0);
+
+    // A real SyncPersonDoc write advances the sequence via the durable writer.
+    kernel.sync_person_doc(100).await;
+    let (_, updated) = next_change(&mut events).await;
+    assert!(
+        updated["snapshot"]["data"]["sequence"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Repeated feed refreshes must read MAX(sequence) without invoking the
+    // durable writer's BEGIN IMMEDIATE merge path.
+    let before_merges = crate::durable_state::DurableKernelStateStore::person_doc_merge_tx_count();
+    for _ in 0..5 {
+        kernel.router.kernel_resource_changes().notify();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        crate::durable_state::DurableKernelStateStore::person_doc_merge_tx_count(),
+        before_merges,
+        "FeedResource::PersonDoc refreshes must not enqueue BEGIN IMMEDIATE merge transactions"
+    );
 }
 
 #[test]

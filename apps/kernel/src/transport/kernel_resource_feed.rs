@@ -58,7 +58,15 @@ const CHANGING_COMMANDS: [&str; 8] = [
     "app.update",
     "app.uninstall",
 ];
-const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
+const READ_COMMAND_SUFFIXES: [&str; 7] = [
+    ".list",
+    ".get",
+    ".status",
+    ".copy_offers",
+    "_list",
+    "_get",
+    "_status",
+];
 
 /// Whether a request of this command type may change what a feed shows.
 /// Changes no request makes reach clients on the unsignalled interval.
@@ -272,6 +280,9 @@ struct Watched {
     revision: String,
     /// When the Vault lease this projection shows ends.
     lease_ends_at_ms: Option<u64>,
+    /// Lease expiry timestamp already refreshed so an already-expired lease
+    /// that stays unchanged never spins at `LEASE_END_GRACE`.
+    lease_refreshed_at_ms: Option<u64>,
 }
 
 struct Feed {
@@ -368,6 +379,7 @@ impl Feed {
                             params: watch.params,
                             revision,
                             lease_ends_at_ms: lease_end(&data),
+                            lease_refreshed_at_ms: None,
                         },
                     );
                 }
@@ -432,7 +444,11 @@ impl Feed {
             let Some(watched) = self.watched.get_mut(&resource) else {
                 continue;
             };
-            watched.lease_ends_at_ms = lease_end(&data);
+            let new_lease = lease_end(&data);
+            if watched.lease_ends_at_ms != new_lease {
+                watched.lease_ends_at_ms = new_lease;
+                watched.lease_refreshed_at_ms = None;
+            }
             if watched.revision == revision {
                 continue;
             }
@@ -448,13 +464,33 @@ impl Feed {
     }
 
     fn next_lease_end(&self) -> Option<Instant> {
+        self.next_lease_end_at(crate::session::unix_epoch_ms(), Instant::now())
+    }
+
+    fn next_lease_end_at(&self, now_ms: u64, now_instant: Instant) -> Option<Instant> {
         let ends_at_ms = self
             .watched
             .values()
-            .filter_map(|watched| watched.lease_ends_at_ms)
+            .filter_map(|watched| {
+                let ends_at_ms = watched.lease_ends_at_ms?;
+                (watched.lease_refreshed_at_ms != Some(ends_at_ms)).then_some(ends_at_ms)
+            })
             .min()?;
-        let left = ends_at_ms.saturating_sub(crate::session::unix_epoch_ms());
-        Some(Instant::now() + Duration::from_millis(left) + LEASE_END_GRACE)
+        let left = ends_at_ms.saturating_sub(now_ms);
+        Some(now_instant + Duration::from_millis(left) + LEASE_END_GRACE)
+    }
+
+    fn take_expired_lease_resources(&mut self, now_ms: u64) -> Vec<FeedResource> {
+        let mut expired = Vec::new();
+        for (resource, watched) in &mut self.watched {
+            if let Some(ends_at_ms) = watched.lease_ends_at_ms {
+                if ends_at_ms <= now_ms && watched.lease_refreshed_at_ms != Some(ends_at_ms) {
+                    watched.lease_refreshed_at_ms = Some(ends_at_ms);
+                    expired.push(resource.clone());
+                }
+            }
+        }
+        expired
     }
 
     /// The resource's data and its revision. The Inbox's revision also moves with every recorded
@@ -705,7 +741,9 @@ impl Feed {
         command.same_computer = self.same_computer;
         self.router
             .authorize_relay_collaborator_request(&command, &request)?;
-        self.router.dispatch(command, request).await
+        self.router
+            .dispatch_resource_feed_read(command, request)
+            .await
     }
 
     fn project(response: &crate::local::LocalDaemonResponse) -> Result<Value, DaemonError> {
@@ -952,6 +990,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             }
             () = tokio::time::sleep_until(wake) => {
                 let now = Instant::now();
+                let now_ms = crate::session::unix_epoch_ms();
                 let mut events = Vec::new();
                 if owner_view_reconfirm.is_some_and(|end| now >= end) {
                     let _ = owner_view_runtime.expire_unconfirmed_owner_view_tab();
@@ -962,9 +1001,15 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                         session_id: KERNEL_RESOURCES_SENTINEL_ID.to_string(),
                     });
                 }
-                if now >= next_unsignalled || lease_end.is_some_and(|end| now >= end) {
+                if now >= next_unsignalled {
                     next_unsignalled = now + UNSIGNALLED_CHANGE_INTERVAL;
+                    let _ = feed.take_expired_lease_resources(now_ms);
                     events.extend(feed.refresh().await);
+                } else if lease_end.is_some_and(|end| now >= end) {
+                    let expired = feed.take_expired_lease_resources(now_ms);
+                    if !expired.is_empty() {
+                        events.extend(feed.refresh_resources(expired).await);
+                    }
                 }
                 events
             }

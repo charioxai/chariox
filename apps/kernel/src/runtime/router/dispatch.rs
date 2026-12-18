@@ -20,6 +20,26 @@ impl CommandRouter {
         command: KernelCommand,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.dispatch_inner(command, request, true).await
+    }
+
+    /// Dispatches a read request on behalf of `kernel_resource_feed`.
+    /// Feed reads never notify `kernel_resource_changes`, making a self-triggering
+    /// `Feed::refresh() -> notify() -> changes.changed() -> Feed::refresh()` loop impossible.
+    pub(crate) async fn dispatch_resource_feed_read(
+        &self,
+        command: KernelCommand,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.dispatch_inner(command, request, false).await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        command: KernelCommand,
+        request: LocalDaemonRequest,
+        notify_resource_changes: bool,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_external_request(&command, &request)?;
         self.authorize_device_lock(&command, &request)?;
         let mut router = self.clone();
@@ -42,7 +62,7 @@ impl CommandRouter {
             .request_metrics
             .observe(
                 command.command_type.clone(),
-                Box::pin(router.dispatch_authorized(command, request)),
+                Box::pin(router.dispatch_authorized(command, request, notify_resource_changes)),
             )
             .await;
         if let Ok(accepted) = &response {
@@ -96,15 +116,17 @@ impl CommandRouter {
         {
             self.finish_created_peers_in_background();
         }
-        if may_change_resources
-            || matches!(
-                follow_request,
-                LocalDaemonRequest::Device(crate::local::DeviceRequest {
-                    command: crate::local::DeviceCommand::Lock(
-                        crate::local::LockCommand::Lock | crate::local::LockCommand::Unlock { .. }
-                    )
-                })
-            )
+        if notify_resource_changes
+            && (may_change_resources
+                || matches!(
+                    follow_request,
+                    LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                        command: crate::local::DeviceCommand::Lock(
+                            crate::local::LockCommand::Lock
+                                | crate::local::LockCommand::Unlock { .. }
+                        )
+                    })
+                ))
         {
             self.kernel_resource_changes.notify();
         }
@@ -178,6 +200,7 @@ impl CommandRouter {
         &self,
         command: KernelCommand,
         request: LocalDaemonRequest,
+        notify_resource_changes: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         if let LocalDaemonRequest::RequestKernelSudo(sudo_request) = &request {
             crate::runtime::kernel_runtime_role_policy::ensure_public_request_allowed(
@@ -340,6 +363,17 @@ impl CommandRouter {
         };
         let view_user_id =
             request_room_member_user_id(&self.runtime_state, &command, &request, &caller_user_id);
+        if !notify_resource_changes
+            && matches!(
+                &request,
+                LocalDaemonRequest::SyncPersonDoc(sync)
+                    if sync.after == u64::MAX && sync.entries.is_empty()
+            )
+        {
+            let result = self.person_doc_feed_sequence(&command);
+            log_command_completed(&command_trace, &result);
+            return result;
+        }
         if command.caller.connection_class == Some(crate::local::KernelConnectionClass::Terminal) {
             if let LocalDaemonRequest::RespondToInteraction(answer) = &request {
                 if self
