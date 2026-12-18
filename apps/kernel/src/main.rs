@@ -347,6 +347,7 @@ async fn async_main(
         }),
     );
 
+    app.warm_device_caches();
     chariox_kernel::logging::info("daemon.main", app.startup_message());
     let result = app.run_on_listener(boot_listener.into_listener()?).await;
     #[cfg(unix)]

@@ -272,6 +272,10 @@ impl DeviceServices {
         }
     }
 
+    pub(crate) fn warm_camera_discovery(&self) {
+        self.camera.warm_discovery_async();
+    }
+
     pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
         self.camera.policy()
     }
