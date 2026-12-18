@@ -25,7 +25,7 @@ async function harness(t) {
   await stub("python3", "exit 0")
   await stub("node", 'case "$1" in --version|-v) echo v24.11.0 ;; esac')
   await chmod(stubs, 0o700)
-  await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"; case "$*" in *is-active*|*is-enabled*) [ -e "${base}/active" ] ;; esac; case "$*" in *start*) touch "${base}/active" ;; esac`)
+  await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"; case "$*" in *is-active*|*is-enabled*) [ -e "${base}/active" ] ;; *start*) touch "${base}/active" ;; esac`)
   await stub("systemd-run", `printf '%s\\n' "$@" > "${base}/systemd-run.args"; while [ "$#" -gt 0 ]; do case "$1" in -p|--property) shift 2 ;; -*) shift ;; *) break ;; esac; done; exec env -i HOME="$HOME" PATH="$PATH" "$@"`)
   for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
@@ -422,4 +422,72 @@ exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
   const failedRestore = run("install", "--kernel", kernel, "--node", nodeV2)
   assert.notEqual(failedRestore.status, 0)
   assert.match(failedRestore.stderr, /rollback warning: failed to restore .*chariox-kernel/)
+})
+
+test("row 1288: binary-only upgrade hot-reloads chariox-kernel to preserve unlocked Vault, while env/unit changes cold-restart and reload failure falls back to restart", async t => {
+  const { base, stubs, bundle, bundleCodecs, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const logFile = join(base, "systemctl.log")
+  const readLog = async () => (await readFile(logFile, "utf8")).trim().split("\n").filter(Boolean)
+
+  // 1. Initial install starts the inactive service.
+  const v1 = run("install", "--kernel", kernel)
+  assert.equal(v1.status, 0, v1.stderr)
+  assert.ok((await readLog()).includes("--user start chariox-kernel.service"))
+
+  // 2. Unchanged re-install issues neither reload nor restart.
+  await writeFile(logFile, "")
+  const noop = run("install", "--kernel", kernel)
+  assert.equal(noop.status, 0, noop.stderr)
+  const noopLog = await readLog()
+  assert.equal(noopLog.some(l => l.includes("reload chariox-kernel") || l.includes("restart chariox-kernel")), false, `unexpected service action: ${noopLog}`)
+
+  // 3. Binary-only upgrades (kernel, workers, display codecs) MUST hot-reload (SIGUSR2) rather than cold-restart.
+  await writeFile(logFile, "")
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-kernel-v2\n")
+  await chmod(kernel, 0o755)
+  await writeFile(join(bundle, "chariox-app-wasm-worker"), "#!/bin/sh\necho upgraded-wasm-v2\n")
+  await chmod(join(bundle, "chariox-app-wasm-worker"), 0o755)
+  await writeFile(join(bundleCodecs, "libavcodec.so.61"), "CODEC-v2\n")
+  const binUpgrade = run("install", "--kernel", kernel)
+  assert.equal(binUpgrade.status, 0, binUpgrade.stderr)
+  const binLog = await readLog()
+  assert.ok(binLog.includes("--user reload chariox-kernel.service"), `expected hot reload, got: ${binLog}`)
+  assert.equal(binLog.includes("--user restart chariox-kernel.service"), false, `binary-only upgrade must not cold-restart: ${binLog}`)
+
+  // 4. Environment change (--node -> node-runtime.env), even combined with a binary change, MUST cold-restart so systemd re-reads EnvironmentFile.
+  await writeFile(logFile, "")
+  await writeFile(join(bundle, "chariox-app-node-worker"), "#!/bin/sh\necho upgraded-node-worker-v2\n")
+  await chmod(join(bundle, "chariox-app-node-worker"), 0o755)
+  const nodeV2 = join(stubs, "node-v2")
+  await writeFile(nodeV2, '#!/bin/sh\ncase "$1" in --version|-v) echo v24.12.0 ;; esac\n')
+  await chmod(nodeV2, 0o755)
+  const envUpgrade = run("install", "--kernel", kernel, "--node", nodeV2)
+  assert.equal(envUpgrade.status, 0, envUpgrade.stderr)
+  const envLog = await readLog()
+  assert.ok(envLog.includes("--user restart chariox-kernel.service"), `expected cold restart on node-runtime.env change, got: ${envLog}`)
+  assert.equal(envLog.includes("--user reload chariox-kernel.service"), false, `env change must cold-restart, not reload: ${envLog}`)
+
+  // 5. When `systemctl --user reload` fails on a binary-only upgrade, fall back cleanly to cold restart with a stderr notice.
+  await writeFile(
+    join(stubs, "systemctl"),
+    `#!/bin/sh
+echo "$*" >> "${logFile}"
+case "$*" in
+  *is-active*|*is-enabled*) [ -e "${base}/active" ] ;;
+  *"reload chariox-kernel.service"*) exit 1 ;;
+  *start*) touch "${base}/active" ;;
+esac
+`,
+  )
+  await chmod(join(stubs, "systemctl"), 0o755)
+  await writeFile(logFile, "")
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-kernel-v3\n")
+  await chmod(kernel, 0o755)
+  const fallback = run("install", "--kernel", kernel, "--node", nodeV2)
+  assert.equal(fallback.status, 0, fallback.stderr)
+  assert.match(fallback.stderr, /reload chariox-kernel\.service failed; falling back to restart/)
+  const fbLog = await readLog()
+  assert.ok(fbLog.includes("--user reload chariox-kernel.service"), `expected reload attempt first: ${fbLog}`)
+  assert.ok(fbLog.includes("--user restart chariox-kernel.service"), `expected restart fallback: ${fbLog}`)
 })

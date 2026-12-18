@@ -312,30 +312,31 @@ case "$command" in
     fi
     node_bin=$(resolve_node_bin "$node_arg" "$(dirname -- "$kernel")")
     acquire_install_lock
-    restart=0
+    reload_only=0
+    cold_restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     stage_node_env "$node_bin"
     BACKUP_DIR=$(mktemp -d "$LOCK_DIR/.install-backup.XXXXXX") || die "failed to create backup directory"
     TX_ACTIVE=1
     put "$cli" "$CLI" 0755 || :
-    put "$worker" "$WORKER" 0555 && restart=1
+    put "$worker" "$WORKER" 0555 && reload_only=1
     for file in "${CODEC_FILES[@]}"; do
-      put "$bundle_codecs/$file" "$CODEC_DIR/$file" 0644 && restart=1
+      put "$bundle_codecs/$file" "$CODEC_DIR/$file" 0644 && reload_only=1
     done
-    put "$node_worker" "$NODE_WORKER" 0555 && restart=1
-    put "$kernel" "$KERNEL" 0755 && restart=1
-    put "$here/start-kernel.sh" "$START" 0755 && restart=1
+    put "$node_worker" "$NODE_WORKER" 0555 && reload_only=1
+    put "$kernel" "$KERNEL" 0755 && reload_only=1
+    put "$here/start-kernel.sh" "$START" 0755 && cold_restart=1
     node_env_rc=0
     commit_node_env || node_env_rc=$?
     if (( node_env_rc == 0 )); then
-      restart=1
+      cold_restart=1
     elif (( node_env_rc != 10 )); then
       die "failed to configure $NODE_ENV_FILE (exit $node_env_rc)"
     fi
     unit_changed=0
     if put "$here/chariox-kernel.service" "$UNIT" 0644; then
       unit_changed=1
-      restart=1
+      cold_restart=1
     fi
     TX_ACTIVE=0
     if (( unit_changed )); then
@@ -346,9 +347,17 @@ case "$command" in
     if ! systemctl --user is-active --quiet "$SERVICE"; then
       say "start $SERVICE"
       systemctl --user start "$SERVICE"
-    elif (( restart )); then
+    elif (( cold_restart )); then
       say "restart $SERVICE"
       systemctl --user restart "$SERVICE"
+    elif (( reload_only )); then
+      # Binary/worker/codec-only upgrades hot-reload via SIGUSR2 (ExecReload) so the
+      # kernel carries unlocked Vault keys across the swap in memory instead of relocking.
+      say "reload $SERVICE"
+      if ! systemctl --user reload "$SERVICE"; then
+        say "reload $SERVICE failed; falling back to restart" >&2
+        systemctl --user restart "$SERVICE"
+      fi
     else
       say "unchanged $SERVICE (running)"
     fi
