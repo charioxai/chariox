@@ -755,6 +755,24 @@ pub struct PowerState {
     /// A charger or another external supply powers the machine.
     pub on_external_power: bool,
     pub warning: BatteryWarning,
+    /// Why a plugged-in battery is not actively charging; omitted while charging or unplugged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_charging_reason: Option<NotChargingReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotChargingReason {
+    /// Battery or charger temperature is outside the safe charging range (JEITA thermal protection).
+    Thermal,
+    /// A configured charge limit has been reached.
+    ChargeLimit,
+    /// Charging is paused by the system or user (`input_suspend` / charge inhibit).
+    Paused,
+    /// Plugged into a low-power USB source that cannot keep up with current draw.
+    WeakCharger,
+    /// Battery is full and holding charge on external power.
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

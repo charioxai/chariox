@@ -828,4 +828,5 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
