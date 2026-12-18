@@ -287,6 +287,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
             && !armed.contains(&task.task_id.as_str())
             && !is_delivery_bookkeeping(&task.reason)
             && !has_owner_card(session, agent_id, task)
+            && !waits_only_on_active_person_cards(session, agent_id, task)
         {
             let text = if task.reason.is_empty() {
                 "Waiting for the next event"
@@ -343,6 +344,48 @@ fn has_owner_card(session: &RuntimeSession, agent_id: &str, task: &AgentTaskExec
     })
 }
 
+/// True when every registration in `task.wait` belongs to an open person-card obligation
+/// (`owner_wait` / `interaction`) whose card is currently active for `agent_id`. Those wakes are
+/// omitted from `session.agent_wakes()` because the card itself represents the wait, so the task
+/// must not fall back to emitting a duplicate `"Waiting"` stripe when it yields on them.
+fn waits_only_on_active_person_cards(
+    session: &RuntimeSession,
+    agent_id: &str,
+    task: &AgentTaskExecution,
+) -> bool {
+    let Some(wait) = &task.wait else {
+        return false;
+    };
+    if wait.registration_ids.is_empty() {
+        return false;
+    }
+    let agent_has_active_card = session.active_interactions().iter().any(|interaction| {
+        interaction.is_card()
+            && (interaction.agent_id() == Some(agent_id)
+                || interaction.related_agent_id() == Some(agent_id))
+    });
+    if !agent_has_active_card {
+        return false;
+    }
+    wait.registration_ids.iter().all(|registration_id| {
+        let Some(obligation_id) = registration_id.strip_prefix("completion-") else {
+            return false;
+        };
+        task.obligations.iter().any(|obligation| {
+            obligation.id == obligation_id
+                && obligation.status == "open"
+                && obligation.is_person_card()
+                && match obligation.kind.as_str() {
+                    "interaction" => session.active_interactions().iter().any(|interaction| {
+                        interaction.is_card() && interaction.id() == obligation.id
+                    }),
+                    "owner_wait" => true,
+                    _ => false,
+                }
+        })
+    })
+}
+
 /// A wake backed by a live person card (`owner_wait` / `interaction`) is already shown by the
 /// card itself in the pane; duplicating it as a separate `"Waiting"` stripe stacks clutter under
 /// the card.
@@ -359,7 +402,7 @@ pub(crate) fn wake_has_active_card(
         session
             .active_interactions()
             .iter()
-            .any(|interaction| interaction.id() == id)
+            .any(|interaction| interaction.is_card() && interaction.id() == id)
     })
 }
 
