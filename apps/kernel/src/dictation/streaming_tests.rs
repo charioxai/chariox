@@ -636,7 +636,7 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
     assert_eq!(code, "dictation_partial_unsupported");
     assert_eq!(
         message,
-        "Streaming partial transcription is available with local speech recognition."
+        "Live streaming partials require an unlocked Vault key or local speech model."
     );
     assert!(!retryable);
     assert!(engine.calls().is_empty());

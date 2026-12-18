@@ -31,7 +31,7 @@ pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,
     CALL_MIN_SPEECH_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES,
-    PARTIAL_WINDOW_BYTES,
+    PARTIAL_WINDOW_BYTES, REMOTE_MIN_PARTIAL_DELTA_BYTES,
 };
 use crate::error::DaemonError;
 use crate::local::{
@@ -244,14 +244,9 @@ impl DictationService {
                 })
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
-                if provider != DictationProvider::Local {
-                    return Err(refuse(
-                        "dictation_partial_unsupported",
-                        "Streaming partial transcription is available with local Whisper.",
-                        false,
-                    ));
-                }
-                let partial = self.transcribe_partial(owner, &upload_id).await?;
+                let partial = self
+                    .transcribe_partial_with_provider(owner, &upload_id, vault.clone(), provider)
+                    .await?;
                 Ok(DictationResult::PartialTranscript {
                     text: partial.text,
                     stable_prefix: partial.stable_prefix,
@@ -759,55 +754,82 @@ impl DictationService {
     }
 
     /// Runs a bounded streaming partial transcription on the current upload snapshot
-    /// using the local speech engine without consuming the upload buffer.
+    /// without consuming the upload buffer.
     pub async fn transcribe_partial(
         self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
     ) -> Result<PartialHypothesis, DaemonError> {
-        if self.selected_service() != DictationProvider::Local {
-            return Err(refuse(
-                "dictation_partial_unsupported",
-                "Streaming partial transcription is available with local speech recognition.",
-                false,
-            ));
-        }
-        if !self.model_ready() {
-            return Err(refuse(
-                "dictation_model_missing",
-                "The speech model is not downloaded. Download it, then dictate again.",
-                false,
-            ));
-        }
-        if !self.engine.supports_fast_partials() {
-            return Err(refuse(
-                "dictation_partial_unsupported",
-                "Streaming partial transcription is disabled while local speech recognition is too slow for live updates.",
-                false,
-            ));
-        }
+        let provider = self.selected_service();
+        self.transcribe_partial_with_provider(owner, upload_id, None, provider)
+            .await
+    }
+
+    async fn transcribe_partial_with_provider(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+    ) -> Result<PartialHypothesis, DaemonError> {
+        let remote_key = if provider == DictationProvider::Local {
+            if !self.model_ready() {
+                return Err(refuse(
+                    "dictation_model_missing",
+                    "The speech model is not downloaded. Download it, then dictate again.",
+                    false,
+                ));
+            }
+            if !self.engine.supports_fast_partials() {
+                return Err(refuse(
+                    "dictation_partial_unsupported",
+                    "Streaming partial transcription is disabled while local speech recognition is too slow for live updates.",
+                    false,
+                ));
+            }
+            None
+        } else {
+            let Ok(key) = read_provider_key(owner, provider, vault.as_ref()) else {
+                return Err(refuse(
+                    "dictation_partial_unsupported",
+                    "Live streaming partials require an unlocked Vault key or local speech model.",
+                    false,
+                ));
+            };
+            Some(key)
+        };
+        let min_delta = if provider == DictationProvider::Local {
+            MIN_PARTIAL_DELTA_BYTES
+        } else {
+            REMOTE_MIN_PARTIAL_DELTA_BYTES
+        };
         let (generation, language, cached) = {
             let mut inner = self.lock();
             let (generation, total_bytes) = inner
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let now = std::time::Instant::now();
-            if inner.partials_slow_until.is_some_and(|until| now < until)
-                || inner.partials.is_slow(owner, upload_id, generation)
-            {
-                return Err(refuse(
-                    "dictation_partial_unsupported",
-                    "Streaming partial transcription is paused because local speech recognition is slower than live updates.",
-                    false,
-                ));
+            if provider == DictationProvider::Local {
+                let now = std::time::Instant::now();
+                if inner.partials_slow_until.is_some_and(|until| now < until)
+                    || inner.partials.is_slow(owner, upload_id, generation)
+                {
+                    return Err(refuse(
+                        "dictation_partial_unsupported",
+                        "Streaming partial transcription is paused because local speech recognition is slower than live updates.",
+                        false,
+                    ));
+                }
             }
             let language =
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
-            let cached =
-                inner
-                    .partials
-                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64);
+            let cached = inner.partials.cached_if_fresh_with_delta(
+                owner,
+                upload_id,
+                generation,
+                total_bytes as u64,
+                min_delta,
+            );
             (generation, language, cached)
         };
         if let Some(mut hypothesis) = cached {
@@ -844,11 +866,13 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language =
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
-            if let Some(mut hypothesis) =
-                inner
-                    .partials
-                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64)
-            {
+            if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
+                owner,
+                upload_id,
+                generation,
+                total_bytes as u64,
+                min_delta,
+            ) {
                 if hypothesis.language.is_empty() {
                     hypothesis.language = language.label();
                 }
@@ -860,13 +884,29 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             (snap_gen, snap_total as u64, window_pcm, language)
         };
-        self.model_use.fetch_add(1, Ordering::SeqCst);
-        let was_loaded = self.engine.is_loaded();
+        let was_loaded = if provider == DictationProvider::Local {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            self.engine.is_loaded()
+        } else {
+            false
+        };
         let started = std::time::Instant::now();
         let window_bytes = window_pcm.len();
         let service = self.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
+            if let Some(key) = remote_key {
+                let text = service.services.transcribe_partial(
+                    provider,
+                    &key,
+                    &window_pcm,
+                    model_language.forced(),
+                )?;
+                return Ok(Transcription {
+                    text,
+                    language: model_language.label(),
+                });
+            }
             let samples = prepare_local_samples(&window_pcm, false);
             service
                 .engine
@@ -875,7 +915,9 @@ impl DictationService {
         })
         .await;
         let elapsed = started.elapsed();
-        self.release_model_when_idle();
+        if provider == DictationProvider::Local {
+            self.release_model_when_idle();
+        }
         let heard = attempt.map_err(|_| {
             refuse(
                 "dictation_transcription_failed",
@@ -883,9 +925,14 @@ impl DictationService {
                 true,
             )
         })??;
-        let cleaned = spoken_text(&heard.text);
+        let cleaned = if provider == DictationProvider::Local {
+            spoken_text(&heard.text)
+        } else {
+            heard.text
+        };
         let mut inner = self.lock();
-        let is_slow = elapsed >= inner.partial_slow_threshold;
+        let is_slow =
+            provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
         // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
         if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
             inner.partials_slow_until = Some(std::time::Instant::now() + RELEASE_MODEL_AFTER);
@@ -895,6 +942,15 @@ impl DictationService {
             .meta(owner, upload_id)
             .is_some_and(|(current_gen, _)| current_gen == generation)
         {
+            if cleaned.is_empty() {
+                let mut existing = inner.partials.latest(owner, upload_id, generation);
+                if !existing.text.is_empty() {
+                    if existing.language.is_empty() {
+                        existing.language = heard.language;
+                    }
+                    return Ok(existing);
+                }
+            }
             let hypothesis = inner.partials.record(
                 owner,
                 upload_id,
@@ -1135,6 +1191,8 @@ fn audio_refusal(error: AudioError) -> DaemonError {
 
 #[cfg(test)]
 mod latency_tests;
+#[cfg(test)]
+mod live_dictation_tests;
 #[cfg(test)]
 mod streaming_tests;
 #[cfg(test)]
