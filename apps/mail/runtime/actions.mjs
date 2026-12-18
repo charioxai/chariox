@@ -1151,7 +1151,25 @@ export class MailActions {
   }
 
   mailDelete({ messageIds }) {
-    return this.mailMove({ messageIds, targetFolder: 'trash' });
+    const realMessageIds = [];
+    const draftIds = [];
+    for (const id of messageIds ?? []) {
+      if (this.db.getMessageById(id)) {
+        realMessageIds.push(id);
+      } else if (this.db.getDraft(id)) {
+        draftIds.push(id);
+      }
+    }
+    let discardedDrafts = 0;
+    for (const draftId of draftIds) {
+      const undone = this.mailUndo({ undoToken: `draft:${draftId}` });
+      if (undone?.undone) discardedDrafts += 1;
+    }
+    if (realMessageIds.length === 0) {
+      return { moved: 0, discardedDrafts, undoToken: null };
+    }
+    const movedRes = this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' });
+    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts } : movedRes;
   }
 
   mailDeletePermanent({ messageIds }) {
