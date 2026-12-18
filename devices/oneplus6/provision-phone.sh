@@ -116,7 +116,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
          network/install-sim-provision.sh network/chariox-sim-provision network/chariox-sim-provision.service \
-         network/nm-connectivity.sh network/nm-connectivity.conf; do
+         network/nm-connectivity.sh network/nm-connectivity.conf \
+         power/install-touch-boost.sh power/chariox-touch-boost power/chariox-touch-boost.service; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -273,6 +274,9 @@ if (( DRY )); then bash "$here/network/install-timezone.sh" --dry-run; else bash
 
 # --- 3g. Re-provision Qualcomm Primary GW UIM session after a SIM hot-swap (row 1104).
 if (( DRY )); then bash "$here/network/install-sim-provision.sh" --dry-run; else bash "$here/network/install-sim-provision.sh"; fi
+
+# --- 3h. Event-driven touchscreen CPU DVFS boost (zero idle wakeups, restores floor after tap).
+if (( DRY )); then bash "$here/power/install-touch-boost.sh" --dry-run; else bash "$here/power/install-touch-boost.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0

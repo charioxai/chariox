@@ -1,0 +1,21 @@
+[Unit]
+Description=Chariox event-driven touchscreen CPU DVFS boost
+ConditionPathExists=/sys/devices/system/cpu/cpufreq
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/chariox/chariox-touch-boost
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/devices/system/cpu/cpufreq
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
