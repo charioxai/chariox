@@ -11,6 +11,9 @@ import unittest
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 RINGD_PATH = os.path.join(REPO_ROOT, "devices", "oneplus6", "bundle", "audio", "chariox-ringd")
 OSD_PATH = os.path.join(REPO_ROOT, "devices", "oneplus6", "bundle", "audio", "chariox-volume-osd")
+VOICECALL_UCM_PATH = os.path.join(
+    REPO_ROOT, "devices", "oneplus6", "bundle", "ucm2", "OnePlus", "enchilada", "VoiceCall.conf"
+)
 
 
 def load_module(name, path):
@@ -35,6 +38,7 @@ class VolumeKeysTest(unittest.TestCase):
         self.hifi_restores = 0
         self.wpctl_writes = []
         self.osd_calls = []
+        self.card_route = None
         self.now = 100.0
 
     def tearDown(self):
@@ -68,6 +72,7 @@ class VolumeKeysTest(unittest.TestCase):
             write_wpctl=write_wpctl,
             apply_hw=apply_hw,
             restore_hifi_hw=restore_hifi_hw,
+            read_card_route=lambda: self.card_route,
             show_osd=show_osd,
             clock=lambda: self.now,
             log=lambda _m: None,
@@ -75,12 +80,72 @@ class VolumeKeysTest(unittest.TestCase):
 
     def test_hardware_gain_mappings_sane_defaults(self):
         self.assertEqual(ringd.earpiece_pct_to_rx0(0), 0)
-        self.assertEqual(ringd.earpiece_pct_to_rx0(50), 58)
-        self.assertEqual(ringd.earpiece_pct_to_rx0(100), 78)
+        self.assertEqual(ringd.earpiece_pct_to_rx0(50), 77)
+        self.assertEqual(ringd.earpiece_pct_to_rx0(70), 84)
+        self.assertEqual(ringd.earpiece_pct_to_rx0(100), 94)
         self.assertLess(ringd.earpiece_pct_to_rx0(40), ringd.earpiece_pct_to_rx0(50))
         self.assertEqual(ringd.speaker_pct_to_digital(0), 0)
         self.assertEqual(ringd.speaker_pct_to_digital(50), 32)
         self.assertEqual(ringd.speaker_pct_to_digital(100), 64)
+
+    def test_row_1407_earpiece_volume_uses_analog_pa_and_loud_ucm_defaults(self):
+        recorded = []
+        orig_set = ringd.set_amixer_control
+        try:
+            ringd.set_amixer_control = lambda name, val: (recorded.append((name, val)) or True)
+            self.assertTrue(ringd.apply_hardware_call_volume("earpiece", 100))
+        finally:
+            ringd.set_amixer_control = orig_set
+        self.assertEqual(
+            recorded,
+            [("EAR PA Volume", 4), ("RX0 Digital Volume", 94)],
+            "earpiece at 100% must drive +6 dB EAR PA (4) and +10 dB RX0 Digital (94)",
+        )
+        with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
+            ucm = f.read()
+        self.assertIn("cset \"name='EAR PA Volume' 4\"", ucm)
+        self.assertIn("cset \"name='RX0 Digital Volume' 84\"", ucm)
+        self.assertNotIn("cset \"name='EAR PA Volume' 0\"", ucm)
+        self.assertNotIn("cset \"name='RX0 Digital Volume' 58\"", ucm)
+
+    def test_row_1407_pactl_card_profile_tracks_speaker_when_callaudiod_stays_zero(self):
+        self.assertEqual(
+            ringd.parse_active_call_route_from_pactl_cards(
+                "Card #42\n\tName: alsa_card.platform-sound\n\tActive Profile: Voice Call (Mic, Speaker)\n"
+            ),
+            "speaker",
+        )
+        self.assertEqual(
+            ringd.parse_active_call_route_from_pactl_cards(
+                "Card #42\n\tName: alsa_card.platform-sound\n\tActive Profile: Voice Call (Earpiece, Mic)\n"
+            ),
+            "earpiece",
+        )
+        self.assertIsNone(
+            ringd.parse_active_call_route_from_pactl_cards(
+                "Card #42\n\tName: alsa_card.platform-sound\n\tActive Profile: HiFi\n"
+            )
+        )
+
+        ctrl = self.make_ctrl()
+        self.card_route = "earpiece"
+        ctrl.on_audio_mode(1)
+        self.assertEqual(self.hw_calls[-1], ("earpiece", 50))
+
+        # DspCallBridge switches PipeWire card profile to Speaker while callaudiod SpeakerState stays 0.
+        self.card_route = "speaker"
+        self.assertEqual(ctrl.on_card_profile_change(), "speaker")
+        self.assertEqual(ctrl.active_route(), "speaker")
+        self.assertEqual(self.hw_calls[-1], ("speaker", 50))
+        self.assertEqual(ctrl.on_volume_key(1), 60)
+        self.assertEqual(self.hw_calls[-1], ("speaker", 60))
+        self.assertEqual(self.osd_calls[-1], ("Speaker volume", 60))
+
+        # Switching back to Earpiece restores the earpiece volume cleanly.
+        self.card_route = "earpiece"
+        self.assertEqual(ctrl.on_card_profile_change(), "earpiece")
+        self.assertEqual(ctrl.active_route(), "earpiece")
+        self.assertEqual(self.hw_calls[-1], ("earpiece", 50))
 
     def test_parse_evdev_volume_keys(self):
         raw = b"".join(

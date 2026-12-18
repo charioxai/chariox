@@ -22,10 +22,14 @@ export const bootArtifacts = new Map([
   ['chariox-app-package', '/usr/local/bin/chariox-app-package'],
   ['chariox-app-wasm-worker', '/usr/local/bin/chariox-app-wasm-worker'],
   ['chariox-app-node-worker', '/usr/local/bin/chariox-app-node-worker'],
-  // The kernel loads its pinned FFmpeg decoder libraries from <prefix>/lib/chariox/display-codecs/.
+  // The kernel loads its pinned FFmpeg and VAAPI codec libraries from <prefix>/lib/chariox/display-codecs/.
   ['libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61'],
   ['libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libavutil.so.59'],
+  ['libva.so.2', '/usr/local/lib/chariox/display-codecs/libva.so.2'],
+  ['libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2'],
+  ['libdrm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2'],
   ['COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1'],
+  ['COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT'],
   ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
   // Signed built-in Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
   ['com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app'],

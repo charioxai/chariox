@@ -1043,3 +1043,48 @@ fn compaction_finishes_all_data_bursts_before_handoff() {
     drop(file);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn row_1362_startup_compacts_when_raw_file_exceeds_byte_budget() {
+    use std::io::Write;
+
+    let root = scratch_root("r1362-startup-raw-budget");
+    std::fs::create_dir_all(&root).unwrap();
+    let counter_path = root.join("counter.json");
+    let events_path = root.join("events.jsonl");
+    let mut file = std::fs::File::create(&events_path).unwrap();
+    // Corrupt lines inflate the file well above max_total_bytes even though valid retained bytes fit.
+    for _ in 0..64 {
+        writeln!(file, "{{\"corrupt\":\"{}\"}}", "z".repeat(128)).unwrap();
+    }
+    let valid = LoggedEvent {
+        event_id: 1,
+        stream_id: "session:a".to_string(),
+        stream_seq: 1,
+        recorded_at_ms: super::unix_epoch_ms(),
+        event: "kept".to_string(),
+    };
+    file.write_all(&super::logged_event_jsonl_payload(&valid).unwrap())
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let budget = 512_u64;
+    assert!(std::fs::metadata(&events_path).unwrap().len() > budget);
+    let _log = EventLog::<String>::new_with_persistent_event_store_and_retention(
+        EventRetentionPolicy {
+            max_stream_events: 16,
+            max_total_bytes: Some(budget),
+            max_age_ms: None,
+        },
+        &counter_path,
+        &events_path,
+    )
+    .expect("event log should load and compact oversized raw file");
+    let after = std::fs::metadata(&events_path).unwrap().len();
+    assert!(
+        after <= budget,
+        "startup compaction must shrink raw file within budget (got {after} > {budget})"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

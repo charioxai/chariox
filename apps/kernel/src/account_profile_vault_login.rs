@@ -82,7 +82,29 @@ impl Drop for VaultLoginSlot<'_> {
     }
 }
 
+fn remove_managed_profile_roots(locator: &ProviderAccountLocator, managed_root: &Path) {
+    for root in locator.roots() {
+        let _ = fs::remove_dir_all(root);
+    }
+    let _ = fs::remove_dir_all(managed_root);
+}
+
 impl ProviderAccountProfileRegistry {
+    fn managed_profile_root(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("provider-accounts")
+            .join(safe_path_component(owner_user_id))
+            .join(provider)
+            .join(profile_id)
+    }
+
     /// Whether the profile's login is a Vault credential, which only the Vault can carry.
     pub(crate) fn login_is_vault_credential(
         &self,
@@ -222,17 +244,18 @@ impl ProviderAccountProfileRegistry {
             },
             login,
         )?;
-        let managed_root = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("provider-accounts")
-            .join(safe_path_component(owner_user_id))
-            .join(provider)
-            .join(profile_id);
-        let locator = ProviderAccountLocator::managed(provider, &managed_root)?;
-        create_private_roots(&locator)?;
-        crate::provider::verify_account_login(provider, &locator.environment(), &secret)?;
+        // Run the provider check in a private scratch directory so a failed check (or a
+        // concurrent import that loses the slot) leaves neither a profile folder nor check
+        // session files on the target machine.
+        {
+            let check_root = tempfile::Builder::new()
+                .prefix("chariox-vault-login-check-")
+                .tempdir()
+                .map_err(registry_io(operation))?;
+            let check_locator = ProviderAccountLocator::managed(provider, check_root.path())?;
+            create_private_roots(&check_locator)?;
+            crate::provider::verify_account_login(provider, &check_locator.environment(), &secret)?;
+        }
         // The slot is taken only after the provider check, which can take long, and is never
         // waited for: a second import of the same profile is told to retry.
         let Some(_slot) =
@@ -247,17 +270,28 @@ impl ProviderAccountProfileRegistry {
         if let Some(receipt) = check_slot_free()? {
             return Ok(receipt);
         }
+        let managed_root = self.managed_profile_root(owner_user_id, provider, profile_id);
+        let locator = ProviderAccountLocator::managed(provider, &managed_root)?;
+        create_private_roots(&locator)?;
         // A login that fails the official check is never written. An orphan value left by a
         // crash after this point has no registered profile, so nothing can select it, and a
         // retry replaces it.
-        crate::provider::store_provider_account_credential(
+        if let Err(error) = crate::provider::store_provider_account_credential(
             config,
             owner_user_id,
             provider,
             profile_id,
             &secret,
             true,
-        )?;
+        ) {
+            if self
+                .read_document()
+                .is_ok_and(|document| existing(&document).is_none())
+            {
+                remove_managed_profile_roots(&locator, &managed_root);
+            }
+            return Err(error);
+        }
         let published = (|| {
             let mut document = self.write_document()?;
             if existing(&document).is_some() {
@@ -298,6 +332,7 @@ impl ProviderAccountProfileRegistry {
                 public,
                 locator: locator.clone(),
                 provider_account_id,
+                antigravity_account_id: None,
                 label_source: Some(ProviderAccountLabelSource::Explicit),
                 materialized_replica: false,
                 pending_native_validation: false,
@@ -333,6 +368,7 @@ impl ProviderAccountProfileRegistry {
                     provider,
                     profile_id,
                 );
+                remove_managed_profile_roots(&locator, &managed_root);
             }
             return Err(error);
         }
@@ -411,9 +447,8 @@ impl ProviderAccountProfileRegistry {
         self.persist_locked(&next)?;
         *document = next;
         drop(document);
-        for root in removed.locator.roots() {
-            let _ = fs::remove_dir_all(root);
-        }
+        let managed_root = self.managed_profile_root(owner_user_id, provider, profile_id);
+        remove_managed_profile_roots(&removed.locator, &managed_root);
         Ok(())
     }
 }

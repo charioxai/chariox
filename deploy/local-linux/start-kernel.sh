@@ -27,4 +27,11 @@ fi
 chmod 0700 "$unit/apps"
 echo "+cpu +memory +pids" > "$unit/apps/cgroup.subtree_control"
 echo "start-kernel: $unit/apps ready ($(cat "$unit/apps/cgroup.subtree_control"))"
+if [[ -n "${CHARIOX_NODE_BIN:-}" && -x "$CHARIOX_NODE_BIN" ]]; then
+  node_dir=$(dirname -- "$CHARIOX_NODE_BIN")
+  case ":${PATH:-}:" in
+    *":$node_dir:"*) ;;
+    *) export PATH="$node_dir${PATH:+:$PATH}" ;;
+  esac
+fi
 exec "$1"

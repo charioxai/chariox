@@ -167,6 +167,7 @@ impl KernelRuntimeOwnedState {
         let waiting_for_launch = launch_wait.is_some();
         if !queued_while_active
             && provider_run_id.is_none()
+            && !prepared.force_queue
             && !move_pending
             && !awaiting_vault
             && !waiting_for_launch

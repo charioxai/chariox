@@ -5,9 +5,12 @@ use super::test_bus::PrivateBus;
 use super::test_services::*;
 use super::*;
 use crate::test_support::TestTempDir;
-use std::sync::atomic::Ordering;
-use tokio::sync::mpsc;
-use zbus::zvariant::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, Notify};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::Connection;
 
 /// Short enough for a test, long enough that two signals sent one after the other fall in it.
 const HOLD: Duration = Duration::from_secs(1);
@@ -379,4 +382,324 @@ async fn a_service_that_restarts_is_read_again_and_only_a_real_change_is_an_even
         .change(&service, CONNECTIVITY_FULL, STATE_CONNECTED_GLOBAL)
         .await;
     assert_eq!(machine.event().await, DeviceEvent::ConnectivityRegained);
+}
+
+type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
+
+fn clone_settings(settings: &SettingsMap) -> SettingsMap {
+    settings
+        .iter()
+        .map(|(section, entries)| {
+            let entries = entries
+                .iter()
+                .map(|(key, value)| (key.clone(), value.try_clone().unwrap()))
+                .collect();
+            (section.clone(), entries)
+        })
+        .collect()
+}
+
+const NM_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
+const NM_MODEM_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/4";
+
+/// NetworkManager stand-in with Settings and an optional modem device, for proving that
+/// the watcher creates the default mobile connection once NetworkManager takes up the modem.
+#[derive(Clone, Default)]
+struct MobileNetworkWorld {
+    modem_exposed: Arc<AtomicBool>,
+    online_reads: Arc<AtomicU32>,
+    online_read_notify: Arc<Notify>,
+    added: Arc<Mutex<Vec<SettingsMap>>>,
+    added_notify: Arc<Notify>,
+    saved_paths: Arc<Mutex<Vec<OwnedObjectPath>>>,
+}
+
+impl MobileNetworkWorld {
+    fn new(modem_exposed: bool) -> Self {
+        Self {
+            modem_exposed: Arc::new(AtomicBool::new(modem_exposed)),
+            ..Self::default()
+        }
+    }
+
+    async fn serve(&self, bus: &PrivateBus) -> Connection {
+        zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .serve_at(NETWORK_MANAGER_PATH, MobileNetworkManager(self.clone()))
+            .unwrap()
+            .serve_at(NM_SETTINGS_PATH, MobileNetworkSettings(self.clone()))
+            .unwrap()
+            .serve_at(NM_MODEM_DEVICE_PATH, MobileModemDevice)
+            .unwrap()
+            .name(NETWORK_MANAGER)
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    }
+
+    async fn wait_online_read(&self) {
+        let notified = self.online_read_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.online_reads.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(10), notified)
+            .await
+            .expect("the watcher reads NetworkManager within 10 s");
+    }
+
+    async fn wait_added(&self) -> SettingsMap {
+        let notified = self.added_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(first) = self.added.lock().unwrap().first() {
+            return clone_settings(first);
+        }
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("the watcher creates the default mobile connection within 5 s");
+        clone_settings(self.added.lock().unwrap().first().unwrap())
+    }
+
+    fn added_count(&self) -> usize {
+        self.added.lock().unwrap().len()
+    }
+
+    async fn expose_modem_via_device_added(&self, service: &Connection) {
+        self.modem_exposed.store(true, Ordering::SeqCst);
+        let device = ObjectPath::from_static_str_unchecked(NM_MODEM_DEVICE_PATH);
+        service
+            .emit_signal(
+                None::<&str>,
+                NETWORK_MANAGER_PATH,
+                NETWORK_MANAGER,
+                "DeviceAdded",
+                &(device,),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn expose_modem_via_devices_property(&self, service: &Connection) {
+        self.modem_exposed.store(true, Ordering::SeqCst);
+        let devices = vec![ObjectPath::from_static_str_unchecked(NM_MODEM_DEVICE_PATH)];
+        properties_changed(
+            service,
+            NETWORK_MANAGER_PATH,
+            NETWORK_MANAGER,
+            vec![("Devices", Value::from(devices))],
+        )
+        .await;
+    }
+}
+
+struct MobileNetworkManager(MobileNetworkWorld);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl MobileNetworkManager {
+    #[zbus(property)]
+    fn connectivity(&self) -> u32 {
+        self.0.online_reads.fetch_add(1, Ordering::SeqCst);
+        self.0.online_read_notify.notify_waiters();
+        CONNECTIVITY_FULL
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        STATE_CONNECTED_GLOBAL
+    }
+
+    fn get_devices(&self) -> Vec<OwnedObjectPath> {
+        if self.0.modem_exposed.load(Ordering::SeqCst) {
+            vec![OwnedObjectPath::from(
+                ObjectPath::from_static_str_unchecked(NM_MODEM_DEVICE_PATH),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+struct MobileModemDevice;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+impl MobileModemDevice {
+    #[zbus(property)]
+    fn device_type(&self) -> u32 {
+        // NM_DEVICE_TYPE_MODEM.
+        8
+    }
+
+    #[zbus(property)]
+    fn udi(&self) -> String {
+        MODEM_PATH.to_owned()
+    }
+
+    #[zbus(property)]
+    fn interface(&self) -> String {
+        "cdc-wdm0".to_owned()
+    }
+}
+
+struct SavedMobileConnection(SettingsMap);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+impl SavedMobileConnection {
+    fn get_settings(&self) -> SettingsMap {
+        clone_settings(&self.0)
+    }
+}
+
+struct MobileNetworkSettings(MobileNetworkWorld);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings")]
+impl MobileNetworkSettings {
+    fn list_connections(&self) -> Vec<OwnedObjectPath> {
+        self.0.saved_paths.lock().unwrap().clone()
+    }
+
+    async fn add_connection(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        connection: SettingsMap,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        for section in ["ipv4", "ipv6"] {
+            if let Some(values) = connection.get(section) {
+                let valid = values
+                    .get("method")
+                    .and_then(|value| value.downcast_ref::<&str>().ok())
+                    .is_some_and(|method| !method.is_empty());
+                if !valid {
+                    return Err(zbus::fdo::Error::Failed(format!(
+                        "{section}.method: property is missing"
+                    )));
+                }
+            }
+        }
+        let (index, cloned) = {
+            let mut added = self.0.added.lock().unwrap();
+            let index = added.len() + 1;
+            let cloned = clone_settings(&connection);
+            added.push(connection);
+            (index, cloned)
+        };
+        let path = OwnedObjectPath::try_from(format!("{NM_SETTINGS_PATH}/{index}")).unwrap();
+        server
+            .at(path.as_str(), SavedMobileConnection(cloned))
+            .await
+            .unwrap();
+        self.0.saved_paths.lock().unwrap().push(path.clone());
+        self.0.added_notify.notify_waiters();
+        Ok(path)
+    }
+}
+
+fn assert_default_mobile_connection(settings: &SettingsMap) {
+    let text = |section: &str, key: &str| {
+        String::try_from(settings[section][key].try_clone().unwrap()).unwrap()
+    };
+    let flag = |section: &str, key: &str| {
+        bool::try_from(settings[section][key].try_clone().unwrap()).unwrap()
+    };
+    assert_eq!(text("connection", "type"), "gsm");
+    assert_eq!(text("connection", "id"), "Mobile data");
+    assert!(flag("connection", "autoconnect"));
+    assert!(flag("gsm", "auto-config"));
+    assert!(flag("gsm", "home-only"));
+    for section in ["ipv4", "ipv6"] {
+        assert_eq!(text(section, "method"), "auto");
+        assert_eq!(
+            i64::try_from(settings[section]["route-metric"].try_clone().unwrap()).unwrap(),
+            1100
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_sim_gets_its_default_mobile_connection_when_network_manager_adds_the_modem_device()
+{
+    let mut machine = machine();
+    let modems = ObjectsWorld::default();
+    modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+    let _mm = modems
+        .serve(&machine.bus, MODEM_MANAGER, MODEM_MANAGER_PATH)
+        .await;
+    let network = MobileNetworkWorld::new(false);
+    let nm = network.serve(&machine.bus).await;
+
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, false)
+    );
+    network.wait_online_read().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        network.added_count(),
+        0,
+        "no connection is saved before NetworkManager exposes the modem device"
+    );
+
+    // ModemManager stays quiet; only NetworkManager announces the new modem device.
+    network.expose_modem_via_device_added(&nm).await;
+    let saved = network.wait_added().await;
+    assert_default_mobile_connection(&saved);
+
+    // Subsequent NetworkManager signals must not create a duplicate connection.
+    network.expose_modem_via_device_added(&nm).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(network.added_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_sim_gets_its_default_mobile_connection_when_network_manager_lists_the_modem_device(
+) {
+    let mut machine = machine();
+    let modems = ObjectsWorld::default();
+    modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+    let _mm = modems
+        .serve(&machine.bus, MODEM_MANAGER, MODEM_MANAGER_PATH)
+        .await;
+    let network = MobileNetworkWorld::new(false);
+    let nm = network.serve(&machine.bus).await;
+
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, false)
+    );
+    network.wait_online_read().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(network.added_count(), 0);
+
+    // ModemManager stays quiet; NetworkManager updates its Devices property.
+    network.expose_modem_via_devices_property(&nm).await;
+    let saved = network.wait_added().await;
+    assert_default_mobile_connection(&saved);
+    assert_eq!(network.added_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_sim_gets_its_default_mobile_connection_when_network_manager_starts_later() {
+    let mut machine = machine();
+    let modems = ObjectsWorld::default();
+    modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+    let _mm = modems
+        .serve(&machine.bus, MODEM_MANAGER, MODEM_MANAGER_PATH)
+        .await;
+
+    assert_eq!(machine.next().await, DeviceSignal::Present);
+    assert_eq!(
+        machine.next().await,
+        condition(DeviceCondition::SimPinRequired, false)
+    );
+
+    // NetworkManager comes up later with the modem device ready; ModemManager emits nothing more.
+    let network = MobileNetworkWorld::new(true);
+    let _nm = network.serve(&machine.bus).await;
+    let saved = network.wait_added().await;
+    assert_default_mobile_connection(&saved);
+    assert_eq!(network.added_count(), 1);
 }

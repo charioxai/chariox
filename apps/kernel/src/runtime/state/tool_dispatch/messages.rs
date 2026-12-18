@@ -1,7 +1,10 @@
 //! Agent parity tools for cellular SMS Messages (row 1039): owner's Room agents can read,
-//! summarise, send/reply, update incoming-SMS rules, and raise `sms_reply_approval` cards.
+//! summarise, send/reply through the person's `sms_reply_approval` card, and update incoming-SMS
+//! rules.
 use super::*;
-use crate::local::{MessagesAgentRef, MessagesCommand, MessagesRules, SmsContactRule, SmsRule};
+use crate::local::{
+    MessagesAgentRef, MessagesCommand, MessagesResult, MessagesRules, SmsContactRule, SmsRule,
+};
 use crate::transport::runtime_tools::{
     RuntimeToolResult, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY,
     MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,
@@ -131,11 +134,16 @@ impl KernelRuntimeState {
 
         let result = self.messages_agent_request(session, agent, command).await?;
         self.authorize_current_external_response()?;
-        let payload =
+        let mut payload =
             serde_json::to_value(&result).map_err(|error| DaemonError::LocalTransport {
                 operation: "serialize messages tool result",
                 message: error.to_string(),
             })?;
+        if let MessagesResult::ApprovalRequested { card_id, .. } = &result {
+            payload["status"] = serde_json::Value::String(format!(
+                "Waiting for the person to confirm on card {card_id}: nothing is sent until they tap Send. Your inbox gets an `sms_send_answered` event when they send or cancel it; do not send it again meanwhile."
+            ));
+        }
         Ok(RuntimeToolResult { ok: true, payload })
     }
 }

@@ -163,6 +163,125 @@ async fn a_sub_agent_loads_only_its_inbox_tools_and_finds_the_rest_on_demand() {
     assert!(!always_load(vault_generate));
 }
 
+/// Row 1248: a voice conversation adds nothing to an agent's catalog. Ending one comes with the
+/// talk card (waiting for its decision) as one on-demand tool, inside the committed budget.
+#[tokio::test]
+async fn voice_conversations_add_no_tool_to_the_agent_catalog() {
+    for (provider, model) in [("claude", "sonnet"), ("codex", "gpt-6.2-sol")] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let voice: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name.starts_with("chariox.voice"))
+            .collect();
+        assert!(voice.is_empty(), "{provider}: {voice:?}");
+    }
+}
+
+/// Rows 1139–1141: the Files, Notifications and Machines buttons are room commands found through
+/// chariox.commands.docs, so no provider's catalog lists them.
+#[tokio::test]
+async fn service_commands_add_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| {
+                [
+                    "chariox.files.manage",
+                    "chariox.notifications",
+                    "chariox.machines.manage",
+                ]
+                .iter()
+                .any(|tool| name == tool || *name == tool.replace('.', "_"))
+            })
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+}
+
+/// Row 1157: Camera is an on-demand room command found through `chariox.commands.docs`,
+/// so no provider's MCP catalog lists a `chariox.device.camera` tool.
+#[tokio::test]
+async fn camera_room_command_adds_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name == "chariox.device.camera" || name == "chariox_device_camera")
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+    let docs = crate::runtime::metaagent_command_registry::list_commands(
+        crate::transport::runtime_tools::MetaCommandListArgs {
+            tag: Some("camera".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        docs.iter().any(|doc| doc["name"] == "camera"),
+        "camera must be discoverable via chariox.commands.docs"
+    );
+    let tokens: Vec<String> = ["camera", "status"].into_iter().map(Into::into).collect();
+    assert!(
+        crate::runtime::room_tool_admission::command(&tokens).is_ok(),
+        "camera room command must be admitted on the regular room surface"
+    );
+}
+
+/// Row 1064: `vault uses` is an on-demand room command found through `chariox.commands.docs`,
+/// so no provider catalog lists `chariox.vault.uses` and Claude/Codex counts and JSON bytes stay
+/// within the committed context budget.
+#[tokio::test]
+async fn vault_uses_room_command_adds_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name == "chariox.vault.uses" || name == "chariox_vault_uses")
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+    let budget: Value = serde_json::from_str(BUDGET).expect("valid agent_context_budget.json");
+    let (_, claude_tools) = claude_catalog(false).await;
+    let (_, codex_tools) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
+    assert!(
+        claude_tools.len() <= budget["claude_tools_listed"].as_u64().unwrap() as usize,
+        "claude_tools_listed {} exceeds budget",
+        claude_tools.len()
+    );
+    assert!(
+        bytes(&claude_tools) <= budget["claude_tools_list_json_bytes"].as_u64().unwrap() as usize,
+        "claude_tools_list_json_bytes {} exceeds budget",
+        bytes(&claude_tools)
+    );
+    assert!(
+        codex_tools.len() <= budget["codex_tools_listed"].as_u64().unwrap() as usize,
+        "codex_tools_listed {} exceeds budget",
+        codex_tools.len()
+    );
+    assert!(
+        bytes(&codex_tools) <= budget["codex_tools_list_json_bytes"].as_u64().unwrap() as usize,
+        "codex_tools_list_json_bytes {} exceeds budget",
+        bytes(&codex_tools)
+    );
+}
+
 /// Budget for what a Claude agent's context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]
@@ -608,4 +727,23 @@ async fn antigravity_tools_find_returns_schema_and_calls_found_tool_in_same_turn
         !listed_names(&after_err).contains(&"chariox_nonexistent_tool".to_owned()),
         "rejected tool must never be added to tools/list"
     );
+}
+
+/// Row 1144: Archived Rooms is the `archived-rooms` room command, so no provider's catalog lists a
+/// tool for it.
+#[tokio::test]
+async fn archived_rooms_command_adds_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| name == "chariox.rooms.archived" || name == "chariox_rooms_archived")
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
 }

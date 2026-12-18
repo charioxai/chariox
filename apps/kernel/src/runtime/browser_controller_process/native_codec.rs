@@ -296,11 +296,12 @@ done
         let mut load = std::process::Command::new("/bin/sh");
         load.args([
             "-c",
-            "echo \"${LD_LIBRARY_PATH-none} ${CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER-none}\"",
+            "echo \"${LD_LIBRARY_PATH-none} ${CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER-none} ${LIBVA_DRIVERS_PATH-none}\"",
         ]);
         let environment = [
             ("LD_LIBRARY_PATH", "/opt/ffmpeg59/lib"),
             ("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER", "libx264"),
+            ("LIBVA_DRIVERS_PATH", "/usr/lib/x86_64-linux-gnu/dri"),
         ]
         .map(|(key, value)| {
             (
@@ -312,7 +313,7 @@ done
             run_native_codec_probe(load, environment, Duration::from_secs(10));
         assert_eq!(
             (status, String::from_utf8_lossy(&stdout).trim()),
-            (0, "none libx264")
+            (0, "none libx264 /usr/lib/x86_64-linux-gnu/dri")
         );
     }
 }

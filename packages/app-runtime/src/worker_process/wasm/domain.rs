@@ -37,6 +37,9 @@ impl ResourceDomain for WasmDomain {
     fn verify_before_continue(&mut self, pid: libc::pid_t) -> Result<(), WorkerError> {
         self.process.verify(pid)
     }
+    fn needs_periodic_check(&self) -> bool {
+        false
+    }
     fn terminate(&mut self, pid: libc::pid_t) {
         self.process.terminate(pid);
     }

@@ -667,7 +667,14 @@ test("managed slice broker quarantines a corrupt archive generation and never an
   assert.deepEqual(await readdir(backupDirectory), [basename(moved)])
   assert.equal(await readFile(join(moved, "home.tar.zst"), "utf8"), "corrupted archive")
   // The moved generation is no longer an archive anyone can verify or restore.
-  assert.notEqual(run("home_archive_verify").status, 0)
+  const secondVerify = run("home_archive_verify")
+  assert.notEqual(secondVerify.status, 0)
+  assert.match(secondVerify.stderr, /already quarantined as corrupt/i)
+  assert.doesNotMatch(secondVerify.stderr, /ENOENT|\/proc\//)
+  const secondQuarantine = run("home_archive_quarantine")
+  assert.notEqual(secondQuarantine.status, 0)
+  assert.match(secondQuarantine.stderr, /already quarantined as corrupt/i)
+  assert.doesNotMatch(secondQuarantine.stderr, /ENOENT|\/proc\//)
 })
 
 test("managed slice broker quarantines a generation whose metadata cannot be parsed or has the wrong keys", {

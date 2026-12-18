@@ -45,11 +45,20 @@ impl CommandRouter {
         {
             return Ok(Some(placed));
         }
+        if let Some(placed) = self
+            .dispatch_workflow_run_placed(provider_run, session, caller, command, tokens)
+            .await
+        {
+            return Ok(Some(placed));
+        }
         if tokens.first().map(String::as_str) != Some("agent") {
             return Ok(None);
         }
         let args = tokens.get(2..).unwrap_or_default();
         Ok(match tokens.get(1).map(String::as_str) {
+            Some("status") => {
+                Some(self.dispatch_meta_agent_status_command(session, caller, command, args))
+            }
             Some("usage") if !args.is_empty() => {
                 let result = async {
                     let (target_session_id, target_agent_id) = match args {
@@ -748,6 +757,46 @@ impl CommandRouter {
         )
     }
 
+    /// `agent status <agent-ref> [--before <job-id>]`: routes directly to `chariox.get_session_agent`.
+    fn dispatch_meta_agent_status_command(
+        &self,
+        session: &crate::session::RuntimeSession,
+        caller: &crate::agent::AgentInstance,
+        command: &str,
+        args: &[String],
+    ) -> RuntimeToolResult {
+        let arguments = match args {
+            [agent] => serde_json::json!({ "agent": agent }),
+            [agent, flag, before] if flag == "--before" => {
+                serde_json::json!({ "agent": agent, "before": before })
+            }
+            _ => {
+                return meta_command_failure_result(
+                    command,
+                    meta_command_error("usage: agent status <agent-ref> [--before <job-id>]"),
+                );
+            }
+        };
+        match self
+            .runtime_state
+            .get_session_agent_for_room_command(session.id(), caller, arguments)
+        {
+            Ok(status) if status.ok => RuntimeToolResult {
+                ok: true,
+                payload: serde_json::json!({
+                    "command": command,
+                    "response": status.payload,
+                }),
+            },
+            Ok(mut refused) => {
+                refused.payload["command"] =
+                    super::result::redacted_meta_command_for_payload(command).into();
+                refused
+            }
+            Err(error) => meta_command_failure_result(command, error),
+        }
+    }
+
     /// `agent revoke <agent> watched-process` withdraws the standing approval a person gave an agent
     /// below the caller with "Allow for this agent": its next watched command asks again.
     fn meta_agent_revoke_result(
@@ -985,10 +1034,20 @@ impl CommandRouter {
                     &args[1..].join(" "),
                 );
                 return Ok(match result {
-                    Ok(status) => RuntimeToolResult {
-                        ok: status == ChildDecisionStatus::Answered,
-                        payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":{"type":"ChildDecision","status":status}}),
-                    },
+                    Ok(status) => {
+                        let mut response =
+                            serde_json::json!({"type": "ChildDecision", "status": status});
+                        if status == ChildDecisionStatus::Dismissed {
+                            response["agent_waiting"] = true.into();
+                        }
+                        RuntimeToolResult {
+                            ok: matches!(
+                                status,
+                                ChildDecisionStatus::Answered | ChildDecisionStatus::Dismissed
+                            ),
+                            payload: serde_json::json!({"command":super::result::redacted_meta_command_for_payload(command),"response":response}),
+                        }
+                    }
                     Err(error) => meta_command_failure_result(command, error),
                 });
             }
@@ -1039,14 +1098,20 @@ impl CommandRouter {
                 ));
             }
         };
+        let mut response = serde_json::json!({"type": "ChildDecision", "status": status});
+        if status == ChildDecisionStatus::Dismissed {
+            response["agent_waiting"] = true.into();
+        }
         Ok(RuntimeToolResult {
             ok: matches!(
                 status,
-                ChildDecisionStatus::Answered | ChildDecisionStatus::Passed
+                ChildDecisionStatus::Answered
+                    | ChildDecisionStatus::Dismissed
+                    | ChildDecisionStatus::Passed
             ),
             payload: serde_json::json!({
                 "command": super::result::redacted_meta_command_for_payload(command),
-                "response": {"type": "ChildDecision", "status": status},
+                "response": response,
             }),
         })
     }

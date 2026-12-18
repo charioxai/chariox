@@ -267,7 +267,7 @@ jobs:
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
 
       - name: Build pinned LGPL FFmpeg display codec libraries
         run: |
@@ -284,6 +284,12 @@ jobs:
       - name: Format check
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
         run: cargo fmt --all --check
+
+      - name: Check non-test kernel binaries
+        if: matrix.suite == 'workspace' && matrix.part == 'checks'
+        # Verify production binaries compile without #[cfg(test)] or debug_assertions
+        # before merge or ARM64 release builds (metadata check only; no LLVM codegen/linking).
+        run: cargo check --locked --release -p chariox-kernel --bin chariox-kernel --bin chariox-cli
 
       - name: Performance drills
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
@@ -308,6 +314,19 @@ jobs:
           node scripts/clippy-changed-lines-gate.mjs
         env:
           CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
+
+      - name: Kernel library with the off-Linux device module
+        if: matrix.suite == 'workspace' && matrix.part == 'checks'
+        # macOS and Windows build apps/kernel/src/device/unsupported.rs instead of
+        # device/mod.rs; this cfg selects it on Linux, so a method the shared code
+        # calls but only the Linux module has fails here, not first on a Mac.
+        # -D warnings also holds that module free of code only Linux uses; the
+        # rest of the kernel's off-Linux warnings need a real Mac to see.
+        # Its own target dir keeps the different RUSTFLAGS out of the cached one.
+        run: cargo check --locked -p chariox-kernel --lib
+        env:
+          RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
+          CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target
 
       - name: Install official provider test harnesses
         run: |

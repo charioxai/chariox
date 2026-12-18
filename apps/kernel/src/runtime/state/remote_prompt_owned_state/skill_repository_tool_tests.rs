@@ -99,7 +99,10 @@ async fn an_agent_resolves_repository_imports_and_updates_through_manage_skills(
         )
         .await;
     assert!(
-        format!("{stale:?}").contains("current prompt_id"),
+        format!("{stale:?}").contains(&format!(
+            "earlier turn. This turn's origin_prompt_id is `{}`",
+            prompt.id()
+        )),
         "{stale:?}"
     );
 }

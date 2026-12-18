@@ -75,15 +75,17 @@ impl KernelRuntimeState {
         expected: crate::config::PersistedCloudRelayProfile,
         profile: crate::config::PersistedCloudRelayProfile,
         token: String,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::config::PersistedCloudRelayProfile, DaemonError> {
         self.with_authorized_app_side_effect(move |app| {
-            if app.config().cloud_relay.as_ref() != Some(&expected) {
-                if let Some(removal) = app
-                    .config()
-                    .cloud_relay
-                    .as_ref()
-                    .and_then(|profile| profile.kernel_removal())
-                {
+            // Pairing also starts an automatic connection. It can change the expiry
+            // while this request is in flight, but a removal must still win.
+            let matches = |current: &crate::config::PersistedCloudRelayProfile| {
+                crate::runtime::projection::same_cloud_enrollment(current, &expected)
+                    && current.kernel_removal_pending == expected.kernel_removal_pending
+            };
+            let current = app.config().cloud_relay.as_ref();
+            if !current.is_some_and(matches) {
+                if let Some(removal) = current.and_then(|profile| profile.kernel_removal()) {
                     return Err(
                         crate::runtime::cloud_relay_control::cloud_kernel_removal_error(
                             "connect Cloud relay",
@@ -97,9 +99,23 @@ impl KernelRuntimeState {
                         .into(),
                 });
             }
-            app.persist_cloud_relay_token(profile, token)?;
+            // The connector may already be using a newer renewal whose save is queued.
+            // Persist and report the same token expiry, even if this response arrived last.
+            let active = app.config_projection_store().snapshot();
+            let (profile, token) = match (active.cloud_relay, active.relay_token) {
+                (Some(newer), Some(token))
+                    if matches(&newer)
+                        && active.relay_url.as_deref() == Some(newer.relay_url.as_str())
+                        && newer.token_expires_at_ms > expected.token_expires_at_ms
+                        && newer.token_expires_at_ms > profile.token_expires_at_ms =>
+                {
+                    (newer, token)
+                }
+                _ => (profile, token),
+            };
+            app.persist_cloud_relay_token(profile.clone(), token)?;
             app.invalidate_provider_catalog_cache();
-            Ok(())
+            Ok(profile)
         })
         .await
     }

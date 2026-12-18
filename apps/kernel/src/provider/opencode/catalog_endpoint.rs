@@ -11,7 +11,11 @@ use crate::provider::startup_diagnostic::ProviderStartupDiagnostic;
 use crate::provider::OpenCodeClient;
 
 pub(crate) const OPENCODE_CATALOG_START: &str = "start OpenCode catalog";
-const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// Row 1362: OpenCode's catalog and installed-skills results are cached in memory and on disk
+// (6 h TTL), so keep the helper daemon warm strictly above the 30 s cold-bootstrap HTTP read
+// timeout in `opencode_client/http.rs` (preventing mid-request kills on slower ARM64 hosts)
+// while retiring it well below the old 60 s window once idle.
+const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const OPENCODE_CATALOG_MAX_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(in crate::provider) struct OpenCodeCatalogStartup {
@@ -74,25 +78,38 @@ impl OpenCodeCatalogStartup {
     }
 
     fn version(&self) -> Option<String> {
-        let command = crate::provider::managed_isolated_utility_command(
-            self.executable.clone(),
-            vec!["--version".into()],
-            BTreeMap::new(),
-            None,
-            "opencode:version",
+        crate::provider::cached_provider_version_probe(
+            "opencode:catalog-version",
+            std::path::Path::new(&self.executable),
+            || {
+                let command = crate::provider::managed_isolated_utility_command(
+                    self.executable.clone(),
+                    vec!["--version".into()],
+                    BTreeMap::new(),
+                    None,
+                    "opencode:version",
+                )
+                .map_err(|error| error.to_string())?;
+                let output = crate::runtime::bounded_process::capture::capture(
+                    command,
+                    Duration::from_secs(2),
+                )
+                .map_err(|error| format!("{error:?}"))?;
+                let version = std::str::from_utf8(&output.stdout)
+                    .map_err(|_| "invalid utf8".to_string())?
+                    .trim();
+                (output.status.success()
+                    && version.len() <= 32
+                    && version.split('.').count() == 3
+                    && version.split('.').all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    }))
+                .then(|| version.to_string())
+                .ok_or_else(|| "invalid opencode version".to_string())
+            },
+            std::convert::identity,
         )
-        .ok()?;
-        let output =
-            crate::runtime::bounded_process::capture::capture(command, Duration::from_secs(2))
-                .ok()?;
-        let version = std::str::from_utf8(&output.stdout).ok()?.trim();
-        (output.status.success()
-            && version.len() <= 32
-            && version.split('.').count() == 3
-            && version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
-        .then(|| version.to_string())
+        .ok()
     }
 }
 
@@ -154,10 +171,13 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         .and_then(|(_, port)| port.parse().ok())
                         .expect("managed OpenCode port"),
                 };
-                let mut launch =
-                    crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                let launch = crate::provider::apply_managed_provider_isolation(launch, &request)?;
                 #[cfg(target_os = "linux")]
-                bind_launch_to_parent_death(&mut launch);
+                let launch = {
+                    let mut launch = launch;
+                    bind_launch_to_parent_death(&mut launch);
+                    launch
+                };
                 let mut command = crate::provider::command_from_provider_launch(launch)?;
                 command
                     .stdin(Stdio::null())
@@ -183,6 +203,10 @@ pub(crate) fn ensure_opencode_account_endpoint(
 }
 
 pub(crate) fn invalidate_opencode_account_endpoint(owner_user_id: &str, account_profile: &str) {
+    super::catalog_cache::invalidate_opencode_catalog_and_skills_cache(
+        owner_user_id,
+        account_profile,
+    );
     if let Some(endpoints) = OPENCODE_ACCOUNT_ENDPOINTS.get() {
         endpoints.invalidate(format!("{owner_user_id}\0{account_profile}"));
     }

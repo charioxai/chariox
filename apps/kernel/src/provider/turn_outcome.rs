@@ -91,7 +91,7 @@ impl TurnOutcomeKind {
             Self::ProviderCrashed => "Provider stopped unexpectedly",
             Self::Network => "Network problem",
             Self::ModelRefused => "The model refused the request",
-            Self::StreamEnded => "The provider stream ended before the turn completed",
+            Self::StreamEnded => "The provider stopped before finishing the reply",
             Self::Other => "Provider error",
         }
     }
@@ -198,7 +198,11 @@ impl TurnOutcome {
                 "Wait for the limit to reset or choose another model or account, then send the request again."
             }
             (TurnOutcomeKind::SignInRequired, _) => {
-                "Sign in again in Provider Accounts, then send the request again."
+                if self.reason.to_lowercase().contains("verif") {
+                    "Complete the provider's account verification in your browser, then send the request again."
+                } else {
+                    "Sign in again in Provider Accounts, then send the request again."
+                }
             }
             (TurnOutcomeKind::ProviderCrashed, _) => {
                 "The provider process ended; send the request again to start it."
@@ -264,14 +268,14 @@ impl TurnOutcome {
             TurnOutcomeKind::Completed
             | TurnOutcomeKind::AnsweredInTurn
             | TurnOutcomeKind::Cancelled => "",
-            TurnOutcomeKind::InterruptedByRestart => "The kernel restarted during this turn.",
+            TurnOutcomeKind::InterruptedByRestart => "Chariox restarted during this turn.",
             TurnOutcomeKind::Overloaded => "The provider is at capacity.",
             TurnOutcomeKind::UsageLimit => "The provider's usage limit was reached.",
             TurnOutcomeKind::SignInRequired => "The provider needs you to sign in.",
             TurnOutcomeKind::ProviderCrashed => "The provider process stopped unexpectedly.",
             TurnOutcomeKind::Network => "The connection to the provider was interrupted.",
             TurnOutcomeKind::ModelRefused => "The model refused the request.",
-            TurnOutcomeKind::StreamEnded => "The provider stream ended before the turn completed.",
+            TurnOutcomeKind::StreamEnded => "The provider stopped before finishing the reply.",
             TurnOutcomeKind::Other | TurnOutcomeKind::Unknown => {
                 "The provider could not complete this request."
             }
@@ -357,6 +361,7 @@ impl TurnOutcome {
         let text = text
             .strip_prefix("Provider reported a resource limit: ")
             .unwrap_or(text);
+        let text = text.trim_start_matches('⚠').trim_start();
         if adapter_key == "opencode" && text == super::opencode_runtime::NATIVE_PERMISSION_DENIED {
             return Self::cancelled();
         }
@@ -372,6 +377,8 @@ impl TurnOutcome {
                 failure.retryable = retryable;
             }
             failure
+        } else if let Some(outcome) = classify_raw_api_status_error(text) {
+            outcome
         } else {
             Self::classify_words(adapter_key, text)
         };
@@ -401,6 +408,8 @@ impl TurnOutcome {
                 "authentication required",
                 "invalid authentication",
                 "unauthorized",
+                "verification required",
+                "verify your account",
             ])
         {
             (TurnOutcomeKind::SignInRequired, false)
@@ -413,6 +422,10 @@ impl TurnOutcome {
             "closed its stream before",
             "stream ended early",
             "stream ended without",
+            "stopped responding",
+            "stopped without sending a reply",
+            "stopped before finishing the reply",
+            "finished without sending a reply",
         ]) {
             (TurnOutcomeKind::StreamEnded, true)
         } else if is_opencode_local_server_stall(adapter_key, &normalized) {
@@ -421,6 +434,7 @@ impl TurnOutcome {
             "exited before",
             "exited unexpectedly",
             "provider process exited",
+            "stopped unexpectedly",
             "terminated by signal",
             "crashed",
         ]) {
@@ -479,6 +493,89 @@ impl TurnOutcome {
             Self::of(cause, retryable, &reason)
         }
     }
+}
+
+fn classify_raw_api_status_error(message: &str) -> Option<TurnOutcome> {
+    let trimmed = message.trim().trim_start_matches('⚠').trim_start();
+    let normalized = trimmed.to_lowercase();
+    let has_raw_code_wrapper = normalized.contains("(code 400)")
+        || normalized.contains("(code 401)")
+        || normalized.contains("(code 403)")
+        || normalized.contains("(code 404)")
+        || normalized.contains("(code 409)")
+        || normalized.contains("(code 429)")
+        || normalized.contains("(code 500)")
+        || normalized.contains("(code 503)")
+        || normalized.contains("(code 504)")
+        || normalized.contains("requested entity was not found");
+    if !has_raw_code_wrapper {
+        return None;
+    }
+    if normalized.starts_with("unauthenticated")
+        || normalized.starts_with("permission_denied")
+        || normalized.contains("(code 401)")
+        || normalized.contains("(code 403)")
+    {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::SignInRequired,
+            false,
+            "The provider rejected this account's authorization.",
+        ));
+    }
+    if normalized.starts_with("not_found")
+        || normalized.contains("(code 404)")
+        || normalized.contains("requested entity was not found")
+    {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Other,
+            false,
+            "The provider could not find the requested model or account resource.",
+        ));
+    }
+    if normalized.starts_with("resource_exhausted") || normalized.contains("(code 429)") {
+        return Some(TurnOutcome::provider_failure(
+            TurnOutcomeKind::UsageLimit,
+            true,
+        ));
+    }
+    if normalized.starts_with("unavailable") || normalized.contains("(code 503)") {
+        return Some(TurnOutcome::provider_failure(
+            TurnOutcomeKind::Overloaded,
+            true,
+        ));
+    }
+    if normalized.starts_with("deadline_exceeded") || normalized.contains("(code 504)") {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Network,
+            true,
+            "The request to the provider timed out.",
+        ));
+    }
+    if normalized.starts_with("internal") || normalized.contains("(code 500)") {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Other,
+            true,
+            "The provider returned an internal server error.",
+        ));
+    }
+    if normalized.starts_with("invalid_argument")
+        || normalized.starts_with("failed_precondition")
+        || normalized.contains("(code 400)")
+    {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::ModelRefused,
+            false,
+            "The provider rejected this request.",
+        ));
+    }
+    if normalized.starts_with("aborted") || normalized.contains("(code 409)") {
+        return Some(TurnOutcome::of(
+            TurnOutcomeKind::Other,
+            true,
+            "The provider aborted this request.",
+        ));
+    }
+    None
 }
 
 fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
@@ -721,7 +818,9 @@ fn failure_for_code(code: &str, message: &str) -> Option<(TurnOutcomeKind, bool)
         "unauthorized"
         | "authentication_failed"
         | "oauth_org_not_allowed"
-        | "provider_auth_error" => (SignInRequired, false),
+        | "provider_auth_error"
+        | "provider_authentication_failed"
+        | "refresh_token_invalidated" => (SignInRequired, false),
         "http_connection_failed"
         | "response_stream_connection_failed"
         | "response_stream_disconnected"
@@ -919,13 +1018,12 @@ mod tests {
                 provider: "codex".into(),
                 account_name: "Copied account 30fea6f9".into(),
                 requester: None,
+                usage: None,
             },
         );
         assert_eq!(exhausted.kind, TurnOutcomeKind::UsageLimit);
         assert!(!exhausted.retryable);
-        assert!(exhausted
-            .reason
-            .contains("usage allowance and credits are exhausted"));
+        assert!(exhausted.reason.contains("usage allowance is exhausted"));
 
         let unauth = TurnOutcome::from_admission_error(
             "codex",
@@ -934,6 +1032,7 @@ mod tests {
                 provider: "codex".into(),
                 account_name: "default".into(),
                 requester: None,
+                usage: None,
             },
         );
         assert_eq!(unauth.kind, TurnOutcomeKind::SignInRequired);
@@ -943,7 +1042,7 @@ mod tests {
             "codex",
             &DaemonError::LocalTransport {
                 operation: "submit prompt",
-                message: "codex account `work`: usage allowance and credits are exhausted; select another account in Provider Accounts".into(),
+                message: "codex account `work`: usage allowance is exhausted; select another account in Provider Accounts".into(),
             },
         );
         assert_eq!(wrapped_usage.kind, TurnOutcomeKind::UsageLimit);
@@ -1083,5 +1182,141 @@ mod tests {
             "Upstream request failed while loading input_schema cache: temporary EOF",
         );
         assert_ne!(unrelated.kind, TurnOutcomeKind::ModelRefused);
+    }
+
+    #[test]
+    fn row1150_raw_antigravity_api_status_errors_translate_to_plain_product_words() {
+        let not_found = TurnOutcome::classify(
+            "antigravity",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found",
+        );
+        assert_eq!(not_found.kind, TurnOutcomeKind::Other);
+        assert!(!not_found.retryable);
+        assert!(
+            !not_found.reason.contains("NOT_FOUND")
+                && !not_found.reason.contains("404")
+                && !not_found.reason.contains("⚠")
+                && !not_found.reason.contains("Requested entity"),
+            "raw provider error leaked into TurnOutcome.reason: {}",
+            not_found.reason
+        );
+        let notice = not_found.notice();
+        assert!(
+            notice.contains("could not find the requested model or account resource")
+                && notice.contains("Check the provider account and model settings"),
+            "unexpected notice: {notice}"
+        );
+
+        let denied = TurnOutcome::classify(
+            "antigravity",
+            "⚠ PERMISSION_DENIED (code 403): Caller does not have permission",
+        );
+        assert_eq!(denied.kind, TurnOutcomeKind::SignInRequired);
+        assert!(!denied.reason.contains("PERMISSION_DENIED") && !denied.reason.contains("403"));
+
+        let quota = TurnOutcome::classify(
+            "antigravity",
+            "⚠ RESOURCE_EXHAUSTED (code 429): Quota exceeded",
+        );
+        assert_eq!(quota.kind, TurnOutcomeKind::UsageLimit);
+        assert!(!quota.reason.contains("RESOURCE_EXHAUSTED") && !quota.reason.contains("429"));
+    }
+
+    #[test]
+    fn provider_failure_defaults_and_auth_or_root_notices_contain_no_internal_jargon() {
+        let forbidden = [
+            "kernel",
+            "runtime events",
+            "bounded recovery",
+            "bounded restart",
+            "refresh_token_invalidated",
+            "provider_authentication_failed",
+            "provider stream ended",
+            "runtime unresponsive",
+        ];
+        for kind in [
+            TurnOutcomeKind::InterruptedByRestart,
+            TurnOutcomeKind::Overloaded,
+            TurnOutcomeKind::UsageLimit,
+            TurnOutcomeKind::SignInRequired,
+            TurnOutcomeKind::ProviderCrashed,
+            TurnOutcomeKind::Network,
+            TurnOutcomeKind::ModelRefused,
+            TurnOutcomeKind::StreamEnded,
+            TurnOutcomeKind::Other,
+        ] {
+            let notice = TurnOutcome::provider_failure(kind, true).notice();
+            let lower = notice.to_ascii_lowercase();
+            for term in forbidden {
+                assert!(
+                    !lower.contains(term),
+                    "provider_failure({kind:?}) leaked `{term}` in `{notice}`"
+                );
+            }
+        }
+
+        let auth_raw = super::super::classify_provider_terminal_failure_text(
+            "codex",
+            "HTTP 401 Unauthorized after refresh",
+        )
+        .expect("auth failure should classify");
+        assert!(
+            super::super::renewal_failure::oauth_renewal_evidence(&auth_raw),
+            "internal renewal evidence must stay intact for recovery: `{auth_raw}`"
+        );
+        let auth_outcome = TurnOutcome::classify("codex", &auth_raw);
+        assert_eq!(auth_outcome.kind, TurnOutcomeKind::SignInRequired);
+        let auth_notice = auth_outcome.notice();
+        for term in forbidden {
+            assert!(
+                !auth_notice.to_ascii_lowercase().contains(term),
+                "auth notice leaked `{term}`: `{auth_notice}`"
+            );
+        }
+
+        let root_raw = super::super::classify_provider_terminal_failure_text(
+            "claude",
+            "--dangerously-skip-permissions cannot be used with root/sudo privileges",
+        )
+        .expect("root refusal should classify");
+        let root_outcome = TurnOutcome::classify("claude", &root_raw);
+        let root_notice = root_outcome.notice();
+        for term in forbidden {
+            assert!(
+                !root_notice.to_ascii_lowercase().contains(term),
+                "root notice leaked `{term}`: `{root_notice}`"
+            );
+        }
+
+        for (adapter, reason) in [
+            (
+                "claude",
+                "Claude stopped responding, so this request was stopped.",
+            ),
+            (
+                "antigravity",
+                "Antigravity stopped responding, so this request was stopped.",
+            ),
+            (
+                "opencode",
+                "OpenCode stopped without sending a reply, so this request was stopped.",
+            ),
+            (
+                "codex",
+                "Codex stopped responding before finishing the reply.",
+            ),
+        ] {
+            let outcome = TurnOutcome::classify(adapter, reason);
+            assert_eq!(
+                (outcome.kind, outcome.retryable),
+                (TurnOutcomeKind::StreamEnded, true),
+                "{adapter} plain-word stop must classify as retryable StreamEnded: {outcome:?}"
+            );
+            assert!(
+                !outcome.notice().contains("Check the provider account"),
+                "{adapter} plain-word stop must not blame account settings: `{}`",
+                outcome.notice()
+            );
+        }
     }
 }

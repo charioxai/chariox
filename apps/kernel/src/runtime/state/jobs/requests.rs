@@ -418,14 +418,13 @@ pub(super) fn validate(request: &RunJobRequest) -> Result<Vec<String>, DaemonErr
         crate::local::JobCommand::Argv(argv) => argv.clone(),
         crate::local::JobCommand::Shell(line) => vec!["/bin/sh".into(), "-lc".into(), line.clone()],
     };
-    if command.is_empty()
-        || command.len() > 64
-        || command[0].is_empty()
-        || command.iter().any(|s| s.len() > 4096 || s.contains('\0'))
-    {
-        return Err(ledger::error(
-            "command requires 1-64 arguments, each at most 4096 bytes",
-        ));
+    if !crate::room_exec::validate_command_argv(&command) {
+        return Err(ledger::error(format!(
+            "command requires 1-{} arguments, each at most {} bytes and {} bytes total",
+            crate::room_exec::MAX_COMMAND_ARGS,
+            crate::room_exec::MAX_COMMAND_ARG_BYTES,
+            crate::room_exec::MAX_COMMAND_TOTAL_BYTES,
+        )));
     }
     Ok(command)
 }

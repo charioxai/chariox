@@ -1470,6 +1470,12 @@ impl KernelRuntimeState {
         }
         let agent = result?;
         let applies = self.settle_settings_change(&before, &agent, &context, active_turn)?;
+        // If an active turn finished between `active_turn` inspection and marking the run stale,
+        // retire the now-idle stale process cleanly instead of leaving it behind.
+        if active_turn && original.remote_execution().is_none() {
+            self.retire_stale_local_run_after_turn_end(session_id, agent_id)
+                .await;
+        }
         Ok((agent, applies))
     }
 

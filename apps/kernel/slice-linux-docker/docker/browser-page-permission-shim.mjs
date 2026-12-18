@@ -7,10 +7,11 @@
 export function installPagePermissionShim(bindingName, responseSlot) {
   const slot = Symbol.for(responseSlot);
   if (Object.hasOwn(globalThis, slot)) return;
-  const binding = globalThis[bindingName];
-  if (typeof binding !== 'function') return;
+  const blockedOnly = bindingName === null;
+  const binding = blockedOnly ? null : globalThis[bindingName];
+  if (!blockedOnly && typeof binding !== 'function') return;
   // The binding was only needed to capture the function; no page script can find it by name.
-  delete globalThis[bindingName];
+  if (!blockedOnly) delete globalThis[bindingName];
   const nativeSource = new WeakMap();
   const define = (target, key, change) => {
     const descriptor = Object.getOwnPropertyDescriptor(target, key);
@@ -45,7 +46,7 @@ export function installPagePermissionShim(bindingName, responseSlot) {
   let serial = 0;
   const pending = new Map(), states = new Map(), statuses = new Map(), statusNames = new WeakMap();
   const blocked = new Set(['camera', 'microphone', 'display-capture']);
-  const covered = new Set(['geolocation', 'notifications', 'clipboard-read', ...blocked]);
+  const covered = blockedOnly ? blocked : new Set(['geolocation', 'notifications', 'clipboard-read', ...blocked]);
   const state = name => blocked.has(name) ? 'denied' : states.get(name) ?? 'prompt';
   const update = (name, value) => {
     const old = state(name); states.set(name, value);
@@ -55,10 +56,14 @@ export function installPagePermissionShim(bindingName, responseSlot) {
       else statuses.get(name).delete(ref);
     }
   };
-  Object.defineProperty(globalThis, slot, {value:(id, value, permission) => {
+  Object.defineProperty(globalThis, slot, {value: blockedOnly ? () => {} : (id, value, permission) => {
     if (id === null && covered.has(permission)) { update(permission, value); return; }
     const item = pending.get(id); if (!item) return;
-    pending.delete(id); clearTimeout(item.timer); update(item.permission, value); item.resolve(value);
+    pending.delete(id);
+    if (item.timer != null) clearTimeout(item.timer);
+    item.cleanup?.();
+    if (item.permission !== 'passkey') update(item.permission, value);
+    item.resolve(value);
   }});
   const ask = (permission, op = 'request') => new Promise(resolve => {
     if (blocked.has(permission)) { resolve('denied'); return; }
@@ -71,8 +76,27 @@ export function installPagePermissionShim(bindingName, responseSlot) {
     catch { globalThis[slot](id, 'denied'); }
   });
   const denied = () => new DOMException('Permission denied', 'NotAllowedError');
+  const passkeyCancelled = () => new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError');
+  const passkeyAborted = signal => signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError');
   const unavailable = () => new DOMException('Camera, microphone and screen capture are unavailable in this browser', 'NotAllowedError');
   const rejected = error => Promise.reject(error);
+  const requestPasskey = signal => new Promise((_resolve, reject) => {
+    if (signal?.aborted) { reject(passkeyAborted(signal)); return; }
+    const id = String(++serial);
+    const onAbort = () => {
+      const item = pending.get(id); if (!item) return;
+      pending.delete(id); item.cleanup?.();
+      try { binding(JSON.stringify({id, permission:'passkey', op:'cancel'})); } catch { /* context closing */ }
+      reject(passkeyAborted(signal));
+    };
+    const cleanup = signal && typeof signal.addEventListener === 'function'
+      ? () => signal.removeEventListener('abort', onAbort)
+      : null;
+    if (cleanup) signal.addEventListener('abort', onAbort, {once:true});
+    pending.set(id, {permission:'passkey', timer:null, cleanup, resolve:() => reject(passkeyCancelled())});
+    try { binding(JSON.stringify({id, permission:'passkey', op:'request'})); }
+    catch { globalThis[slot](id, 'denied'); }
+  });
 
   if (globalThis.Permissions) {
     wrapMethod(Permissions.prototype, 'query', query => function (descriptor) {
@@ -89,7 +113,7 @@ export function installPagePermissionShim(bindingName, responseSlot) {
       return name === undefined ? Reflect.apply(getState, this, []) : state(name);
     });
   }
-  if (globalThis.Geolocation) {
+  if (!blockedOnly && globalThis.Geolocation) {
     const proto = Geolocation.prototype;
     const watches = new Map(); let watchId = 0;
     const refuse = error => error?.({code:1, PERMISSION_DENIED:1, POSITION_UNAVAILABLE:2, TIMEOUT:3, message:'Geolocation permission denied'});
@@ -109,7 +133,7 @@ export function installPagePermissionShim(bindingName, responseSlot) {
       if (native != null) Reflect.apply(clear, this, [native]);
     });
   }
-  if (globalThis.Notification) {
+  if (!blockedOnly && globalThis.Notification) {
     const nativePermission = Object.getOwnPropertyDescriptor(Notification, 'permission')?.get;
     wrapGetter(Notification, 'permission', () => function () {
       return states.has('notifications') ? state('notifications') === 'prompt' ? 'default' : state('notifications') : nativePermission?.call(Notification) === 'granted' ? 'granted' : 'default';
@@ -119,13 +143,21 @@ export function installPagePermissionShim(bindingName, responseSlot) {
       return ask('notifications').then(value => { callback?.(value); return value; });
     });
   }
-  if (globalThis.Clipboard) for (const name of ['read', 'readText']) {
+  if (!blockedOnly && globalThis.Clipboard) for (const name of ['read', 'readText']) {
     wrapMethod(Clipboard.prototype, name, read => function (...args) {
       return ask('clipboard-read').then(value => value === 'granted' ? Reflect.apply(read, this, args) : rejected(denied()));
     });
   }
   if (globalThis.MediaDevices) for (const name of ['getUserMedia', 'getDisplayMedia']) {
     wrapMethod(MediaDevices.prototype, name, () => function () { return rejected(unavailable()); });
+  }
+  if (globalThis.CredentialsContainer) for (const name of ['get', 'create']) {
+    wrapMethod(CredentialsContainer.prototype, name, native => function (options) {
+      if (!(this instanceof CredentialsContainer) || !options || typeof options !== 'object' || !options.publicKey || options.mediation === 'conditional') {
+        return Reflect.apply(native, this, arguments);
+      }
+      return requestPasskey(options.signal);
+    });
   }
   for (const name of ['getUserMedia', 'webkitGetUserMedia']) {
     wrapMethod(Navigator.prototype, name, () => function (_constraints, _success, error) { queueMicrotask(() => error?.(unavailable())); });

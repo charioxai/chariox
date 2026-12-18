@@ -78,25 +78,33 @@ impl KernelRuntimeState {
         };
         if completion.completion.started_next.is_none() {
             let session = self.owned.session_store.get_session(session_id)?;
-            if self
+            let run_stale = self
                 .owned
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .is_some_and(|run| {
-                    let run_stale = self.owned.agent_store.get_agent(agent_id).ok().map_or_else(
+                    self.owned.agent_store.get_agent(agent_id).ok().map_or_else(
                         || run.settings_stale(),
                         |agent| {
                             super::agent_settings_change::run_profile_is_stale_for_agent(
                                 &run, &agent,
                             )
                         },
-                    );
-                    run_stale
-                        || self
-                            .owned
-                            .project_prompt_provider_requires_resolution(&session, &run)
-                })
-            {
+                    )
+                });
+            let needs_resolution = self
+                .owned
+                .provider_store
+                .get_run_for_agent(session_id, agent_id)
+                .is_some_and(|run| {
+                    self.owned
+                        .project_prompt_provider_requires_resolution(&session, &run)
+                });
+            if run_stale {
+                self.retire_stale_local_run_after_turn_end(session_id, agent_id)
+                    .await;
+            }
+            if run_stale || needs_resolution {
                 completion.completion.started_next = self
                     .advance_project_queued_prompt_after_settlement(session_id, agent_id)
                     .await;

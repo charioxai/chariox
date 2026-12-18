@@ -81,6 +81,7 @@ fn make_killable(command: &mut Command) {
 }
 
 /// Whether a child of a process with this `oom_score_adj` must lift the inherited immunity.
+#[cfg(target_os = "linux")]
 fn lifts_adjustment(own: &str) -> bool {
     own.starts_with('-')
 }
@@ -177,11 +178,12 @@ pub(crate) fn exec_in_place(
 /// kernel's own cgroup, and a stop of the run kills that child by its PID first.
 pub(crate) fn spawn_pty(
     slave: Box<dyn SlavePty + Send>,
-    mut command: CommandBuilder,
+    command: CommandBuilder,
     run: &Run,
 ) -> io::Result<Box<dyn portable_pty::Child + Send + Sync>> {
     #[cfg(target_os = "linux")]
-    {
+    let command = {
+        let mut command = command;
         let argv = std::mem::take(command.get_argv_mut());
         let entry = format!(
             "{KILLABLE_SHELL_PREFIX} printf 0 > \"$1\" || {{ printf '%s\\n' 'The command did not run because its run could not be contained. It is safe to retry.' >&2; exit 125; }}; shift; exec \"$@\""
@@ -192,7 +194,8 @@ pub(crate) fn spawn_pty(
             .chain([run.procs_path().into_os_string()])
             .chain(argv)
             .collect();
-    }
+        command
+    };
     let child = on_owner(
         Start::Spawn,
         move || {

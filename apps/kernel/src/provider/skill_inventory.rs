@@ -34,7 +34,7 @@ pub struct SkillInventoryBinding {
 
 pub(crate) const OPENCODE_BUILT_IN_LOCATION: &str = "<built-in>";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeSkillCandidate {
     pub name: String,
     pub description: String,
@@ -274,6 +274,10 @@ impl NativeSkillInventory {
         })
     }
 
+    pub(crate) fn physical_digests(&self) -> &BTreeMap<String, String> {
+        &self.physical_digests
+    }
+
     /// Resolve only an exact, current, exposure-confirmed selection. The caller
     /// must retain this snapshot's binding to its active account/execution.
     pub fn native_path(&self, selection: &SkillSelection) -> Result<&std::path::Path, DaemonError> {
@@ -329,6 +333,12 @@ pub struct NativeSkillInventoryCache {
 impl NativeSkillInventoryCache {
     pub fn invalidate(&mut self) {
         self.cached = None;
+    }
+
+    pub(crate) fn last_candidates(&self) -> Option<&[NativeSkillCandidate]> {
+        self.cached
+            .as_ref()
+            .map(|(_, _, candidates, _)| candidates.as_slice())
     }
     pub fn inventory(
         &mut self,

@@ -3,7 +3,9 @@
 //! one that follows it, so the end of a worker it answers is never also an inbox event.
 use super::*;
 use crate::runtime::state::{KernelRuntimeState, WorkerCaller, WorkerEnd};
-use crate::transport::runtime_tools::{AgentsRunArgs, AgentsRunWorker, AGENTS_RUN_MAX_WORKERS};
+use crate::transport::runtime_tools::{
+    AgentsRunArgs, AgentsRunWorker, AGENTS_RUN_MAX_WAIT, AGENTS_RUN_MAX_WORKERS,
+};
 
 /// A started worker the call still waits for. Dropping it (the call ends, or the caller's turn
 /// is cancelled) stops the wait. An end the call took but never returned to its caller is
@@ -41,7 +43,7 @@ impl CommandRouter {
         auth_token: &str,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        self.dispatch_agents_run_within(auth_token, arguments, crate::room_terminal::MAX_WAIT)
+        self.dispatch_agents_run_within(auth_token, arguments, AGENTS_RUN_MAX_WAIT)
             .await
     }
 
@@ -90,7 +92,7 @@ impl CommandRouter {
                 &session,
                 &caller,
                 arguments,
-                crate::room_terminal::MAX_WAIT,
+                AGENTS_RUN_MAX_WAIT,
             )
             .await
     }
@@ -106,14 +108,26 @@ impl CommandRouter {
         let args = serde_json::from_value::<AgentsRunArgs>(arguments)
             .map_err(|error| agents_run_error(format!("invalid tool arguments: {error}")))?;
         validate_workers(&args.workers)?;
-        if session
-            .active_prompt_for_agent(caller.id())
-            .is_none_or(|prompt| prompt.id() != args.origin_prompt_id)
-        {
-            return Err(agents_run_error(
-                "origin_prompt_id is not this running turn's; use the exact id from this turn's hidden context",
-            ));
+        match session.active_prompt_for_agent(caller.id()) {
+            Some(prompt) if prompt.id() == args.origin_prompt_id => {}
+            // Row 1274: only the caller's own running turn is named.
+            Some(prompt) => {
+                return Err(agents_run_error(
+                    crate::runtime::state::earlier_turn_id_refusal(
+                        "origin_prompt_id is not this running turn's",
+                        prompt.id(),
+                    ),
+                ));
+            }
+            None => {
+                return Err(agents_run_error(
+                    "origin_prompt_id is not this running turn's; use the exact id from this turn's hidden context",
+                ));
+            }
         }
+        // Measure the whole call (spawns plus wait) against `max_wait` so slow spawns cannot push
+        // the MCP call past Claude CLI's 120 s backgrounding cutoff.
+        let deadline = tokio::time::Instant::now() + max_wait;
         let mut items = Vec::with_capacity(args.workers.len());
         let mut waited = Vec::new();
         for worker in &args.workers {
@@ -130,7 +144,6 @@ impl CommandRouter {
         }
         // Each end stays with its worker, unanswered, until the aggregate is returned: a call that
         // ends before that gives the ends back to the event path.
-        let deadline = tokio::time::Instant::now() + max_wait;
         let mut ended = Vec::new();
         for (index, mut worker) in waited {
             match tokio::time::timeout_at(deadline, &mut worker.end).await {
@@ -237,7 +250,9 @@ impl CommandRouter {
             state: self.runtime_state.clone(),
         };
         let brief = crate::transport::runtime_tools::SendAgentMessageArgs {
-            agent: waited.agent.clone(),
+            agent: Some(waited.agent.clone()),
+            agents: None,
+            scope: None,
             room: None,
             kernel: None,
             message: worker.brief.clone(),

@@ -99,7 +99,27 @@ fn a_full_disk_fails_only_writes_and_the_writer_resumes_once_a_probe_commits() {
         assert!(accepted < 1_000, "the page limit never filled the database");
     };
     assert!(accepted > 0);
-    assert!(full.to_string().contains("full"), "{full}");
+    assert!(matches!(full, DaemonError::StorageFull { .. }), "{full:?}");
+    let message = full.to_string();
+    assert!(
+        message.starts_with("Kernel storage is full: free space on "),
+        "full-disk error must state plain storage-full message with volume: {message}"
+    );
+    assert!(
+        message.contains("the machine's disk is full"),
+        "full-disk error must state the machine's disk is full: {message}"
+    );
+    assert!(
+        !message.contains("local transport") && !message.contains("commit_write"),
+        "full-disk error must not leak raw transport text to clients: {message}"
+    );
+    let wire = crate::transport::kernel_protocol::map_kernel_error(&full);
+    assert_eq!(wire.code, "storage_full");
+    assert!(!wire.retryable);
+    assert_eq!(wire.message, message);
+    assert!(crate::durable_state::is_retryable_durable_write_error(
+        &full
+    ));
 
     // Not fenced: runtime admission and reads go on, and only writes fail.
     wait_for(&store, DurableWriterCondition::StorageFull);

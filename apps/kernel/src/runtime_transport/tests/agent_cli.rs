@@ -243,8 +243,11 @@ async fn request(socket: &mut Socket, mut frame: Value) -> Value {
     .expect("agent CLI request should receive a response")
 }
 
+/// Row 1162: an owner's agent acts as the owner's agent from its shell as from its
+/// `chariox_kernel_request` tool, so its CLI credential reads the owner's other Rooms;
+/// what only the person does stays refused.
 #[tokio::test]
-async fn agent_cli_credentials_allow_authorized_peer_requests_only() {
+async fn agent_cli_credentials_act_as_the_owners_agent() {
     let kernel = AgentCliKernel::start();
     for (room, peer) in [
         (&kernel.rooms[0], &kernel.rooms[1]),
@@ -272,7 +275,22 @@ async fn agent_cli_credentials_allow_authorized_peer_requests_only() {
             }}),
         )
         .await;
-        assert_eq!(peer_state["error"]["code"], "room_tool_refused");
+        assert!(
+            peer_state["error"].is_null(),
+            "an owner's agent reads its owner's other Room: {}",
+            peer_state["error"]
+        );
+        let person_only = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "ListMcpServers": {"workspace_id": null},
+            }}),
+        )
+        .await;
+        assert_eq!(
+            person_only["error"]["code"], "kernel_access_denied",
+            "the MCP registry carries credentials, so it stays the person's: {person_only}"
+        );
         let peer_deadline = request(
             &mut socket,
             serde_json::json!({"type": "request", "request": {
@@ -813,7 +831,7 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
     let grant = state.insert_access_grant_held_by_for_test(job.clone(), "owner");
     let bound = std::sync::Mutex::new(Some(grant));
     assert!(
-        crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), None, &bound),
         "a job of a live run keeps its grant's deliveries"
     );
 
@@ -824,7 +842,7 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
         .end_agent_provider_run(&room.session_id, &room.agent_id)
         .unwrap();
     assert!(
-        !crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        !crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), None, &bound),
         "a job whose run ended gets no more deliveries on its grant"
     );
     kernel.stop().await;
@@ -1170,6 +1188,7 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(job),
+        None,
         Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
         connection.clone(),
     );
@@ -1278,6 +1297,7 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(job.clone()),
+        None,
         Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
         connection.clone(),
     );
@@ -1347,6 +1367,7 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
     let without_receipt = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(job),
+        None,
         Arc::new(std::sync::Mutex::new(Some(
             "held-access-without-receipt".into(),
         ))),
@@ -1403,6 +1424,7 @@ async fn shutdown_waits_for_admitted_outside_wait_write_then_drains_promptly() {
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
         Some(holder),
+        None,
         Arc::new(std::sync::Mutex::new(Some(grant))),
         connection.clone(),
     );

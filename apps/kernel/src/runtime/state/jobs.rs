@@ -31,6 +31,9 @@ mod marker_tests;
 mod never_fit;
 #[cfg(test)]
 mod never_fit_tests;
+mod owner;
+#[cfg(test)]
+mod owner_tests;
 mod pending_return;
 mod placed;
 mod placed_worker;

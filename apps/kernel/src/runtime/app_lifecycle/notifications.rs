@@ -40,6 +40,7 @@ impl Control {
             dispatched: dispatched.clone(),
         });
         self.wake.notify_all();
+        self.notify.notify_one();
         Ok(Receipt {
             response,
             dispatched,
@@ -148,6 +149,7 @@ pub(super) fn serve(
             .map_err(|_| LifecycleError::Startup)?;
         let mut authority_check = Instant::now();
         let mut pending_check = None;
+        let mut events_closed = false;
         loop {
             if context.control.stopped() {
                 break;
@@ -275,9 +277,56 @@ pub(super) fn serve(
                     authority_check = Instant::now() + Duration::from_secs(2);
                 }
             }
-            context.control.wait(Duration::from_millis(100));
+            let wait_until = if pending_check.is_some() {
+                Instant::now() + Duration::from_millis(100)
+            } else {
+                authority_check
+            };
+            wait_for_owner_wake(context, owner, events, &mut events_closed, wait_until);
         }
         Ok(())
     })();
     (work, callback_settled)
+}
+
+fn wait_for_owner_wake(
+    context: &owner::Context,
+    owner: &crate::runtime::app_worker::AppWorkerOwner,
+    events: &mut tokio::sync::mpsc::Receiver<chariox_app_runtime::worker_peer::ControlEvent>,
+    events_closed: &mut bool,
+    wait_until: Instant,
+) {
+    let notify = Arc::clone(&context.control.notify);
+    context.runtime.block_on(async {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if context.control.stopped()
+            || owner.is_closed()
+            || context.control.has_pending_notification()
+        {
+            return;
+        }
+        let Some(remaining) = wait_until.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if *events_closed {
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(remaining) => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                received = events.recv() => {
+                    if received.is_none() {
+                        *events_closed = true;
+                    }
+                }
+                _ = tokio::time::sleep(remaining) => {}
+            }
+        }
+    });
 }

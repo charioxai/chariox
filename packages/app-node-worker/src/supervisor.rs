@@ -28,6 +28,46 @@ use tokio::net::UnixStream as TokioUnixStream;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum rapid post-ready restarts before exiting so kernel lifecycle can quarantine.
+const MAX_RAPID_RESTARTS: u32 = 3;
+/// Healthy uptime after which rapid-restart history resets.
+const RAPID_RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+struct RestartBudget {
+    rapid_failures: u32,
+    last_started_at: Instant,
+}
+
+impl RestartBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            rapid_failures: 0,
+            last_started_at: now,
+        }
+    }
+
+    fn on_start(&mut self, now: Instant) {
+        self.last_started_at = now;
+    }
+
+    /// Record a post-ready child failure and return the delay before restarting,
+    /// or `None` once the rapid-restart cap is exceeded.
+    fn on_failure(&mut self, now: Instant) -> Option<Duration> {
+        if now.saturating_duration_since(self.last_started_at) >= RAPID_RESTART_WINDOW {
+            self.rapid_failures = 0;
+        }
+        self.rapid_failures = self.rapid_failures.saturating_add(1);
+        if self.rapid_failures > MAX_RAPID_RESTARTS {
+            return None;
+        }
+        let delay = match self.rapid_failures {
+            1 => Duration::ZERO,
+            2 => Duration::from_secs(1),
+            _ => Duration::from_secs(4),
+        };
+        Some(delay)
+    }
+}
 
 #[derive(Clone)]
 struct InFlightCall {
@@ -56,6 +96,14 @@ impl NodeChild {
             return true;
         }
         false
+    }
+
+    fn set_watchdog_active(&self, active: bool) {
+        self.watchdog.set_active(active);
+    }
+
+    fn oom_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.watchdog.oom_notify()
     }
 
     fn kill_and_reap(&mut self) {
@@ -96,9 +144,11 @@ fn spawn_reader_task(
     mut reader: chariox_app_runtime::wire::Reader<tokio::io::ReadHalf<TokioUnixStream>>,
 ) -> (
     tokio::sync::mpsc::Receiver<Result<Message, String>>,
+    tokio::sync::watch::Receiver<bool>,
     TaskAbortGuard,
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel(128);
+    let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
         loop {
             match reader.receive(FRAME_TIMEOUT).await {
@@ -108,13 +158,15 @@ fn spawn_reader_task(
                     }
                 }
                 Err(err) => {
+                    let _ = closed_tx.send(true);
                     let _ = tx.send(Err(err.to_string())).await;
                     break;
                 }
             }
         }
+        let _ = closed_tx.send(true);
     });
-    (rx, TaskAbortGuard(handle))
+    (rx, closed_rx, TaskAbortGuard(handle))
 }
 
 fn wall_ms() -> u64 {
@@ -203,6 +255,8 @@ fn spawn_contained_node(
     let node_bin = std::fs::canonicalize(&containment_paths.node_binary)?;
     let mut cmd = Command::new(&node_bin);
     cmd.arg(format!("--max-old-space-size={}", limits.v8_heap_mib))
+        .arg("--optimize-for-size")
+        .arg("--expose-gc")
         .arg("--no-deprecation")
         .arg(harness.path())
         .env_clear()
@@ -246,11 +300,16 @@ fn spawn_contained_node(
 
     #[cfg(target_os = "linux")]
     let cgroup = crate::containment::cgroup::CgroupGuard::attach(pid, limits.memory_bytes);
+    #[cfg(target_os = "linux")]
+    let has_cgroup = cgroup.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let has_cgroup = false;
 
     let watchdog = MemoryWatchdog::start(
         pid,
         limits.memory_bytes,
         Duration::from_millis(limits.watchdog_interval_ms),
+        has_cgroup,
     );
 
     // Release the contained Node child only after cgroup + RSS watchdog are active.
@@ -322,13 +381,15 @@ pub async fn serve(
     let kernel_channel = Channel::new(kernel_stream, generation.clone(), Sender::Supervisor)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let (kernel_reader, mut kernel_writer) = kernel_channel.split();
-    let (mut kernel_rx, _kernel_reader_guard) = spawn_reader_task(kernel_reader);
+    let (mut kernel_rx, mut kernel_closed, _kernel_reader_guard) = spawn_reader_task(kernel_reader);
 
     let mut initial_registration: Option<Value> = None;
     let mut migrations_done = launch.migrations.is_empty();
     let mut in_flight: HashMap<String, InFlightCall> = HashMap::new();
+    let mut restart_budget = RestartBudget::new(Instant::now());
 
     loop {
+        restart_budget.on_start(Instant::now());
         let (mut child, child_channel) = spawn_contained_node(
             &launch,
             &harness,
@@ -337,7 +398,7 @@ pub async fn serve(
             !migrations_done,
         )?;
         let (child_reader, mut child_writer) = child_channel.split();
-        let (mut child_rx, child_reader_guard) = spawn_reader_task(child_reader);
+        let (mut child_rx, _child_closed, child_reader_guard) = spawn_reader_task(child_reader);
         let mut child_broker_ids: BTreeSet<String> = BTreeSet::new();
 
         // If this is a restart after trap/OOM, wait for the replacement Node
@@ -433,13 +494,22 @@ pub async fn serve(
 
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let oom_notify = child.oom_notify();
+        child.set_watchdog_active(!in_flight.is_empty());
 
         let loss: Option<(Option<String>, &'static str, String)> = loop {
             tokio::select! {
                 biased;
 
-                // Watchdog / deadline / cancel-grace tick.
-                _ = tick.tick() => {
+                // Instantaneous OOM wake even when idle with zero periodic ticks.
+                _ = oom_notify.notified() => {
+                    if child.oom_killed() {
+                        break Some((None, "APP_MEMORY_LIMIT", "Node worker exceeded memory limit".into()));
+                    }
+                }
+
+                // Deadline / cancel-grace tick runs ONLY while calls are in flight.
+                _ = tick.tick(), if !in_flight.is_empty() => {
                     if child.oom_killed() {
                         break Some((None, "APP_MEMORY_LIMIT", "Node worker exceeded memory limit".into()));
                     }
@@ -511,6 +581,7 @@ pub async fn serve(
                                     cancelled: None,
                                     cancel_grace_at: None,
                                 });
+                                child.set_watchdog_active(true);
                                 if child_writer.send(&msg, FRAME_TIMEOUT).await.is_err() {
                                     let code = if child.oom_killed() { "APP_MEMORY_LIMIT" } else { "APP_TRAPPED" };
                                     break Some((Some(id.clone()), code, "Node child channel closed during dispatch".into()));
@@ -565,7 +636,11 @@ pub async fn serve(
                                 }
                             }
                             Message::Response { id, .. } => {
-                                if in_flight.remove(id).is_some()
+                                let removed = in_flight.remove(id).is_some();
+                                if in_flight.is_empty() {
+                                    child.set_watchdog_active(false);
+                                }
+                                if removed
                                     && kernel_writer.send(&msg, FRAME_TIMEOUT).await.is_err()
                                 {
                                     drop(child_reader_guard);
@@ -636,6 +711,13 @@ pub async fn serve(
             )));
         }
 
+        // Enforce bounded rapid-restart backoff; once exhausted, fail remaining
+        // in-flight calls and exit non-zero so the kernel's lifecycle quarantine
+        // takes over instead of respawning forever.
+        let now = Instant::now();
+        let restart_delay = restart_budget.on_failure(now);
+        let will_restart = restart_delay.is_some();
+
         // Determine culprit if only one call was in flight when OOM/trap happened.
         let effective_culprit = culprit.or_else(|| {
             if in_flight.len() == 1 {
@@ -645,16 +727,16 @@ pub async fn serve(
             }
         });
 
-        let now = Instant::now();
         let ids: Vec<String> = in_flight.keys().cloned().collect();
         for id in ids {
-            let should_replay = in_flight.get(&id).is_some_and(|entry| {
-                Some(&id) != effective_culprit.as_ref()
-                    && entry.cancelled.is_none()
-                    && entry.attempts == 0
-                    && entry.idempotent
-                    && entry.deadline > now
-            });
+            let should_replay = will_restart
+                && in_flight.get(&id).is_some_and(|entry| {
+                    Some(&id) != effective_culprit.as_ref()
+                        && entry.cancelled.is_none()
+                        && entry.attempts == 0
+                        && entry.idempotent
+                        && entry.deadline > now
+                });
             if should_replay {
                 if let Some(entry) = in_flight.get_mut(&id) {
                     entry.attempts = 1;
@@ -668,6 +750,8 @@ pub async fn serve(
                     || final_code == "APP_MEMORY_LIMIT"
                 {
                     final_code
+                } else if !will_restart {
+                    "APP_UNAVAILABLE"
                 } else {
                     "APP_INSTANCE_RESTARTED"
                 };
@@ -695,12 +779,60 @@ pub async fn serve(
                 }
             }
         }
+
+        let Some(delay) = restart_delay else {
+            return Err(io::Error::other(format!(
+                "Node worker exceeded rapid restart limit ({MAX_RAPID_RESTARTS} in {}s): {cause}",
+                RAPID_RESTART_WINDOW.as_secs()
+            )));
+        };
+        if !delay.is_zero() {
+            tokio::select! {
+                biased;
+                _ = kernel_closed.wait_for(|closed| *closed) => return Ok(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_budget_backs_off_caps_rapid_crashes_and_resets_after_healthy_run() {
+        let t0 = Instant::now();
+        let mut budget = RestartBudget::new(t0);
+        assert_eq!(
+            budget.on_failure(t0 + Duration::from_secs(1)),
+            Some(Duration::ZERO)
+        );
+        budget.on_start(t0 + Duration::from_secs(1));
+        assert_eq!(
+            budget.on_failure(t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(1))
+        );
+        budget.on_start(t0 + Duration::from_secs(3));
+        assert_eq!(
+            budget.on_failure(t0 + Duration::from_secs(4)),
+            Some(Duration::from_secs(4))
+        );
+        budget.on_start(t0 + Duration::from_secs(8));
+        assert_eq!(
+            budget.on_failure(t0 + Duration::from_secs(9)),
+            None,
+            "4th rapid crash inside window must stop restarting"
+        );
+
+        // A healthy run longer than RAPID_RESTART_WINDOW resets the rapid failure count.
+        let healthy_start = t0 + Duration::from_secs(10);
+        budget.on_start(healthy_start);
+        assert_eq!(
+            budget.on_failure(healthy_start + RAPID_RESTART_WINDOW),
+            Some(Duration::ZERO)
+        );
+    }
 
     #[test]
     fn kill_and_reap_consumes_child_handle_so_drop_is_noop() {
@@ -712,7 +844,8 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let pid = child.id() as libc::pid_t;
-        let watchdog = MemoryWatchdog::start(pid, 512 * 1024 * 1024, Duration::from_millis(50));
+        let watchdog =
+            MemoryWatchdog::start(pid, 512 * 1024 * 1024, Duration::from_millis(50), false);
         let mut guard = NodeChild {
             child: Some(child),
             watchdog,

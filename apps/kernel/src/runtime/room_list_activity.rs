@@ -24,7 +24,8 @@ pub(crate) fn room_list_agent_activity_summary(
         error,
         unread_idle_output: active_prompt_count == 0
             && session.agent_has_unread_output(caller_user_id, agent.id()),
-        waiting: session.agent_is_waiting(agent.id()),
+        // Working is a turn that runs, whatever it does; waiting is the time between turns.
+        waiting: !working && session.agent_is_waiting(agent.id()),
     }
 }
 
@@ -371,6 +372,48 @@ mod tests {
         assert_eq!(summary.working_agent_count, 0);
     }
 
+    // Row 1212: a card waits on the person's answer, a kernel event, so the agent between turns is
+    // waiting; once a turn runs it is working, whatever it asks.
+    #[test]
+    fn a_card_the_person_owes_keeps_an_agent_between_turns_waiting() {
+        let question = |id: &str, agent: &str| {
+            crate::session::RuntimeInteraction::for_kernel_operation(
+                id,
+                id,
+                "Question",
+                "Which branch should I use?",
+                vec![],
+            )
+            .with_card_type("Question")
+            .with_related_agent_id(agent.to_string())
+        };
+        let mut session = session_with_agents(vec![agent("asker", AgentState::Idle, false)]);
+        session.add_interaction_fixture(question("work-blocked-1", "asker"));
+        let asker = session.agents()[0].clone();
+        let listed = room_list_agent_activity_summary(
+            &session,
+            &asker,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        );
+        assert!(!listed.working && listed.waiting, "{listed:?}");
+        assert_eq!(
+            room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID)
+                .waiting_agent_count,
+            1
+        );
+
+        let mut running =
+            session_with_active_prompt_state("asker", agent("asker", AgentState::Working, true));
+        running.add_interaction_fixture(question("work-blocked-2", "asker"));
+        let asker = running.agents()[0].clone();
+        let listed = room_list_agent_activity_summary(
+            &running,
+            &asker,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        );
+        assert!(listed.working && !listed.waiting, "{listed:?}");
+    }
+
     #[test]
     fn room_list_activity_excludes_pane_status_and_hidden_interactions() {
         let mut session = session_with_agents(vec![agent("agent-1", AgentState::Idle, false)]);
@@ -399,6 +442,8 @@ mod tests {
         let summary =
             room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
         assert_eq!(summary.pending_interaction_count, 0);
+        assert_eq!(summary.waiting_agent_count, 0);
+        assert!(!session.agent_is_waiting("agent-1"));
     }
     #[test]
     fn agent_activity_ignores_legacy_working_processing_state() {

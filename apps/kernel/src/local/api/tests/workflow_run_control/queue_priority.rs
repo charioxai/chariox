@@ -173,6 +173,118 @@ fn urgent_queue_heads_start_before_older_default_heads_inner() {
     );
 }
 
+#[test]
+fn a_queue_that_opens_starts_its_waiting_head() {
+    std::thread::Builder::new()
+        .name("opened-queue-starts-its-head".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(a_queue_that_opens_starts_its_waiting_head_inner)
+        .expect("queue reopen test thread should spawn")
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+// Row 55: a person closes a queue while heads arrive, then opens it again. The waiting head starts
+// when the queue opens; nothing else has to happen first.
+fn a_queue_that_opens_starts_its_waiting_head_inner() {
+    let worktree = crate::test_support::TestWorktree::new("urgent-queue-heads");
+    let harness = LocalRouterTestHarness::new();
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session should create")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("unexpected local response"),
+    };
+    let session_id = session.id().to_string();
+    let agent = harness.spawn_workflow_test_agent(&session_id, "urgent-queue-agent");
+    match harness
+        .dispatch(LocalDaemonRequest::LaunchProviderRun(
+            LaunchProviderRunRequest {
+                session_id: session_id.clone(),
+                agent_id: Some(agent.id().to_string()),
+                adapter_key: "dev-stub".to_string(),
+                provider: "slow-structured".to_string(),
+                account_profile: "default".to_string(),
+                model: "default".to_string(),
+                variant: None,
+                structured_endpoint: None,
+                provider_session_id: None,
+                native_tui: false,
+                native_checkpoint_binding: None,
+            },
+        ))
+        .expect("provider should launch")
+    {
+        LocalDaemonResponse::ProviderRunLaunched { .. }
+        | LocalDaemonResponse::ProviderRunLaunchAccepted { .. } => {}
+        _ => panic!("unexpected local response"),
+    }
+    let _ = harness.wait_for_active_provider_run(&session_id);
+    let workflow = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session_id.clone(),
+            alias: Some("reviewer".to_string()),
+        }))
+        .expect("workflow should create")
+    {
+        LocalDaemonResponse::WorkflowCreated { workflow, .. } => workflow,
+        _ => panic!("unexpected local response"),
+    };
+    let node = harness.add_workflow_test_node(&session_id, workflow.id(), agent.id());
+    let endpoint = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session_id.clone(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("workflow endpoint should create")
+    {
+        LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } => endpoint,
+        _ => panic!("unexpected local response"),
+    };
+    let set_enabled = |enabled: bool| {
+        harness
+            .dispatch(LocalDaemonRequest::UpdateWorkflowPromptQueue(
+                crate::local::UpdateWorkflowPromptQueueRequest {
+                    session_id: session_id.clone(),
+                    workflow_ref: Some(workflow.id().to_string()),
+                    queue_ref: "default".to_string(),
+                    alias: None,
+                    priority: None,
+                    enabled: Some(enabled),
+                },
+            ))
+            .expect("the default queue should update")
+    };
+    set_enabled(false);
+    match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session_id.clone(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                prompt: Some("waiting head".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("the head should be accepted")
+    {
+        LocalDaemonResponse::WorkflowPromptEnqueued { .. } => {}
+        _ => panic!("a head for a closed queue waits"),
+    }
+    set_enabled(true);
+    let (_, prompt) = wait_for_next_running_head(&harness, &session_id, "");
+    assert_eq!(prompt, "waiting head");
+}
+
 fn wait_for_next_running_head(
     harness: &LocalRouterTestHarness,
     session_id: &str,

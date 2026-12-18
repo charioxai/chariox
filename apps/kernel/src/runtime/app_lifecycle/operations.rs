@@ -172,21 +172,13 @@ impl AppLifecycleService {
                 return Err(LifecycleError::Busy);
             }
         }
-        // Completed owners with uncommitted manual-stop intent retain an entry
-        // until maintenance persists it. Bound those entries as well as workers.
-        if entries.len() >= LIVE_LIMIT {
+        // No fixed App count cap: Apps stay running as long as the machine has
+        // memory headroom. Only under real host or cgroup memory pressure (when
+        // another App is already live) do we return `LiveLimit` so on-demand /
+        // maintenance eviction pauses LRU background Apps first.
+        if !entries.is_empty() && crate::runtime::app_memory_pressure::is_under_memory_pressure() {
             return Err(LifecycleError::LiveLimit);
         }
-        // Only a full live-worker set refuses. An accepted start queues on
-        // its owner thread for the preparation slot and a shared App
-        // operation slot, so concurrent starts (recovery after a reboot) no
-        // longer fail Busy while another App prepares.
-        let live = self
-            .0
-            .live
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| LifecycleError::LiveLimit)?;
         let attempt = format!("{:032x}", rand::random::<u128>());
         let mut control = Control::new();
         if let StartKind::First { request_id, .. } = &kind {
@@ -241,7 +233,7 @@ impl AppLifecycleService {
         // and join every child, including when an awaiting caller disappears.
         let worker = std::thread::Builder::new()
             .name("chariox-app-owner".into())
-            .spawn(move || owner::run(context, live))
+            .spawn(move || owner::run(context))
             .map_err(|_| LifecycleError::Supervisor)?;
         *entry
             .thread
@@ -476,6 +468,17 @@ impl AppLifecycleService {
             .control
             .enqueue("suspend", serde_json::json!({"reason":"idle"}))?;
         Ok(Some((entry, receipt)))
+    }
+    /// True while any retained owner is currently draining an idle/memory-pressure suspend.
+    pub(crate) fn has_pending_idle_stop(&self) -> bool {
+        self.0
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|entry| {
+                !entry.control.finished() && entry.control.idle_requested.load(Ordering::Acquire)
+            })
     }
     /// Must be called from bounded blocking shutdown ownership before runtime
     /// teardown. A Drop fallback retains the same no-orphan guarantee.

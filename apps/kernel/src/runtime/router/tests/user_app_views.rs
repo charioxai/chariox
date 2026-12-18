@@ -814,6 +814,141 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                     };
                     assert_eq!(receipt["state"]["kind"], "committed");
 
+                    // 2b. Verify receipt bypass requires BOTH verified Read effect AND idempotence:
+                    //     an idempotent write (not classified as read-only) keeps a durable receipt
+                    //     and deduplicates on replay; a verified read-only idempotent tool skips
+                    //     receipt persistence through the real CallUserAppView router path.
+                    router
+                        .runtime_state
+                        .app_control()
+                        .user_views()
+                        .remember_tool_read_classification(
+                            "alice",
+                            "installed",
+                            1,
+                            std::collections::HashSet::from(["echo_pure_read".to_owned()]),
+                            std::collections::HashSet::from(["echo_pure_read".to_owned()]),
+                        );
+                    let idempotent_write_call =
+                        LocalDaemonRequest::CallUserAppView(CallUserAppViewRequest {
+                            view_id: view.view_id.clone(),
+                            method: "echo".into(),
+                            input: serde_json::json!({"text": "idempotent-write"}),
+                            operation_id: Some("op-idempotent-write".into()),
+                            scope_id: Some("scope-a".into()),
+                            prepare_save: None,
+                            expected_state_revision: None,
+                            draft_ref: None,
+                        });
+                    let before_write_calls = observed.tool_invocations();
+                    assert!(matches!(
+                        request(&router, "alice", idempotent_write_call.clone())
+                            .await
+                            .unwrap(),
+                        LocalDaemonResponse::UserAppViewCallResult {
+                            result: Some(_),
+                            error: None,
+                        }
+                    ));
+                    assert_eq!(observed.tool_invocations(), before_write_calls + 1);
+                    assert!(matches!(
+                        request(&router, "alice", idempotent_write_call)
+                            .await
+                            .unwrap(),
+                        LocalDaemonResponse::UserAppViewCallResult {
+                            result: Some(_),
+                            error: None,
+                        }
+                    ));
+                    assert_eq!(
+                        observed.tool_invocations(),
+                        before_write_calls + 1,
+                        "non-read-only tool must persist and deduplicate its receipt"
+                    );
+                    let LocalDaemonResponse::AppViewOperation {
+                        receipt: Some(write_receipt),
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::GetAppViewOperation(GetAppViewOperationRequest {
+                            installation_id: "installed".into(),
+                            scope_id: "scope-a".into(),
+                            generation: 1,
+                            operation_id: "op-idempotent-write".into(),
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected durable receipt for non-read-only tool");
+                    };
+                    assert_eq!(write_receipt["state"]["kind"], "committed");
+
+                    // Now classify `echo` as verified read-only + idempotent and confirm a keyed
+                    // call executes cleanly without persisting a handoff receipt.
+                    router
+                        .runtime_state
+                        .app_control()
+                        .user_views()
+                        .remember_tool_read_classification(
+                            "alice",
+                            "installed",
+                            1,
+                            std::collections::HashSet::from(["echo".to_owned()]),
+                            std::collections::HashSet::from(["echo".to_owned()]),
+                        );
+                    let pure_read_call =
+                        LocalDaemonRequest::CallUserAppView(CallUserAppViewRequest {
+                            view_id: view.view_id.clone(),
+                            method: "echo".into(),
+                            input: serde_json::json!({"text": "pure-read"}),
+                            operation_id: Some("op-pure-read".into()),
+                            scope_id: Some("scope-a".into()),
+                            prepare_save: None,
+                            expected_state_revision: None,
+                            draft_ref: None,
+                        });
+                    assert!(matches!(
+                        request(&router, "alice", pure_read_call).await.unwrap(),
+                        LocalDaemonResponse::UserAppViewCallResult {
+                            result: Some(_),
+                            error: None,
+                        }
+                    ));
+                    let LocalDaemonResponse::AppViewOperation {
+                        receipt: pure_read_receipt,
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::GetAppViewOperation(GetAppViewOperationRequest {
+                            installation_id: "installed".into(),
+                            scope_id: "scope-a".into(),
+                            generation: 1,
+                            operation_id: "op-pure-read".into(),
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected AppViewOperation reply");
+                    };
+                    assert!(
+                        pure_read_receipt.is_none(),
+                        "verified read-only idempotent tool must bypass durable receipt persistence"
+                    );
+                    // Restore empty classification before the update handoff steps below.
+                    router
+                        .runtime_state
+                        .app_control()
+                        .user_views()
+                        .remember_tool_read_classification(
+                            "alice",
+                            "installed",
+                            1,
+                            std::collections::HashSet::new(),
+                            std::collections::HashSet::new(),
+                        );
+
                     // 3. Entering PreparingUpdate wakes SubscribeUserAppViews with PrepareUpdate,
                     //    refuses unseen ordinary mutations with APP_UPDATE_PREPARING, accepts
                     //    AppViewPrepareReady, and delivers GenerationChanged on commit.
@@ -895,7 +1030,7 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                         panic!("expected APP_UPDATE_PREPARING refusal");
                     };
                     assert_eq!(refusal.code, "APP_UPDATE_PREPARING");
-                    assert_eq!(observed.tool_invocations(), 1);
+                    assert_eq!(observed.tool_invocations(), 3);
                     let LocalDaemonResponse::AppViewOperation {
                         receipt: Some(refused_receipt),
                     } = request(
@@ -940,7 +1075,7 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                         panic!("expected APP_UPDATE_PREPARING refusal for unkeyed call");
                     };
                     assert_eq!(unkeyed_refusal.code, "APP_UPDATE_PREPARING");
-                    assert_eq!(observed.tool_invocations(), 1);
+                    assert_eq!(observed.tool_invocations(), 3);
 
                     // Omitting view_id while views participate is rejected so one window cannot
                     // prematurely close prepare-saves for another window.

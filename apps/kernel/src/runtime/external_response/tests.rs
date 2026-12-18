@@ -757,6 +757,7 @@ fn row_623_credentials_listed_redacts_secrets_and_internal_metadata_across_all_a
             target: crate::config::VaultUseTarget::Site {
                 origin: "https://api.example.com".into(),
             },
+            extra_targets: Vec::new(),
             value_kind: crate::config::VaultValueKind::Secret,
         }),
         payment_card: Some(crate::config::PaymentCardSummary {

@@ -2495,6 +2495,7 @@ fn unverified_refusal() -> DaemonError {
         provider: "codex".into(),
         account_name: "work".into(),
         requester: None,
+        usage: None,
     }
 }
 
@@ -2940,6 +2941,7 @@ fn usage_exhausted_refusal() -> DaemonError {
         provider: "codex".into(),
         account_name: "Primary".into(),
         requester: None,
+        usage: None,
     }
 }
 

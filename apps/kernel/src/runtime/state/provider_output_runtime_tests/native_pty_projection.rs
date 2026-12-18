@@ -95,7 +95,7 @@ async fn exited_pty_is_drained_before_liveness_settlement() {
     let diagnostic = run
         .terminal_diagnostic()
         .expect("provider terminal diagnostic should be recorded");
-    assert_eq!(diagnostic, "Claude refused YOLO because this kernel runs as root. Run the kernel as a normal user, or update Chariox.");
+    assert_eq!(diagnostic, "Claude cannot run in automatic approval mode as the root user. Run Chariox as a normal user, or update Chariox.");
 }
 
 #[tokio::test]

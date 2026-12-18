@@ -100,10 +100,11 @@ pub fn app_world_of(bytes: &[u8]) -> &'static str {
     }
 }
 
-const MINOR_1_1_IMPORTS: [&str; 3] = [
+const MINOR_1_1_IMPORTS: [&str; 4] = [
     "chariox:app/event-routing@1.1.0",
     "chariox:app/schedules@1.1.0",
     "chariox:app/workspace@1.1.0",
+    "chariox:app/folders@1.1.0",
 ];
 
 fn invalid(reason: impl fmt::Display) -> ComponentError {

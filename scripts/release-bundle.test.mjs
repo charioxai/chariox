@@ -26,8 +26,8 @@ async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
   for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
-  if (target === 'linux-x64') {
-    for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'])
+  if (target.startsWith('linux-')) {
+    for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'])
       await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
@@ -78,14 +78,22 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libva.so.2'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libva-drm.so.2'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libdrm.so.2'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/COPYING.LGPLv2.1'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/COPYING.VAAPI-MIT'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
   assert.ok(!manifest.files.some(file => /^(runtime|libexec)\//.test(file.path)));
   const mode = path => manifest.files.find(file => file.path === path).mode;
   assert.equal(mode('bin/chariox-app-wasm-worker'), '0555');
   assert.equal(mode('lib/chariox/display-codecs/libavcodec.so.61'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/libavutil.so.59'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libva.so.2'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libva-drm.so.2'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libdrm.so.2'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/COPYING.LGPLv2.1'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), '0644');
   assert.equal(mode('bin/chariox-app-node-worker'), '0555');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE',
@@ -143,9 +151,15 @@ test('assembly refuses inputs that are not the release it names', async (context
   await rm(executable('lib/chariox/display-codecs/libavcodec.so.61'));
   await refused({}, /lib\/chariox\/display-codecs\/libavcodec\.so\.61 is missing/);
   await put(executable('lib/chariox/display-codecs/libavcodec.so.61'), 'CODEC-libavcodec.so.61\n', 0o644);
+  await rm(executable('lib/chariox/display-codecs/libva.so.2'));
+  await refused({}, /lib\/chariox\/display-codecs\/libva\.so\.2 is missing/);
+  await put(executable('lib/chariox/display-codecs/libva.so.2'), 'CODEC-libva.so.2\n', 0o644);
   await rm(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'));
   await refused({}, /lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1 is missing/);
   await put(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'), 'CODEC-COPYING.LGPLv2.1\n', 0o644);
+  await rm(executable('lib/chariox/display-codecs/COPYING.VAAPI-MIT'));
+  await refused({}, /lib\/chariox\/display-codecs\/COPYING\.VAAPI-MIT is missing/);
+  await put(executable('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), 'CODEC-COPYING.VAAPI-MIT\n', 0o644);
   await rm(executable('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
   await refused({}, /lib\/chariox\/display-codecs\/FFMPEG-NOTICE\.txt is missing/);
   await put(executable('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), 'CODEC-FFMPEG-NOTICE.txt\n', 0o644);
@@ -326,12 +340,16 @@ test('built-in App archives and publisher pins are included in share/chariox/app
   await put(join(appsDir, 'com.chariox.mail.chariox-app'), 'signed-archive-bytes');
   await assert.rejects(assemble({ ...options, builtinAppsDir: appsDir }), /missing com\.chariox\.mail\.publisher\.json/);
   await put(join(appsDir, 'com.chariox.mail.publisher.json'), '{"publisher_id":"com.chariox"}\n');
+  await put(join(appsDir, 'com.chariox.camera.chariox-app'), 'signed-camera-archive-bytes');
+  await put(join(appsDir, 'com.chariox.camera.publisher.json'), '{"publisher_id":"com.chariox"}\n');
   await assemble({ ...options, builtinAppsDir: appsDir });
   await signBundle(options.output, releaseKeyPath);
   await verifyBundle(options.output, releasePublic);
   const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json')));
   assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.chariox-app'));
   assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.publisher.json'));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.camera.chariox-app'));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.camera.publisher.json'));
 });
 
 test('release-bundle workflow isolates package installs and esbuild from release signing keys', async () => {
@@ -344,12 +362,15 @@ test('release-bundle workflow isolates package installs and esbuild from release
   }
   assert.match(workflow, /--ignore-scripts/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
+  assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/camera-bundle"/);
+  assert.equal((workflow.match(/pack-builtin-camera\.mjs --bundle-only/g) || []).length, 3);
+  assert.equal((workflow.match(/pack-builtin-camera\.mjs \\\n\s+--from-stage/g) || []).length, 3);
   assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
   assert.match(workflow, /platform:\s*linux-arm64/);
   assert.match(workflow, /bundle-linux-arm64/);
 });
 
-test('a Linux arm64 bundle is assembled, signed and verified without desktop display codecs, and install.sh --check accepts it', async context => {
+test('a Linux arm64 bundle is assembled, signed and verified with its display codecs (row 1348), and install.sh --check accepts it', async context => {
   const { options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'linux-arm64' });
   await put(join(options.executables, 'bin/chariox-setup'), '#!/bin/sh\necho setup-arm64\n', 0o755);
   await assemble(options);
@@ -360,7 +381,7 @@ test('a Linux arm64 bundle is assembled, signed and verified without desktop dis
   assert.equal(manifest.platform, 'linux-arm64');
   assert.ok(manifest.files.some(entry => entry.path === 'install.sh'));
   assert.ok(manifest.files.some(entry => entry.path === 'bin/chariox-setup'));
-  assert.equal(manifest.files.some(entry => entry.path.startsWith('lib/chariox/display-codecs/')), false);
+  for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt']) assert.ok(manifest.files.some(entry => entry.path === `lib/chariox/display-codecs/${name}`), name);
   const check = spawnSync(join(options.output, 'install.sh'), ['--check', '--release-key', releasePublic], { encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
   assert.match(check.stdout, /signed by the release key/);

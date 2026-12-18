@@ -204,7 +204,7 @@ async fn an_owners_agent_sets_tokens_and_a_theme_and_reads_them_back_with_its_na
         read["overrides"]["nord"],
         json!({"accent": "#00ff00", "pane-keyword": "#123456"})
     );
-    assert_eq!(read["themes"]["built_in"].as_array().unwrap().len(), 8);
+    assert_eq!(read["themes"]["built_in"].as_array().unwrap().len(), 10);
     let recent = read["recent_changes"].as_array().unwrap();
     assert_eq!(recent.len(), 3);
     assert!(recent

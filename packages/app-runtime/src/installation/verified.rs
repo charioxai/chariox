@@ -100,7 +100,9 @@ impl VerifiedInstallCandidate {
             })
             .collect();
         let view_digest = json_digest(&json!({
-            "schema": "chariox.installation-view.v1", "entry": manifest.ui.entry, "assets": assets
+            "schema": "chariox.installation-view.v1",
+            "entry": manifest.ui.map(|ui| ui.entry.as_str()),
+            "assets": assets
         }))?;
         let (display_name, icon) = presentation(package);
         let release = ReleaseMetadata {
@@ -117,8 +119,9 @@ impl VerifiedInstallCandidate {
             view_digest,
             display_name,
             icon,
-            window_mode: manifest.ui.window_mode,
-            links: manifest.ui.links.clone(),
+            window_mode: manifest.ui.and_then(|ui| ui.window_mode),
+            links: manifest.ui.map(|ui| ui.links.clone()).unwrap_or_default(),
+            has_view: manifest.ui.is_some(),
         };
         validate_release(&release)?;
         let publisher_name = match package.release_manifest() {

@@ -231,3 +231,280 @@ async fn source_lifecycle(delete: bool) {
     profiles.get("local", "codex", &source.profile_id).unwrap();
     authenticated(&router, &linked_id).await;
 }
+
+fn install_antigravity_login_fixture(root: &Path) {
+    let executable = root.join("agy");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then echo '{\"authenticated\":false}'; exit 1; fi\nprintf 'Open browser to sign in\\n'\nsleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", executable);
+}
+
+#[tokio::test]
+async fn removing_failed_trial_account_cancels_active_login_workflow_and_removes_profile() {
+    failed_trial_removal(false).await;
+}
+
+#[tokio::test]
+async fn deleting_failed_trial_account_data_cancels_active_login_workflow_and_deletes_data() {
+    failed_trial_removal(true).await;
+}
+
+async fn failed_trial_removal(delete_data: bool) {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("failed-trial-account-remove");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    install_antigravity_login_fixture(root.path());
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "antigravity", "agy3")
+        .unwrap();
+    router
+        .provider_account_profiles
+        .update_observation(
+            "local",
+            "antigravity",
+            &profile.profile_id,
+            ProviderAccountAuthState::Unknown,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let started = request(
+        &router,
+        serde_json::json!({
+            "StartProviderLogin": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect("trial login should start");
+    let LocalDaemonResponse::ProviderLoginStarted { login } = started else {
+        panic!("expected ProviderLoginStarted, got {started:?}");
+    };
+    let login_id = login.login_id.expect("terminal login must carry login_id");
+    assert!(
+        router
+            .runtime_state()
+            .provider_login_process_store()
+            .has_running_for_profile("local", "antigravity", &profile.profile_id),
+        "trial account must have an active running login workflow before removal"
+    );
+
+    let operation = if delete_data {
+        serde_json::json!({
+            "DeleteProviderAccountProfileData": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+                "confirmation_profile_id": profile.profile_id,
+            }
+        })
+    } else {
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+            }
+        })
+    };
+    let response = request(&router, operation).await.expect(
+        "removing or deleting a failed trial account must cancel its active login and succeed",
+    );
+    if delete_data {
+        assert!(matches!(
+            response,
+            LocalDaemonResponse::ProviderAccountProfileDataDeleted { .. }
+        ));
+    } else {
+        assert!(matches!(
+            response,
+            LocalDaemonResponse::ProviderAccountProfileRemoved { .. }
+        ));
+    }
+
+    assert!(
+        !router
+            .runtime_state()
+            .provider_login_process_store()
+            .has_running_for_profile("local", "antigravity", &profile.profile_id),
+        "active login workflow must be cancelled when the profile is removed"
+    );
+    let status = request(
+        &router,
+        serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+    )
+    .await
+    .expect("cancelled login status should remain queryable");
+    assert!(matches!(
+        status,
+        LocalDaemonResponse::ProviderLoginStatus { login }
+            if login.state == crate::local::ProviderLoginProcessState::Cancelled
+    ));
+    assert!(
+        router
+            .provider_account_profiles
+            .get("local", "antigravity", &profile.profile_id)
+            .is_err(),
+        "removed profile must no longer exist in registry"
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_removal_with_bound_agent_does_not_cancel_running_login() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("bound-agent-keeps-login");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    install_antigravity_login_fixture(root.path());
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "antigravity", "agy3-bound")
+        .unwrap();
+    request(
+        &router,
+        serde_json::json!({
+            "CreateSession": root.session_request().with_agent_defaults(
+                crate::session::SessionAgentDefaults::new("antigravity")
+                    .with_account_profile(&profile.profile_id)
+            )
+        }),
+    )
+    .await
+    .expect("session bound to trial profile should be created");
+
+    let started = request(
+        &router,
+        serde_json::json!({
+            "StartProviderLogin": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect("login should start");
+    let LocalDaemonResponse::ProviderLoginStarted { login } = started else {
+        panic!("expected ProviderLoginStarted");
+    };
+    let login_id = login.login_id.expect("login_id required");
+
+    let error = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect_err("bound agent must still block account removal");
+    assert!(
+        error.to_string().contains("assigned to agent(s)"),
+        "{error}"
+    );
+    assert!(
+        router
+            .runtime_state()
+            .provider_login_process_store()
+            .has_running_for_profile("local", "antigravity", &profile.profile_id),
+        "refused removal must not cancel an active login workflow"
+    );
+
+    let _ = request(
+        &router,
+        serde_json::json!({ "CancelProviderLogin": { "login_id": login_id } }),
+    )
+    .await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_delete_with_mismatched_confirmation_does_not_cancel_running_login() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("mismatched-confirm-keeps-login");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    install_antigravity_login_fixture(root.path());
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "antigravity", "agy3-confirm")
+        .unwrap();
+
+    let started = request(
+        &router,
+        serde_json::json!({
+            "StartProviderLogin": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect("login should start");
+    let LocalDaemonResponse::ProviderLoginStarted { login } = started else {
+        panic!("expected ProviderLoginStarted");
+    };
+    let login_id = login.login_id.expect("login_id required");
+
+    let error = request(
+        &router,
+        serde_json::json!({
+            "DeleteProviderAccountProfileData": {
+                "provider": "antigravity",
+                "account_profile": profile.profile_id,
+                "confirmation_profile_id": "wrong-profile-id",
+            }
+        }),
+    )
+    .await
+    .expect_err("mismatched confirmation must refuse account delete");
+    assert!(
+        error
+            .to_string()
+            .contains("destructive confirmation does not match profile id"),
+        "{error}"
+    );
+    assert!(
+        router
+            .runtime_state()
+            .provider_login_process_store()
+            .has_running_for_profile("local", "antigravity", &profile.profile_id),
+        "refused delete must not cancel an active login workflow"
+    );
+
+    let _ = request(
+        &router,
+        serde_json::json!({ "CancelProviderLogin": { "login_id": login_id } }),
+    )
+    .await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}

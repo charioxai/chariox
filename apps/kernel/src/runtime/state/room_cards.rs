@@ -319,12 +319,15 @@ impl KernelRuntimeState {
                 &mut projected,
                 activity.get(agent.id()),
             );
-            let task = tasks.iter().filter(|task| task.agent_id == agent.id()).max_by_key(|task| task.last_progress_at_ms)
+            let active_prompt_id = target
+                .active_prompt_for_agent(agent.id())
+                .map(|prompt| prompt.id());
+            let task = select_agent_work_for_room_listing(&tasks, agent.id(), active_prompt_id)
                 .map(|task| serde_json::json!({"work_id":task.task_id,"prompt_id":task.prompt_id,"state":crate::durable_state::agent_lifecycle::work_state(&task.state)}));
             serde_json::json!({
                 "id":projected.id(),"agent_ref":projected.agent_ref(),"alias":projected.alias(),
                 "state":projected.state(),"is_processing":projected.is_processing(),
-                "active_prompt_id":target.active_prompt_for_agent(agent.id()).map(|prompt|prompt.id()),
+                "active_prompt_id":active_prompt_id,
                 "work": task,
             })
         }).collect::<Vec<_>>();
@@ -366,7 +369,7 @@ impl KernelRuntimeState {
             metaagent_id: Some(caller.id().into()),
             ..Default::default()
         };
-        self.owned.resolve_runtime_interaction_routed(
+        let outcome = self.owned.resolve_runtime_interaction_routed(
             room,
             interaction_id,
             &choice,
@@ -391,6 +394,9 @@ impl KernelRuntimeState {
                 },
             ),
         );
+        if outcome == crate::local::InteractionOutcome::Dismissed {
+            return Ok(ChildDecisionStatus::Dismissed);
+        }
         self.schedule_question_answer_delivery(interaction_id)?;
         Ok(ChildDecisionStatus::Answered)
     }
@@ -476,6 +482,50 @@ fn card_findings(
     findings
 }
 
+/// Picks the work row `owner_room_agents` reports for `agent_id`: the task matching the currently
+/// active prompt first, then any live non-terminal task (`Working`/`Waiting`/`Blocked`), and only
+/// then the newest terminal task by `last_progress_at_ms`. Prevents an older completed task whose
+/// follow-up bumped `last_progress_at_ms` from hiding an active running turn.
+fn select_agent_work_for_room_listing<'a>(
+    tasks: &'a [crate::durable_state::agent_lifecycle::AgentTaskExecution],
+    agent_id: &str,
+    active_prompt_id: Option<&str>,
+) -> Option<&'a crate::durable_state::agent_lifecycle::AgentTaskExecution> {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    active_prompt_id
+        .and_then(|prompt_id| {
+            tasks
+                .iter()
+                .filter(|task| {
+                    task.agent_id == agent_id
+                        && (task.prompt_id == prompt_id
+                            || task.pending_prompt_id.as_deref() == Some(prompt_id)
+                            || task.task_id == prompt_id)
+                })
+                .max_by_key(|task| task.last_progress_at_ms)
+        })
+        .or_else(|| {
+            tasks
+                .iter()
+                .filter(|task| {
+                    task.agent_id == agent_id
+                        && matches!(
+                            task.state,
+                            ExecutionState::Working
+                                | ExecutionState::Waiting
+                                | ExecutionState::Blocked
+                        )
+                })
+                .max_by_key(|task| task.last_progress_at_ms)
+        })
+        .or_else(|| {
+            tasks
+                .iter()
+                .filter(|task| task.agent_id == agent_id)
+                .max_by_key(|task| task.last_progress_at_ms)
+        })
+}
+
 #[cfg(test)]
 mod card_findings_tests {
     use super::*;
@@ -520,5 +570,63 @@ mod card_findings_tests {
     fn an_unreadable_browser_is_said_not_guessed() {
         let found = card_findings(&bound(), None, None, None);
         assert_eq!(codes(&found), ["browser_unreadable", "no_input_seen"]);
+    }
+
+    #[test]
+    fn row1389_owner_room_agents_prefers_active_prompt_task_over_newer_completed_task() {
+        use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState};
+        let make_task = |id: &str, prompt: &str, state: ExecutionState, progress_ms: u64| {
+            let mut task: AgentTaskExecution = serde_json::from_value(json!({
+                "task_id": id,
+                "room_id": "room-1",
+                "owner_user_id": "owner-1",
+                "agent_id": "agent-glass",
+                "prompt_id": prompt,
+                "provider_run_id": null,
+                "revision": 1,
+                "blocked_revision": 0,
+                "state": state,
+                "reason": "",
+                "obligations": [],
+                "wait": null,
+                "last_progress_at_ms": progress_ms,
+                "correction_used": false,
+                "pending_prompt_id": null
+            }))
+            .expect("task deserializes");
+            task.state = state;
+            task
+        };
+
+        let active_working = make_task(
+            "agent-event-agent-glass-388511",
+            "agent-event-agent-glass-388511",
+            ExecutionState::Working,
+            1_000,
+        );
+        let newer_completed = make_task(
+            "agent-event-agent-glass-388459",
+            "agent-event-agent-glass-388459",
+            ExecutionState::Done,
+            2_000,
+        );
+        let tasks = vec![active_working, newer_completed];
+
+        let selected = select_agent_work_for_room_listing(
+            &tasks,
+            "agent-glass",
+            Some("agent-event-agent-glass-388511"),
+        )
+        .expect("should select task");
+        assert_eq!(
+            selected.task_id, "agent-event-agent-glass-388511",
+            "must report the active prompt's task rather than a newer completed task"
+        );
+        assert_eq!(selected.state, ExecutionState::Working);
+
+        // Without an active_prompt_id, still prefers live non-terminal work over completed work.
+        let selected_live =
+            select_agent_work_for_room_listing(&tasks, "agent-glass", None).expect("live task");
+        assert_eq!(selected_live.task_id, "agent-event-agent-glass-388511");
     }
 }

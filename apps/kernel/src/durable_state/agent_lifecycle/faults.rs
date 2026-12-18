@@ -120,9 +120,9 @@ pub(super) fn delivery_kind(operation: &Operation) -> Option<&'static str> {
         Operation::Send { .. } => Some("message"),
         Operation::FireWakes { .. } => Some("wake_intent"),
         Operation::WakeOccurred { .. } => Some("wake_occurrence"),
-        Operation::ProcessMatched { .. } | Operation::ProcessExited { .. } => {
-            Some("process_occurrence")
-        }
+        Operation::ProcessMatched { .. }
+        | Operation::ProcessExited { .. }
+        | Operation::ProcessTimedOut { .. } => Some("process_occurrence"),
         Operation::SourceOutcome { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ClaimTaskPublication {

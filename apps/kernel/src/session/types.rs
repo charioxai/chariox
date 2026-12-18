@@ -33,7 +33,7 @@ pub use super::workflow_canvas::{
 };
 pub use super::workflow_definition::{
     WorkflowCodeSourceBinding, WorkflowCodeSourceOrigin, WorkflowDefinition, WorkflowOrigin,
-    WorkflowOriginReason, WorkflowOriginSurface, WorkflowSchemaDefinition,
+    WorkflowOriginReason, WorkflowOriginSurface, WorkflowRegistrySource, WorkflowSchemaDefinition,
 };
 pub use super::workflow_diagnostics::{
     WorkflowConsole, WorkflowConsoleEntry, WorkflowFailureEvent, WorkflowFailureKind,

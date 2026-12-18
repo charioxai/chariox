@@ -44,6 +44,11 @@ pub(super) struct AntigravityToolCallMeta {
     pub(super) input: Value,
     pub(super) started_at_ms: u64,
     pub(super) background: bool,
+    /// True once later model generation (`agent_thought_chunk` / `agent_message_chunk`) or a
+    /// non-final `Stop` (`continuation-paused`) proves control already returned to the model
+    /// while ACP never sent a terminal `tool_call_update` for this backgrounded tool.
+    #[serde(default)]
+    pub(super) superseded: bool,
 }
 
 pub struct AntigravityRuntimeState {
@@ -82,7 +87,12 @@ pub struct AntigravityRuntimeState {
     pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
     pub(super) active_tool_ids: BTreeSet<String>,
     pub(super) turn_emitted_assistant_output: bool,
+    /// `agy acp` reports a turn's backend error (an account verification check, a used-up
+    /// quota) as one `\n⚠ <message>\n` text chunk and then a plain `end_turn`. Holds that
+    /// message while it is the turn's last output, so the turn fails with it.
+    pub(super) turn_error_banner: Option<String>,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
+    pub(super) steer_rejected_while_paused_at: Option<std::time::Instant>,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) stdout_closed: bool,

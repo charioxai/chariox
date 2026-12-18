@@ -91,6 +91,13 @@ trait ResourceDomain: Send {
     ) -> Result<(), WorkerError> {
         Ok(())
     }
+    /// Whether `check_running` performs active polling work that requires
+    /// waking the monitor periodically while the worker is idle. Domains with
+    /// kernel-enforced limits (Linux `NodeDomain` / `WasmDomain`) return false
+    /// so the monitor blocks event-driven at 0 Hz when idle.
+    fn needs_periodic_check(&self) -> bool {
+        true
+    }
     /// The limit this domain enforced on a running worker that then exited
     /// by itself (Linux: the cgroup's OOM kill at its memory limit), if any.
     fn exit_failure(&mut self) -> Option<WorkerError> {

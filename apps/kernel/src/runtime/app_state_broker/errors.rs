@@ -45,6 +45,11 @@ pub(super) fn changes(error_value: StateError) -> RemoteError {
         StateError::Invalid => invalid(),
         StateError::Limit => limit(),
         StateError::Conflict => error("CONFLICT", "App state version check failed", true),
+        StateError::CommitWindowExpired => error(
+            "COMMIT_WINDOW_EXPIRED",
+            "App state commit window expired",
+            false,
+        ),
         StateError::SchemaMismatch => error(
             "SCHEMA_MISMATCH",
             "App state schema version does not match",

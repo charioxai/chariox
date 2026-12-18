@@ -95,6 +95,23 @@ pub enum RunCommandOperation {
     ExecClose {
         exec_id: String,
     },
+    /// The owner's job on the kernel target: the job driver of `chariox.jobs.run` runs it and
+    /// keeps its record and output after this call ends. Answers at once with the job.
+    JobRun {
+        command: Vec<String>,
+        /// Absolute; the kernel user's home when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+        /// 1-86400 seconds; an hour when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+    },
+    /// The owner's jobs on the kernel target, oldest first.
+    JobList,
+    /// One owner job with its full result once it ended.
+    JobShow {
+        job_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +131,19 @@ pub enum RunCommandResult {
     },
     ExecCancelled,
     ExecClosed,
+    JobStarted {
+        job: JobView,
+    },
+    JobsListed {
+        jobs: Vec<JobView>,
+    },
+    JobShown {
+        job: JobView,
+        /// The end of its output so far while it runs, when the log can be read.
+        live_output: Option<String>,
+        /// Present once the job ended. (`result` names the answer's kind.)
+        job_result: Option<JobResult>,
+    },
 }
 
 #[cfg(test)]
