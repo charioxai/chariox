@@ -985,7 +985,12 @@ pub(super) mod tests {
                         .as_str()
                         .expect("purge_delay string")
                         .to_string(),
-                    other => panic!("unexpected stdout message: {other:?}"),
+                    ClaudeRuntimeMessage::StdoutParseError(err) => {
+                        panic!("unexpected stdout parse error: {err}")
+                    }
+                    ClaudeRuntimeMessage::Stderr(line) => {
+                        panic!("unexpected stderr line: {line}")
+                    }
                 };
                 ClaudeRuntimeProcess::new(child).retire();
                 value
