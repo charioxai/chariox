@@ -6123,3 +6123,57 @@ test("row 1373: Assistant _bring_to_front opens and navigates in foreground whil
   );
   assert.equal(navRoom.active_tab_id, wiki.tab_id, "regular agent navigate leaves active_tab_id unchanged");
 }));
+
+test('row 1374: passive mirror leave/blur does not hijack pendingActive after foreground open/show_tab, foreground open announces personSelection, and confirmed show_tab saves tabs.json even when reconcile stalls', () => using(async ({ host }) => {
+  await host.request({ op: 'start' });
+  let personSelections = 0;
+  let activeNative = null;
+  host.tabGroups = {
+    personSelection: async () => { personSelections++; },
+    active: async () => activeNative,
+    close() {},
+  };
+  const first = await host.request({ op: 'open', url: 'https://www.google.com/' });
+  assert.equal(personSelections, 1, 'viewer foreground open retires prior creation-time activation guards');
+  const firstTab = host.tabs.get(first.tab_id);
+  activeNative = firstTab.target_id;
+
+  const second = await host.request({ op: 'open', url: 'https://example.com/' });
+  assert.equal(personSelections, 2, 'second viewer foreground open calls personSelection again');
+  const secondTab = host.tabs.get(second.tab_id);
+  activeNative = secondTab.target_id;
+  await host.request({ op: 'show_tab', tab_id: second.tab_id, generation: second.generation });
+  assert.equal(host.activeTarget, secondTab.target_id);
+
+  // Simulate passive mirror leave/blur/move/selection arriving for the outgoing first tab after tab2 is shown.
+  host.mirror.resolveInput = async () => ({ perform: (_send, mark) => { mark?.(); return {}; } });
+  for (const kind of ['leave', 'blur', 'move', 'selection']) {
+    await host.request({
+      op: 'input',
+      tab_id: first.tab_id,
+      generation: first.generation,
+      document_id: firstTab.document_id,
+      input: { kind: 'mirror', action: { kind } },
+    });
+    assert.equal(host.pendingActive, null, `passive mirror ${kind} on outgoing tab must not set pendingActive`);
+    await host.reconcile();
+    assert.equal(host.activeTarget, secondTab.target_id, `passive mirror ${kind} must not pull activeTarget back to tab1`);
+  }
+  await host.saving;
+  const savedAfterPassive = JSON.parse(await readFile(path.join(host.root, 'tabs.json'), 'utf8'));
+  assert.equal(savedAfterPassive.active_tab_id, second.tab_id, 'tabs.json stays on second tab after passive mirror inputs');
+
+  // Even if reconcile stalls past SHOW_TAB_OBSERVE_MS, a confirmed show_tab persists active_tab_id to tabs.json.
+  activeNative = firstTab.target_id;
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = () => new Promise(() => {});
+  try {
+    const shown = await host.request({ op: 'show_tab', tab_id: first.tab_id, generation: first.generation });
+    assert.equal(shown.active_tab_id, first.tab_id);
+    await host.saving;
+    const saved = JSON.parse(await readFile(path.join(host.root, 'tabs.json'), 'utf8'));
+    assert.equal(saved.active_tab_id, first.tab_id, 'confirmed show_tab persists tabs.json even if reconcile times out');
+  } finally {
+    host.browser.reconcile = origReconcile;
+  }
+}));

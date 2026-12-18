@@ -89,6 +89,8 @@ const TAB_LIMIT = 128;
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
 const hoverMove = command => command.op === 'input' && command.input?.kind === 'mirror' && ['move', 'leave'].includes(command.input.action?.kind);
+// Passive DOM-mirror teardown/hover/selection signals must not hijack pendingActive after a foreground open or show_tab.
+const passiveMirrorInput = command => command.op === 'input' && command.input?.kind === 'mirror' && ['move', 'leave', 'blur', 'selection'].includes(command.input.action?.kind);
 const SHOW_TAB_WAIT_MS = 1000;
 // The answer to a Show tab carries the state read if it finishes in time; a busy renderer of another Tab never holds it.
 const SHOW_TAB_OBSERVE_MS = 500;
@@ -1836,7 +1838,7 @@ export class KernelBrowserHost {
     if (command.op === "open") {
       const bringToFront = command._bring_to_front === true;
       const background = Boolean(agentRequest) && !bringToFront;
-      if (bringToFront) await this.tabGroups?.personSelection?.().catch(() => {});
+      if (!background) await this.tabGroups?.personSelection?.().catch(() => {});
       const wantInlineMirror = !agentRequest && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR");
       const deferSession = Boolean(wantInlineMirror && navigationUrl(command.url) !== "about:blank");
       const preholdFocus = wantInlineMirror && !deferSession ? { release: null } : null;
@@ -2101,6 +2103,7 @@ export class KernelBrowserHost {
         const previousTarget = this.activeTarget;
         this.activeTarget = tab.target_id; this.observed = ++this.observations;
         this.holdWatchedBackground(previousTarget);
+        void this.save().catch(() => {});
       }
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
     }
@@ -2216,7 +2219,7 @@ export class KernelBrowserHost {
       const rememberSelection = () => {
         // MP-08/MP-10/MP-11: CDP can type into a background window. Its
         // admitted human selection supersedes older native restore intent.
-        if (agentRequest || command._agent_input || command.focused_agent) return;
+        if (agentRequest || command._agent_input || command.focused_agent || passiveMirrorInput(command)) return;
         // A newer observation that adopted a popup retired this intent for good.
         if (selection && (this.pendingActive === selection || this.adoptedByInput.has(selection))) return;
         const intent = this.pendingActive;
