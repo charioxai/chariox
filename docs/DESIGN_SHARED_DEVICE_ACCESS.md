@@ -182,9 +182,14 @@ Leaks are structurally impossible because every `ViewAttachment`, `ResourceLease
    - `View` attachments drop immediately (`0 s` grace—reconnecting clients simply re-attach).
    - `Control` leases held by a `Person` over WAN relay may use an optional short reconnect grace (`5 s`, configurable per resource, `0 s` for local kiosk/Unix socket) before auto-release with `LeaseRevokedReason::HolderDisconnected`, preventing accidental drop on a brief cellular blip while guaranteeing bounded cleanup.
    - Queued `Action` entries for a closed client with `cancel_on_disconnect: true` are cancelled immediately.
-2. **Local Room agent (`Anchor::LocalAgent { session_id, agent_id, provider_run_id, scope }`):**
-   - `scope` is `Turn` (default for one-shot actions and short tool leases—released automatically when the agent's turn settles or fails) or `AgentLifetime` (for sustained monitoring/control—released when `ProviderRunState::Ended`, agent stop/cancel/delete, or Room close).
-   - Wired directly into `KernelRuntimeState` agent lifecycle transitions and `shutdown_cleanup()`.
+2. **Local Room agent (`Anchor::LocalAgent` — distinct anchors for active leases vs pending waits/actions):**
+   - **Active `Control` / `View` leases** bind to `Anchor::LocalAgentLease { session_id, agent_id, provider_run_id, scope }`:
+     - `LeaseScope::Turn` (default for short tool leases): released automatically when the provider turn settles, fails, **or yields** (`chariox.events.yield`), so a yielded/asleep agent never holds live hardware hostage while waiting on another event.
+     - `LeaseScope::Work { work_id }` or `LeaseScope::AgentLifetime`: explicitly requested for sustained multi-turn monitoring or control across yielded turns; released automatically when the owning `work_id` settles/cancels, `ProviderRunState::Ended`, agent stop/cancel/delete, or Room close.
+   - **Pending `Control` waiters & queued `Action` tickets** bind to `Anchor::LocalAgentWork { session_id, agent_id, work_id }` (**`Work`/`Task`-owned, NOT turn-scoped!**):
+     - Because `chariox.events.yield` intentionally ends the current provider turn while waiting on live registrations (`docs/AGENT_WAKES.md`), yielding **never** cancels a pending waiter or queued action. They remain live across yielded turns and are cancelled only on explicit `CancelResourceAction` / waiter cancellation, deadline expiry, owning `work_id` completion/cancellation, agent stop/delete, or Room close.
+     - When a pending `Control` waiter is later promoted and wakes the agent into a new turn (`resource_lease_granted`), the newly granted `ResourceLease` binds its `LeaseAnchor` to that waking turn (for `LeaseScope::Turn`) or to the owning work/agent lifetime (`LeaseScope::Work` / `LeaseScope::AgentLifetime`), with a bounded unacknowledged-wake guard (`30 s`) so an agent that fails to start its wake turn cannot strand the lease.
+   - All agent anchor hooks are wired directly into `KernelRuntimeState` turn/work/agent lifecycle transitions and `shutdown_cleanup()`.
 3. **Cross-kernel remote holder (`Anchor::RemotePeer { peer_kernel_id, remote_holder_id, ttl_ms }`):**
    - Device kernel assigns a bounded lease TTL (`15 s`).
    - Caller's home kernel runs one lightweight renewal task per active remote lease (renews every `5 s` while its local `LocalAgent` or `ClientConnection` anchor is alive; stops renewing immediately when the local holder dies or sends explicit `ReleaseRemoteResource`).
@@ -197,8 +202,8 @@ Leaks are structurally impossible because every `ViewAttachment`, `ResourceLease
 - **Agents (`chariox.events.yield`):**
   - `ResourceLeaseManager` integrates as a first-class wake source alongside `timer`, `process`, and `child_finished` in the kernel's agent event/registration engine (`AgentWakeKind::ResourceLease` and `AgentWakeKind::ResourceAction`).
   - Waiting on a busy `Control` lease or a queued `Action` creates a live `registration_id` (`resource-lease-<id>` / `resource-action-<id>`).
-  - The agent calls `chariox.events.yield` with that `registration_id` and ends its turn.
-  - When the resource frees (or the action finishes, times out, or is preempted), the kernel posts an inbox event (`resource_lease_granted`, `resource_lease_lost`, or `resource_action_finished`) and wakes the agent in a new turn.
+  - The agent calls `chariox.events.yield` with that `registration_id` and ends its provider turn; the pending waiter or queued action remains live under its `Work`/`Task` anchor (`Anchor::LocalAgentWork`) across the yield.
+  - When the resource frees (or the action finishes, times out, or is preempted), the kernel posts an inbox event (`resource_lease_granted`, `resource_lease_lost`, or `resource_action_finished`) and wakes the agent in a new turn, binding any newly granted `Turn`-scoped `Control` lease to that wake turn.
   - **Mid-hold preemption (`resource_lease_lost`):** Even while an agent is actively running a turn (or idle holding an `AgentLifetime` lease), a `Person` takeover posts `resource_lease_lost` to the agent's inbox immediately (with `urgent: true` if the agent is actively using the device in a running turn) so the agent stops trying to use the device instead of looping on errors.
 - **Clients (`kernel_resources` + `KernelEvent`):**
   - Clients subscribe to `"device_activity"` on `kernel_resources` for the in-use pill and holder list.
@@ -372,6 +377,18 @@ pub enum LeaseRevokedReason {
 pub enum WaitPolicy {
     FailFast,
     Wait { timeout_ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum LeaseScope {
+    /// Active granted lease ends when the owning provider turn ends (including on yield).
+    /// Pending waiters and queued actions remain `Work`-owned across yielded turns.
+    Turn,
+    /// Active granted lease persists across yielded turns until `work_id` settles or cancels.
+    Work { work_id: String },
+    /// Active granted lease persists until explicit release, preemption, or agent exit.
+    AgentLifetime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +584,6 @@ When implementation begins, each phase must prove every invariant through real e
 Recommended defaults are listed first; feedback is needed only if any default should change before Phase 0 starts:
 
 1. **WAN relay reconnect grace for `Person` `Control` leases:** Default **`5 s`** for remote relay clients (`0 s` for local kiosk/Unix sockets and `0 s` for `View` attachments), so brief cellular handoffs do not drop an active video recording or call while stale leases still clear quickly.
-2. **Agent `Control` lease scope default:** Default to **`Turn`** scope (auto-releases when the agent's turn settles) unless the command explicitly requests `AgentLifetime` (e.g., an agent monitoring a browser tab across turns), preventing idle agents from camping on hardware.
+2. **Agent `Control` lease scope default:** Default active granted leases to **`Turn`** scope (auto-releases when the provider turn settles or yields, preventing idle/asleep agents from camping on hardware) unless the caller explicitly requests `Work` or `AgentLifetime`, while **pending `Control` waiters and queued `Action` tickets are always `Work`-owned** so `chariox.events.yield` retains them cleanly across yielded turns.
 3. **Cross-kernel remote lease TTL:** Default **`15 s`** TTL with **`5 s`** home-kernel renewal heartbeat (matches existing peer liveness intervals without adding noisy traffic).
 4. **Camera `CapturePhoto` during `Person` `Control` (non-recording viewfinder open):** Default to **allow** (queued as a `Mode::Action` on the warm viewfinder pipeline if the camera policy allows agents, while **blocking/queueing** during active video recording) so `"take a photo"` from an assistant still works seamlessly even if the Camera app happens to be open on the viewfinder.
