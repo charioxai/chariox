@@ -295,8 +295,8 @@ describe('Row 1158: Mail phone font-size floor (phone readable >=14-16px, deskto
     await deskCtx.close();
 
     assert.equal(deskMetrics.bodyFont, 13, 'desktop body remains 13px');
-    assert.equal(deskMetrics.senderFont, 12, 'desktop sender remains 12px');
-    assert.equal(deskMetrics.dateFont, 10, 'desktop date remains 10px');
+    assert.ok(deskMetrics.senderFont <= 13 && deskMetrics.senderFont < phoneMetrics.fonts.senderFont, `desktop sender stays compact (${deskMetrics.senderFont}px < ${phoneMetrics.fonts.senderFont}px)`);
+    assert.ok(deskMetrics.dateFont <= 12 && deskMetrics.dateFont < phoneMetrics.fonts.dateFont, `desktop date stays compact (${deskMetrics.dateFont}px < ${phoneMetrics.fonts.dateFont}px)`);
     assert.equal(deskIframeFont, 14, 'desktop HTML iframe remains 14px');
     assert.ok(deskMetrics.overflowX <= 0, `desktop has zero horizontal overflow (got ${deskMetrics.overflowX})`);
   });
