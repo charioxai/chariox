@@ -825,3 +825,373 @@ async fn live_whisper_en_long4_transcribes_all_four_sentences() {
         "live partial stream repeated sentence 3: {last_partial:?}"
     );
 }
+
+#[tokio::test]
+async fn remote_quiet_noise_gate_rejects_room_floor_and_clicks_while_agc_lifts_soft_speech() {
+    // 1. Ambient room noise (-45 dBFS, 1.0 s) and brief 40 ms click (2 active frames < 3)
+    //    must be rejected locally by trim_remote_pcm without touching HTTP.
+    let room_floor = pcm_tone(1_000, 260); // sine amplitude 260 => ~ -45.0 dBFS RMS, peak -42.0 dBFS
+    assert!(
+        remote::trim_remote_pcm(&room_floor).is_none(),
+        "-45 dBFS room floor must be gated locally"
+    );
+
+    let mut short_click = vec![0u8; 32_000];
+    let click_40ms = pcm_tone(40, 2_000);
+    short_click[6_400..6_400 + click_40ms.len()].copy_from_slice(&click_40ms);
+    assert!(
+        remote::trim_remote_pcm(&short_click).is_none(),
+        "sub-60 ms (2-frame) click must be gated locally"
+    );
+
+    // 2. Soft real AC speech (-28.7 dBFS, modeling 03-soft) must pass the gate and be lifted
+    //    toward -18 dBFS by remote AGC before WAV upload.
+    let soft_speech = pcm_tone(1_200, 1_700); // sine amplitude 1700 => ~ -28.7 dBFS RMS
+    let before_db = streaming::pcm16_rms_dbfs(&soft_speech);
+    assert!(
+        (-29.5..=-27.5).contains(&before_db),
+        "expected ~ -28.7 dBFS input, got {before_db:.2}"
+    );
+
+    let (url, accepts, server) = scripted_keep_alive_server(vec![(
+        Duration::ZERO,
+        r#"{"text":"This is soft English speech."}"#.to_string(),
+    )]);
+    let key = vault_key(OWNER, DictationProvider::Openai).unwrap();
+    let (_dir, service, vault) = live_remote_service(
+        "remote-agc-soft",
+        url,
+        Some((&key, "synthetic-openai-key")),
+        true,
+    );
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+    append(&service, OWNER, "soft-1", 0, &soft_speech).await;
+    let DictationResult::Transcript { text, .. } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "soft-1".into(),
+                context: None,
+            },
+            Some(vault),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(text, "This is soft English speech.");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    let received = server.join().unwrap();
+    let body = &received[0].1;
+    let wav_pos = body.windows(4).position(|w| w == b"RIFF").unwrap();
+    let data_len =
+        u32::from_le_bytes(body[wav_pos + 40..wav_pos + 44].try_into().unwrap()) as usize;
+    let uploaded_pcm = &body[wav_pos + 44..wav_pos + 44 + data_len];
+    let after_db = streaming::pcm16_rms_dbfs(uploaded_pcm);
+    assert!(
+        (-19.5..=-16.5).contains(&after_db),
+        "expected remote AGC to lift -28.7 dBFS soft speech near -18 dBFS, got {after_db:.2} dBFS"
+    );
+}
+
+struct StubLidEngine {
+    detected: &'static str,
+    transcribe_calls: AtomicUsize,
+}
+
+impl SpeechEngine for StubLidEngine {
+    fn detect_language(
+        &self,
+        _model: &Path,
+        _samples: &[f32],
+        candidates: &[String],
+    ) -> Option<String> {
+        candidates
+            .iter()
+            .find(|c| c.as_str() == self.detected)
+            .cloned()
+    }
+
+    fn transcribe(
+        &self,
+        _model: &Path,
+        _samples: &[f32],
+        _languages: &languages::RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Transcription {
+            text: "local speech".into(),
+            language: "en".into(),
+        })
+    }
+
+    fn release(&self) {}
+}
+
+#[tokio::test]
+async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_script_and_uses_local_lid(
+) {
+    // 1. Without a local Whisper model ready: OpenAI receives a language-constraint prompt for
+    //    Only(["en", "es"]), preserves Spanish text, and drops non-Latin phantom hallucinations.
+    let (url, _accepts, server) = scripted_keep_alive_server(vec![
+        (
+            Duration::ZERO,
+            r#"{"text":"¿Esto parece tener sentido?"}"#.to_string(),
+        ),
+        (
+            Duration::ZERO,
+            r#"{"text":"ご視聴ありがとうございました"}"#.to_string(),
+        ),
+    ]);
+    let key = vault_key(OWNER, DictationProvider::Openai).unwrap();
+    let (_dir, service, vault) = live_remote_service(
+        "multi-lang-prompt",
+        url,
+        Some((&key, "synthetic-openai-key")),
+        true,
+    );
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetLanguages {
+                languages: vec!["en".into(), "es".into()],
+                auto_detect: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let clip = pcm_tone(1_000, 4_000);
+    append(&service, OWNER, "es-ok", 0, &clip).await;
+    let DictationResult::Transcript { text: es_text, .. } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "es-ok".into(),
+                context: None,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(es_text, "¿Esto parece tener sentido?");
+
+    append(&service, OWNER, "cjk-halluc", 0, &clip).await;
+    let DictationResult::Transcript {
+        text: filtered_text,
+        ..
+    } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "cjk-halluc".into(),
+                context: None,
+            },
+            Some(vault),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(
+        filtered_text, "",
+        "non-Latin hallucination must be dropped when only Latin languages (en/es) are configured"
+    );
+
+    let received = server.join().unwrap();
+    let body0 = String::from_utf8_lossy(&received[0].1);
+    assert!(
+        body0.contains("name=\"prompt\"\r\n\r\nTranscribe only in English or Spanish.\r\n"),
+        "expected language constraint prompt in OpenAI request: {body0}"
+    );
+    assert!(
+        !body0.contains("name=\"language\"\r\n"),
+        "must not force a single language without local LID"
+    );
+
+    // Non-Latin script stays allowed under Auto or when a non-Latin language is configured.
+    assert_eq!(
+        remote::filter_unexpected_script(
+            "ご視聴ありがとうございました",
+            &languages::RecognitionLanguages::Auto
+        ),
+        "ご視聴ありがとうございました"
+    );
+    assert_eq!(
+        remote::filter_unexpected_script(
+            "ご視聴ありがとうございました",
+            &languages::RecognitionLanguages::Only(vec!["en".into(), "ja".into()])
+        ),
+        "ご視聴ありがとうございました"
+    );
+
+    // 2. When local Whisper is ready on host, local LID picks strictly among ["en", "es"] and
+    //    forces language=es directly on the remote OpenAI request.
+    let (url2, _accepts2, server2) = scripted_keep_alive_server(vec![(
+        Duration::ZERO,
+        r#"{"text":"Hola mundo"}"#.to_string(),
+    )]);
+    let dir2 = TestTempDir::new("dictation-live-lid");
+    let spec2 = ModelSpec {
+        id: "test-whisper".into(),
+        file_name: "model.bin".into(),
+        url: "http://127.0.0.1:1/unused".into(),
+        sha256: "0".repeat(64),
+        size_bytes: 16,
+    };
+    std::fs::write(spec2.path(dir2.path()), vec![0x5Au8; 16]).unwrap();
+    let engine2 = Arc::new(StubLidEngine {
+        detected: "es",
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let mut service2 = DictationService::with_parts(dir2.path().to_path_buf(), spec2, engine2);
+    Arc::get_mut(&mut service2).unwrap().services = remote::SpeechServices::for_test(url2);
+    let vault2 = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: "dictation-live-lid".into(),
+        path: dir2.path().join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault2.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault2.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault2)
+        .unwrap()
+        .set_vault_secret(&key, "synthetic-openai-key")
+        .unwrap();
+    service2
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+    service2
+        .handle(
+            OWNER,
+            DictationCommand::SetLanguages {
+                languages: vec!["en".into(), "es".into()],
+                auto_detect: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    append(&service2, OWNER, "lid-1", 0, &clip).await;
+    let DictationResult::Transcript { text, language } = service2
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "lid-1".into(),
+                context: None,
+            },
+            Some(vault2),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "Hola mundo");
+    assert_eq!(language, "es");
+    let received2 = server2.join().unwrap();
+    let body2 = String::from_utf8_lossy(&received2[0].1);
+    assert!(
+        body2.contains("name=\"language\"\r\n\r\nes\r\n"),
+        "local LID must force exact candidate ISO language=es on OpenAI request: {body2}"
+    );
+    assert!(!body2.contains("name=\"prompt\"\r\n"));
+}
+
+#[tokio::test]
+async fn local_whisper_silence_gate_and_no_speech_probability_cutoff() {
+    // -55 dBFS room hiss (sine amp 80 => ~ -55.3 dBFS RMS, peak -52.2 dBFS) must be gated
+    // BEFORE +18 dB AGC so local Whisper never decodes amplified room noise.
+    let room_hiss = pcm_tone(1_000, 80);
+    assert!(!engine::has_local_speech_pcm(&room_hiss));
+    assert!(!engine::has_whisper_speech(&audio::pcm16_to_f32(
+        &room_hiss
+    )));
+
+    // Soft speech (-28.7 dBFS) passes the local silence gate.
+    let soft_speech = pcm_tone(1_000, 1_700);
+    assert!(engine::has_local_speech_pcm(&soft_speech));
+    assert!(engine::has_whisper_speech(&audio::pcm16_to_f32(
+        &soft_speech
+    )));
+
+    // Segment no_speech_probability cutoff at 0.6.
+    assert!(engine::should_keep_whisper_segment(0.0));
+    assert!(engine::should_keep_whisper_segment(0.59));
+    assert!(!engine::should_keep_whisper_segment(0.60));
+    assert!(!engine::should_keep_whisper_segment(0.85));
+
+    // End-to-end local Transcribe on -55 dBFS room hiss returns empty without invoking engine.
+    let dir = TestTempDir::new("dictation-local-silence-gate");
+    let spec = ModelSpec {
+        id: "test-whisper".into(),
+        file_name: "model.bin".into(),
+        url: "http://127.0.0.1:1/unused".into(),
+        sha256: "0".repeat(64),
+        size_bytes: 16,
+    };
+    std::fs::write(spec.path(dir.path()), vec![0x5Au8; 16]).unwrap();
+    let stub = Arc::new(StubLidEngine {
+        detected: "en",
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, stub.clone());
+    append(&service, OWNER, "hiss-1", 0, &room_hiss).await;
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "hiss-1".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "");
+    assert_eq!(
+        stub.transcribe_calls.load(Ordering::SeqCst),
+        0,
+        "local silence gate must short-circuit -55 dBFS room hiss before invoking engine"
+    );
+}
