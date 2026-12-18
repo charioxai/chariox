@@ -2,10 +2,8 @@
 outlines:
     default:       { width: 35.657, height: 52 }
     change-view:   { width: 53.485, height: 52 }
-    change-view-2: { width: 62.399, height: 52 }
     large:         { width: 35.657, height: 60 }
     spaceline:     { width: 160.457, height: 60 }
-    special:       { width: 44.571, height: 52 }
     special-2:     { width: 53.485, height: 52 }
     special-3:     { width: 62.399, height: 60 }
     change-bottom: { width: 62.399, height: 60 }
@@ -15,22 +13,22 @@ views:
         - "q w e r t y u i o p"
         - "a s d f g h j k l"
         - "show_upper z x c v b n m BackSpace"
-        - "show_numbers space @ . Return"
+        - "show_numbers space at_bottom . Return"
     upper:
         - "Q W E R T Y U I O P"
         - "A S D F G H J K L"
         - "show_upper Z X C V B N M BackSpace"
-        - "show_numbers space @ . Return"
+        - "show_numbers space at_bottom . Return"
     numbers:
         - "1 2 3 4 5 6 7 8 9 0"
         - "@ # $ % & - _ + ( )"
         - "show_symbols , \" ' : ; ! ? BackSpace"
-        - "show_letters space @ . Return"
+        - "show_letters space at_bottom . Return"
     symbols:
         - "~ ` | · √ π τ ÷ × ¶"
         - "© ® £ € ¥ ^ ° * { }"
         - "show_numbers_from_symbols \\ / < > = [ ] BackSpace"
-        - "show_letters space @ . Return"
+        - "show_letters space at_bottom . Return"
 
 buttons:
     show_upper:
@@ -64,8 +62,10 @@ buttons:
             set_view: "symbols"
         outline: "change-view"
         label: "*/="
-    "@":
+    at_bottom:
         outline: "large"
+        label: "@"
+        text: "@"
     .:
         outline: "large"
     space:

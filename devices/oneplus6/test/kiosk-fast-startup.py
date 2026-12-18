@@ -11,7 +11,7 @@ from pathlib import Path
 from PIL import Image
 
 
-def wait_for(predicate, seconds=15):
+def wait_for(predicate, seconds=20):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if predicate():
@@ -41,6 +41,7 @@ def find_proc(*substrs):
 state = "blocked"
 path = "/terminal?ui=os&top_inset=32&kiosk=1&machine=kernel-0123abcd"
 escaped = threading.Event()
+slow_requests = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -56,12 +57,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         probe = self.headers["User-Agent"].startswith("curl")
         if not probe and state == "blocked":
-            state = "ready"
+            state = "late-error"
             self.send_response(302)
             self.send_header("Location", "https://escape.invalid:8443/login")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if not probe and state == "late-error":
+            state = "slow"
+            self.send_error(503)
+            return
+        if not probe and state == "slow":
+            slow_requests.append(time.monotonic())
+            time.sleep(2.5)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         body = b"<!doctype html><title>CHARIOX Cloud</title><body style='background:#ffffff;margin:0'><h1>Ready</h1></body>"
@@ -86,22 +94,28 @@ try:
     env.pop("CHARIOX_KIOSK_AT_SPI", None)
     session = subprocess.Popen(["/usr/local/libexec/chariox/kiosk-session"], env=env)
 
-    # First launch redirects to policy-blocked escape.invalid -> stays covered and never escapes.
-    wait_for(lambda: state == "ready", 15)
+    # 1. Blocked redirect to escape.invalid -> stays covered and retries after bare-URL grace period.
+    wait_for(lambda: state == "late-error", 15)
     assert not escaped.is_set()
-    img_covered = screen()
-    assert img_covered.getpixel((4, 4)) == (13, 15, 20), f"expected splash cover on blocked redirect, got {img_covered.getpixel((4, 4))}"
+    assert screen().getpixel((4, 4)) == (13, 15, 20)
     print("PASS zero-AT-SPI blocked redirect stays covered", flush=True)
 
-    # Retry loads CHARIOX Cloud -> zwlr_foreign_toplevel_manager_v1 uncovers splash cleanly.
+    # 2. Late HTTP 503 ("Error response") after curl probe -> stays covered and retries.
+    wait_for(lambda: state == "slow", 20)
+    time.sleep(0.8)
+    assert screen().getpixel((4, 4)) == (13, 15, 20), "late HTTP 503 Error response uncovered the splash"
+    print("PASS zero-AT-SPI late HTTP 503 Error response stays covered and retries", flush=True)
+
+    # 3. Slow 2.5s navigation -> Chromium is NOT killed on bare-URL title; single request uncovers splash.
     def uncovered():
         im = screen()
         return im.getpixel((im.width // 2, 100)) == (255, 255, 255)
 
     wait_for(uncovered, 25)
-    print("PASS zero-AT-SPI valid page uncovers splash via zwlr_foreign_toplevel_manager_v1", flush=True)
+    assert len(slow_requests) == 1, f"slow load was prematurely retried ({len(slow_requests)} attempts)"
+    print("PASS zero-AT-SPI 2.5s slow page completes in one attempt and uncovers splash", flush=True)
 
-    # Verify Chromium runs WITHOUT --force-renderer-accessibility and exposes no web document over AT-SPI.
+    # 4. Verify Chromium runs WITHOUT --force-renderer-accessibility and exposes no web document over AT-SPI.
     cr_pid, cr_cmd = find_proc("/usr/lib/chromium/chromium", "--app=https://app.example.test:8443")
     assert cr_pid is not None, "Chromium process not found"
     assert "--force-renderer-accessibility" not in cr_cmd, cr_cmd
@@ -110,6 +124,7 @@ try:
     from gi.repository import Atspi
     Atspi.init()
     desk = Atspi.get_desktop(0)
+
     def has_web_doc(node):
         if node.get_role() == Atspi.Role.DOCUMENT_WEB:
             return True
@@ -118,13 +133,14 @@ try:
             if child and has_web_doc(child):
                 return True
         return False
+
     for i in range(desk.get_child_count()):
         app = desk.get_child_at_index(i)
         if app and app.get_process_id() == cr_pid:
             assert not has_web_doc(app), "Chromium unexpectedly exposed DOCUMENT_WEB over AT-SPI in default mode"
     print("PASS Chromium default runs with no --force-renderer-accessibility and no AT-SPI web tree", flush=True)
 
-    # Verify squeekboard runs with XDG_DATA_HOME=/usr/local/share/chariox.
+    # 5. Verify squeekboard runs with XDG_DATA_HOME=/usr/local/share/chariox.
     sq_pid, _ = find_proc("squeekboard")
     assert sq_pid is not None, "squeekboard process not found"
     sq_env = Path(f"/proc/{sq_pid}/environ").read_bytes().split(b"\x00")

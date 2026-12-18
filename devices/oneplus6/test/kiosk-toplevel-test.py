@@ -1,5 +1,6 @@
-"""Unit tests for kiosk_toplevel.py (Row 1365): zwlr_foreign_toplevel_manager_v1 zero-AT-SPI startup."""
+"""Unit tests for kiosk_toplevel.py and wide-spacebar squeekboard layouts (Row 1365)."""
 import pathlib
+import re
 import socket
 import struct
 import sys
@@ -109,30 +110,98 @@ class MockToplevelServer:
         self._conn.sendall(kt._wl_message(handle_id, 6, b""))
 
 
+def _parse_squeekboard_yaml(path):
+    """Minimal parser for our Squeekboard YAML layout files (no PyYAML dependency)."""
+    outlines = {}
+    views = {}
+    buttons = {}
+    section = None
+    cur_view = None
+    cur_btn = None
+    for raw in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.rstrip()
+        if not line or line.strip() == "---":
+            continue
+        if not line.startswith(" "):
+            section = line.rstrip(":")
+            cur_view = cur_btn = None
+            continue
+        if section == "outlines":
+            m = re.match(r"^\s+([^:]+):\s*\{\s*width:\s*([0-9.]+),\s*height:\s*([0-9.]+)\s*\}", line)
+            assert m, f"unparsed outline: {line}"
+            outlines[m.group(1).strip()] = (float(m.group(2)), float(m.group(3)))
+        elif section == "views":
+            if line.startswith("    ") and not line.startswith("        "):
+                cur_view = line.strip().rstrip(":")
+                views[cur_view] = []
+            elif line.startswith("        - "):
+                row = line.split("- ", 1)[1].strip()
+                assert row.startswith('"') and row.endswith('"')
+                row = row[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                views[cur_view].append(row.split())
+        elif section == "buttons":
+            if line.startswith("    ") and not line.startswith("        "):
+                cur_btn = line.strip().rstrip(":").strip('"')
+                buttons[cur_btn] = {}
+            elif cur_btn is not None:
+                m = re.match(r"^\s+outline:\s*\"([^\"]+)\"", line)
+                if m:
+                    buttons[cur_btn]["outline"] = m.group(1)
+    return outlines, views, buttons
+
+
 class KioskToplevelTests(unittest.TestCase):
-    def test_classify_toplevel_title_distinguishes_app_loading_and_errors(self):
-        self.assertIsNone(kt.classify_toplevel_title(""))
-        self.assertIsNone(kt.classify_toplevel_title("Untitled - Chromium"))
-        self.assertIsNone(kt.classify_toplevel_title("about:blank"))
+    def test_classify_toplevel_title_distinguishes_loading_errors_and_app(self):
+        # Transient loading & bare host/URL titles return None (never immediately kill slow loads).
+        for loading in (
+            "",
+            "Untitled - Chromium",
+            "about:blank",
+            "app.example.test:8443/terminal",
+            "escape.invalid",
+            "https://accounts.google.com/o/oauth2/auth",
+        ):
+            self.assertIsNone(kt.classify_toplevel_title(loading), loading)
 
-        self.assertFalse(kt.classify_toplevel_title("escape.invalid"))
-        self.assertFalse(kt.classify_toplevel_title("app.example.test:8443/terminal"))
-        self.assertFalse(kt.classify_toplevel_title("chrome-error://chromewebdata/"))
-        self.assertFalse(kt.classify_toplevel_title("This site can\u2019t be reached - Chromium"))
-        self.assertFalse(kt.classify_toplevel_title("Privacy error"))
-        self.assertFalse(kt.classify_toplevel_title("503 Service Unavailable"))
+        # Explicit browser/HTTP/proxy/crash error pages return False immediately.
+        for err in (
+            "chrome-error://chromewebdata/",
+            "This site can\u2019t be reached - Chromium",
+            "Privacy error",
+            "Error response",
+            "500 Internal Server Error",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "504 Gateway Time-out",
+            "404 Not Found",
+            "403 Forbidden",
+            "Aw, Snap! - Chromium",
+            "522: Connection timed out | Cloudflare",
+        ):
+            self.assertFalse(kt.classify_toplevel_title(err), err)
 
-        self.assertTrue(kt.classify_toplevel_title("CHARIOX Cloud"))
-        self.assertTrue(kt.classify_toplevel_title("Chariox"))
-        self.assertTrue(kt.classify_toplevel_title("Sign in \u00b7 Chariox"))
-        self.assertTrue(kt.classify_toplevel_title("Ready - Chromium"))
+        # Valid loaded pages return True.
+        for ok in (
+            "CHARIOX Cloud",
+            "Chariox",
+            "Sign in \u00b7 Chariox",
+            "Sign in - Google Accounts",
+            "Ready - Chromium",
+        ):
+            self.assertTrue(kt.classify_toplevel_title(ok), ok)
 
-    def test_watcher_tracks_chromium_toplevel_lifecycle_over_wayland(self):
+    def test_watcher_grace_period_allows_slow_loads_and_retries_stuck_bare_hosts(self):
+        now = [100.0]
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = pathlib.Path(tmp) / "wayland-test"
             server = MockToplevelServer(sock_path)
             self.addCleanup(server.close)
-            watcher = kt.ToplevelWatcher("https://app.example.test/terminal?kiosk=1", socket_path=sock_path)
+            watcher = kt.ToplevelWatcher(
+                "https://app.example.test/terminal?kiosk=1",
+                socket_path=sock_path,
+                bare_url_grace_secs=5.0,
+                clock=lambda: now[0],
+            )
             self.addCleanup(watcher.close)
 
             # Before Chromium maps a window -> None (stay covered).
@@ -143,9 +212,24 @@ class KioskToplevelTests(unittest.TestCase):
             time.sleep(0.05)
             self.assertIsNone(watcher.browser_status())
 
-            # Chromium blocked-origin error title -> False (retry behind splash).
-            server.emit_toplevel(0xFF000002, "chrome-app.example.test__terminal-Default", "escape.invalid")
+            # Slow navigation shows bare host/URL -> None during grace window (does NOT kill Chromium).
+            server.emit_toplevel(0xFF000002, "chrome-app.example.test__terminal-Default", "app.example.test:8443/terminal")
             time.sleep(0.05)
+            self.assertIsNone(watcher.browser_status())
+            now[0] = 103.5
+            self.assertIsNone(watcher.browser_status())
+
+            # Explicit late HTTP error -> False immediately.
+            server.emit_title_update(0xFF000002, "Error response")
+            time.sleep(0.05)
+            self.assertFalse(watcher.browser_status())
+
+            # Stuck blocked bare host past grace window -> False so kiosk-start retries behind splash.
+            now[0] = 110.0
+            server.emit_title_update(0xFF000002, "escape.invalid")
+            time.sleep(0.05)
+            self.assertIsNone(watcher.browser_status())
+            now[0] = 115.1
             self.assertFalse(watcher.browser_status())
 
             # Title updates to loaded app -> True (uncover splash).
@@ -157,6 +241,31 @@ class KioskToplevelTests(unittest.TestCase):
             server.emit_closed(0xFF000002)
             time.sleep(0.05)
             self.assertIsNone(watcher.browser_status())
+
+    def test_squeekboard_layouts_have_uniform_row_widths_heights_and_no_unused_outlines(self):
+        for rel in ("squeekboard/us.yaml", "squeekboard/email/us.yaml"):
+            outlines, views, buttons = _parse_squeekboard_yaml(LOCKDOWN / rel)
+            used_outlines = {"default"}
+            for view_name, rows in views.items():
+                self.assertEqual(len(rows), 4, f"{rel}:{view_name}")
+                for idx, keys in enumerate(rows):
+                    widths = []
+                    heights = set()
+                    for key in keys:
+                        outline_name = buttons.get(key, {}).get("outline", "default")
+                        self.assertIn(outline_name, outlines, f"{rel}:{view_name}:{key}")
+                        used_outlines.add(outline_name)
+                        w, h = outlines[outline_name]
+                        widths.append(w)
+                        heights.add(h)
+                    expected_h = 60.0 if idx == 3 else 52.0
+                    self.assertEqual(heights, {expected_h}, f"{rel}:{view_name}:row{idx} mixed height {heights}")
+                    total_w = sum(widths)
+                    self.assertLessEqual(total_w, 356.58, f"{rel}:{view_name}:row{idx} exceeds 356.57 ({total_w:.3f})")
+                    if idx != 1 or view_name not in ("base", "upper"):
+                        self.assertAlmostEqual(total_w, 356.57, delta=0.02, msg=f"{rel}:{view_name}:row{idx} width {total_w:.3f}")
+            unused = set(outlines) - used_outlines
+            self.assertEqual(unused, set(), f"{rel} has unused outlines: {unused}")
 
 
 if __name__ == "__main__":

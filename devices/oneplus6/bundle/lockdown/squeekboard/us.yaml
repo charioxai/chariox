@@ -1,14 +1,14 @@
 ---
 outlines:
-    default:       { width: 35.657, height: 52 }
-    change-view:   { width: 53.485, height: 52 }
-    change-view-2: { width: 62.399, height: 52 }
-    large:         { width: 35.657, height: 60 }
-    spaceline:     { width: 196.114, height: 60 }
-    special:       { width: 44.571, height: 52 }
-    special-2:     { width: 53.485, height: 52 }
-    special-3:     { width: 62.399, height: 60 }
-    change-bottom: { width: 62.399, height: 60 }
+    default:        { width: 35.657, height: 52 }
+    change-view:    { width: 53.485, height: 52 }
+    large:          { width: 35.657, height: 60 }
+    spaceline:      { width: 196.114, height: 60 }
+    spaceline-sym:  { width: 151.543, height: 60 }
+    special-2:      { width: 53.485, height: 52 }
+    special-3:      { width: 62.399, height: 60 }
+    special-bottom: { width: 44.571, height: 60 }
+    change-bottom:  { width: 62.399, height: 60 }
 
 views:
     base:
@@ -46,7 +46,7 @@ buttons:
         action: "erase"
     preferences:
         action: "show_prefs"
-        outline: "special"
+        outline: "special-bottom"
         icon: "keyboard-mode-symbolic"
     show_numbers:
         action:
@@ -74,7 +74,7 @@ buttons:
         outline: "spaceline"
         text: " "
     space_sym:
-        outline: "spaceline"
+        outline: "spaceline-sym"
         text: " "
     Return:
         outline: "special-3"

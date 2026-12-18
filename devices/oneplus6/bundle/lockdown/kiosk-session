@@ -51,9 +51,14 @@ fi
 ) &
 osk_loop_pid=$!
 kiosk_pid=
+cleaned=0
 cleanup() {
+	[ "$cleaned" -eq 1 ] && return 0
+	cleaned=1
 	[ -n "$kiosk_pid" ] && kill -TERM "$kiosk_pid" 2>/dev/null || true
 	kill -TERM "$osk_loop_pid" 2>/dev/null || true
+	[ -n "$kiosk_pid" ] && wait "$kiosk_pid" 2>/dev/null || true
+	wait "$osk_loop_pid" 2>/dev/null || true
 }
 trap 'cleanup; exit 0' TERM INT
 trap cleanup EXIT

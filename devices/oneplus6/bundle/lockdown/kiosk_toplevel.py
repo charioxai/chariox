@@ -4,21 +4,48 @@ import os
 import re
 import socket
 import struct
+import time
 from urllib.parse import urlsplit
 
 WLR_FOREIGN_TOPLEVEL_MANAGER = "zwlr_foreign_toplevel_manager_v1"
+
+# Seconds a bare host/URL title may remain before it is treated as a stuck error/blocked page
+# instead of an in-flight slow navigation or OAuth redirect.
+BARE_URL_ERROR_GRACE_SECS = 5.0
 
 _ERROR_SUBSTRINGS = (
     "chrome-error:",
     "this site can't be reached",
     "this site can\u2019t be reached",
+    "can't reach this page",
     "privacy error",
     "your connection is not private",
+    "invalid ssl certificate",
     "is blocked",
     "err_",
+    "aw, snap",
+    "error response",
+    "401 unauthorized",
+    "403 forbidden",
+    "404 not found",
+    "500 internal server error",
     "502 bad gateway",
+    "bad gateway",
     "503 service",
+    "service unavailable",
     "504 gateway",
+    "gateway time-out",
+    "gateway timeout",
+    "web server is down",
+    "connection timed out",
+    "520:",
+    "521:",
+    "522:",
+    "523:",
+    "524:",
+    "525:",
+    "526:",
+    "cloudflare",
 )
 _BARE_HOST_OR_URL_RE = re.compile(r"^(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:/\S*)?$", re.IGNORECASE)
 
@@ -65,8 +92,13 @@ def is_chromium_app_id(app_id, url=""):
     return bool(host and host in low)
 
 
+def is_bare_host_or_url_title(title):
+    cleaned = _normalize_title(title)
+    return bool(cleaned and _BARE_HOST_OR_URL_RE.match(cleaned))
+
+
 def classify_toplevel_title(title):
-    """Return True for a loaded interactive page, False for an error/blocked page, None while loading."""
+    """Return True for a loaded interactive page, False for an explicit error page, None while loading."""
     cleaned = _normalize_title(title)
     if not cleaned:
         return None
@@ -76,17 +108,21 @@ def classify_toplevel_title(title):
     for marker in _ERROR_SUBSTRINGS:
         if marker in low:
             return False
+    # Bare host/URL titles appear transiently during slow initial navigation or OAuth redirects
+    # before Chromium parses <title>; treat them as loading until settled or timed out.
     if _BARE_HOST_OR_URL_RE.match(cleaned):
-        return False
+        return None
     return True
 
 
 class ToplevelWatcher:
     """Watches phoc's zwlr_foreign_toplevel_manager_v1 without enabling Chromium AT-SPI."""
 
-    def __init__(self, url="", socket_path=None):
+    def __init__(self, url="", socket_path=None, *, bare_url_grace_secs=BARE_URL_ERROR_GRACE_SECS, clock=time.monotonic):
         self.url = url
         self._socket_path = socket_path
+        self._bare_url_grace_secs = bare_url_grace_secs
+        self._clock = clock
         self._sock = None
         self._next_id = 2
         self._registry_id = None
@@ -207,6 +243,8 @@ class ToplevelWatcher:
                 "app_id": "",
                 "activated": False,
                 "done": False,
+                "bare_title": None,
+                "bare_since": None,
             }
             return
         entry = self._handles.get(obj_id)
@@ -227,6 +265,14 @@ class ToplevelWatcher:
             entry["app_id"] = entry["pending_app_id"]
             entry["activated"] = entry["pending_activated"]
             entry["done"] = True
+            if is_bare_host_or_url_title(entry["title"]):
+                norm = _normalize_title(entry["title"])
+                if entry["bare_title"] != norm:
+                    entry["bare_title"] = norm
+                    entry["bare_since"] = self._clock()
+            else:
+                entry["bare_title"] = None
+                entry["bare_since"] = None
         elif opcode == 6:  # closed
             self._handles.pop(obj_id, None)
 
@@ -264,7 +310,7 @@ class ToplevelWatcher:
         return True
 
     def browser_status(self):
-        """Return True when Chromium maps a valid page, False on error/blocked page, None while loading."""
+        """Return True when Chromium maps a valid page, False on error/stuck page, None while loading."""
         if not self._drain():
             return None
         candidates = [
@@ -274,8 +320,11 @@ class ToplevelWatcher:
         if not candidates:
             return None
         candidates.sort(key=lambda h: h["activated"], reverse=True)
+        now = self._clock()
         for handle in candidates:
             status = classify_toplevel_title(handle["title"])
             if status is not None:
                 return status
+            if handle["bare_since"] is not None and (now - handle["bare_since"]) >= self._bare_url_grace_secs:
+                return False
         return None
