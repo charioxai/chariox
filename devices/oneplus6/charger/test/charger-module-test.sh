@@ -119,4 +119,9 @@ run_mod remove
 [ ! -e "$HOOK" ]
 run_mod status | grep -F "next start loads: stock"
 
+# 9. Non-root still refused on default system paths
+if [ "$(id -u)" != 0 ]; then
+	if sh "$SCRIPT" status >/dev/null 2>&1; then exit 1; fi
+fi
+
 echo "PASS: charger-module.sh validation, rollback, idempotency, postinst hook, and remove verified"

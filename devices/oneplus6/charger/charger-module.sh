@@ -23,7 +23,10 @@ MODINFO_BIN=${CHARIOX_MODINFO_BIN:-modinfo}
 say() { echo "charger-module: $*"; }
 die() { say "$*" >&2; exit 1; }
 
-[ "$(id -u)" = 0 ] || die "run as root"
+# Enforce root when targeting default system paths; allow unprivileged isolated test roots.
+if [ "$MOD_ROOT" = /lib/modules ] || [ "$HOOK" = /etc/kernel/postinst.d/00-chariox-charger ]; then
+	[ "$(id -u)" = 0 ] || die "run as root"
+fi
 
 stock_file() {
 	for f in "$STOCK/$MODULE.ko" "$STOCK/$MODULE.ko.xz" "$STOCK/$MODULE.ko.zst"; do

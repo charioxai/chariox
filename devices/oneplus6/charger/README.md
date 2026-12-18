@@ -18,7 +18,7 @@ Fixes four hardware-verified bugs in Mobian `6.12-sdm845` (`6.12.49-1`) `drivers
 - **`JEITA_EN_HARDLIMIT_BIT` stays 100% enabled** (explicitly enforced in `smb2_init_seq`); hardware hot/cold hard cutoffs are never disabled.
 - **`FLOAT_VOLTAGE_CFG` (`0x1070`) is never raised** above the stock device-tree `voltage-max-design-microvolt` (`4.40 V`).
 - **`FAST_CHARGE_CURRENT_CFG` (`0x1061`) stays capped at `1000 mA`**; `JEITA_CCCOMP_CFG` (`0x1092`) is set to `500 mA` so warm soft-limit tapers conservatively to `500 mA` instead of `0 mA`.
-- **Automatic USB-C Rp negotiation is capped at `CURRENT_MAX_UA` (`1500 mA`)**, preventing `500 mA` drain without overheating the device.
+- **Automatic USB-C Rp negotiation is capped at `CURRENT_MAX_UA` (`1500 mA`)**, and the HC override is reset to `500 mA` USB 5/1 mode on init, unplug (`usb-plugin` IRQ and status work), and legacy SDP detection so a 1.5 A limit never carries onto a 500 mA USB 2.0 host port.
 
 ## Build, Install, and Rollback
 
@@ -26,8 +26,11 @@ Fixes four hardware-verified bugs in Mobian `6.12-sdm845` (`6.12.49-1`) `drivers
 # Offline arm64 W=1 compile & vermagic verification (host):
 ./build-module.sh --compile-check /tmp/charger-work
 
-# Offline arm64 cross-build producing an installable artifact (requires target phone's symvers):
-SYMVERS=/path/to/Module.symvers KERNEL_BUILD='#6.12.49-1 SMP PREEMPT ...' \
+# Offline arm64 cross-build producing an installable artifact
+# (requires target phone's /boot/config-6.12-sdm845, Module.symvers, and uname -v):
+SYMVERS=/path/to/Module.symvers \
+KERNEL_CONFIG=/path/to/config-6.12-sdm845 \
+KERNEL_BUILD='#6.12.49-1 SMP PREEMPT ...' \
   ./build-module.sh --cross /tmp/charger-out /tmp/charger-work
 
 # Native phone build (produces exact running-kernel symbol CRCs):
@@ -40,3 +43,7 @@ SYMVERS=/path/to/Module.symvers KERNEL_BUILD='#6.12.49-1 SMP PREEMPT ...' \
 # Roll back to stock module:
 ./charger-module.sh remove
 ```
+
+## License
+
+The kernel patch under `patches/` and any `qcom_pmi8998_charger.ko` binary built from it are licensed under **GPL-2.0-only**, matching Linux `drivers/power/supply/qcom_pmi8998_charger.c`. The scripts, documentation, and tests in this directory follow the repository license.
