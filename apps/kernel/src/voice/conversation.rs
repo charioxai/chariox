@@ -53,6 +53,7 @@ pub(crate) fn conversation_error(code: &str, message: impl Into<String>) -> Daem
 /// The open conversations of this kernel; at most one per person.
 pub struct VoiceConversations {
     sessions: Arc<DuplexSessionManager>,
+    lock_changes: tokio::sync::watch::Receiver<bool>,
     open: Mutex<HashMap<String, Arc<Conversation>>>,
     me: Weak<VoiceConversations>,
 }
@@ -60,8 +61,23 @@ pub struct VoiceConversations {
 /// One open conversation.
 pub struct Conversation {
     owner_id: String,
+    from_device_screen: bool,
+    lock_guard: Mutex<Option<tokio::task::AbortHandle>>,
     engine: Engine,
     shared: Arc<Shared>,
+}
+
+impl Drop for Conversation {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .lock_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 /// What produces a conversation's voice.
@@ -136,9 +152,21 @@ impl Shared {
     }
 }
 
+/// Everything a new read-aloud stream needs; the target was already checked against the caller.
+pub struct NewReadAloud {
+    pub owner_id: String,
+    pub from_device_screen: bool,
+    pub target: VoiceConversationTarget,
+    pub agent_name: String,
+    pub voice: Arc<crate::voice::VoiceService>,
+    pub vault: Option<UserCredentialVaultConfig>,
+    pub vault_open: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
 /// Everything a new conversation needs; the target was already checked against the caller.
 pub struct NewConversation {
     pub owner_id: String,
+    pub from_device_screen: bool,
     pub target: VoiceConversationTarget,
     pub agent_name: String,
     pub provider_id: String,
@@ -149,9 +177,13 @@ pub struct NewConversation {
 }
 
 impl VoiceConversations {
-    pub fn new(sessions: Arc<DuplexSessionManager>) -> Arc<Self> {
+    pub fn new(
+        sessions: Arc<DuplexSessionManager>,
+        lock_changes: tokio::sync::watch::Receiver<bool>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             sessions,
+            lock_changes,
             open: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
@@ -161,7 +193,28 @@ impl VoiceConversations {
         &self.sessions
     }
 
-    /// Keeps a new conversation, which ends unless a device watches it within the grace.
+    fn device_locked_error() -> DaemonError {
+        DaemonError::MachineRequest {
+            code: "device_locked".into(),
+            message: "This device is locked. Enter your PIN to unlock.".into(),
+        }
+    }
+
+    /// Immediately ends all open conversations started from this device's own screen.
+    pub async fn end_device_screen_conversations(&self, reason: &str) {
+        let victims: Vec<(String, String)> = self
+            .open()
+            .iter()
+            .filter(|(_, conversation)| conversation.from_device_screen)
+            .map(|(id, conversation)| (conversation.owner_id.clone(), id.clone()))
+            .collect();
+        for (owner_id, conversation_id) in victims {
+            let _ = self.end(&owner_id, &conversation_id, reason).await;
+        }
+    }
+
+    /// Keeps a new conversation, which ends unless a device watches it within the grace, and ends
+    /// immediately on screen lock when started from this device's own screen.
     fn keep(&self, conversation_id: String, conversation: Arc<Conversation>) {
         end_unless_watched(
             self.me.clone(),
@@ -169,7 +222,20 @@ impl VoiceConversations {
             conversation_id.clone(),
             Arc::clone(&conversation.shared),
         );
-        self.open().insert(conversation_id, conversation);
+        let mut open = self.open();
+        open.insert(conversation_id.clone(), Arc::clone(&conversation));
+        if conversation.from_device_screen {
+            let guard = end_when_device_locks(
+                self.me.clone(),
+                conversation.owner_id.clone(),
+                conversation_id,
+                self.lock_changes.clone(),
+            );
+            *conversation
+                .lock_guard
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = guard;
+        }
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Arc<Conversation>>> {
@@ -237,8 +303,17 @@ impl VoiceConversations {
                 *stand_in = true;
             }
         }
+        if new.from_device_screen && *self.lock_changes.borrow() {
+            let _ = self
+                .sessions
+                .stop_session(&new.owner_id, &started.summary.session_id)
+                .await;
+            return Err(Self::device_locked_error());
+        }
         let conversation = Arc::new(Conversation {
             owner_id: new.owner_id,
+            from_device_screen: new.from_device_screen,
+            lock_guard: Mutex::new(None),
             engine: Engine::Live {
                 session_id: started.summary.session_id,
                 input_rate_hz: started.summary.input_sample_rate_hz,
@@ -264,6 +339,9 @@ impl VoiceConversations {
         transcriber: Arc<dyn crate::calls::CallTranscriber>,
         voice: Arc<crate::voice::VoiceService>,
     ) -> Result<VoiceConversationView, DaemonError> {
+        if new.from_device_screen && *self.lock_changes.borrow() {
+            return Err(Self::device_locked_error());
+        }
         self.make_room_for_talk(&new.owner_id).await?;
         let conversation_id = format!("voice-{}", uuid::Uuid::new_v4().simple());
         let shared = Shared::new(
@@ -301,6 +379,8 @@ impl VoiceConversations {
             conversation_id,
             Arc::new(Conversation {
                 owner_id: new.owner_id,
+                from_device_screen: new.from_device_screen,
+                lock_guard: Mutex::new(None),
                 engine: Engine::StepByStep {
                     frames,
                     task: task.abort_handle(),
@@ -344,13 +424,20 @@ impl VoiceConversations {
     /// conversation's.
     pub async fn start_read_aloud(
         &self,
-        owner_id: &str,
-        target: VoiceConversationTarget,
-        agent_name: String,
-        voice: Arc<crate::voice::VoiceService>,
-        vault: Option<UserCredentialVaultConfig>,
-        vault_open: Option<Box<dyn std::any::Any + Send + Sync>>,
+        new: NewReadAloud,
     ) -> Result<VoiceConversationView, DaemonError> {
+        let NewReadAloud {
+            owner_id,
+            from_device_screen,
+            target,
+            agent_name,
+            voice,
+            vault,
+            vault_open,
+        } = new;
+        if from_device_screen && *self.lock_changes.borrow() {
+            return Err(Self::device_locked_error());
+        }
         let open: Vec<_> = self
             .open()
             .iter()
@@ -371,7 +458,7 @@ impl VoiceConversations {
         for (conversation_id, _) in open {
             let _ = self
                 .end(
-                    owner_id,
+                    &owner_id,
                     &conversation_id,
                     "The speaker follows another agent now.",
                 )
@@ -390,7 +477,7 @@ impl VoiceConversations {
         let task = tokio::spawn(read_aloud(
             self.me.clone(),
             conversation_id.clone(),
-            owner_id.to_owned(),
+            owner_id.clone(),
             voice,
             vault,
             replies,
@@ -399,7 +486,9 @@ impl VoiceConversations {
         self.keep(
             conversation_id,
             Arc::new(Conversation {
-                owner_id: owner_id.to_owned(),
+                owner_id,
+                from_device_screen,
+                lock_guard: Mutex::new(None),
                 engine: Engine::ReadAloud {
                     task: task.abort_handle(),
                     _vault_open: vault_open,
@@ -591,6 +680,30 @@ fn end_unless_watched(
                 .await;
         }
     });
+}
+
+/// Ends a device-screen conversation as soon as the device screen lock engages (via explicit lock,
+/// power button, sleep, auto-lock, or shell lock).
+fn end_when_device_locks(
+    conversations: Weak<VoiceConversations>,
+    owner_id: String,
+    conversation_id: String,
+    mut lock_changes: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::AbortHandle> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return None;
+    };
+    let handle = runtime.spawn(async move {
+        if lock_changes.wait_for(|locked| *locked).await.is_err() {
+            return;
+        }
+        if let Some(conversations) = conversations.upgrade() {
+            let _ = conversations
+                .end(&owner_id, &conversation_id, "This device was locked.")
+                .await;
+        }
+    });
+    Some(handle.abort_handle())
 }
 
 /// Shows "thinking" while the agent works on a request the live model passed to it.

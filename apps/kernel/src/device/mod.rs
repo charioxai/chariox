@@ -365,6 +365,11 @@ impl DeviceServices {
         self.lock.subscribe_lock_changes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_shell_lock_for_test(&self, locked: bool) {
+        self.lock.set_shell_observation(Some(locked), None);
+    }
+
     pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
         self.lock.record_screen_thumbprint(thumbprint);
     }

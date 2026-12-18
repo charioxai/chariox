@@ -1011,8 +1011,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut file_watch = None;
     let (call_audio_events, mut call_audio_frames) = mpsc::channel(32);
     let mut call_audio_watch: Option<call_audio::CallAudioFeed> = None;
-    let (voice_conversation_events, mut voice_conversation_frames) = mpsc::channel(64);
-    let mut voice_conversation_watch: Option<voice_conversation::VoiceConversationFeed> = None;
+    let mut voice_conversation_watch: Option<(
+        voice_conversation::VoiceConversationFeed,
+        mpsc::Receiver<KernelEvent>,
+    )> = None;
     let (browser_audio_events, mut browser_audio_frames) = mpsc::channel(32);
     let mut browser_audio_watch: Option<browser_audio::BrowserAudioFeed> = None;
     let mut owner_view_guard = None;
@@ -1120,17 +1122,21 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 } else {
                     call_audio_watch = None;
                 }
-                if voice_conversation_watches.len() > 1 {
+                if feed.router.is_device_screen_locked(&update.caller, update.same_computer) {
+                    voice_conversation_watch = None;
+                    refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "device_locked".into(), "This device is locked. Enter your PIN to unlock.".into())));
+                } else if voice_conversation_watches.len() > 1 {
                     voice_conversation_watch = None;
                     refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "voice_conversation_watch_limit".into(), "watch one voice conversation per client".into())));
                 } else if let Some(watch) = voice_conversation_watches.into_iter().next() {
                     let keep_existing = voice_conversation_watch
                         .as_ref()
-                        .is_some_and(|existing| existing.matches(&update.caller, &watch));
+                        .is_some_and(|(existing, _)| existing.matches(&update.caller, &watch));
                     if !keep_existing {
                         voice_conversation_watch = None;
-                        match voice_conversation::start(&feed.router, &update.caller, &watch, voice_conversation_events.clone()) {
-                            Ok((running, initial)) => { voice_conversation_watch = Some(running); events.push(initial); },
+                        let (voice_events_tx, voice_frames_rx) = mpsc::channel(64);
+                        match voice_conversation::start(&feed.router, &update.caller, &watch, voice_events_tx) {
+                            Ok((running, initial)) => { voice_conversation_watch = Some((running, voice_frames_rx)); events.push(initial); },
                             Err(message) => refused.push(refusal(watch, "voice_conversation_watch_refused".into(), message)),
                         }
                     }
@@ -1171,8 +1177,19 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     vec![event]
                 }
             }
-            Some(event) = voice_conversation_frames.recv(), if voice_conversation_watch.is_some() => {
-                vec![event]
+            frame = async {
+                match voice_conversation_watch.as_mut() {
+                    Some((_, frames)) => frames.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if voice_conversation_watch.is_some() => {
+                match frame {
+                    Some(event) if !feed.is_locked_screen() => vec![event],
+                    _ => {
+                        voice_conversation_watch = None;
+                        Vec::new()
+                    }
+                }
             }
             Some(event) = call_audio_frames.recv(), if call_audio_watch.is_some() => {
                 if feed.caller.as_ref().is_some_and(|caller| {
@@ -1250,6 +1267,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 if feed.is_locked_screen() {
                     file_watch = None;
                     call_audio_watch = None;
+                    browser_audio_watch = None;
+                    voice_conversation_watch = None;
                     feed.evict_locked_resources();
                 }
                 let all: Vec<_> = feed.watched.keys().cloned().collect();
@@ -1262,15 +1281,16 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 if changed.is_err() {
                     return;
                 }
-                if (file_watch.is_some() || call_audio_watch.is_some() || browser_audio_watch.is_some())
-                    && feed.caller.as_ref().is_some_and(|caller| {
-                        feed.router
-                            .is_device_screen_locked(caller, feed.same_computer)
-                    })
+                if (file_watch.is_some()
+                    || call_audio_watch.is_some()
+                    || browser_audio_watch.is_some()
+                    || voice_conversation_watch.is_some())
+                    && feed.is_locked_screen()
                 {
                     file_watch = None;
                     call_audio_watch = None;
                     browser_audio_watch = None;
+                    voice_conversation_watch = None;
                 }
                 feed.refresh().await
             }

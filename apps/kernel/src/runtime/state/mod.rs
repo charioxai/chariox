@@ -1502,11 +1502,12 @@ impl KernelRuntimeState {
                 slice_store,
                 kernel_browser_host,
                 dictation,
-                device,
                 // Conversations talk on the same live voice engine as calls.
-                voice_conversations: crate::voice::conversation::VoiceConversations::new(Arc::clone(
-                    calls.live_voice_sessions(),
-                )),
+                voice_conversations: crate::voice::conversation::VoiceConversations::new(
+                    Arc::clone(calls.live_voice_sessions()),
+                    device.subscribe_lock_changes(),
+                ),
+                device,
                 calls,
                 messages: Arc::new(std::sync::RwLock::new(Arc::new(
                     crate::messages::MessagesService::new(

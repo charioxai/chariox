@@ -15,7 +15,7 @@ use crate::local::{
 use crate::runtime::command::KernelCommand;
 use crate::runtime::state::PromptAnswer;
 use crate::session::PromptSubmissionOutcome;
-use crate::voice::conversation::{conversation_error, NewConversation};
+use crate::voice::conversation::{conversation_error, NewConversation, NewReadAloud};
 use crate::voice_capabilities::{
     AgentPromptHandler, AgentToolInvocation, LiveVoiceMode, LiveVoicePick, SpokenAgentToolBridge,
 };
@@ -83,15 +83,18 @@ impl CommandRouter {
                                 })?,
                         ))
                     };
+                let from_device_screen =
+                    self.is_device_screen_caller(&command.caller, command.same_computer);
                 let conversation = conversations
-                    .start_read_aloud(
-                        owner,
+                    .start_read_aloud(NewReadAloud {
+                        owner_id: owner.to_owned(),
+                        from_device_screen,
                         target,
                         agent_name,
                         voice,
-                        Some(self.runtime_state.credential_vault_config()),
+                        vault: Some(self.runtime_state.credential_vault_config()),
                         vault_open,
-                    )
+                    })
                     .await?;
                 Ok(VoiceConversationResult::Conversation { conversation })
             }
@@ -196,8 +199,11 @@ impl CommandRouter {
                 .with_timeout(AGENT_ANSWER_TIMEOUT + Duration::from_secs(5)),
         );
         let voice_service = self.runtime_state.voice_service();
+        let from_device_screen =
+            self.is_device_screen_caller(&command.caller, command.same_computer);
         let new = NewConversation {
             owner_id: owner.to_owned(),
+            from_device_screen,
             target,
             agent_name,
             provider_id: String::new(),

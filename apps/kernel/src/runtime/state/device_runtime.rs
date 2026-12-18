@@ -107,6 +107,10 @@ impl KernelRuntimeState {
                 "Only the machine owner can manage Wi-Fi.",
             ));
         }
+        let is_lock_command = matches!(
+            command,
+            DeviceCommand::Lock(crate::local::LockCommand::Lock)
+        );
         let (replace, selection) = match &command {
             DeviceCommand::Wifi(WifiCommand::Connect {
                 request_password,
@@ -115,7 +119,7 @@ impl KernelRuntimeState {
             }) => (*request_password, *selection_id),
             _ => (false, None),
         };
-        services
+        let result = services
             .handle_with_wifi(command, |ssid, handle| async move {
                 let target = VaultUseTarget::Wifi { ssid: ssid.clone() };
                 self.require_unlocked_vault().map_err(|_| {
@@ -176,7 +180,26 @@ impl KernelRuntimeState {
                         )
                     })
             })
-            .await
+            .await;
+        if is_lock_command
+            && matches!(
+                result,
+                Ok(DeviceResult::Lock { ref lock }) if lock.locked
+            )
+        {
+            self.on_device_screen_locked().await;
+        }
+        result
+    }
+
+    /// Stops in-flight voice conversations and discards buffered dictation uploads started from
+    /// this device's own screen when the screen locks (remote owner clients are unaffected).
+    pub(crate) async fn on_device_screen_locked(&self) {
+        self.owned.dictation.discard_device_screen_uploads();
+        self.owned
+            .voice_conversations
+            .end_device_screen_conversations("This device was locked.")
+            .await;
     }
 
     async fn ask_wifi_password(

@@ -25,6 +25,13 @@ impl Kernel {
     /// A kernel whose app `prepare` changed before its router was made; it is handed the
     /// kernel's scratch directory.
     fn with(prepare: impl FnOnce(&mut crate::DaemonApp, &std::path::Path)) -> Self {
+        Self::with_config(|_| crate::DaemonConfig::for_tests(), prepare)
+    }
+
+    fn with_config(
+        make_config: impl FnOnce(&std::path::Path) -> crate::DaemonConfig,
+        prepare: impl FnOnce(&mut crate::DaemonApp, &std::path::Path),
+    ) -> Self {
         let environment = crate::env_lock::lock();
         let root = std::env::temp_dir().join(format!(
             "chariox-resource-feed-{}-{}",
@@ -34,7 +41,8 @@ impl Kernel {
         std::fs::create_dir_all(&root).unwrap();
         let previous_home = std::env::var_os("CHARIOX_HOME");
         std::env::set_var("CHARIOX_HOME", root.join("home"));
-        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let config = make_config(&root);
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
         prepare(&mut app, &root);
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),
@@ -2523,6 +2531,353 @@ mod device {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         drop(remote_inbox);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_screen_evicts_active_voice_conversation_watch_and_refuses_resubscribe() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stand_in_addr = stand_in.local_addr().unwrap();
+        let (push_tx, mut push_rx) = mpsc::unbounded_channel::<Value>();
+        stand_in.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(stand_in).unwrap();
+        let stand_in_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            loop {
+                tokio::select! {
+                    frame = ws.next() => {
+                        if frame.is_none() {
+                            break;
+                        }
+                    }
+                    outgoing = push_rx.recv() => {
+                        let Some(payload) = outgoing else { break };
+                        if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let workspace = crate::test_support::TestWorktree::new("feed-lock-voice");
+        let mut session_id = String::new();
+        let mut agent_id = String::new();
+        let mut vault_path = String::new();
+        let kernel = Kernel::with_config(
+            |root| {
+                let path = root.join("vault.json");
+                crate::secret::create_chariox_encrypted_vault_for_test(
+                    &path,
+                    "synthetic-passphrase",
+                )
+                .unwrap();
+                vault_path = path.display().to_string();
+                crate::secret::unlock_chariox_encrypted_vault(
+                    &path,
+                    "synthetic-passphrase",
+                    crate::secret::VaultUnlockLease::KernelShutdown,
+                )
+                .unwrap();
+                std::env::set_var(
+                    "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+                    format!("ws://{stand_in_addr}/v1/realtime"),
+                );
+                let mut config = crate::DaemonConfig::for_tests();
+                config.user_config.credential_vault = crate::config::UserCredentialVaultConfig {
+                    backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
+                    service: "feed-lock-voice".into(),
+                    path: vault_path.clone(),
+                    ..Default::default()
+                };
+                config
+            },
+            |app, _| {
+                std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
+                let (session, agent) = crate::app::KernelSessionService::new(app)
+                    .create_session(workspace.session_request())
+                    .unwrap();
+                session_id = session.id().to_owned();
+                agent_id = agent.id().to_owned();
+            },
+        );
+        let vault = kernel.router.runtime_state().credential_vault_config();
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
+            .unwrap()
+            .set_vault_secret(
+                &crate::voice_capabilities::duplex_vault_key(
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    "openai",
+                ),
+                "synthetic-live-voice-key",
+            )
+            .unwrap();
+
+        let phone_thumbprint = "phone-voice-lock-thumbprint";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-voice-thumbprint".into()),
+            }));
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+
+        let set_pin = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "set-pin-voice",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &set_pin,
+                ),
+                set_pin,
+            )
+            .await
+            .unwrap();
+
+        // Start a live conversation from the remote owner so it remains active when the phone
+        // screen locks, proving the phone screen's own watch is evicted independently while the
+        // remote owner keeps streaming.
+        let start_req =
+            LocalDaemonRequest::VoiceConversation(crate::local::VoiceConversationRequest {
+                command: crate::local::VoiceConversationCommand::Start {
+                    target: crate::local::VoiceConversationTarget {
+                        session_id: session_id.clone(),
+                        agent_id: agent_id.clone(),
+                    },
+                },
+            });
+        let mut start_cmd = KernelCommand::from_local_request_with_caller(
+            "start-remote-voice",
+            KernelCommandSource::RelayClient,
+            remote_owner.clone(),
+            None,
+            None,
+            &start_req,
+        );
+        start_cmd.same_computer = false;
+        let crate::local::LocalDaemonResponse::VoiceConversation {
+            result: crate::local::VoiceConversationResult::Conversation { conversation },
+        } = kernel.router.dispatch(start_cmd, start_req).await.unwrap()
+        else {
+            panic!("expected started voice conversation");
+        };
+
+        let voice_watch = KernelResourceWatch {
+            resource: crate::local::VOICE_CONVERSATION_RESOURCE.into(),
+            params: json!({ "conversation_id": conversation.conversation_id }),
+            known_revision: None,
+        };
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let (laptop_inbox, mut laptop_events) = kernel.feed();
+        let phone_refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None), voice_watch.clone()],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(phone_refused.is_empty(), "{phone_refused:?}");
+        let laptop_refused = submit_watch_set(
+            &laptop_inbox,
+            vec![voice_watch.clone()],
+            remote_owner.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(laptop_refused.is_empty(), "{laptop_refused:?}");
+
+        // Drain initial snapshots: lock + voice Ready on phone, voice Ready on laptop.
+        let mut phone_ready = false;
+        for _ in 0..2 {
+            let (_, body) = next_change(&mut phone_events).await;
+            if body["snapshot"]["data"]["kind"] == "ready" {
+                phone_ready = true;
+            }
+        }
+        assert!(phone_ready);
+        let (_, laptop_initial) = next_change(&mut laptop_events).await;
+        assert_eq!(laptop_initial["snapshot"]["data"]["kind"], "ready");
+
+        // Before lock: both phone and laptop receive downlink audio + caption frames.
+        push_tx
+            .send(json!({ "type": "response.output_audio.delta", "delta": "AQIDBA==" }))
+            .unwrap();
+        push_tx
+            .send(json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "Before lock caption."
+            }))
+            .unwrap();
+        async fn wait_voice_caption(
+            events: &mut mpsc::UnboundedReceiver<KernelEvent>,
+            expected: &str,
+        ) {
+            let mut saw_audio = false;
+            let mut saw_caption = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !(saw_audio && saw_caption) {
+                    let event = events.recv().await.expect("feed open");
+                    if let KernelEvent::KernelResourceChanged { resource, body, .. } = event {
+                        if resource != crate::local::VOICE_CONVERSATION_RESOURCE {
+                            continue;
+                        }
+                        let raw = serde_json::to_value(&body).unwrap();
+                        let kind = raw["snapshot"]["data"]["kind"].as_str();
+                        if kind == Some("audio") {
+                            saw_audio = true;
+                        } else if kind == Some("caption")
+                            && raw["snapshot"]["data"]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(expected))
+                        {
+                            saw_caption = true;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected audio and caption `{expected}`"));
+        }
+        wait_voice_caption(&mut phone_events, "Before lock caption.").await;
+        wait_voice_caption(&mut laptop_events, "Before lock caption.").await;
+
+        // Engage the device screen lock mid-conversation.
+        let lock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "lock-mid-voice",
+                    KernelCommandSource::LocalCli,
+                    terminal,
+                    None,
+                    None,
+                    &lock_req,
+                ),
+                lock_req,
+            )
+            .await
+            .unwrap();
+        // Wait for the lock snapshot on the phone feed so lock_changes has definitely fired.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = phone_events.recv().await.expect("phone feed open");
+                if let KernelEvent::KernelResourceChanged { resource, body, .. } = event {
+                    let raw = serde_json::to_value(&body).unwrap();
+                    if resource == "device_area"
+                        && raw["snapshot"]["data"]["result"]["lock"]["locked"] == true
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("phone feed should push locked snapshot");
+
+        // After lock: emit more downlink audio and a secret caption.
+        push_tx
+            .send(json!({ "type": "response.output_audio.delta", "delta": "BQYHCA==" }))
+            .unwrap();
+        push_tx
+            .send(json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "SECRET_AFTER_LOCK"
+            }))
+            .unwrap();
+
+        // Remote owner laptop still receives both the downlink audio and updated caption.
+        wait_voice_caption(&mut laptop_events, "SECRET_AFTER_LOCK").await;
+
+        // Locked phone screen MUST NOT receive any voice_conversation frames after lock.
+        let leaked = tokio::time::timeout(Duration::from_millis(250), async {
+            while let Some(event) = phone_events.recv().await {
+                if let KernelEvent::KernelResourceChanged { resource, body, .. } = event {
+                    if resource == crate::local::VOICE_CONVERSATION_RESOURCE {
+                        return Some(serde_json::to_value(&body).unwrap());
+                    }
+                }
+            }
+            None
+        })
+        .await;
+        assert!(
+            !matches!(leaked, Ok(Some(_))),
+            "locked device screen leaked voice_conversation frame after lock: {leaked:?}"
+        );
+
+        // Attempting to re-subscribe to voice_conversation while locked must be refused.
+        let resub_refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None), voice_watch],
+            device_screen,
+        )
+        .await
+        .unwrap();
+        let codes: Vec<_> = resub_refused
+            .iter()
+            .map(|r| (r.resource.as_str(), r.code.as_str()))
+            .collect();
+        assert_eq!(
+            codes,
+            [(crate::local::VOICE_CONVERSATION_RESOURCE, "device_locked")]
+        );
+
+        let end_req =
+            LocalDaemonRequest::VoiceConversation(crate::local::VoiceConversationRequest {
+                command: crate::local::VoiceConversationCommand::End {
+                    conversation_id: conversation.conversation_id,
+                },
+            });
+        let mut end_cmd = KernelCommand::from_local_request_with_caller(
+            "end-remote-voice",
+            KernelCommandSource::RelayClient,
+            remote_owner,
+            None,
+            None,
+            &end_req,
+        );
+        end_cmd.same_computer = false;
+        let _ = kernel.router.dispatch(end_cmd, end_req).await;
+        stand_in_task.abort();
+        let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
     }
 }
 

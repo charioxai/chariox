@@ -23,6 +23,7 @@ struct Upload {
     generation: u64,
     pcm: Vec<u8>,
     touched: Instant,
+    from_device_screen: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub(crate) struct AudioUploads {
 
 impl AudioUploads {
     /// A recording belongs to the user who started it: the same id from another user is another recording.
+    #[cfg(test)]
     pub(crate) fn append(
         &mut self,
         owner: &str,
@@ -40,9 +42,28 @@ impl AudioUploads {
         offset: u64,
         pcm_base64: &str,
     ) -> Result<u64, AudioError> {
-        self.append_at(owner, upload_id, offset, pcm_base64, Instant::now())
+        self.append_with_origin(owner, upload_id, offset, pcm_base64, false)
     }
 
+    pub(crate) fn append_with_origin(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        from_device_screen: bool,
+    ) -> Result<u64, AudioError> {
+        self.append_at_with_origin(
+            owner,
+            upload_id,
+            offset,
+            pcm_base64,
+            Instant::now(),
+            from_device_screen,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn append_at(
         &mut self,
         owner: &str,
@@ -50,6 +71,18 @@ impl AudioUploads {
         offset: u64,
         pcm_base64: &str,
         now: Instant,
+    ) -> Result<u64, AudioError> {
+        self.append_at_with_origin(owner, upload_id, offset, pcm_base64, now, false)
+    }
+
+    pub(crate) fn append_at_with_origin(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        now: Instant,
+        from_device_screen: bool,
     ) -> Result<u64, AudioError> {
         self.uploads
             .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
@@ -83,6 +116,7 @@ impl AudioUploads {
             }
             upload.pcm.extend_from_slice(&chunk);
             upload.touched = now;
+            upload.from_device_screen |= from_device_screen;
             return Ok(upload.pcm.len() as u64);
         }
         if self.uploads.len() >= MAX_UPLOADS {
@@ -102,9 +136,25 @@ impl AudioUploads {
                 generation: self.next_generation,
                 pcm: chunk,
                 touched: now,
+                from_device_screen,
             },
         );
         Ok(len)
+    }
+
+    /// Discards every buffered upload that received audio from this device's own screen and
+    /// returns their `(owner, upload_id)` keys so callers can clear streaming partial state.
+    pub(crate) fn discard_device_screen(&mut self) -> Vec<(String, String)> {
+        let mut removed = Vec::new();
+        self.uploads.retain(|key, upload| {
+            if upload.from_device_screen {
+                removed.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
 
     /// Evicts expired uploads, refreshes this upload's timestamp, and returns its
