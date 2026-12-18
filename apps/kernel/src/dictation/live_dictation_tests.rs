@@ -561,3 +561,266 @@ async fn remote_transcribe_partial_locked_vault_refuses_without_consuming_upload
         one_sec
     );
 }
+
+#[test]
+fn split_remote_pcm_chunks_preserves_short_splits_noisy_pauses_and_continuous_speech() {
+    // 1. Short audio (<= 20 s) stays a single chunk with zero split overhead.
+    let short = pcm_tone(12_000, 4_000);
+    let short_chunks = remote::split_remote_pcm_chunks(&short);
+    assert_eq!(short_chunks.len(), 1);
+    assert_eq!(short_chunks[0].len(), short.len());
+
+    // 2. Continuous 45 s speech with no pauses splits into <= 20 s chunks with zero dropped bytes.
+    let continuous = pcm_tone(45_000, 4_000);
+    let cont_chunks = remote::split_remote_pcm_chunks(&continuous);
+    assert_eq!(cont_chunks.len(), 3);
+    assert_eq!(
+        cont_chunks.iter().map(|c| c.len()).sum::<usize>(),
+        continuous.len()
+    );
+    for chunk in &cont_chunks {
+        assert!(
+            chunk.len() <= 20 * 32_000,
+            "chunk exceeded 20 s max: {} bytes",
+            chunk.len()
+        );
+    }
+
+    // 3. Exact en_long4 4-sentence timing (4.32s + 0.5s + 5.76s + 0.5s + 10.56s + 0.5s + 11.42s = 33.56s)
+    //    with realistic -38 dBFS room noise during pauses splits cleanly inside the 10.83s and 21.89s pauses.
+    let pause = pcm_tone(500, 400); // ~ -38 dBFS room floor during 500 ms pause
+    let mut long4 = Vec::new();
+    long4.extend_from_slice(&pcm_tone(4_320, 4_000));
+    long4.extend_from_slice(&pause);
+    long4.extend_from_slice(&pcm_tone(5_760, 4_000));
+    long4.extend_from_slice(&pause);
+    long4.extend_from_slice(&pcm_tone(10_560, 4_000));
+    long4.extend_from_slice(&pause);
+    long4.extend_from_slice(&pcm_tone(11_420, 4_000));
+
+    let chunks = remote::split_remote_pcm_chunks(&long4);
+    assert_eq!(
+        chunks.len(),
+        3,
+        "expected 3 pause-aligned chunks for 33.56 s clip"
+    );
+    assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), long4.len());
+    let first_ms = chunks[0].len() / 32;
+    let second_ms = chunks[1].len() / 32;
+    let third_ms = chunks[2].len() / 32;
+    assert!(
+        (10_580..=11_080).contains(&first_ms),
+        "first split should land in 10.58..11.08s pause, got {first_ms}ms"
+    );
+    assert!(
+        (10_500..=11_600).contains(&second_ms),
+        "second chunk should span S3 (~11s), got {second_ms}ms"
+    );
+    assert!(
+        (11_100..=12_000).contains(&third_ms),
+        "third chunk should span S4 (~11.6s), got {third_ms}ms"
+    );
+}
+
+#[tokio::test]
+async fn remote_transcribe_chunks_long_multi_sentence_audio_at_pauses_over_keep_alive() {
+    let s1_s2 = "Many people don't think about them as dinosaurs because they have feathers and can fly. The cabbage juice changes color depending on how acidic or basic alkaline the chemical is.";
+    let s3 = "However due to the slow communication channels styles in the west could lag behind by 25 to 30 year.";
+    let s4 = "The hospital has followed protocol for infection control including separating the patient from others to prevent possible infection of others.";
+    let (url, accepts, server) = scripted_keep_alive_server(vec![
+        (
+            Duration::ZERO,
+            serde_json::json!({ "text": s1_s2 }).to_string(),
+        ),
+        (
+            Duration::ZERO,
+            serde_json::json!({ "text": s3 }).to_string(),
+        ),
+        (
+            Duration::ZERO,
+            serde_json::json!({ "text": s4 }).to_string(),
+        ),
+    ]);
+    let key = vault_key(OWNER, DictationProvider::Openai).unwrap();
+    let (_dir, service, vault) = live_remote_service(
+        "long4-chunked",
+        url,
+        Some((&key, "synthetic-openai-key")),
+        true,
+    );
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Build exact 33.56 s 4-sentence PCM layout with -38 dBFS room-floor pauses.
+    let pause = pcm_tone(500, 400);
+    let mut long4 = Vec::new();
+    long4.extend_from_slice(&pcm_tone(4_320, 4_000));
+    long4.extend_from_slice(&pause);
+    long4.extend_from_slice(&pcm_tone(5_760, 4_000));
+    long4.extend_from_slice(&pause);
+    long4.extend_from_slice(&pcm_tone(10_560, 4_000));
+    long4.extend_from_slice(&pause);
+    long4.extend_from_slice(&pcm_tone(11_420, 4_000));
+
+    let mut offset = 0u64;
+    for slice in long4.chunks(256 * 1024) {
+        append(&service, OWNER, "long4-remote", offset, slice).await;
+        offset += slice.len() as u64;
+    }
+
+    let DictationResult::Transcript { text, .. } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "long4-remote".into(),
+                context: None,
+            },
+            Some(vault),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(text, format!("{s1_s2} {s3} {s4}"));
+    assert_eq!(text.matches("cabbage juice").count(), 1);
+    assert_eq!(text.matches("communication channels").count(), 1);
+    assert_eq!(text.matches("infection control").count(), 1);
+
+    let received = server.join().unwrap();
+    assert_eq!(
+        received.len(),
+        3,
+        "33.56 s clip must dispatch as 3 bounded <=20 s WAV requests"
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "all 3 chunked final requests must reuse 1 pooled keep-alive connection"
+    );
+    for (idx, (_head, body)) in received.iter().enumerate() {
+        assert!(
+            body.len() <= 20 * 32_000 + 2048,
+            "chunk {idx} HTTP body exceeded 20 s WAV bound: {} bytes",
+            body.len()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "live b3 Whisper en_long4 proof: set CHARIOX_EN_LONG4_WAV and CHARIOX_WHISPER_MODEL"]
+async fn live_whisper_en_long4_transcribes_all_four_sentences() {
+    let wav_path = std::env::var("CHARIOX_EN_LONG4_WAV").expect("set CHARIOX_EN_LONG4_WAV");
+    let model_path = std::env::var("CHARIOX_WHISPER_MODEL").expect("set CHARIOX_WHISPER_MODEL");
+    let wav_bytes = std::fs::read(&wav_path).expect("read en_long4 wav");
+    assert!(wav_bytes.len() > 44 && &wav_bytes[..4] == b"RIFF");
+    let pcm = &wav_bytes[44..];
+
+    let dir = TestTempDir::new("dictation-live-en-long4");
+    let spec = ModelSpec {
+        id: "whisper-base-q5_1".into(),
+        file_name: "ggml-base-q5_1.bin".into(),
+        url: "http://127.0.0.1:1/unused".into(),
+        sha256: "0".repeat(64),
+        size_bytes: std::fs::metadata(&model_path).unwrap().len(),
+    };
+    std::os::unix::fs::symlink(&model_path, spec.path(dir.path())).unwrap();
+    let service = DictationService::with_parts(
+        dir.path().to_path_buf(),
+        spec,
+        Arc::new(WhisperEngine::default()),
+    );
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetLanguage {
+                language: Some("en".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Stream 2 s increments through AppendAudio + TranscribePartial (crossing 30 s) then final Transcribe.
+    let mut offset = 0u64;
+    let mut last_partial = String::new();
+    for chunk in pcm.chunks(64_000) {
+        append(&service, OWNER, "en-long4-live", offset, chunk).await;
+        offset += chunk.len() as u64;
+        let partial = service
+            .transcribe_partial(OWNER, "en-long4-live")
+            .await
+            .unwrap();
+        last_partial = partial.text;
+    }
+    let DictationResult::Transcript {
+        text: final_text, ..
+    } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "en-long4-live".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+
+    eprintln!(
+        "EN_LONG4_LAST_PARTIAL ({} words): {last_partial}",
+        last_partial.split_whitespace().count()
+    );
+    eprintln!(
+        "EN_LONG4_FINAL ({} words): {final_text}",
+        final_text.split_whitespace().count()
+    );
+
+    let lower_final = final_text.to_lowercase();
+    assert!(
+        lower_final.contains("dinosaurs"),
+        "missing sentence 1 in final: {final_text:?}"
+    );
+    assert!(
+        lower_final.contains("cabbage juice"),
+        "missing sentence 2 in final: {final_text:?}"
+    );
+    assert!(
+        lower_final.contains("communication channels"),
+        "missing sentence 3 in final: {final_text:?}"
+    );
+    assert!(
+        lower_final.contains("infection control"),
+        "missing sentence 4 in final: {final_text:?}"
+    );
+    assert_eq!(lower_final.matches("cabbage juice").count(), 1);
+    assert_eq!(lower_final.matches("communication channels").count(), 1);
+    assert_eq!(lower_final.matches("infection control").count(), 1);
+
+    let lower_partial = last_partial.to_lowercase();
+    assert!(
+        lower_partial.contains("dinosaurs")
+            && lower_partial.contains("cabbage juice")
+            && lower_partial.contains("communication channels")
+            && lower_partial.contains("infection control"),
+        "live partial stream dropped a sentence: {last_partial:?}"
+    );
+    assert_eq!(
+        lower_partial.matches("cabbage juice").count(),
+        1,
+        "live partial stream repeated sentence 2: {last_partial:?}"
+    );
+    assert_eq!(
+        lower_partial.matches("communication channels").count(),
+        1,
+        "live partial stream repeated sentence 3: {last_partial:?}"
+    );
+}
