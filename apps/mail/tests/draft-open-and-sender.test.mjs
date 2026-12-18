@@ -234,6 +234,128 @@ test('Row 1382: opening an assistant draft via triage hydrates Compose and bare 
   assert.equal(parsed.textBody, 'Ready for Miguel to review and send.');
 });
 
+test('Row 1382 (o#2523 Sol P2): draft_get -> Compose -> save/send preserves inline attachment contentId', async (t) => {
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => fakeEl(tag),
+  };
+  t.after(() => {
+    globalThis.document = prevDocument;
+  });
+
+  const db = makeTempDb(t);
+  const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [] });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'miguel@example.com',
+    displayName: 'Miguel Silva',
+    vaultAccountLabel: 'miguel-mail',
+    imap: { host: 'imap.example.com', port: 993, tls: true },
+    smtp: { host: 'smtp.example.com', port: 465, tls: true },
+  });
+
+  const staged = actions.mailAttachmentStage({
+    stagedPartId: 'inline-logo-1',
+    filename: 'logo.png',
+    contentType: 'image/png',
+    disposition: 'inline',
+    contentId: 'logo',
+    offset: 0,
+    dataBase64: Buffer.from('fakepng').toString('base64'),
+    final: true,
+  });
+
+  const created = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['recipient@example.com'],
+    subject: 'Inline image draft',
+    textBody: 'See inline image',
+    htmlBody: '<p>See <img src="cid:logo"></p>',
+    parts: [
+      {
+        stagedPartId: staged.part.id,
+        filename: 'logo.png',
+        contentType: 'image/png',
+        disposition: 'inline',
+        contentId: 'logo',
+      },
+    ],
+  });
+
+  const modalEl = fakeEl('div');
+  modalEl.classList.add('hidden');
+  const sendBtnEl = fakeEl('button');
+  const sendClickHandlers = [];
+  sendBtnEl.addEventListener = (type, fn) => {
+    if (type === 'click') sendClickHandlers.push(fn);
+  };
+
+  let sentPayload = null;
+  const callBackend = async (tool, input) => {
+    if (tool === 'mail_draft_get') return actions.mailDraftGet(input);
+    if (tool === 'mail_draft') return actions.mailDraft(input);
+    if (tool === 'mail_send') {
+      sentPayload = input;
+      return { sent: true, status: 'sent' };
+    }
+    throw new Error(`unexpected tool ${tool}`);
+  };
+
+  const composer = createComposerController({
+    modalEl,
+    titleEl: fakeEl('h2'),
+    identitySelectEl: fakeEl('select'),
+    toWrapEl: fakeEl('div'),
+    toInputEl: fakeEl('input'),
+    ccWrapEl: fakeEl('div'),
+    ccInputEl: fakeEl('input'),
+    bccWrapEl: fakeEl('div'),
+    bccInputEl: fakeEl('input'),
+    subjectInputEl: fakeEl('input'),
+    modeToggleBtnEl: fakeEl('button'),
+    formatBarEl: fakeEl('div'),
+    plainTextareaEl: fakeEl('textarea'),
+    htmlEditorEl: fakeEl('div'),
+    dropzoneEl: fakeEl('div'),
+    fileInputEl: fakeEl('input'),
+    attachmentsEl: fakeEl('div'),
+    readReceiptEl: fakeEl('input'),
+    scheduleInputEl: fakeEl('input'),
+    autosaveStatusEl: fakeEl('span'),
+    correspondentDatalistEl: fakeEl('datalist'),
+    saveDraftBtnEl: fakeEl('button'),
+    discardBtnEl: fakeEl('button'),
+    sendBtnEl,
+    closeBtnEl: fakeEl('button'),
+    outboxModalEl: fakeEl('div'),
+    outboxListEl: fakeEl('div'),
+    outboxFlushBtnEl: fakeEl('button'),
+    outboxCloseBtnEl: fakeEl('button'),
+    callBackend,
+    callbacks: { getPreferences: () => ({}) },
+  });
+
+  const state = {
+    accounts: actions.mailAccounts().accounts,
+    identitiesByAccount: db.listAllIdentitiesByAccount(),
+    messages: [],
+  };
+
+  const hydrated = await callBackend('mail_draft_get', { draftId: created.draftId });
+  assert.equal(hydrated.stagedParts[0].contentId, 'logo');
+  composer.open(state, { restoreDraft: hydrated });
+
+  // Trigger Send (which saves via mail_draft then sends via mail_send)
+  assert.equal(sendClickHandlers.length, 1);
+  sendClickHandlers[0]();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(sentPayload, 'mail_send must have been called');
+  assert.equal(sentPayload.parts?.[0]?.contentId, 'logo', 'sendSnapshot must preserve inline attachment contentId');
+  const persisted = actions.mailDraftGet({ draftId: created.draftId });
+  assert.equal(persisted.stagedParts?.[0]?.contentId, 'logo', 'saved draft must preserve inline attachment contentId');
+});
+
 test('Row 1383: pre-existing provider labels and bare email echoes are stripped from From headers and identities', async (t) => {
   const db = makeTempDb(t);
   const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [] });

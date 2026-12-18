@@ -342,6 +342,7 @@ export function createComposerController({
               filename: p.filename,
               contentType: p.contentType,
               disposition: p.disposition,
+              ...(p.contentId ? { contentId: p.contentId } : {}),
             })),
           }
         : {}),

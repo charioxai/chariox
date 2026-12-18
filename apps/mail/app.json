@@ -1,7 +1,7 @@
 {
   "schema": "chariox.app.v2",
   "appId": "com.chariox.mail",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Mail",
   "icon": "ui/icon.svg",
   "publisher": {
