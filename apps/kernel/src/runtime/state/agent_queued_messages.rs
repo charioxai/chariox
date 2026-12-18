@@ -177,10 +177,22 @@ impl KernelRuntimeState {
 
 /// Outcome of an immediate urgent delivery attempt, used to tell an in-flight delivery apart
 /// from one that already finished without waking or steering its recipient.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum UrgentDeliveryAttempt {
     InFlight,
     Finished,
     Failed(String),
+}
+
+impl UrgentDeliveryAttempt {
+    pub(super) fn from_inbox_outcome(
+        outcome: super::agent_inbox_delivery::InboxDeliveryOutcome,
+    ) -> Self {
+        match outcome {
+            super::agent_inbox_delivery::InboxDeliveryOutcome::Settled => Self::Finished,
+            super::agent_inbox_delivery::InboxDeliveryOutcome::HandedOff => Self::InFlight,
+        }
+    }
 }
 
 /// What promoting a message found.
@@ -282,8 +294,10 @@ impl KernelRuntimeState {
             return Err(error);
         }
         let attempt =
-            match Box::pin(self.deliver_agent_inbox(&event.room_id, &event.agent_id)).await {
-                Ok(()) => UrgentDeliveryAttempt::Finished,
+            match Box::pin(self.deliver_agent_inbox_with_outcome(&event.room_id, &event.agent_id))
+                .await
+            {
+                Ok(outcome) => UrgentDeliveryAttempt::from_inbox_outcome(outcome),
                 Err(error) => UrgentDeliveryAttempt::Failed(
                     crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
                 ),

@@ -924,7 +924,9 @@ impl KernelRuntimeState {
             return super::agent_queued_messages::UrgentDeliveryAttempt::InFlight;
         }
         match tokio::time::timeout(std::time::Duration::from_millis(750), delivery).await {
-            Ok(Ok(Ok(()))) => super::agent_queued_messages::UrgentDeliveryAttempt::Finished,
+            Ok(Ok(Ok(outcome))) => {
+                super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome)
+            }
             Ok(Ok(Err(error))) => {
                 super::agent_queued_messages::UrgentDeliveryAttempt::Failed(error)
             }
@@ -942,25 +944,28 @@ impl KernelRuntimeState {
         room: String,
         agent: String,
         sequence: u64,
-    ) -> tokio::task::JoinHandle<Result<(), String>> {
+    ) -> tokio::task::JoinHandle<Result<super::agent_inbox_delivery::InboxDeliveryOutcome, String>>
+    {
         let state = self.as_kernel();
         tokio::spawn(async move {
-            if let Err(error) = Box::pin(state.deliver_agent_inbox(&room, &agent)).await {
-                let redacted =
-                    crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
-                state.owned.record_notice_for_agent(
-                    &room,
-                    None,
-                    Some(&agent),
-                    state
-                        .owned
-                        .attachment_store
-                        .list_session_attachment_ids(&room),
-                    format!("Event {sequence} is durable and pending: {redacted}"),
-                );
-                return Err(redacted);
+            match Box::pin(state.deliver_agent_inbox_with_outcome(&room, &agent)).await {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => {
+                    let redacted =
+                        crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
+                    state.owned.record_notice_for_agent(
+                        &room,
+                        None,
+                        Some(&agent),
+                        state
+                            .owned
+                            .attachment_store
+                            .list_session_attachment_ids(&room),
+                        format!("Event {sequence} is durable and pending: {redacted}"),
+                    );
+                    Err(redacted)
+                }
             }
-            Ok(())
         })
     }
     /// A message or steer to an agent on another kernel lands there as a stamped inbox message.

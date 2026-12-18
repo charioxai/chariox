@@ -35,6 +35,14 @@ fn task_has_active_continuation(
         })
 }
 
+/// Whether an inbox delivery call finished synchronously or handed off a still-pending urgent
+/// retry to a background delivery/sweep task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboxDeliveryOutcome {
+    Settled,
+    HandedOff,
+}
+
 enum WakeDisposition {
     Retire,
     Hold,
@@ -201,13 +209,33 @@ impl KernelRuntimeState {
         room: &str,
         agent: &str,
     ) -> Result<(), DaemonError> {
-        for inline_attempt in 0..=MAX_INLINE_STEER_RETRIES {
+        self.deliver_agent_inbox_with_outcome(room, agent)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn deliver_agent_inbox_with_outcome(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<InboxDeliveryOutcome, DaemonError> {
+        self.deliver_agent_inbox_with_retry_limit(room, agent, MAX_INLINE_STEER_RETRIES)
+            .await
+    }
+
+    pub(super) async fn deliver_agent_inbox_with_retry_limit(
+        &self,
+        room: &str,
+        agent: &str,
+        max_inline_steer_retries: usize,
+    ) -> Result<InboxDeliveryOutcome, DaemonError> {
+        for inline_attempt in 0..=max_inline_steer_retries {
             if self.is_shutting_down() {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             let target = self.owned.agent_store.get_agent(agent)?;
             if target.archived() {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             let leased = target.remote_execution().is_some();
             // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
@@ -229,14 +257,14 @@ impl KernelRuntimeState {
                     .peek_next_queued_prompt(&session, agent)
                     .is_some()
             {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             // Checks use a separate tool-free conversation. Keep ordinary work in
             // the inbox until its agent can handle it in a work turn.
             if active.as_ref().is_some_and(|prompt| {
                 prompt.prompt_origin() == crate::session::PromptOrigin::CompletionCheck
             }) {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             // A04 causal fence: during sudo-bound work only that task's correlated
             // wakes are delivered (never by steering); other events stay pending
@@ -244,7 +272,7 @@ impl KernelRuntimeState {
             let work = self.owned.sudo_work_task(room, agent);
             if let Some(work) = work.as_deref() {
                 if active.is_some() {
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::Settled);
                 }
                 self.defer_unrelated_sudo_event(room, agent, work)?;
             }
@@ -261,7 +289,7 @@ impl KernelRuntimeState {
                     )?
                 };
                 let Some(event) = front else {
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::Settled);
                 };
                 if self
                     .reconcile_or_expire_inbox_candidate(
@@ -292,7 +320,7 @@ impl KernelRuntimeState {
                         .await?
                     {
                         Some(urgent) => break urgent,
-                        None => return Ok(()),
+                        None => return Ok(InboxDeliveryOutcome::Settled),
                     }
                 }
                 if event.state == "pending" && event.kind != "message" {
@@ -321,7 +349,7 @@ impl KernelRuntimeState {
                             .await?
                         {
                             Some(urgent) => break urgent,
-                            None => return Ok(()),
+                            None => return Ok(InboxDeliveryOutcome::Settled),
                         },
                         WakeDisposition::Deliver => {}
                     }
@@ -351,7 +379,7 @@ impl KernelRuntimeState {
                             .await?
                         {
                             Some(urgent) => break urgent,
-                            None => return Ok(()),
+                            None => return Ok(InboxDeliveryOutcome::Settled),
                         }
                     }
                     if task_has_active_continuation(&event, &tasks, &session, agent) {
@@ -369,7 +397,7 @@ impl KernelRuntimeState {
                             .await?
                         {
                             Some(urgent) => break urgent,
-                            None => return Ok(()),
+                            None => return Ok(InboxDeliveryOutcome::Settled),
                         }
                     }
                     if let child_finish_window::Window::Open { left, first } =
@@ -392,19 +420,19 @@ impl KernelRuntimeState {
                             .await?
                         {
                             Some(urgent) => break urgent,
-                            None => return Ok(()),
+                            None => return Ok(InboxDeliveryOutcome::Settled),
                         }
                     }
                 }
                 break event;
             };
             if event.state != "pending" {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             // Usage recovery owns the next turn. Preserve notes until it claims the stop or an
             // accepted prompt clears it, rather than trying the exhausted account for every note.
             if active.is_none() && event.kind == "message" && target.usage_limit_wait().is_some() {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             // An explicitly stopped agent stays stopped: messages, urgent ones too,
             // stay pending and visible until the owner prompts it again or gives it a new parent.
@@ -412,17 +440,18 @@ impl KernelRuntimeState {
                 && event.kind == "message"
                 && tasks.last().is_some_and(|t| t.stopped_by_owner())
             {
-                return self.hold_message_for_stopped_agent(room, agent, &event);
+                self.hold_message_for_stopped_agent(room, agent, &event)?;
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             if active.is_some() && (!event.urgent || event.attempted_at_ms.is_some()) {
-                return Ok(());
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             // Take the provider lane before choosing the batch. Other arrivals while
             // the turn holds the lane remain pending until the same delivery opportunity.
             let steer_lane = if let Some(active) = active.as_ref().filter(|_| !leased) {
                 let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) else {
                     self.defer_inbox_steer(room, agent, event.sequence)?;
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::Settled);
                 };
                 let Ok(lane) = tokio::time::timeout(
                     STEER_LANE_WAIT,
@@ -431,7 +460,7 @@ impl KernelRuntimeState {
                 .await
                 else {
                     self.schedule_agent_lifecycle_sweep();
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::HandedOff);
                 };
                 let session = self.owned.session_store.get_session(room)?;
                 let same_turn = self
@@ -448,11 +477,11 @@ impl KernelRuntimeState {
                     });
                 if !same_turn || !still_first {
                     drop(lane);
-                    if inline_attempt < MAX_INLINE_STEER_RETRIES {
+                    if inline_attempt < max_inline_steer_retries {
                         continue;
                     }
                     self.schedule_agent_lifecycle_sweep();
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::HandedOff);
                 }
                 Some((run.id().to_owned(), lane))
             } else {
@@ -507,25 +536,25 @@ impl KernelRuntimeState {
                 None => prompt,
             };
             if let Some(active) = active.as_ref().filter(|_| leased) {
-                return self
-                    .steer_leased_inbox_event(
-                        room,
-                        agent,
-                        event.sequence,
-                        through,
-                        active,
-                        prompt,
-                        work,
-                        &shown,
-                    )
-                    .await;
+                self.steer_leased_inbox_event(
+                    room,
+                    agent,
+                    event.sequence,
+                    through,
+                    active,
+                    prompt,
+                    work,
+                    &shown,
+                )
+                .await?;
+                return Ok(InboxDeliveryOutcome::Settled);
             }
             let steer = if let Some((run, _lane)) = &steer_lane {
                 match self.prepare_local_active_prompt_steer_dispatch(room, &prompt) {
                     Ok(Some(dispatch)) if &dispatch.provider_run_id == run => Some(dispatch),
                     _ => {
                         self.defer_inbox_steer(room, agent, event.sequence)?;
-                        return Ok(());
+                        return Ok(InboxDeliveryOutcome::Settled);
                     }
                 }
             } else {
@@ -573,20 +602,21 @@ impl KernelRuntimeState {
                     .unwrap_or(false)
                 {
                     if self.is_shutting_down() {
-                        return Ok(());
+                        return Ok(InboxDeliveryOutcome::Settled);
                     }
                     self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
                     if let Some(pending) =
                         self.first_pending_in_batch(room, agent, &event, &batch)?
                     {
-                        if inline_attempt < MAX_INLINE_STEER_RETRIES {
+                        if inline_attempt < max_inline_steer_retries {
                             self.log_skipped_steer_retry(room, agent, pending, &dispatch, None);
                             drop(steer_lane);
                             continue;
                         }
                         self.deliver_skipped_steer_again(room, agent, pending, &dispatch, None);
+                        return Ok(InboxDeliveryOutcome::HandedOff);
                     }
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::Settled);
                 }
 
                 // The provider reads the wake as a user message of its running
@@ -622,14 +652,14 @@ impl KernelRuntimeState {
                     .enqueue_prompt_dispatch_with_acceptance(&dispatch)
                     .await;
                 if self.is_shutting_down() && !matches!(result, Ok(true)) {
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::Settled);
                 }
                 self.record_agent_event_dispatch_result(&dispatch, &result)?;
                 // The shared dispatch checks the target turn again at the native write: a turn that
                 // ended in between took nothing, and the row is pending again.
                 if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
                     let error = result.err().map(|error| error.to_string());
-                    if inline_attempt < MAX_INLINE_STEER_RETRIES {
+                    if inline_attempt < max_inline_steer_retries {
                         self.log_skipped_steer_retry(
                             room,
                             agent,
@@ -647,7 +677,7 @@ impl KernelRuntimeState {
                         &dispatch,
                         error.as_deref(),
                     );
-                    return Ok(());
+                    return Ok(InboxDeliveryOutcome::HandedOff);
                 }
                 result?;
             } else {
@@ -692,8 +722,12 @@ impl KernelRuntimeState {
                             event.sequence,
                             "rejected",
                         )?;
-                        if event.urgent && inline_attempt < MAX_INLINE_STEER_RETRIES {
-                            continue;
+                        if event.urgent {
+                            if inline_attempt < max_inline_steer_retries {
+                                continue;
+                            }
+                            self.schedule_agent_lifecycle_sweep();
+                            return Ok(InboxDeliveryOutcome::HandedOff);
                         }
                     }
                     Err(e) => {
@@ -709,9 +743,9 @@ impl KernelRuntimeState {
                     }
                 }
             }
-            return Ok(());
+            return Ok(InboxDeliveryOutcome::Settled);
         }
-        Ok(())
+        Ok(InboxDeliveryOutcome::Settled)
     }
     fn first_pending_in_batch(
         &self,

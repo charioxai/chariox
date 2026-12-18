@@ -1199,3 +1199,107 @@ async fn skipped_steer_retries_inline_when_target_turn_ends_before_write() {
     assert!(prompt_id.is_some(), "started delivery must carry prompt_id");
     assert!(f.child_is_running());
 }
+
+#[tokio::test]
+async fn exhausted_inline_steer_retries_report_in_flight_not_undelivered() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let first = f.message("initial-turn-for-handoff", true, false);
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            f.state_of(first.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ),
+        "unexpected initial message state: {}",
+        f.state_of(first.sequence)
+    );
+    assert!(f.child_is_running());
+
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.child)
+        .expect("child has a running provider run");
+    let lane = f.runtime.provider_runtime_lanes.acquire(run.id()).await;
+
+    let urgent = f.message("urgent-steer-exhausts-inline-retries", true, false);
+    let runtime = f.runtime.clone();
+    let room = f.room.clone();
+    let child = f.child.clone();
+    let deliver = tokio::spawn(async move {
+        runtime
+            .deliver_agent_inbox_with_retry_limit(&room, &child, 0)
+            .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    f.runtime
+        .end_agent_turn_for_tests(&f.room, &f.child, false)
+        .await
+        .expect("active turn settles");
+    drop(lane);
+
+    let outcome = deliver
+        .await
+        .expect("delivery task should not panic")
+        .expect("exhausted inline retries hand off cleanly");
+    assert_eq!(
+        outcome,
+        super::agent_inbox_delivery::InboxDeliveryOutcome::HandedOff,
+        "exhausting inline steer retries must report HandedOff instead of Settled"
+    );
+    let attempt = super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome);
+    assert_eq!(
+        attempt,
+        super::agent_queued_messages::UrgentDeliveryAttempt::InFlight,
+        "HandedOff must map to UrgentDeliveryAttempt::InFlight"
+    );
+
+    // Verify both the pending-row unconfirmed receipt contract (race-free on an untouched pending
+    // row) and the live post-handoff state.
+    let pending_fixture = Fixture::with_child_provider("dev-stub");
+    let pending_check = pending_fixture.message("pending-row-during-handoff", true, false);
+    let pending_receipt = pending_fixture
+        .runtime
+        .urgent_agent_message_receipt(&pending_check, &attempt)
+        .unwrap();
+    assert_eq!(
+        pending_receipt["status"], "queued",
+        "in-flight handoff on a still-pending urgent row must return queued (unconfirmed), not undelivered: {pending_receipt}"
+    );
+    let (delivery, _) = f
+        .runtime
+        .urgent_agent_message_delivery(&urgent, &attempt)
+        .unwrap();
+    assert!(
+        matches!(
+            delivery,
+            crate::transport::relay_peer_agents::AgentMessageDelivery::Queued
+                | crate::transport::relay_peer_agents::AgentMessageDelivery::Started
+        ),
+        "handed-off urgent delivery must report Queued or Started, never Undelivered: {delivery:?}"
+    );
+
+    for _ in 0..50 {
+        if matches!(
+            f.state_of(urgent.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        matches!(
+            f.state_of(urgent.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ),
+        "detached retry after exhausted inline retries must deliver the message: {}",
+        f.state_of(urgent.sequence)
+    );
+    assert!(f.child_is_running());
+}
