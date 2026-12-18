@@ -728,6 +728,146 @@ fn two_imports_of_one_login_never_delete_the_winning_credential() {
     );
 }
 
+/// Row 1233: a failed provider check during a managed-context import must leave neither
+/// the target profile folder nor any session files written by the check behind on disk,
+/// and a later rollback of a published Vault login must remove the profile folder too.
+#[test]
+fn a_failed_provider_check_leaves_no_profile_folder_or_session_files_on_the_target() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::new("row-1233-failed-check-cleanup");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let exported = transfer.export("context-row-1233", &[&profile_id]);
+
+    let executable = PathBuf::from(std::env::var_os("CHARIOX_CLAUDE_BIN").expect("test claude"));
+    let recorded_dir = transfer.fixture.root.join("recorded-check-dir.txt");
+    let write_check_script = |succeed: bool| {
+        let (result, exit_code) = if succeed {
+            (
+                r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}"#,
+                0,
+            )
+        } else {
+            (
+                r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":529,"usage":{"output_tokens":0},"result":"API Error: 529 Overloaded"}"#,
+                1,
+            )
+        };
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 2.2.0; exit 0; fi\n\
+             if [ \"$1\" = -p ]; then\n\
+               mkdir -p \"$CLAUDE_CONFIG_DIR/projects\"\n\
+               printf 'session-data\\n' > \"$CLAUDE_CONFIG_DIR/projects/check.jsonl\"\n\
+               printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"{}\"\n\
+               printf '%s\\n' '{}'\n\
+               exit {}\n\
+             fi\n\
+             while IFS= read -r line; do :; done\n",
+            recorded_dir.display(),
+            result,
+            exit_code,
+        );
+        fs::write(&executable, script).expect("rewrite the test claude executable");
+    };
+
+    let target_profile_root = transfer
+        .target
+        .home
+        .join("provider-accounts")
+        .join(OWNER)
+        .join("claude")
+        .join(&profile_id);
+
+    // 1. Failed check must leave no profile folder and no check session files on disk.
+    write_check_script(false);
+    let failed = transfer
+        .apply(&exported)
+        .expect_err("a failing provider check stops the import");
+    assert!(
+        matches!(
+            failed,
+            DaemonError::LocalTransport {
+                operation: "verify provider account login",
+                ..
+            }
+        ),
+        "expected verify provider account login failure: {failed:?}"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "claude", &profile_id)
+            .is_err(),
+        "failed check leaves no registered profile"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_id).is_none(),
+        "failed check writes no Vault credential"
+    );
+    assert!(
+        !target_profile_root.exists(),
+        "failed check must not leave the target profile folder behind: {}",
+        target_profile_root.display()
+    );
+    let check_dir = PathBuf::from(
+        fs::read_to_string(&recorded_dir).expect("provider check recorded its CLAUDE_CONFIG_DIR"),
+    );
+    assert!(
+        !check_dir.exists(),
+        "failed check must clean up its own scratch CLAUDE_CONFIG_DIR: {}",
+        check_dir.display()
+    );
+
+    // 2. Once the check succeeds, the import publishes cleanly without stale check session files.
+    write_check_script(true);
+    let receipt = transfer
+        .apply(&exported)
+        .expect("import succeeds once the provider check passes");
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+    assert!(
+        target_profile_root.join("claude").exists(),
+        "published Vault login creates its managed profile root"
+    );
+    assert!(
+        !target_profile_root
+            .join("claude")
+            .join("projects")
+            .join("check.jsonl")
+            .exists(),
+        "verification session files must not stay in the published profile folder"
+    );
+    let passing_check_dir = PathBuf::from(
+        fs::read_to_string(&recorded_dir).expect("passing check recorded its CLAUDE_CONFIG_DIR"),
+    );
+    assert!(
+        !passing_check_dir.exists(),
+        "passing check cleans up its scratch CLAUDE_CONFIG_DIR: {}",
+        passing_check_dir.display()
+    );
+
+    // 3. Rolling back the published package removes the profile folder completely.
+    transfer.target.enter();
+    rollback_managed_context_package_application(
+        &receipt,
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+        None,
+    )
+    .expect("rollback of published Vault login succeeds");
+    assert!(
+        !target_profile_root.exists(),
+        "rollback must remove the managed profile folder itself: {}",
+        target_profile_root.display()
+    );
+}
+
 /// The refusal every client reads: the whole import is refused, before anything is written.
 fn assert_target_vault_locked(error: &DaemonError) {
     match error {
