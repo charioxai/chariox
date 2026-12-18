@@ -25,7 +25,69 @@ async function harness(t) {
   await stub("python3", "exit 0")
   await stub("node", 'case "$1" in --version|-v) echo v24.11.0 ;; esac')
   await chmod(stubs, 0o700)
-  await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"; case "$*" in *is-active*|*is-enabled*) [ -e "${base}/active" ] ;; *start*) touch "${base}/active" ;; esac`)
+  const realPath = process.env.PATH
+  await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"
+case "$*" in
+  *is-active*|*is-enabled*) [ -e "${base}/active" ] ;;
+  *"show --property MainPID --value"*)
+    if [ -e "${base}/active" ] && [ -f "${base}/main_pid" ]; then cat "${base}/main_pid"; else echo 0; fi
+    ;;
+  *"show --property ActiveState --value"*)
+    if [ -e "${base}/active" ]; then echo active; else echo inactive; fi
+    ;;
+  *"reload chariox-kernel.service"*)
+    if [ -f "${home}/.chariox/kernels/test-daemon/hot-reload-request.json" ]; then
+      cp "${home}/.chariox/kernels/test-daemon/hot-reload-request.json" "${base}/observed-reload-request.json"
+    fi
+    if [ -e "${base}/fail_reload" ]; then exit 1; fi
+    if [ -e "${base}/refuse_reload" ]; then exit 0; fi
+    if [ -f "${home}/.local/bin/chariox-kernel" ]; then
+      /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
+    fi
+    rm -f "${home}/.chariox/state/hot-reload-request.json" "${home}/.chariox/kernels"/*/hot-reload-request.json 2>/dev/null || true
+    ;;
+  *"restart chariox-kernel.service"*)
+    touch "${base}/active"
+    echo 424243 > "${base}/main_pid"
+    if [ -f "${home}/.local/bin/chariox-kernel" ]; then
+      /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
+    fi
+    ;;
+  *"start chariox-kernel.service"*)
+    touch "${base}/active"
+    echo 424242 > "${base}/main_pid"
+    if [ -f "${home}/.local/bin/chariox-kernel" ]; then
+      /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
+    fi
+    ;;
+  *"disable --now"*)
+    rm -f "${base}/active" "${base}/main_pid" "${base}/running_exe_id"
+    ;;
+esac`)
+  await stub("readlink", `for last; do :; done
+if [ -f "${base}/main_pid" ]; then
+  pid=$(cat "${base}/main_pid")
+  if [ "$last" = "/proc/$pid/exe" ]; then
+    cur=$(/usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" 2>/dev/null || true)
+    run_id=$(cat "${base}/running_exe_id" 2>/dev/null || true)
+    if [ -n "$run_id" ] && [ "$run_id" = "$cur" ]; then
+      printf '%s\\n' "${home}/.local/bin/chariox-kernel"
+    else
+      printf '%s (deleted)\\n' "${home}/.local/bin/chariox-kernel"
+    fi
+    exit 0
+  fi
+fi
+exec /usr/bin/env PATH="${realPath}" readlink "$@"`)
+  await stub("stat", `for last; do :; done
+if [ -f "${base}/main_pid" ]; then
+  pid=$(cat "${base}/main_pid")
+  if [ "$last" = "/proc/$pid/exe" ]; then
+    cat "${base}/running_exe_id"
+    exit 0
+  fi
+fi
+exec /usr/bin/env PATH="${realPath}" stat "$@"`)
   await stub("systemd-run", `printf '%s\\n' "$@" > "${base}/systemd-run.args"; while [ "$#" -gt 0 ]; do case "$1" in -p|--property) shift 2 ;; -*) shift ;; *) break ;; esac; done; exec env -i HOME="$HOME" PATH="$PATH" "$@"`)
   for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
@@ -468,19 +530,8 @@ test("row 1288: binary-only upgrade hot-reloads chariox-kernel to preserve unloc
   assert.ok(envLog.includes("--user restart chariox-kernel.service"), `expected cold restart on node-runtime.env change, got: ${envLog}`)
   assert.equal(envLog.includes("--user reload chariox-kernel.service"), false, `env change must cold-restart, not reload: ${envLog}`)
 
-  // 5. When `systemctl --user reload` fails on a binary-only upgrade, fall back cleanly to cold restart with a stderr notice.
-  await writeFile(
-    join(stubs, "systemctl"),
-    `#!/bin/sh
-echo "$*" >> "${logFile}"
-case "$*" in
-  *is-active*|*is-enabled*) [ -e "${base}/active" ] ;;
-  *"reload chariox-kernel.service"*) exit 1 ;;
-  *start*) touch "${base}/active" ;;
-esac
-`,
-  )
-  await chmod(join(stubs, "systemctl"), 0o755)
+  // 5. When `systemctl --user reload` exits non-zero on a binary-only upgrade, fall back cleanly to cold restart with a stderr notice.
+  await writeFile(join(base, "fail_reload"), "1\n")
   await writeFile(logFile, "")
   await writeFile(kernel, "#!/bin/sh\necho upgraded-kernel-v3\n")
   await chmod(kernel, 0o755)
@@ -490,4 +541,77 @@ esac
   const fbLog = await readLog()
   assert.ok(fbLog.includes("--user reload chariox-kernel.service"), `expected reload attempt first: ${fbLog}`)
   assert.ok(fbLog.includes("--user restart chariox-kernel.service"), `expected restart fallback: ${fbLog}`)
+})
+
+test("row 1288: when SIGUSR2 reload delivery succeeds but kernel refuses preparation, install fails without cold restart and re-running the same bundle retries reload", async t => {
+  const { base, home, bundle, bundleCodecs, runWith } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const logFile = join(base, "systemctl.log")
+  const readLog = async () => (await readFile(logFile, "utf8")).trim().split("\n").filter(Boolean)
+  const runFast = (...args) => runWith({ CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS: "1" }, ...args)
+
+  // Seed a realistic kernel state dir so we also verify hot-reload-request.json is written and cleaned up.
+  const stateDir = join(home, ".chariox/kernels/test-daemon")
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(join(stateDir, "state.db"), "")
+
+  // 1. Initial install starts the service on v1.
+  const v1 = runFast("install", "--kernel", kernel)
+  assert.equal(v1.status, 0, v1.stderr)
+  const pidBefore = (await readFile(join(base, "main_pid"), "utf8")).trim()
+
+  // 2. Stage v2 binary while simulating a kernel that receives SIGUSR2 (systemctl reload exits 0)
+  //    but refuses preparation asynchronously and keeps running the old binary.
+  await writeFile(join(base, "refuse_reload"), "1\n")
+  await writeFile(logFile, "")
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-kernel-v2\n")
+  await chmod(kernel, 0o755)
+  const refused = runFast("install", "--kernel", kernel)
+  assert.notEqual(refused.status, 0, "refused hot reload must not report success")
+  assert.match(refused.stderr, /hot reload.*did not complete|refused/i)
+  assert.doesNotMatch(refused.stdout, /done: the kernel runs/)
+  const refusedLog = await readLog()
+  assert.ok(refusedLog.includes("--user reload chariox-kernel.service"), `expected reload attempt: ${refusedLog}`)
+  assert.equal(refusedLog.includes("--user restart chariox-kernel.service"), false, `refused reload must NOT silently cold-restart and relock Vault: ${refusedLog}`)
+  assert.equal((await readFile(join(base, "main_pid"), "utf8")).trim(), pidBefore, "same PID keeps running")
+  assert.equal(existsSync(join(base, "observed-reload-request.json")), true, "hot-reload-request.json must be written before SIGUSR2")
+  const reqPayload = JSON.parse(await readFile(join(base, "observed-reload-request.json"), "utf8"))
+  assert.equal(typeof reqPayload.deadline_unix_ms, "number")
+  assert.equal(existsSync(join(stateDir, "hot-reload-request.json")), false, "unread reload deadline file must be cleaned up")
+
+  // 3. Re-running with the EXACT SAME v2 bundle (all files unchanged on disk!) MUST detect the
+  //    stale running kernel and retry the hot reload, succeeding once preparation is allowed.
+  await rm(join(base, "refuse_reload"))
+  await writeFile(logFile, "")
+  const retried = runFast("install", "--kernel", kernel)
+  assert.equal(retried.status, 0, retried.stderr)
+  assert.match(retried.stdout, /done: the kernel runs/)
+  const retryLog = await readLog()
+  assert.ok(retryLog.includes("--user reload chariox-kernel.service"), `retry with unchanged files must re-issue reload: ${retryLog}`)
+  assert.equal(retryLog.includes("--user restart chariox-kernel.service"), false, `retry must stay hot reload: ${retryLog}`)
+  assert.equal((await readFile(join(base, "main_pid"), "utf8")).trim(), pidBefore, "hot reload keeps same MainPID")
+
+  // 4. Once the running kernel matches the installed binary, another run with the same bundle is a no-op.
+  await writeFile(logFile, "")
+  const settled = runFast("install", "--kernel", kernel)
+  assert.equal(settled.status, 0, settled.stderr)
+  const settledLog = await readLog()
+  assert.equal(settledLog.some(l => l.includes("reload chariox-kernel") || l.includes("restart chariox-kernel")), false, `settled install must not reload again: ${settledLog}`)
+
+  // 5. Worker/codec-only upgrade (chariox-kernel bytes unchanged) also observes reload refusal
+  //    and retries cleanly when re-run with the same bundle.
+  await writeFile(join(base, "refuse_reload"), "1\n")
+  await writeFile(logFile, "")
+  await writeFile(join(bundleCodecs, "libavcodec.so.61"), "CODEC-v3\n")
+  const codecRefused = runFast("install", "--kernel", kernel)
+  assert.notEqual(codecRefused.status, 0, "codec-only reload refusal must also be observed and reported")
+  assert.doesNotMatch(codecRefused.stdout, /done: the kernel runs/)
+
+  await rm(join(base, "refuse_reload"))
+  await writeFile(logFile, "")
+  const codecRetried = runFast("install", "--kernel", kernel)
+  assert.equal(codecRetried.status, 0, codecRetried.stderr)
+  const codecRetryLog = await readLog()
+  assert.ok(codecRetryLog.includes("--user reload chariox-kernel.service"), `codec-only retry must re-issue reload: ${codecRetryLog}`)
+  assert.equal(codecRetryLog.includes("--user restart chariox-kernel.service"), false)
 })
