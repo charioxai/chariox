@@ -193,6 +193,7 @@ impl AppAgentsBroker {
                     priority: PersonInboxPriority::Normal,
                     created_at_ms,
                     read: false,
+                    seen_at_ms: None,
                     folded: 0,
                 })
                 .map_err(|_| {
@@ -221,6 +222,7 @@ impl AppAgentsBroker {
                     priority: PersonInboxPriority::Normal,
                     created_at_ms,
                     read: false,
+                    seen_at_ms: None,
                     folded: 0,
                 })
                 .map_err(|_| {
