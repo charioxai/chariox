@@ -315,11 +315,17 @@ fn new_data_connection(
         ),
         (
             "ipv4",
-            HashMap::from([("route-metric", Value::from(DATA_ROUTE_METRIC))]),
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("route-metric", Value::from(DATA_ROUTE_METRIC)),
+            ]),
         ),
         (
             "ipv6",
-            HashMap::from([("route-metric", Value::from(DATA_ROUTE_METRIC))]),
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("route-metric", Value::from(DATA_ROUTE_METRIC)),
+            ]),
         ),
     ])
 }

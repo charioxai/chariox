@@ -43,6 +43,25 @@ fn settings_path(index: usize) -> OwnedObjectPath {
     path(&format!("/org/freedesktop/NetworkManager/Settings/{index}"))
 }
 
+/// Real NetworkManager (`NMSettingIPConfig::verify`) rejects any supplied `ipv4` or `ipv6`
+/// dictionary that omits `method`.
+fn validate_ip_methods(connection: &SettingsMap) -> zbus::fdo::Result<()> {
+    for section in ["ipv4", "ipv6"] {
+        if let Some(values) = connection.get(section) {
+            let valid = values
+                .get("method")
+                .and_then(|value| value.downcast_ref::<&str>().ok())
+                .is_some_and(|method| !method.is_empty());
+            if !valid {
+                return Err(zbus::fdo::Error::Failed(format!(
+                    "{section}.method: property is missing"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What both services know, shared by their objects, and what Chariox asked of them.
 struct World {
     unlock_required: u32,
@@ -218,7 +237,8 @@ impl Manager {
         connection: SettingsMap,
         device: OwnedObjectPath,
         specific_object: OwnedObjectPath,
-    ) -> (OwnedObjectPath, OwnedObjectPath) {
+    ) -> zbus::fdo::Result<(OwnedObjectPath, OwnedObjectPath)> {
+        validate_ip_methods(&connection)?;
         let mut world = self.0.get();
         let saved = settings_path(world.connections.len() + 1);
         world.connections.push((saved.clone(), connection.clone()));
@@ -227,7 +247,7 @@ impl Manager {
             device.to_string(),
             specific_object.to_string(),
         ));
-        (saved, Self::activate(&mut world))
+        Ok((saved, Self::activate(&mut world)))
     }
 
     #[zbus(property)]
@@ -311,12 +331,13 @@ impl Settings {
             .collect()
     }
 
-    fn add_connection(&self, connection: SettingsMap) -> OwnedObjectPath {
+    fn add_connection(&self, connection: SettingsMap) -> zbus::fdo::Result<OwnedObjectPath> {
+        validate_ip_methods(&connection)?;
         let mut world = self.0.get();
         let saved = settings_path(world.connections.len() + 1);
         world.connections.push((saved.clone(), connection.clone()));
         world.added.push(connection);
-        saved
+        Ok(saved)
     }
 }
 
@@ -683,6 +704,11 @@ async fn a_ready_sim_with_no_mobile_connection_gets_the_default_one_with_data_on
     assert!(flag("gsm", "home-only"), "roaming starts forbidden");
     // Wi-Fi's route priority is 600: the lower number wins, so Wi-Fi keeps the default route.
     for section in ["ipv4", "ipv6"] {
+        assert_eq!(
+            text(section, "method"),
+            "auto",
+            "NetworkManager requires {section}.method whenever the {section} section is supplied"
+        );
         assert_eq!(
             i64::try_from(settings[section]["route-metric"].clone()).unwrap(),
             1100,

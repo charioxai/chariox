@@ -440,6 +440,8 @@ impl MobileNetworkWorld {
 
     async fn wait_online_read(&self) {
         let notified = self.online_read_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.online_reads.load(Ordering::SeqCst) > 0 {
             return;
         }
@@ -450,6 +452,8 @@ impl MobileNetworkWorld {
 
     async fn wait_added(&self) -> SettingsMap {
         let notified = self.added_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(first) = self.added.lock().unwrap().first() {
             return clone_settings(first);
         }
@@ -560,7 +564,20 @@ impl MobileNetworkSettings {
         &self,
         #[zbus(object_server)] server: &zbus::ObjectServer,
         connection: SettingsMap,
-    ) -> OwnedObjectPath {
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        for section in ["ipv4", "ipv6"] {
+            if let Some(values) = connection.get(section) {
+                let valid = values
+                    .get("method")
+                    .and_then(|value| value.downcast_ref::<&str>().ok())
+                    .is_some_and(|method| !method.is_empty());
+                if !valid {
+                    return Err(zbus::fdo::Error::Failed(format!(
+                        "{section}.method: property is missing"
+                    )));
+                }
+            }
+        }
         let (index, cloned) = {
             let mut added = self.0.added.lock().unwrap();
             let index = added.len() + 1;
@@ -575,7 +592,7 @@ impl MobileNetworkSettings {
             .unwrap();
         self.0.saved_paths.lock().unwrap().push(path.clone());
         self.0.added_notify.notify_waiters();
-        path
+        Ok(path)
     }
 }
 
@@ -592,6 +609,7 @@ fn assert_default_mobile_connection(settings: &SettingsMap) {
     assert!(flag("gsm", "auto-config"));
     assert!(flag("gsm", "home-only"));
     for section in ["ipv4", "ipv6"] {
+        assert_eq!(text(section, "method"), "auto");
         assert_eq!(
             i64::try_from(settings[section]["route-metric"].try_clone().unwrap()).unwrap(),
             1100
