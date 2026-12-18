@@ -285,6 +285,12 @@ jobs:
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
         run: cargo fmt --all --check
 
+      - name: Check non-test kernel binaries
+        if: matrix.suite == 'workspace' && matrix.part == 'checks'
+        # Verify production binaries compile without #[cfg(test)] or debug_assertions
+        # before merge or ARM64 release builds (metadata check only; no LLVM codegen/linking).
+        run: cargo check --locked --release -p chariox-kernel --bin chariox-kernel --bin chariox-cli
+
       - name: Performance drills
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
         # The kernel contains provider processes in a cgroup of its own.

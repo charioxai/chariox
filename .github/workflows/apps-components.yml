@@ -316,6 +316,14 @@ jobs:
             fi
           done
           exit "$app_kernel_failures"
+      - name: Check non-test kernel binaries
+        if: ${{ !cancelled() && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}
+        # Catch #[cfg(test)] leaks into production kernel/CLI binaries on both Linux and macOS.
+        run: >-
+          node scripts/ci-app-summary.mjs
+          --step "Check non-test kernel binaries"
+          --kind cargo --
+          cargo check --locked -p chariox-kernel --bin chariox-kernel --bin chariox-cli
       - name: Test native CLI developer dispatch
         if: ${{ !cancelled() && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}
         shell: bash

@@ -37,3 +37,41 @@ test("MP-08/MP-10 optimized kernel regression isolates App fixtures in a library
   assert.ok(!runner.includes("chariox-kernel.debug-assertions"))
   assert.ok(!runner.includes("opt-level="))
 })
+
+function assertNonTestKernelBinaryGate(source) {
+  const rustJob = source.slice(source.indexOf("  rust:"))
+  const start = rustJob.indexOf("      - name: Check non-test kernel binaries\n")
+  assert.ok(start >= 0, "CI rust job must include a Check non-test kernel binaries step")
+  const end = rustJob.indexOf("\n      - name:", start + 1)
+  const step = rustJob.slice(start, end < 0 ? undefined : end)
+  assert.match(step, /^        if: matrix\.suite == 'workspace' && matrix\.part == 'checks'$/m)
+  assert.doesNotMatch(step, /^\s*continue-on-error:/m, "non-test kernel binary gate cannot ignore failures")
+  const runLine = step.match(/^        run: (.+)$/m)?.[1]?.trim()
+  assert.ok(runLine, "non-test kernel binary gate must have an active run command")
+  assert.doesNotMatch(runLine, /\|\||set \+e|;\s*true\b/, "non-test kernel binary gate must not mask failures")
+  assert.equal(
+    runLine,
+    "cargo check --locked --release -p chariox-kernel --bin chariox-kernel --bin chariox-cli",
+    "non-test kernel binary gate must check production kernel and CLI binaries in release profile without cfg(test)",
+  )
+}
+
+test("CI checks production kernel binaries without cfg(test) or debug_assertions", () => {
+  assertNonTestKernelBinaryGate(workflow)
+})
+
+test("removing, weakening, or masking the non-test kernel binary gate is detected", () => {
+  const stepLine = "      - name: Check non-test kernel binaries\n"
+  const runLine = "        run: cargo check --locked --release -p chariox-kernel --bin chariox-kernel --bin chariox-cli"
+  for (const [label, target, replacement] of [
+    ["removed step", stepLine, "      - name: Skipped\n"],
+    ["dropped --release", runLine, runLine.replace(" --release", "")],
+    ["dropped chariox-kernel bin", runLine, runLine.replace(" --bin chariox-kernel", "")],
+    ["masked failure", runLine, `${runLine} || true`],
+    ["turned into cargo test", runLine, runLine.replace("cargo check", "cargo test")],
+  ]) {
+    const mutated = workflow.replace(target, replacement)
+    assert.notEqual(mutated, workflow, `mutation ${label} must change workflow`)
+    assert.throws(() => assertNonTestKernelBinaryGate(mutated), label)
+  }
+})
