@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const MAX_TIMER_SECONDS: u8 = 10;
@@ -37,7 +37,8 @@ const MAX_PREVIEW_CACHE_ENTRIES: usize = 64;
 const VIEWFINDER_IDLE_INDICATOR_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub(crate) struct CaptureOutput {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) size_bytes: u64,
     pub(crate) mime_type: String,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -48,6 +49,31 @@ pub(crate) trait CameraBackend: Send + Sync {
     fn service_name(&self) -> &'static str;
     /// Let go of the camera when the viewfinder closes (a backend that keeps a pipeline running closes it).
     fn stop_preview(&self) {}
+    /// Fast in-memory cached camera list when fresh (or while an active viewfinder holds the sensor),
+    /// allowing preview frames to skip a `spawn_blocking` dispatch.
+    fn cached_cameras(&self) -> Option<Vec<CameraDevice>> {
+        None
+    }
+    /// Non-blocking warm-up of the viewfinder pipeline so sensor open and auto-exposure settle overlap
+    /// with UI/RPC work after `StartViewfinder` or `CapturePhoto`.
+    fn warm_preview(
+        &self,
+        _camera: &CameraDevice,
+        _resolution: CameraResolution,
+        _zoom_tenths: u16,
+    ) {
+    }
+    /// Non-blocking fast path returning an already-settled viewfinder frame with zero `spawn_blocking`
+    /// dispatch or buffer copy when one is waiting.
+    fn try_ready_preview_frame(
+        &self,
+        _camera: &CameraDevice,
+        _resolution: CameraResolution,
+        _zoom_tenths: u16,
+        _flash: CameraFlashMode,
+    ) -> Option<CaptureOutput> {
+        None
+    }
     fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError>;
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError>;
     fn preview_frame(
@@ -113,7 +139,13 @@ struct MediaSidecar {
 }
 
 type PreviewCacheKey = (PathBuf, u64, u64, u32);
-type PreviewCacheEntry = (PreviewCacheKey, (Arc<Vec<u8>>, String));
+type PreviewCacheEntry = (PreviewCacheKey, (Arc<String>, String));
+
+struct CachedGallery {
+    limit: usize,
+    dir_mtime: Option<SystemTime>,
+    items: Vec<CameraMediaItem>,
+}
 
 struct InnerState {
     config: PersistedCameraConfig,
@@ -122,7 +154,7 @@ struct InnerState {
     viewfinder_epoch: u64,
     viewfinder_session_seq: u64,
     viewfinder_last_activity: Option<Instant>,
-    cached_gallery: Option<(usize, Vec<CameraMediaItem>)>,
+    cached_gallery: Option<CachedGallery>,
     gallery_cache_gen: u64,
     preview_cache: VecDeque<PreviewCacheEntry>,
     preview_cache_gen: u64,
@@ -451,18 +483,34 @@ impl CameraController {
             }
             CameraCommand::StartViewfinder { camera_id, lens } => {
                 let cameras = self.discover_cameras().await?;
-                let session_seq = {
+                let (session_seq, selected, res, zoom) = {
                     let mut guard = self.lock_inner()?;
                     let selected = resolve_camera(
                         &cameras,
                         camera_id.as_deref(),
                         lens,
                         guard.config.settings.camera_id.as_deref(),
-                    )?;
+                    )?
+                    .clone();
                     guard.config.settings.camera_id = Some(selected.id.clone());
                     if guard.config.settings.resolution.is_none() {
-                        guard.config.settings.resolution = default_resolution(selected);
+                        guard.config.settings.resolution = default_resolution(&selected);
                     }
+                    let res = guard
+                        .config
+                        .settings
+                        .resolution
+                        .filter(|r| selected.resolutions.contains(r))
+                        .or_else(|| default_resolution(&selected))
+                        .unwrap_or(CameraResolution {
+                            width: 640,
+                            height: 480,
+                        });
+                    let zoom = guard
+                        .config
+                        .settings
+                        .zoom_tenths
+                        .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
                     guard.active.viewfinder_open = true;
                     guard.active.in_use = true;
                     guard.active.active_camera_id = Some(selected.id.clone());
@@ -474,9 +522,10 @@ impl CameraController {
                     guard.viewfinder_session_seq = guard.viewfinder_session_seq.wrapping_add(1);
                     let seq = guard.viewfinder_session_seq;
                     save_persisted_config(&self.settings_path, &guard.config)?;
-                    seq
+                    (seq, selected, res, zoom)
                 };
                 self.spawn_viewfinder_idle_watchdog(session_seq);
+                self.warm_viewfinder_if_open(&selected, res, zoom).await;
                 self.bump_revision(panels);
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::State { state })
@@ -611,6 +660,17 @@ impl CameraController {
                     code: "camera_capture_failed".into(),
                     message: "Photo capture stopped unexpectedly.".into(),
                 })??;
+                // Overlap viewfinder restart + auto-exposure settle with sidecar write, gallery refresh,
+                // and UI shutter flash while we still hold `capture_lock`.
+                if let Some((warm_res, warm_zoom)) = self.post_capture_warm_params(&selected, res) {
+                    let backend = self.backend.clone();
+                    let cam = selected.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        backend.warm_preview(&cam, warm_res, warm_zoom);
+                    })
+                    .await;
+                }
+                drop(_capture_guard);
                 write_sidecar(
                     &output_path,
                     &MediaSidecar {
@@ -626,7 +686,7 @@ impl CameraController {
                     name: filename,
                     kind: CameraMediaKind::Photo,
                     mime_type: output.mime_type,
-                    size_bytes: output.bytes.len() as u64,
+                    size_bytes: output.size_bytes,
                     created_at_ms,
                     width: output.width,
                     height: output.height,
@@ -636,6 +696,18 @@ impl CameraController {
                 };
                 drop(_in_use);
                 self.invalidate_gallery_cache();
+                if item.mime_type == "image/jpeg" {
+                    let thumb_controller = Arc::clone(self);
+                    let thumb_path = item.path.clone();
+                    tokio::spawn(async move {
+                        let _ = thumb_controller
+                            .read_media_preview(
+                                &thumb_path,
+                                Some(camera_media::DEFAULT_THUMBNAIL_MAX_DIM),
+                            )
+                            .await;
+                    });
+                }
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
                 Ok(CameraResult::Captured { item, state })
             }
@@ -718,6 +790,15 @@ impl CameraController {
                     code: "camera_capture_failed".into(),
                     message: "Video capture stopped unexpectedly.".into(),
                 })??;
+                if let Some((warm_res, warm_zoom)) = self.post_capture_warm_params(&selected, res) {
+                    let backend = self.backend.clone();
+                    let cam = selected.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        backend.warm_preview(&cam, warm_res, warm_zoom);
+                    })
+                    .await;
+                }
+                drop(_capture_guard);
                 write_sidecar(
                     &output_path,
                     &MediaSidecar {
@@ -733,7 +814,7 @@ impl CameraController {
                     name: filename,
                     kind: CameraMediaKind::Video,
                     mime_type: output.mime_type,
-                    size_bytes: output.bytes.len() as u64,
+                    size_bytes: output.size_bytes,
                     created_at_ms,
                     width: output.width,
                     height: output.height,
@@ -794,6 +875,7 @@ impl CameraController {
                     message: format!("Could not delete media file: {error}"),
                 })?;
                 let _ = std::fs::remove_file(sidecar_path(&canonical));
+                camera_media::evict_disk_thumbs(&canonical);
                 self.invalidate_gallery_cache();
                 self.evict_preview_cache(&canonical);
                 self.bump_revision(panels);
@@ -859,12 +941,12 @@ impl CameraController {
                 .position(|(k, _)| *k == cache_key)
             {
                 let entry = guard.preview_cache.remove(pos).expect("entry exists");
-                let (bytes, mime) = (Arc::clone(&entry.1 .0), entry.1 .1.clone());
+                let (encoded, mime) = (Arc::clone(&entry.1 .0), entry.1 .1.clone());
                 guard.preview_cache.push_back(entry);
                 item.mime_type = mime;
                 return Ok(CameraResult::Media {
                     item,
-                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()),
+                    data_base64: encoded.as_ref().clone(),
                 });
             }
             guard.preview_cache_gen
@@ -874,16 +956,20 @@ impl CameraController {
         let mime_clone = item.mime_type.clone();
         let hint_w = item.width;
         let hint_h = item.height;
+        let modified_ms = item.created_at_ms;
+        let file_size = meta.len();
         let tool_path = self.tool_path.clone();
         let (bytes, out_mime) = tokio::task::spawn_blocking(move || {
-            camera_media::load_bounded_media_preview(
-                &path_clone,
-                &mime_clone,
-                hint_w,
-                hint_h,
+            camera_media::load_bounded_media_preview(&camera_media::MediaPreviewRequest {
+                path: &path_clone,
+                mime_type: &mime_clone,
+                hint_width: hint_w,
+                hint_height: hint_h,
+                modified_ms,
+                file_size,
                 max_dim,
-                tool_path.as_deref(),
-            )
+                tool_path: tool_path.as_deref(),
+            })
         })
         .await
         .map_err(|_| DaemonError::MachineRequest {
@@ -891,7 +977,7 @@ impl CameraController {
             message: "Could not prepare camera media preview.".into(),
         })??;
 
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let encoded = Arc::new(base64::engine::general_purpose::STANDARD.encode(&bytes));
         if let Ok(mut guard) = self.inner.lock() {
             if guard.preview_cache_gen == cache_gen {
                 if let Some(pos) = guard
@@ -905,13 +991,13 @@ impl CameraController {
                 }
                 guard
                     .preview_cache
-                    .push_back((cache_key, (Arc::new(bytes), out_mime.clone())));
+                    .push_back((cache_key, (Arc::clone(&encoded), out_mime.clone())));
             }
         }
         item.mime_type = out_mime;
         Ok(CameraResult::Media {
             item,
-            data_base64: encoded,
+            data_base64: encoded.as_ref().clone(),
         })
     }
 
@@ -920,6 +1006,52 @@ impl CameraController {
             guard.preview_cache.retain(|(k, _)| k.0 != canonical);
             guard.preview_cache_gen = guard.preview_cache_gen.wrapping_add(1);
         }
+    }
+
+    async fn warm_viewfinder_if_open(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+    ) {
+        let _capture_guard = self.capture_lock.lock().await;
+        let should_warm = self
+            .inner
+            .lock()
+            .is_ok_and(|g| g.active.viewfinder_open && g.in_flight_captures == 0);
+        if !should_warm {
+            return;
+        }
+        let backend = self.backend.clone();
+        let cam = camera.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            backend.warm_preview(&cam, resolution, zoom_tenths);
+        })
+        .await;
+    }
+
+    fn post_capture_warm_params(
+        &self,
+        selected: &CameraDevice,
+        fallback_res: CameraResolution,
+    ) -> Option<(CameraResolution, u16)> {
+        let guard = self.inner.lock().ok()?;
+        if !guard.active.viewfinder_open || guard.in_flight_captures != 1 {
+            return None;
+        }
+        let warm_res = guard
+            .config
+            .settings
+            .resolution
+            .filter(|r| selected.resolutions.contains(r))
+            .or_else(|| default_resolution(selected))
+            .unwrap_or(fallback_res);
+        let warm_zoom = guard
+            .config
+            .settings
+            .zoom_tenths
+            .clamp(selected.min_zoom_tenths, selected.max_zoom_tenths);
+        Some((warm_res, warm_zoom))
     }
 
     async fn capture_preview_frame(self: &Arc<Self>) -> Result<CameraPreviewFrame, DaemonError> {
@@ -933,7 +1065,10 @@ impl CameraController {
             }
             guard.viewfinder_epoch
         };
-        let cameras = self.discover_cameras().await?;
+        let cameras = match self.backend.cached_cameras() {
+            Some(cameras) => cameras,
+            None => self.discover_cameras().await?,
+        };
         let (selected, resolution, zoom_tenths, flash) = {
             let guard = self.lock_inner()?;
             let selected = resolve_camera(
@@ -971,29 +1106,36 @@ impl CameraController {
             }
             guard.viewfinder_last_activity = Some(Instant::now());
         }
-        let backend = self.backend.clone();
-        let cam_clone = selected.clone();
-        let preview_result = tokio::task::spawn_blocking(move || {
-            backend.preview_frame(&cam_clone, resolution, zoom_tenths, flash)
-        })
-        .await
-        .map_err(|_| DaemonError::MachineRequest {
-            code: "camera_capture_failed".into(),
-            message: "Camera preview failed unexpectedly.".into(),
-        });
-        // Refresh activity unconditionally (both Ok and Err) before dropping capture_lock so a slow
-        // failing preview (e.g. a 10 s sensor stall) does not let the 6 s idle watchdog close the
-        // viewfinder before the next poll can recover.
-        if let Ok(mut guard) = self.inner.lock() {
-            if guard.active.viewfinder_open {
-                guard.viewfinder_last_activity = Some(Instant::now());
+        let output = if let Some(ready) =
+            self.backend
+                .try_ready_preview_frame(&selected, resolution, zoom_tenths, flash)
+        {
+            ready
+        } else {
+            let backend = self.backend.clone();
+            let cam_clone = selected.clone();
+            let preview_result = tokio::task::spawn_blocking(move || {
+                backend.preview_frame(&cam_clone, resolution, zoom_tenths, flash)
+            })
+            .await
+            .map_err(|_| DaemonError::MachineRequest {
+                code: "camera_capture_failed".into(),
+                message: "Camera preview failed unexpectedly.".into(),
+            });
+            // Refresh activity unconditionally (both Ok and Err) before dropping capture_lock so a slow
+            // failing preview (e.g. a 10 s sensor stall) does not let the 6 s idle watchdog close the
+            // viewfinder before the next poll can recover.
+            if let Ok(mut guard) = self.inner.lock() {
+                if guard.active.viewfinder_open {
+                    guard.viewfinder_last_activity = Some(Instant::now());
+                }
             }
-        }
-        let output = preview_result??;
+            preview_result??
+        };
         Ok(CameraPreviewFrame {
             camera_id: selected.id,
             mime_type: output.mime_type,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(&output.bytes),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(output.bytes.as_ref()),
             width: output.width,
             height: output.height,
             timestamp_ms: unix_epoch_ms(),
@@ -1017,7 +1159,17 @@ impl CameraController {
         gallery_limit: usize,
         use_cached_gallery: bool,
     ) -> Result<CameraState, DaemonError> {
-        let cameras = self.discover_cameras().await?;
+        let cameras = match self.backend.cached_cameras() {
+            Some(cameras) => cameras,
+            None => self.discover_cameras().await?,
+        };
+        let current_dir_mtime = if use_cached_gallery {
+            None
+        } else {
+            std::fs::metadata(&self.save_dir)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        };
         let (settings, active, policy, cached_gallery, cache_gen) = {
             let mut guard = self.lock_inner()?;
             if guard
@@ -1044,15 +1196,15 @@ impl CameraController {
                     guard.config.settings.resolution = default_resolution(cam);
                 }
             }
-            let cached = if use_cached_gallery {
-                guard
-                    .cached_gallery
-                    .as_ref()
-                    .filter(|(limit, _)| *limit == gallery_limit)
-                    .map(|(_, items)| items.clone())
-            } else {
-                None
-            };
+            let cached = guard
+                .cached_gallery
+                .as_ref()
+                .filter(|c| {
+                    c.limit == gallery_limit
+                        && (use_cached_gallery
+                            || (c.dir_mtime.is_some() && c.dir_mtime == current_dir_mtime))
+                })
+                .map(|c| c.items.clone());
             (
                 guard.config.settings.clone(),
                 guard.active.clone(),
@@ -1064,10 +1216,23 @@ impl CameraController {
         let gallery = match cached_gallery {
             Some(items) => items,
             None => {
-                let items = self.scan_gallery(gallery_limit);
+                let save_dir = self.save_dir.clone();
+                let (dir_mtime, items) = tokio::task::spawn_blocking(move || {
+                    let mtime = std::fs::metadata(&save_dir)
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                    let items = scan_gallery_dir(&save_dir, gallery_limit);
+                    (mtime, items)
+                })
+                .await
+                .unwrap_or_else(|_| (None, Vec::new()));
                 if let Ok(mut guard) = self.inner.lock() {
                     if guard.gallery_cache_gen == cache_gen {
-                        guard.cached_gallery = Some((gallery_limit, items.clone()));
+                        guard.cached_gallery = Some(CachedGallery {
+                            limit: gallery_limit,
+                            dir_mtime,
+                            items: items.clone(),
+                        });
                     }
                 }
                 items
@@ -1197,29 +1362,7 @@ impl CameraController {
     }
 
     fn scan_gallery(&self, limit: usize) -> Vec<CameraMediaItem> {
-        let Ok(entries) = std::fs::read_dir(&self.save_dir) else {
-            return Vec::new();
-        };
-        let mut items = Vec::new();
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if let Some(item) = media_item_from_path(&path, &meta) {
-                items.push(item);
-            }
-        }
-        items.sort_by(|a, b| {
-            b.created_at_ms
-                .cmp(&a.created_at_ms)
-                .then_with(|| b.name.cmp(&a.name))
-        });
-        items.truncate(limit);
-        items
+        scan_gallery_dir(&self.save_dir, limit)
     }
 
     fn resolve_media_path(&self, raw: &str) -> Result<PathBuf, DaemonError> {
@@ -1410,6 +1553,32 @@ fn read_sidecar(media_path: &Path) -> Option<MediaSidecar> {
     std::fs::read(sidecar_path(media_path))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn scan_gallery_dir(save_dir: &Path, limit: usize) -> Vec<CameraMediaItem> {
+    let Ok(entries) = std::fs::read_dir(save_dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let Some(item) = media_item_from_path(&path, &meta) {
+            items.push(item);
+        }
+    }
+    items.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    items.truncate(limit);
+    items
 }
 
 fn media_item_from_path(path: &Path, meta: &std::fs::Metadata) -> Option<CameraMediaItem> {
