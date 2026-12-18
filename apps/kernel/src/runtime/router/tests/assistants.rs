@@ -678,3 +678,215 @@ fn an_owners_agent_lists_cards_and_follows_other_rooms_as_its_run() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_assistants_are_excluded_from_assistants_list_and_room_list_until_unhidden() {
+    let home = crate::test_support::TestWorktree::new("assistants_hide_filter");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    let AssistantsResult::Ensured {
+        assistant: first, ..
+    } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("default assistant")
+    };
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("second assistant")
+    };
+
+    assert_eq!(
+        listed(&router)
+            .await
+            .iter()
+            .map(|a| a.assistant_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![first.assistant_id.as_str(), second.assistant_id.as_str()]
+    );
+
+    // Hide the second assistant's agent via HideAgent (reversible, never deletes).
+    let hide_resp = owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": second.thread.session_id,
+                "agent_id": second.thread.agent_id,
+                "hidden": true,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hide_resp, LocalDaemonResponse::AgentHidden { .. }));
+
+    // Both Assistants(List) and GetRoomListSnapshot exclude the hidden assistant,
+    // while its backing folder remains intact on disk.
+    assert_eq!(
+        listed(&router)
+            .await
+            .iter()
+            .map(|a| a.assistant_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![first.assistant_id.as_str()],
+        "hidden assistant must not appear in Assistants(List)"
+    );
+    let LocalDaemonResponse::RoomListSnapshot { snapshot } =
+        owner(&router, serde_json::json!({ "GetRoomListSnapshot": null }))
+            .await
+            .unwrap()
+    else {
+        panic!("room list")
+    };
+    assert_eq!(
+        snapshot
+            .assistants
+            .iter()
+            .map(|a| a.assistant_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![first.assistant_id.as_str()],
+        "hidden assistant must not appear in GetRoomListSnapshot"
+    );
+    assert!(
+        home.path()
+            .join("assistants")
+            .join(&second.assistant_id)
+            .exists(),
+        "hiding an assistant must never delete its folder"
+    );
+
+    // Unhiding restores it cleanly to both Assistants(List) and GetRoomListSnapshot.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": second.thread.session_id,
+                "agent_id": second.thread.agent_id,
+                "hidden": false,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed(&router)
+            .await
+            .iter()
+            .map(|a| a.assistant_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![first.assistant_id.as_str(), second.assistant_id.as_str()],
+        "unhiding must restore the assistant to Assistants(List)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hiding_default_assistant_preserves_default_across_ensure_default_create_and_unhide() {
+    let home = crate::test_support::TestWorktree::new("assistants_hide_default");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    let AssistantsResult::Ensured {
+        assistant: first,
+        created,
+    } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("default assistant")
+    };
+    assert!(created);
+    assert!(first.is_default);
+
+    // Hide the default assistant: it disappears from visible lists, but remains the stored default.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": first.thread.session_id,
+                "agent_id": first.thread.agent_id,
+                "hidden": true,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        listed(&router).await.is_empty(),
+        "hidden default assistant must not appear in Assistants(List)"
+    );
+
+    // ensure_default must return the existing hidden default instead of creating a replacement.
+    let AssistantsResult::Ensured {
+        assistant: ensured,
+        created: ensured_created,
+    } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("ensure_default")
+    };
+    assert!(!ensured_created, "must reuse existing hidden default");
+    assert_eq!(ensured.assistant_id, first.assistant_id);
+    assert!(ensured.is_default);
+
+    // Creating a second assistant with make_default=false must not steal default from the hidden one.
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "provider": provider, "model": model, "make_default": false,
+        }),
+    )
+    .await
+    else {
+        panic!("second assistant")
+    };
+    assert!(
+        !second.is_default,
+        "creating a non-default assistant must not clobber a hidden default"
+    );
+
+    // Unhiding restores the original assistant as the sole default.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": first.thread.session_id,
+                "agent_id": first.thread.agent_id,
+                "hidden": false,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let after = listed(&router).await;
+    assert_eq!(
+        after
+            .iter()
+            .map(|a| (a.assistant_id.as_str(), a.is_default))
+            .collect::<Vec<_>>(),
+        vec![
+            (first.assistant_id.as_str(), true),
+            (second.assistant_id.as_str(), false),
+        ]
+    );
+}
