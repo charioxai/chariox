@@ -105,14 +105,23 @@ pub(crate) fn load_provider_catalog_for(
             "opencode",
             &opencode_profile.profile_id,
         )?;
-        let result = crate::provider::ensure_opencode_account_endpoint(
+        let cache_root = config.private_runtime_state_root();
+        let result = crate::provider::load_or_fetch_opencode_catalog(
+            &cache_root,
             &opencode_profile.owner_user_id,
             &opencode_profile.profile_id,
-            opencode_environment,
-        )
-        .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
-        .and_then(|client| client.provider_catalog())
-        .map(opencode_backend_catalog);
+            &opencode_environment,
+            || {
+                crate::provider::ensure_opencode_account_endpoint(
+                    &opencode_profile.owner_user_id,
+                    &opencode_profile.profile_id,
+                    opencode_environment.clone(),
+                )
+                .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
+                .and_then(|client| client.provider_catalog())
+                .map(opencode_backend_catalog)
+            },
+        );
         check_catalog_load_cancelled()?;
         append_catalog_source(
             "opencode",
