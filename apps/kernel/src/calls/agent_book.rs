@@ -208,9 +208,7 @@ impl CallService {
                     "the live voice could not start; the call uses this phone's voice",
                     serde_json::json!({ "call_id": call_id, "reason": reason }),
                 );
-                let note = format!(
-                    "Live voice couldn't start: {reason} This call uses this phone's voice."
-                );
+                let note = super::live_voice::fallback_on_start_note(&reason);
                 // An outgoing call's agent was briefed for the live voice when it dialed; an incoming call's agent
                 // is briefed after this, for the voice the call really has.
                 conversation.live_voice_failed(&note, direction == CallDirection::Outgoing);

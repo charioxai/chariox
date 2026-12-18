@@ -3439,3 +3439,316 @@ fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_gu
         "{notices:?}"
     );
 }
+
+fn assert_no_internal_call_jargon(surface: &str, text: &str) {
+    let lower = text.to_ascii_lowercase();
+    for forbidden in [
+        "runtime events",
+        "bounded recovery",
+        "(other)",
+        "kernel",
+        "copied account",
+        "c10da2ce",
+        "claude code",
+        "duplex speech",
+        "voice_duplex",
+        "can't go on:",
+        "cannot go on:",
+        "could not go on (",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "{surface} leaked forbidden internal term {forbidden:?}: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn call_agent_stall_handoff_uses_plain_words_and_no_duplicate_raw_notice() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-plain-word-stall");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550191");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    let (account_owner, run_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        (account_owner, run_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let copied = registry
+        .create_managed(&account_owner, "claude", "Copied account c10da2ce")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &copied.profile_id,
+    )
+    .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        &rig.session_id,
+        "claude",
+        "claude",
+        &copied.profile_id,
+        "claude-sonnet-5-5",
+    )
+    .with_agent_id(&rig.agent_id);
+    let mut claude_run = crate::provider::RuntimeProviderRun::new(
+        run_id.clone(),
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-claude-call".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-claude-call-runtime".into()),
+        },
+    );
+    claude_run.mark_running();
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(copied.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut().insert_run_for_test(claude_run);
+    });
+
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "Claude Code stopped emitting runtime events; the active turn was ended after its bounded recovery attempt",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("the failed turn settles");
+
+    rig.until("call_hand_over card", || {
+        rig.card("call_hand_over").is_some()
+    });
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert_eq!(
+        card.message(),
+        "Take over the call? The call agent stopped responding."
+    );
+    assert_no_internal_call_jargon("hand_over card", card.message());
+    assert_plain(card.message());
+
+    let notices = rig.notices();
+    let call_notice = notices
+        .iter()
+        .find(|(title, _)| title == "Your call assistant stopped during a call")
+        .expect("person inbox call-agent failure notice");
+    let body = call_notice.1.as_deref().expect("notice body");
+    assert_eq!(
+        body,
+        "The call agent stopped responding, so the call is being handed to you."
+    );
+    assert_no_internal_call_jargon("person inbox notice", body);
+    assert_plain(body);
+
+    assert!(
+        !notices
+            .iter()
+            .any(|(_, b)| b.as_deref().is_some_and(|text| text.contains("runtime events"))),
+        "must not emit a second raw turn_failed_ notice alongside the call handoff notice: {notices:?}"
+    );
+
+    let lines = state.calls().lines(&ringing.call_id, 0);
+    let note = lines
+        .iter()
+        .find(|line| line.speaker == crate::local::CallTranscriptSpeaker::Note)
+        .expect("transcript failure note");
+    assert_eq!(note.text, "The call agent stopped responding.");
+    assert_no_internal_call_jargon("transcript note", &note.text);
+    assert_plain(&note.text);
+
+    // Decline takeover so we also verify the unanswered call summary uses plain words.
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("call ends after nobody takes it", || {
+        rig.open_calls().is_empty()
+    });
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("expected history");
+    };
+    let ended = calls
+        .into_iter()
+        .find(|call| call.call_id == ringing.call_id)
+        .expect("ended call in history");
+    let summary = ended.audit.summary.as_deref().expect("unanswered summary");
+    assert_eq!(
+        summary,
+        "The call agent stopped responding, and nobody took the call."
+    );
+    assert_no_internal_call_jargon("unanswered summary", summary);
+    assert_plain(summary);
+}
+
+#[test]
+fn call_agent_usage_limit_handoff_hides_raw_copied_account_id() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-plain-word-usage-limit");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550192");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    let (account_owner, run_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        (account_owner, run_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let copied = registry
+        .create_managed(&account_owner, "claude", "Copied account c10da2ce")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &copied.profile_id,
+    )
+    .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        &rig.session_id,
+        "claude",
+        "claude",
+        &copied.profile_id,
+        "claude-sonnet-5-5",
+    )
+    .with_agent_id(&rig.agent_id);
+    let mut claude_run = crate::provider::RuntimeProviderRun::new(
+        run_id.clone(),
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-claude-call".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-claude-call-runtime".into()),
+        },
+    );
+    claude_run.mark_running();
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(copied.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut().insert_run_for_test(claude_run);
+    });
+
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "You've hit your usage limit · resets 9pm (UTC)",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("the usage-limit failure settles");
+
+    rig.until("call_hand_over card", || {
+        rig.card("call_hand_over").is_some()
+    });
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert!(
+        card.message()
+            .starts_with("Take over the call? The call agent reached its usage limit until "),
+        "{}",
+        card.message()
+    );
+    assert_no_internal_call_jargon("usage-limit hand_over card", card.message());
+    assert_plain(card.message());
+
+    let notices = rig.notices();
+    let call_notice = notices
+        .iter()
+        .find(|(title, _)| title == "Your call assistant stopped during a call")
+        .expect("usage-limit call notice");
+    let body = call_notice.1.as_deref().expect("notice body");
+    assert!(
+        body.starts_with("The call agent reached its usage limit until ")
+            && body.ends_with(", so the call is being handed to you."),
+        "{body}"
+    );
+    assert_no_internal_call_jargon("usage-limit inbox notice", body);
+    assert_plain(body);
+
+    let lines = state.calls().lines(&ringing.call_id, 0);
+    let note = lines
+        .iter()
+        .find(|line| line.speaker == crate::local::CallTranscriptSpeaker::Note)
+        .expect("usage-limit transcript note");
+    assert_no_internal_call_jargon("usage-limit transcript note", &note.text);
+    assert_plain(&note.text);
+}

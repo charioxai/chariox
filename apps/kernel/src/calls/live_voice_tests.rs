@@ -782,7 +782,7 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
         open.audit
             .voice_fallback
             .as_deref()
-            .is_some_and(|reason| reason.starts_with("The live voice stopped:")),
+            .is_some_and(|reason| reason == "Live voice stopped, so the phone's voice took over."),
         "the record says the live voice stopped: {:?}",
         open.audit.voice_fallback
     );
@@ -935,14 +935,15 @@ async fn row1053_a_live_voice_without_credit_answers_on_the_cascade_and_says_why
         assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade, "{name}");
         let reason = open.audit.voice_fallback.clone().unwrap_or_default();
         assert!(
-            reason.starts_with("Live voice couldn't start: Your OpenAI account has no API credit."),
+            reason
+                .starts_with("Live voice was unavailable: Your OpenAI account has no API credit."),
             "{name}: {reason:?}"
         );
         assert!(
             !conversation.is_live(),
             "{name}: the agent is briefed for the phone's voice"
         );
-        until_line(&phone, &call_id, "Live voice couldn't start").await;
+        until_line(&phone, &call_id, "Live voice was unavailable").await;
         let deadline = Instant::now() + Duration::from_secs(10);
         while phone.voice.spoken().is_empty() {
             assert!(
@@ -1241,4 +1242,76 @@ async fn row_1334_first_live_audio_delta_flushes_immediately_without_waiting_for
     );
 
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
+
+#[tokio::test]
+async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon() {
+    // 1. Live voice cannot connect at call start -> plain words with zero internal jargon.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/realtime", closed.local_addr().unwrap());
+    drop(closed);
+    let phone = Phone::new(
+        "plain-word-live-unreachable",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, _) = phone.agent_answers().await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    let fallback = open.audit.voice_fallback.as_deref().unwrap_or_default();
+    assert_eq!(
+        fallback,
+        "Live voice was unavailable, so the phone's voice was used."
+    );
+    let lines = phone.service.lines(&call_id, 0);
+    let note = lines
+        .iter()
+        .find(|line| line.speaker == CallTranscriptSpeaker::Note)
+        .expect("transcript fallback note");
+    assert_eq!(
+        note.text,
+        "Live voice was unavailable, so the phone's voice was used."
+    );
+    for forbidden in ["kernel", "duplex speech", "voice_duplex", "ws://"] {
+        assert!(
+            !fallback.to_ascii_lowercase().contains(forbidden),
+            "fallback leaked {forbidden:?}: {fallback:?}"
+        );
+    }
+
+    // 2. Live voice drops mid-call -> plain words with zero internal jargon.
+    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let phone2 = Phone::new(
+        "plain-word-live-drop",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id2, _, conversation2) = phone2.agent_answers().await.unwrap();
+    phone2.caller_audio(5);
+    until_line(&phone2, &call_id2, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    phone2.voice.speech(3);
+    let told = heard(&conversation2).await;
+    assert!(matches!(told, Heard::VoiceChanged(_)), "got {told:?}");
+    let open2 = phone2.service.open_call(&call_id2).unwrap();
+    let fallback2 = open2.audit.voice_fallback.as_deref().unwrap_or_default();
+    assert_eq!(
+        fallback2,
+        "Live voice stopped, so the phone's voice took over."
+    );
+    for forbidden in ["kernel", "duplex speech", "voice_duplex", "ws://"] {
+        assert!(
+            !fallback2.to_ascii_lowercase().contains(forbidden),
+            "mid-call fallback leaked {forbidden:?}: {fallback2:?}"
+        );
+    }
 }

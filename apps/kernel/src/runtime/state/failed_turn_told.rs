@@ -91,8 +91,14 @@ impl KernelRuntimeState {
                     "row 1272: a failed turn's sender is woken by the periodic delivery sweep");
             }
         }
-        // A blocked task's owner card already asks the person.
-        if !told && changed && task.state != ExecutionState::Blocked {
+        // A blocked task's owner card already asks the person, and an active call's failure
+        // already hands the call over with its own plain-word Inbox notice.
+        let active_call_failed = self
+            .owned
+            .calls
+            .active_agent_call_of(&task.room_id, &task.agent_id)
+            .is_some_and(|(_, conversation)| conversation.has_agent_failed());
+        if !told && changed && task.state != ExecutionState::Blocked && !active_call_failed {
             self.notify_owner_of_failed_turn(task, prompt.id(), &name, reason)?;
         }
         Ok(())

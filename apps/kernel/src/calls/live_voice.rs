@@ -583,11 +583,66 @@ fn write_due_playback(
     true
 }
 
-/// What a live voice error says to the person: its message, without the transport's error framing.
+/// What a live voice error says in logs: its message, without the transport's error framing.
 pub(super) fn reason(error: &DaemonError) -> String {
     match error {
         DaemonError::RelayTransport { message, .. } => message.clone(),
         other => other.to_string(),
+    }
+}
+
+/// True when a live-voice failure reason is already plain-word account/key guidance the person can act on.
+/// Network, transport, and raw service errors stay in logs only.
+fn is_actionable_account_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "runtime events",
+        "bounded recovery",
+        "ws://",
+        "wss://",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    trimmed.starts_with("Your OpenAI account has no API credit.")
+        || trimmed.starts_with("OpenAI refused the saved API key.")
+        || trimmed.starts_with("OpenAI is limiting requests from this account.")
+        || trimmed.starts_with("This OpenAI account cannot use the live voice model.")
+        || trimmed.starts_with("The speech service rejected the API key.")
+        || trimmed.starts_with("The speech service refused the call:")
+        || trimmed.starts_with("The speech service API key")
+        || trimmed.contains("Settings → Voice")
+}
+
+/// Person-facing note when live voice could not start before the call began.
+pub(super) fn fallback_on_start_note(reason: &str) -> String {
+    if is_actionable_account_reason(reason) {
+        format!(
+            "Live voice was unavailable: {} The phone's voice was used.",
+            reason.trim()
+        )
+    } else {
+        "Live voice was unavailable, so the phone's voice was used.".to_owned()
+    }
+}
+
+/// Person-facing note when live voice stopped during an active call and the phone's voice took over.
+pub(super) fn fallback_mid_call_note(reason: &str) -> String {
+    if is_actionable_account_reason(reason) {
+        format!(
+            "Live voice stopped: {} The phone's voice took over.",
+            reason.trim()
+        )
+    } else {
+        "Live voice stopped, so the phone's voice took over.".to_owned()
     }
 }
 
