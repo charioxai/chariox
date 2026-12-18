@@ -44,6 +44,7 @@ BACKUP_DIR=
 STAGED_TEMP_FILE=
 STAGED_NODE_ENV=
 STAGED_NODE_ENV_LINE=
+RELOAD_REQUEST_FILES=()
 
 backup_target() {
   local dest=$1
@@ -118,6 +119,7 @@ cleanup_on_exit() {
   if [[ -n "$STAGED_NODE_ENV" ]]; then
     rm -f -- "$STAGED_NODE_ENV" 2>/dev/null || true
   fi
+  cleanup_reload_deadline_files
   if [[ -n "$BACKUP_DIR" ]]; then
     rm -rf -- "$BACKUP_DIR" 2>/dev/null || true
   fi
@@ -264,6 +266,142 @@ commit_node_env() {
   return 0
 }
 
+service_main_pid() {
+  local pid
+  pid=$(systemctl --user show --property MainPID --value "$SERVICE" 2>/dev/null || true)
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' "$pid"
+    return 0
+  fi
+  return 1
+}
+
+# Returns 0 iff the running service PID is executing the exact currently installed $KERNEL inode.
+kernel_pid_runs_installed() {
+  local pid=$1
+  local exe_target exe_id installed_id
+  exe_target=$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)
+  [[ -n "$exe_target" && "$exe_target" != *" (deleted)" ]] || return 1
+  exe_id=$(stat -L -c '%d:%i' -- "/proc/$pid/exe" 2>/dev/null || true)
+  installed_id=$(stat -L -c '%d:%i' -- "$KERNEL" 2>/dev/null || true)
+  [[ -n "$exe_id" && "$exe_id" == "$installed_id" ]]
+}
+
+# Moves $KERNEL onto a fresh inode (identical bytes/mode) when only workers or codecs changed,
+# so /proc/$MAINPID/exe transitions to "(deleted)" until the kernel completes in-place execv.
+restage_kernel_for_reload() {
+  [[ ! -L "$KERNEL" && -f "$KERNEL" ]] || die "$KERNEL is not a regular file"
+  local dest_dir tmp
+  dest_dir=$(dirname -- "$KERNEL")
+  tmp=$(mktemp "$dest_dir/.$(basename -- "$KERNEL").chariox-new.XXXXXX") || die "failed to stage $KERNEL for reload"
+  STAGED_TEMP_FILE=$tmp
+  install -m 0755 -- "$KERNEL" "$tmp" && mv -f -- "$tmp" "$KERNEL" || die "failed to restage $KERNEL for reload"
+  STAGED_TEMP_FILE=
+}
+
+cleanup_reload_deadline_files() {
+  if (( ${#RELOAD_REQUEST_FILES[@]} == 0 )); then
+    return 0
+  fi
+  local path
+  for path in "${RELOAD_REQUEST_FILES[@]}"; do
+    if [[ -n "$path" && ! -L "$path" ]]; then
+      rm -f -- "$path" 2>/dev/null || true
+    fi
+  done
+  RELOAD_REQUEST_FILES=()
+}
+
+# Writes hot-reload-request.json beside state.db (see docs/ARCHITECTURE.md) so the kernel bounds
+# its own safe-point wait and refuses cleanly before the installer gives up.
+write_reload_deadline_files() {
+  local deadline_ms=$1
+  local dir target tmp
+  local dirs=()
+  if [[ -d "$HOME/.chariox/state" && ! -L "$HOME/.chariox/state" ]]; then
+    dirs+=("$HOME/.chariox/state")
+  fi
+  if [[ -d "$HOME/.chariox/kernels" && ! -L "$HOME/.chariox/kernels" ]]; then
+    for dir in "$HOME/.chariox/kernels"/*; do
+      if [[ -d "$dir" && ! -L "$dir" && -f "$dir/state.db" ]]; then
+        dirs+=("$dir")
+      fi
+    done
+  fi
+  if (( ${#dirs[@]} == 0 )); then
+    return 0
+  fi
+  for dir in "${dirs[@]}"; do
+    target="$dir/hot-reload-request.json"
+    [[ ! -L "$target" ]] || continue
+    tmp=$(mktemp "$dir/.hot-reload-request.chariox-new.XXXXXX" 2>/dev/null) || continue
+    STAGED_TEMP_FILE=$tmp
+    if printf '{"deadline_unix_ms":%s}\n' "$deadline_ms" > "$tmp" && chmod 0600 "$tmp" && mv -f -- "$tmp" "$target"; then
+      STAGED_TEMP_FILE=
+      RELOAD_REQUEST_FILES+=("$target")
+    else
+      rm -f -- "$tmp" 2>/dev/null || true
+      STAGED_TEMP_FILE=
+    fi
+  done
+}
+
+# Triggers SIGUSR2 via ExecReload and waits until /proc/$MAINPID/exe runs the installed $KERNEL.
+# If preparation is refused asynchronously, exits non-zero without cold-restarting (preserving
+# Vault unlock and live turns) so re-running install-user.sh detects the stale binary and retries.
+perform_hot_reload() {
+  local need_restage=${1:-0}
+  local timeout_secs=${CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS:-30}
+  [[ "$timeout_secs" =~ ^[1-9][0-9]*$ ]] || die "CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS must be a positive integer"
+
+  local pre_pid
+  pre_pid=$(service_main_pid) || die "cannot observe $SERVICE MainPID to verify hot reload; check systemctl --user status $SERVICE"
+  if (( need_restage )) && kernel_pid_runs_installed "$pre_pid"; then
+    restage_kernel_for_reload
+  fi
+
+  local start_ms wait_deadline_ms kernel_deadline_secs kernel_deadline_ms
+  start_ms=$(date +%s%3N)
+  wait_deadline_ms=$((start_ms + timeout_secs * 1000))
+  kernel_deadline_secs=$timeout_secs
+  if (( timeout_secs > 2 )); then
+    kernel_deadline_secs=$((timeout_secs - 2))
+  fi
+  kernel_deadline_ms=$((start_ms + kernel_deadline_secs * 1000))
+  write_reload_deadline_files "$kernel_deadline_ms"
+
+  say "reload $SERVICE"
+  if ! systemctl --user reload "$SERVICE"; then
+    cleanup_reload_deadline_files
+    say "reload $SERVICE failed; falling back to restart" >&2
+    systemctl --user restart "$SERVICE"
+    return 0
+  fi
+
+  local cur_pid active_state
+  while true; do
+    cur_pid=$(service_main_pid || true)
+    if [[ -n "$cur_pid" ]] && systemctl --user is-active --quiet "$SERVICE" && kernel_pid_runs_installed "$cur_pid"; then
+      cleanup_reload_deadline_files
+      say "reloaded $SERVICE (pid $cur_pid)"
+      return 0
+    fi
+    active_state=$(systemctl --user show --property ActiveState --value "$SERVICE" 2>/dev/null || true)
+    if [[ "$active_state" == "failed" || "$active_state" == "inactive" ]]; then
+      cleanup_reload_deadline_files
+      die "$SERVICE stopped during hot reload ($active_state); see journalctl --user -u $SERVICE"
+    fi
+    if (( $(date +%s%3N) >= wait_deadline_ms )); then
+      break
+    fi
+    sleep 0.1
+  done
+
+  cleanup_reload_deadline_files
+  cur_pid=$(service_main_pid || true)
+  die "hot reload of $SERVICE was refused or did not complete within ${timeout_secs}s; the previous kernel (pid ${cur_pid:-unknown}) is still running. Check journalctl --user -u $SERVICE, then re-run install-user.sh to retry, or run 'systemctl --user restart $SERVICE' for a cold restart"
+}
+
 [[ "$(id -u)" != 0 ]] || die "run this as the kernel's ordinary user, not root"
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 command=${1:-}; shift || true
@@ -312,30 +450,32 @@ case "$command" in
     fi
     node_bin=$(resolve_node_bin "$node_arg" "$(dirname -- "$kernel")")
     acquire_install_lock
-    restart=0
+    reload_only=0
+    kernel_changed=0
+    cold_restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     stage_node_env "$node_bin"
     BACKUP_DIR=$(mktemp -d "$LOCK_DIR/.install-backup.XXXXXX") || die "failed to create backup directory"
     TX_ACTIVE=1
     put "$cli" "$CLI" 0755 || :
-    put "$worker" "$WORKER" 0555 && restart=1
+    put "$worker" "$WORKER" 0555 && reload_only=1
     for file in "${CODEC_FILES[@]}"; do
-      put "$bundle_codecs/$file" "$CODEC_DIR/$file" 0644 && restart=1
+      put "$bundle_codecs/$file" "$CODEC_DIR/$file" 0644 && reload_only=1
     done
-    put "$node_worker" "$NODE_WORKER" 0555 && restart=1
-    put "$kernel" "$KERNEL" 0755 && restart=1
-    put "$here/start-kernel.sh" "$START" 0755 && restart=1
+    put "$node_worker" "$NODE_WORKER" 0555 && reload_only=1
+    put "$kernel" "$KERNEL" 0755 && { reload_only=1; kernel_changed=1; }
+    put "$here/start-kernel.sh" "$START" 0755 && cold_restart=1
     node_env_rc=0
     commit_node_env || node_env_rc=$?
     if (( node_env_rc == 0 )); then
-      restart=1
+      cold_restart=1
     elif (( node_env_rc != 10 )); then
       die "failed to configure $NODE_ENV_FILE (exit $node_env_rc)"
     fi
     unit_changed=0
     if put "$here/chariox-kernel.service" "$UNIT" 0644; then
       unit_changed=1
-      restart=1
+      cold_restart=1
     fi
     TX_ACTIVE=0
     if (( unit_changed )); then
@@ -346,9 +486,17 @@ case "$command" in
     if ! systemctl --user is-active --quiet "$SERVICE"; then
       say "start $SERVICE"
       systemctl --user start "$SERVICE"
-    elif (( restart )); then
+    elif (( cold_restart )); then
       say "restart $SERVICE"
       systemctl --user restart "$SERVICE"
+    elif (( reload_only )); then
+      # Binary/worker/codec-only upgrades hot-reload via SIGUSR2 (ExecReload) so the
+      # kernel carries unlocked Vault keys across the swap in memory instead of relocking.
+      perform_hot_reload "$((1 - kernel_changed))"
+    elif running_pid=$(service_main_pid) && ! kernel_pid_runs_installed "$running_pid"; then
+      # A previous hot reload was refused or interrupted while the new binary remained on disk.
+      say "$SERVICE (pid $running_pid) is still running a previous binary; retrying reload"
+      perform_hot_reload 0
     else
       say "unchanged $SERVICE (running)"
     fi
