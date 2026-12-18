@@ -236,16 +236,16 @@ async fn do_not_disturb_keeps_new_cards_in_the_inbox_without_interrupting_the_pe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn normal_priority_notice_stays_in_inbox_without_waking_locked_phone() {
-    let phone = phone("shell-normal-quiet");
+async fn unread_normal_priority_notice_alerts_os_shell_while_read_and_snoozed_stay_quiet() {
+    let phone = phone("shell-normal-banner");
     let world = ShellWorld::phosh();
-    let _service = world.serve(&phone.bus).await;
+    let service = world.serve(&phone.bus).await;
     let task = phone.start_showing().await;
 
     let normal_id = phone
         .room
         .notify(serde_json::json!({
-            "title": "Background sync finished",
+            "title": "Todo due now",
             "priority": "normal",
         }))
         .await
@@ -257,13 +257,49 @@ async fn normal_priority_notice_stays_in_inbox_without_waking_locked_phone() {
         .iter()
         .any(|card| card.card_id == normal_id));
 
+    let sent = world.sent(1).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].summary, "Todo due now");
+    assert_eq!(world.screen_wakes(1).await, 1);
+    assert_eq!(world.feedback(1).await.len(), 1);
+
+    // Marking the normal notice read closes its OS shell notification.
+    phone
+        .room
+        .set(&[&normal_id], InboxCardChange::Read { read: true })
+        .await
+        .unwrap();
+    assert_eq!(world.closed(1).await, vec![sent[0].id]);
+
+    // A second normal notice snoozed before a late shell connects stays quiet.
+    stop(service).await;
+    let snoozed_id = phone
+        .room
+        .notify(serde_json::json!({
+            "title": "Snoozed reminder",
+            "priority": "normal",
+        }))
+        .await
+        .unwrap();
+    phone
+        .room
+        .set(
+            &[&snoozed_id],
+            InboxCardChange::Snooze {
+                until_ms: Some(u64::MAX / 2),
+            },
+        )
+        .await
+        .unwrap();
+    let late_world = ShellWorld::phosh();
+    let _late_service = late_world.serve(&phone.bus).await;
     tokio::time::sleep(std::time::Duration::from_millis(900)).await;
     assert!(
-        world.get().sent.is_empty(),
-        "normal-priority notices stay in the center and must not interrupt the OS shell"
+        late_world.get().sent.is_empty(),
+        "read and snoozed notices must not interrupt the OS shell"
     );
-    assert_eq!(world.get().screen_wakes, 0);
-    assert!(world.get().feedback.is_empty());
+    assert_eq!(late_world.get().screen_wakes, 0);
+    assert!(late_world.get().feedback.is_empty());
     task.abort();
 }
 
