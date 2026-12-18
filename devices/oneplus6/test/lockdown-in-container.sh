@@ -89,6 +89,19 @@ for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGe
 PYTHON"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
 check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
+check "kiosk gates squeekboard via kiosk-osk-gate while keeping Wayland IME for external sign-in hosts" "test -x /usr/local/libexec/chariox/kiosk-osk-gate && grep -q '/usr/local/libexec/chariox/kiosk-osk-gate' /usr/local/libexec/chariox/kiosk-session && grep -q -- '--enable-wayland-ime --wayland-text-input-version=3' /usr/local/libexec/chariox/kiosk-session"
+check "kiosk-osk-gate decision helper suppresses squeekboard only when active toplevel carries U+2060 sentinel" "python3 - <<'PY'
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader('kiosk_osk_gate', '/usr/local/libexec/chariox/kiosk-osk-gate')
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+assert mod.should_run_squeekboard({}) is True
+assert mod.should_run_squeekboard({1: {'title': 'Sign in', 'activated': True}}) is True
+assert mod.should_run_squeekboard({1: {'title': 'Sign in to Chariox - WorkOS', 'activated': True}}) is True
+assert mod.should_run_squeekboard({1: {'title': 'Chariox\u2060', 'activated': True}}) is False
+assert mod.should_run_squeekboard({1: {'title': 'Chariox\u2060', 'activated': False}, 2: {'title': 'Wi-Fi', 'activated': True}}) is True
+PY"
 check "no page scale unless asked" "! grep -q CHARIOX_KIOSK_PAGE_SCALE /etc/chariox/kiosk.env"
 check "default search and suggestions disabled" "python3 -c 'import json; p=json.load(open(\"/etc/chromium/policies/managed/chariox.json\")); assert p[\"DefaultSearchProviderEnabled\"] is False and p[\"SearchSuggestEnabled\"] is False'"
 check "five fast Chromium exits restart only the ancestor phoc" "unshare -m bash /src/test/kiosk-crash-in-container.sh 0"
