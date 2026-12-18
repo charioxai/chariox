@@ -17,7 +17,11 @@
             "terminal",
             "notifications",
             "browser",
-            "settings"
+            "settings",
+            "phone",
+            "messages",
+            "contacts",
+            "store"
           ]
         }
       },
@@ -30,7 +34,7 @@
   },
   {
     "name": "app.open_installed",
-    "description": "Open an App installed on a machine (Camera, Mail, Phone, ...) or bring its window forward, as its tile in the Apps launcher does. app is the App's name or id as the launcher lists it; machine is a kernel id or name, the current machine if absent.",
+    "description": "Open an App installed on a machine (Camera, Mail, Todo, ...) or bring its window forward, as its tile in the Apps launcher does. app is the App's name or id as the launcher lists it; machine is a kernel id or name, the current machine if absent.",
     "inputSchema": {
       "type": "object",
       "properties": {
