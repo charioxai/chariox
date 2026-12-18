@@ -35,6 +35,7 @@ pub(super) fn apply_antigravity_message(
                 channel.clear_stop_allowed();
                 channel.clear_continuation_paused();
             }
+            state.steer_rejected_while_paused_at = None;
             state.turn_watchdog.record_runtime_message(Instant::now());
         }
         let result = handle_server_request(run, state, &message, native_interaction_bridge, batch);
@@ -56,6 +57,7 @@ pub(super) fn apply_antigravity_message(
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_continuation_paused();
             }
+            state.steer_rejected_while_paused_at = None;
             apply_prompt_response(run, state, &message, was_cancelling, previous_retry, batch);
         }
         return Ok(());
@@ -126,6 +128,7 @@ fn apply_session_update(
             channel.clear_stop_allowed();
             channel.clear_continuation_paused();
         }
+        state.steer_rejected_while_paused_at = None;
     }
 
     match kind {
@@ -250,6 +253,7 @@ fn apply_prompt_response(
                             channel.clear_stop_allowed();
                             channel.clear_continuation_paused();
                         }
+                        state.steer_rejected_while_paused_at = None;
                         match send_request(
                             state,
                             "session/prompt",

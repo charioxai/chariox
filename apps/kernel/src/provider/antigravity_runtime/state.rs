@@ -88,6 +88,7 @@ pub struct AntigravityRuntimeState {
     pub(super) active_tool_ids: BTreeSet<String>,
     pub(super) turn_emitted_assistant_output: bool,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
+    pub(super) steer_rejected_while_paused_at: Option<std::time::Instant>,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) stdout_closed: bool,

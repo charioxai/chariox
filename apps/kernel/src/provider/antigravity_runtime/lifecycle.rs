@@ -191,6 +191,7 @@ fn initialize_antigravity_runtime_inner(
         active_tool_ids: BTreeSet::new(),
         turn_emitted_assistant_output: false,
         turn_watchdog: AntigravityTurnWatchdog::default(),
+        steer_rejected_while_paused_at: None,
         cancel_requested_at: None,
         result_number: 1,
         stdout_closed: false,
@@ -1242,10 +1243,10 @@ fn settle_idle_stopped_antigravity_turn(
 }
 
 /// While paused on a background continuation (`Stop` with `fullyIdle: false` /
-/// `continuationActive: true`), `PreInvocation`/`PostInvocation`/`Stop` hooks do not fire, so an
-/// urgent steering message written to `pending/` would sit unclaimed indefinitely. Once pause age,
-/// silence, and unclaimed steer age all pass `antigravity_unclaimed_steer_timeout()`, settle the
-/// stalled turn so the hung background task is retired and the steer is reported.
+/// `continuationActive: true`), `PreInvocation`/`PostInvocation`/`Stop` hooks do not fire, so a
+/// steering message cannot be claimed. Once pause age, silence, and either a waiting rejected
+/// steer or an unclaimed `pending/*.json` steer all pass `antigravity_unclaimed_steer_timeout()`,
+/// settle the stalled turn so the hung background task is retired and queued messages proceed.
 fn settle_paused_continuation_with_unclaimed_steers(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
@@ -1253,11 +1254,18 @@ fn settle_paused_continuation_with_unclaimed_steers(
     paused_age: Duration,
 ) -> bool {
     let steer_timeout = antigravity_unclaimed_steer_timeout();
-    let Some(steer_age) = state
+    let pending_steer_age = state
         .steer_channel
         .as_ref()
-        .and_then(AntigravitySteerChannel::oldest_pending_steer_age)
-    else {
+        .and_then(AntigravitySteerChannel::oldest_pending_steer_age);
+    let rejected_steer_age = state.steer_rejected_while_paused_at.map(|at| at.elapsed());
+    let waiting_steer_age = match (pending_steer_age, rejected_steer_age) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(steer_age) = waiting_steer_age else {
         return false;
     };
     if steer_age < steer_timeout
@@ -1274,11 +1282,22 @@ fn settle_paused_continuation_with_unclaimed_steers(
         .as_ref()
         .map(AntigravitySteerChannel::take_unclaimed_steers)
         .unwrap_or_default();
-    let reason = format!(
-        "Antigravity remained paused on a background continuation for {:.1} s with {} unclaimed steering message(s); the turn was settled so queued messages can continue",
-        paused_age.as_secs_f64(),
-        unclaimed.len().max(1),
-    );
+    if unclaimed.is_empty() && rejected_steer_age.is_none_or(|age| age < steer_timeout) {
+        // A waking hook claimed the pending steer between our age check and drain; do not retire.
+        return false;
+    }
+    let reason = if unclaimed.is_empty() {
+        format!(
+            "Antigravity remained paused on a background continuation for {:.1} s while a steering message waited for delivery; the turn was settled so queued messages can continue",
+            paused_age.as_secs_f64(),
+        )
+    } else {
+        format!(
+            "Antigravity remained paused on a background continuation for {:.1} s with {} unclaimed steering message(s); the turn was settled so queued messages can continue",
+            paused_age.as_secs_f64(),
+            unclaimed.len(),
+        )
+    };
     settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
     true
 }
@@ -1325,6 +1344,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_model_usage.clear();
     state.turn_emitted_assistant_output = false;
     state.cancel_requested_at = None;
+    state.steer_rejected_while_paused_at = None;
     state.tool_calls.clear();
     state.turn_watchdog.settle();
 }
@@ -1419,7 +1439,13 @@ fn submit_antigravity_steer(
         .steer_not_submitted(true));
     };
 
-    channel.enqueue_steer(run.id(), envelope)
+    let result = channel.enqueue_steer(run.id(), envelope);
+    if result.is_err() && channel.continuation_paused_age().is_some() {
+        state
+            .steer_rejected_while_paused_at
+            .get_or_insert_with(Instant::now);
+    }
+    result
 }
 
 fn restart_antigravity_child(

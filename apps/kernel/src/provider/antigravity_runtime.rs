@@ -3895,7 +3895,10 @@ for line in sys.stdin:
             "non-final Stop must write continuation-paused marker"
         );
 
-        // Reset watchdog to fresh silence (20 s < 120 s) and enqueue an urgent steer while paused.
+        // Reset watchdog to fresh silence (20 s < 120 s) and attempt an urgent steer while paused.
+        // Because Antigravity is paused on a background continuation (no hooks will fire), steering
+        // must be explicitly rejected with ProviderPromptSteerRejected (never silently marked
+        // delivered) and record the waiting steer so the stalled continuation settles after 15 s.
         binding
             .state
             .turn_watchdog
@@ -3907,9 +3910,21 @@ for line in sys.stdin:
         let mut urgent =
             PromptEnvelope::new("URGENT_STEER_388711", "", Vec::new(), Default::default());
         urgent.steering = true;
-        submit_antigravity_prompt(&run, &mut binding.state, &urgent).expect("enqueue urgent steer");
+        let steer_err = submit_antigravity_prompt(&run, &mut binding.state, &urgent)
+            .expect_err("steer while continuation-paused must be rejected, not silently accepted");
+        assert!(
+            matches!(
+                steer_err,
+                crate::error::DaemonError::ProviderPromptSteerRejected { .. }
+            ),
+            "expected ProviderPromptSteerRejected, got {steer_err:?}"
+        );
+        assert!(
+            binding.state.steer_rejected_while_paused_at.is_some(),
+            "rejected steer while paused must arm the paused-continuation watchdog"
+        );
 
-        // Backdate continuation-paused and pending steer file past 15 s unclaimed-steer timeout.
+        // Backdate continuation-paused and steer_rejected_while_paused_at past 15 s.
         let backdate = |path: &std::path::Path, seconds_ago: u64| {
             let status = Command::new("python3")
                 .arg("-c")
@@ -3921,34 +3936,26 @@ for line in sys.stdin:
             assert!(status.success());
         };
         backdate(&hook_root.join("continuation-paused"), 20);
-        for entry in fs::read_dir(hook_root.join("pending")).expect("read pending dir") {
-            let path = entry.expect("entry").path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                backdate(&path, 20);
-            }
-        }
+        binding.state.steer_rejected_while_paused_at =
+            Some(Instant::now() - Duration::from_secs(20));
 
         let settled =
             drain_antigravity_events(&run, &mut binding.state, None).expect("drain paused steer");
         assert!(
             settled.prompt_completed,
-            "paused continuation with unclaimed urgent steer must settle definitively"
+            "paused continuation with waiting urgent steer must settle definitively"
         );
+        let failure_msg = settled
+            .terminal_failure
+            .as_deref()
+            .expect("stalled continuation must report terminal failure");
         assert!(
-            settled.terminal_failure.is_some(),
-            "stalled continuation must report terminal failure"
+            failure_msg.contains("steering message"),
+            "failure diagnostic must mention the waiting steering message: {failure_msg}"
         );
         assert!(
             settled.turn_outcome.is_some(),
             "stalled continuation must carry definitive TurnOutcome"
-        );
-        assert!(
-            settled
-                .notices
-                .iter()
-                .any(|notice| notice.contains("steering message")),
-            "unclaimed steer must be reported rather than silently discarded: {:?}",
-            settled.notices
         );
         assert_eq!(
             settled
