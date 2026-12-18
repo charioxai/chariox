@@ -2909,3 +2909,299 @@ async fn folder_syncs_watch_is_accepted_and_pushes_snapshot_on_change() {
     drop(inbox2);
     drop(events2);
 }
+
+#[tokio::test]
+async fn watching_folder_syncs_never_self_notifies_kernel_resource_changes() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("folder_syncs", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let (_rev, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"]["syncs"], json!([]));
+    assert!(
+        !changes.has_changed().unwrap(),
+        "watching folder_syncs must never self-notify kernel_resource_changes"
+    );
+
+    drop(inbox);
+    drop(events);
+    kernel
+        .router
+        .runtime_state()
+        .shutdown_cleanup()
+        .await
+        .unwrap();
+}
+
+fn command_type_for_request(request: &LocalDaemonRequest) -> String {
+    KernelCommand::from_local_request_with_caller(
+        "feed-contract-audit",
+        KernelCommandSource::LocalCli,
+        owner(),
+        None,
+        None,
+        request,
+    )
+    .command_type
+}
+
+fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequest> {
+    // Exhaustive match (no wildcard) so every new FeedResource variant must be
+    // covered by the self-notification contract test.
+    match resource {
+        FeedResource::VaultStatus => Some(LocalDaemonRequest::GetCredentialVaultStatus(
+            GetCredentialVaultStatusRequest,
+        )),
+        FeedResource::VaultEntries => {
+            Some(LocalDaemonRequest::ListCredentials(ListCredentialsRequest))
+        }
+        FeedResource::ProviderAccounts | FeedResource::ProviderAccountCopies => {
+            Some(LocalDaemonRequest::ListProviderAccountProfiles(
+                ListProviderAccountProfilesRequest { provider: None },
+            ))
+        }
+        FeedResource::ArchivedRooms => Some(LocalDaemonRequest::ListArchivedSessions(
+            crate::local::ListArchivedSessionsRequest,
+        )),
+        FeedResource::AppInstallations { session_id } => Some(
+            LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
+                session_id: session_id.clone(),
+                after: None,
+                limit: Some(APP_INSTALLATION_PAGE),
+            }),
+        ),
+        FeedResource::OwnerView => Some(LocalDaemonRequest::OwnerView(
+            crate::local::OwnerViewRequest::Status {},
+        )),
+        FeedResource::PersonInbox => {
+            Some(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        }
+        FeedResource::PersonDoc => Some(LocalDaemonRequest::SyncPersonDoc(SyncPersonDocRequest {
+            after: u64::MAX,
+            entries: Vec::new(),
+        })),
+        FeedResource::MachineRoomResources { session_id } => Some(
+            LocalDaemonRequest::GetMachineRoomResources(GetMachineRoomResourcesRequest {
+                session_id: session_id.clone(),
+            }),
+        ),
+        FeedResource::Calls => Some(LocalDaemonRequest::Call(crate::local::CallRequest {
+            command: crate::local::CallCommand::Status,
+        })),
+        FeedResource::PaneFeed {
+            session_id,
+            agent_id,
+        } => Some(LocalDaemonRequest::GetPaneFeed(GetPaneFeedRequest {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+        })),
+        FeedResource::DeviceAreas => Some(LocalDaemonRequest::Device(DeviceRequest {
+            command: DeviceCommand::Areas,
+        })),
+        FeedResource::DeviceArea { area } => DeviceCommand::status_of(*area)
+            .map(|command| LocalDaemonRequest::Device(DeviceRequest { command })),
+        FeedResource::Messages => Some(LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::Status,
+        })),
+        FeedResource::FolderSyncs => Some(LocalDaemonRequest::ListFolderSyncs(
+            ListFolderSyncsRequest {},
+        )),
+    }
+}
+
+fn extract_local_request_metadata_pairs(source: &str) -> Vec<(String, String)> {
+    const PREFIX: &str = "LocalDaemonRequest::";
+    let mut pairs = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = source[cursor..].find(PREFIX) {
+        let start = cursor + rel + PREFIX.len();
+        let variant_end = source[start..]
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .map_or(source.len(), |offset| start + offset);
+        let variant = &source[start..variant_end];
+        let Some(arrow_rel) = source[variant_end..].find("=>") else {
+            break;
+        };
+        let arm_start = variant_end + arrow_rel + 2;
+        let arm_end = source[arm_start..]
+            .find(PREFIX)
+            .map_or(source.len(), |offset| arm_start + offset);
+        let arm = &source[arm_start..arm_end];
+        if !arm.contains("unreachable!") {
+            let trimmed = arm.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                if let Some(end) = rest.find('"') {
+                    pairs.push((variant.to_string(), rest[..end].to_string()));
+                }
+            } else {
+                let mut scan = arm;
+                while let Some(pos) = scan.find("LocalRequestMetadata::new(\"") {
+                    let after = &scan[pos + "LocalRequestMetadata::new(\"".len()..];
+                    if let Some(end) = after.find('"') {
+                        pairs.push((variant.to_string(), after[..end].to_string()));
+                        scan = &after[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        cursor = variant_end;
+    }
+    pairs
+}
+
+#[test]
+fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
+    // 1. Every FeedResource variant (and every DeviceArea) resolves to a read
+    // command with `may_change_resources == false`.
+    let mut resources = vec![
+        FeedResource::VaultStatus,
+        FeedResource::VaultEntries,
+        FeedResource::ProviderAccounts,
+        FeedResource::ProviderAccountCopies,
+        FeedResource::ArchivedRooms,
+        FeedResource::AppInstallations { session_id: None },
+        FeedResource::OwnerView,
+        FeedResource::PersonInbox,
+        FeedResource::PersonDoc,
+        FeedResource::MachineRoomResources {
+            session_id: "session-audit".into(),
+        },
+        FeedResource::Calls,
+        FeedResource::PaneFeed {
+            session_id: "session-audit".into(),
+            agent_id: "agent-audit".into(),
+        },
+        FeedResource::DeviceAreas,
+        FeedResource::Messages,
+        FeedResource::FolderSyncs,
+    ];
+    for area in DeviceArea::ALL {
+        resources.push(FeedResource::DeviceArea { area });
+    }
+    for resource in &resources {
+        if let Some(request) = feed_resource_read_request(resource) {
+            let command_type = command_type_for_request(&request);
+            assert!(
+                !may_change_resources(&command_type),
+                "FeedResource::{resource:?} dispatches `{command_type}`, which must not match may_change_resources()"
+            );
+        }
+    }
+
+    // 2. Folder-sync read vs mutating commands match the dot-separated contract.
+    for read_req in [
+        LocalDaemonRequest::ListFolderSyncs(ListFolderSyncsRequest {}),
+        LocalDaemonRequest::GetFolderSyncStatus(crate::local::GetFolderSyncStatusRequest {
+            sync_id: "sync-1".into(),
+        }),
+    ] {
+        let command_type = command_type_for_request(&read_req);
+        assert!(
+            !may_change_resources(&command_type),
+            "folder-sync read `{command_type}` must not match may_change_resources()"
+        );
+    }
+    for write_req in [
+        LocalDaemonRequest::CreateFolderSync(crate::local::CreateFolderSyncRequest {
+            name: None,
+            path: "/tmp/sync".into(),
+            machines: Vec::new(),
+            ignore_patterns: Vec::new(),
+        }),
+        LocalDaemonRequest::SetFolderSyncPaused(crate::local::SetFolderSyncPausedRequest {
+            sync_id: "sync-1".into(),
+            paused: true,
+        }),
+        LocalDaemonRequest::RemoveFolderSync(crate::local::RemoveFolderSyncRequest {
+            sync_id: "sync-1".into(),
+        }),
+    ] {
+        let command_type = command_type_for_request(&write_req);
+        assert!(
+            may_change_resources(&command_type),
+            "folder-sync mutation `{command_type}` must signal kernel_resource_changes"
+        );
+    }
+
+    // 3. Exhaustive audit of every LocalDaemonRequest mapping in local_request_metadata.rs:
+    // no read-verb variant and no read-suffixed command name may match may_change_resources().
+    const METADATA_SOURCE: &str = include_str!("../runtime/command/local_request_metadata.rs");
+    let pairs = extract_local_request_metadata_pairs(METADATA_SOURCE);
+    assert!(
+        pairs.len() >= 200,
+        "expected >=200 LocalDaemonRequest metadata mappings, found {}",
+        pairs.len()
+    );
+
+    const READ_VARIANT_PREFIXES: [&str; 15] = [
+        "Get", "List", "Read", "Query", "Search", "Inspect", "Peek", "Browse", "Preview", "Stat",
+        "Show", "Check", "Validate", "Observe", "Suggest",
+    ];
+    const READ_LIKE_SUFFIXES: [&str; 36] = [
+        ".list",
+        "_list",
+        ".get",
+        "_get",
+        ".status",
+        "_status",
+        ".read",
+        "_read",
+        ".query",
+        "_query",
+        ".check",
+        "_check",
+        ".probe",
+        "_probe",
+        ".inspect",
+        "_inspect",
+        ".peek",
+        "_peek",
+        ".overview",
+        "_overview",
+        ".preview",
+        "_preview",
+        ".browse",
+        "_browse",
+        ".search",
+        "_search",
+        ".stat",
+        "_stat",
+        ".show",
+        "_show",
+        ".audit",
+        "_audit",
+        ".trace",
+        "_trace",
+        ".copy_offers",
+        ".list_archived",
+    ];
+
+    for (variant, command_type) in &pairs {
+        if READ_VARIANT_PREFIXES
+            .iter()
+            .any(|prefix| variant.starts_with(prefix))
+        {
+            assert!(
+                !may_change_resources(command_type),
+                "read LocalDaemonRequest::{variant} maps to `{command_type}`, which triggers may_change_resources()"
+            );
+        }
+        if READ_LIKE_SUFFIXES
+            .iter()
+            .any(|suffix| command_type.ends_with(suffix))
+        {
+            assert!(
+                !may_change_resources(command_type),
+                "read-like command `{command_type}` (LocalDaemonRequest::{variant}) triggers may_change_resources()"
+            );
+        }
+    }
+}

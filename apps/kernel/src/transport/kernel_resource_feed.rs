@@ -68,7 +68,7 @@ const CHANGING_COMMANDS: [&str; 15] = [
     "project.archive",
     "project.restore",
     "project.delete",
-    "machine_file.folder_sync_",
+    "machine_file.folder_sync.",
 ];
 const READ_COMMAND_SUFFIXES: [&str; 7] = [
     ".list",
