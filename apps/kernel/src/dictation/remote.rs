@@ -1,9 +1,11 @@
 //! The kernel sends a bounded WAV upload to the selected speech service.
 //! Provider error bodies and transport errors are never returned: they can echo credentials.
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::languages::RecognitionLanguages;
 use super::{refuse, DaemonError};
 use crate::local::{DictationProvider, DICTATION_SAMPLE_RATE_HZ};
 
@@ -18,10 +20,13 @@ const REMOTE_CHUNK_MIN_FRAMES: usize = 10 * 50; // 10 s min before splitting on 
 const REMOTE_CHUNK_FALLBACK_START_FRAMES: usize = 15 * 50; // 15 s fallback search window for continuous speech
 const REMOTE_PAUSE_WINDOW_FRAMES: usize = 15; // 300 ms silence/pause valley window
 const REMOTE_PAUSE_RMS_RATIO: f64 = 0.25; // ~12 dB quieter than chunk speech RMS (works over room noise)
-const SILENCE_RMS_THRESHOLD: f64 = 0.00316; // -50.0 dBFS
-const SILENCE_PEAK_THRESHOLD: u16 = 160; // -46.2 dBFS
-const ACTIVE_RMS_THRESHOLD: f64 = 0.005; // -46.0 dBFS
-const ACTIVE_PEAK_THRESHOLD: u16 = 256; // -42.1 dBFS
+const REMOTE_SPEECH_MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms sustained active speech to reject clicks/room floor
+const ACTIVE_RMS_THRESHOLD: f64 = 0.0075; // -42.5 dBFS
+const ACTIVE_PEAK_THRESHOLD: u16 = 512; // -36.1 dBFS
+const REMOTE_AGC_MIN_RMS: f64 = 0.0075; // -42.5 dBFS AC RMS floor for AGC
+const REMOTE_AGC_TARGET_RMS: f64 = 0.125_893; // -18.0 dBFS target speech RMS
+const REMOTE_AGC_MAX_GAIN: f64 = 7.943_282; // +18.0 dB gain cap
+const REMOTE_AGC_PEAK_CEILING: f64 = 0.891_251; // -1.0 dBFS peak ceiling
 
 struct PoolState {
     agent: ureq::Agent,
@@ -221,7 +226,7 @@ impl SpeechServices {
         provider: DictationProvider,
         key: &str,
         pcm: &[u8],
-        language: Option<&str>,
+        languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
         let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
@@ -229,17 +234,25 @@ impl SpeechServices {
         };
         let chunks = split_remote_pcm_chunks(trimmed);
         if chunks.len() == 1 {
-            return self.transcribe_trimmed_with_timeout(provider, key, trimmed, language, None);
+            let text =
+                self.transcribe_trimmed_with_timeout(provider, key, trimmed, languages, None)?;
+            return Ok(filter_unexpected_script(&text, languages));
         }
         let mut parts = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             let Some(trimmed_chunk) = trim_remote_pcm(chunk) else {
                 continue;
             };
-            let part =
-                self.transcribe_trimmed_with_timeout(provider, key, trimmed_chunk, language, None)?;
-            if !part.is_empty() {
-                parts.push(part);
+            let part = self.transcribe_trimmed_with_timeout(
+                provider,
+                key,
+                trimmed_chunk,
+                languages,
+                None,
+            )?;
+            let filtered = filter_unexpected_script(&part, languages);
+            if !filtered.is_empty() {
+                parts.push(filtered);
             }
         }
         Ok(parts.join(" "))
@@ -252,19 +265,20 @@ impl SpeechServices {
         provider: DictationProvider,
         key: &str,
         pcm: &[u8],
-        language: Option<&str>,
+        languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
         let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
             return Ok(String::new());
         };
-        self.transcribe_trimmed_with_timeout(
+        let text = self.transcribe_trimmed_with_timeout(
             provider,
             key,
             trimmed,
-            language,
+            languages,
             Some(REMOTE_PARTIAL_TIMEOUT),
-        )
+        )?;
+        Ok(filter_unexpected_script(&text, languages))
     }
 
     fn transcribe_trimmed_with_timeout(
@@ -272,7 +286,7 @@ impl SpeechServices {
         provider: DictationProvider,
         key: &str,
         trimmed: &[u8],
-        language: Option<&str>,
+        languages: &RecognitionLanguages,
         timeout: Option<Duration>,
     ) -> Result<String, DaemonError> {
         let (url, model_field, model) = match provider {
@@ -280,10 +294,11 @@ impl SpeechServices {
             DictationProvider::Elevenlabs => (&self.elevenlabs, "model_id", "scribe_v2"),
             DictationProvider::Local => unreachable!("local speech uses whisper.cpp"),
         };
+        let normalized = normalize_remote_pcm(trimmed);
         let boundary = format!("chariox-{:032x}", rand::random::<u128>());
-        let mut body = Vec::with_capacity(trimmed.len() + 1024);
+        let mut body = Vec::with_capacity(normalized.len() + 1024);
         field(&mut body, &boundary, model_field, model);
-        if let Some(language) = language {
+        if let Some(language) = languages.forced() {
             field(
                 &mut body,
                 &boundary,
@@ -294,13 +309,24 @@ impl SpeechServices {
                 },
                 language,
             );
+        } else if provider == DictationProvider::Openai {
+            if let RecognitionLanguages::Only(candidates) = languages {
+                if candidates.len() >= 2 {
+                    field(
+                        &mut body,
+                        &boundary,
+                        "prompt",
+                        &language_constraint_prompt(candidates),
+                    );
+                }
+            }
         }
         if provider == DictationProvider::Elevenlabs {
             field(&mut body, &boundary, "tag_audio_events", "false");
             field(&mut body, &boundary, "timestamps_granularity", "none");
         }
         body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
-        write_wav_into(&mut body, trimmed);
+        write_wav_into(&mut body, &normalized);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let (agent, reused) = self.checkout_agent(provider);
         let attempt =
@@ -495,16 +521,173 @@ pub(super) fn split_remote_pcm_chunks(pcm: &[u8]) -> Vec<&[u8]> {
     chunks
 }
 
+/// Formats a concise language-constraint prompt for OpenAI when the person configured 2+
+/// specific languages (so OpenAI does not drift into unrelated languages on quiet speech).
+pub(super) fn language_constraint_prompt(candidates: &[String]) -> String {
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|code| match code.as_str() {
+            "en" => "English".to_string(),
+            "es" => "Spanish".to_string(),
+            "fr" => "French".to_string(),
+            "de" => "German".to_string(),
+            "pt" => "Portuguese".to_string(),
+            "it" => "Italian".to_string(),
+            "nl" => "Dutch".to_string(),
+            "sv" => "Swedish".to_string(),
+            "da" => "Danish".to_string(),
+            "no" => "Norwegian".to_string(),
+            "fi" => "Finnish".to_string(),
+            "pl" => "Polish".to_string(),
+            "cs" => "Czech".to_string(),
+            "ro" => "Romanian".to_string(),
+            "hu" => "Hungarian".to_string(),
+            "tr" => "Turkish".to_string(),
+            "ja" => "Japanese".to_string(),
+            "zh" => "Chinese".to_string(),
+            "ko" => "Korean".to_string(),
+            "ru" => "Russian".to_string(),
+            "ar" => "Arabic".to_string(),
+            other => other.to_ascii_uppercase(),
+        })
+        .collect();
+    let list = match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} or {b}"),
+        many => format!(
+            "{}, or {}",
+            many[..many.len() - 1].join(", "),
+            many[many.len() - 1]
+        ),
+    };
+    format!("Transcribe only in {list}.")
+}
+
+fn is_latin_only_language(code: &str) -> bool {
+    matches!(
+        code,
+        "en" | "es"
+            | "fr"
+            | "de"
+            | "pt"
+            | "it"
+            | "nl"
+            | "sv"
+            | "da"
+            | "no"
+            | "fi"
+            | "pl"
+            | "cs"
+            | "sk"
+            | "ro"
+            | "hu"
+            | "hr"
+            | "sl"
+            | "et"
+            | "lt"
+            | "lv"
+            | "mt"
+            | "tr"
+            | "id"
+            | "ms"
+            | "vi"
+            | "ca"
+            | "eu"
+            | "gl"
+    )
+}
+
+fn is_latin_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || matches!(
+            ch as u32,
+            0x00C0..=0x024F | 0x1E00..=0x1EFF
+        )
+}
+
+/// Drops phantom non-Latin hallucinations (e.g. CJK/Cyrillic/Arabic noise bursts) when every
+/// configured dictation language uses Latin script.
+pub(super) fn filter_unexpected_script(text: &str, languages: &RecognitionLanguages) -> String {
+    let RecognitionLanguages::Only(candidates) = languages else {
+        return text.to_string();
+    };
+    if candidates.is_empty() || !candidates.iter().all(|c| is_latin_only_language(c)) {
+        return text.to_string();
+    }
+    let mut alpha_total = 0usize;
+    let mut non_latin = 0usize;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            alpha_total += 1;
+            if !is_latin_letter(ch) {
+                non_latin += 1;
+            }
+        }
+    }
+    if alpha_total > 0 && non_latin * 2 > alpha_total {
+        String::new()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Applies peak-safe utterance-level AGC toward `-18 dBFS` (capped at `+18 dB` / `-1 dBFS` peak)
+/// on real AC speech so quiet microphone captures (e.g. `-28.7 dBFS`) reach remote models clearly
+/// without distorting constant-DC test fixtures or clipping loud speech.
+pub(super) fn normalize_remote_pcm(pcm: &[u8]) -> Cow<'_, [u8]> {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return Cow::Borrowed(pcm);
+    }
+    let count = samples.len() as f64;
+    let mut sum = 0.0_f64;
+    let mut peak = 0_u16;
+    for pair in samples {
+        let s = i16::from_le_bytes(*pair);
+        let abs = s.unsigned_abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum += f64::from(s);
+    }
+    let mean = sum / count;
+    let mut ac_sum_sq = 0.0_f64;
+    for pair in samples {
+        let diff = f64::from(i16::from_le_bytes(*pair)) - mean;
+        ac_sum_sq += diff * diff;
+    }
+    let ac_rms = (ac_sum_sq / count).sqrt() / 32768.0;
+    let peak_norm = f64::from(peak) / 32768.0;
+    if ac_rms < REMOTE_AGC_MIN_RMS || ac_rms >= REMOTE_AGC_TARGET_RMS || peak_norm <= 0.0 {
+        return Cow::Borrowed(pcm);
+    }
+    let desired = (REMOTE_AGC_TARGET_RMS / ac_rms).min(REMOTE_AGC_MAX_GAIN);
+    let safe_peak_gain = REMOTE_AGC_PEAK_CEILING / peak_norm;
+    let gain = desired.min(safe_peak_gain).max(1.0);
+    if gain <= 1.01 {
+        return Cow::Borrowed(pcm);
+    }
+    let mut out = Vec::with_capacity(pcm.len());
+    for pair in samples {
+        let scaled = (f64::from(i16::from_le_bytes(*pair)) * gain)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.extend_from_slice(&scaled.to_le_bytes());
+    }
+    Cow::Owned(out)
+}
+
 /// Trims dead leading/trailing silence while keeping generous safety padding around speech.
-/// Returns `None` only for pure silence / quiet room floor so remote upload can short-circuit.
+/// Returns `None` when fewer than [`REMOTE_SPEECH_MIN_ACTIVE_FRAMES`] (60 ms) exceed the active
+/// speech threshold so ambient room noise and clicks never trigger remote hallucinations.
 pub(super) fn trim_remote_pcm(pcm: &[u8]) -> Option<&[u8]> {
     let aligned_len = pcm.len() & !1;
     let pcm = &pcm[..aligned_len];
     if pcm.is_empty() {
         return None;
     }
-    let mut max_rms = 0.0_f64;
-    let mut max_peak = 0_u16;
+    let mut active_frames = 0usize;
     let mut first_active: Option<usize> = None;
     let mut last_active: Option<usize> = None;
 
@@ -513,13 +696,8 @@ pub(super) fn trim_remote_pcm(pcm: &[u8]) -> Option<&[u8]> {
             continue;
         }
         let (frame_rms, frame_peak) = frame_energy(frame);
-        if frame_rms > max_rms {
-            max_rms = frame_rms;
-        }
-        if frame_peak > max_peak {
-            max_peak = frame_peak;
-        }
         if frame_rms >= ACTIVE_RMS_THRESHOLD || frame_peak >= ACTIVE_PEAK_THRESHOLD {
+            active_frames += 1;
             if first_active.is_none() {
                 first_active = Some(frame_idx);
             }
@@ -527,12 +705,11 @@ pub(super) fn trim_remote_pcm(pcm: &[u8]) -> Option<&[u8]> {
         }
     }
 
-    if max_rms < SILENCE_RMS_THRESHOLD && max_peak < SILENCE_PEAK_THRESHOLD {
+    if active_frames < REMOTE_SPEECH_MIN_ACTIVE_FRAMES {
         return None;
     }
     let (Some(first), Some(last)) = (first_active, last_active) else {
-        // Ultra-quiet speech between -50 dBFS and -46 dBFS: keep intact so soft speech is never lost.
-        return Some(pcm);
+        return None;
     };
     let start = first.saturating_sub(TRIM_PAD_FRAMES) * TRIM_FRAME_BYTES;
     let end = ((last + 1 + TRIM_PAD_FRAMES) * TRIM_FRAME_BYTES).min(pcm.len());

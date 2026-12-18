@@ -8,6 +8,73 @@ use whisper_rs::{
 
 use super::languages::RecognitionLanguages;
 
+/// Whisper segments at or above this no-speech probability are dropped as silence hallucinations.
+const WHISPER_NO_SPEECH_PROB_THRESHOLD: f32 = 0.6;
+/// Local Whisper silence gate (-46 dBFS RMS / -40 dBFS peak) so quiet room noise is not decoded
+/// into phantom words.
+const WHISPER_SILENCE_RMS_THRESHOLD: f32 = 0.005_012; // -46.0 dBFS
+const WHISPER_SILENCE_PEAK_THRESHOLD: f32 = 0.01; // -40.0 dBFS
+/// Pre-AGC silence floor (-50 dBFS RMS / -46 dBFS peak) so -55 dBFS room hiss is short-circuited
+/// before +18 dB AGC while quiet -48 dBFS phone mic speech (peak >= -46 dBFS) still gets lifted.
+const PRE_AGC_SILENCE_RMS_THRESHOLD: f32 = 0.003_162; // -50.0 dBFS
+const PRE_AGC_SILENCE_PEAK_THRESHOLD: f32 = 0.005_012; // -46.0 dBFS
+const WHISPER_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 50; // 20 ms
+
+/// Returns true when at least one 20 ms frame exceeds the local silence floor.
+pub(super) fn has_whisper_speech(samples: &[f32]) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
+    for frame in samples.chunks(WHISPER_FRAME_SAMPLES) {
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f32;
+        for &sample in frame {
+            let abs = sample.abs();
+            if abs > peak {
+                peak = abs;
+            }
+            sum_sq += f64::from(sample) * f64::from(sample);
+        }
+        let rms = (sum_sq / frame.len() as f64).sqrt() as f32;
+        if rms >= WHISPER_SILENCE_RMS_THRESHOLD || peak >= WHISPER_SILENCE_PEAK_THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks raw 16 kHz mono s16le PCM against the local silence floor before AGC amplification.
+pub(super) fn has_local_speech_pcm(pcm: &[u8]) -> bool {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return false;
+    }
+    for frame in samples.chunks(WHISPER_FRAME_SAMPLES) {
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0_u16;
+        for pair in frame {
+            let sample = i16::from_le_bytes(*pair);
+            let abs = sample.unsigned_abs();
+            if abs > peak {
+                peak = abs;
+            }
+            let s = f64::from(sample);
+            sum_sq += s * s;
+        }
+        let rms = ((sum_sq / frame.len() as f64).sqrt() / 32768.0) as f32;
+        let peak_f = f32::from(peak) / 32768.0;
+        if rms >= PRE_AGC_SILENCE_RMS_THRESHOLD || peak_f >= PRE_AGC_SILENCE_PEAK_THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when a Whisper segment's no-speech probability is below the hallucination cutoff.
+pub(super) fn should_keep_whisper_segment(no_speech_prob: f32) -> bool {
+    no_speech_prob < WHISPER_NO_SPEECH_PROB_THRESHOLD
+}
+
 pub(crate) struct Transcription {
     pub text: String,
     pub language: String,
@@ -29,6 +96,18 @@ pub(crate) trait SpeechEngine: Send + Sync {
     fn is_loaded(&self) -> bool {
         true
     }
+
+    /// Picks the most likely language among `candidates` when this engine supports fast local
+    /// language identification; returns `None` when unsupported (e.g. Parakeet).
+    fn detect_language(
+        &self,
+        _model: &Path,
+        _samples: &[f32],
+        _candidates: &[String],
+    ) -> Option<String> {
+        None
+    }
+
     fn transcribe(
         &self,
         model: &Path,
@@ -89,12 +168,33 @@ impl SpeechEngine for WhisperEngine {
             .is_some()
     }
 
+    fn detect_language(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        candidates: &[String],
+    ) -> Option<String> {
+        if candidates.is_empty() || !has_whisper_speech(samples) {
+            return None;
+        }
+        let context = self.context(model).ok()?;
+        let mut state = context.create_state().ok()?;
+        let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
+        most_likely(&mut state, samples, candidates, threads).ok()
+    }
+
     fn transcribe(
         &self,
         model: &Path,
         samples: &[f32],
         languages: &RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        if !has_whisper_speech(samples) {
+            return Ok(Transcription {
+                text: String::new(),
+                language: languages.label(),
+            });
+        }
         let context = self.context(model)?;
         let mut state = context
             .create_state()
@@ -126,6 +226,9 @@ impl SpeechEngine for WhisperEngine {
         let mut text = String::new();
         for index in 0..state.full_n_segments() {
             if let Some(segment) = state.get_segment(index) {
+                if !should_keep_whisper_segment(segment.no_speech_probability()) {
+                    continue;
+                }
                 text.push_str(
                     &segment
                         .to_str_lossy()
