@@ -996,6 +996,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::ProcessStarted { .. }
         | Operation::ProcessMatched { .. }
         | Operation::ProcessExited { .. }
+        | Operation::ProcessTimedOut { .. }
         | Operation::CancelWake { .. }
         | Operation::SettleSupersededWake { .. }
         | Operation::CancelOwnerWake { .. }

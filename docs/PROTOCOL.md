@@ -1631,7 +1631,19 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
 
 1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
-   from the containment layer; macOS cannot reach a member that left the group).
+   from the containment layer; macOS cannot reach a member that left the group). By default
+   `events.process` launches `argv` confined inside Bubblewrap/Seatbelt (`confinement: "confined"`).
+   An owner-acting Chariox Full-access unrestricted build run on a local host kernel (not a leased
+   worker, guest, non-owner, or managed-isolation kernel) may pass `confinement: "unconfined"` for
+   namespace-using commands, disposable test kernels, and browser drills; there is no silent
+   fallback, and the tool response, `process_output_matched`, and `process_exited` events report
+   the `confinement` mode that ran. Unconfined runs are always time-bounded (`timeout_ms`, default
+   15 minutes, max 30 minutes; local host only, refused on leased workers; preserved across
+   hot-reload handover; exceeding `deadline_ms` terminates the process session and reports
+   `timed_out: true`). Passing `disposable_home: true`
+   with `confinement: "unconfined"` provisions a private `0700` `CHARIOX_HOME`/`TMPDIR`/`XDG_*`
+   tree (and forwards `DISPLAY`/`WAYLAND_DISPLAY`/`XAUTHORITY` on Linux) and removes it once the
+   process session physically settles on exit, timeout, cancel, or shutdown.
 2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
    be a running process of the agent's own run: on Linux it carries the run's
    `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it

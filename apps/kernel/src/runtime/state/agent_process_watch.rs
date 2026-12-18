@@ -12,8 +12,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 
+mod disposable;
 mod handover;
 mod run;
+pub(in crate::runtime::state) use disposable::{parse_disposable_home, resolve_timeout_ms};
 use handover::Origin;
 pub(crate) use handover::{WatchedHandover, WatchedProcessTransfer};
 #[cfg(all(test, target_os = "linux"))]
@@ -38,6 +40,50 @@ const ENV_ALLOW: &[&str] = &[
     "SSH_AUTH_SOCK",
     "GH_CONFIG_DIR",
 ];
+
+/// Whether a kernel-owned watched process runs inside the default kernel-state
+/// confinement sandbox or explicitly unconfined with owner authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::runtime::state) enum ProcessConfinement {
+    #[default]
+    Confined,
+    Unconfined,
+}
+
+impl ProcessConfinement {
+    pub(in crate::runtime::state) fn as_str(self) -> &'static str {
+        match self {
+            Self::Confined => "confined",
+            Self::Unconfined => "unconfined",
+        }
+    }
+
+    pub(in crate::runtime::state) fn parse(
+        value: Option<&serde_json::Value>,
+    ) -> Result<Self, DaemonError> {
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(Self::Confined),
+            Some(serde_json::Value::String(text)) => match text.as_str() {
+                "confined" => Ok(Self::Confined),
+                "unconfined" => Ok(Self::Unconfined),
+                _ => Err(crate::durable_state::agent_lifecycle::error(
+                    "confinement must be \"confined\" or \"unconfined\"",
+                )),
+            },
+            Some(_) => Err(crate::durable_state::agent_lifecycle::error(
+                "confinement must be \"confined\" or \"unconfined\"",
+            )),
+        }
+    }
+
+    pub(in crate::runtime::state) fn from_wake_detail(detail: &serde_json::Value) -> Self {
+        match detail["confinement"].as_str() {
+            Some("unconfined") => Self::Unconfined,
+            _ => Self::Confined,
+        }
+    }
+}
 
 struct OwnedChild {
     child: Leader,
@@ -225,6 +271,17 @@ impl WatchedProcesses {
         {
             std::thread::sleep(Duration::from_millis(100));
         }
+        if let Ok(live) = self.live.lock() {
+            for child in live.values() {
+                if let Ok(mut child) = child.lock() {
+                    if child.status.is_some() || child.lost {
+                        if let Some(root) = child.origin.disposable_home_root.take() {
+                            disposable::cleanup_dir(&root);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -253,15 +310,11 @@ fn signal_owned_session(child: &Owned, signal: libc::c_int) -> bool {
     signalled
 }
 
-/// Builds the managed isolated utility launch before creating a per-command
-/// cgroup directory, so isolation setup never widens the empty-cgroup window.
-fn isolated_launch(
+fn allowed_process_env(
     wake: &str,
-    argv: &[String],
-    cwd: &Path,
     env: &BTreeMap<String, String>,
     removed: &[String],
-) -> std::io::Result<crate::provider::ProviderLaunchResult> {
+) -> BTreeMap<String, String> {
     let mut environment = BTreeMap::new();
     for key in ENV_ALLOW {
         if removed.iter().any(|r| r == key) {
@@ -275,6 +328,19 @@ fn isolated_launch(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
         wake.into(),
     );
+    environment
+}
+
+/// Builds the managed isolated utility launch before creating a per-command
+/// cgroup directory, so isolation setup never widens the empty-cgroup window.
+fn isolated_launch(
+    wake: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    removed: &[String],
+) -> std::io::Result<crate::provider::ProviderLaunchResult> {
+    let environment = allowed_process_env(wake, env, removed);
     crate::provider::managed_isolated_utility_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
@@ -322,6 +388,57 @@ fn command(
     resources: &crate::runtime::process_resources::PreparedDomain,
 ) -> std::io::Result<Command> {
     wrap_isolated_launch(isolated_launch(wake, argv, cwd, env, removed)?, resources)
+}
+
+/// Builds an explicitly owner-authorized unconfined launch outside the
+/// Bubblewrap/Seatbelt sandbox so namespace-using programs (such as confined
+/// provider tests or drill kernels) can create their own namespaces, while
+/// still keeping scrubbed environment variables, kernel session ownership,
+/// wake-marker orphan reaping, output redaction, and the agent's resource
+/// domain.
+fn unconfined_command(
+    wake: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    removed: &[String],
+    resources: &crate::runtime::process_resources::PreparedDomain,
+    disposable_home: Option<&disposable::DisposableHome>,
+) -> std::io::Result<Command> {
+    let mut environment = allowed_process_env(wake, env, removed);
+    for key in disposable::UNCONFINED_DISPLAY_ENV {
+        if removed.iter().any(|r| r == key) {
+            continue;
+        }
+        if let Some(value) = env.get(*key).cloned().or_else(|| std::env::var(key).ok()) {
+            environment.insert((*key).to_string(), value);
+        }
+    }
+    for name in crate::provider::managed_provider_control_env_remove() {
+        environment.remove(&name);
+    }
+    for name in crate::room_terminal::KERNEL_SECRET_ENVIRONMENT {
+        environment.remove(*name);
+    }
+    environment.retain(|name, _| !crate::secret::secret_like_env_name(name));
+    if let Some(home) = disposable_home {
+        home.apply_env(&mut environment);
+    }
+    environment.insert(
+        super::agent_process_group::WAKE_MARKER_ENV.into(),
+        wake.into(),
+    );
+    let (program, args) = resources.command(argv[0].clone(), argv[1..].to_vec());
+    let mut command = crate::process_spawn::command(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(environment)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
 }
 
 /// The launch of a privileged run: `sudo` as the kernel's own user, outside the
@@ -445,6 +562,9 @@ fn supervise(
     std::thread::spawn(move || {
         let mut alerted = false;
         let mut signalled = None;
+        let mut timeout = disposable::TimeoutSupervision::new(
+            owned.lock().ok().and_then(|c| c.origin.deadline_ms),
+        );
         let code = loop {
             if owned.lock().is_ok_and(|c| c.handing_over) {
                 // The pipes stay open in the copies the next program reads.
@@ -457,12 +577,21 @@ fn supervise(
                 }
                 return;
             }
-            match owned.lock().map(|mut c| c.poll()) {
-                Ok(Ok(Some(status))) => {
-                    // Every watched process is launched through `command`, so
-                    // its leader is the sandbox that confines it.
-                    signalled =
-                        crate::provider::state_confinement::confined_program_signal(&status);
+            // Poll before checking the deadline so a process that already exited
+            // cleanly before timeout enforcement is never misreported as timed out.
+            match owned.lock().map(|mut c| {
+                let confined = c.origin.confinement == ProcessConfinement::Confined;
+                (c.poll(), confined)
+            }) {
+                Ok((Ok(Some(status)), confined)) => {
+                    // Confined watched processes run under Bubblewrap, which
+                    // turns a child signal into exit 128 + sig. Unconfined
+                    // processes report their signal directly on `status`.
+                    signalled = if confined {
+                        crate::provider::state_confinement::confined_program_signal(&status)
+                    } else {
+                        status.signal()
+                    };
                     break Some(
                         status
                             .code()
@@ -470,7 +599,12 @@ fn supervise(
                             .unwrap_or(-1),
                     );
                 }
-                Ok(Ok(None)) => std::thread::sleep(Duration::from_millis(200)),
+                Ok((Ok(None), _)) => {
+                    timeout.step(crate::session::unix_epoch_ms(), Instant::now(), |sig| {
+                        signal_owned_session(&owned, sig)
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                }
                 // A failed ownership check cannot establish physical
                 // settlement. Keep supervision and the obligation live.
                 _ => {
@@ -483,6 +617,11 @@ fn supervise(
                         }
                     }) {
                         break None;
+                    }
+                    if timeout.triggered() {
+                        timeout.step(crate::session::unix_epoch_ms(), Instant::now(), |sig| {
+                            signal_owned_session(&owned, sig)
+                        });
                     }
                     if !alerted {
                         let _ = sender.send(Signal::SupervisionFailed);
@@ -505,11 +644,17 @@ fn supervise(
         }
         // The stopped command may have been the root itself, which the
         // controller cannot tell through its own stream.
-        let resources = owned.lock().ok();
+        let mut disposable_root = None;
+        let mut resources = owned.lock().ok();
+        if let Some(child) = resources.as_mut() {
+            disposable_root = child.origin.disposable_home_root.take();
+        }
         let domain = resources
             .as_ref()
             .and_then(|child| child.resources.as_ref());
-        if let Some(notice) = domain.and_then(|domain| domain.memory_stop_notice()) {
+        if timeout.triggered() {
+            output.push("watched process timed out and was terminated".to_owned());
+        } else if let Some(notice) = domain.and_then(|domain| domain.memory_stop_notice()) {
             output.push(notice.trim_end().to_owned());
         } else if let Some(kill) = domain.and_then(|domain| domain.oom_kill()) {
             output.push(kill.notice());
@@ -517,7 +662,11 @@ fn supervise(
             output.push(crate::runtime::process_resources::signal_notice(signal));
         }
         drop(resources);
+        if let Some(root) = disposable_root {
+            disposable::cleanup_dir(&root);
+        }
         let _ = sender.send(match code {
+                Some(code) if timeout.triggered() => Signal::TimedOut(code, output.text()),
                 Some(code) => Signal::Exited(code, output.text()),
                 None => Signal::Lost("process_lost: physical settlement could not be confirmed after bounded retries; survivors may still be running and require operator cleanup".into()),
             });
@@ -766,11 +915,57 @@ impl KernelRuntimeState {
         Err(crate::durable_state::agent_lifecycle::error(reason))
     }
 
+    /// Explicit unconfined mode runs outside Bubblewrap/Seatbelt so namespace-
+    /// using tests and tools work, so it is strictly gated to kernel-owner
+    /// agents running with Chariox Full-access unrestricted build authority on
+    /// a non-managed local host kernel.
+    pub(in crate::runtime::state) fn authorize_unconfined_watched_process(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        task_owner_user_id: &str,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<(), DaemonError> {
+        let err = crate::durable_state::agent_lifecycle::error;
+        if crate::provider::managed_provider_isolation_required() {
+            return Err(err(
+                "unconfined watched processes are disabled when managed provider isolation is enforced on this kernel",
+            ));
+        }
+        let session = self.owned.session_store.get_session(room_id)?;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if agent.remote_execution().is_some() {
+            return Err(err(
+                "unconfined watched processes are not supported on leased workers; run on the owner's local host kernel or use default confined mode",
+            ));
+        }
+        if self.drives_as_room_guest(&session, &agent)
+            || !self.acts_for_kernel_owner(agent.owner_user_id())
+            || !self.acts_for_kernel_owner(session.owner_user_id())
+            || !self.acts_for_kernel_owner(task_owner_user_id)
+        {
+            return Err(err(
+                "unconfined watched processes require kernel-owner authority; guest and non-owner agents must run confined",
+            ));
+        }
+        if run.state() != crate::provider::ProviderRunState::Running
+            || run.execution_mode() != crate::provider::AgentExecutionMode::Build
+            || run.write_access_mode() != crate::provider::ProviderWriteAccessMode::Unrestricted
+            || run.permission_level() != crate::provider::AgentPermissionLevel::Yolo
+            || !run.client_interface().is_chariox()
+        {
+            return Err(err(
+                "unconfined watched processes require an active Chariox Full-access unrestricted build run with owner authority",
+            ));
+        }
+        Ok(())
+    }
+
     /// Launch intent is durable before the process starts; a failed or
     /// uncertain launch is reported, never retried automatically.
     pub(super) async fn start_agent_process(
         &self,
-        wake: AgentWake,
+        mut wake: AgentWake,
         argv: Vec<String>,
         cwd: PathBuf,
         task: &str,
@@ -784,48 +979,122 @@ impl KernelRuntimeState {
                 "watched process argv differs from its approved command",
             ));
         }
-        let _admission = self.owned.begin_managed_activity_admission()?;
+        let confinement = ProcessConfinement::from_wake_detail(&wake.detail);
+        let deadline_ms = wake.detail["deadline_ms"].as_u64();
+        let wants_disposable = wake.detail["disposable_home"].as_bool().unwrap_or(false);
         let store = &self.owned.durable_state_store;
+        if confinement == ProcessConfinement::Unconfined {
+            if store.leased_process_receipt(&wake.id)?.is_some() {
+                return Err(crate::durable_state::agent_lifecycle::error(
+                    "unconfined watched processes are not supported on leased workers",
+                ));
+            }
+            let task_owner = store
+                .agent_task(task)?
+                .map(|entry| entry.owner_user_id)
+                .ok_or_else(|| {
+                    crate::durable_state::agent_lifecycle::error(
+                        "unconfined watched process task unavailable",
+                    )
+                })?;
+            self.authorize_unconfined_watched_process(
+                &wake.room_id,
+                &wake.agent_id,
+                &task_owner,
+                run,
+            )?;
+        } else if wants_disposable {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "disposable_home requires confinement=\"unconfined\"",
+            ));
+        }
+        let disposable_home = if wants_disposable {
+            let home = disposable::DisposableHome::prepare(&wake.id).map_err(|error| {
+                crate::durable_state::agent_lifecycle::error(format!(
+                    "disposable home setup failed: {error}"
+                ))
+            })?;
+            wake.detail["disposable_home_path"] =
+                serde_json::Value::String(home.chariox_home.to_string_lossy().into_owned());
+            wake.detail["tmp_dir"] =
+                serde_json::Value::String(home.tmp_dir.to_string_lossy().into_owned());
+            Some(home)
+        } else {
+            None
+        };
+        let cleanup_disposable = |home: &Option<disposable::DisposableHome>| {
+            if let Some(home) = home {
+                disposable::cleanup_dir(&home.root);
+            }
+        };
+        let _admission = match self.owned.begin_managed_activity_admission() {
+            Ok(admission) => admission,
+            Err(error) => {
+                cleanup_disposable(&disposable_home);
+                return Err(error);
+            }
+        };
         if store.leased_process_receipt(&wake.id)?.is_none() {
-            store.agent_lifecycle(Operation::CreateWake {
+            if let Err(error) = store.agent_lifecycle(Operation::CreateWake {
                 task: task.into(),
                 prompt: prompt.into(),
                 wake: wake.clone(),
-            })?;
+            }) {
+                cleanup_disposable(&disposable_home);
+                return Err(error);
+            }
         }
         if let Err(error) = self.authorize_current_external_command() {
+            cleanup_disposable(&disposable_home);
             self.settle_failed_process_launch(
                 &wake,
                 "process launch authority ended before execution".into(),
             );
             return Err(error);
         }
-        let launch =
+        let prepared_isolated = if confinement == ProcessConfinement::Confined {
             match isolated_launch(&wake.id, &argv, &cwd, run.pty_env(), run.pty_env_remove()) {
-                Ok(launch) => launch,
+                Ok(launch) => Some(launch),
                 Err(e) => {
+                    cleanup_disposable(&disposable_home);
                     self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                     return Err(crate::durable_state::agent_lifecycle::error(format!(
                         "process launch failed: {e}"
                     )));
                 }
-            };
+            }
+        } else {
+            None
+        };
         let resources = match crate::runtime::process_resources::PreparedDomain::new(
             run.agent_instance_id().unwrap_or(run.id()),
         ) {
             Ok(resources) => resources,
             Err(e) => {
+                cleanup_disposable(&disposable_home);
                 self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                 return Err(crate::durable_state::agent_lifecycle::error(format!(
                     "process launch failed: {e}"
                 )));
             }
         };
-        let spawned = wrap_isolated_launch(launch, &resources)
-            .and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
+        let command = match prepared_isolated {
+            Some(launch) => wrap_isolated_launch(launch, &resources),
+            None => unconfined_command(
+                &wake.id,
+                &argv,
+                &cwd,
+                run.pty_env(),
+                run.pty_env_remove(),
+                &resources,
+                disposable_home.as_ref(),
+            ),
+        };
+        let spawned = command.and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
+                cleanup_disposable(&disposable_home);
                 self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                 return Err(crate::durable_state::agent_lifecycle::error(format!(
                     "process launch failed: {e}"
@@ -849,6 +1118,7 @@ impl KernelRuntimeState {
                     let _ = child.kill();
                     let _ = child.bounded_wait();
                 }
+                cleanup_disposable(&disposable_home);
                 self.settle_failed_process_launch(
                     &wake,
                     "nonblocking output setup failed; launch stopped".into(),
@@ -869,6 +1139,9 @@ impl KernelRuntimeState {
             } else {
                 wake.room_id.clone()
             },
+            confinement,
+            deadline_ms,
+            disposable_home_root: disposable_home.as_ref().map(|home| home.root.clone()),
         };
         let streams: Vec<OwnedFd> = [
             child.stdout.take().map(OwnedFd::from),
@@ -888,6 +1161,7 @@ impl KernelRuntimeState {
                 let _ = child.kill();
                 let _ = child.bounded_wait();
             }
+            cleanup_disposable(&disposable_home);
             self.settle_failed_process_launch(&wake, "output setup failed; launch stopped".into());
             return Err(crate::durable_state::agent_lifecycle::error(
                 "watched process output setup failed",
@@ -905,6 +1179,7 @@ impl KernelRuntimeState {
                     child
                 }
                 Err(_) => {
+                    cleanup_disposable(&disposable_home);
                     self.settle_failed_process_launch(
                         &wake,
                         "process ownership could not be verified; the new child was stopped".into(),
@@ -1016,6 +1291,15 @@ impl KernelRuntimeState {
                     ),
                     Signal::Exited(code, tail) => (
                         Operation::ProcessExited {
+                            id: id.clone(),
+                            exit_code: Some(code),
+                            tail,
+                            now,
+                        },
+                        true,
+                    ),
+                    Signal::TimedOut(code, tail) => (
+                        Operation::ProcessTimedOut {
                             id: id.clone(),
                             exit_code: Some(code),
                             tail,
