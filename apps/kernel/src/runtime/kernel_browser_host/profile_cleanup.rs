@@ -44,6 +44,7 @@ impl KernelBrowserHost {
             }
             state.loaded.clear();
             state.retire_lanes.clear();
+            state.shutdown_handles.clear();
             state.actors.clear();
             state.stopped_by_request.clear();
             state.download_sessions.clear();
