@@ -729,6 +729,35 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Whether an uncovered same-UID, same-PID-namespace local Unix peer is an owner
+    /// diagnostic shell allowed to read local `GetDaemonHealth` without a grant.
+    ///
+    /// Refuses nested PID namespaces (provider sandboxes), kernel-launched children
+    /// (such as non-owner Room agents, hooks, or workers), and processes with an
+    /// installed provider harness anywhere in their verified OS ancestry.
+    pub(crate) fn is_local_owner_diagnostic_peer(
+        &self,
+        peer: &ProcessIdentity,
+    ) -> Result<bool, Refusal> {
+        let chain = match process::ancestry(peer) {
+            Ok(chain) => chain,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Refusal::Unconfirmed),
+        };
+        let in_nested_pid_namespace = match process::in_nested_pid_namespace(peer.pid) {
+            Ok(nested) => nested,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Refusal::Unconfirmed),
+        };
+        let (kernel, _) = process::inspect(std::process::id()).map_err(|_| Refusal::Unconfirmed)?;
+        Ok(local_owner_diagnostic_chain_allowed(
+            &chain,
+            &kernel,
+            in_nested_pid_namespace,
+            crate::runtime::kernel_access::requester::has_provider_harness,
+        ))
+    }
+
     /// Whether the grant still serves a delivery to `peer`. A peer the OS can't read
     /// just now still does: the next confirmed answer decides.
     /// A job's grant serves it only while the run that started it is live, as admission does.
@@ -1777,5 +1806,103 @@ fn pause_grant_teardown(revoked: &[Grant]) {
     if let Some((_, reached, release)) = pause {
         let _ = reached.send(());
         let _ = release.recv();
+    }
+}
+
+fn local_owner_diagnostic_chain_allowed(
+    chain: &[ProcessIdentity],
+    kernel: &ProcessIdentity,
+    in_nested_pid_namespace: bool,
+    is_provider_harness: impl Fn(&str) -> bool,
+) -> bool {
+    if chain.is_empty() || in_nested_pid_namespace {
+        return false;
+    }
+    // Skip index 0 so in-process UnixStream::pair tests still qualify while any
+    // process spawned under this kernel (collaborator Room agents, hooks, workers)
+    // is refused.
+    if chain.iter().skip(1).any(|ancestor| ancestor == kernel) {
+        return false;
+    }
+    !chain
+        .iter()
+        .any(|process| is_provider_harness(&process.executable))
+}
+
+#[cfg(test)]
+mod local_owner_diagnostic_tests {
+    use super::{local_owner_diagnostic_chain_allowed, ProcessIdentity};
+
+    fn identity(pid: u32, executable: &str) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            uid: 1000,
+            start: pid as u64 * 10,
+            version: 1,
+            executable: executable.to_string(),
+        }
+    }
+
+    #[test]
+    fn local_owner_diagnostic_chain_policy_allows_owner_shell_and_refuses_agents_and_sandboxes() {
+        let kernel = identity(500, "/usr/local/bin/chariox-kernel");
+        let is_harness = |exe: &str| exe.ends_with("/claude") || exe.ends_with("/codex");
+
+        let owner_shell = vec![
+            identity(1200, "/usr/local/bin/chariox"),
+            identity(1100, "/bin/bash"),
+            identity(1000, "/usr/sbin/sshd"),
+        ];
+        assert!(local_owner_diagnostic_chain_allowed(
+            &owner_shell,
+            &kernel,
+            false,
+            is_harness,
+        ));
+        assert!(!local_owner_diagnostic_chain_allowed(
+            &owner_shell,
+            &kernel,
+            true,
+            is_harness,
+        ));
+
+        let harness_ancestor = vec![
+            identity(1201, "/usr/local/bin/chariox"),
+            identity(1101, "/bin/bash"),
+            identity(1001, "/usr/local/bin/claude"),
+        ];
+        assert!(!local_owner_diagnostic_chain_allowed(
+            &harness_ancestor,
+            &kernel,
+            false,
+            is_harness,
+        ));
+
+        let direct_harness = vec![identity(1202, "/usr/local/bin/codex")];
+        assert!(!local_owner_diagnostic_chain_allowed(
+            &direct_harness,
+            &kernel,
+            false,
+            is_harness,
+        ));
+
+        let kernel_child = vec![
+            identity(1203, "/usr/local/bin/chariox"),
+            identity(1103, "/bin/sh"),
+            kernel.clone(),
+        ];
+        assert!(!local_owner_diagnostic_chain_allowed(
+            &kernel_child,
+            &kernel,
+            false,
+            is_harness,
+        ));
+
+        assert!(!local_owner_diagnostic_chain_allowed(
+            &[],
+            &kernel,
+            false,
+            is_harness,
+        ));
     }
 }

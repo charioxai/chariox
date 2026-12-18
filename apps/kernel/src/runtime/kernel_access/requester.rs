@@ -60,6 +60,10 @@ fn same_executable(executable: &str, candidate: &Path) -> bool {
     std::fs::canonicalize(candidate).is_ok_and(|path| path == Path::new(executable))
 }
 
+pub(crate) fn has_provider_harness(executable: &str) -> bool {
+    provider_harness(executable).is_some()
+}
+
 fn provider_harness(executable: &str) -> Option<String> {
     // Only exact configured executable paths qualify. A crafted basename or
     // human-readable message cannot claim a harness. This is attribution only.
