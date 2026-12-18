@@ -7,6 +7,7 @@ pub mod alsa_bridge;
 mod book;
 pub mod bridge;
 pub mod callaudiod;
+pub mod context;
 pub mod dsp_bridge;
 pub mod emergency;
 pub mod live_voice;
@@ -67,6 +68,7 @@ pub use bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, LoopbackCallBridge,
     DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
+pub use context::{CallContactSummary, CallContext, CallParty};
 pub use dsp_bridge::DspCallBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
@@ -498,6 +500,38 @@ impl CallService {
 
     pub fn active_calls(&self) -> Vec<ActiveCall> {
         self.lock().active_calls.values().cloned().collect()
+    }
+
+    /// Returns whether this open call has not yet had a Contacts lookup attempted.
+    pub fn needs_contact_lookup(&self, call_id: &str) -> bool {
+        self.lock().calls.get(call_id).is_some_and(|tracked| {
+            !tracked.contact_lookup_attempted
+                && tracked.snapshot.contact_name.is_none()
+                && tracked.snapshot.number.is_some()
+        })
+    }
+
+    /// Records the result of a Contacts lookup for an open call and marks it attempted so
+    /// subsequent updates for unknown callers do not re-query Contacts.
+    pub fn record_contact_lookup(&self, call_id: &str, name: Option<&str>) {
+        let mut state = self.lock();
+        if let Some(tracked) = state.calls.get_mut(call_id) {
+            tracked.contact_lookup_attempted = true;
+            if let Some(name) = name {
+                if tracked.snapshot.contact_name.is_none() {
+                    tracked.snapshot.contact_name = Some(name.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Own phone numbers reported by the watched voice modem's SIM, if any.
+    pub fn modem_own_numbers(&self) -> Vec<String> {
+        self.lock()
+            .modem
+            .as_ref()
+            .map(|modem| modem.own_numbers.clone())
+            .unwrap_or_default()
     }
 
     /// Evaluates policy for an incoming call and either auto-answers, waits for the owner, or declines.

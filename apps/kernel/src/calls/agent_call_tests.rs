@@ -104,6 +104,7 @@ fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
         agent_id: "agent-1".into(),
         instruction: instruction.into(),
         opening: opening.map(str::to_string),
+        context: Default::default(),
     }
 }
 

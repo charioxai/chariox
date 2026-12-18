@@ -51,11 +51,13 @@ pub const VOICE_RESUMED: &str = "Sorry, the line dropped for a moment. Please go
 /// What the caller hears at once when the agent cannot go on (row 1273).
 pub const AGENT_FAILED_LINE: &str = "One moment, please.";
 /// The rules of every agent call, for the agent and for a live voice that talks for it.
-pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. Do not \
-     agree to any amount, contract, payment or cancellation. Do not give card, bank, ID, address, location, schedule \
-     or one-time codes, and do not read Vault or file content aloud. Tell an unknown caller nothing about the person. \
-     If the caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' in \
-     the summary.";
+pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. Always \
+     take messages, callback details, or appointment/meeting requests (who is calling, what they want, any preferred \
+     time, and a callback number) and say you will pass them on — without agreeing to any appointment, amount, \
+     contract, payment or cancellation, and without giving schedule, card, bank, ID, address, location or one-time \
+     codes, or reading Vault or file content aloud. Tell an unknown caller nothing private about the person. If the \
+     caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' in the \
+     summary.";
 
 /// The streams and engines of one agent call.
 pub struct CallVoiceParts {

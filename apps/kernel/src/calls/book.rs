@@ -25,6 +25,9 @@ pub(super) struct TrackedCall {
     /// The action under way is a microphone or speaker change. A hang-up still goes through:
     /// the modem ends the call while the voice path settles.
     pub(super) routing: bool,
+    /// True once Contacts lookup was attempted for this call so unknown callers are not
+    /// re-queried on every mute/speaker/state update.
+    pub(super) contact_lookup_attempted: bool,
 }
 
 /// What a `Place` request led to.
@@ -272,6 +275,7 @@ impl CallService {
                                 snapshot,
                                 acting: false,
                                 routing: false,
+                                contact_lookup_attempted: false,
                             },
                         );
                     }
@@ -294,6 +298,7 @@ impl CallService {
                                 snapshot,
                                 acting: false,
                                 routing: false,
+                                contact_lookup_attempted: false,
                             },
                         );
                     }
@@ -366,6 +371,7 @@ impl CallService {
                 snapshot: snapshot.clone(),
                 acting: false,
                 routing: false,
+                contact_lookup_attempted: false,
             },
         );
         snapshot
@@ -739,6 +745,7 @@ impl CallService {
                 snapshot: snapshot.clone(),
                 acting: false,
                 routing: false,
+                contact_lookup_attempted: false,
             },
         );
         Ok(snapshot)

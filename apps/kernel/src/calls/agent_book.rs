@@ -11,11 +11,11 @@ use crate::local::{
 
 use super::agent_call::{
     local_voice_services, start_voice, AgentConversation, CallVoiceEngine, ConversationEnd,
-    DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
 };
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::book::{PlaceOutcome, TrackedCall};
 use super::bridge::CallAudioUse;
+use super::context::CallContext;
 use super::emergency::{is_emergency_number, normalize_dial_number};
 use super::live_voice::LiveVoiceBrief;
 use super::modem::ModemCallDirection;
@@ -34,6 +34,8 @@ pub struct AgentBinding {
     pub opening: Option<String>,
     /// The Room owner's live voice choice (Settings > Voice).
     pub live_voice: LiveVoiceSettings,
+    /// Resolved owner identity, own numbers, matched peer, and contacts summary (row 1371).
+    pub context: CallContext,
 }
 
 pub(super) struct AgentCall {
@@ -44,6 +46,8 @@ pub(super) struct AgentCall {
     /// The voice the call was planned with, until it starts.
     voice_plan: LiveVoicePick,
     owner_id: String,
+    /// Context resolved for this call (used when an outgoing call's voice starts on answer).
+    context: CallContext,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
 }
@@ -106,16 +110,16 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
     snapshot.handler = agent_handler(binding);
     snapshot.audio_owner = Some(CallAudioOwner::Agent);
     snapshot.audit.instruction = Some(binding.instruction.clone());
+    if snapshot.contact_name.is_none() {
+        snapshot.contact_name = binding.context.peer_display_name().map(str::to_owned);
+    }
 }
 
-fn greeting(direction: CallDirection, opening: Option<&str>) -> String {
-    let disclosure = match direction {
-        CallDirection::Incoming => DISCLOSURE_INCOMING,
-        CallDirection::Outgoing => DISCLOSURE_OUTGOING,
-    };
+fn greeting(direction: CallDirection, opening: Option<&str>, context: &CallContext) -> String {
+    let disclosure = context.disclosure(direction);
     match opening {
         Some(line) if !line.trim().is_empty() => format!("{disclosure} {}", line.trim()),
-        _ => disclosure.to_string(),
+        _ => disclosure,
     }
 }
 
@@ -158,6 +162,7 @@ impl CallService {
 
     /// Starts the planned live voice: it connects and starts its opening line. A voice that cannot talk leaves the
     /// call on the cascade, and the call says why: in its record, in its transcript and to the agent.
+    #[allow(clippy::too_many_arguments)]
     async fn start_engine(
         &self,
         call_id: &str,
@@ -166,6 +171,7 @@ impl CallService {
         greeting: &str,
         direction: CallDirection,
         owner_id: &str,
+        context: &CallContext,
     ) -> (CallVoiceEngine, VoiceAudit) {
         let (provider_id, voice) = match plan {
             LiveVoicePick::StepByStep { reason } => {
@@ -177,6 +183,7 @@ impl CallService {
             greeting,
             incoming: direction == CallDirection::Incoming,
             instruction: &conversation.instruction,
+            context,
         };
         let started = match self
             .live_voice
@@ -389,7 +396,11 @@ impl CallService {
             )),
         })?;
         let conversation = self.new_conversation(call_id, &binding, &plan);
-        let greeting = greeting(CallDirection::Incoming, binding.opening.as_deref());
+        let greeting = greeting(
+            CallDirection::Incoming,
+            binding.opening.as_deref(),
+            &binding.context,
+        );
         // While the phone still rings: a live voice that cannot talk is known before the caller hears anything, and
         // the one that can has its opening line ready when the call is answered.
         let (engine, voice_audit) = self
@@ -400,6 +411,7 @@ impl CallService {
                 &greeting,
                 CallDirection::Incoming,
                 &binding.owner_id,
+                &binding.context,
             )
             .await;
         if let Err(error) = self
@@ -457,12 +469,14 @@ impl CallService {
                     greeting,
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
+                    context: binding.context.clone(),
                     requester: None,
                 },
             );
         let snapshot = self
             .finish_action(call_id, Some(snapshot))
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))?;
+        self.record_contact_lookup(call_id, snapshot.contact_name.as_deref());
         Ok((snapshot, conversation))
     }
 
@@ -533,9 +547,14 @@ impl CallService {
                 AgentCall {
                     conversation,
                     voice: None,
-                    greeting: greeting(CallDirection::Outgoing, binding.opening.as_deref()),
+                    greeting: greeting(
+                        CallDirection::Outgoing,
+                        binding.opening.as_deref(),
+                        &binding.context,
+                    ),
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
+                    context: binding.context.clone(),
                     requester: None,
                 },
             );
@@ -547,6 +566,7 @@ impl CallService {
                 snapshot: snapshot.clone(),
                 acting: false,
                 routing: false,
+                contact_lookup_attempted: true,
             },
         );
         Ok(PlaceOutcome::Placed(Box::new(snapshot)))
@@ -571,10 +591,11 @@ impl CallService {
                         call.greeting.clone(),
                         call.voice_plan.clone(),
                         call.owner_id.clone(),
+                        call.context.clone(),
                     )
                 })
         };
-        let Some((conversation, greeting, plan, owner_id)) = pending else {
+        let Some((conversation, greeting, plan, owner_id, context)) = pending else {
             return;
         };
         let (engine, voice_audit) = self
@@ -585,6 +606,7 @@ impl CallService {
                 &greeting,
                 CallDirection::Outgoing,
                 &owner_id,
+                &context,
             )
             .await;
         match self

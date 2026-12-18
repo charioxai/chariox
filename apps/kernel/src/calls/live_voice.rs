@@ -22,6 +22,7 @@ use super::agent_call::{AgentConversation, CALL_RULES};
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
+use super::context::CallContext;
 use super::playback_pacer::PlaybackPacer;
 use super::resampler::Pcm16Resampler;
 
@@ -50,25 +51,47 @@ pub struct LiveVoiceBrief<'a> {
     pub greeting: &'a str,
     pub incoming: bool,
     pub instruction: &'a str,
+    pub context: &'a CallContext,
 }
 
-/// The voice's instructions: the disclosure first, the person's instruction, the rules every agent call keeps, and
-/// how to reach the supervising agent. No phone number: the voice service does not need it.
+/// The voice's instructions: the disclosure first, who the call is for and who is on the line
+/// (never raw phone numbers), the person's instruction, the rules every agent call keeps, and
+/// how to reach the supervising agent.
 pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
-    let side = if brief.incoming {
-        "Someone called the person you work for and you answered."
-    } else {
-        "You called someone for the person you work for and they answered."
+    let owner = brief.context.owner_label();
+    let side = match (
+        brief.context.owner_name.as_deref(),
+        &brief.context.party,
+        brief.incoming,
+    ) {
+        (Some(name), super::context::CallParty::Owner, true) => {
+            format!("{name} called in on their own number and you answered.")
+        }
+        (None, super::context::CallParty::Owner, true) => {
+            "The person you work for called in on their own number and you answered.".to_owned()
+        }
+        (Some(name), super::context::CallParty::Owner, false) => {
+            format!("You called {name} on their own number and they answered.")
+        }
+        (None, super::context::CallParty::Owner, false) => {
+            "You called the person you work for on their own number and they answered.".to_owned()
+        }
+        (_, _, true) => format!("Someone called {owner} and you answered."),
+        (_, _, false) => format!("You called someone for {owner} and they answered."),
     };
+    let party = brief.context.live_voice_party_note();
     let instruction = brief.instruction.trim();
     format!(
-        "You are the voice of an automated assistant on a phone call. {side} Start with exactly: \"{}\"\n\
-         What the person asked for this call: {}\n\
+        "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
+         What {owner} asked for this call: {}\n\
          {CALL_RULES}\n\
-         Keep replies short and natural and stop when the caller talks. When you need a fact, a decision or anything \
-         you do not know, tell the caller you are checking and call ask_chariox_agent with the question; then use \
-         its answer. The assistant supervising this call may send you guidance as system messages: follow it and \
-         never read it aloud.",
+         Keep replies short and natural and stop when the caller talks. When the caller wants to leave a message or \
+         request an appointment or callback, gladly take down who they are, what they want, any preferred time, and a \
+         callback number, and say you will pass it to {owner} — without confirming or agreeing to anything or sharing \
+         {owner}'s schedule or private details. When you need a contact, a fact, a decision or anything you do not \
+         know, tell the caller you are checking and call ask_chariox_agent with the question; then use its answer. \
+         The assistant supervising this call may send you guidance as system messages: follow it and never read it \
+         aloud.",
         brief.greeting.trim(),
         if instruction.is_empty() {
             "Take a message."

@@ -57,6 +57,28 @@ const CALL_AGENT_NAME: &str = "Call agent";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
+/// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays ringing or pickup.
+const CONTACTS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Human-readable peer label for notifications: `"Name (number)"`, `"Name"`, `"number"`, or `"an unknown caller"`.
+pub(super) fn call_peer_label(call: &CallSnapshot) -> String {
+    let contact = call
+        .contact_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let number = call
+        .number
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (contact, number) {
+        (Some(name), Some(num)) => format!("{name} ({num})"),
+        (Some(name), None) => name.to_owned(),
+        (None, Some(num)) => num.to_owned(),
+        (None, None) => "an unknown caller".to_owned(),
+    }
+}
 
 /// The agent's hand-over card of a call: `call-hand-over-<call id>`.
 pub(crate) const HAND_OVER_CARD_PREFIX: &str = "call-hand-over-";
@@ -274,14 +296,12 @@ const PHONE_VOICE_ROLE: &str = "The kernel has already told the other side that 
 /// The prompt that starts the bound agent's turn: that one turn is the call. On a live voice the agent supervises:
 /// the voice talks, the agent follows, steers and answers its questions.
 fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> String {
-    let who = call
-        .number
-        .as_deref()
-        .unwrap_or("an unknown caller (number withheld)");
+    let who = call_peer_label(call);
     let how = match call.direction {
         crate::local::CallDirection::Incoming => format!("Phone call from {who}"),
         crate::local::CallDirection::Outgoing => format!("Phone call to {who}"),
     };
+    let owner = binding.context.owner_label();
     let role = if live {
         "A live voice talks with the other side for you: it has said that they are talking to an automated \
          assistant, and it answers them by itself. You supervise it. chariox.call.speak with wait returns what the \
@@ -296,8 +316,18 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
     } else {
         PHONE_VOICE_ROLE
     };
+    let context_block = binding
+        .context
+        .call_agent_context_block(call.number.as_deref());
+    let messages_guidance = format!(
+        "Messages and requests: when the caller wants to leave a message, callback, or appointment/meeting request, \
+         gladly take down who called, what they want, any preferred time, and a callback number without agreeing to \
+         anything or sharing {owner}'s schedule or private details. Include the full message or request in your \
+         chariox.call.hang_up summary (which delivers a notification to {owner}); only call chariox.notify_person \
+         directly if something urgent must reach {owner} mid-call."
+    );
     format!(
-        "{how} (call {}). {}{}\n\nYou are on the call now. {role}\n\n{}",
+        "{how} (call {}). {}{}\n\n{context_block}\n\nYou are on the call now. {role}\n\n{messages_guidance}\n\n{}",
         call.call_id,
         binding.instruction,
         if call.audit.guidance.is_empty() {
@@ -396,7 +426,8 @@ impl KernelRuntimeState {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
                 // The person's own Agent calls request is the instruction; only the call agent dials.
-                let binding = self.person_call_agent_binding(&instruction)?;
+                let context = self.resolve_call_context(Some(&dial)).await;
+                let binding = self.person_call_agent_binding(&instruction, context)?;
                 match calls
                     .place_for_agent(&number, binding.clone(), actor)
                     .await?
@@ -425,11 +456,17 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Agent { instruction },
             } => {
+                let peer = calls.open_call(&call_id).and_then(|call| call.number);
+                let context = self.resolve_call_context(peer.as_deref()).await;
                 let binding = if instruction.trim().is_empty() {
-                    self.call_agent_binding(AGENT_CHIPS[0].1, Some(AGENT_CHIPS[0].2.to_string()))
-                        .map_err(|reason| call_error("call_agent_unavailable", &reason))?
+                    self.call_agent_binding(
+                        AGENT_CHIPS[0].1,
+                        Some(AGENT_CHIPS[0].2.to_string()),
+                        context,
+                    )
+                    .map_err(|reason| call_error("call_agent_unavailable", &reason))?
                 } else {
-                    self.person_call_agent_binding(&instruction)?
+                    self.person_call_agent_binding(&instruction, context)?
                 };
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
@@ -775,11 +812,43 @@ impl KernelRuntimeState {
         }
     }
 
+    async fn fetch_call_contacts(&self) -> Vec<crate::local::ContactSummary> {
+        let request = self.device_request(crate::local::DeviceCommand::Contacts(
+            crate::local::ContactsCommand::List {
+                query: None,
+                limit: Some(crate::local::CONTACTS_LIST_LIMIT_MAX),
+                offset: None,
+            },
+        ));
+        match tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, request).await {
+            Ok(Ok(crate::local::DeviceResult::Contacts {
+                contacts: crate::local::ContactsResult::List { contacts, .. },
+            })) => contacts,
+            _ => Vec::new(),
+        }
+    }
+
+    fn modem_own_numbers(&self) -> Vec<String> {
+        self.owned.calls.modem_own_numbers()
+    }
+
+    /// Resolves owner name, own numbers, matched peer, and bounded contacts summary for a call.
+    /// Bounded in time so a cold or stalled Contacts bus never delays ringing or answering.
+    pub(super) async fn resolve_call_context(
+        &self,
+        peer_number: Option<&str>,
+    ) -> crate::calls::CallContext {
+        let contacts = self.fetch_call_contacts().await;
+        let own_numbers = self.modem_own_numbers();
+        crate::calls::CallContext::from_contacts(&contacts, &own_numbers, peer_number)
+    }
+
     /// The call agent, bound to a call with this instruction, or why it cannot take one now (a plain sentence).
     fn call_agent_binding(
         &self,
         instruction: &str,
         opening: Option<String>,
+        context: crate::calls::CallContext,
     ) -> Result<AgentBinding, Cow<'static, str>> {
         let now = self.call_agent_now();
         match (now.bound, now.refusal) {
@@ -798,6 +867,7 @@ impl KernelRuntimeState {
                     agent_id: bound.agent_id,
                     instruction: instruction.trim().to_string(),
                     opening,
+                    context,
                 })
             }
             (_, refusal) => Err(refusal.unwrap_or(Cow::Borrowed(CALL_AGENT_NOT_SET_UP))),
@@ -805,14 +875,18 @@ impl KernelRuntimeState {
     }
 
     /// The person's own Agent answers / Agent calls request: the phone's call agent with the person's instruction.
-    fn person_call_agent_binding(&self, instruction: &str) -> Result<AgentBinding, DaemonError> {
+    fn person_call_agent_binding(
+        &self,
+        instruction: &str,
+        context: crate::calls::CallContext,
+    ) -> Result<AgentBinding, DaemonError> {
         if instruction.trim().is_empty() {
             return Err(call_error(
                 "call_invalid_instruction",
                 "Say what the agent should do on the call.",
             ));
         }
-        self.call_agent_binding(instruction, None)
+        self.call_agent_binding(instruction, None, context)
             .map_err(|reason| call_error("call_agent_unavailable", &reason))
     }
 
@@ -1012,8 +1086,13 @@ impl KernelRuntimeState {
             Some(requester) => format!("Agent {} asks you", requester.agent_id),
             None => "The person asks you".to_string(),
         };
+        let context = self.resolve_call_context(Some(&dial)).await;
         let binding = self
-            .call_agent_binding(&format!("{asked_by} to call {dial}: {}", goal.trim()), None)
+            .call_agent_binding(
+                &format!("{asked_by} to call {dial}: {}", goal.trim()),
+                None,
+                context,
+            )
             .map_err(|reason| call_error("call_agent_unavailable", &reason))?;
         let call = match self
             .owned
@@ -1101,7 +1180,7 @@ impl KernelRuntimeState {
         call: &CallSnapshot,
         failure: String,
     ) {
-        let who = call.number.as_deref().unwrap_or("an unknown caller");
+        let who = call_peer_label(call);
         let notice = crate::runtime::person_inbox::PersonNotice {
             title: format!("Call with {who}: live voice couldn't start"),
             body: Some(failure),
@@ -1150,8 +1229,40 @@ impl KernelRuntimeState {
         if changed.is_empty() {
             return;
         }
+        let needs_contacts = changed.iter().any(|call| {
+            call.contact_name.is_none()
+                && call.number.is_some()
+                && self.owned.calls.needs_contact_lookup(&call.call_id)
+        });
+        let (contacts, own_numbers) = if needs_contacts {
+            (self.fetch_call_contacts().await, self.modem_own_numbers())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for call in &changed {
             let mut call = call.clone();
+            if call.contact_name.is_none()
+                && call.number.is_some()
+                && self.owned.calls.needs_contact_lookup(&call.call_id)
+            {
+                let resolved_name = if contacts.is_empty() {
+                    None
+                } else {
+                    crate::calls::CallContext::from_contacts(
+                        &contacts,
+                        &own_numbers,
+                        call.number.as_deref(),
+                    )
+                    .peer_display_name()
+                    .map(str::to_owned)
+                };
+                if let Some(name) = resolved_name.as_deref() {
+                    call.contact_name = Some(name.to_owned());
+                }
+                self.owned
+                    .calls
+                    .record_contact_lookup(&call.call_id, resolved_name.as_deref());
+            }
             if matches!(call.state, CallState::Ended { .. }) {
                 call.audit.tools_used = self.owned.calls.agent_tools_used(&call.call_id);
                 call.audit.voice_timing = self.owned.calls.agent_voice_timing(&call.call_id);
@@ -1375,7 +1486,13 @@ impl KernelRuntimeState {
                 None => (reply.to_string(), None),
             },
         };
-        let binding = match self.call_agent_binding(&instruction, opening) {
+        let peer = self
+            .owned
+            .calls
+            .open_call(call_id)
+            .and_then(|call| call.number);
+        let context = self.resolve_call_context(peer.as_deref()).await;
+        let binding = match self.call_agent_binding(&instruction, opening, context) {
             Ok(binding) => binding,
             Err(reason) => return unavailable(&reason),
         };
@@ -1628,6 +1745,58 @@ mod card_copy_tests {
             .find("chariox.call.note")
             .expect("notes stay available");
         assert!(reply < note, "{PHONE_VOICE_ROLE}");
+    }
+
+    /// Row 1371: the call agent brief must instruct taking messages/appointment requests and
+    /// delivering them via chariox.notify_person without agreeing to anything.
+    #[test]
+    fn row_1371_call_prompt_instructs_taking_requests_and_notifying_person() {
+        let call = CallSnapshot {
+            call_id: "call-1371".into(),
+            direction: crate::local::CallDirection::Outgoing,
+            number: Some("+358401234567".into()),
+            contact_name: None,
+            state: CallState::Active,
+            handler: crate::local::CallHandler::None,
+            audio: crate::local::CallAudioRoute::default(),
+            audio_owner: None,
+            started_at_ms: 0,
+            answered_at_ms: Some(1),
+            ended_at_ms: None,
+            audit: crate::local::CallAudit {
+                handler_chosen_by: None,
+                ended_by: None,
+                instruction: None,
+                voice_mode: crate::local::CallVoiceMode::Duplex,
+                voice_services: Vec::new(),
+                disclosure_played: true,
+                tools_used: Vec::new(),
+                summary: None,
+                audio_kept: false,
+                guidance: Vec::new(),
+                voice_fallback: None,
+                voice_timing: None,
+            },
+            agent_unavailable: None,
+        };
+        let binding = AgentBinding {
+            owner_id: "owner-1".into(),
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+            instruction: "Talk to the caller.".into(),
+            opening: None,
+            live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
+            context: crate::calls::CallContext::default(),
+        };
+        let prompt = call_prompt(&call, &binding, true);
+        assert!(
+            prompt.contains("chariox.notify_person"),
+            "call prompt must wire notify_person for message/request delivery: {prompt}"
+        );
+        assert!(
+            prompt.to_ascii_lowercase().contains("appointment"),
+            "call prompt must explicitly allow taking appointment requests without agreeing: {prompt}"
+        );
     }
 
     #[test]
