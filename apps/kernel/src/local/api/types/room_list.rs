@@ -184,6 +184,9 @@ pub struct RoomListItemActivitySummary {
     /// The agent has armed waits or events and will be woken by them.
     #[serde(default, skip_serializing_if = "crate::session::is_false")]
     pub waiting: bool,
+    /// Row 1396: the oldest armed wait when not working (command, timer, source, or card) and since when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<crate::runtime::projection::AgentWaitingOn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
