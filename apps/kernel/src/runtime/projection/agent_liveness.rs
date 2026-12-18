@@ -186,6 +186,23 @@ impl AgentLiveness {
             ..Self::default()
         }
     }
+
+    /// Floors a provider wait whose timestamp predates `floor_ms` (for example, a cold-restarted
+    /// `Running` prompt whose pre-boot `updated_at_ms` survived without a live provider run).
+    pub(crate) fn floor_provider_wait(&mut self, floor_ms: u64, now_ms: u64) {
+        let Some(wait) = self.waiting_on.as_mut() else {
+            return;
+        };
+        if wait.kind != AgentWaitKind::Provider {
+            return;
+        }
+        let floored = floor_ms - floor_ms % ACTIVITY_RESOLUTION_MS;
+        if wait.since_ms <= floored {
+            wait.since_ms = floored;
+            self.last_activity_at_ms = Some(floored);
+            self.stalled = now_ms.saturating_sub(floor_ms) > STALLED_AFTER_MS;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

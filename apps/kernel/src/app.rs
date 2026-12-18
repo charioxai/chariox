@@ -708,6 +708,10 @@ impl DaemonApp {
         self.config_projection.clone()
     }
 
+    pub(crate) fn started_at_ms(&self) -> u64 {
+        self.started_at_ms
+    }
+
     pub(crate) fn session_state_store(&self) -> SessionStateStore {
         self.sessions.clone()
     }
