@@ -992,3 +992,68 @@ async fn row_1334_a_cascade_call_times_each_step_from_the_callers_words_to_the_r
         assert!(has(from, to), "{from:?} -> {to:?} missing: {timing:?}");
     }
 }
+
+/// Row 1245: Cascade `call.speak()` must wake TTS synthesis immediately via notify (no up-to-20 ms
+/// poll lag) and flush the first due audio frames right when synthesis completes (no second up-to-
+/// 20 ms tick wait).
+#[tokio::test]
+async fn row_1245_cascade_wakes_immediately_on_speak_and_flushes_first_audio_without_tick_wait() {
+    let phone = Phone::new("calls-agent-cascade-flush").await;
+    let (_call_id, _modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Answer concisely.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Stagger 5 cascade turns across non-multiples of the 20 ms playback tick so a tick-aligned
+    // loop reliably waits 10..19 ms on both ModelFirstToken -> SynthFirstAudio and
+    // SynthFirstAudio -> FirstAudioOut.
+    for (idx, stagger_ms) in [7_u64, 13, 17, 11, 15].into_iter().enumerate() {
+        let waiting = {
+            let conversation = conversation.clone();
+            tokio::spawn(async move { conversation.speak("", true).await })
+        };
+        phone
+            .voice
+            .caller_says(&format!("Cascade turn {idx} question."));
+        let (heard, _) = waiting.await.unwrap();
+        assert_eq!(heard, Heard::Reply(format!("Cascade turn {idx} question.")));
+        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+        let reply_text = format!("Cascade turn {idx} answer.");
+        let (_, spoken) = conversation.speak(&reply_text, false).await;
+        assert!(spoken > 0, "turn {idx} reply must queue");
+        phone.until_spoken(&reply_text).await;
+        phone.until_quiet(&conversation).await;
+    }
+
+    let timing = conversation
+        .voice_timing()
+        .expect("cascade recorded per-turn timing");
+    assert_eq!(timing.replies, 5, "{timing:?}");
+    assert_eq!(timing.interrupted, 0, "{timing:?}");
+
+    let stage_p95 = |from: CallVoiceStage, to: CallVoiceStage| {
+        timing
+            .stages
+            .iter()
+            .find(|stage| stage.from == from && stage.to == to)
+            .and_then(|stage| stage.p95_ms)
+            .unwrap_or(u64::MAX)
+    };
+    let model_to_synth = stage_p95(
+        CallVoiceStage::ModelFirstToken,
+        CallVoiceStage::SynthFirstAudio,
+    );
+    let synth_to_out = stage_p95(
+        CallVoiceStage::SynthFirstAudio,
+        CallVoiceStage::FirstAudioOut,
+    );
+    assert!(
+        model_to_synth <= 8,
+        "call.speak() must wake TTS without waiting for a 20 ms tick: p95={model_to_synth}ms ({timing:?})"
+    );
+    assert!(
+        synth_to_out <= 8,
+        "first synthesized cascade audio must flush without waiting for a 20 ms tick: p95={synth_to_out}ms ({timing:?})"
+    );
+}

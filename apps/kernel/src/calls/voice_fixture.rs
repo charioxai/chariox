@@ -14,7 +14,7 @@ use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 
 use super::agent_call::{CallVoiceKit, CallVoiceParts};
-use super::agent_loop::{BufferCallAudioSink, CallFuture, CallTranscriber};
+use super::agent_loop::{BufferCallAudioSink, CallAudioSink, CallFuture, CallTranscriber};
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
 
@@ -27,6 +27,7 @@ pub struct ScriptedVoiceKit {
     caller: Mutex<Option<Sender<Vec<u8>>>>,
     script: Arc<Mutex<VecDeque<String>>>,
     pub sink: Arc<BufferCallAudioSink>,
+    sink_override: Mutex<Option<Arc<dyn CallAudioSink>>>,
     pub tts: Arc<RecordingTts>,
     opened: Mutex<usize>,
 }
@@ -37,6 +38,7 @@ impl Default for ScriptedVoiceKit {
             caller: Mutex::new(None),
             script: Arc::default(),
             sink: Arc::new(BufferCallAudioSink::new()),
+            sink_override: Mutex::new(None),
             tts: Arc::new(RecordingTts::default()),
             opened: Mutex::new(0),
         }
@@ -55,6 +57,11 @@ pub fn speech_frame() -> Vec<u8> {
 impl ScriptedVoiceKit {
     pub fn opened(&self) -> usize {
         *self.opened.lock().unwrap()
+    }
+
+    /// Replaces the sink passed to `CallVoiceParts` (for testing real sink warm/stop behavior).
+    pub fn set_sink_override(&self, sink: Arc<dyn CallAudioSink>) {
+        *self.sink_override.lock().unwrap() = Some(sink);
     }
 
     /// The caller says `text`: speech frames, then the silence that ends an utterance.
@@ -126,9 +133,15 @@ impl CallVoiceKit for ScriptedVoiceKit {
         let (caller, frames) = std::sync::mpsc::channel();
         *self.caller.lock().unwrap() = Some(caller);
         *self.opened.lock().unwrap() += 1;
+        let sink: Arc<dyn CallAudioSink> = self
+            .sink_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.sink.clone());
         Ok(CallVoiceParts {
             capture: Box::new(FrameCapture { frames }),
-            sink: self.sink.clone(),
+            sink,
             transcriber: Arc::new(ScriptedTranscriber(self.script.clone())),
             tts: self.tts.clone(),
             voice_dir: PathBuf::from("/nonexistent/voice"),

@@ -1536,3 +1536,216 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         );
     }
 }
+
+/// Simulates `AlsaCallAudioSink` on OnePlus 6 `hw:0,3` where cold `aplay` startup takes ~60 ms
+/// while writing to an already-warmed handle is instantaneous.
+struct SlowColdSpawnSink {
+    spawn_delay: Duration,
+    state: Mutex<SlowSinkState>,
+}
+
+#[derive(Default)]
+struct SlowSinkState {
+    warm: bool,
+    written: bool,
+    spawns: u64,
+    stops: usize,
+    bytes: usize,
+}
+
+impl SlowColdSpawnSink {
+    fn new(spawn_delay: Duration) -> Self {
+        Self {
+            spawn_delay,
+            state: Mutex::default(),
+        }
+    }
+
+    fn bytes_written(&self) -> usize {
+        self.state.lock().unwrap().bytes
+    }
+
+    fn stop_count(&self) -> usize {
+        self.state.lock().unwrap().stops
+    }
+
+    fn ensure_warm(&self, state: &mut SlowSinkState) {
+        if !state.warm {
+            std::thread::sleep(self.spawn_delay);
+            state.warm = true;
+            state.written = false;
+            state.spawns += 1;
+        }
+    }
+}
+
+impl super::agent_loop::CallAudioSink for SlowColdSpawnSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let mut state = self.state.lock().unwrap();
+        self.ensure_warm(&mut state);
+        Ok(())
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let mut state = self.state.lock().unwrap();
+        if state.warm && state.written {
+            state.warm = false;
+            state.written = false;
+        }
+        Ok(())
+    }
+
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        if pcm_16khz_s16le.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap();
+        self.ensure_warm(&mut state);
+        state.written = true;
+        state.bytes += pcm_16khz_s16le.len();
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        let mut state = self.state.lock().unwrap();
+        state.stops += 1;
+        state.warm = false;
+        state.written = false;
+        Ok(())
+    }
+
+    fn spawn_count(&self) -> u64 {
+        self.state.lock().unwrap().spawns
+    }
+}
+
+/// Row 1245: Live voice must pre-warm a slow playback sink off-loop during caller turns so
+/// `SynthFirstAudio -> FirstAudioOut` avoids the ~60 ms cold `aplay` spawn stall, while real
+/// mid-reply barge-in still calls `stop_playback` immediately.
+#[tokio::test]
+async fn row1245_live_voice_prewarms_slow_sink_across_turns_and_preserves_barge_in() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1245-live-warm-sink",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let slow_sink = Arc::new(SlowColdSpawnSink::new(Duration::from_millis(60)));
+    phone.voice.set_sink_override(slow_sink.clone());
+
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slow_sink.bytes_written() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "opening reply never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        slow_sink.stop_count(),
+        0,
+        "idle line must not invoke stop_playback before any barge-in"
+    );
+
+    // 3 normal caller turns: StopPlayback arrives on an idle line, recycles the drained handle,
+    // and pre-warms in the background during caller speech (~120 ms > 60 ms spawn delay).
+    for idx in 0..3 {
+        let before_bytes = slow_sink.bytes_written();
+        voice
+            .send
+            .send(json!({"type": "input_audio_buffer.speech_started"}))
+            .unwrap();
+        // Realistic caller utterance time gives background warm_playback time to complete.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        for frame in [
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": format!("Warm turn {idx}.")
+            }),
+        ] {
+            voice.send.send(frame).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        for frame in reply(&format!("Warm reply {idx}.")) {
+            voice.send.send(frame).unwrap();
+        }
+        let turn_deadline = Instant::now() + Duration::from_secs(5);
+        while slow_sink.bytes_written() < before_bytes + 6_400 || conversation.is_agent_speaking() {
+            assert!(Instant::now() < turn_deadline, "turn {idx} never finished");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            heard(&conversation).await,
+            Heard::Reply(format!("Warm turn {idx}."))
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert_eq!(
+        slow_sink.stop_count(),
+        0,
+        "idle StopPlayback events must recycle+warm instead of killing via stop_playback"
+    );
+    let timing_before_barge = conversation
+        .voice_timing()
+        .expect("live voice recorded per-turn timing");
+    let synth_to_out = timing_before_barge
+        .stages
+        .iter()
+        .find(|stage| {
+            stage.from == CallVoiceStage::SynthFirstAudio
+                && stage.to == CallVoiceStage::FirstAudioOut
+        })
+        .expect("SynthFirstAudio -> FirstAudioOut stage recorded");
+    assert!(
+        synth_to_out.count >= 3,
+        "expected >= 3 timed replies: {timing_before_barge:?}"
+    );
+    assert!(
+        synth_to_out.p95_ms.unwrap_or(u64::MAX) <= 15,
+        "warmed sink must avoid the 60 ms cold-spawn stall on SynthFirstAudio -> FirstAudioOut: {synth_to_out:?}"
+    );
+
+    // Now prove real mid-reply barge-in still halts playback immediately via stop_playback.
+    let before_barge_bytes = slow_sink.bytes_written();
+    for frame in reply_lasting("Let me read the entire schedule slowly.", 2_000) {
+        voice.send.send(frame).unwrap();
+    }
+    let barge_deadline = Instant::now() + Duration::from_secs(5);
+    while slow_sink.bytes_written() < before_barge_bytes + 6_400
+        || !conversation.is_agent_speaking()
+    {
+        assert!(Instant::now() < barge_deadline, "long reply never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_started"}),
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Stop, just Friday."
+        }),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Interrupted("Stop, just Friday.".into())
+    );
+    assert!(
+        slow_sink.stop_count() >= 1,
+        "mid-reply barge-in must call stop_playback immediately"
+    );
+
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}

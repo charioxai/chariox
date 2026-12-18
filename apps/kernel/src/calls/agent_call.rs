@@ -247,6 +247,7 @@ pub struct AgentConversation {
     state: Mutex<ConversationState>,
     speaker: tokio::sync::Mutex<()>,
     changed: tokio::sync::Notify,
+    speech_ready: Arc<tokio::sync::Notify>,
     cancel: Arc<AtomicBool>,
     /// True while the kernel itself is ending the call (its voice stopped): the agent's summary waits for the
     /// ended record.
@@ -270,6 +271,7 @@ impl AgentConversation {
             state: Mutex::default(),
             speaker: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
+            speech_ready: Arc::new(tokio::sync::Notify::new()),
             cancel: Arc::new(AtomicBool::new(false)),
             teardown: tokio::sync::watch::Sender::new(false),
             on_line,
@@ -439,6 +441,7 @@ impl AgentConversation {
                     state.timer.mark(CallVoiceStage::ModelFirstToken, now);
                     state.speech.push_back(text.to_string());
                     state.reply = ReplyWindow::Playing;
+                    self.speech_ready.notify_one();
                     text.chars().count()
                 }
             }
@@ -504,6 +507,7 @@ impl AgentConversation {
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
             state.farewell = true;
+            self.speech_ready.notify_one();
         }
     }
 
@@ -522,6 +526,7 @@ impl AgentConversation {
             state.agent_failed = Some(reason.trim().to_string());
             state.speech.clear();
             state.speech.push_back(AGENT_FAILED_LINE.to_string());
+            self.speech_ready.notify_one();
         }
         let note = match reason.trim() {
             "" => "The call agent stopped responding.",
@@ -537,6 +542,7 @@ impl AgentConversation {
         let mut state = self.lock();
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
+            self.speech_ready.notify_one();
         }
     }
 
@@ -850,6 +856,10 @@ struct LoopHook(Arc<AgentConversation>);
 impl DuplexConversation for LoopHook {
     fn next_speech(&mut self, caller_speaking: bool) -> Option<String> {
         self.0.take_speech_after_caller(caller_speaking)
+    }
+
+    fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.0.speech_ready))
     }
 
     fn on_stage(&mut self, stage: LoopStage) {

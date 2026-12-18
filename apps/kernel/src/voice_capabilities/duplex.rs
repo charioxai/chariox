@@ -24,9 +24,10 @@ use crate::outbound_dial::{connect_websocket, WebSocket};
 pub const DUPLEX_AGENT_TOOL_NAME: &str = "ask_chariox_agent";
 pub const OPENAI_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
 pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
-/// Semantic turn-detection eagerness for OpenAI Realtime GA (`auto` = balanced semantic completion
-/// so finished turns reply quickly without cutting off mid-sentence 400-700 ms pauses).
-pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "auto";
+/// Semantic turn-detection eagerness for OpenAI Realtime GA (`high` = eager semantic completion so
+/// finished turns endpoint ~400-600 ms faster toward the <= 1.5 s reply target while still keeping
+/// `semantic_vad` protection against mid-sentence pauses without a blind `silence_duration_ms`).
+pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
 pub const MAX_GUIDANCE_CHARS: usize = 1_500;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
