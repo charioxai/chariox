@@ -10,8 +10,14 @@ use crate::local::{DictationProvider, DICTATION_SAMPLE_RATE_HZ};
 const PREWARM_COOLDOWN: Duration = Duration::from_secs(45);
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POOL_TTL: Duration = Duration::from_secs(45);
+const REMOTE_PARTIAL_TIMEOUT: Duration = Duration::from_secs(12);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
 const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
+const REMOTE_CHUNK_MAX_FRAMES: usize = 20 * 50; // 20 s max per remote final-pass chunk (< 30 s model window)
+const REMOTE_CHUNK_MIN_FRAMES: usize = 10 * 50; // 10 s min before splitting on an inter-sentence pause
+const REMOTE_CHUNK_FALLBACK_START_FRAMES: usize = 15 * 50; // 15 s fallback search window for continuous speech
+const REMOTE_PAUSE_WINDOW_FRAMES: usize = 15; // 300 ms silence/pause valley window
+const REMOTE_PAUSE_RMS_RATIO: f64 = 0.25; // ~12 dB quieter than chunk speech RMS (works over room noise)
 const SILENCE_RMS_THRESHOLD: f64 = 0.00316; // -50.0 dBFS
 const SILENCE_PEAK_THRESHOLD: u16 = 160; // -46.2 dBFS
 const ACTIVE_RMS_THRESHOLD: f64 = 0.005; // -46.0 dBFS
@@ -185,17 +191,29 @@ impl SpeechServices {
         boundary: &str,
         key: &str,
         body: &[u8],
+        timeout: Option<Duration>,
     ) -> Result<ureq::Response, Box<ureq::Error>> {
-        let request = agent.post(url).set(
+        let mut request = agent.post(url).set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
         );
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let request = match provider {
             DictationProvider::Openai => request.set("Authorization", &format!("Bearer {key}")),
             DictationProvider::Elevenlabs => request.set("xi-api-key", key),
             DictationProvider::Local => unreachable!(),
         };
         request.send_bytes(body).map_err(Box::new)
+    }
+
+    fn validate_key(key: &str) -> Result<&str, DaemonError> {
+        let key = key.trim();
+        if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(refuse("dictation_bad_key", "The speech service API key contains invalid characters. Replace it in Settings → Dictation.", false));
+        }
+        Ok(key)
     }
 
     pub(super) fn transcribe(
@@ -205,13 +223,58 @@ impl SpeechServices {
         pcm: &[u8],
         language: Option<&str>,
     ) -> Result<String, DaemonError> {
-        let key = key.trim();
-        if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(refuse("dictation_bad_key", "The speech service API key contains invalid characters. Replace it in Settings → Dictation.", false));
-        }
+        let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
             return Ok(String::new());
         };
+        let chunks = split_remote_pcm_chunks(trimmed);
+        if chunks.len() == 1 {
+            return self.transcribe_trimmed_with_timeout(provider, key, trimmed, language, None);
+        }
+        let mut parts = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let Some(trimmed_chunk) = trim_remote_pcm(chunk) else {
+                continue;
+            };
+            let part =
+                self.transcribe_trimmed_with_timeout(provider, key, trimmed_chunk, language, None)?;
+            if !part.is_empty() {
+                parts.push(part);
+            }
+        }
+        Ok(parts.join(" "))
+    }
+
+    /// Bounded partial transcription pass using the same pooled keep-alive connection with a short
+    /// timeout so a stalled mobile packet never holds the transcription permit across Stop.
+    pub(super) fn transcribe_partial(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        language: Option<&str>,
+    ) -> Result<String, DaemonError> {
+        let key = Self::validate_key(key)?;
+        let Some(trimmed) = trim_remote_pcm(pcm) else {
+            return Ok(String::new());
+        };
+        self.transcribe_trimmed_with_timeout(
+            provider,
+            key,
+            trimmed,
+            language,
+            Some(REMOTE_PARTIAL_TIMEOUT),
+        )
+    }
+
+    fn transcribe_trimmed_with_timeout(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        trimmed: &[u8],
+        language: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<String, DaemonError> {
         let (url, model_field, model) = match provider {
             DictationProvider::Openai => (&self.openai, "model", "gpt-transcribe"),
             DictationProvider::Elevenlabs => (&self.elevenlabs, "model_id", "scribe_v2"),
@@ -240,13 +303,14 @@ impl SpeechServices {
         write_wav_into(&mut body, trimmed);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let (agent, reused) = self.checkout_agent(provider);
-        let attempt = Self::send_transcription_post(&agent, provider, url, &boundary, key, &body);
+        let attempt =
+            Self::send_transcription_post(&agent, provider, url, &boundary, key, &body, timeout);
         let attempt = match attempt {
             // ureq 2.x never auto-retries non-empty POSTs on reset/stale pooled sockets.
             // Retry this stateless transcription once on a fresh TCP/TLS connection.
             Err(err) if reused && matches!(*err, ureq::Error::Transport(_)) => {
                 let fresh = self.reset_agent();
-                Self::send_transcription_post(&fresh, provider, url, &boundary, key, &body)
+                Self::send_transcription_post(&fresh, provider, url, &boundary, key, &body, timeout)
             }
             other => other,
         };
@@ -343,6 +407,94 @@ fn field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
     );
 }
 
+fn frame_energy(frame: &[u8]) -> (f64, u16) {
+    let samples = frame.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return (0.0, 0);
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut frame_peak = 0_u16;
+    for pair in samples {
+        let sample = i16::from_le_bytes(*pair);
+        let abs = sample.unsigned_abs();
+        if abs > frame_peak {
+            frame_peak = abs;
+        }
+        let s = f64::from(sample);
+        sum_sq += s * s;
+    }
+    let frame_rms = (sum_sq / samples.len() as f64).sqrt() / 32768.0;
+    (frame_rms, frame_peak)
+}
+
+/// Splits long (>20 s) trimmed PCM16 audio into <=20 s chunks at natural inter-sentence pauses
+/// (or the quietest 20 ms valley in 15..20 s for continuous speech) so remote single-block speech
+/// models never truncate long multi-sentence dictations past 30 s.
+pub(super) fn split_remote_pcm_chunks(pcm: &[u8]) -> Vec<&[u8]> {
+    let aligned = &pcm[..(pcm.len() & !1)];
+    if aligned.len() <= REMOTE_CHUNK_MAX_FRAMES * TRIM_FRAME_BYTES {
+        return vec![aligned];
+    }
+    let frame_rms: Vec<f64> = aligned
+        .chunks(TRIM_FRAME_BYTES)
+        .map(|frame| frame_energy(frame).0)
+        .collect();
+    let total_frames = frame_rms.len();
+    let mut chunks = Vec::new();
+    let mut start_frame = 0usize;
+
+    while start_frame < total_frames {
+        let remaining = total_frames - start_frame;
+        if remaining <= REMOTE_CHUNK_MAX_FRAMES {
+            chunks.push(&aligned[start_frame * TRIM_FRAME_BYTES..]);
+            break;
+        }
+        let window_end = start_frame + REMOTE_CHUNK_MAX_FRAMES;
+        let search_start = start_frame + REMOTE_CHUNK_MIN_FRAMES;
+        let chunk_mean_rms = frame_rms[start_frame..window_end].iter().sum::<f64>()
+            / (window_end - start_frame) as f64;
+
+        let mut best_pause: Option<(f64, usize)> = None;
+        if window_end >= search_start + REMOTE_PAUSE_WINDOW_FRAMES {
+            let mut window_sum: f64 = frame_rms
+                [search_start..search_start + REMOTE_PAUSE_WINDOW_FRAMES]
+                .iter()
+                .sum();
+            let last_w = window_end - REMOTE_PAUSE_WINDOW_FRAMES;
+            for w in search_start..=last_w {
+                if w > search_start {
+                    window_sum += frame_rms[w + REMOTE_PAUSE_WINDOW_FRAMES - 1] - frame_rms[w - 1];
+                }
+                let mean = window_sum / REMOTE_PAUSE_WINDOW_FRAMES as f64;
+                if best_pause.is_none_or(|(best_mean, _)| mean < best_mean) {
+                    best_pause = Some((mean, w + REMOTE_PAUSE_WINDOW_FRAMES / 2));
+                }
+            }
+        }
+
+        let split_frame = match best_pause {
+            Some((pause_rms, midpoint))
+                if pause_rms
+                    <= (chunk_mean_rms * REMOTE_PAUSE_RMS_RATIO).max(ACTIVE_RMS_THRESHOLD) =>
+            {
+                midpoint
+            }
+            _ => {
+                let fallback_start = start_frame + REMOTE_CHUNK_FALLBACK_START_FRAMES;
+                (fallback_start..window_end)
+                    .min_by(|&a, &b| frame_rms[a].total_cmp(&frame_rms[b]))
+                    .unwrap_or(window_end)
+            }
+        };
+
+        let end_byte = (split_frame * TRIM_FRAME_BYTES).min(aligned.len());
+        chunks.push(&aligned[start_frame * TRIM_FRAME_BYTES..end_byte]);
+        start_frame = split_frame;
+    }
+
+    chunks
+}
+
 /// Trims dead leading/trailing silence while keeping generous safety padding around speech.
 /// Returns `None` only for pure silence / quiet room floor so remote upload can short-circuit.
 pub(super) fn trim_remote_pcm(pcm: &[u8]) -> Option<&[u8]> {
@@ -357,22 +509,10 @@ pub(super) fn trim_remote_pcm(pcm: &[u8]) -> Option<&[u8]> {
     let mut last_active: Option<usize> = None;
 
     for (frame_idx, frame) in pcm.chunks(TRIM_FRAME_BYTES).enumerate() {
-        let samples = frame.as_chunks::<2>().0;
-        if samples.is_empty() {
+        if frame.len() < 2 {
             continue;
         }
-        let mut sum_sq = 0.0_f64;
-        let mut frame_peak = 0_u16;
-        for pair in samples {
-            let sample = i16::from_le_bytes(*pair);
-            let abs = sample.unsigned_abs();
-            if abs > frame_peak {
-                frame_peak = abs;
-            }
-            let s = f64::from(sample);
-            sum_sq += s * s;
-        }
-        let frame_rms = (sum_sq / samples.len() as f64).sqrt() / 32768.0;
+        let (frame_rms, frame_peak) = frame_energy(frame);
         if frame_rms > max_rms {
             max_rms = frame_rms;
         }
