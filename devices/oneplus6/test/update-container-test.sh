@@ -45,17 +45,32 @@ case "$1" in
 esac
 SH
 chmod +x /usr/local/bin/systemctl
+cat >/usr/local/bin/udevadm <<'SH'
+#!/bin/bash
+set -eu
+case "$*" in
+ "control --reload-rules"|"trigger --subsystem-match=input"|"settle --timeout=10")
+   printf '%s\n' "$*" >> /tmp/udevadm.log
+   ;;
+ *) echo "Unexpected udevadm command: $*"; exit 1;;
+esac
+SH
+chmod +x /usr/local/bin/udevadm
+: > /tmp/udevadm.log
 runuser -u mobian -- touch /tmp/fake/chariox-kernel.service.{enabled,active} /tmp/fake/fail
 if ./provision-phone.sh --update --user mobian > /tmp/first 2>&1; then exit 1; fi
 grep -F 'exit status 9' /tmp/first || { tail -20 /tmp/first; exit 1; }
 ! grep -q 'Rollback incomplete' /tmp/first || exit 1
 test ! -e /etc/systemd/system/chariox-sim-provision.service
+test ! -e /etc/udev/rules.d/70-chariox-volume-keys.rules
+test "$(wc -l < /tmp/udevadm.log)" = 6
 grep -x old /home/mobian/.local/bin/chariox-kernel
 test "$(ls -1 /tmp/fake | wc -l)" = 2
 for module in lockdown/kiosk_*.py; do
     test ! -e "/usr/local/libexec/chariox/${module##*/}"
 done
 echo 'Rollback verified after last service failure'
+: > /tmp/udevadm.log
 ./provision-phone.sh --update --user mobian
 for module in lockdown/kiosk_*.py; do
     [[ -f $module ]] || continue
@@ -63,14 +78,19 @@ for module in lockdown/kiosk_*.py; do
     cmp "$module" "$dest"
     test "$(stat -c %U:%a "$dest")" = root:644
 done
+cmp udev/70-chariox-volume-keys.rules /etc/udev/rules.d/70-chariox-volume-keys.rules
+test "$(stat -c %U:%a /etc/udev/rules.d/70-chariox-volume-keys.rules)" = root:644
+test "$(wc -l < /tmp/udevadm.log)" = 3
 cmp network/chariox-sim-provision /usr/local/libexec/chariox/chariox-sim-provision
 cmp network/chariox-sim-provision.service /etc/systemd/system/chariox-sim-provision.service
 test -e /tmp/fake/chariox-sim-provision.service.active
 test -e /tmp/fake/chariox-sim-provision.service.enabled
 test "$(stat -c %U:%a /usr/local/libexec/chariox/chariox-sim-provision)" = root:755
 test "$(stat -c %U:%a /home/mobian/.local/bin/chariox-app-wasm-worker)" = mobian:555
+: > /tmp/udevadm.log
 runuser -u mobian -- touch /tmp/fake/fail
 ./provision-phone.sh --update --user mobian
 test -e /tmp/fake/fail
-echo 'SIM files, service state, ownership and idempotent retry verified'
+test ! -s /tmp/udevadm.log
+echo 'SIM files, udev rules, service state, ownership and idempotent retry verified'
 IN

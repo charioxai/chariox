@@ -19,7 +19,8 @@ import time
 from dataclasses import dataclass, replace
 
 
-KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_wifi.py")
+KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py", "kiosk_wifi.py")
+KIOSK_SQUEEKBOARD_LAYOUTS = ("us.yaml", "email/us.yaml")
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ def release_files(user, home, root, *, kiosk, bundle):
     for name in ("chariox-ringd", "chariox-volume-osd"):
         files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
     files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
+    files.append(File("udev/70-chariox-volume-keys.rules", root / "etc/udev/rules.d/70-chariox-volume-keys.rules", "chariox-ringd"))
     if kiosk:
         for name in ("chariox-kiosk", "chariox-vt-guard"):
             files.append(File(f"lockdown/{name}.service", units / f"{name}.service", name,
@@ -63,6 +65,10 @@ def release_files(user, home, root, *, kiosk, bundle):
         for name in KIOSK_MODULES:
             if (bundle / "lockdown" / name).is_file():
                 files.append(File("lockdown/" + name, lib / name, "chariox-kiosk"))
+        if any((bundle / "lockdown/squeekboard" / rel).is_file() for rel in KIOSK_SQUEEKBOARD_LAYOUTS):
+            for rel in KIOSK_SQUEEKBOARD_LAYOUTS:
+                files.append(File("lockdown/squeekboard/" + rel,
+                                  root / "usr/local/share/chariox/squeekboard/keyboards" / rel, "chariox-kiosk"))
         files.append(File("lockdown/cx-monogram.png", root / "etc/chariox/cx-monogram.png", "chariox-kiosk"))
         headless = units / "chariox-kiosk.service.d/headless.conf"
         if headless.exists():
@@ -138,10 +144,11 @@ def verify_bundle(bundle, items):
     image_only.update({
         "BUILD_INFO", "provision-phone.sh", "lockdown.sh", "autologin.sh", "phone_update.py",
         "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
-        "polkit/50-chariox-device.rules", "udev/70-chariox-volume-keys.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
+        "polkit/50-chariox-device.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
     })
     known.add("lockdown/cx-monogram.png")
     known.update("lockdown/" + name for name in KIOSK_MODULES)
+    known.update("lockdown/squeekboard/" + rel for rel in KIOSK_SQUEEKBOARD_LAYOUTS)
     expected = {name: sums[name] for name in required}
     for path in bundle.rglob("*"):
         name = path.relative_to(bundle).as_posix()
@@ -239,6 +246,10 @@ def apply(bundle, items, service, *, owner):
             if tmp:
                 staged[item] = tmp
         changed = {item.service for item in staged}
+        udev_changed = any(item.source.startswith("udev/") for item in staged)
+        if udev_changed:
+            # Input udev rules grant seat uaccess to ringd (volume keys), kiosk (power/touch) and kernel (power key).
+            changed.update({"chariox-ringd", "chariox-kiosk", "chariox-kernel"} & set(units))
         for item, tmp in staged.items():
             with as_owner(owner if item.user else None):
                 try:
@@ -248,6 +259,8 @@ def apply(bundle, items, service, *, owner):
                         installed.append(item)
         if changed:
             service(None, "daemon-reload")
+        if udev_changed:
+            service(None, "udev-reload")
         for unit in units:
             enabled, active = initial[unit]
             if enabled and active and unit not in changed:
@@ -289,6 +302,8 @@ def apply(bundle, items, service, *, owner):
                     restore(item.path.unlink)
         if installed:
             restore(service, None, "daemon-reload")
+        if any(item.source.startswith("udev/") for item in installed):
+            restore(service, None, "udev-reload")
         for unit in touched:
             if initial[unit][1]:
                 restore(service, unit, "restart")
@@ -317,6 +332,14 @@ def service_manager(owner):
         if action == "daemon-reload":
             for cmd in (["systemctl"], user):
                 subprocess.run([*cmd, action], check=True, timeout=30)
+            return
+        if action == "udev-reload":
+            for cmd in (
+                ["udevadm", "control", "--reload-rules"],
+                ["udevadm", "trigger", "--subsystem-match=input"],
+                ["udevadm", "settle", "--timeout=10"],
+            ):
+                subprocess.run(cmd, check=True, timeout=30)
             return
         cmd = user if unit in ("chariox-ringd", "chariox-kernel", "chariox-app") else ["systemctl"]
         args = [*cmd, action, unit + ".service"]
