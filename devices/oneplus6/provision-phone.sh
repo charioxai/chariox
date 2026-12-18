@@ -128,7 +128,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          audio/chariox-voice-stream audio/chariox-voice-stream.conf \
          network/nm-connectivity.sh network/nm-connectivity.conf \
          network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
-         network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf camera/camera-access.sh; do
+         network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
+         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf camera/camera-access.sh; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -355,6 +356,9 @@ if (( DRY )); then bash "$here/network/install-link-watch.sh" --dry-run; else ba
 # --- 3j. A resolver that survives restarts on every link: a DNS server set at run time (on the USB link) is lost when
 # a service restarts, and the restarted kernel then cannot resolve the relay (row 1309).
 if (( DRY )); then bash "$here/network/install-resolver-fallback.sh" --dry-run; else bash "$here/network/install-resolver-fallback.sh"; fi
+
+# --- 3k. Keep Wi-Fi power save off for WCN3990 stability without locking out 2.4 GHz (row 1309).
+if (( DRY )); then bash "$here/network/nm-wifi-5ghz.sh" --dry-run; else bash "$here/network/nm-wifi-5ghz.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
