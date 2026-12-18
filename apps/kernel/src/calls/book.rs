@@ -602,7 +602,7 @@ impl CallService {
         current.ok_or_else(|| not_found(call_id))
     }
 
-    /// The person's microphone mute and loudspeaker on an active call they are on.
+    /// Microphone mute and loudspeaker route on an active call (person- or agent-handled).
     pub async fn set_audio_route(
         &self,
         call_id: &str,
@@ -632,12 +632,10 @@ impl CallService {
         let _audio = self.audio_ops.lock().await;
         let tracked = self
             .begin_action(call_id, |call| match (&call.state, &call.handler) {
-                (CallState::Active, CallHandler::Person) => Ok(()),
-                (CallState::Active, _) => Err(refuse(
-                    "call_handled_by_agent",
-                    "The call agent's voice holds the microphone on this call.",
-                    false,
-                )),
+                (
+                    CallState::Active,
+                    CallHandler::Person | CallHandler::Agent { .. } | CallHandler::AutoAnswer,
+                ) => Ok(()),
                 _ => Err(refuse(
                     "call_not_active",
                     "Mute and speaker change only on an active call.",
@@ -648,7 +646,10 @@ impl CallService {
         if let Some(tracked) = self.lock().calls.get_mut(call_id) {
             tracked.routing = true;
         }
-        if self.set_remote_audio_muted(call_id, muted) {
+        let remote_audio = self.set_remote_audio_muted(call_id, muted);
+        // Remote audio mute alone needs no phone hardware switch; a speaker change still routes
+        // through the phone bridge so toggling Speaker from a remote banner switches phone output.
+        if remote_audio && speaker == tracked.snapshot.audio.speaker {
             let mut snapshot = tracked.snapshot;
             snapshot.audio = CallAudioRoute { muted, speaker };
             return self
@@ -685,7 +686,10 @@ impl CallService {
                 let actual = self
                     .bridge
                     .audio_route(&tracked.modem_call_id)
-                    .map(|audio| {
+                    .map(|mut audio| {
+                        if remote_audio {
+                            audio.muted = muted;
+                        }
                         let mut snapshot = tracked.snapshot.clone();
                         snapshot.audio = audio;
                         snapshot

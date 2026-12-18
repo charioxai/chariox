@@ -67,6 +67,7 @@ struct ActiveCallAudio {
     saved: MixerValues,
     /// Other back ends that held one of the bridge's front ends: q6routing keeps one back end per front end.
     displaced: Vec<String>,
+    audio_use: CallAudioUse,
     route: CallAudioRoute,
     /// callaudiod can refuse microphone control even on a working DSP call.
     daemon_muted: bool,
@@ -242,19 +243,25 @@ impl DspCallBridge {
                 attempt.speaker || previous.speaker
             };
         }
-        if !previous.muted && !attempt.muted && path_ok && cut {
+        let kernel_voice = current.audio_use == CallAudioUse::KernelVoice;
+        if !kernel_voice && !previous.muted && !attempt.muted && path_ok && cut {
             let _ = self.set_microphone(current, false);
         }
-        // Mute is what the codec reads back, never what was intended: a cut that did not take
-        // shows the microphone as open. The shell's mute follows the codec.
-        let muted_now = self
-            .mixer
-            .read()
-            .ok()
-            .and_then(|values| values.get(MIC_MUX).map(|value| value == MIC_CUT))
-            .unwrap_or(false);
+        // Mute is what the codec reads back on a person call, never what was intended: a cut that
+        // did not take shows the microphone as open. On a kernel-voice call the handset mic stays
+        // cut regardless, so keep the recorded mute flag.
+        let muted_now = if kernel_voice {
+            previous.muted
+        } else {
+            self.mixer
+                .read()
+                .ok()
+                .and_then(|values| values.get(MIC_MUX).map(|value| value == MIC_CUT))
+                .unwrap_or(false)
+        };
         let mut daemon_muted = attempt.daemon_muted;
-        if daemon_muted != muted_now && self.call_audio.mute_mic(muted_now).is_ok() {
+        if !kernel_voice && daemon_muted != muted_now && self.call_audio.mute_mic(muted_now).is_ok()
+        {
             daemon_muted = muted_now;
         }
         current.route = CallAudioRoute {
@@ -411,6 +418,7 @@ impl CallAudioBridge for DspCallBridge {
             call_id: call_id.to_string(),
             saved,
             displaced,
+            audio_use,
             route: CallAudioRoute::default(),
             daemon_muted: false,
         });
@@ -462,9 +470,9 @@ impl CallAudioBridge for DspCallBridge {
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
-        let active = self.lock();
+        let mut active = self.lock();
         let current = active
-            .as_ref()
+            .as_mut()
             .filter(|current| current.call_id == call_id)
             .ok_or_else(|| {
                 super::refuse(
@@ -473,15 +481,22 @@ impl CallAudioBridge for DspCallBridge {
                     false,
                 )
             })?;
-        // The microphone as it was when the call started: the "Voice Call" verb's live microphone.
-        self.mixer.set(MIC_MUX, &current.saved[MIC_MUX])
+        // Restore the "Voice Call" verb's live microphone unless the person muted before taking over.
+        let target = if current.route.muted {
+            MIC_CUT
+        } else {
+            &current.saved[MIC_MUX]
+        };
+        self.mixer.set(MIC_MUX, target)?;
+        current.audio_use = CallAudioUse::Person;
+        Ok(())
     }
 
     fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
-        let active = self.lock();
+        let mut active = self.lock();
         let current = active
-            .as_ref()
+            .as_mut()
             .filter(|current| current.call_id == call_id)
             .ok_or_else(|| {
                 super::refuse(
@@ -493,6 +508,7 @@ impl CallAudioBridge for DspCallBridge {
         if current.saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT) {
             self.mixer.set(MIC_MUX, MIC_CUT)?;
         }
+        current.audio_use = CallAudioUse::KernelVoice;
         Ok(())
     }
 
@@ -516,15 +532,17 @@ impl CallAudioBridge for DspCallBridge {
             })?;
         let previous = current.route;
         let switching = speaker != previous.speaker;
+        let kernel_voice = current.audio_use == CallAudioUse::KernelVoice;
         let mut daemon_muted = current.daemon_muted;
         let mut profile_applied = false;
         let result = (|| {
             // Cut the uplink before waiting on the shell. While the voice path moves it stays cut:
-            // the microphone opens again only after the new path is confirmed.
-            if (muted || switching) && !previous.muted {
+            // the microphone opens again only after the new path is confirmed (and never while the
+            // kernel voice or a remote client holds the uplink).
+            if (kernel_voice || muted || switching) && !previous.muted {
                 self.mixer.set(MIC_MUX, MIC_CUT)?;
             }
-            if muted && !previous.muted && !daemon_muted {
+            if !kernel_voice && muted && !previous.muted && !daemon_muted {
                 match self.call_audio.mute_mic(true) {
                     Ok(()) => daemon_muted = true,
                     // We can still cut the codec without the shell.
@@ -556,12 +574,18 @@ impl CallAudioBridge for DspCallBridge {
                 self.speaker_profile.verify_speaker(&route, speaker)?;
                 self.reopen_voice()?;
             }
-            // If the shell did mute, both paths must be open before we report an unmute.
-            if !muted && previous.muted && daemon_muted {
-                self.call_audio.mute_mic(false)?;
-                daemon_muted = false;
+            if kernel_voice {
+                // Agent / remote-audio calls keep the handset microphone cut at the codec so
+                // loudspeaker playback cannot feed back into the cellular uplink.
+                self.set_microphone(current, true)
+            } else {
+                // If the shell did mute, both paths must be open before we report an unmute.
+                if !muted && previous.muted && daemon_muted {
+                    self.call_audio.mute_mic(false)?;
+                    daemon_muted = false;
+                }
+                self.set_microphone(current, muted)
             }
-            self.set_microphone(current, muted)
         })();
         if let Err(error) = result {
             return Err(self.settle_failed_route(

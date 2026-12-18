@@ -569,12 +569,25 @@ fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
         bridge.audio_use(&modem_call_id),
         Some(crate::calls::CallAudioUse::KernelVoice)
     );
-    let route = rig
+    let routed = rig
         .harness
-        .block_on_test_task(calls.set_audio_route(&answered.call_id, true, false))
-        .unwrap_err();
-    assert!(
-        matches!(route, crate::error::DaemonError::RelayTransport { code, .. } if code == "call_handled_by_agent")
+        .block_on_test_task(calls.set_audio_route(&answered.call_id, false, true))
+        .expect("row 1406: speaker toggle works on an active agent call");
+    assert!(!routed.audio.muted && routed.audio.speaker);
+    assert_eq!(bridge.audio_route(&modem_call_id), Some((false, true)));
+    assert_eq!(
+        bridge.audio_use(&modem_call_id),
+        Some(crate::calls::CallAudioUse::KernelVoice),
+        "toggling speaker on an agent call must keep KernelVoice (handset mic cut)"
+    );
+    let muted_route = rig
+        .harness
+        .block_on_test_task(calls.set_audio_route(&answered.call_id, true, true))
+        .expect("row 1406: mute toggle works on an active agent call");
+    assert!(muted_route.audio.muted && muted_route.audio.speaker);
+    assert_eq!(
+        bridge.audio_use(&modem_call_id),
+        Some(crate::calls::CallAudioUse::KernelVoice)
     );
     let conversation = calls.conversation(&answered.call_id).unwrap();
     rig.signal(ModemSignal::Calls);

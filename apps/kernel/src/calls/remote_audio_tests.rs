@@ -334,3 +334,53 @@ async fn r1175_second_attachment_leaves_live_remote_audio_untouched() {
     assert!(matches!(frame, RemoteAudioEvent::Frame { pcm_base64, .. } if pcm_base64 == encoded));
     calls.hangup(&id, actor("phone")).await.unwrap();
 }
+
+#[tokio::test]
+async fn row_1406_remote_audio_speaker_toggle_switches_phone_bridge_output() {
+    let dir = TestTempDir::new("r1406-remote-speaker");
+    let calls = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, bridge) = calls.test_parts();
+    calls.watch_modem().await;
+    let incoming = modem.simulate_incoming_call("0", "").unwrap();
+    let call_id = calls.reconcile(600).await.unwrap()[0].call_id.clone();
+    calls.answer(&call_id, actor("phone")).await.unwrap();
+    let (stream, _) = calls.attach_remote_audio(&call_id).await.unwrap();
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(CallAudioUse::KernelVoice)
+    );
+
+    // Toggling speaker from a remote banner (e.g. Mac) must route through the phone bridge so
+    // the phone's physical loudspeaker/earpiece switches, while remote audio stays attached.
+    let on_speaker = calls.set_audio_route(&call_id, false, true).await.unwrap();
+    assert_eq!(
+        on_speaker.audio,
+        crate::local::CallAudioRoute {
+            muted: false,
+            speaker: true,
+        }
+    );
+    assert_eq!(bridge.audio_route(&incoming.id), Some((false, true)));
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(CallAudioUse::KernelVoice)
+    );
+
+    // Muting while keeping speaker unchanged drops remote uplink without losing speaker state.
+    let muted = calls.set_audio_route(&call_id, true, true).await.unwrap();
+    assert_eq!(
+        muted.audio,
+        crate::local::CallAudioRoute {
+            muted: true,
+            speaker: true,
+        }
+    );
+    let laptop_pcm = [0x12u8, 0x34].repeat(160);
+    let laptop_b64 = base64::engine::general_purpose::STANDARD.encode(&laptop_pcm);
+    calls
+        .push_remote_audio(&call_id, &stream.stream_id, 16_000, &laptop_b64)
+        .unwrap();
+    assert!(bridge.take_tx_audio(&incoming.id).is_empty());
+
+    calls.hangup(&call_id, actor("phone")).await.unwrap();
+}
