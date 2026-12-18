@@ -534,3 +534,444 @@ async fn row_1371_contact_lookup_runs_at_most_once_per_unknown_caller() {
         Some("Ana Silva")
     );
 }
+
+#[tokio::test]
+async fn row_1370_place_for_agent_reserves_call_before_audio_bridge_so_reconcile_never_duplicates()
+{
+    struct GatedAudioBridge {
+        inner: Arc<LoopbackCallBridge>,
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl CallAudioBridge for GatedAudioBridge {
+        fn start_bridge(
+            &self,
+            call_id: &str,
+            audio_use: CallAudioUse,
+        ) -> Result<BridgeHandle, DaemonError> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.inner.start_bridge(call_id, audio_use)
+        }
+        fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError> {
+            self.inner.stop_bridge(call_id)
+        }
+        fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
+            self.inner.hand_to_person(call_id)
+        }
+        fn set_audio_route(
+            &self,
+            call_id: &str,
+            muted: bool,
+            speaker: bool,
+        ) -> Result<(), DaemonError> {
+            self.inner.set_audio_route(call_id, muted, speaker)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-r1370-bridge-race");
+    let modem = Arc::new(MockModemBackend::new());
+    let inner_bridge = Arc::new(LoopbackCallBridge::new());
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let bridge = Arc::new(GatedAudioBridge {
+        inner: inner_bridge,
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let service = CallService::with_parts(dir.path().to_path_buf(), modem.clone(), bridge);
+    service.watch_modem().await;
+
+    let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Ask about office hours.".into(),
+        opening: None,
+        context: Default::default(),
+    };
+    let svc_for_place = Arc::clone(&service);
+    let place_task = tokio::spawn(async move {
+        svc_for_place
+            .place_for_agent("+491701234567", agent, person("phone"))
+            .await
+    });
+
+    // Wait until dial() succeeded and start_bridge_blocking() is in flight.
+    entered_rx.await.unwrap();
+    let mid_reconcile = service.reconcile(12 * 60).await.unwrap();
+    assert!(
+        mid_reconcile.is_empty(),
+        "reconcile must not spawn a phantom PhoneShell call while place_for_agent sets up audio: {mid_reconcile:?}"
+    );
+    release_tx.send(()).unwrap();
+
+    let PlaceOutcome::Placed(placed) = place_task.await.unwrap().unwrap() else {
+        panic!("expected placed agent call");
+    };
+    let open = service.open_calls();
+    assert_eq!(
+        open.len(),
+        1,
+        "must track exactly one call for the modem call, never a duplicate: {open:?}"
+    );
+    assert_eq!(open[0].call_id, placed.call_id);
+    assert!(matches!(open[0].handler, CallHandler::Agent { .. }));
+}
+
+#[tokio::test]
+async fn row_1370_place_and_place_for_agent_adopt_existing_modem_call_when_reconcile_runs_during_dial(
+) {
+    struct GatedDialModem {
+        inner: Arc<MockModemBackend>,
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    impl GatedDialModem {
+        fn arm(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *self.entered_tx.lock().unwrap() = Some(entered_tx);
+            *self.release_rx.lock().unwrap() = Some(release_rx);
+            (entered_rx, release_tx)
+        }
+    }
+    impl ModemBackend for GatedDialModem {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, ModemCall> {
+            let inner = Arc::clone(&self.inner);
+            let modem_id = modem_id.to_string();
+            let number = number.to_string();
+            let entered = self.entered_tx.lock().unwrap().take();
+            let release = self.release_rx.lock().unwrap().take();
+            Box::pin(async move {
+                let call = inner.create_and_start_call(&modem_id, &number).await?;
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                Ok(call)
+            })
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.hangup_call(modem_id, call_id)
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-r1370-dial-race");
+    let inner_modem = Arc::new(MockModemBackend::new());
+    let modem = Arc::new(GatedDialModem {
+        inner: Arc::clone(&inner_modem),
+        entered_tx: std::sync::Mutex::new(None),
+        release_rx: std::sync::Mutex::new(None),
+    });
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_parts(dir.path().to_path_buf(), modem.clone(), bridge);
+    service.watch_modem().await;
+
+    // 1. Person place() racing reconcile() while dial() is still awaiting return.
+    let (entered_rx, release_tx) = modem.arm();
+    let svc_person = Arc::clone(&service);
+    let place_task =
+        tokio::spawn(async move { svc_person.place("+491709991111", person("phone")).await });
+    entered_rx.await.unwrap();
+    let early = service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(early.len(), 1, "reconcile sees the modem call during dial");
+    let early_id = early[0].call_id.clone();
+    release_tx.send(()).unwrap();
+
+    let placed = place_task.await.unwrap().unwrap();
+    assert_eq!(
+        placed.call_id, early_id,
+        "place() must reuse the existing call_id instead of creating a duplicate Recents row"
+    );
+    assert_eq!(placed.audit.handler_chosen_by, Some(person("phone")));
+    assert_eq!(service.open_calls().len(), 1);
+    let modem_call_id = inner_modem.list_calls("0").await.unwrap()[0].id.clone();
+    inner_modem.remote_hangup("0", &modem_call_id).unwrap();
+    let ended = service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].call_id, early_id);
+    assert!(service.open_calls().is_empty());
+
+    // 2. Agent place_for_agent() racing reconcile() while dial() is still awaiting return.
+    let (entered_rx, release_tx) = modem.arm();
+    let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Ask about office hours.".into(),
+        opening: None,
+        context: Default::default(),
+    };
+    let svc_agent = Arc::clone(&service);
+    let agent_task = tokio::spawn(async move {
+        svc_agent
+            .place_for_agent("+491709992222", agent, person("phone"))
+            .await
+    });
+    entered_rx.await.unwrap();
+    let early_agent = service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(early_agent.len(), 1);
+    let early_agent_id = early_agent[0].call_id.clone();
+    release_tx.send(()).unwrap();
+
+    let PlaceOutcome::Placed(placed_agent) = agent_task.await.unwrap().unwrap() else {
+        panic!("expected placed agent call");
+    };
+    assert_eq!(
+        placed_agent.call_id, early_agent_id,
+        "place_for_agent() must reuse and upgrade the existing call_id"
+    );
+    assert!(matches!(placed_agent.handler, CallHandler::Agent { .. }));
+    assert_eq!(service.open_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn row_1370_place_for_agent_cleans_up_reserved_call_when_audio_bridge_fails() {
+    struct FailingAudio;
+    impl CallAudioBridge for FailingAudio {
+        fn start_bridge(&self, _: &str, _: CallAudioUse) -> Result<BridgeHandle, DaemonError> {
+            Err(refuse("calls_audio_path_missing", "no in-call path", false))
+        }
+        fn stop_bridge(&self, _: &str) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn hand_to_person(&self, _: &str) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn set_audio_route(&self, _: &str, _: bool, _: bool) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-r1370-bridge-fail");
+    let modem = Arc::new(MockModemBackend::new());
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        modem.clone(),
+        Arc::new(FailingAudio),
+    );
+    service.watch_modem().await;
+    let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Ask about office hours.".into(),
+        opening: None,
+        context: Default::default(),
+    };
+    let err = service
+        .place_for_agent("+491709993333", agent, person("phone"))
+        .await
+        .err()
+        .expect("expected bridge failure");
+    assert_eq!(code(&err), "calls_audio_path_missing");
+    assert!(
+        service.open_calls().is_empty(),
+        "failed audio setup must remove reserved TrackedCall"
+    );
+    assert!(
+        service.take_unpublished().is_empty(),
+        "unadopted failed setup must not publish a phantom history row"
+    );
+}
+
+#[tokio::test]
+async fn row_1370_adopted_call_on_bridge_failure_stays_reserved_through_hangup_and_ends_durable_row(
+) {
+    struct FailingAudio;
+    impl CallAudioBridge for FailingAudio {
+        fn start_bridge(&self, _: &str, _: CallAudioUse) -> Result<BridgeHandle, DaemonError> {
+            Err(refuse("calls_audio_path_missing", "no in-call path", false))
+        }
+        fn stop_bridge(&self, _: &str) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn hand_to_person(&self, _: &str) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn set_audio_route(&self, _: &str, _: bool, _: bool) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    struct DialAndHangupGatedModem {
+        inner: Arc<MockModemBackend>,
+        dial_entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        dial_release_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        hangup_entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        hangup_release_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    impl ModemBackend for DialAndHangupGatedModem {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, ModemCall> {
+            let inner = Arc::clone(&self.inner);
+            let modem_id = modem_id.to_string();
+            let number = number.to_string();
+            let entered = self.dial_entered_tx.lock().unwrap().take();
+            let release = self.dial_release_rx.lock().unwrap().take();
+            Box::pin(async move {
+                let call = inner.create_and_start_call(&modem_id, &number).await?;
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                Ok(call)
+            })
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            let inner = Arc::clone(&self.inner);
+            let modem_id = modem_id.to_string();
+            let call_id = call_id.to_string();
+            let entered = self.hangup_entered_tx.lock().unwrap().take();
+            let release = self.hangup_release_rx.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                inner.hangup_call(&modem_id, &call_id).await
+            })
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-r1370-adopted-bridge-fail");
+    let store =
+        crate::durable_state::DurableKernelStateStore::open(dir.path().join("state.sqlite3"))
+            .unwrap();
+    let inner_modem = Arc::new(MockModemBackend::new());
+    let (dial_entered_tx, dial_entered_rx) = tokio::sync::oneshot::channel();
+    let (dial_release_tx, dial_release_rx) = tokio::sync::oneshot::channel();
+    let (hangup_entered_tx, hangup_entered_rx) = tokio::sync::oneshot::channel();
+    let (hangup_release_tx, hangup_release_rx) = tokio::sync::oneshot::channel();
+    let modem = Arc::new(DialAndHangupGatedModem {
+        inner: inner_modem,
+        dial_entered_tx: std::sync::Mutex::new(Some(dial_entered_tx)),
+        dial_release_rx: std::sync::Mutex::new(Some(dial_release_rx)),
+        hangup_entered_tx: std::sync::Mutex::new(Some(hangup_entered_tx)),
+        hangup_release_rx: std::sync::Mutex::new(Some(hangup_release_rx)),
+    });
+    let service = CallService::with_parts(dir.path().to_path_buf(), modem, Arc::new(FailingAudio));
+    service.watch_modem().await;
+
+    let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Ask about office hours.".into(),
+        opening: None,
+        context: Default::default(),
+    };
+    let svc_for_place = Arc::clone(&service);
+    let place_task = tokio::spawn(async move {
+        svc_for_place
+            .place_for_agent("+491709994444", agent, person("phone"))
+            .await
+    });
+
+    // 1. Reconcile sees the outgoing modem call while dial() is still awaiting and persists it.
+    dial_entered_rx.await.unwrap();
+    let early = service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(early.len(), 1);
+    let adopted_id = early[0].call_id.clone();
+    store.save_call(&early[0], &[]).unwrap();
+    dial_release_tx.send(()).unwrap();
+
+    // 2. Audio bridge fails; while hangup is still in flight, reconcile must not spawn a second ID.
+    hangup_entered_rx.await.unwrap();
+    let mid_hangup = service.reconcile(12 * 60).await.unwrap();
+    assert!(
+        mid_hangup.is_empty(),
+        "reservation must stay intact through hangup so reconcile never creates a second ID: {mid_hangup:?}"
+    );
+    hangup_release_tx.send(()).unwrap();
+
+    let err = place_task
+        .await
+        .unwrap()
+        .err()
+        .expect("expected bridge failure");
+    assert_eq!(code(&err), "calls_audio_path_missing");
+    assert!(service.open_calls().is_empty());
+
+    // 3. The adopted row is queued in unpublished with an ended state and end timestamp,
+    //    so persisting it closes the single Recents row without duplicating it.
+    let unpublished = service.take_unpublished();
+    assert_eq!(unpublished.len(), 1, "expected ended record for adopted ID");
+    assert_eq!(unpublished[0].call_id, adopted_id);
+    assert_eq!(
+        unpublished[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Dropped
+        }
+    );
+    assert!(unpublished[0].ended_at_ms.is_some());
+    store.save_call(&unpublished[0], &[]).unwrap();
+
+    // 4. Subsequent reconcile sees the terminated modem call and produces nothing.
+    assert!(service.reconcile(12 * 60).await.unwrap().is_empty());
+    let history = store.call_history(None, 10).unwrap();
+    assert_eq!(
+        history.len(),
+        1,
+        "must keep exactly one durable Recents row"
+    );
+    assert_eq!(history[0].call_id, adopted_id);
+    assert_eq!(
+        history[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Dropped
+        }
+    );
+    assert!(history[0].ended_at_ms.is_some());
+}
