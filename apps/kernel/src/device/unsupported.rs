@@ -64,6 +64,10 @@ impl DeviceServices {
         self.lock.is_screen_thumbprint(thumbprint)
     }
 
+    pub(crate) async fn default_input_muted(&self) -> Option<bool> {
+        None
+    }
+
     pub(crate) async fn watch_lock_state(&self) {}
 
     /// Nothing is followed off Linux, where no area has a service: the watch hears only of

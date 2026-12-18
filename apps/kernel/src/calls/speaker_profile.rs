@@ -14,6 +14,7 @@ use crate::runtime::bounded_process::BoundedCommandExt as _;
 
 const PACTL_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFY_ATTEMPTS: usize = 20;
+const SOURCE_MUTE_RESTORE_ATTEMPTS: usize = 10;
 const VERIFY_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +168,71 @@ impl SpeakerProfileSwitcher {
         Ok(parse_sink_names(&stdout))
     }
 
+    /// Reads whether the default PipeWire/PulseAudio audio source is currently muted.
+    pub fn default_source_muted(&self) -> Result<bool, DaemonError> {
+        let stdout = self.run_pactl(
+            &["get-source-mute", "@DEFAULT_SOURCE@"],
+            "default source mute inspection",
+            "calls_audio_mic_unverified",
+        )?;
+        parse_source_mute(&stdout).ok_or_else(|| {
+            super::refuse(
+                "calls_audio_mic_unverified",
+                format!(
+                    "pactl returned an unexpected default source mute status: `{}`.",
+                    stdout.trim()
+                ),
+                true,
+            )
+        })
+    }
+
+    /// Sets the mute state of the default PipeWire/PulseAudio audio source.
+    pub fn set_default_source_muted(&self, muted: bool) -> Result<(), DaemonError> {
+        self.run_pactl(
+            &[
+                "set-source-mute",
+                "@DEFAULT_SOURCE@",
+                if muted { "1" } else { "0" },
+            ],
+            if muted {
+                "muting the default audio source"
+            } else {
+                "unmuting the default audio source"
+            },
+            "calls_audio_mic_refused",
+        )?;
+        Ok(())
+    }
+
+    /// Restores the default PipeWire/PulseAudio audio source mute state after a profile switch
+    /// (such as returning from `Voice Call` to `HiFi` at call end) and confirms it by readback.
+    pub fn restore_default_source_muted(&self, muted: bool) -> Result<(), DaemonError> {
+        let mut last_error = None;
+        for attempt in 0..SOURCE_MUTE_RESTORE_ATTEMPTS {
+            match self.default_source_muted() {
+                Ok(current) if current == muted => return Ok(()),
+                Ok(_) | Err(_) => {
+                    if let Err(error) = self.set_default_source_muted(muted) {
+                        last_error = Some(error);
+                    } else if self.default_source_muted().ok() == Some(muted) {
+                        return Ok(());
+                    }
+                }
+            }
+            if attempt + 1 < SOURCE_MUTE_RESTORE_ATTEMPTS {
+                std::thread::sleep(VERIFY_STEP);
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            super::refuse(
+                "calls_audio_not_restored",
+                "The phone could not confirm the default microphone mute state after the call.",
+                true,
+            )
+        }))
+    }
+
     fn run_pactl(
         &self,
         args: &[&str],
@@ -174,7 +240,7 @@ impl SpeakerProfileSwitcher {
         code: &'static str,
     ) -> Result<String, DaemonError> {
         let mut command = crate::process_spawn::command(&self.pactl);
-        command.args(args);
+        command.args(args).env("LC_ALL", "C");
         let output = command
             .output_with_deadline(PACTL_TIMEOUT)
             .map_err(|error| {
@@ -321,6 +387,19 @@ pub fn parse_sink_names(output: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parses `pactl get-source-mute <source>` output (`Mute: yes` / `Mute: no`).
+pub fn parse_source_mute(output: &str) -> Option<bool> {
+    let value = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Mute:"))?
+        .trim();
+    match value {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Returns true iff `sinks` exposes the requested Voice Call output sink without leaving the
 /// opposite Voice Call output sink active.
 pub fn sinks_match_route(sinks: &[String], speaker: bool) -> bool {
@@ -380,5 +459,13 @@ Card #42
         );
         assert!(sinks_match_route(&speaker_sinks, true));
         assert!(!sinks_match_route(&speaker_sinks, false));
+    }
+
+    #[test]
+    fn parses_pactl_source_mute_output() {
+        assert_eq!(parse_source_mute("Mute: yes\n"), Some(true));
+        assert_eq!(parse_source_mute("Mute: no\n"), Some(false));
+        assert_eq!(parse_source_mute("  Mute: yes  "), Some(true));
+        assert_eq!(parse_source_mute("Volume: 1.00"), None);
     }
 }
