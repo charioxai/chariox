@@ -684,6 +684,90 @@ impl KernelRuntimeState {
             .await
     }
 
+    pub(crate) fn resolve_app_prompt_target(
+        &self,
+        owner: &str,
+        target_id: &str,
+        room_id: Option<&str>,
+    ) -> Result<(String, String, String), (&'static str, &'static str)> {
+        let agent = self
+            .owned
+            .agent_store
+            .get_agent(target_id)
+            .map_err(|_| ("AGENT_NOT_FOUND", "Target agent not found"))?;
+        if agent.archived() {
+            return Err(("AGENT_UNAVAILABLE", "Target agent is archived"));
+        }
+        if agent.hidden() || agent.parent_agent_id().is_some() {
+            return Err(("AGENT_NOT_FOUND", "Target agent not found"));
+        }
+        let session = self
+            .owned
+            .session_store
+            .get_session(agent.session_id())
+            .map_err(|_| ("AGENT_NOT_FOUND", "Target Room not found"))?;
+        if session.status() == crate::session::SessionStatus::Ended
+            || (session.is_hidden() && session.assistant().is_none())
+            || !self.acts_for_room_owner(&session, owner)
+        {
+            return Err(("AGENT_NOT_FOUND", "Target agent not found"));
+        }
+        if let Some(requested_room_id) = room_id.map(str::trim).filter(|room| !room.is_empty()) {
+            if requested_room_id != session.id() {
+                return Err((
+                    "INVALID_ARGUMENT",
+                    "roomId does not match the target agent's Room",
+                ));
+            }
+        }
+        let source_attachment_id = self
+            .owned
+            .ensure_agent_trigger_attachment(session.id())
+            .map_err(|_| ("PROMPT_FAILED", "Could not attach prompt source to Room"))?;
+        let prompt_id = self.owned.session_store.reserve_prompt_id();
+        Ok((session.id().to_owned(), source_attachment_id, prompt_id))
+    }
+
+    pub(crate) async fn submit_app_agent_prompt(
+        &self,
+        session_id: String,
+        prompt: crate::session::PromptQueueItem,
+    ) -> Result<String, DaemonError> {
+        let mut submission = self
+            .submit_prepared_agent_trigger_prompt(
+                crate::app::KernelPreparedPromptSubmission {
+                    session_id,
+                    prompt,
+                    force_queue: false,
+                    refresh_projection: true,
+                },
+                None,
+            )
+            .await?;
+        let prompt_id = match &submission.outcome {
+            crate::session::PromptSubmissionOutcome::Started { prompt } => {
+                if let Some(runtime_dispatch) = submission.dispatch.as_ref() {
+                    self.start_active_turn_with_trace_id(
+                        &runtime_dispatch.session_id,
+                        &runtime_dispatch.agent_id,
+                        prompt.id(),
+                        &runtime_dispatch.provider_run_id,
+                        "app-agent-prompt",
+                    );
+                }
+                prompt.id().to_owned()
+            }
+            crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt.id().to_owned(),
+        };
+        if let Some(runtime_dispatch) = submission.dispatch.take() {
+            self.spawn_prompt_dispatch(runtime_dispatch, self.provider_runtime_lanes.clone());
+        }
+        if let Some(remote_dispatch) = submission.remote_dispatch.take() {
+            self.spawn_remote_prompt_dispatch(remote_dispatch);
+        }
+        Ok(prompt_id)
+    }
+
     async fn submit_prepared_prompt_authorized(
         &self,
         mut prepared: crate::app::KernelPreparedPromptSubmission,

@@ -27,6 +27,8 @@ pub(crate) const DEVICE_NOTICE_PREFIX: &str = "device:";
 const DEVICE_NOTICE_PATTERN: &str = "device:*";
 /// Origin prefix of the notices the kernel raises from what its presence source tells (row 682).
 pub(crate) const KERNEL_PRESENCE_NOTICE_PREFIX: &str = "kernel-presence:";
+/// Origin prefix of FYI notices posted by installed Chariox Apps (`host.notify_person`, Row 1403).
+pub(crate) const APP_NOTIFY_NOTICE_PREFIX: &str = "app-notify:";
 const WORKFLOW_START_NOTICE_PATTERN: &str = "workflow-start:*";
 const CARD_STATE: &str = "person_inbox.card_state";
 const MUTE: &str = "person_inbox.mute";
@@ -75,6 +77,10 @@ impl StoredNotice {
 
     pub(crate) fn is_device(&self) -> bool {
         self.session_id.is_empty() && self.agent_id.starts_with(DEVICE_NOTICE_PREFIX)
+    }
+
+    pub(crate) fn is_app_notice(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(APP_NOTIFY_NOTICE_PREFIX)
     }
 
     /// A notice the kernel raised about a machine, the connected service's or its own, in the
