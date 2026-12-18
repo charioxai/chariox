@@ -139,7 +139,7 @@ export class MailActions {
 
   viewAccount() {
     const accounts = this.db.listAccounts();
-    return { account: accounts.length === 1 ? accounts[0].id : '' };
+    return { account: accounts.length === 1 ? accounts[0].vaultAccountLabel || accounts[0].id : '' };
   }
 
   // ---- Backend confirmation previews (<= 12 plain text rows) ----

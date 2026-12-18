@@ -8,7 +8,7 @@ import {
   ACTOR_COLORS,
   validateMailPort,
 } from './utils.mjs';
-import { formatAccountGrantCommand } from '../setup-helpers.mjs';
+import { normalizeAccountSlug } from '../setup-helpers.mjs';
 
 const GOOGLE_DEFAULT_CONFIG = Object.freeze({
   providerId: 'google',
@@ -146,7 +146,7 @@ export function createSettingsController({
   });
 
   // ---- Tab 1: Add Account (Google-first in plain words; server details tucked behind Manual setup) ----
-  function renderSetupTab(panel) {
+  function renderSetupTab(panel, state = null) {
     if (!panel) return;
     activeOAuthCleanup?.();
     panel.replaceChildren();
@@ -250,9 +250,6 @@ export function createSettingsController({
     const smtpPort = mkField('SMTP port', 'number', '465');
     smtpRow.append(smtpHost.wrap, smtpPort.wrap);
 
-    const grantHint = document.createElement('div');
-    grantHint.className = 'setup-grant-hint hidden';
-
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
     saveBtn.className = 'btn-secondary';
@@ -265,7 +262,6 @@ export function createSettingsController({
       authField,
       imapRow,
       smtpRow,
-      grantHint,
       saveBtn,
     );
 
@@ -284,7 +280,20 @@ export function createSettingsController({
         : 'Use an app password stored in Chariox Vault to connect this account.';
     };
 
-    const applyConfig = (cfg = {}, { expandManual = false, grantCmd = null } = {}) => {
+    const defaultVaultLabelFor = (email, explicitLabel = '') => {
+      if (explicitLabel) return normalizeAccountLabel(explicitLabel, 'mail-acct');
+      const localPart = email.split('@')[0] || '';
+      const candidate = normalizeAccountLabel(localPart, 'mail-acct');
+      const normalizedEmail = email.trim().toLowerCase();
+      const collision = (state?.accounts ?? []).some(
+        (a) =>
+          (a.id === candidate || a.vaultAccountLabel === candidate) &&
+          String(a.email || '').trim().toLowerCase() !== normalizedEmail,
+      );
+      return collision && normalizedEmail ? normalizeAccountSlug(normalizedEmail) : candidate;
+    };
+
+    const applyConfig = (cfg = {}, { expandManual = false } = {}) => {
       activeOAuthCleanup?.();
       activeCfg = cfg;
       // Discovery names the route the provider wants as `recommendedAuth` (Gmail: oauth2): start on it when Mail can sign in
@@ -301,22 +310,12 @@ export function createSettingsController({
       activeProviderLabel = OAUTH_PROVIDER_LABELS[activeProviderId] || 'Google';
 
       const email = emailInput.value.trim();
-      const localPart = email.split('@')[0] || '';
-      vaultLabel.inp.value =
-        cfg.vaultAccountLabel || localPart.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'mail-acct';
+      vaultLabel.inp.value = defaultVaultLabelFor(email, cfg.vaultAccountLabel || '');
       imapHost.inp.value = cfg.imap?.host || '';
       imapPort.inp.value = String(cfg.imap?.port || 993);
       smtpHost.inp.value = cfg.smtp?.host || '';
       smtpPort.inp.value = String(cfg.smtp?.port || 465);
       authSel.value = authKind;
-
-      if (grantCmd) {
-        grantHint.textContent = `CLI grant: ${grantCmd}`;
-        grantHint.classList.remove('hidden');
-      } else {
-        grantHint.textContent = '';
-        grantHint.classList.add('hidden');
-      }
 
       syncAuthButtons();
       manualDetails.open = Boolean(expandManual);
@@ -353,15 +352,20 @@ export function createSettingsController({
       if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
       const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
       if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
-      const id = `acc-${email.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 48)}`;
+      // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount
+      // and GrantAppStanding so standing send_message grants match mail_send({ accountId }).
+      const vaultAccountLabel = normalizeAccountLabel(
+        accountLabelOverride || vaultLabel.inp.value || defaultVaultLabelFor(email),
+        'mail-default',
+      );
+      const id = vaultAccountLabel;
       await callBackend('mail_account_register', {
         id,
         email,
         displayName: displayName.inp.value.trim(),
         color: ACTOR_COLORS[0].hex,
         authKind: authSel.value,
-        vaultAccountLabel:
-          accountLabelOverride || normalizeAccountLabel(vaultLabel.inp.value, 'mail-default'),
+        vaultAccountLabel,
         vaultBindingId: vaultBindingIdOverride || '',
         providerId: activeCfg.providerId || 'generic',
         imap: {
@@ -401,8 +405,7 @@ export function createSettingsController({
         return;
       }
       if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value === 'mail-acct') {
-        vaultLabel.inp.value =
-          email.split('@')[0].replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'mail-acct';
+        vaultLabel.inp.value = defaultVaultLabelFor(email);
       }
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
       if (!checkImap.ok) {
@@ -549,8 +552,7 @@ export function createSettingsController({
         if (res?.found || res?.imap) {
           const isProviderOAuth =
             offersProviderSignIn(res) && (res.recommendedAuth === 'oauth2' || Boolean(res.oauth));
-          const grantCmd = isProviderOAuth ? null : formatAccountGrantCommand(email, res);
-          applyConfig(res, { expandManual: !isProviderOAuth, grantCmd });
+          applyConfig(res, { expandManual: !isProviderOAuth });
           statusMsg.textContent = isProviderOAuth
             ? `Ready to sign in with ${activeProviderLabel}.`
             : 'Review your account details in Manual setup below to connect.';
@@ -1084,7 +1086,7 @@ export function createSettingsController({
   }
 
   function render(state) {
-    renderSetupTab(panelsByTab.setup);
+    renderSetupTab(panelsByTab.setup, state);
     renderAccountsTab(panelsByTab.accounts, state);
     renderDisplayAndSyncTab(panelsByTab.display, state);
     renderPrivacyTab(panelsByTab.privacy, state);

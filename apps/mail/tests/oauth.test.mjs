@@ -659,7 +659,7 @@ describe('Add Account on a phone: what the screen shows', () => {
     assert.match(block, /white-space:\s*nowrap/);
   });
 
-  it('a provider with a Sign in button shows no CLI grant command; an app-password provider still shows it in Manual setup', async () => {
+  it('row 1354: neither OAuth nor app-password Manual setup prints raw CLI grant commands in person-facing UI', async () => {
     const allText = (node) => walk(node, (n) => typeof n.textContent === 'string' && n.textContent.length > 0).map((n) => n.textContent).join('\n');
     const gmail = await offlineDiscovery('alice@gmail.com');
     await withSettingsForm(
@@ -678,9 +678,90 @@ describe('Add Account on a phone: what the screen shows', () => {
         const manual = walk(setupPanel, (n) => n.tagName === 'DETAILS')[0];
         assert.ok(manual, 'manual setup disclosure exists');
         assert.equal(manual.open, true, 'app-password discovery expands Manual setup');
-        assert.match(allText(manual), /CLI grant: \/app account grant /);
+        assert.doesNotMatch(allText(setupPanel), /CLI grant:|\/app account grant/);
+        assert.match(allText(manual), /app password stored in Chariox Vault/i);
       },
     );
+  });
+
+  it('row 1327: UI registers accounts with kernel vaultAccountLabel as id so standing grants match', async () => {
+    const registered = [];
+    await withSettingsForm(
+      async (method, input) => {
+        if (method === 'mail_setup_discover') {
+          return {
+            found: true,
+            source: 'autoconfig',
+            providerId: 'generic',
+            recommendedAuth: 'app_password',
+            imap: { host: 'imap.example.com', port: 993 },
+            smtp: { host: 'smtp.example.com', port: 465 },
+          };
+        }
+        if (method === 'mail_account_register') {
+          registered.push(input);
+          return { registered: true, account: input };
+        }
+        return undefined;
+      },
+      async ({ setupPanel }) => {
+        const saveBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+        assert.ok(saveBtn, 'Save account button exists');
+        await saveBtn.click();
+        assert.equal(registered.length, 1);
+        assert.equal(registered[0].vaultAccountLabel, 'alice');
+        assert.equal(
+          registered[0].id,
+          registered[0].vaultAccountLabel,
+          'UI-registered account id must match vaultAccountLabel so kernel GrantAppStanding matches mail_send(accountId)',
+        );
+      },
+    );
+
+    // Adding a second account with the same local part disambiguates to a unique kernel-valid slug.
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const reg2 = [];
+      const setupPanel = makeEl('div');
+      const controller = createSettingsController({
+        modalEl: makeEl('div'),
+        tabsEl: makeEl('div'),
+        panelsByTab: { setup: setupPanel },
+        closeBtnEl: makeEl('button'),
+        callBackend: async (method, input) => {
+          if (method === 'mail_setup_discover') {
+            return {
+              found: true,
+              source: 'autoconfig',
+              providerId: 'generic',
+              recommendedAuth: 'app_password',
+              imap: { host: 'imap.work.com', port: 993 },
+              smtp: { host: 'smtp.work.com', port: 465 },
+            };
+          }
+          if (method === 'mail_account_register') {
+            reg2.push(input);
+            return { registered: true, account: input };
+          }
+          return undefined;
+        },
+        callbacks: {},
+      });
+      controller.open(
+        { accounts: [{ id: 'alice', email: 'alice@gmail.com', vaultAccountLabel: 'alice' }], preferences: {}, availableActions: [] },
+        'setup',
+        { email: 'alice@work.com' },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      const saveBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+      await saveBtn.click();
+      assert.equal(reg2.length, 1);
+      assert.equal(reg2[0].vaultAccountLabel, 'alice-work-com');
+      assert.equal(reg2[0].id, 'alice-work-com');
+    } finally {
+      globalThis.document = origDocument;
+    }
   });
 
   it('starts Google-first in plain words with Manual setup collapsed and zero technical jargon visible', async () => {
