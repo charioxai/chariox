@@ -162,16 +162,46 @@ impl KernelRuntimeState {
                 let mut _unkeyed_guard: Option<
                     crate::runtime::client_app_view_handoff::UnkeyedCallGuard,
                 > = None;
-                if let Some(operation_id) = request.operation_id.as_deref() {
-                    if operation_id.is_empty()
-                        || operation_id.len() > 128
-                        || request
-                            .scope_id
-                            .as_deref()
-                            .is_some_and(|scope| scope.is_empty() || scope.len() > 128)
-                    {
-                        return Ok(failed(AppRequestErrorCode::InvalidRequest));
+                // Bypass durable receipt persistence ONLY for tools verified as BOTH
+                // `idempotentTools` AND `UiActionEffect::Read` in the signed release (never for
+                // idempotent writes). Validate operation/scope bounds identically, then route
+                // verified pure reads through `admit_unkeyed_call` so `PreparingUpdate` barriers
+                // still drain and fence them cleanly.
+                let mut is_disposable_read = false;
+                let keyed_operation_id = match request.operation_id.as_deref() {
+                    Some(operation_id) => {
+                        if operation_id.is_empty()
+                            || operation_id.len() > 128
+                            || request
+                                .scope_id
+                                .as_deref()
+                                .is_some_and(|scope| scope.is_empty() || scope.len() > 128)
+                        {
+                            return Ok(failed(AppRequestErrorCode::InvalidRequest));
+                        }
+                        let no_mutation_preconditions = request.prepare_save != Some(true)
+                            && request.expected_state_revision.is_none()
+                            && request.draft_ref.is_none();
+                        let is_verified_pure_read = no_mutation_preconditions
+                            && instances.is_verified_read_only_idempotent(
+                                owner,
+                                &binding.installation,
+                                binding.generation,
+                                &request.method,
+                            );
+                        is_disposable_read = !is_verified_pure_read
+                            && no_mutation_preconditions
+                            && instances.is_verified_read_only(
+                                owner,
+                                &binding.installation,
+                                binding.generation,
+                                &request.method,
+                            );
+                        (!is_verified_pure_read).then_some(operation_id)
                     }
+                    None => None,
+                };
+                if let Some(operation_id) = keyed_operation_id {
                     let draft_ref = match request.draft_ref.as_ref() {
                         Some(draft) => match convert_draft_ref(draft) {
                             Ok(converted) => Some(converted),
@@ -212,7 +242,11 @@ impl KernelRuntimeState {
                             expected_state_revision: request.expected_state_revision.clone(),
                             draft_ref,
                         };
-                    match handoff.admit_mutation(&admission_request, unix_now_ms()) {
+                    match handoff.admit_mutation_with_disposable_read(
+                        &admission_request,
+                        is_disposable_read,
+                        unix_now_ms(),
+                    ) {
                         Ok(crate::runtime::client_app_view_handoff::AdmissionDecision::Admitted(
                             _,
                         )) => {
@@ -925,6 +959,19 @@ impl KernelRuntimeState {
             panel: Default::default(),
             logical_tab: None,
         };
+        let read_only_idempotent: std::collections::HashSet<String> =
+            assets.read_only_idempotent_tools.iter().cloned().collect();
+        let read_only: std::collections::HashSet<String> =
+            assets.read_only_tools.iter().cloned().collect();
+        self.app_control()
+            .user_views()
+            .remember_tool_read_classification(
+                owner,
+                installation,
+                assets.generation,
+                read_only_idempotent,
+                read_only,
+            );
         let (entry, assets) = view_assets(assets);
         Ok((binding, AppFrontendBundle { entry, assets,
             content_security_policy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts allow-same-origin allow-forms".into(),
