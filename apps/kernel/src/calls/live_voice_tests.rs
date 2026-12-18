@@ -1315,3 +1315,161 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
         );
     }
 }
+
+#[test]
+fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoken_summary() {
+    let context = super::context::CallContext {
+        owner_name: Some("Miguel".into()),
+        owner_numbers: vec!["+15550100".into()],
+        party: super::context::CallParty::Unknown,
+        contacts: Vec::new(),
+        total_contacts: 0,
+    };
+    let raw_instruction =
+        "Agent agent-795369cf1a41f30bb546c64d8a7e90e9 asks you to call +15550199: \
+         Listen carefully to Alex's message, answer briefly, and summarize. \
+         Ask for Alex's full name, topic and callback number. \
+         If agent-2 follows up, call +15550188. Then summarize the call.";
+    let brief = super::live_voice::LiveVoiceBrief {
+        greeting: super::agent_call::DISCLOSURE_OUTGOING,
+        incoming: false,
+        instruction: raw_instruction,
+        context: &context,
+    };
+    let instructions = super::live_voice::live_voice_instructions(&brief);
+    let lower = instructions.to_ascii_lowercase();
+
+    assert!(
+        !lower.contains("agent-795369") && !lower.contains("agent-2"),
+        "live voice instructions must never leak internal agent IDs: {instructions}"
+    );
+    assert!(
+        !instructions.contains("+15550199")
+            && !instructions.contains("15550199")
+            && !instructions.contains("+15550188"),
+        "live voice instructions must never leak raw phone numbers: {instructions}"
+    );
+    assert!(
+        !lower.contains("asks you to call"),
+        "live voice instructions must strip request_call routing preamble: {instructions}"
+    );
+    assert!(
+        !lower.contains("then summarize") && !lower.contains("write 'likely scam' in the summary"),
+        "live voice instructions must never ask the speech model to produce a summary: {instructions}"
+    );
+    assert!(
+        instructions.contains("Listen carefully to Alex's message, answer briefly."),
+        "real call goal must stay intact: {instructions}"
+    );
+    assert!(
+        instructions.contains("spoken directly aloud to the caller")
+            && instructions.contains("Never say or append \"Summary:\""),
+        "live voice instructions must explicitly forbid speaking summaries aloud: {instructions}"
+    );
+    assert_eq!(
+        super::live_voice::sanitize_live_voice_instruction(
+            "The person asks you to call +15550177: Ask when they open. Then summarize what they said."
+        ),
+        "Ask when they open."
+    );
+    assert_eq!(
+        super::live_voice::sanitize_live_voice_instruction(
+            "Ask whether the price is $19.99 and email sales@example.com or check https://example.com/status.html."
+        ),
+        "Ask whether the price is $19.99 and email sales@example.com or check https://example.com/status.html."
+    );
+    assert_eq!(
+        super::live_voice::sanitize_live_voice_instruction(
+            "Confirm $19.99 with sales@example.com. Then summarize the call."
+        ),
+        "Confirm $19.99 with sales@example.com."
+    );
+}
+
+#[test]
+fn strip_spoken_summary_tail_removes_labeled_summary_without_touching_normal_speech() {
+    use super::agent_call::strip_spoken_summary_tail;
+
+    assert_eq!(
+        strip_spoken_summary_tail(
+            "I'll pass that along. Summary: Alex asked if tomorrow at 10 works."
+        ),
+        "I'll pass that along."
+    );
+    assert_eq!(
+        strip_spoken_summary_tail("I'll pass that along.\nSUMMARY: Caller wants a callback."),
+        "I'll pass that along."
+    );
+    assert_eq!(strip_spoken_summary_tail("Summary: Alex called."), "");
+    assert_eq!(
+        strip_spoken_summary_tail("Could you give me a quick summary of what you need?"),
+        "Could you give me a quick summary of what you need?"
+    );
+}
+
+#[tokio::test]
+async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() {
+    use super::modem::ModemBackend as _;
+
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "no-spoken-summary-loopback",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let binding = AgentBinding {
+        owner_id: OWNER.into(),
+        live_voice: phone.live_voice.clone(),
+        session_id: "phone-room".into(),
+        agent_id: "call-agent".into(),
+        instruction: "Agent agent-795369cf1a41f30bb546c64d8a7e90e9 asks you to call +15550199: \
+             Take Alex's message. Then summarize the call."
+            .into(),
+        opening: None,
+        context: super::context::CallContext {
+            owner_name: Some("Miguel".into()),
+            owner_numbers: vec!["+15550100".into()],
+            party: super::context::CallParty::Unknown,
+            contacts: Vec::new(),
+            total_contacts: 0,
+        },
+    };
+    let person = CallActor::Person {
+        client: "phone".into(),
+    };
+    let super::book::PlaceOutcome::Placed(_) = phone
+        .service
+        .place_for_agent("+15550199", binding, person)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Placed outcome");
+    };
+    let dialled = phone.modem.list_calls("0").await.unwrap().remove(0);
+    phone.modem.remote_answer("0", &dialled.id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+
+    let session = voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"].is_string()
+        })
+        .await;
+    let instructions = session["session"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("Hello, this is Miguel's automated assistant calling for Miguel."),
+        "outgoing disclosure must introduce itself on behalf of the owner: {instructions}"
+    );
+    assert!(!instructions.contains("agent-795369"), "{instructions}");
+    assert!(!instructions.contains("15550199"), "{instructions}");
+    assert!(!instructions.contains("asks you to call"), "{instructions}");
+    assert!(!instructions.contains("Then summarize"), "{instructions}");
+    assert!(
+        instructions.contains("Take Alex's message."),
+        "{instructions}"
+    );
+}
