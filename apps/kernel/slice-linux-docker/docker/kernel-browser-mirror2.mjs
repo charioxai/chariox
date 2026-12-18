@@ -844,12 +844,18 @@ export class Mirror2 {
       assertDocument();
       if (source.resync) { reset = true; source = await read(); }
       this.register(stream, source);
-      // A pointer press's focus/selection alone waits for the rest of its click (the page's next frame).
-      if (!reset && source.pressed > 0 && !source.ops?.length) {
+      const holdPressed = async () => {
+        if (reset || !(source.pressed > 0) || source.ops?.length || moved()) return;
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-        const more = await processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${source.pressed},true)` : `${world.ref}.waitDrain(${source.pressed})`, true));
+        const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${source.pressed},true)` : `${world.ref}.waitDrain(${source.pressed})`, true);
+        const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
+        if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+        const more = await processDelta(drained);
+        assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); } else { this.register(stream, more); source = this.merge(source, more); }
-      }
+      };
+      // A pointer press or completed click's focus/selection alone waits up to one frame for the overlay it renders.
+      await holdPressed();
       // An opted-in viewer can prepare DOM/CSS before the font bytes arrive;
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
@@ -886,6 +892,8 @@ export class Mirror2 {
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world, false);
       }
+      // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
+      if (!this.empty(stream, source)) await holdPressed();
       yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();
     } catch (error) {
       assertNotCancelled(signal);
