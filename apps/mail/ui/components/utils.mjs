@@ -646,6 +646,7 @@ export function buildReaderIframeSpec(rawHtml, {
   palette = null,
   fixedWidth = false,
   zoomPercent = 100,
+  baseFontSizePx = 14,
 } = {}) {
   const csp = buildSafeHtmlCsp();
   const { html, blockedCount, extractedCss } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
@@ -657,7 +658,9 @@ export function buildReaderIframeSpec(rawHtml, {
   const fontFamily = fixedWidth
     ? '"Bitstream Vera Sans Mono", "SFMono-Regular", ui-monospace, monospace'
     : '"Instrument Sans", "Avenir Next", -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
-  const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
+  const basePx = Math.max(12, Number(baseFontSizePx) || 14);
+  const fontSizePx = Math.round((basePx * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
+  const noteFontSizePx = basePx >= 16 ? 14 : 11;
 
   const scheme = isDark ? 'dark' : 'light';
   const baseCss = [
@@ -665,7 +668,7 @@ export function buildReaderIframeSpec(rawHtml, {
     '@layer reader-base {',
     `html,body{margin:0;padding:0;color-scheme:${scheme};background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
     `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
-    `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:11px;line-height:1.3;opacity:0.8;}`,
+    `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:${noteFontSizePx}px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:"Bitstream Vera Sans Mono","SFMono-Regular",ui-monospace,monospace;white-space:pre-wrap;}`,
     '}',
