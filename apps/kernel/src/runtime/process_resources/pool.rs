@@ -1263,6 +1263,30 @@ impl Pool {
             stopped_at.insert(key, Instant::now());
         }
     }
+
+    /// Whether pool-wide pressure, throttling, or active launch reservations
+    /// require watchers to stay on full-cadence sampling instead of backing off.
+    pub(super) fn is_busy_for_idle_backoff(&self) -> bool {
+        if !self
+            .launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            || !self
+                .launch_waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || self
+                .throttled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            return true;
+        }
+        self.protection().memory && self.host && self.under_pressure()
+    }
 }
 
 /// Top other memory-using programs on the machine (excluding `exclude_pid`),
