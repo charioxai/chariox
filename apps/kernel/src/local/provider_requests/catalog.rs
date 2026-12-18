@@ -148,7 +148,9 @@ pub(crate) fn load_provider_catalog_for(
             "antigravity",
             &antigravity_profile.profile_id,
         )?;
-        let antigravity_catalog = crate::provider::antigravity_provider_catalog(
+        let cache_root = config.private_runtime_state_root();
+        let antigravity_catalog = crate::provider::antigravity_provider_catalog_cached(
+            &cache_root,
             &antigravity_profile.owner_user_id,
             &antigravity_profile.profile_id,
             &antigravity_environment,
