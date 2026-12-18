@@ -151,27 +151,17 @@ fn shell_text(card: &PersonInboxCard) -> ShellText {
     }
 }
 
-/// Whether an Inbox card is banner-worthy (docs/NOTIFICATION_CENTER_PLAN.md §17.5, Row 1226):
-/// needs-you cards, call/SMS cards (App rule Banner and sound), and unread high-priority notices.
-/// Normal notices, read notices, and snoozed cards stay in the center without raising a banner
-/// or waking a locked phone.
+/// Whether an Inbox card is banner-worthy (Row 1226 / L21): needs-you cards and all unread,
+/// unsnoozed notices (Apps like ToDo/Mail/SMS, Room agents, Assistants, system alerts).
+/// Read notices and snoozed cards stay in the center without raising a banner or waking a
+/// locked phone.
 pub(crate) fn is_banner_worthy(card: &PersonInboxCard) -> bool {
     if card.snoozed_until_ms.is_some() {
         return false;
     }
     match &card.body {
         PersonInboxCardBody::NeedsYou { .. } => true,
-        PersonInboxCardBody::Notice(notice) => {
-            if notice.read {
-                return false;
-            }
-            notice.priority == PersonInboxPriority::High
-                || notice.card_type == "incoming_sms_notice_origin_kernel"
-                || matches!(
-                    notice.action,
-                    Some(PersonInboxNoticeAction::OpenMessages { .. })
-                )
-        }
+        PersonInboxCardBody::Notice(notice) => !notice.read,
     }
 }
 
@@ -739,58 +729,107 @@ mod tests {
     }
 
     #[test]
-    fn normal_notices_are_not_banner_worthy_while_needs_you_sms_and_high_notices_are() {
-        let mk_notice =
-            |priority: PersonInboxPriority, card_type: &str, read: bool| PersonInboxCard {
-                card_id: format!("n-{card_type}-{priority:?}-{read}"),
-                session_id: "sess-1".into(),
-                snoozed_until_ms: None,
-                origin: crate::local::PersonInboxCardOriginInfo {
-                    kind: crate::local::PersonInboxCardOriginKind::Chariox,
-                    label: "Chariox".into(),
-                    app_id: None,
-                    app_name: None,
-                    agent_id: None,
-                    agent_name: None,
-                    room_title: None,
-                    item_target: None,
-                },
-                delivery: crate::local::PersonInboxDelivery::BannerAndSound,
-                body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
-                    card_type: card_type.into(),
-                    agent_id: "agent-1".into(),
-                    agent_name: Some("Helper".into()),
-                    title: "Update".into(),
-                    body: Some("Details".into()),
-                    link: None,
-                    origin: crate::local::PersonInboxNoticeOrigin::Agent,
-                    action: None,
-                    priority,
-                    created_at_ms: 1,
-                    read,
-                    seen_at_ms: None,
-                    folded: 0,
-                }),
-            };
-        assert!(!is_banner_worthy(&mk_notice(
+    fn unread_normal_and_high_notices_and_needs_you_are_banner_worthy_while_read_and_snoozed_are_not(
+    ) {
+        let mk_notice = |origin: crate::local::PersonInboxNoticeOrigin,
+                         agent_id: &str,
+                         priority: PersonInboxPriority,
+                         card_type: &str,
+                         read: bool,
+                         snoozed_until_ms: Option<u64>| PersonInboxCard {
+            card_id: format!("n-{origin:?}-{card_type}-{priority:?}-{read}"),
+            session_id: "sess-1".into(),
+            snoozed_until_ms,
+            origin: crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::Chariox,
+                label: "Chariox".into(),
+                app_id: None,
+                app_name: None,
+                agent_id: None,
+                agent_name: None,
+                room_title: None,
+                item_target: None,
+            },
+            delivery: crate::local::PersonInboxDelivery::BannerAndSound,
+            body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
+                card_type: card_type.into(),
+                agent_id: agent_id.into(),
+                agent_name: Some("Helper".into()),
+                title: "Update".into(),
+                body: Some("Details".into()),
+                link: None,
+                origin,
+                action: None,
+                priority,
+                created_at_ms: 1,
+                read,
+                seen_at_ms: None,
+                folded: 0,
+            }),
+        };
+        assert!(is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Agent,
+            "agent-1",
             PersonInboxPriority::Normal,
             "agent_notice",
-            false
-        )));
-        assert!(is_banner_worthy(&mk_notice(
-            PersonInboxPriority::High,
-            "agent_notice",
-            false
+            false,
+            None,
         )));
         assert!(!is_banner_worthy(&mk_notice(
-            PersonInboxPriority::High,
+            crate::local::PersonInboxNoticeOrigin::Agent,
+            "agent-1",
+            PersonInboxPriority::Normal,
             "agent_notice",
-            true
+            true,
+            None,
         )));
         assert!(is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Kernel,
+            "app-notify:inst-todo",
+            PersonInboxPriority::Normal,
+            "notify_person_notice_origin_agent",
+            false,
+            None,
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Kernel,
+            "app:com.chariox.mail",
+            PersonInboxPriority::Normal,
+            "app_notification_notice_origin_app",
+            false,
+            None,
+        )));
+        assert!(!is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Kernel,
+            "app-notify:inst-todo",
+            PersonInboxPriority::Normal,
+            "notify_person_notice_origin_agent",
+            false,
+            Some(99_999),
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Agent,
+            "agent-1",
+            PersonInboxPriority::High,
+            "agent_notice",
+            false,
+            None,
+        )));
+        assert!(!is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Agent,
+            "agent-1",
+            PersonInboxPriority::High,
+            "agent_notice",
+            true,
+            None,
+        )));
+        assert!(is_banner_worthy(&mk_notice(
+            crate::local::PersonInboxNoticeOrigin::Kernel,
+            "sms:thread-1",
             PersonInboxPriority::Normal,
             "incoming_sms_notice_origin_kernel",
-            false
+            false,
+            None,
         )));
         let needs_you = PersonInboxCard {
             card_id: "need-1".into(),
