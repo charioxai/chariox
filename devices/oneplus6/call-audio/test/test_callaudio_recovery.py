@@ -254,6 +254,82 @@ class CallAudioRecoveryTest(unittest.TestCase):
             (False, False),
         )
 
+    def test_steady_idle_sleeps_long_with_zero_mmcli_or_busctl_forks(self):
+        now = [1000.0]
+        list_calls_count = [0]
+        probes = []
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                return True
+
+        def fake_list_calls():
+            list_calls_count[0] += 1
+            return (False, False)
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=fake_list_calls,
+            sync_mode=lambda: None,
+            clock=lambda: now[0],
+        )
+
+        # Steady idle: select() sleeps for STEADY_IDLE_INTERVAL_S (300 s), NOT 2 s,
+        # and a timeout does NOT poll ModemManager.
+        timeout = ringd.compute_select_timeout(
+            sched, ring_proc_active=False, audio_mode=0, now=now[0]
+        )
+        self.assertGreaterEqual(timeout, sched.STEADY_IDLE_INTERVAL_S - 0.01)
+        self.assertFalse(ringd.should_check_modem_on_timeout(False, 0, sched))
+
+        # Across 299 s of steady idle, zero mmcli / busctl calls happen.
+        now[0] += 299.0
+        sched.tick_timers(audio_mode=0, ring_proc_active=False)
+        self.assertEqual(list_calls_count[0], 0)
+        self.assertEqual(probes, [])
+
+        # Safety-net idle watchdog still runs at STEADY_IDLE_INTERVAL_S (300 s).
+        now[0] += 2.0
+        sched.tick_timers(audio_mode=0, ring_proc_active=False)
+        self.assertEqual(list_calls_count[0], 1)
+        self.assertEqual(probes, [("idle-watchdog", 0)])
+
+        # Active ringing or active call retains fast timeout and modem checking.
+        self.assertLessEqual(
+            ringd.compute_select_timeout(sched, ring_proc_active=True, audio_mode=0, now=now[0]),
+            0.4,
+        )
+        self.assertTrue(ringd.should_check_modem_on_timeout(True, 0, sched))
+        self.assertLessEqual(
+            ringd.compute_select_timeout(sched, ring_proc_active=False, audio_mode=1, now=now[0]),
+            2.0,
+        )
+        self.assertTrue(ringd.should_check_modem_on_timeout(False, 1, sched))
+
+    def test_modem_dbus_filter_wakes_only_on_voice_call_events(self):
+        for call_line in (
+            "/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallAdded "
+            "(objectpath '/org/freedesktop/ModemManager1/Call/5',)",
+            "/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallDeleted "
+            "(objectpath '/org/freedesktop/ModemManager1/Call/5',)",
+            "/org/freedesktop/ModemManager1/Call/5: org.freedesktop.ModemManager1.Call.StateChanged (1, 4, 2)",
+            "/org/freedesktop/ModemManager1/Call/5: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.ModemManager1.Call', {'State': <4>}, @as [])",
+        ):
+            self.assertTrue(ringd.is_modem_call_event(call_line), call_line)
+
+        for noise_line in (
+            "/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.StateChanged (10, 11, 0)",
+            "/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.ModemManager1.Modem.Signal', {'Lte': <{'rsrp': <-86.0>}>}, @as [])",
+            "/org/freedesktop/ModemManager1/Bearer/0: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.ModemManager1.Bearer', {'Stats': <{}>}, @as [])",
+            "/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.ModemManager1.Modem.Location', {}, @as [])",
+        ):
+            self.assertFalse(ringd.is_modem_call_event(noise_line), noise_line)
+
 
 if __name__ == "__main__":
     unittest.main()
