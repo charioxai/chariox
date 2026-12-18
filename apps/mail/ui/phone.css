@@ -52,10 +52,37 @@
     display: none;
   }
   :root {
+    --text-2xs: 14px;
+    --text-xs: 14px;
+    --text-sm: 16px;
+    --text-md: 16px;
+    --text-lg: 18px;
+    --text-xl: 20px;
+    --text-2xl: 24px;
+    --text-3xl: 28px;
+    --control-font-size: var(--text-sm);
     --control-height-sm: 44px;
     --control-height: 44px;
     --control-height-lg: 48px;
     --phone-touch-min: 44px;
+  }
+
+  .rail-chevron,
+  .folder-indicator,
+  .addr-chip button,
+  .triage-badge,
+  .triage-snippet,
+  .outbox-sub {
+    font-size: var(--text-xs);
+  }
+
+  .rail-chevron {
+    width: 20px;
+    height: 20px;
+  }
+
+  .star-btn {
+    font-size: var(--text-lg);
   }
 
   /* Single-pane navigation stack: drawer | list | reader */

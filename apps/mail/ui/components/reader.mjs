@@ -260,11 +260,13 @@ export function createReaderView({
         const missing = blockedImageUrls(msg.sanitizedHtmlExcerpt).filter((url) => !state.loadedImages?.has(url));
         if (missing.length) callbacks.onLoadRemoteImages?.(missing);
       }
+      const isPhoneViewport = typeof window !== 'undefined' && window.innerWidth < 768;
       const spec = buildReaderIframeSpec(msg.sanitizedHtmlExcerpt, {
         loadedImages: remoteAllowed ? state.loadedImages : null,
         readerTheme: resolvedTheme,
         fixedWidth,
         zoomPercent,
+        baseFontSizePx: isPhoneViewport ? 16 : 14,
       });
       const iframe = document.createElement('iframe');
       iframe.className = 'reader-html-frame';
