@@ -24,7 +24,7 @@ fn room_history_and_machine_resource_protocol_shapes() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "b6814664c7c8e5837f8c1fefda4e5ff3eb46e9f2d8029ed05ad7eb39048d323d"
+        "3dc43cdd0fbec3bf3e31e8cbd608c95766791e16c3fc829b3a5d0896debb4e3d"
     );
 }
 use sha2::{Digest, Sha256};
@@ -66,6 +66,7 @@ fn room_workflows_protocol_439_shapes_are_versioned() {
                 run_id: "captured".into(),
                 created_before_ownership_tracking: false,
                 endpoint_id: "endpoint".into(),
+                registry_source: None,
                 status: crate::session::WorkflowRunStatus::Running,
                 can_pause: true,
                 can_resume: false,
@@ -176,6 +177,7 @@ fn historical_workflow_projection_protocol_snapshot() {
     let summary = crate::runtime::projection::RoomWorkflowRunSummary {
         run_id: "historical".into(),
         endpoint_id: "endpoint".into(),
+        registry_source: None,
         status: crate::session::WorkflowRunStatus::Running,
         created_before_ownership_tracking: true,
         can_pause: false,

@@ -9,6 +9,48 @@ pub(crate) struct WorkflowUserInvocation {
     pub(crate) user_id: String,
 }
 
+/// Durable identity for a cross-kernel workflow start (`StartRoomWorkflow`),
+/// written in the same SQLite transaction as workflow/gate admission so a retry
+/// after a crash before `peer_agent_requests` is saved recovers the original
+/// invocation instead of admitting a duplicate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PeerWorkflowStartRecord {
+    QueuedPrompt {
+        session_id: String,
+        workflow_id: String,
+        endpoint_id: String,
+        queue_item_id: String,
+    },
+    GateEntry {
+        session_id: String,
+        workflow_id: String,
+        endpoint_id: String,
+        entry_id: String,
+    },
+}
+
+fn peer_start_metadata_key(key: &str) -> String {
+    serde_json::to_string(&("workflow.peer_start", key)).expect("string tuple serializes")
+}
+
+pub(super) fn write_peer_start_in(
+    tx: &Transaction<'_>,
+    owner_id: &str,
+    key: &str,
+    record: &PeerWorkflowStartRecord,
+    now: u64,
+) -> Result<(), rusqlite::Error> {
+    let metadata_key = peer_start_metadata_key(key);
+    let encoded = serde_json::to_string(record).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    tx.execute(
+        "INSERT INTO durable_state_metadata(owner_id,metadata_key,metadata_value,updated_at_ms)
+         VALUES(?1,?2,?3,?4) ON CONFLICT(owner_id,metadata_key) DO NOTHING",
+        params![owner_id, metadata_key, encoded, now as i64],
+    )?;
+    Ok(())
+}
+
 fn metadata_key(session_id: &str, queue_item_id: &str) -> String {
     serde_json::to_string(&("workflow.user_invocation", session_id, queue_item_id))
         .expect("string tuple serializes")
@@ -53,6 +95,61 @@ impl std::fmt::Debug for WorkflowHistoryAuthority {
 }
 
 impl DurableKernelStateStore {
+    pub(crate) fn peer_workflow_start_record(
+        &self,
+        owner_id: &str,
+        key: &str,
+    ) -> Result<Option<PeerWorkflowStartRecord>, DaemonError> {
+        let metadata_key = peer_start_metadata_key(key);
+        let db = self.lock_connection("durable_state.read_peer_workflow_start")?;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT metadata_value FROM durable_state_metadata WHERE owner_id=?1 AND metadata_key=?2",
+                params![owner_id, metadata_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.read_peer_workflow_start",
+                message: error.to_string(),
+            })?;
+        raw.map(|value| {
+            serde_json::from_str::<PeerWorkflowStartRecord>(&value).map_err(|error| {
+                DaemonError::LocalTransport {
+                    operation: "durable_state.decode_peer_workflow_start",
+                    message: error.to_string(),
+                }
+            })
+        })
+        .transpose()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_all_peer_agent_request_answers_for_kernel_for_tests(
+        &self,
+        kernel: &str,
+    ) -> Result<usize, DaemonError> {
+        let db = rusqlite::Connection::open(&self.path).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.delete_peer_request_answer",
+                message: error.to_string(),
+            }
+        })?;
+        db.busy_timeout(std::time::Duration::from_millis(5_000))
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.delete_peer_request_answer",
+                message: error.to_string(),
+            })?;
+        db.execute(
+            "DELETE FROM peer_agent_requests WHERE sender_kernel_id=?1",
+            params![kernel],
+        )
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.delete_peer_request_answer",
+            message: error.to_string(),
+        })
+    }
+
     pub(crate) fn attach_workflow_history_authority(
         &self,
         config: crate::runtime::projection::DaemonConfigProjectionStore,

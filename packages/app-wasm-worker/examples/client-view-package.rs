@@ -31,7 +31,10 @@ fn main() {
             manifest.runtime.entry_path().to_owned(),
             view_signing::component(&core),
         ),
-        (manifest.ui.entry.clone(), std::fs::read(view).unwrap()),
+        (
+            manifest.ui.as_ref().expect("view entry").entry.clone(),
+            std::fs::read(view).unwrap(),
+        ),
     ]);
     for declared in [
         &manifest.tools,

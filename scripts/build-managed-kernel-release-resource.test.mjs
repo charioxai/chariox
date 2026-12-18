@@ -242,7 +242,11 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   printf 'chariox CLI\\n' > "$destination/chariox"
   printf 'libavcodec\\n' > "$destination/libavcodec.so.61"
   printf 'libavutil\\n' > "$destination/libavutil.so.59"
+  printf 'libva\\n' > "$destination/libva.so.2"
+  printf 'libva-drm\\n' > "$destination/libva-drm.so.2"
+  printf 'libdrm\\n' > "$destination/libdrm.so.2"
   printf 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\\n' > "$destination/COPYING.LGPLv2.1"
+  printf 'MIT License\\n' > "$destination/COPYING.VAAPI-MIT"
   printf 'FFmpeg 7.1.6 notice\\n' > "$destination/FFMPEG-NOTICE.txt"
   printf '{"buildx.build.ref":"%s"}\\n' "$build_ref" > "$metadata_path"
   exit 0
@@ -584,23 +588,28 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.ok(trace[6].startsWith(`--host ${buildkitEndpoint} inspect --type container --format `), trace[6])
   assert.doesNotMatch(trace.join("\n"), /--bootstrap|buildx create|buildx stop|buildx rm/)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
-    "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
+    "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
     "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
-    "libavcodec.so.61", "libavutil.so.59",
+    "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
   ])
   const attestation = await readFile(join(fixture.output, "build-attestation.json"))
   const parsedAttestation = JSON.parse(attestation.toString("utf8"))
   assert.deepEqual(parsedAttestation.artifacts.map((entry) => entry.name), [
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "chariox-app-package", "chariox-app-wasm-worker", "chariox-app-node-worker", "chariox",
-    "libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
+    "libavcodec.so.61", "libavutil.so.59", "libva.so.2", "libva-drm.so.2", "libdrm.so.2",
+    "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
     "chariox-builtin-apps",
   ])
   assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "libavutil.so.59"))).mode & 0o777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "libva.so.2"))).mode & 0o777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "libva-drm.so.2"))).mode & 0o777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "libdrm.so.2"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "COPYING.LGPLv2.1"))).mode & 0o777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "COPYING.VAAPI-MIT"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "FFMPEG-NOTICE.txt"))).mode & 0o777, 0o644)
   const signature = Buffer.from(await readFile(join(fixture.output, "build-attestation.sig"), "utf8"), "base64")
   assert.equal(verify(null, attestation, fixture.keys.publicKey, signature), true)
@@ -684,11 +693,11 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
   assert.equal(await readFile(barrierPath).then(() => true, () => false), false)
   assert.equal(await lstat(barrier.sourceDirectory).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
-    "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
+    "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
     "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
-    "libavcodec.so.61", "libavutil.so.59",
+    "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
   ])
   assert.match(await readFile(join(fixture.output, "build-attestation.sig"), "utf8"), /^[A-Za-z0-9+/]+=*\n?$/)
   const trace = await readFile(fixture.trace, "utf8")
@@ -871,11 +880,11 @@ test("managed release restart keeps the builder leased until the exact prior sou
   assert.equal(await readFile(barrierPath).then(() => true, () => false), false)
   assert.equal(await readFile(originalSourceFile).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
-    "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
+    "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
     "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
-    "libavcodec.so.61", "libavutil.so.59",
+    "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
   ])
 })
 

@@ -3,8 +3,7 @@
 //! bus and a join runs through the device states NetworkManager reports.
 use super::test_bus::PrivateBus;
 use super::*;
-use crate::local::{WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState};
-use crate::test_support::TestTempDir;
+use crate::local::{WifiCommand, WifiNetwork, WifiSecurity, WifiState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zbus::object_server::SignalEmitter;
@@ -480,6 +479,7 @@ fn ethernet_profile() -> SettingsMap {
 }
 
 struct Setup {
+    extra_networks: Vec<&'static str>,
     wifi_adapter: bool,
     /// The phone is in the middle of joining the cafe's network.
     joining: bool,
@@ -494,6 +494,7 @@ struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Self {
+            extra_networks: vec![],
             wifi_adapter: true,
             joining: false,
             vanishing: false,
@@ -509,16 +510,16 @@ impl Default for Setup {
 /// point is open and whose stronger one takes a password. Saved: the home network twice, the
 /// one used last listed last, and two hotspots the phone itself makes, named like the home and
 /// cafe networks.
-struct Phone {
-    _temp: TestTempDir,
+pub(crate) struct Phone {
+    _temp: tempfile::TempDir,
     _bus: PrivateBus,
     _service: zbus::Connection,
-    services: DeviceServices,
+    pub(crate) services: DeviceServices,
     world: Shared,
 }
 
 async fn phone(setup: Setup) -> Phone {
-    let temp = TestTempDir::new("device-wifi");
+    let temp = tempfile::tempdir().unwrap();
     let bus = PrivateBus::start(temp.path(), "system");
     let service = bus.serve("org.freedesktop.NetworkManager").await;
     let server = service.object_server();
@@ -533,7 +534,16 @@ async fn phone(setup: Setup) -> Phone {
         ("Mixed", 75, PRIVACY, PSK),
     ];
     let mut listed_aps = Vec::new();
-    for (index, (ssid, strength, flags, rsn_flags)) in access_points.into_iter().enumerate() {
+    for (index, (ssid, strength, flags, rsn_flags)) in access_points
+        .into_iter()
+        .chain(
+            setup
+                .extra_networks
+                .into_iter()
+                .map(|name| (name, 85, 0, 0)),
+        )
+        .enumerate()
+    {
         let access_point = AccessPoint {
             ssid,
             strength,
@@ -629,7 +639,17 @@ async fn phone(setup: Setup) -> Phone {
     }
 }
 
+pub(crate) async fn wifi_phone() -> Phone {
+    phone(Setup::default()).await
+}
+
 impl Phone {
+    pub(crate) fn received_password(&self, value: &str) -> bool {
+        self.world()
+            .added
+            .iter()
+            .any(|(settings, _, _)| text(settings, "802-11-wireless-security", "psk") == value)
+    }
     async fn wifi(&self, command: WifiCommand) -> Result<WifiState, DaemonError> {
         match self.services.handle(DeviceCommand::Wifi(command)).await? {
             DeviceResult::Wifi { wifi } => Ok(wifi),
@@ -638,11 +658,22 @@ impl Phone {
     }
 
     async fn join(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, DaemonError> {
-        self.wifi(WifiCommand::Connect {
+        let command = DeviceCommand::Wifi(WifiCommand::Connect {
             ssid: ssid.into(),
-            password: password.map(WifiPassword::new),
-        })
-        .await
+            password_ref: password.map(|_| "test-wifi".into()),
+            selection_id: None,
+            request_password: false,
+        });
+        let result = self
+            .services
+            .handle_with_wifi(command, |_, _| async {
+                Ok(password.map(|value| zeroize::Zeroizing::new(value.to_owned())))
+            })
+            .await?;
+        let DeviceResult::Wifi { wifi } = result else {
+            panic!("expected Wi-Fi")
+        };
+        Ok(wifi)
     }
 
     fn world(&self) -> MutexGuard<'_, World> {
@@ -677,11 +708,115 @@ fn text(settings: &SettingsMap, section: &str, key: &str) -> String {
     String::try_from(settings[section][key].clone()).unwrap()
 }
 
+#[test]
+fn wifi_vault_join_rejects_plain_passwords_and_takes_only_a_handle() {
+    let parse = |field: &str| {
+        serde_json::from_value::<DeviceCommand>(serde_json::json!({
+            "op":"wifi", "action":"connect", "ssid":"Neighbour", (field):"example"
+        }))
+    };
+    assert!(parse("password").is_err());
+    assert!(parse("password_ref").is_ok());
+    for action in ["scan", "status"] {
+        assert!(serde_json::from_value::<DeviceCommand>(serde_json::json!({
+            "op":"wifi", "action":action, "password":"example"
+        }))
+        .is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wifi_late_password_does_not_replace_a_changed_connection_or_profile() {
+    for change in ["network gone", "owner switched", "profile moved"] {
+        let phone = phone(Setup::default()).await;
+        let ssid = if change == "profile moved" {
+            "Home"
+        } else {
+            "Neighbour"
+        };
+        let request = DeviceCommand::Wifi(WifiCommand::Connect {
+            ssid: ssid.into(),
+            password_ref: None,
+            selection_id: None,
+            request_password: true,
+        });
+        let result = phone
+            .services
+            .handle_with_wifi(request, |_, _| async {
+                let mut world = phone.world();
+                match change {
+                    "network gone" => world.access_points.retain(|(_, name, _)| *name != ssid),
+                    "owner switched" => world.active_ap = ap_path(2),
+                    _ => {
+                        world.profiles.insert(
+                            settings_path(2).to_string(),
+                            wifi_profile("Other", None, 100),
+                        );
+                    }
+                }
+                Ok(Some(zeroize::Zeroizing::new("late-answer".into())))
+            })
+            .await;
+        let (reason, _) = code(result.unwrap_err());
+        assert_eq!(
+            reason,
+            if change == "network gone" {
+                "wifi_network_not_in_range"
+            } else {
+                "wifi_network_changed"
+            }
+        );
+        let world = phone.world();
+        assert!(world.added.is_empty() && world.activated.is_empty() && world.updated.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wifi_binary_profile_is_distinct_from_a_text_ssid() {
+    let phone = phone(Setup {
+        extra_networks: vec!["Lab\u{fffd}"],
+        ..Setup::default()
+    })
+    .await;
+    let mut profile = wifi_profile("Lab", None, 50);
+    profile
+        .get_mut("802-11-wireless")
+        .unwrap()
+        .insert("ssid".into(), owned(Value::from(b"Lab\xff".to_vec())));
+    phone
+        .world()
+        .profiles
+        .insert(settings_path(4).to_string(), profile);
+    let status = phone.wifi(WifiCommand::Status {}).await.unwrap();
+    let lab = status
+        .networks
+        .iter()
+        .find(|network| network.ssid == "Lab\u{fffd}")
+        .unwrap();
+    assert!(!lab.saved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wifi_vault_join_restores_the_previous_network_on_wrong_password() {
+    let phone = phone(Setup {
+        joins: Joins::AskForAnotherPassword,
+        ..Setup::default()
+    })
+    .await;
+    let (reason, message) = code(phone.join("Neighbour", Some("wrong")).await.unwrap_err());
+    assert_eq!(reason, "wifi_password_wrong");
+    assert_eq!(
+        phone.world().activated.first().map(|args| args.0.clone()),
+        Some(settings_path(2).to_string())
+    );
+    assert_eq!(message, "Wrong password for Neighbour. Try again.");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_lists_each_network_once_joined_first_then_by_signal() {
     let phone = phone(Setup::default()).await;
 
-    let wifi = phone.wifi(WifiCommand::Status).await.unwrap();
+    let wifi = phone.wifi(WifiCommand::Status {}).await.unwrap();
 
     assert_eq!(
         wifi,
@@ -703,7 +838,7 @@ async fn status_lists_each_network_once_joined_first_then_by_signal() {
 async fn a_network_on_several_access_points_has_the_security_of_the_strongest() {
     let phone = phone(Setup::default()).await;
 
-    let wifi = phone.wifi(WifiCommand::Status).await.unwrap();
+    let wifi = phone.wifi(WifiCommand::Status {}).await.unwrap();
     let (password_code, _) = code(phone.join("Mixed", None).await.unwrap_err());
 
     let mixed = wifi.networks.iter().find(|network| network.ssid == "Mixed");
@@ -724,7 +859,7 @@ async fn a_network_still_being_joined_is_not_shown_as_joined() {
     })
     .await;
 
-    let wifi = phone.wifi(WifiCommand::Status).await.unwrap();
+    let wifi = phone.wifi(WifiCommand::Status {}).await.unwrap();
 
     assert_eq!(
         wifi.networks[0],
@@ -742,7 +877,7 @@ async fn status_skips_what_vanishes_while_it_is_read() {
     })
     .await;
 
-    let wifi = phone.wifi(WifiCommand::Status).await.unwrap();
+    let wifi = phone.wifi(WifiCommand::Status {}).await.unwrap();
 
     let names: Vec<_> = wifi.networks.iter().map(|n| n.ssid.as_str()).collect();
     assert_eq!(names, ["Home", "Cafe", "Mixed", "Neighbour", "Office"]);
@@ -776,7 +911,9 @@ async fn joining_a_new_wpa3_network_sends_its_password_to_network_manager_only()
     assert!(!reply.contains("correct horse"), "{reply}");
     let request = DeviceCommand::Wifi(WifiCommand::Connect {
         ssid: "Neighbour".into(),
-        password: Some(WifiPassword::new("correct horse battery")),
+        password_ref: Some("home-wifi".into()),
+        selection_id: None,
+        request_password: false,
     });
     assert!(!format!("{request:?}").contains("correct horse"));
 }
@@ -796,6 +933,78 @@ async fn a_join_answers_once_the_phone_is_on_the_network() {
         network("Neighbour", 60, WifiSecurity::Password, true, true)
     );
     assert!(phone.world().deleted.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_by_name_uses_the_scanned_case_for_new_and_saved_networks() {
+    let phone = phone(Setup {
+        extra_networks: vec!["iPhone"],
+        ..Setup::default()
+    })
+    .await;
+    let wifi = phone.join("Iphone", None).await.unwrap();
+    assert_eq!(
+        wifi.networks[0],
+        network("iPhone", 85, WifiSecurity::Open, true, true)
+    );
+    let wifi = phone.join("home", None).await.unwrap();
+    assert_eq!(
+        wifi.networks[0],
+        network("Home", 80, WifiSecurity::Password, true, true)
+    );
+    let world = phone.world();
+    assert_eq!(world.added.len(), 1);
+    assert_eq!(world.activated[0].0, settings_path(2).to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_by_name_refuses_case_collisions_even_with_a_saved_match() {
+    let phone = phone(Setup {
+        extra_networks: vec!["HOME", "home"],
+        ..Setup::default()
+    })
+    .await;
+    let (reason, message) = code(phone.join("Home", None).await.unwrap_err());
+    assert_eq!(reason, "wifi_network_ambiguous");
+    assert!(message.contains("HOME, Home, home"), "{message}");
+    let world = phone.world();
+    assert!(world.added.is_empty() && world.activated.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wifi_panel_selection_is_exact_even_when_a_similar_network_remains() {
+    let phone = phone(Setup {
+        extra_networks: vec!["HOME", "home"],
+        ..Setup::default()
+    })
+    .await;
+    let select = |ssid: &str| WifiCommand::Connect {
+        ssid: ssid.into(),
+        selection_id: Some(uuid::Uuid::new_v4()),
+        password_ref: None,
+        request_password: false,
+    };
+    let (reason, _) = code(phone.wifi(select("HoMe")).await.unwrap_err());
+    assert_eq!(reason, "wifi_network_not_in_range");
+    assert!(phone.world().activated.is_empty());
+    let state = phone.wifi(select("Home")).await.unwrap();
+    assert_eq!(state.networks[0].ssid, "Home");
+    assert!(state.networks[0].connected);
+    assert_eq!(phone.world().activated.len(), 1);
+    assert!(phone.world().added.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_by_name_suggests_the_closest_network_without_joining_it() {
+    let phone = phone(Setup::default()).await;
+    let (reason, message) = code(phone.join("neigbour", None).await.unwrap_err());
+    assert_eq!(reason, "wifi_network_not_in_range");
+    assert!(
+        message.contains("Neighbour") && message.contains("Scan again"),
+        "{message}"
+    );
+    let world = phone.world();
+    assert!(world.added.is_empty() && world.activated.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -885,13 +1094,13 @@ async fn a_wrong_password_on_a_first_join_says_so_and_saves_nothing() {
         .await;
 
         let refusal = code(phone.join("Neighbour", Some("wrong")).await.unwrap_err());
-        let wifi = phone.wifi(WifiCommand::Status).await.unwrap();
+        let wifi = phone.wifi(WifiCommand::Status {}).await.unwrap();
 
         assert_eq!(
             refusal,
             (
                 "wifi_password_wrong".to_owned(),
-                "The password for Neighbour is wrong. Type it again.".to_owned()
+                "Wrong password for Neighbour. Try again.".to_owned()
             )
         );
         assert_eq!(phone.world().deleted, vec![settings_path(9).to_string()]);
@@ -994,10 +1203,8 @@ async fn joins_that_cannot_work_say_why_and_change_nothing() {
         "{message_2}"
     );
     assert_eq!(code_3, "wifi_network_not_in_range");
-    assert_eq!(
-        message_3,
-        "No network named Airport is in range. Scan again or move closer."
-    );
+    assert!(message_3.starts_with("No network named Airport is in range."));
+    assert!(message_3.contains("Scan again"));
     assert_eq!(code_4, "wifi_network_not_in_range");
     let world = phone.world();
     assert!(world.added.is_empty() && world.activated.is_empty());
@@ -1051,7 +1258,7 @@ async fn forgetting_deletes_the_saved_networks_of_that_name_and_no_hotspot() {
 async fn the_switch_and_scan_reach_network_manager() {
     let phone = phone(Setup::default()).await;
 
-    phone.wifi(WifiCommand::Scan).await.unwrap();
+    phone.wifi(WifiCommand::Scan {}).await.unwrap();
     let wifi = phone
         .wifi(WifiCommand::SetEnabled { enabled: false })
         .await
@@ -1066,7 +1273,7 @@ async fn a_scan_right_after_another_shows_what_that_one_found() {
     let phone = phone(Setup::default()).await;
     phone.world().scan_just_ran = true;
 
-    let wifi = phone.wifi(WifiCommand::Scan).await.unwrap();
+    let wifi = phone.wifi(WifiCommand::Scan {}).await.unwrap();
 
     assert_eq!(wifi.networks.len(), 5);
     assert_eq!(phone.world().scans, 0);
@@ -1077,7 +1284,7 @@ async fn a_scan_with_wifi_off_says_to_turn_it_on() {
     let phone = phone(Setup::default()).await;
     phone.world().wifi_enabled = false;
 
-    let refusal = code(phone.wifi(WifiCommand::Scan).await.unwrap_err());
+    let refusal = code(phone.wifi(WifiCommand::Scan {}).await.unwrap_err());
 
     assert_eq!(
         refusal,
@@ -1096,7 +1303,9 @@ async fn a_refused_permission_says_how_to_grant_it() {
     };
     let join_cafe = WifiCommand::Connect {
         ssid: "Cafe".into(),
-        password: None,
+        password_ref: None,
+        selection_id: None,
+        request_password: false,
     };
     for (deny, command) in [
         (Deny::Manager, join_cafe),
@@ -1122,7 +1331,7 @@ async fn a_refused_permission_says_how_to_grant_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refusal_keeps_what_network_manager_said_for_the_log() {
+async fn a_refusal_logs_only_the_dbus_name_and_never_a_password() {
     let log = crate::logging::capture::start();
     let phone = phone(Setup {
         deny: Some(Deny::Internal),
@@ -1146,7 +1355,7 @@ async fn a_refusal_keeps_what_network_manager_said_for_the_log() {
         logged(
             &log,
             "NetworkManager refused a Wi-Fi request",
-            "supplicant interface wlan0 in state 7"
+            "org.freedesktop.NetworkManager"
         ),
         "{:?}",
         log.records()
@@ -1167,7 +1376,7 @@ async fn a_network_manager_that_never_answers_ends_the_request() {
     .await;
     phone.world().hangs = true;
 
-    let refusal = code(phone.wifi(WifiCommand::Status).await.unwrap_err());
+    let refusal = code(phone.wifi(WifiCommand::Status {}).await.unwrap_err());
 
     assert_eq!(
         refusal,
@@ -1186,7 +1395,7 @@ async fn a_machine_without_wifi_says_so() {
     })
     .await;
 
-    let (code, message) = code(phone.wifi(WifiCommand::Status).await.unwrap_err());
+    let (code, message) = code(phone.wifi(WifiCommand::Status {}).await.unwrap_err());
 
     assert_eq!(
         (code.as_str(), message.as_str()),

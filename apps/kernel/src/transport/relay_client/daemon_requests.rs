@@ -342,7 +342,7 @@ pub(super) async fn handle_prepared_daemon_request(
                 };
             }
             if ACTIVE_BROWSER_IMPORT_DELIVERIES
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                     (active < MAX_ACTIVE_BROWSER_IMPORT_DELIVERIES).then_some(active + 1)
                 })
                 .is_err()
@@ -1068,12 +1068,21 @@ async fn dispatch_on_behalf_of(
 ) -> RelayDispatchOutcome {
     use crate::runtime::kernel_gateway::ledger::{self, is_repeatable, Failure, Settled};
     // A decision answered through the paired gateway is the external agent's, not a person's.
-    // Everything else keeps the paired gateway's terminal class, so its attachments can run shells.
+    // So is any of the person's own frontend channels (their views, browser, notes, App views)
+    // or Messages requests that an agent forwards: only the person's own gateway grant sends those
+    // as the person, so the target judges an agent's as the agent's (row 1177, row 1336). Everything
+    // else keeps the paired gateway's terminal class, so its attachments can run shells.
+    let from_the_person = on_behalf_of
+        .grant_id
+        .starts_with(crate::runtime::state::reach::OWNER_GRANT_PREFIX);
     if matches!(
         request,
         LocalDaemonRequest::RespondToInteraction(_)
             | LocalDaemonRequest::AnswerUserDomainInteraction(_)
-    ) {
+    ) || (!from_the_person
+        && (crate::runtime::router::is_human_frontend_request(&request)
+            || crate::runtime::state::is_agent_messages_write(&request)))
+    {
         caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
     }
     if let Err(error) = router
@@ -1142,6 +1151,13 @@ async fn dispatch_on_behalf_of(
             Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
         };
     }
+    // Row 1176: the person's App views for an assistant of the owner, as its kernel vouched.
+    // A change among them (open, close, call) runs in the receipt ledger like any other.
+    let for_assistant = on_behalf_of.assistant
+        && on_behalf_of
+            .grant_id
+            .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+        && crate::runtime::state::assistant_app_view_request(&request);
     // The origin telling this kernel its grant ended or still lives is idempotent and
     // only removes or keeps authority this kernel already gave, so it needs neither a
     // command id nor a ledger entry.
@@ -1161,6 +1177,18 @@ async fn dispatch_on_behalf_of(
     router
         .runtime_state()
         .audit_gateway_request(on_behalf_of, &request);
+    if is_repeatable(&request) && for_assistant {
+        let command = KernelCommand::from_local_request_with_caller(
+            command_id
+                .unwrap_or_else(|| format!("gw-assistant-{}", crate::session::unix_epoch_ms())),
+            KernelCommandSource::RelayClient,
+            caller,
+            None,
+            None,
+            &request,
+        );
+        return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
+    }
     if is_repeatable(&request) {
         let mut outcome = dispatch_relay_client_request(
             router,
@@ -1201,6 +1229,8 @@ async fn dispatch_on_behalf_of(
         .run(&key, fingerprint, async {
             let outcome = if matches!(request, LocalDaemonRequest::RequestKernelSudo(_)) {
                 remote_sudo_outcome(router, &command, on_behalf_of, &request).await
+            } else if for_assistant {
+                remote_assistant_outcome(router, &command, &request, on_behalf_of).await
             } else if matches!(&request, LocalDaemonRequest::RunCommand(command) if matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. })) {
                 match router.dispatch_gateway_exec(command.clone(), request, on_behalf_of, gateway_public_key).await {
                     Ok(response) => RelayDispatchOutcome::Response(serde_json::to_value(response).expect("typed exec response serializes")),
@@ -1251,6 +1281,24 @@ async fn dispatch_on_behalf_of(
         Settled::Unavailable(reason) => {
             RelayDispatchOutcome::RelayError(relay_error("ledger_unavailable", &reason, true))
         }
+    }
+}
+
+async fn remote_assistant_outcome(
+    router: &CommandRouter,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    on_behalf_of: &crate::local::OnBehalfOf,
+) -> RelayDispatchOutcome {
+    match router
+        .runtime_state()
+        .remote_assistant_app_view_request(command, request, on_behalf_of)
+        .await
+    {
+        Ok(response) => RelayDispatchOutcome::Response(
+            serde_json::to_value(response).expect("App view response serializes"),
+        ),
+        Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
     }
 }
 
@@ -1320,6 +1368,7 @@ async fn dispatch_relay_client_request(
             | LocalDaemonRequest::Dictation(_)
             | LocalDaemonRequest::Messages(_)
             | LocalDaemonRequest::Voice(_)
+            | LocalDaemonRequest::VoiceConversation(_)
             | LocalDaemonRequest::RespondToHandoff(_)
     ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
         && !command.is_terminal_caller()

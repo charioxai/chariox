@@ -2,7 +2,7 @@ use super::persisted_daemon::load_persisted_daemon_config;
 use super::*;
 
 #[test]
-fn runtime_identity_is_stable_per_host_port() {
+fn runtime_identity_is_stable_for_home_across_ports() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
     let temp_home = std::env::temp_dir().join(format!(
@@ -44,7 +44,112 @@ fn runtime_identity_is_stable_per_host_port() {
         restarted_default.host_machine_id
     );
     assert_eq!(default_identity.host_machine_id, other_port.host_machine_id);
-    assert_ne!(default_identity.daemon_id, other_port.daemon_id);
+    assert_eq!(default_identity.daemon_id, other_port.daemon_id);
+    assert_eq!(
+        default_identity.relay_public_key,
+        other_port.relay_public_key
+    );
+    assert_eq!(
+        default_identity.relay_private_key,
+        other_port.relay_private_key
+    );
+}
+
+#[test]
+fn row_1340_restarting_same_chariox_home_on_different_port_keeps_identity_and_enrollment() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let home = crate::test_support::TestTempDir::new("row-1340-port-restart");
+    let old_chariox_home = env::var_os("CHARIOX_HOME");
+    let old_daemon_id = env::var_os("CHARIOX_DAEMON_ID");
+    let old_kernel_host = env::var_os("CHARIOX_KERNEL_HOST");
+    let old_kernel_port = env::var_os("CHARIOX_KERNEL_PORT");
+    let old_relay_url = env::var_os("CHARIOX_RELAY_URL");
+    let old_relay_token = env::var_os("CHARIOX_RELAY_TOKEN");
+    let old_cloud_json = env::var_os("CHARIOX_CLOUD_RELAY_CONFIG_JSON");
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                unsafe { restore_env_var(name, value) };
+            }
+        }
+    }
+    let _restore = Restore(vec![
+        ("CHARIOX_HOME", old_chariox_home),
+        ("CHARIOX_DAEMON_ID", old_daemon_id),
+        ("CHARIOX_KERNEL_HOST", old_kernel_host),
+        ("CHARIOX_KERNEL_PORT", old_kernel_port),
+        ("CHARIOX_RELAY_URL", old_relay_url),
+        ("CHARIOX_RELAY_TOKEN", old_relay_token),
+        ("CHARIOX_CLOUD_RELAY_CONFIG_JSON", old_cloud_json),
+    ]);
+    unsafe {
+        env::set_var("CHARIOX_HOME", home.path());
+        env::remove_var("CHARIOX_DAEMON_ID");
+        env::remove_var("CHARIOX_RELAY_URL");
+        env::remove_var("CHARIOX_RELAY_TOKEN");
+        env::remove_var("CHARIOX_CLOUD_RELAY_CONFIG_JSON");
+        env::set_var("CHARIOX_KERNEL_HOST", "127.0.0.1");
+        env::set_var("CHARIOX_KERNEL_PORT", "43118");
+    }
+
+    let mut original = DaemonConfig::load_from_env().unwrap();
+    let original_state_path = original.durable_state_path();
+    let profile = PersistedCloudRelayProfile {
+        api_url: "https://cloud.example.invalid".into(),
+        relay_url: "wss://relay.example.invalid".into(),
+        account_id: "account-1".into(),
+        user_id: "user-1".into(),
+        realm_id: "realm-1".into(),
+        kernel_id: Some(original.daemon_id.clone()),
+        kernel_credential: Some("synthetic-kernel-enrollment".into()),
+        ..Default::default()
+    };
+    original.cloud_relay = Some(profile.clone());
+    original.persist_kernel_cloud_state().unwrap();
+
+    // Restart the same CHARIOX_HOME on a different port.
+    unsafe {
+        env::set_var("CHARIOX_KERNEL_PORT", "45119");
+    }
+    let restarted = DaemonConfig::load_from_env().unwrap();
+    assert_eq!(restarted.daemon_id, original.daemon_id);
+    assert_eq!(restarted.host_machine_id, original.host_machine_id);
+    assert_eq!(restarted.relay_public_key, original.relay_public_key);
+    assert_eq!(restarted.relay_private_key, original.relay_private_key);
+    assert_eq!(restarted.durable_state_path(), original_state_path);
+    assert_eq!(restarted.local_socket_path, original.local_socket_path);
+    assert_eq!(restarted.kernel_websocket_port, 45119);
+    assert_eq!(
+        restarted.enrolled_cloud_kernel_id(),
+        Some(original.daemon_id.as_str())
+    );
+    assert_eq!(restarted.cloud_relay, Some(profile));
+
+    // Registry holds a single entry updated to the new port, with no stale old-port duplicate.
+    let registry_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(DaemonConfig::default_kernel_registry_path()).unwrap(),
+    )
+    .unwrap();
+    let kernels = registry_json["kernels"].as_object().unwrap();
+    assert_eq!(
+        kernels.len(),
+        1,
+        "expected one registry entry per CHARIOX_HOME: {registry_json}"
+    );
+    let entry = kernels
+        .get("127.0.0.1:45119")
+        .expect("re-keyed to new port");
+    assert_eq!(entry["kernel_id"], original.daemon_id);
+    assert_eq!(entry["port"], 45119);
+
+    // State check resolves the home's identity even when CHARIOX_KERNEL_PORT is unset.
+    unsafe {
+        env::remove_var("CHARIOX_KERNEL_PORT");
+    }
+    let target = super::state_check::StateCheckTarget::resolve(Some(home.path())).unwrap();
+    assert_eq!(target.daemon_id, original.daemon_id);
 }
 
 #[test]
@@ -890,4 +995,45 @@ fn for_tests_resolves_temporary_aliases_before_opening_private_app_uploads() {
             0,
         )
         .unwrap();
+}
+
+#[test]
+fn row390_for_tests_isolates_vault_and_socket_inside_private_temp_dir() {
+    crate::test_support::isolated_env_test!();
+    env::remove_var("HOME");
+    env::remove_var("CHARIOX_HOME");
+    let config = DaemonConfig::for_tests();
+    let state_dir = config.test_state_dir().to_path_buf();
+    let vault_path = PathBuf::from(&config.user_config.credential_vault.path);
+    assert!(
+        vault_path.starts_with(&state_dir),
+        "test config vault path `{}` must stay inside private test state `{}`",
+        vault_path.display(),
+        state_dir.display()
+    );
+    crate::config::validate_local_socket_path(&config.local_socket_path)
+        .expect("test config socket path must fit within platform sun_path limits");
+    let second = DaemonConfig::for_tests();
+    assert_ne!(
+        config.local_socket_path, second.local_socket_path,
+        "two test configs must never collide on the same local socket"
+    );
+    let _app = crate::DaemonApp::bootstrap(config)
+        .expect("test daemon should boot cleanly with private TMPDIR and no HOME");
+
+    // When TMPDIR is short enough for Unix sun_path, the test socket itself stays inside state_dir.
+    let short_tmp = PathBuf::from(format!("/tmp/chx390-{:08x}", rand::random::<u32>()));
+    fs::create_dir(&short_tmp).unwrap();
+    env::set_var("TMPDIR", &short_tmp);
+    let short_config = DaemonConfig::for_tests();
+    assert!(
+        short_config
+            .local_socket_path
+            .starts_with(short_config.test_state_dir()),
+        "short-TMPDIR socket `{}` must stay inside private test state `{}`",
+        short_config.local_socket_path.display(),
+        short_config.test_state_dir().display()
+    );
+    drop(short_config);
+    let _ = fs::remove_dir_all(&short_tmp);
 }

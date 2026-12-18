@@ -420,7 +420,7 @@ impl KernelRuntimeState {
     /// `Copy` materialization and on the worker as its transferred profile) and never sends
     /// credentials inside `EnsureRemoteProviderAccount` or launches. Every later launch, prompt
     /// and relaunch finds the copy already there. Other providers keep their existing placement.
-    pub(in crate::runtime::state) async fn ensure_agent_account_on_worker(
+    pub(in crate::runtime) async fn ensure_agent_account_on_worker(
         &self,
         agent_id: &str,
     ) -> Result<(), DaemonError> {

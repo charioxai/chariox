@@ -123,7 +123,7 @@ pub(crate) fn capture_command_spec() -> RuntimeToolSpec {
         input_schema: serde_json::json!({"type":"object","required":["request_id","argv","host","use_binding"],"properties":{
             "use_binding": capture_binding_schema(),
             "request_id":{"type":"string","minLength":1,"maxLength":128},
-            "name":{"type":"string","maxLength":128,"description":"Optional entry name to write instead of a new handle, for an App that reads a fixed name (for example oauth-client-google); an entry with that name is never replaced: your own earlier capture answers created:false (remove it with chariox.vault.remove_capture to capture a new value), any other entry is refused"},
+            "name":{"type":"string","maxLength":128,"description":"Optional fixed App entry name (never replaced; own prior capture returns created:false, remove via chariox.vault.remove_capture)"},
             "argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
             "cwd":{"type":"string","description":"Directory inside your workspace, relative to it"},
             "host":{"type":"string","description":"Host of the service the secret is for, such as api.example.com"},
@@ -143,6 +143,7 @@ pub(crate) fn capture_command_spec() -> RuntimeToolSpec {
 pub(in crate::runtime::state) fn capture_binding_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","required":["target"],"additionalProperties":false,"properties":{
         "value_kind":{"type":"string","enum":["secret","payment_card"],"default":"secret"},
+        "extra_targets":{"type":"array","maxItems":15,"items":{"type":"object"}},
         "target":{"oneOf":[
             {"type":"object","required":["kind","name","origin"],"additionalProperties":false,"properties":{
                 "kind":{"const":"command_environment"},"name":{"type":"string"},"origin":{"type":"string"}}},
@@ -236,7 +237,7 @@ impl KernelRuntimeState {
         context: VaultAgentContext,
         args: CaptureArgs,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        args.use_binding.target.validate()?;
+        args.use_binding.validate()?;
         let host = service_host(&args.host)?;
         let argv = super::super::agent_process_watch::command_argv(&args.argv, false)?;
         let pattern = extract_pattern(&args.extract)?;
@@ -475,19 +476,24 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let turn = actor;
         let now = crate::session::unix_epoch_ms();
+        let mut allowed_hosts = vec![captured.host.clone()];
+        let mut allowed_uses = vec![match captured.use_binding.target {
+            crate::config::VaultUseTarget::File { .. } => crate::config::UserCredentialUse::File,
+            _ => crate::config::UserCredentialUse::Env,
+        }];
+        append_extra_target_permissions(
+            &mut allowed_hosts,
+            &mut allowed_uses,
+            &captured.use_binding.extra_targets,
+        )?;
         let credential = UserCredentialConfig {
             id: captured.handle.clone(),
             description: captured.label.clone(),
             source: crate::config::UserCredentialSourceConfig::Vault {
                 key: captured.handle.clone(),
             },
-            allowed_hosts: vec![captured.host.clone()],
-            allowed_uses: vec![match captured.use_binding.target {
-                crate::config::VaultUseTarget::File { .. } => {
-                    crate::config::UserCredentialUse::File
-                }
-                _ => crate::config::UserCredentialUse::Env,
-            }],
+            allowed_hosts,
+            allowed_uses,
             injection: match captured.use_binding.target {
                 crate::config::VaultUseTarget::File { .. } => {
                     crate::config::UserCredentialInjectionConfig::File

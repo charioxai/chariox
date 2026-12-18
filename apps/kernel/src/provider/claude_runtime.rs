@@ -435,10 +435,18 @@ pub(crate) fn drain_claude_events(
         .as_ref()
         .and_then(|domain| domain.memory_limit_bytes())
     {
+        let notice = state
+            .resources
+            .as_ref()
+            .and_then(|domain| domain.memory_stop_notice());
         batch.process_memory_limit_bytes = Some(limit);
         batch.terminal_failure = Some(
-            super::ProviderRunTermination::memory_limit(limit, crate::session::unix_epoch_ms())
-                .reason,
+            super::ProviderRunTermination::memory_limit_with_notice(
+                limit,
+                notice,
+                crate::session::unix_epoch_ms(),
+            )
+            .reason,
         );
         batch.prompt_completed = state.active_turn_id.is_some();
         state.exit_reported = true;
@@ -970,7 +978,41 @@ fn write_claude_hidden_context(
     })?;
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
+    // Row 1274: Claude's compaction can drop the prompt hook's context that named this turn's
+    // ids; its SessionStart hook (source "compact") adds them back from this file. A steer
+    // continues the same turn and keeps the ids a new turn wrote.
+    if !envelope.steering {
+        let ids = claude_turn_id_blocks(&envelope.hidden_system_context);
+        std::fs::write(claude_turn_ids_path(path), ids).map_err(|error| {
+            DaemonError::ProviderProtocol {
+                provider_run_id: provider_run_id.to_string(),
+                operation: "claude_turn_ids_write",
+                message: error.to_string(),
+            }
+        })?;
+    }
     Ok(())
+}
+
+fn claude_turn_ids_path(context_file: &std::path::Path) -> std::path::PathBuf {
+    let mut path = context_file.as_os_str().to_owned();
+    path.push(".turn-ids");
+    std::path::PathBuf::from(path)
+}
+
+/// The blocks of a turn's hidden context that name its work_id and origin_prompt_id.
+fn claude_turn_id_blocks(context: &str) -> String {
+    ["chariox-work-context", "chariox-agent-message-origin"]
+        .iter()
+        .filter_map(|tag| {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let start = context.find(&open)?;
+            let end = context[start..].find(&close)? + start + close.len();
+            Some(&context[start..end])
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -3048,6 +3090,50 @@ done
         );
         envelope.hidden_base = base.to_string();
         envelope
+    }
+
+    /// Row 1274: the running turn's ids stay available for the compaction hook; a steer keeps them.
+    #[test]
+    fn claude_turn_ids_survive_for_the_compaction_hook() {
+        let (mut state, _) = parser_state();
+        let file = std::env::temp_dir().join(format!(
+            "chariox-turn-ids-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        state.context_file = Some(file.clone());
+        let ids = || std::fs::read_to_string(format!("{}.turn-ids", file.display())).unwrap();
+        let turn = "<chariox-work-context>work_id `work-1` origin_prompt_id `prompt-1`</chariox-work-context>\nother text\n<chariox-agent-message-origin>use `prompt-1`</chariox-agent-message-origin>";
+        write_claude_hidden_context("run-1", &mut state, &envelope_with("BASE", turn)).unwrap();
+        assert_eq!(
+            ids(),
+            "<chariox-work-context>work_id `work-1` origin_prompt_id `prompt-1`</chariox-work-context>\n<chariox-agent-message-origin>use `prompt-1`</chariox-agent-message-origin>"
+        );
+        let steer = envelope_with(
+            "BASE",
+            "<chariox-agent-message-origin>use `prompt-1`</chariox-agent-message-origin>",
+        )
+        .with_steering(true);
+        write_claude_hidden_context("run-1", &mut state, &steer).unwrap();
+        assert!(
+            ids().contains("work_id `work-1`"),
+            "a steer erased the turn's work_id"
+        );
+        write_claude_hidden_context(
+            "run-1",
+            &mut state,
+            &envelope_with(
+                "BASE",
+                "<chariox-work-context>work_id `work-2`</chariox-work-context>",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ids(),
+            "<chariox-work-context>work_id `work-2`</chariox-work-context>"
+        );
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(format!("{}.turn-ids", file.display()));
     }
 
     /// The prompt hook adds the file to Claude's history on every prompt, so the

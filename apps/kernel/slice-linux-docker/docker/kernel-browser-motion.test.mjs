@@ -311,3 +311,47 @@ test('row 332: a resized whole-page video re-targets with its next frame; an ele
   }finally{await m.close()}
  }
 });
+
+test('Row 871: sustained continuous sample arrivals while encoding still obey minIntervalMs pacing inside run()',async()=>{
+  let clock=1000,latest,offer;
+  const encodeTimes=[];
+  const source={subscribe:f=>{offer=f;return()=>{}},sample:()=>latest};
+  let m;
+  const encoder={
+    async encode(_raw,_bitrate,key){
+      encodeTimes.push(clock);
+      await Promise.resolve();
+      clock+=10; // simulate 10ms async encode
+      // Continuously supply a fresh pending sample while encoding is still in flight AND drain frames promptly.
+      if(encodeTimes.length<4){
+        latest={serial:encodeTimes.length+1,width:400,height:300,raw:{width:400,height:300,damage:[0,0,400,300],nativeEncode(){}}};
+        offer(latest);
+      }
+      return {key,data_base64:'AA=='};
+    }
+  };
+  m=new MotionEncoder(source,encoder,{
+    codec:'avc1.420033',
+    bitrate:4_000_000,
+    minIntervalMs:()=>100,
+    now:()=>clock,
+  });
+  try{
+    latest={serial:1,width:400,height:300,raw:{width:400,height:300,damage:[0,0,400,300],nativeEncode(){}}};
+    offer(latest);
+    await m.active;
+    m.take();
+    // Despite sample 2 already being pending before sample 1's encode finished, run() MUST break
+    // and defer sample 2 instead of encoding it immediately at clock=1010 (< 1010 + 100).
+    assert.deepEqual(encodeTimes,[1000],'second sample must not encode immediately inside run() while within minIntervalMs');
+    assert.ok(m.pending,'sample 2 remains queued for paced delivery');
+    assert.ok(m.paceTimer,'pace timer armed for remaining interval');
+    // Advance clock past minIntervalMs (1010 + 100 = 1110) and pump: sample 2 encodes now, sample 3 is again deferred.
+    clock=1115;
+    clearTimeout(m.paceTimer);m.paceTimer=null;
+    m.pump();
+    await m.active;
+    m.take();
+    assert.deepEqual(encodeTimes,[1000,1115],'only one sample encodes per pacing window even under continuous arrivals');
+  }finally{await m.close();}
+});

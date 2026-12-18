@@ -262,17 +262,6 @@ impl DurableKernelStateStore {
             .map_err(sql)?;
         payload.map(|payload| decode(&payload)).transpose()
     }
-    /// The turn prompt that armed `id`, if recorded.
-    pub(crate) fn agent_wake_prompt(&self, id: &str) -> Result<Option<String>, DaemonError> {
-        let db = self.lock_connection("agent.lifecycle.wake_prompt")?;
-        db.query_row(
-            "SELECT prompt_id FROM agent_wake_prompts WHERE wake_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)
-    }
     /// The arm receipt belongs to the exact wake, including after it fires.
     pub(crate) fn agent_wake_verification(&self, id: &str) -> Result<Option<u64>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.verification")?;
@@ -785,7 +774,7 @@ fn arm(
     let active: i64 = tx.query_row("SELECT count(*) FROM agent_wakes WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling')",params![t.room_id,t.agent_id],|r|r.get(0)).map_err(sql)?;
     // Finished-but-unhandled sources still reserve capacity. Counting
     // inbox attribution survives finished-wake/receipt retention.
-    let unhandled: i64 = tx.query_row("SELECT count(DISTINCT source_id) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') AND json_extract(payload,'$.kind') != 'message' AND (json_extract(payload,'$.payload.wake_id') IS NOT NULL OR json_extract(payload,'$.payload.public_answer.wake_id') IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_wakes w WHERE w.id=agent_inbox.source_id AND json_extract(w.payload,'$.state') IN ('scheduled','starting','running','cancelling'))", params![t.room_id,t.agent_id], |r| r.get(0)).map_err(sql)?;
+    let unhandled: i64 = tx.query_row("SELECT count(DISTINCT source_id) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed')) AND json_valid(payload) AND json_extract(payload,'$.kind') != 'message' AND (json_extract(payload,'$.payload.wake_id') IS NOT NULL OR json_extract(payload,'$.payload.public_answer.wake_id') IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_wakes w WHERE w.id=agent_inbox.source_id AND json_extract(w.payload,'$.state') IN ('scheduled','starting','running','cancelling'))", params![t.room_id,t.agent_id], |r| r.get(0)).map_err(sql)?;
     if active + unhandled >= MAX_ACTIVE_WAKES {
         return Err(error(
             "wake limit reached; handle outstanding wake events or cancel an armed wake first",
@@ -861,49 +850,6 @@ pub(super) fn wake_armed_in_prompt(
         Some(recorded) => recorded == prompt,
         None => task_id == prompt,
     })
-}
-
-/// Cancels open earlier-turn `interaction` wakes on `task` that are not kept in
-/// `kept_registrations` when `task` finishes its turn or moves on to another wait.
-pub(super) fn settle_abandoned_interaction_wakes(
-    tx: &Transaction<'_>,
-    task: &mut AgentTaskExecution,
-    kept_registrations: &[String],
-    now: u64,
-) -> Result<(), DaemonError> {
-    let mut abandoned = Vec::new();
-    for o in &task.obligations {
-        if o.kind == "interaction"
-            && o.status == "open"
-            && !kept_registrations
-                .iter()
-                .any(|reg| reg == &format!("completion-{}", o.id))
-            && !wake_armed_in_prompt(tx, &o.id, &task.task_id, &task.prompt_id)?
-        {
-            abandoned.push(o.id.clone());
-        }
-    }
-    if abandoned.is_empty() {
-        return Ok(());
-    }
-    for o in &mut task.obligations {
-        if abandoned.iter().any(|id| id == &o.id) {
-            o.status = "cancelled".into();
-        }
-    }
-    task.revision += 1;
-    save(tx, task)?;
-    for id in abandoned {
-        let Ok(mut wake) = load_wake(tx, &id) else {
-            continue;
-        };
-        if !terminal(&wake) {
-            cancel_settle(tx, &mut wake, now)?;
-            handle_cancel_receipt(tx, &wake)?;
-        }
-    }
-    *task = load(tx, &task.task_id)?;
-    Ok(())
 }
 
 /// Moves a `starting` source to `running` on its supervisor or driver
@@ -1037,13 +983,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Ok(Outcome::Wakes(vec![]));
             }
             wake.matched_at_ms = Some(now);
+            let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
             let mut matched = occurrence(
                 &wake.room_id,
                 &wake.agent_id,
                 &wake.id,
                 &format!("{}-match", wake.id),
                 "process_output_matched",
-                serde_json::json!({"task_id":wake.task_id,"wake_id":wake.id,"kind":"process","label":wake.label,"match_text":wake.match_text,"line":line}),
+                serde_json::json!({"task_id":wake.task_id,"wake_id":wake.id,"kind":"process","label":wake.label,"match_text":wake.match_text,"line":line,"confinement":confinement}),
             );
             if load(tx, &wake.task_id)?.state == ExecutionState::Done {
                 matched.payload["after_turn"] = true.into();
@@ -1057,46 +1004,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             exit_code,
             tail,
             now,
-        } => {
-            let mut wake = load_wake(tx, &id)?;
-            if terminal(&wake) {
-                return Ok(Outcome::Wakes(vec![]));
-            }
-            if wake.state == "cancelling" && exit_code.is_some() {
-                let mut t = load(tx, &wake.task_id)?;
-                if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
-                    o.status = "cancelled".into();
-                }
-                t.revision += 1;
-                save(tx, &t)?;
-                wake.exit_code = exit_code;
-                cancel_settle(tx, &mut wake, now)?;
-                // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
-                // yield still waits on it (that task must learn its source is gone).
-                if t.state != ExecutionState::Waiting {
-                    handle_cancel_receipt(tx, &wake)?;
-                }
-                return Ok(Outcome::Wakes(vec![wake]));
-            }
-            wake.state = if exit_code.is_some() {
-                "exited"
-            } else {
-                "lost"
-            }
-            .into();
-            wake.exit_code = exit_code;
-            let answer = serde_json::json!({"wake_id":wake.id,"kind":"process","label":wake.label,"exit_code":exit_code,"process_lost":exit_code.is_none(),"output_tail":tail});
-            settle_source(
-                tx,
-                &mut wake,
-                format!("{id}-exit"),
-                exit_code == Some(0),
-                answer,
-                now,
-                true,
-            )?;
-            Ok(Outcome::Wakes(vec![wake]))
-        }
+        } => settle_process_exit(tx, id, exit_code, tail, now, false),
+        Operation::ProcessTimedOut {
+            id,
+            exit_code,
+            tail,
+            now,
+        } => settle_process_exit(tx, id, exit_code, tail, now, true),
         Operation::WakeOccurred {
             id,
             occurrence: occurrence_id,
@@ -1113,16 +1027,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if terminal(&wake) {
                 return Ok(Outcome::Wakes(vec![]));
             }
-            if wake.kind == "interaction" && kind == "interaction_resolved" {
-                let task = load(tx, &wake.task_id)?;
-                if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
-                    return Err(error("the asking agent's work ended; question withdrawn"));
-                }
-                if payload["status"] == "answered"
-                    && wake.next_due_ms.is_some_and(|deadline| deadline <= now)
-                {
-                    return Err(error("question deadline elapsed"));
-                }
+            if wake.kind == "interaction"
+                && kind == "interaction_resolved"
+                && payload["status"] == "answered"
+                && wake.next_due_ms.is_some_and(|deadline| deadline <= now)
+            {
+                return Err(error("question deadline elapsed"));
             }
             if let Some(summary) = summary {
                 if summary.len() > SUMMARY_LIMIT {
@@ -1583,4 +1493,64 @@ pub(super) fn record_delivery(tx: &Transaction<'_>, e: &InboxEvent) -> Result<()
         wake.last_acknowledged_at_ms.get_or_insert(now);
     }
     save_wake(tx, &wake)
+}
+
+fn settle_process_exit(
+    tx: &Transaction<'_>,
+    id: String,
+    exit_code: Option<i32>,
+    tail: String,
+    now: u64,
+    timed_out: bool,
+) -> Result<Outcome, DaemonError> {
+    let mut wake = load_wake(tx, &id)?;
+    if terminal(&wake) {
+        return Ok(Outcome::Wakes(vec![]));
+    }
+    if wake.state == "cancelling" && exit_code.is_some() {
+        let mut t = load(tx, &wake.task_id)?;
+        if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
+            o.status = "cancelled".into();
+        }
+        t.revision += 1;
+        save(tx, &t)?;
+        wake.exit_code = exit_code;
+        cancel_settle(tx, &mut wake, now)?;
+        // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
+        // yield still waits on it (that task must learn its source is gone).
+        if t.state != ExecutionState::Waiting {
+            handle_cancel_receipt(tx, &wake)?;
+        }
+        return Ok(Outcome::Wakes(vec![wake]));
+    }
+    wake.state = if exit_code.is_some() {
+        "exited"
+    } else {
+        "lost"
+    }
+    .into();
+    wake.exit_code = exit_code;
+    let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
+    let mut answer = serde_json::json!({
+        "wake_id": wake.id,
+        "kind": "process",
+        "label": wake.label,
+        "exit_code": exit_code,
+        "process_lost": exit_code.is_none(),
+        "output_tail": tail,
+        "confinement": confinement,
+    });
+    if timed_out {
+        answer["timed_out"] = serde_json::Value::Bool(true);
+    }
+    settle_source(
+        tx,
+        &mut wake,
+        format!("{id}-exit"),
+        !timed_out && exit_code == Some(0),
+        answer,
+        now,
+        true,
+    )?;
+    Ok(Outcome::Wakes(vec![wake]))
 }

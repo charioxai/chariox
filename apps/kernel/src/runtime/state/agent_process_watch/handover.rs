@@ -19,6 +19,20 @@ pub(super) struct Origin {
     pub agent: Option<String>,
     /// The room whose secrets scrub the output.
     pub protect_room: String,
+    /// Whether the watched process runs confined (Bubblewrap/Seatbelt) or unconfined.
+    #[serde(default)]
+    pub confinement: ProcessConfinement,
+    /// Set across hot reload for processes that received Vault credentials: the
+    /// raw masks never cross exec/disk, so post-reload output is withheld while
+    /// exit supervision continues.
+    #[serde(default)]
+    pub vault_output_withheld: bool,
+    /// Optional Unix epoch ms deadline after which supervision terminates the session.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    /// Private disposable directory removed after the session physically settles.
+    #[serde(default)]
+    pub disposable_home_root: Option<PathBuf>,
 }
 
 /// One watched process handed to the next kernel program.
@@ -95,12 +109,16 @@ impl WatchedProcesses {
                 }
                 let output = child.handed_over.take()?;
                 let pipes = std::mem::take(&mut child.pipes);
+                let mut origin = child.origin.clone();
+                if child.vault_masked {
+                    origin.vault_output_withheld = true;
+                }
                 let handover = WatchedHandover {
                     wake: child.wake.clone(),
                     pid: child.child.id(),
                     birth: child.birth,
                     fds: pipes.iter().map(AsRawFd::as_raw_fd).collect(),
-                    origin: child.origin.clone(),
+                    origin,
                     cgroup: child
                         .resources
                         .as_ref()
@@ -140,6 +158,9 @@ impl KernelRuntimeState {
                 .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
                 .collect();
             let Some(wake) = self.supervised_wake(&handover.wake)? else {
+                if let Some(root) = handover.origin.disposable_home_root.as_deref() {
+                    super::disposable::cleanup_dir(root);
+                }
                 crate::logging::warn_with_fields(
                     "agent_process_watch.handover",
                     "a handed-over process has no armed wake; it is not supervised",
@@ -156,6 +177,9 @@ impl KernelRuntimeState {
             match (same_process, kept) {
                 (true, Ok(kept)) => self.supervise_again(&wake, handover, streams, kept),
                 _ => {
+                    if let Some(root) = handover.origin.disposable_home_root.as_deref() {
+                        super::disposable::cleanup_dir(root);
+                    }
                     let outcome = self.apply_agent_process_receipt(Operation::ProcessExited {
                         id: wake.id.clone(),
                         exit_code: None,
@@ -218,9 +242,16 @@ impl KernelRuntimeState {
             let _ = sender.send(Signal::Matched(line));
         }
         let output = Arc::new(Output::restored(output));
-        let readers =
-            self.drain_streams(streams, &origin, wake.match_text.clone(), &output, &sender);
+        let readers = self.drain_streams(
+            streams,
+            &origin,
+            wake.match_text.clone(),
+            &output,
+            &sender,
+            Arc::from([]),
+        );
         let mut child = OwnedChild::adopted(pid, birth, &wake.id, origin.clone(), kept);
+        child.vault_masked = origin.vault_output_withheld;
         child.resources = match crate::runtime::process_resources::PreparedDomain::adopted(
             &origin.unit,
             cgroup.as_deref(),

@@ -685,6 +685,7 @@ exit 1
                 backend: crate::runtime::state::ProviderLoginProcessBackend::Terminal,
                 operation: op,
                 login_method: None,
+                cleanup_profile_on_duplicate: false,
                 opencode_console_before: None,
                 opencode_companion_synced: false,
                 setup_token: None,
@@ -710,4 +711,252 @@ exit 1
         assert_eq!(login.state, crate::local::ProviderLoginProcessState::Failed);
         assert_eq!(login.message.as_deref(), Some(expected_msg));
     }
+}
+
+fn write_fake_antigravity_binary_with_usage_identity(
+    path: &std::path::Path,
+    code_alpha: &str,
+    code_beta: &str,
+) {
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+subcommand="${{1:-}}"
+shift || true
+if [ "$subcommand" = "usage" ]; then
+  token_dir="$HOME/.gemini/antigravity-cli"
+  token_file="$token_dir/antigravity-oauth-token"
+  if [ ! -s "$token_file" ]; then
+    echo "not authenticated" >&2
+    exit 1
+  fi
+  mkdir -p "$token_dir/cache"
+  if grep -q '"{code_alpha}"' "$token_file"; then
+    printf 'companion-alpha-11111\n' > "$token_dir/cache/default_project_id.txt"
+  elif grep -q '"{code_beta}"' "$token_file"; then
+    printf 'companion-beta-22222\n' > "$token_dir/cache/default_project_id.txt"
+  fi
+  printf '%s\n' '{{"planName":"google-one-ai-pro","models":[]}}'
+  exit 0
+fi
+if [ "$subcommand" != "acp" ]; then
+  echo "unexpected subcommand: $subcommand" >&2
+  exit 2
+fi
+gemini_dir=""
+app_data_dir=""
+login_mode=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir)
+      shift
+      gemini_dir="$1"
+      ;;
+    --app-data-dir)
+      shift
+      app_data_dir="$1"
+      ;;
+    --login)
+      login_mode=1
+      ;;
+  esac
+  shift
+done
+token_dir="$gemini_dir/$app_data_dir"
+token_file="$token_dir/antigravity-oauth-token"
+state_file="$token_dir/cache/acp-auth-state.json"
+if [ "$login_mode" -eq 1 ]; then
+  printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=test&state=row1150\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n'
+  IFS= read -r code || exit 1
+  code=$(printf '%s' "$code" | tr -d '\r\n')
+  if [ "$code" = "{code_alpha}" ] || [ "$code" = "{code_beta}" ]; then
+    mkdir -p "$token_dir/cache"
+    printf '{{"token":"%s"}}\n' "$code" > "$token_file"
+    printf '{{"authMethod":"oauth-personal"}}\n' > "$state_file"
+    printf 'Logged in.\n'
+    exit 0
+  fi
+  exit 1
+fi
+IFS= read -r _ || exit 1
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentInfo":{{"version":"1.5.24"}}}}}}'
+IFS= read -r _ || exit 1
+if [ -s "$token_file" ]; then
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-1","models":{{"currentModelId":"gemini-4-neon-high","availableModels":[{{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}}]}},"configOptions":[{{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}'
+else
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"Authentication required"}}}}'
+fi
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn row1150_duplicate_antigravity_login_fails_with_product_wording_and_cleans_up_profile() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("chariox-row1150-agy-dup");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let previous_isolation = std::env::var_os("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+    std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION");
+
+    struct Cleanup(Option<std::ffi::OsString>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN");
+            match self.0.take() {
+                Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
+                None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+            }
+            crate::provider::shutdown_antigravity_account_catalogs();
+        }
+    }
+    let _cleanup = Cleanup(previous_isolation);
+
+    let fake_bin = root.path().join("fake-agy");
+    write_fake_antigravity_binary_with_usage_identity(&fake_bin, "acct-alpha", "acct-beta");
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_bin);
+
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+    async fn run_login(
+        router: &CommandRouter,
+        profile_id: &str,
+        code: &str,
+    ) -> crate::local::ProviderLoginStatus {
+        let LocalDaemonResponse::ProviderLoginStarted { login } = dispatch_local(
+            router,
+            serde_json::json!({
+                "StartProviderLogin": {
+                    "provider": "antigravity",
+                    "account_profile": profile_id,
+                    "method": "terminal"
+                }
+            }),
+        )
+        .await
+        else {
+            panic!("expected ProviderLoginStarted");
+        };
+        let login_id = login.login_id.expect("login id");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut sent = false;
+        loop {
+            let LocalDaemonResponse::ProviderLoginStatus { login } = dispatch_local(
+                router,
+                serde_json::json!({ "GetProviderLoginStatus": { "login_id": login_id } }),
+            )
+            .await
+            else {
+                panic!("expected ProviderLoginStatus");
+            };
+            if !sent && login.state == crate::local::ProviderLoginProcessState::Running {
+                let output = String::from_utf8_lossy(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(&login.terminal_output_base64)
+                        .unwrap_or_default(),
+                )
+                .into_owned();
+                if output.contains("accounts.google.com") {
+                    let encoded = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{code}\r").as_bytes());
+                    let _ = dispatch_local(
+                        router,
+                        serde_json::json!({
+                            "SendProviderLoginInput": {
+                                "login_id": login_id,
+                                "data_base64": encoded
+                            }
+                        }),
+                    )
+                    .await;
+                    sent = true;
+                }
+            }
+            if login.state != crate::local::ProviderLoginProcessState::Running {
+                return login;
+            }
+            assert!(std::time::Instant::now() < deadline, "login timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    }
+
+    // 1. Authenticate default with Account Alpha.
+    let status_default = run_login(&router, "default", "acct-alpha").await;
+    assert_eq!(
+        status_default.state,
+        crate::local::ProviderLoginProcessState::Succeeded
+    );
+
+    // 2. Add antigravity-test1 and authenticate with Account Beta (succeeds).
+    let LocalDaemonResponse::ProviderAccountProfile { profile: test1 } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "antigravity",
+                "label": "antigravity-test1"
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfile for test1");
+    };
+    let status_test1 = run_login(&router, &test1.profile_id, "acct-beta").await;
+    assert_eq!(
+        status_test1.state,
+        crate::local::ProviderLoginProcessState::Succeeded
+    );
+
+    // 3. Add antigravity-test2 and sign in with the SAME Google account as antigravity-test1 (Account Beta).
+    let LocalDaemonResponse::ProviderAccountProfile { profile: test2 } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "antigravity",
+                "label": "antigravity-test2"
+            }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfile for test2");
+    };
+    let status_test2 = run_login(&router, &test2.profile_id, "acct-beta").await;
+    assert_eq!(
+        status_test2.state,
+        crate::local::ProviderLoginProcessState::Failed,
+        "duplicate Antigravity login must fail: {status_test2:?}"
+    );
+    assert_eq!(
+        status_test2.message.as_deref(),
+        Some("This Google account is already signed in as antigravity-test1. Use a different Google account.")
+    );
+
+    // 4. Verify antigravity-test2 was cleaned up (no broken profile left behind) and antigravity-test1 stays healthy.
+    let LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. } = dispatch_local(
+        &router,
+        serde_json::json!({
+            "ListProviderAccountProfiles": { "provider": "antigravity" }
+        }),
+    )
+    .await
+    else {
+        panic!("expected ProviderAccountProfilesListed");
+    };
+    assert!(
+        profiles.iter().all(|p| p.profile_id != test2.profile_id),
+        "duplicate newly-created profile must not remain in registry: {profiles:?}"
+    );
+    let kept_test1 = profiles
+        .iter()
+        .find(|p| p.profile_id == test1.profile_id)
+        .expect("antigravity-test1 must remain");
+    assert_eq!(
+        kept_test1.auth_state,
+        crate::account_profile::ProviderAccountAuthState::Authenticated
+    );
 }

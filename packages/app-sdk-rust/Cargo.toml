@@ -5,6 +5,10 @@ edition = "2021"
 license = "MIT"
 description = "Rust SDK for the async Chariox App world"
 
+[features]
+default = []
+world-1-1 = []
+
 [dependencies]
 wit-bindgen = "=0.63.0"
 futures = { version = "0.3.31", default-features = false, features = ["std", "async-await"] }

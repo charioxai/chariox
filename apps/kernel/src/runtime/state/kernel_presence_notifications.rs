@@ -68,22 +68,22 @@ impl KernelRuntimeOwnedState {
         }
         let mut registered = Vec::new();
         for owner in owners {
-            let wanted = kernel_presence_source(&home, &owner);
             let (stored, subscriptions, _) =
                 self.durable_state_store.notification_inventory(&owner)?;
-            if !stored.iter().any(|source| {
-                source.kind == wanted.kind && source.source_id == wanted.source_id && source.enabled
+            for source in stored.into_iter().filter(|source| {
+                source.kind == crate::local::NotificationSourceKind::KernelPresence
+                    && source.kernel_id == home
+                    && source.enabled
             }) {
-                continue;
+                let followers = subscriptions
+                    .iter()
+                    .filter(|subscription| {
+                        subscription.source_id == source.source_id
+                            && subscription.source_kernel_id == home
+                    })
+                    .count();
+                registered.push((source, followers));
             }
-            let followers = subscriptions
-                .iter()
-                .filter(|subscription| {
-                    subscription.source_id == wanted.source_id
-                        && subscription.source_kernel_id == home
-                })
-                .count();
-            registered.push((wanted, followers));
         }
         Ok(registered)
     }

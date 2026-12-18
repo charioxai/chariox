@@ -170,6 +170,7 @@ mod detached_provider_run;
 mod diagnostics_timeouts;
 mod ended_run_compaction;
 mod external_queue;
+mod failed_turn_told;
 mod finished_child_cleanup;
 mod finished_publication;
 mod focus_recovery_tests;

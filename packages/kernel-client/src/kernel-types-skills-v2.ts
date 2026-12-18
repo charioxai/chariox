@@ -192,6 +192,7 @@ export type SkillsV2Request =
   | { action: "get"; skill_id: string; project_id: string | null }
   | { action: "native_inventory"; agent_id: string; refresh: boolean }
   | { action: "native_details"; agent_id: string | null; selection: SkillSelection }
+  | { action: "native_details_batch"; project_id: string | null; agent_id: string | null; cursor?: string | null; limit?: number | null }
   | { action: "loads"; session_id: string; agent_id: string | null }
   | { action: "mutate"; mutation: SkillCatalogMutation; review_receipt_id: string }
   | { action: "preview"; mutation: SkillCatalogMutation }
@@ -206,6 +207,7 @@ export type SkillsV2Response =
   | { kind: "detail"; skill: SkillProjection; body: string }
   | { kind: "native_inventory"; entries: (NativeSkillEntry)[]; inventory_revision: string }
   | { kind: "native_details"; details: NativeSkillDetails }
+  | { kind: "native_details_batch"; revision: number; details: (NativeSkillDetails)[]; next_cursor: string | null }
   | { kind: "loads"; records: (SkillLoadRecord)[] }
   | { kind: "preview"; expected_revision: number; affected: (SkillRecord)[]; collisions: (string)[]; file_changes?: SkillFileChange[]; review_receipt: SkillReviewReceipt }
   | { kind: "repository"; locator: string; revision: string; skills: (RepositorySkill)[]; skipped: (RepositorySkillSkip)[] }

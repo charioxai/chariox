@@ -579,18 +579,11 @@ async fn room_boundaries() {
         .unwrap()
         .project_id()
         .to_string();
-    // Row 405 (PA8): ending and archiving are the owner's ordinary actions, deleting a Project too.
-    // Deleting a Room stays the creator's: the Room the agent runs in is the owner's to delete.
-    let delete_room: LocalDaemonRequest = serde_json::from_value(
-        serde_json::json!({"DeleteSession":{"session_ref":session.id(),"workspace_id":null}}),
-    )
-    .unwrap();
-    assert!(router
-        .runtime_state
-        .authorize_room_agent_request(a.id(), &delete_room)
-        .is_err());
+    // Row 405 (PA8) + Row 598: ending, archiving and deleting any of the owner's Rooms or Projects
+    // are the owner's ordinary actions for the owner's agents.
     for value in [
         serde_json::json!({"EndSession":{"session_id":session.id()}}),
+        serde_json::json!({"DeleteSession":{"session_ref":session.id(),"workspace_id":null}}),
         serde_json::json!({"ArchiveProject":{"project_id":project_id}}),
         serde_json::json!({"DeleteProject":{"project_id":project_id}}),
     ] {
@@ -1091,7 +1084,7 @@ async fn artifact_timeout(update: bool) {
     .await;
     let compiler_result = pending.await.unwrap();
     let failure = compiler_result.as_ref().err().map(ToString::to_string);
-    assert!(failure.as_deref().is_some_and(|message| message.contains("timeout") || message.contains("timed out")), "MP-11 F7: script must reach its execution timeout, not fail during compiler startup: {compiler_result:?}");
+    assert!(failure.as_deref().is_some_and(|message| message.contains("timeout") || message.contains("timed out") || message.contains("used up its CPU time")), "MP-11 F7: script must reach its execution timeout, not fail during compiler startup: {compiler_result:?}");
     assert_eq!(
         registry.get("timeout-check").unwrap().map(|a| a.metadata),
         before.map(|a| a.metadata),

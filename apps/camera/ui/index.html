@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Camera</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="camera-app" class="camera-app" data-view="capture" data-mode="photo">
+    <!-- Top bar -->
+    <header class="camera-topbar" aria-label="Camera controls">
+      <div class="topbar-group">
+        <button id="btn-flash" type="button" class="pill-btn" data-control="flash" aria-label="Flash mode">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+          <span id="flash-label">Off</span>
+        </button>
+        <button id="btn-timer" type="button" class="pill-btn" data-control="timer" aria-label="Timer">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="13" r="8" />
+            <path d="M12 9v4l2.5 2.5" />
+            <path d="M9 2h6" />
+          </svg>
+          <span id="timer-label">Off</span>
+        </button>
+        <button id="btn-grid" type="button" class="pill-btn icon-only" data-control="grid" aria-label="Composition grid" aria-pressed="false" title="Grid">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <path d="M9 3v18M15 3v18M3 9h18M3 15h18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="topbar-group">
+        <span id="in-use-pill" class="in-use-pill" data-active="false" role="status" aria-live="polite">
+          <span class="in-use-dot" aria-hidden="true"></span>
+          <span id="in-use-label">Standby</span>
+        </span>
+        <button id="btn-settings" type="button" class="pill-btn" data-control="settings" aria-label="Camera settings" aria-haspopup="dialog" aria-expanded="false">
+          <span id="res-label">720p</span>
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <dialog id="settings-sheet" class="camera-sheet" aria-label="Camera settings" closedby="any">
+      <button id="select-camera" class="sheet-choice" type="button" aria-haspopup="dialog" disabled>
+        Camera <span id="camera-choice"></span>
+      </button>
+      <button id="select-resolution" class="sheet-choice" type="button" aria-haspopup="dialog" disabled>
+        Resolution <span id="resolution-choice"></span>
+      </button>
+      <div class="sheet-section">
+        <span class="sheet-label">Agent access</span>
+        <div id="policy-choices" class="segmented-row" role="radiogroup" aria-label="Agent camera access">
+          <button type="button" class="seg-btn" data-policy="allow">Allow</button>
+          <button type="button" class="seg-btn" data-policy="ask">Ask</button>
+          <button type="button" class="seg-btn" data-policy="deny">Off</button>
+        </div>
+      </div>
+      <p id="save-dir-note" class="sheet-note"></p>
+    </dialog>
+    <dialog id="picker-sheet" class="camera-sheet" closedby="any"></dialog>
+    <dialog id="delete-sheet" class="camera-sheet" aria-labelledby="delete-question" closedby="any">
+      <p id="delete-question"></p>
+      <div class="sheet-actions">
+        <button id="cancel-delete" type="button" class="pill-btn">Cancel</button>
+        <button id="confirm-delete" type="button" class="pill-btn danger">Delete</button>
+      </div>
+    </dialog>
+
+    <!-- Error / notice banner -->
+    <div id="banner" class="banner hidden" role="alert">
+      <span id="banner-text"></span>
+      <button id="btn-banner-close" type="button" class="banner-close" aria-label="Dismiss">×</button>
+    </div>
+
+    <!-- Main workspace: viewfinder + desktop gallery rail -->
+    <main class="camera-workspace">
+      <section class="viewfinder-column" aria-label="Viewfinder">
+        <div id="viewfinder-stage" class="viewfinder-stage" data-grid="false">
+          <img id="viewfinder-img" class="viewfinder-img" alt="Live camera viewfinder" />
+          <div id="viewfinder-empty" class="viewfinder-empty">
+            <span id="viewfinder-empty-text">Starting camera…</span>
+          </div>
+          <div class="viewfinder-grid" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+          </div>
+          <div id="shutter-flash" class="shutter-flash" aria-hidden="true"></div>
+          <div id="countdown-overlay" class="countdown-overlay hidden" aria-live="assertive"></div>
+          <div id="rec-badge" class="rec-badge hidden" role="status">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="rec-label">REC 00:03</span>
+          </div>
+          <div class="viewfinder-meta">
+            <span id="lens-chip" class="meta-chip">Back Camera</span>
+            <span id="zoom-chip" class="meta-chip">1.0×</span>
+          </div>
+        </div>
+
+        <!-- Bottom capture deck -->
+        <footer class="capture-deck" aria-label="Shutter and mode">
+          <div id="zoom-bar" class="zoom-bar" role="group" aria-label="Zoom"></div>
+
+          <div class="mode-bar" role="tablist" aria-label="Capture mode">
+            <button id="btn-mode-photo" type="button" class="mode-tab active" role="tab" aria-selected="true" data-mode-tab="photo">Photo</button>
+            <button id="btn-mode-video" type="button" class="mode-tab" role="tab" aria-selected="false" data-mode-tab="video">Video</button>
+          </div>
+
+          <div class="shutter-row">
+            <button id="btn-gallery" type="button" class="gallery-thumb-btn" data-control="gallery" aria-label="Open gallery">
+              <img id="gallery-thumb-img" class="gallery-thumb-img hidden" alt="Latest capture" />
+              <svg id="gallery-thumb-icon" class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <circle cx="8.5" cy="9.5" r="1.5" />
+                <path d="m21 15-4.5-4.5L6 20" />
+              </svg>
+              <span id="gallery-count" class="gallery-count hidden">0</span>
+            </button>
+
+            <button id="btn-shutter" type="button" class="shutter-btn" data-control="shutter" aria-label="Take photo">
+              <span class="shutter-ring">
+                <span class="shutter-core"></span>
+              </span>
+            </button>
+
+            <button id="btn-flip" type="button" class="flip-btn" data-control="flip" aria-label="Switch camera">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+            </button>
+          </div>
+        </footer>
+      </section>
+
+      <!-- Gallery panel (overlay on phone, side rail on wide desktop) -->
+      <aside id="gallery-panel" class="gallery-panel" aria-label="Camera gallery">
+        <header class="gallery-header">
+          <div class="gallery-title-group">
+            <h2>Gallery</h2>
+            <span id="gallery-subtitle" class="gallery-subtitle">Saved in Files</span>
+          </div>
+          <button id="btn-close-gallery" type="button" class="pill-btn gallery-close-btn" aria-label="Back to camera">Camera</button>
+        </header>
+
+        <div id="gallery-empty" class="gallery-empty">
+          No photos or videos yet. Take a shot to save it to Files.
+        </div>
+
+        <div id="gallery-grid" class="gallery-grid" role="list"></div>
+
+        <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Media preview">
+          <div class="lightbox-bar">
+            <button id="btn-lightbox-back" type="button" class="pill-btn">Back</button>
+            <span id="lightbox-name" class="lightbox-name"></span>
+            <button id="btn-lightbox-delete" type="button" class="pill-btn icon-only" aria-label="Delete" aria-haspopup="dialog">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>
+              </svg>
+            </button>
+          </div>
+          <div id="lightbox-body" class="lightbox-body"></div>
+          <div id="lightbox-meta" class="lightbox-meta"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

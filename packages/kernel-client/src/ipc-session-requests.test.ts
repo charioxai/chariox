@@ -58,6 +58,14 @@ test("project session selection and lifecycle requests match the current protoco
   })
 })
 
+test("archived Rooms are listed and restored headlessly", async () => {
+  const { listArchivedSessionsRequest, restoreSessionRequest } = await import(
+    "./ipc-session-requests.js"
+  )
+  assert.deepEqual(listArchivedSessionsRequest(), { ListArchivedSessions: null })
+  assert.deepEqual(restoreSessionRequest("room"), { RestoreSession: { session_id: "room" } })
+})
+
 test("Room stars use the shared kernel pin request", async () => {
   const { setRoomPinnedRequest } = await import("./ipc-session-requests.js")
   assert.deepEqual(setRoomPinnedRequest("room", true), { SetRoomPinned: { session_id: "room", pinned: true } })

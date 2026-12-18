@@ -812,3 +812,60 @@ test("row 424: exec never retries exec_open on kernel_offline", async () => {
   }, { stdin: undefined, stdout: sink([]), stderr: sink([]) }), (error: unknown) => error instanceof CommandFailure && error.code === "kernel_offline" && error.details?.exec_id === null)
   assert.equal(opens, 1)
 })
+
+for (const phase of ["exec_open", "exec_read", "exec_close", "exec_stdin_close"] as const) {
+  test(`exec names the stuck RPC phase (${phase}) on kernel_request_timeout`, async () => {
+    const send = async (body: Record<string, unknown>) => {
+      const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+      if (op === phase) {
+        throw new CommandFailure("kernel_request_timeout", "no answer within 1 seconds")
+      }
+      if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-rpc-timeout" })
+      if (op === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
+      if (op === "exec_read") {
+        if (phase === "exec_stdin_close") return new Promise<never>(() => {})
+        return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: { kind: "exited", code: 0 } } })
+      }
+      return result({ result: "exec_closed" })
+    }
+    await assert.rejects(
+      runExec({ ...options, timeoutSeconds: 0.05 }, send, { stdin: Readable.from([]), stdout: sink([]), stderr: sink([]) }),
+      (error: unknown) => {
+        assert.ok(error instanceof CommandFailure)
+        assert.equal(error.code, "kernel_request_timeout")
+        assert.equal(error.details?.phase, phase)
+        assert.ok(error.message.includes(phase), `expected message to include ${phase}: ${error.message}`)
+        return true
+      },
+    )
+  })
+}
+
+for (const [phase, exit] of [
+  ["admission_wait", { kind: "not_started" }],
+  ["spawning", { kind: "not_started" }],
+  ["running", { kind: "signaled", signal: 9 }],
+  ["output_drain", { kind: "signaled", signal: 9 }],
+  ["cleanup", { kind: "exited", code: 1 }],
+] as const) {
+  test(`exec names the stuck kernel phase (${phase}) on exec_timed_out`, async () => {
+    const outcome = { kind: "timed_out", timeout_ms: 1_000, exit, phase }
+    const send = async (body: Record<string, unknown>) => {
+      const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+      if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-phase-timeout" })
+      if (op === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
+      if (op === "exec_read") return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome } })
+      return result({ result: "exec_closed" })
+    }
+    await assert.rejects(
+      runExec({ ...options, timeoutSeconds: 1 }, send, { stdin: undefined, stdout: sink([]), stderr: sink([]) }),
+      (error: unknown) => {
+        assert.ok(error instanceof CommandFailure)
+        assert.equal(error.code, "exec_timed_out")
+        assert.equal(error.details?.phase, phase)
+        assert.ok(error.message.includes(phase), `expected message to include ${phase}: ${error.message}`)
+        return true
+      },
+    )
+  })
+}

@@ -130,6 +130,46 @@
       "description": "Errors and destructive actions"
     },
     {
+      "name": "call-accept-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#18834b",
+      "description": "Solid fill for answering or placing a phone call"
+    },
+    {
+      "name": "call-decline-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#bf4038",
+      "description": "Solid fill for declining or ending a phone call"
+    },
+    {
+      "name": "call-action-label",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#ffffff",
+      "description": "Label colour on solid call Answer and Decline buttons"
+    },
+    {
+      "name": "danger-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#bf4038",
+      "description": "Solid fill for destructive confirmation buttons"
+    },
+    {
+      "name": "danger-label",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#ffffff",
+      "description": "Label colour on solid destructive buttons"
+    },
+    {
       "name": "terminal-prompt",
       "layer": "global",
       "service": null,
@@ -1104,6 +1144,91 @@
             "ansi-magenta": "#fd9ad1",
             "ansi-cyan": "#8be9fd",
             "ansi-green": "#50fa7b"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "opal-light",
+      "name": "Opal Light",
+      "base": "light",
+      "tokens": {
+        "global": {
+          "ink": "#25211f",
+          "muted": "#685f58",
+          "paper": "#f8f7ef",
+          "panel": "#fffef5",
+          "desktop": "#ffffeb",
+          "line": "#ccc5bc",
+          "accent": "#75513c",
+          "on-accent": "#25211f",
+          "action-fill": "#25211f",
+          "action-label": "#fffef5",
+          "warning": "#c2410c",
+          "surface-selected": "#eee5dc",
+          "status-idle": "#38a970",
+          "status-unread": "#438bd3",
+          "danger": "#bf4038",
+          "terminal-prompt": "#c7538d",
+          "pink": "#f0a7cf",
+          "pink-strong": "#eb92c4",
+          "pink-soft": "#f8e5f0"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#75513c",
+            "string": "#306d4c",
+            "number": "#9a456e",
+            "type": "#386592",
+            "comment": "#68615a",
+            "ansi-red": "#a64039",
+            "ansi-yellow": "#7b5d2e",
+            "ansi-blue": "#386592",
+            "ansi-magenta": "#9a456e",
+            "ansi-cyan": "#316b6c",
+            "link": "#75513c"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "opal-dark",
+      "name": "Opal Dark",
+      "base": "dark",
+      "tokens": {
+        "global": {
+          "ink": "#cdd6f4",
+          "muted": "#a6adc8",
+          "paper": "#181825",
+          "panel": "#242438",
+          "desktop": "#11111b",
+          "line": "#4c4f69",
+          "accent": "#b4befe",
+          "on-accent": "#181825",
+          "action-fill": "#cba6f7",
+          "action-label": "#181825",
+          "warning": "#f9e2af",
+          "surface-selected": "#383a4c",
+          "status-idle": "#a6e3a1",
+          "status-unread": "#89b4fa",
+          "danger": "#f38ba8",
+          "terminal-prompt": "#f5c2e7",
+          "window-shadow": "0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36)"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#cba6f7",
+            "string": "#a6e3a1",
+            "number": "#fab387",
+            "type": "#89dceb",
+            "comment": "#a6adc8",
+            "ansi-red": "#f38ba8",
+            "ansi-yellow": "#f9e2af",
+            "ansi-blue": "#89b4fa",
+            "ansi-magenta": "#f5c2e7",
+            "ansi-cyan": "#94e2d5"
           }
         }
       }

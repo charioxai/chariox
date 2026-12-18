@@ -88,6 +88,7 @@ fn local_daemon_protocol_room_list_git_credentials_shape_is_versioned() {
                 hostname: "github.com".to_string(),
                 label: "GitHub".to_string(),
             }],
+            assistants: Vec::new(),
         },
     };
     let snapshot = serde_json::to_value(response).expect("Room list snapshot should encode");

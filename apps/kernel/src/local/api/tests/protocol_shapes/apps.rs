@@ -16,6 +16,7 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
         icon: None,
         window_mode: None,
         links: vec![],
+        has_view: true,
     };
     let requests = vec![
         LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
@@ -49,6 +50,7 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
                 icon: None,
                 window_mode: None,
                 links: vec![],
+                has_view: true,
                 pending_generation: Some("9223372036854775806".into()),
                 admission_paused: false,
                 data_kept: true,
@@ -724,6 +726,7 @@ fn an_app_set_is_versioned_and_carries_no_app_data() {
                 icon: None,
                 window_mode: None,
                 links: vec![],
+                has_view: true,
             },
             capabilities: serde_json::json!({"network": []}),
             automations: Vec::new(),
@@ -1087,6 +1090,7 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         icon: Some("data:image/svg+xml;base64,PHN2Zy8+".into()),
         window_mode: None,
         links: vec![],
+        has_view: true,
     };
     let installation = AppInstallationSummary {
         channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
@@ -1101,6 +1105,7 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         icon: release.icon.clone(),
         window_mode: None,
         links: vec![],
+        has_view: true,
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
@@ -1148,6 +1153,7 @@ fn app_summaries_round_trip_signed_window_mode_and_links() {
         icon: None,
         window_mode: Some(chariox_app_package::WindowMode::Multiple),
         links: links.clone(),
+        has_view: true,
     };
     let installation = AppInstallationSummary {
         channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
@@ -1162,6 +1168,7 @@ fn app_summaries_round_trip_signed_window_mode_and_links() {
         icon: None,
         window_mode: release.window_mode,
         links,
+        has_view: true,
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
@@ -1174,6 +1181,46 @@ fn app_summaries_round_trip_signed_window_mode_and_links() {
         json["links"][0]["external"],
         "https://github.com/*/*/issues/*"
     );
+    assert_eq!(
+        serde_json::from_value::<AppInstallationSummary>(json).unwrap(),
+        installation
+    );
+}
+
+#[test]
+fn app_summaries_round_trip_headless_has_view_false() {
+    let release = AppReleaseSummary {
+        version: "1.0.0".into(),
+        publisher_id: "publisher".into(),
+        package_digest: format!("sha256:{:064x}", 3),
+        schema_version: 1,
+        display_name: Some("GitHub Events".into()),
+        icon: None,
+        window_mode: None,
+        links: vec![],
+        has_view: false,
+    };
+    let installation = AppInstallationSummary {
+        channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
+        dev_room_id: None,
+        installation_id: "github-events".into(),
+        events: vec![],
+        standing_permissions: 0,
+        app_id: "com.chariox.github-events".into(),
+        generation: "1".into(),
+        active_release: Some(release.clone()),
+        display_name: release.display_name.clone(),
+        icon: None,
+        window_mode: None,
+        links: vec![],
+        has_view: false,
+        pending_generation: None,
+        admission_paused: false,
+        data_kept: false,
+    };
+    let json = serde_json::to_value(&installation).unwrap();
+    assert_eq!(json["has_view"], false);
+    assert_eq!(json["active_release"]["has_view"], false);
     assert_eq!(
         serde_json::from_value::<AppInstallationSummary>(json).unwrap(),
         installation

@@ -322,6 +322,7 @@ async fn connection_closing_for_backpressure_admits_no_more_requests() {
             close_requested: &Arc::new(AtomicBool::new(true)),
             connection_class: KernelConnectionClass::Unauthenticated,
             peer: None,
+            access_job_token: None,
             agent_holder: None,
             bound_grant: &Arc::default(),
         },
@@ -466,6 +467,42 @@ fn process_admission_reserves_capacity_for_interactive_commands() {
 
     drop(interactive);
     drop(normal);
+}
+
+#[test]
+fn answer_user_domain_interaction_has_interactive_priority_and_uses_reserved_admission() {
+    let request = LocalDaemonRequest::AnswerUserDomainInteraction(
+        crate::local::AnswerUserDomainInteractionRequest {
+            interaction_id: "user-domain-1".to_string(),
+            choice_id: "allow".to_string(),
+            passkey: None,
+            passkey_remember_minutes: None,
+        },
+    );
+    let command = KernelCommand::from_local_request("cmd-user-domain-answer", None, None, &request);
+    assert_eq!(
+        command.priority,
+        KernelCommandPriority::Interactive,
+        "AnswerUserDomainInteraction must be prioritized as Interactive"
+    );
+
+    let admission = InboundRequestAdmission::new(10);
+    let connection = Arc::new(Semaphore::new(32));
+    let saturated_non_interactive = (0..2)
+        .map(|_| {
+            admission
+                .try_acquire(&connection, &KernelCommandPriority::Normal)
+                .expect("non-interactive capacity should be available")
+        })
+        .collect::<Vec<_>>();
+    assert!(admission
+        .try_acquire(&connection, &KernelCommandPriority::Normal)
+        .is_err());
+
+    let answer_permit = admission
+        .try_acquire(&connection, &command.priority)
+        .expect("AnswerUserDomainInteraction must use reserved interactive capacity under load");
+    drop((answer_permit, saturated_non_interactive));
 }
 
 #[test]
@@ -2297,6 +2334,7 @@ async fn dispatch_transport_test_request_on_connection(
             close_requested: &Arc::new(AtomicBool::new(false)),
             connection_class,
             peer: None,
+            access_job_token: None,
             agent_holder: None,
             bound_grant: &Arc::default(),
         },
@@ -2676,6 +2714,8 @@ mod kernel_access_grants;
 mod ka_validation;
 
 mod holder_exit_wake;
+
+mod app_event_wake;
 
 #[cfg(unix)]
 #[tokio::test]

@@ -218,7 +218,7 @@ fn command_with_backend(
         .arg(&node)
         // Homebrew OpenSSL otherwise reads operator configuration outside runtime assets.
         .arg("--openssl-config=/dev/null");
-    let cpu_seconds = limits.script_timeout_ms.div_ceil(1000).max(1);
+    let cpu_seconds = super::super::compiler::cpu_limit_seconds(limits);
     let scratch_bytes = limits.script_memory_bytes.max(4096);
     unsafe {
         command.pre_exec(move || {
@@ -240,14 +240,15 @@ fn command_with_backend(
                     return Err(std::io::Error::last_os_error());
                 }
             }
-            for (resource, value) in [
-                (libc::RLIMIT_CPU, cpu_seconds),
-                (libc::RLIMIT_CORE, 0),
-                (libc::RLIMIT_FSIZE, scratch_bytes),
+            for (resource, cur, max) in [
+                // Soft cap raises SIGXCPU at the configured limit; +1s hard cap remains the SIGKILL backstop.
+                (libc::RLIMIT_CPU, cpu_seconds, cpu_seconds.saturating_add(1)),
+                (libc::RLIMIT_CORE, 0, 0),
+                (libc::RLIMIT_FSIZE, scratch_bytes, scratch_bytes),
             ] {
                 let limit = libc::rlimit {
-                    rlim_cur: value,
-                    rlim_max: value,
+                    rlim_cur: cur,
+                    rlim_max: max,
                 };
                 if libc::setrlimit(resource, &limit) != 0 {
                     return Err(std::io::Error::last_os_error());

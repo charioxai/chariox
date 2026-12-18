@@ -110,6 +110,25 @@ fn build(
     {
         return Err(AppWorkerError::Identity);
     }
+    let app_display_name = match package.release_manifest() {
+        chariox_app_package::ReleaseManifest::Node(_) => None,
+        chariox_app_package::ReleaseManifest::Wasm(manifest) => manifest.display_name,
+    }
+    .filter(|name| !name.trim().is_empty())
+    .or_else(|| {
+        store
+            .get_app_installation(&owner, catalog.installation_id())
+            .ok()
+            .and_then(|inst| inst.active.and_then(|a| a.release.display_name))
+            .filter(|name| !name.trim().is_empty())
+    })
+    .unwrap_or_else(|| {
+        if package.manifest().app_id == crate::local::BUILTIN_MAIL_APP_ID {
+            "Mail".to_owned()
+        } else {
+            package.manifest().app_id.clone()
+        }
+    });
     let fence = Arc::new(tokio::sync::RwLock::new(()));
     Ok(BackendBroker {
         host: super::app_host_broker::AppHostBroker::new(
@@ -138,6 +157,18 @@ fn build(
             package.manifest().capabilities.schedules.clone(),
             routing_host.clone(),
         ),
+        agents: super::app_agents_broker::AppAgentsBroker::new(
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            package.manifest().app_id.to_owned(),
+            package
+                .release_manifest()
+                .wasm()
+                .and_then(|manifest| manifest.display_name.clone())
+                .unwrap_or_else(|| package.manifest().app_id.to_owned()),
+            package.manifest().capabilities.agents.clone(),
+            routing_host.clone(),
+        ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(
             store.clone(),
             owner.clone(),
@@ -145,6 +176,11 @@ fn build(
             package.manifest().capabilities.workspace.clone(),
             admission.clone(),
             event_config.clone(),
+            routing_host.clone(),
+        ),
+        device_camera: super::app_device_camera_broker::AppDeviceCameraBroker::new(
+            package.manifest().capabilities.device_camera
+                && package.signer().publisher_id == "com.chariox",
             routing_host.clone(),
         ),
         state: AppStorageBroker::new(
@@ -236,6 +272,9 @@ fn build(
         publish_store: store,
         publish_owner: owner,
         publish_installation: catalog.installation_id().to_owned(),
+        app_id: package.manifest().app_id.clone(),
+        app_display_name,
+        routing_host,
         fence,
     })
 }
@@ -255,10 +294,15 @@ struct BackendBroker {
     connections: super::app_connection_broker::AppConnectionBroker,
     routing: super::app_event_routing_broker::AppEventRoutingBroker,
     schedules: super::app_schedules_broker::AppSchedulesBroker,
+    agents: super::app_agents_broker::AppAgentsBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
+    device_camera: super::app_device_camera_broker::AppDeviceCameraBroker,
     publish_store: DurableKernelStateStore,
     publish_owner: String,
     publish_installation: String,
+    app_id: String,
+    app_display_name: String,
+    routing_host: super::app_event_routing_broker::RoutingHostSlot,
     /// SDK writes share it; a quiescent snapshot holds it alone.
     fence: Arc<tokio::sync::RwLock<()>>,
 }
@@ -296,6 +340,27 @@ impl Broker for BackendBroker {
                     )
                     .await
                 }
+                "notifications.raise" => {
+                    raise_app_notification(
+                        delegate.publish_store.clone(),
+                        delegate.publish_owner.clone(),
+                        delegate.app_id.clone(),
+                        delegate.app_display_name.clone(),
+                        delegate.routing_host.clone(),
+                        request.params,
+                    )
+                    .await
+                }
+                "notifications.clear" => {
+                    clear_app_notifications(
+                        delegate.publish_store.clone(),
+                        delegate.publish_owner.clone(),
+                        delegate.app_id.clone(),
+                        delegate.routing_host.clone(),
+                        request.params,
+                    )
+                    .await
+                }
                 name if name.starts_with("state.")
                     || name.starts_with("events.")
                     || name.starts_with("schedule.")
@@ -326,6 +391,7 @@ impl Broker for BackendBroker {
                 name if name.starts_with("workspace.") => {
                     delegate.workspace.dispatch(request).await
                 }
+                "device.camera" => delegate.device_camera.dispatch(request).await,
                 "host.pick_file"
                 | "host.pick_file_status"
                 | "host.pick_file_cancel"
@@ -341,6 +407,9 @@ impl Broker for BackendBroker {
                     delegate.harnesses.dispatch(request).await
                 }
                 "host.clipboard_write" | "host.open_link" => delegate.host.dispatch(request).await,
+                "host.notify_person" | "agents.list" | "agents.prompt" => {
+                    delegate.agents.dispatch(request).await
+                }
                 "log.write" => delegate.logs.dispatch(request).await,
                 "validation.request" | "validation.status" => {
                     delegate.validation.dispatch(request).await
@@ -427,6 +496,118 @@ async fn publish_outgoing_event(
         retryable: Some(true),
     })?;
     Ok(serde_json::json!({ "published": published }))
+}
+
+async fn raise_app_notification(
+    store: DurableKernelStateStore,
+    owner: String,
+    app_id: String,
+    display_name: String,
+    routing_host: super::app_event_routing_broker::RoutingHostSlot,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RemoteError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Params {
+        item_id: String,
+        title: String,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        item_data: Option<serde_json::Value>,
+    }
+    let params: Params = serde_json::from_value(params).map_err(|_| RemoteError {
+        code: "INVALID_ARGUMENT".into(),
+        message: "Invalid notifications.raise parameters".into(),
+        retryable: Some(false),
+    })?;
+    let host = routing_host.get();
+    let (authority_owner, kernel_id) = match &host {
+        Some(host) => (
+            host.state.provider_account_authority_owner_user_id(&owner),
+            host.state.provider_login_kernel_id(),
+        ),
+        None => (owner.clone(), String::new()),
+    };
+    let raised = tokio::task::spawn_blocking(move || {
+        crate::runtime::person_inbox::app::raise_app_notification_in_store(
+            &store,
+            crate::runtime::person_inbox::app::AppNotificationInput {
+                owner_user_id: &owner,
+                authority_owner: &authority_owner,
+                kernel_id: &kernel_id,
+                app_id: &app_id,
+                display_name: &display_name,
+                item_id: &params.item_id,
+                title: &params.title,
+                body: params.body,
+                item_data: params.item_data,
+            },
+        )
+    })
+    .await
+    .map_err(|_| RemoteError {
+        code: "STORAGE_UNAVAILABLE".into(),
+        message: "Failed to store App notification".into(),
+        retryable: Some(true),
+    })?
+    .map_err(|error| RemoteError {
+        code: "INVALID_ARGUMENT".into(),
+        message: error.to_string(),
+        retryable: Some(false),
+    })?;
+    if raised.is_some() {
+        if let Some(host) = host {
+            host.state.record_person_inbox_change();
+        }
+    }
+    Ok(serde_json::json!({ "cardId": raised }))
+}
+
+async fn clear_app_notifications(
+    store: DurableKernelStateStore,
+    owner: String,
+    app_id: String,
+    routing_host: super::app_event_routing_broker::RoutingHostSlot,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RemoteError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Params {
+        #[serde(default)]
+        item_ids: Vec<String>,
+    }
+    let params: Params = serde_json::from_value(params).map_err(|_| RemoteError {
+        code: "INVALID_ARGUMENT".into(),
+        message: "Invalid notifications.clear parameters".into(),
+        retryable: Some(false),
+    })?;
+    let host = routing_host.get();
+    let cleared = tokio::task::spawn_blocking(move || {
+        crate::runtime::person_inbox::app::clear_app_notifications_in_store(
+            &store,
+            &owner,
+            &app_id,
+            &params.item_ids,
+        )
+    })
+    .await
+    .map_err(|_| RemoteError {
+        code: "STORAGE_UNAVAILABLE".into(),
+        message: "Failed to clear App notifications".into(),
+        retryable: Some(true),
+    })?
+    .map_err(|error| RemoteError {
+        code: "STORAGE_UNAVAILABLE".into(),
+        message: error.to_string(),
+        retryable: Some(true),
+    })?;
+    if cleared > 0 {
+        if let Some(host) = host {
+            host.state.record_person_inbox_change();
+        }
+    }
+    Ok(serde_json::json!({ "cleared": cleared }))
 }
 
 #[cfg(test)]

@@ -736,7 +736,7 @@ impl KernelRuntimeState {
         &self,
         owner: &str,
         installation: &str,
-    ) -> Result<(u64, IncomingCatalog), AppRequestErrorCode> {
+    ) -> Result<(u64, std::sync::Arc<IncomingCatalog>), AppRequestErrorCode> {
         let store = self.owned.durable_state_store.clone();
         let (owner, installation) = (owner.to_owned(), installation.to_owned());
         let permit = self.app_control().try_admit()?;

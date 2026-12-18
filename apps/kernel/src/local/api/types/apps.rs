@@ -203,6 +203,9 @@ pub struct AppReleaseSummary {
     /// Signed deep-link patterns (`chariox-app://` and optional HTTPS matchers) from `manifest.ui.links`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<chariox_app_package::UiLinkPattern>,
+    /// Whether this release declares a UI view; false for headless/background Apps.
+    #[serde(default = "default_has_view", skip_serializing_if = "is_true")]
+    pub has_view: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +227,9 @@ pub struct AppInstallationSummary {
     pub window_mode: Option<chariox_app_package::WindowMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<chariox_app_package::UiLinkPattern>,
+    /// Whether the active (or retained) release declares a UI view; false for background Apps.
+    #[serde(default = "default_has_view", skip_serializing_if = "is_true")]
+    pub has_view: bool,
     pub pending_generation: Option<String>,
     pub admission_paused: bool,
     /// Protocol 363: an uninstalled installation that still holds its data; an
@@ -241,6 +247,14 @@ pub struct AppInstallationSummary {
 
 fn is_zero(count: &u32) -> bool {
     *count == 0
+}
+
+fn default_has_view() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

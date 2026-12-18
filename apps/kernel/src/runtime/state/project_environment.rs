@@ -458,7 +458,7 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The use the entry was made for, when that is a command's environment variable of this name.
+    /// The use the entry was made for, when any declared use is a command's environment variable of this name.
     fn environment_use_target(
         service: &crate::secret::RuntimeSecretService,
         credential_id: &str,
@@ -469,14 +469,18 @@ impl KernelRuntimeState {
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.use_binding.as_ref());
-        match binding.map(|binding| &binding.target) {
-            Some(target @ crate::config::VaultUseTarget::CommandEnvironment { name: bound, .. })
-                if bound == name =>
-            {
-                Ok(target.clone())
-            }
-            _ => Err(environment_error(format!(
-                "this Vault entry is not made for the environment variable {name}; capture it for {name}"
+        match binding.and_then(|binding| {
+            binding.all_targets().find(|target| {
+                matches!(
+                    target,
+                    crate::config::VaultUseTarget::CommandEnvironment { name: bound, .. }
+                        if bound == name
+                )
+            })
+        }) {
+            Some(target) => Ok(target.clone()),
+            None => Err(environment_error(format!(
+                "this Vault entry is not made for the environment variable {name}; add that use with `vault uses add` via chariox.room.run_command or capture it for {name}"
             ))),
         }
     }
@@ -494,8 +498,12 @@ impl KernelRuntimeState {
             .filter(|record| !record.setup_script.trim().is_empty())
             .ok_or_else(|| environment_error("write a Setup script before running it"))?;
         let config = self.owned.config_projection.snapshot();
-        let launch =
-            crate::project_environment::project_launch_environment(&config, project.id(), &record)?;
+        let launch = crate::project_environment::project_launch_environment_for_base(
+            &config,
+            project.id(),
+            &record,
+            Some(checkout.as_path()),
+        )?;
         let secrets = record
             .secrets
             .iter()
@@ -765,20 +773,19 @@ impl KernelRuntimeState {
         let Some(record) = self.environment_store().load(project.id())? else {
             return Ok(Default::default());
         };
-        match crate::project_environment::project_launch_environment(
+        let checkout = std::path::Path::new(session.worktree_id());
+        match crate::project_environment::project_launch_environment_for_base(
             &self.owned.config_projection.snapshot(),
             project.id(),
             &record,
+            Some(checkout),
         ) {
             Ok(launch) => Ok(launch.environment),
             Err(error) if crate::secret::is_chariox_vault_locked_error(&error) => {
-                let mut environment = crate::provider::ProviderCredentialEnvironment::default();
-                for (name, value) in crate::project_environment::parse_variables(&record.variables)
-                    .map_err(environment_error)?
-                {
-                    environment.insert(name, zeroize::Zeroizing::new(value));
-                }
-                Ok(environment)
+                crate::project_environment::project_variables_environment_for_base(
+                    &record,
+                    Some(checkout),
+                )
             }
             Err(error) => Err(error),
         }

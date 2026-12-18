@@ -5,15 +5,15 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ChromeTabGroups, TAB_GROUPS_EXTENSION_ID, writeTabGroupsExtension } from "./kernel-browser-tab-groups.mjs";
+import { ChromeTabGroups, TAB_GROUPS_EXTENSION_ID, TAB_GROUPS_REVISION_CHECK, TAB_GROUPS_WORKER_REVISION, writeTabGroupsExtension } from "./kernel-browser-tab-groups.mjs";
 
-test("MP-11 the extension id derives from its public key and asks only for tabs, groups, target ids and the favicon cache", async () => {
+test("MP-11 the extension id derives from its public key and asks only for tabs, groups, target ids, favicon cache and tab audio capture", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "chariox-tab-groups-"));
   try {
     const manifest = JSON.parse(await readFile(path.join(await writeTabGroupsExtension(root), "manifest.json"), "utf8"));
     const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32).replace(/[0-9a-f]/g, c => String.fromCharCode(97 + parseInt(c, 16)));
     assert.equal(id, TAB_GROUPS_EXTENSION_ID);
-    assert.deepEqual(manifest.permissions, ["tabs", "tabGroups", "debugger", "favicon"]);
+    assert.deepEqual(manifest.permissions, ["tabs", "tabGroups", "debugger", "favicon", "tabCapture", "offscreen"]);
     assert.equal(manifest.host_permissions, undefined); assert.equal(manifest.content_scripts, undefined);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -32,7 +32,7 @@ test("MP-08 one native group per agent label; unchanged groups are not re-sent",
   await groups.load("/k/tab-groups-extension");
   assert.equal(await groups.sync([{ label: "Mara", target_ids: ["t2", "t1"] }]), true);
   assert.equal(await groups.sync([{ label: "Mara", target_ids: ["t1", "t2"] }]), false, "same groups, no evaluate");
-  const evaluated = sent.filter(call => call.method === "Runtime.evaluate"&&call.params.expression!=='chrome.runtime.reload()'&&call.params.expression!=='charioxTabs.revision === 11').map(call => call.params.expression);
+  const evaluated = sent.filter(call => call.method === "Runtime.evaluate"&&call.params.expression!=='chrome.runtime.reload()'&&call.params.expression!==TAB_GROUPS_REVISION_CHECK).map(call => call.params.expression);
   assert.equal(evaluated.length, 1);
   assert.match(evaluated[0], /^charioxTabs\.sync\(\[\{"target_ids":\["t1","t2"\],"title":"Mara","color":"[a-z]+"\}\]\)$/);
   await assert.rejects(new ChromeTabGroups({ send: async () => ({ id: "other" }) }).load("/k"), /unexpected kernel tab-groups extension id/);
@@ -46,7 +46,7 @@ test("MP-08/MP-11 a removed tab-groups extension is loaded again; until then it 
     if (method === "Target.getTargets") return { targetInfos: installed ? [{ type: "service_worker", targetId: "sw-"+worker, url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] : [] };
     if (method === "Target.attachToTarget") return { sessionId: "s" };
     if (method === "Extensions.uninstall") { uninstalls++; if (!installed) throw new Error("not installed"); installed = false; return {}; }
-    if (method === "Runtime.evaluate") {if(params.expression==='charioxTabs.revision === 11')return{result:{value:true}};if(params.expression==='chrome.runtime.reload()')worker++; if (!installed) throw new Error("No session with given id"); return { result: { value: "target-b" } }; }
+    if (method === "Runtime.evaluate") {if(params.expression===TAB_GROUPS_REVISION_CHECK)return{result:{value:true}};if(params.expression==='chrome.runtime.reload()')worker++; if (!installed) throw new Error("No session with given id"); return { result: { value: "target-b" } }; }
     return {};
   } };
   const groups = new ChromeTabGroups(connection);
@@ -159,7 +159,7 @@ test('loading the component replaces a cached older worker',async()=>{
   if(method==='Extensions.loadUnpacked'){if(!installed)current='new-target';installed=true;return{id:TAB_GROUPS_EXTENSION_ID}}
   if(method==='Target.getTargets')return{targetInfos:[{type:'service_worker',targetId:'worker-'+worker,url:`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js`}]};
   if(method==='Target.attachToTarget')return{sessionId:'session'};
-  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 11')return{result:{value:current==='new-target'}};if(params.expression==='chrome.runtime.reload()'){current='new-target';worker++}return{result:{value:current}};}return{};
+  if(method==='Runtime.evaluate'){if(params.expression===TAB_GROUPS_REVISION_CHECK)return{result:{value:current==='new-target'}};if(params.expression==='chrome.runtime.reload()'){current='new-target';worker++}return{result:{value:current}};}return{};
  }};
  const groups=new ChromeTabGroups(connection);await groups.load('/owned/component');assert.equal(await groups.active(),'new-target');
 });
@@ -433,7 +433,7 @@ test('openingInput skips extension evaluate for person input unless an agent rec
       if (method === 'Target.getTargets') return { targetInfos: [{ type: 'service_worker', targetId: 'w1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
       if (method === 'Target.attachToTarget') return { sessionId: 's1' };
       if (method === 'Runtime.evaluate') {
-        if (params.expression === 'charioxTabs.revision === 11') return { result: { value: true } };
+        if (params.expression === TAB_GROUPS_REVISION_CHECK) return { result: { value: true } };
         evals.push(params.expression);
         return { result: { value: undefined } };
       }
@@ -448,4 +448,309 @@ test('openingInput skips extension evaluate for person input unless an agent rec
   assert.deepEqual(evals, ['charioxTabs.openingInput("t1",true)', 'charioxTabs.openingInput("t1",false)']);
   await groups.openingInput('t1', false);
   assert.equal(evals.length, 2, 'subsequent person input after clearing agent opener skips extension evaluate');
+});
+
+test('row 871: watched views get dedicated normal windows that never fold back until released warm to main', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-watched-win-'));
+  try {
+    const dir = await writeTabGroupsExtension(root);
+    const tabs = new Map([
+      [1, { id: 1, windowId: 10, active: true, width: 1280, height: 713, groupId: -1 }],
+      [2, { id: 2, windowId: 10, active: false, width: 1280, height: 713, groupId: -1 }],
+      [3, { id: 3, windowId: 10, active: false, width: 1280, height: 713, groupId: -1 }],
+    ]);
+    const windows = new Map([[10, { id: 10, type: 'normal', width: 1280, height: 800 }]]);
+    let nextWinId = 20;
+    const created = [], moved = [], updated = [], grouped = [];
+    let onAttached;
+    const state = { setInterval() {} };
+    state.globalThis = state;
+    state.chrome = {
+      runtime: { getPlatformInfo: async () => ({}) },
+      debugger: { getTargets: async () => [{ id: 'target-1', tabId: 1 }, { id: 'target-2', tabId: 2 }, { id: 'target-3', tabId: 3 }] },
+      windows: {
+        onRemoved: { addListener() {} },
+        onBoundsChanged: { addListener() {} },
+        getAll: async () => [...windows.values()],
+        create: async opts => {
+          created.push(opts);
+          const win = { id: nextWinId++, type: opts.type, width: opts.width, height: opts.height };
+          windows.set(win.id, win);
+          const tab = tabs.get(opts.tabId);
+          tab.windowId = win.id;
+          tab.active = true;
+          return win;
+        },
+        update: async () => {},
+      },
+      tabs: {
+        onCreated: { addListener() {} },
+        onActivated: { addListener() {} },
+        onRemoved: { addListener() {} },
+        onAttached: { addListener(fn) { onAttached = fn; } },
+        onZoomChange: { addListener() {} },
+        get: async id => tabs.get(id),
+        query: async filter => [...tabs.values()].filter(t => (filter.windowId === undefined || t.windowId === filter.windowId) && (filter.active === undefined || t.active === filter.active)),
+        move: async (id, opts) => {
+          moved.push([id, opts]);
+          const tab = tabs.get(id);
+          const oldWin = tab.windowId;
+          tab.windowId = opts.windowId;
+          tab.active = false;
+          if (![...tabs.values()].some(t => t.windowId === oldWin)) windows.delete(oldWin);
+        },
+        update: async (id, opts) => {
+          updated.push([id, opts]);
+          const tab = tabs.get(id);
+          if (opts.active) {
+            for (const other of tabs.values()) if (other.windowId === tab.windowId) other.active = other.id === id;
+          }
+        },
+        group: async opts => { grouped.push(opts); return 50; },
+        ungroup: async () => {},
+      },
+      tabGroups: { update: async () => {} },
+    };
+    new Function('chrome', 'setInterval', 'globalThis', await readFile(path.join(dir, 'sw.js'), 'utf8'))(state.chrome, () => {}, state);
+
+    // Assign slot 1 and slot 2 -> 2 dedicated non-focused normal windows at distinct (left, top)
+    const w1 = await state.charioxTabs.assignWatchedWindow('target-2', 1, 1280, 887, 2560, 2647);
+    const w2 = await state.charioxTabs.assignWatchedWindow('target-3', 2, 1280, 887, 2560, 2647);
+    assert.equal(w1.created, true);
+    assert.equal(w2.created, true);
+    assert.notEqual(w1.window_id, w2.window_id);
+    assert.equal(created[0].focused, false);
+    assert.equal(created[1].focused, false);
+    assert.notEqual(created[0].left, created[1].left, 'distinct x offsets prevent X11 window match ambiguity');
+    assert.equal(windows.size, 3, 'main + 2 watched views = 3 Chrome windows');
+
+    // fold() triggered by onAttached must NOT fold watched window tabs back into main
+    onAttached(2);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(tabs.get(2).windowId, w1.window_id);
+    assert.equal(moved.length, 0);
+
+    // sync(groups) must NOT yank watched tab out of its dedicated window
+    await state.charioxTabs.sync([{ target_ids: ['target-2'], title: 'Agent', color: 'blue' }]);
+    assert.equal(grouped.length, 0);
+
+    // Per-window active() reports each window's front tab independently
+    assert.equal(await state.charioxTabs.active(10), 'target-1');
+    assert.equal(await state.charioxTabs.active(w1.window_id), 'target-2');
+    assert.equal(await state.charioxTabs.active(w2.window_id), 'target-3');
+
+    // Releasing watched window moves tab 2 back to main inactive (warm) without stealing focus from tab 1
+    const rel = await state.charioxTabs.releaseWatchedWindow('target-2');
+    assert.equal(rel.released, true);
+    assert.equal(tabs.get(2).windowId, 10);
+    assert.equal(tabs.get(2).active, false);
+    assert.equal(tabs.get(1).active, true);
+    assert.equal(windows.size, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('MP-08/MP-10 tab-groups worker revision is a content hash of sw.js and rejects stale numeric revisions', async () => {
+  assert.equal(typeof TAB_GROUPS_WORKER_REVISION, 'string');
+  assert.match(TAB_GROUPS_WORKER_REVISION, /^[0-9a-f]{16}$/);
+  assert.equal(TAB_GROUPS_REVISION_CHECK, `charioxTabs.revision === ${JSON.stringify(TAB_GROUPS_WORKER_REVISION)}`);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-tab-groups-rev-'));
+  try {
+    const source = await readFile(path.join(await writeTabGroupsExtension(root), 'sw.js'), 'utf8');
+    const state = {};
+    const chrome = { runtime: { getPlatformInfo() {} }, windows: {}, debugger: { getTargets: async () => [] }, tabs: { onCreated: { addListener() {} }, onAttached: { addListener() {} } } };
+    new Function('chrome', 'setInterval', 'globalThis', source)(chrome, () => {}, state);
+    assert.equal(state.charioxTabs.revision, TAB_GROUPS_WORKER_REVISION);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('MP-08/MP-10 stale cached revision-12 worker on an existing profile is replaced via uninstall and loadUnpacked', async () => {
+  let revision = 12, installed = true, workerAlive = true, workerGen = 0;
+  const methods = [];
+  const connection = {
+    async send(method, params) {
+      methods.push(method === 'Runtime.evaluate' ? `${method}:${params.expression}` : method);
+      if (method === 'Extensions.uninstall') { installed = false; workerAlive = false; return {}; }
+      if (method === 'Extensions.loadUnpacked') {
+        if (!installed) { revision = TAB_GROUPS_WORKER_REVISION; workerGen++; }
+        installed = true; workerAlive = true;
+        return { id: TAB_GROUPS_EXTENSION_ID };
+      }
+      if (method === 'Target.getTargets') {
+        return { targetInfos: workerAlive ? [{ type: 'service_worker', targetId: `sw-${workerGen}`, url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] : [] };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: `s-${workerGen}` };
+      if (method === 'Runtime.evaluate') {
+        // Real Chrome 155 stops the unpacked service worker on chrome.runtime.reload() without restarting it.
+        if (params.expression === 'chrome.runtime.reload()') { workerAlive = false; return {}; }
+        if (params.expression === TAB_GROUPS_REVISION_CHECK) return { result: { value: revision === TAB_GROUPS_WORKER_REVISION } };
+        if (params.expression === 'charioxTabs.active()') {
+          if (revision !== TAB_GROUPS_WORKER_REVISION) return { exceptionDetails: { text: 'stale worker' } };
+          return { result: { value: 'target-upgraded' } };
+        }
+        return { result: { value: false } };
+      }
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection);
+  await groups.load('/owned/tab-groups-extension');
+  assert.equal(await groups.active(), 'target-upgraded');
+  assert.ok(methods.includes('Extensions.uninstall'), 'must uninstall stale cached unpacked extension before reloading');
+  assert.ok(!methods.includes('Runtime.evaluate:chrome.runtime.reload()'), 'must not rely on chrome.runtime.reload() when extension directory is known');
+});
+
+async function runOffscreenCaptureHarness({ audioFrames }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-offscreen-audio-'));
+  try {
+    const source = await readFile(path.join(await writeTabGroupsExtension(root), 'offscreen.js'), 'utf8');
+    const listeners = [];
+    const posted = [];
+    const audioContexts = [];
+    const encoded = [];
+    let trackStopped = 0;
+    let frameIndex = 0;
+    let releaseWait = null;
+    const stream = {
+      getAudioTracks: () => [{
+        addEventListener() {},
+        stop() { trackStopped += 1; },
+      }],
+      getTracks() { return this.getAudioTracks(); },
+    };
+    const chrome = {
+      runtime: {
+        connect: () => ({
+          onMessage: { addListener: fn => listeners.push(fn) },
+          postMessage: msg => posted.push(msg),
+        }),
+      },
+    };
+    const navigator = {
+      mediaDevices: {
+        getUserMedia: async () => stream,
+      },
+    };
+    class FakeAudioContext {
+      constructor() {
+        this.destination = { kind: 'host-speaker-destination' };
+        this.sources = [];
+        this.resumed = 0;
+        this.closed = 0;
+        audioContexts.push(this);
+      }
+      createMediaStreamSource(srcStream) {
+        const node = {
+          stream: srcStream,
+          connectedTo: [],
+          disconnected: 0,
+          connect(dest) { this.connectedTo.push(dest); },
+          disconnect() { this.disconnected += 1; },
+        };
+        this.sources.push(node);
+        return node;
+      }
+      resume() { this.resumed += 1; return Promise.resolve(); }
+      close() { this.closed += 1; return Promise.resolve(); }
+    }
+    class FakeAudioEncoder {
+      static isConfigSupported = async () => ({ supported: true });
+      constructor({ output }) {
+        this.output = output;
+        this.state = 'unconfigured';
+      }
+      configure() { this.state = 'configured'; }
+      encode(frame) {
+        encoded.push(frame);
+        this.output({
+          byteLength: 4,
+          timestamp: frame.timestamp ?? 0,
+          duration: 20_000,
+          copyTo(dest) { dest.set([1, 2, 3, 4]); },
+        });
+      }
+      close() { this.state = 'closed'; }
+    }
+    class FakeMediaStreamTrackProcessor {
+      constructor() {
+        this.readable = {
+          getReader: () => ({
+            read: async () => {
+              if (frameIndex < audioFrames.length) {
+                const raw = audioFrames[frameIndex++];
+                return {
+                  done: false,
+                  value: {
+                    numberOfFrames: raw.planes[0].length,
+                    numberOfChannels: raw.planes.length,
+                    timestamp: raw.timestamp ?? frameIndex * 20_000,
+                    copyTo(dest, { planeIndex }) { dest.set(raw.planes[planeIndex]); },
+                    close() {},
+                  },
+                };
+              }
+              await new Promise(resolve => { releaseWait = resolve; });
+              return { done: true, value: undefined };
+            },
+            cancel: async () => { releaseWait?.(); },
+          }),
+        };
+      }
+    }
+    new Function(
+      'chrome', 'navigator', 'AudioContext', 'AudioEncoder', 'MediaStreamTrackProcessor', 'btoa',
+      source,
+    )(chrome, navigator, FakeAudioContext, FakeAudioEncoder, FakeMediaStreamTrackProcessor, s => Buffer.from(s, 'binary').toString('base64'));
+    const dispatch = msg => Promise.all(listeners.map(fn => fn(msg)));
+    return { dispatch, stream, posted, audioContexts, encoded, getTrackStopped: () => trackStopped };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test('Row 1347 offscreen capture preserves host speaker playback via AudioContext destination and disposes it on stop', async () => {
+  const audible = { planes: [new Float32Array([0.2, -0.2]), new Float32Array([0.2, -0.2])] };
+  const h = await runOffscreenCaptureHarness({ audioFrames: [audible] });
+  const run = h.dispatch({ op: 'start', target: 'tab-1', streamId: 'stream-1', sampleRate: 48_000, channels: 2, bitrate: 64_000 });
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  assert.equal(h.audioContexts.length, 1, 'remote capture must loop audio back to a host AudioContext so same-machine local playback is not silenced');
+  assert.equal(h.audioContexts[0].sources.length, 1);
+  assert.equal(h.audioContexts[0].sources[0].stream, h.stream);
+  assert.deepEqual(h.audioContexts[0].sources[0].connectedTo, [h.audioContexts[0].destination]);
+  assert.equal(h.audioContexts[0].closed, 0, 'host playback AudioContext stays open while remote capture is active');
+  assert.equal(h.posted.filter(m => m.op === 'frame').length, 1, 'remote Opus frame still streams while host speaker playback is connected');
+
+  await h.dispatch({ op: 'stop', target: 'tab-1' });
+  await run;
+  assert.equal(h.audioContexts[0].sources[0].disconnected, 1, 'host playback source must disconnect when capture stops');
+  assert.equal(h.audioContexts[0].closed, 1, 'host playback AudioContext must close when capture stops');
+  assert.equal(h.getTrackStopped(), 1);
+});
+
+test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes right-channel-only audio and gates only all-channel silence)', async () => {
+  const silent = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0, 0, 0, 0])] });
+  const rightOnly = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0.3, -0.3, 0.25, -0.25])] });
+  const h = await runOffscreenCaptureHarness({
+    audioFrames: [
+      // Start directly with right-channel-only audio (left silent, right audible)
+      rightOnly(),
+      rightOnly(),
+      // Followed by 8 all-silent stereo frames: only TRAILING_SILENT_FRAMES (4) should pass
+      silent(), silent(), silent(), silent(), silent(), silent(), silent(), silent(),
+      // Another right-channel-only burst must wake encoding immediately
+      rightOnly(),
+    ],
+  });
+  const run = h.dispatch({ op: 'start', target: 'tab-2', streamId: 'stream-2', sampleRate: 48_000, channels: 2, bitrate: 64_000 });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await h.dispatch({ op: 'stop', target: 'tab-2' });
+  await run;
+
+  const frames = h.posted.filter(m => m.op === 'frame');
+  // 2 initial right-only + 4 trailing silent + 1 resumed right-only = 7 frames
+  assert.equal(frames.length, 7, `expected 2 right-only + 4 trailing silent + 1 resumed right-only = 7 frames, got ${frames.length}`);
 });

@@ -103,11 +103,11 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
         backends: &[
             ProviderBackend {
                 id: "claude-p",
-                label: "Claude -p",
+                label: "Claude",
             },
             ProviderBackend {
                 id: "claude-headless",
-                label: "Claude headless",
+                label: "Claude interactive",
             },
         ],
         hosts_third_party_models: false,
@@ -176,7 +176,7 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             reuses_run_for_mcp_continuation_reload: true,
             blocking_handoff_brief_utility: false,
             hands_over_pty_on_hot_reload: true,
-            account_usage_read: AccountUsageRead::Unavailable,
+            account_usage_read: AccountUsageRead::Free,
             verifies_account_copy_by_auth_status: true,
             lease_account_handoff: LeaseAccountHandoff::Materialized,
         },

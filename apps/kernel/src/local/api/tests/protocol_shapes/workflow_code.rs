@@ -526,6 +526,7 @@ fn local_daemon_protocol_workflow_code_shape_is_versioned() {
     let registry_entry = crate::workflow_code::WorkflowRegistryEntryMetadata {
         created_by_agent_id: None,
         name: "toy-flow".to_string(),
+        version: None,
         source_scope: crate::workflow_code::WorkflowRegistrySourceScope::Workspace,
         source_kind: crate::workflow_code::WorkflowRegistrySourceKind::SourceDirectory,
         source_path: "workflow.js".to_string(),

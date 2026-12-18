@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { makeRepo } from './lib/check-fixture.mjs'
 import { closing } from './lib/rust-scan.mjs'
 import { rustCode } from './lib/rust-production-source.mjs'
-import { hashModules, isEntryPoint, mismatches, modulePath, protocolExpectation, replaceLiteral } from './rehash-protocol-snapshots.mjs'
+import { fileTestFilters, hashModules, isEntryPoint, mismatches, modulePath, protocolExpectation, replaceLiteral } from './rehash-protocol-snapshots.mjs'
 
 const a = 'a'.repeat(64)
 const b = 'b'.repeat(64)
@@ -51,6 +51,58 @@ test('the modules to run include the hash tests no name filter would find', () =
   assert.ok(modules.includes('local::api::tests::protocol_shapes::workflow_gate'))
   assert.ok(modules.includes('transport::relay_peer::snapshot_wire'))
   assert.ok(!modules.includes('transport::room_browser_snapshot_wire'))
+})
+
+test('row 1252: parent module files with child submodules narrow to their own hash tests instead of pulling in unrelated child suites', () => {
+  const modules = hashModules()
+  assert.ok(!modules.includes('lib_tests'), 'bare lib_tests would pull hundreds of unrelated lib_tests::* integration tests')
+  assert.ok(!modules.includes('prompt_assembly'), 'prompt_assembly only holds production legacy hashes, not snapshot tests')
+  assert.ok(!modules.includes('transport::mcp_server::tests'), 'bare transport::mcp_server::tests would pull all mcp_server child submodules')
+  assert.ok(!modules.includes('transport::relay_peer'), 'bare transport::relay_peer would pull unrelated relay_peer child tests')
+  assert.ok(modules.includes('lib_tests::relay_leased_prompt_execution_profile_shape_is_versioned_and_required'))
+  assert.ok(modules.includes('lib_tests::relay_peer_archive_resume_state_shape_and_hash'))
+  assert.ok(modules.includes('transport::mcp_server::tests::primitive_mcp_result_shape_is_versioned_and_hashed'))
+  assert.ok(modules.includes('transport::relay_peer::tests::leased_completion_provider_termination_shape_is_versioned'))
+})
+
+test('row 1252: fileTestFilters narrows parent modules accurately and preserves leaf and helper fallbacks', () => {
+  const parentWithTests = `
+    mod heavy_child;
+    #[test]
+    fn pin_one() { assert_eq!(x, "${a}"); }
+    #[cfg(test)]
+    mod tests {
+      #[tokio::test(flavor = "multi_thread")]
+      async fn pin_two() { assert_eq!(y, "${b}"); }
+    }
+  `
+  assert.deepEqual(fileTestFilters('apps/kernel/src/parent.rs', parentWithTests), [
+    'parent::pin_one',
+    'parent::tests::pin_two',
+  ])
+
+  const parentWithHelperInInlineMod = `
+    mod heavy_child;
+    #[cfg(test)]
+    mod tests {
+      fn check_helper() { assert_eq!(x, "${a}"); }
+      #[test]
+      fn runs_helper() { check_helper(); }
+    }
+  `
+  assert.deepEqual(fileTestFilters('apps/kernel/src/parent.rs', parentWithHelperInInlineMod), [
+    'parent::tests',
+  ])
+
+  const parentWithProdConstsOnly = `
+    mod heavy_child;
+    const LEGACY_HASHES: &[&str] = &["${a}"];
+    // comment hash "${b}"
+  `
+  assert.deepEqual(fileTestFilters('apps/kernel/src/prompt_like.rs', parentWithProdConstsOnly), [])
+
+  const leaf = `fn helper() { assert_eq!(x, "${a}"); }\n#[test] fn run() { helper(); }\n`
+  assert.deepEqual(fileTestFilters('apps/kernel/src/leaf_tests.rs', leaf), ['leaf_tests'])
 })
 
 test('the entry point is recognised when the checkout path has a space', () => {

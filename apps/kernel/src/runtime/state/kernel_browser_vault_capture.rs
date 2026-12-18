@@ -321,6 +321,7 @@ impl KernelRuntimeState {
                 payment_card: None,
                 use_binding: Some(crate::config::VaultUseBinding {
                     target: use_target.clone(),
+                    extra_targets: Vec::new(),
                     value_kind: crate::config::VaultValueKind::Secret,
                 }),
                 created_by_kind: Some(CAPTURED_KIND.into()),

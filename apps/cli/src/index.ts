@@ -11,11 +11,16 @@ import { parseArgs } from "./cli-options.js"
 // Admit ordinary TUI arguments before loading rendering, logging or runtime
 // modules. Subcommands own their parsers and validate before runtime actions.
 const argv = process.argv.slice(2)
+if (argv.length === 1 && argv[0] === "--kiosk-wifi") {
+  const { kioskWifi } = await import("./kiosk-wifi.js")
+  await kioskWifi()
+  process.exit(0)
+}
 if (argv.length === 1 && ["--help", "-h", "help"].includes(argv[0]!)) {
   process.stdout.write(topLevelHelpText())
   process.exit(0)
 }
-if (!["context", ...AGENT_VERB_NAMES, "sudo", "call", "app", "logs", "codex", "claude", "opencode", "publication", "deployments", "deployed", "cloud", "login", "setup"].includes(argv[0] ?? "")) {
+if (!["context", ...AGENT_VERB_NAMES, "sudo", "call", "voice", "app", "logs", "codex", "claude", "opencode", "publication", "deployments", "deployed", "cloud", "login", "setup"].includes(argv[0] ?? "")) {
   try {
     parseArgs(argv)
   } catch (error) {

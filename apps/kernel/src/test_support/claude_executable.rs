@@ -18,7 +18,7 @@ for argument in "$@"; do
   [ "$argument" = --input-format ] && stream=1
 done
 if [ "$1" = -p ] && [ "$stream" = 0 ]; then
-  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}'
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"OK"}'
   exit 0
 fi
 while IFS= read -r line; do :; done

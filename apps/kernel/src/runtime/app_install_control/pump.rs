@@ -300,7 +300,9 @@ impl AppInstallControl {
             if self.0.stopped.load(Ordering::Acquire) {
                 break;
             }
-            if !runtime.app_install_session_member(&prompt.session, &prompt.key.0) {
+            if !prompt.session.is_empty()
+                && !runtime.app_install_session_member(&prompt.session, &prompt.key.0)
+            {
                 let mut state = self
                     .0
                     .state

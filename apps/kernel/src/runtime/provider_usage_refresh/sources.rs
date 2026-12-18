@@ -61,6 +61,14 @@ impl ProviderUsageReader for KernelUsageSources {
                 }
                 Ok(read?)
             }
+            Some("opencode") => Ok(
+                crate::local::provider_requests::refresh_opencode_account_for_usage(
+                    &self.registry,
+                    &account.owner_user_id,
+                    &account.profile_id,
+                    &self.config.snapshot(),
+                )?,
+            ),
             Some("antigravity") => Ok(crate::provider::read_antigravity_account_usage(
                 &account.profile_id,
                 &environment,

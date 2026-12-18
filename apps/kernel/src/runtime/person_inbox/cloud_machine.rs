@@ -116,6 +116,7 @@ pub(crate) fn plan(
             priority: PersonInboxPriority::High,
             created_at_ms: since,
             read: false,
+            seen_at_ms: None,
             folded: 0,
         });
     }
@@ -200,6 +201,7 @@ mod tests {
             region: None,
             created_at: None,
             hard_stop_at: None,
+            billed_cost: None,
         }
     }
 

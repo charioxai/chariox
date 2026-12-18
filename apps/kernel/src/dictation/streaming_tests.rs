@@ -43,8 +43,9 @@ impl SpeechEngine for ProgressiveEngine {
         &self,
         model: &Path,
         samples: &[f32],
-        language: Option<&str>,
+        languages: &crate::dictation::languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        let language = languages.forced();
         assert!(model.exists(), "engine runs only on an installed model");
         self.heard_samples
             .lock()
@@ -421,7 +422,7 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
         PartialHypothesis {
             text: String::new(),
             stable_prefix: String::new(),
-            language: String::new(),
+            language: crate::dictation::languages::phone_language(),
             processed_bytes: 0,
         }
     );
@@ -516,13 +517,14 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     };
     assert_eq!(text, "Hello world how are you.");
     assert_eq!(language, "en");
+    let phone = Some(crate::dictation::languages::phone_language());
     assert_eq!(
         engine.calls(),
         vec![
-            (8_000, None),
-            (16_000, None),
-            (24_000, None),
-            (24_000, None)
+            (8_000, phone.clone()),
+            (16_000, phone.clone()),
+            (24_000, phone.clone()),
+            (24_000 + 2 * super::WHISPER_PAD_SAMPLES, phone)
         ]
     );
     assert!(
@@ -594,8 +596,8 @@ async fn transcribe_partial_uses_30s_sliding_window_while_final_transcribe_uses_
     );
     assert_eq!(
         calls[1].0,
-        total_bytes / 2,
-        "final transcribe must still receive the full 35 s recording"
+        total_bytes / 2 + 2 * super::WHISPER_PAD_SAMPLES,
+        "final transcribe must still receive the full 35 s recording plus Whisper silence pad"
     );
 }
 
@@ -634,7 +636,7 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
     assert_eq!(code, "dictation_partial_unsupported");
     assert_eq!(
         message,
-        "Streaming partial transcription is available with local Whisper."
+        "Live streaming partials require an unlocked Vault key or local speech model."
     );
     assert!(!retryable);
     assert!(engine.calls().is_empty());
@@ -1248,13 +1250,23 @@ impl BlockingEngine {
     }
 }
 
+/// Releases a [`BlockingEngine`] when dropped, also when the test panics.
+struct Unblock<'a>(&'a BlockingEngine);
+
+impl Drop for Unblock<'_> {
+    fn drop(&mut self) {
+        self.0.unblock();
+    }
+}
+
 impl SpeechEngine for BlockingEngine {
     fn transcribe(
         &self,
         _model: &Path,
         _samples: &[f32],
-        language: Option<&str>,
+        languages: &crate::dictation::languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        let language = languages.forced();
         let call_idx = {
             let mut count = self.call_count.lock().unwrap();
             *count += 1;
@@ -1345,6 +1357,8 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
         tokio::spawn(async move { svc.transcribe_partial(OWNER, "conc-1").await })
     };
     engine.started.notified().await;
+    // A failed assertion below must not leave the engine blocked: the test would hang instead of failing.
+    let release = Unblock(&engine);
 
     // Concurrent transcribe_partial on conc-1 must return immediately (non-blocking) with cached p1.
     let busy_cached = tokio::time::timeout(
@@ -1369,13 +1383,14 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
         PartialHypothesis {
             text: String::new(),
             stable_prefix: String::new(),
-            language: String::new(),
+            // Nobody chose: the phone's language (row 1246).
+            language: crate::dictation::languages::phone_language(),
             processed_bytes: 0,
         }
     );
 
     // Release pass #2 and verify only 2 engine invocations occurred (nothing queued).
-    engine.unblock();
+    drop(release);
     let p2 = inflight.await.unwrap().unwrap();
     assert_eq!(p2.text, "second partial");
     assert_eq!(p2.processed_bytes, 32_000);
@@ -1647,4 +1662,305 @@ fn sustained_quiet_voice_after_idle_keeps_its_speech_frames() {
         [BargeInEvent::SpeechEnded]
     );
     assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 50);
+}
+
+struct SlowPartialEngine {
+    fast_partials: bool,
+    delay: Duration,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SpeechEngine for SlowPartialEngine {
+    fn supports_fast_partials(&self) -> bool {
+        self.fast_partials
+    }
+
+    fn transcribe(
+        &self,
+        model: &Path,
+        _samples: &[f32],
+        languages: &crate::dictation::languages::RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        assert!(model.exists());
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        Ok(Transcription {
+            text: "hola mundo".into(),
+            language: languages.forced().unwrap_or("en").into(),
+        })
+    }
+
+    fn release(&self) {}
+}
+
+#[tokio::test]
+async fn slow_local_engine_skips_partials_without_consuming_upload() {
+    let dir = TestTempDir::new("dictation-no-fast-partials");
+    let spec = ModelSpec {
+        id: "test-slow-engine".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let engine = Arc::new(SlowPartialEngine {
+        fast_partials: false,
+        delay: Duration::ZERO,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+
+    let one_sec = constant_pcm_bytes(16_000, 1_000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "slow-1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec),
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = service
+        .transcribe_partial(OWNER, "slow-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error_parts(err).0, "dictation_partial_unsupported");
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Upload remains intact so final Transcribe runs cleanly with zero partial stall.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "slow-1".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "hola mundo");
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio() {
+    let dir = TestTempDir::new("dictation-slow-partial-breaker");
+    let spec = ModelSpec {
+        id: "test-timed-engine".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let engine = Arc::new(SlowPartialEngine {
+        fast_partials: true,
+        delay: Duration::from_millis(25),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    // 1. A slow partial on a long (> 3 s) upload pauses partials for THAT upload only.
+    let four_sec = constant_pcm_bytes(64_000, 1_000);
+    let half_sec = constant_pcm_bytes(8_000, 1_000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "long-u".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&four_sec),
+            },
+        )
+        .await
+        .unwrap();
+    let first = service.transcribe_partial(OWNER, "long-u").await.unwrap();
+    assert_eq!(first.text, "hola mundo");
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "long-u".into(),
+                offset: four_sec.len() as u64,
+                pcm_base64: encode_pcm(&half_sec),
+            },
+        )
+        .await
+        .unwrap();
+    let err = service
+        .transcribe_partial(OWNER, "long-u")
+        .await
+        .unwrap_err();
+    assert_eq!(error_parts(err).0, "dictation_partial_unsupported");
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2. A fresh short (1 s <= 3 s) upload STILL runs partials (long upload did not poison the host),
+    //    but when a short upload ALSO exceeds the slow threshold, subsequent short uploads pause too.
+    let one_sec = constant_pcm_bytes(16_000, 1_000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "short-u1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec),
+            },
+        )
+        .await
+        .unwrap();
+    let short_first = service.transcribe_partial(OWNER, "short-u1").await.unwrap();
+    assert_eq!(short_first.text, "hola mundo");
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "short-u2".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec),
+            },
+        )
+        .await
+        .unwrap();
+    let host_slow_err = service
+        .transcribe_partial(OWNER, "short-u2")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_parts(host_slow_err).0,
+        "dictation_partial_unsupported"
+    );
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Final Transcribe on short-u2 still succeeds without losing audio.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "short-u2".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "hola mundo");
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+struct ColdThenWarmEngine {
+    loaded: std::sync::atomic::AtomicBool,
+    cold_delay: Duration,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SpeechEngine for ColdThenWarmEngine {
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn transcribe(
+        &self,
+        model: &Path,
+        _samples: &[f32],
+        languages: &crate::dictation::languages::RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        assert!(model.exists());
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.loaded.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(self.cold_delay);
+        }
+        Ok(Transcription {
+            text: "hola mundo".into(),
+            language: languages.forced().unwrap_or("en").into(),
+        })
+    }
+
+    fn release(&self) {
+        self.loaded
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn cold_model_load_does_not_trip_host_wide_partial_breaker() {
+    let dir = TestTempDir::new("dictation-cold-load-partial");
+    let spec = ModelSpec {
+        id: "test-cold-warm-engine".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let engine = Arc::new(ColdThenWarmEngine {
+        loaded: std::sync::atomic::AtomicBool::new(false),
+        cold_delay: Duration::from_millis(25),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    let one_sec = constant_pcm_bytes(16_000, 1_000);
+    let half_sec = constant_pcm_bytes(8_000, 1_000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "cold-1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec),
+            },
+        )
+        .await
+        .unwrap();
+
+    // First partial pays the cold load (> threshold): succeeds and pauses partials for THIS upload.
+    let cold_first = service.transcribe_partial(OWNER, "cold-1").await.unwrap();
+    assert_eq!(cold_first.text, "hola mundo");
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "cold-1".into(),
+                offset: one_sec.len() as u64,
+                pcm_base64: encode_pcm(&half_sec),
+            },
+        )
+        .await
+        .unwrap();
+    let cold_second = service
+        .transcribe_partial(OWNER, "cold-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error_parts(cold_second).0, "dictation_partial_unsupported");
+
+    // Next upload runs while the engine is warm: must STILL get live partials (not 5-min paused).
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "warm-1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec),
+            },
+        )
+        .await
+        .unwrap();
+    let warm = service.transcribe_partial(OWNER, "warm-1").await.unwrap();
+    assert_eq!(warm.text, "hola mundo");
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

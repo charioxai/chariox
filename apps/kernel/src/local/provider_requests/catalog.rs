@@ -22,8 +22,10 @@ use super::blocking::block_on_relay_query;
 
 #[cfg(test)]
 mod codex_refresh_tests;
+mod opencode_console_sync;
 mod opencode_model_cache;
 use crate::runtime::bounded_process::capture as probe_capture;
+pub(crate) use opencode_console_sync::enroll_opencode_companion_key;
 pub(crate) use opencode_model_cache::prepare_opencode_model_cache;
 
 pub(crate) const PROVIDER_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -105,14 +107,23 @@ pub(crate) fn load_provider_catalog_for(
             "opencode",
             &opencode_profile.profile_id,
         )?;
-        let result = crate::provider::ensure_opencode_account_endpoint(
+        let cache_root = config.private_runtime_state_root();
+        let result = crate::provider::load_or_fetch_opencode_catalog(
+            &cache_root,
             &opencode_profile.owner_user_id,
             &opencode_profile.profile_id,
-            opencode_environment,
-        )
-        .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
-        .and_then(|client| client.provider_catalog())
-        .map(opencode_backend_catalog);
+            &opencode_environment,
+            || {
+                crate::provider::ensure_opencode_account_endpoint(
+                    &opencode_profile.owner_user_id,
+                    &opencode_profile.profile_id,
+                    opencode_environment.clone(),
+                )
+                .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
+                .and_then(|client| client.provider_catalog())
+                .map(opencode_backend_catalog)
+            },
+        );
         check_catalog_load_cancelled()?;
         append_catalog_source(
             "opencode",
@@ -422,12 +433,22 @@ pub(crate) fn observe_provider_auth_status(
             Ok(status)
         }
         Some("opencode") => {
-            let go = opencode_go_usage(&environment, crate::session::unix_epoch_ms());
-            let services = observed_opencode_services(&environment, &go);
-            let status = opencode_auth_status(&profile.profile_id, &environment, &services)?;
-            update_profile_auth_observation(registry, owner_user_id, &status)?;
-            registry.update_services(owner_user_id, "opencode", &profile.profile_id, services)?;
-            Ok(status)
+            let observed_at_ms = crate::session::unix_epoch_ms();
+            let observed = observe_opencode_profile(
+                owner_user_id,
+                &profile.profile_id,
+                &environment,
+                observed_at_ms,
+                true,
+            )?;
+            update_profile_auth_observation(registry, owner_user_id, &observed.status)?;
+            registry.update_services(
+                owner_user_id,
+                "opencode",
+                &profile.profile_id,
+                observed.services,
+            )?;
+            Ok(observed.status)
         }
         Some("antigravity") => {
             let status = crate::provider::antigravity_auth_status(
@@ -435,6 +456,16 @@ pub(crate) fn observe_provider_auth_status(
                 &profile.profile_id,
                 &environment,
             )?;
+            // Populate the non-secret companion project ID via official `agy usage --json`
+            // if missing so duplicate-account detection works on standalone status checks too.
+            if status.auth_state == "authenticated"
+                && !antigravity_has_cached_project_id(&environment)
+            {
+                let _ = crate::provider::read_antigravity_account_usage(
+                    &profile.profile_id,
+                    &environment,
+                );
+            }
             update_profile_auth_observation(registry, owner_user_id, &status)?;
             Ok(status)
         }
@@ -443,6 +474,23 @@ pub(crate) fn observe_provider_auth_status(
             provider,
         )),
     }
+}
+
+fn antigravity_has_cached_project_id(environment: &BTreeMap<String, String>) -> bool {
+    let Some(gemini_dir) = environment
+        .get("ANTIGRAVITY_GEMINI_DIR")
+        .map(String::as_str)
+        .filter(|dir| !dir.is_empty())
+    else {
+        return false;
+    };
+    let path = std::path::Path::new(gemini_dir)
+        .join("antigravity-acp")
+        .join("cache")
+        .join("default_project_id.txt");
+    std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|contents| !contents.trim().is_empty())
 }
 
 /// Automatic refreshes cannot fetch setup-token usage and must not turn an
@@ -466,7 +514,79 @@ pub(crate) fn refresh_provider_account_profile_with_config(
         account_profile,
         config,
         false,
+        true,
     )
+}
+
+pub(crate) fn refresh_provider_account_profile_after_login(
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    provider: &str,
+    account_profile: &str,
+    config: &DaemonConfig,
+    sync_opencode_companion: bool,
+) -> Result<crate::account_profile::ProviderAccountProfile, DaemonError> {
+    if let Some(profile) =
+        saved_claude_token_observation(registry, owner_user_id, provider, account_profile)?
+    {
+        return Ok(profile);
+    }
+    refresh_provider_account_profile_observation(
+        registry,
+        owner_user_id,
+        provider,
+        account_profile,
+        config,
+        false,
+        sync_opencode_companion,
+    )
+}
+
+pub(crate) fn refresh_opencode_account_for_usage(
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    account_profile: &str,
+    _config: &DaemonConfig,
+) -> Result<crate::account_profile::ProviderAccountUsageSnapshot, DaemonError> {
+    let profile = registry.get(owner_user_id, "opencode", account_profile)?;
+    let environment =
+        registry.resolve_environment(owner_user_id, "opencode", &profile.profile_id)?;
+    let observed_at_ms = crate::session::unix_epoch_ms();
+    let observed = observe_opencode_profile(
+        owner_user_id,
+        &profile.profile_id,
+        &environment,
+        observed_at_ms,
+        true,
+    )?;
+    // Preserve the saved usage snapshot until ProviderUsageRefresher validates
+    // the fresh reading: companion enrollment and auth metadata still update,
+    // while a transient Go probe failure cannot erase previously saved Go meters.
+    let updated = registry.update_observation(
+        owner_user_id,
+        &observed.status.provider,
+        &observed.status.account_profile,
+        auth_state_from_status(&observed.status.auth_state),
+        observed.status.identity_summary,
+        observed.status.plan,
+        observed.status.detected_version,
+        None,
+    )?;
+    let _ = registry.update_services(
+        owner_user_id,
+        "opencode",
+        &updated.profile_id,
+        observed.services,
+    )?;
+    if observed.go_usage_unavailable {
+        return Ok(
+            crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                &profile.profile_id,
+                "opencode",
+            ),
+        );
+    }
+    Ok(observed.usage)
 }
 
 fn saved_claude_token_observation(
@@ -521,6 +641,7 @@ pub(crate) fn refresh_provider_account_profile_explicitly(
         account_profile,
         config,
         true,
+        true,
     )
 }
 
@@ -531,11 +652,13 @@ fn refresh_provider_account_profile_observation(
     account_profile: &str,
     config: &DaemonConfig,
     reload_codex_endpoint: bool,
+    sync_opencode_companion: bool,
 ) -> Result<crate::account_profile::ProviderAccountProfile, DaemonError> {
     let profile = registry.get(owner_user_id, provider, account_profile)?;
     let environment = registry.resolve_environment(owner_user_id, provider, &profile.profile_id)?;
     let provider_family = crate::provider::canonical_provider_family(provider);
     let mut opencode_services = None;
+    let mut preserve_existing_usage = false;
     let (status, usage) = match provider_family {
         Some("codex") => {
             // The official app-server caches its login at startup. An explicit
@@ -596,14 +719,21 @@ fn refresh_provider_account_profile_observation(
                 );
             }
             let observed_at_ms = crate::session::unix_epoch_ms();
-            let go = opencode_go_usage(&environment, observed_at_ms);
-            let services = observed_opencode_services(&environment, &go);
-            let status = opencode_auth_status(&profile.profile_id, &environment, &services)?;
-            opencode_services = Some(services);
-            (
-                status,
-                opencode_usage_snapshot(&profile.profile_id, &environment, go, observed_at_ms),
-            )
+            let observed = observe_opencode_profile(
+                owner_user_id,
+                &profile.profile_id,
+                &environment,
+                observed_at_ms,
+                sync_opencode_companion,
+            )?;
+            opencode_services = Some(observed.services);
+            preserve_existing_usage = observed.go_usage_unavailable
+                && profile
+                    .usage
+                    .meters
+                    .iter()
+                    .any(|meter| meter.source == "opencode.go_usage");
+            (observed.status, observed.usage)
         }
         Some("antigravity") => {
             if reload_codex_endpoint {
@@ -653,7 +783,7 @@ fn refresh_provider_account_profile_observation(
         status.identity_summary,
         status.plan,
         status.detected_version,
-        Some(usage),
+        (!preserve_existing_usage).then_some(usage),
     )?;
     if let Some(services) = opencode_services {
         registry.update_services(owner_user_id, "opencode", &updated.profile_id, services)
@@ -890,10 +1020,126 @@ fn run_opencode_auth_list(
     Ok(executable)
 }
 
+struct ObservedOpenCodeProfile {
+    status: ProviderAuthStatus,
+    services: Vec<crate::account_profile::ProviderAccountService>,
+    usage: crate::account_profile::ProviderAccountUsageSnapshot,
+    go_usage_unavailable: bool,
+}
+
+fn observe_opencode_profile(
+    owner_user_id: &str,
+    profile_id: &str,
+    environment: &BTreeMap<String, String>,
+    observed_at_ms: u64,
+    sync_companion: bool,
+) -> Result<ObservedOpenCodeProfile, DaemonError> {
+    let go_key = opencode_provider_api_key(environment, "opencode-go");
+    let zen_key = opencode_provider_api_key(environment, "opencode");
+    let go_probe = match (go_key, zen_key) {
+        (Some(go_key), zen_key) => {
+            let probe = opencode_go_probe_for_key(&go_key, observed_at_ms);
+            if sync_companion
+                && zen_key.is_none()
+                && matches!(
+                    probe.usage,
+                    OpenCodeGoUsage::Available(_) | OpenCodeGoUsage::VerifiedWithoutMeters
+                )
+                && opencode_console_key_accepted_by_zen(&go_key)
+            {
+                if let Err(error) = opencode_console_sync::enroll_opencode_companion_key(
+                    environment,
+                    "opencode",
+                    go_key,
+                ) {
+                    crate::logging::warn_with_fields(
+                        "provider.account",
+                        "OpenCode Console Zen companion enrollment did not finish during refresh",
+                        serde_json::json!({
+                            "account_profile": profile_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                } else {
+                    crate::provider::invalidate_opencode_account_endpoint(
+                        owner_user_id,
+                        profile_id,
+                    );
+                }
+            }
+            probe
+        }
+        (None, Some(zen_key)) if sync_companion => {
+            let probe = opencode_go_probe_for_key(&zen_key, observed_at_ms);
+            match &probe.usage {
+                OpenCodeGoUsage::Available(_) | OpenCodeGoUsage::VerifiedWithoutMeters => {
+                    if let Err(error) = opencode_console_sync::enroll_opencode_companion_key(
+                        environment,
+                        "opencode-go",
+                        zen_key,
+                    ) {
+                        crate::logging::warn_with_fields(
+                            "provider.account",
+                            "OpenCode Console Go companion enrollment did not finish during refresh",
+                            serde_json::json!({
+                                "account_profile": profile_id,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        OpenCodeGoProbe {
+                            usage: OpenCodeGoUsage::MissingKey,
+                            identity: probe.identity,
+                        }
+                    } else {
+                        crate::provider::invalidate_opencode_account_endpoint(
+                            owner_user_id,
+                            profile_id,
+                        );
+                        probe
+                    }
+                }
+                OpenCodeGoUsage::Rejected => {
+                    if opencode_console_key_accepted_by_zen(&zen_key) {
+                        OpenCodeGoProbe {
+                            usage: OpenCodeGoUsage::MissingKey,
+                            identity: None,
+                        }
+                    } else {
+                        probe
+                    }
+                }
+                OpenCodeGoUsage::NotEntitled
+                | OpenCodeGoUsage::Unavailable
+                | OpenCodeGoUsage::MissingKey => probe,
+            }
+        }
+        (None, _) => OpenCodeGoProbe {
+            usage: OpenCodeGoUsage::MissingKey,
+            identity: None,
+        },
+    };
+    let services = observed_opencode_services(environment, &go_probe.usage);
+    let status = opencode_auth_status(
+        profile_id,
+        environment,
+        &services,
+        go_probe.identity.as_deref(),
+    )?;
+    let go_usage_unavailable = matches!(go_probe.usage, OpenCodeGoUsage::Unavailable);
+    let usage = opencode_usage_snapshot(profile_id, environment, go_probe.usage, observed_at_ms);
+    Ok(ObservedOpenCodeProfile {
+        status,
+        services,
+        usage,
+        go_usage_unavailable,
+    })
+}
+
 fn opencode_auth_status(
     account_profile: &str,
     environment: &BTreeMap<String, String>,
     services: &[crate::account_profile::ProviderAccountService],
+    go_identity: Option<&str>,
 ) -> Result<ProviderAuthStatus, DaemonError> {
     let executable = run_opencode_auth_list(environment)?;
     let credential_inspection = inspect_opencode_credentials(environment);
@@ -903,25 +1149,32 @@ fn opencode_auth_status(
         .any(|service| service.auth_state == ProviderAccountAuthState::Authenticated)
     {
         "authenticated"
+    } else if services
+        .iter()
+        .any(|service| service.auth_state == ProviderAccountAuthState::Unknown)
+    {
+        "unknown"
+    } else if services
+        .iter()
+        .any(|service| service.auth_state == ProviderAccountAuthState::Error)
+    {
+        "error"
     } else {
-        match services
-            .iter()
-            .find(|service| service.service_id == "opencode-go")
-            .map(|service| service.auth_state)
-        {
-            Some(ProviderAccountAuthState::Unknown) => "unknown",
-            Some(ProviderAccountAuthState::Error) => "error",
-            _ => "not_logged_in",
-        }
+        "not_logged_in"
     };
+    let auth_document = read_opencode_auth_document(environment);
+    let identity_summary =
+        opencode_console_sync::opencode_identity_summary(auth_document.as_ref(), None)
+            .or_else(|| go_identity.map(str::to_string));
+    let plan = opencode_console_sync::opencode_plan_summary(services);
     Ok(ProviderAuthStatus {
         provider: "opencode".to_string(),
         auth_state: auth_state.to_string(),
         account_profile: account_profile.to_string(),
         // A generic phrase is not an account identity. Treating it as one
         // would collapse distinct OpenCode profiles during duplicate checks.
-        identity_summary: None,
-        plan: None,
+        identity_summary,
+        plan,
         login_hint: Some(
             if credential_inspection == OpenCodeCredentialInspection::Malformed {
                 "Stored OpenCode credentials are malformed; reauthenticate this account."
@@ -1048,6 +1301,12 @@ enum OpenCodeGoUsage {
     MissingKey,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct OpenCodeGoProbe {
+    usage: OpenCodeGoUsage,
+    identity: Option<String>,
+}
+
 fn opencode_go_usage(
     environment: &BTreeMap<String, String>,
     observed_at_ms: u64,
@@ -1059,16 +1318,24 @@ fn opencode_go_usage(
 }
 
 fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage {
+    opencode_go_probe_for_key(key, observed_at_ms).usage
+}
+
+fn opencode_go_probe_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoProbe {
+    let status_only = |usage: OpenCodeGoUsage| OpenCodeGoProbe {
+        usage,
+        identity: None,
+    };
     #[cfg(test)]
     if let Ok(overrides) = std::env::var("CHARIOX_TEST_OPENCODE_KEY_STATUSES") {
         for entry in overrides.split(',') {
             if let Some((entry_key, status)) = entry.split_once('=') {
                 if entry_key.trim() == key {
                     match status.trim() {
-                        "200" => return OpenCodeGoUsage::VerifiedWithoutMeters,
-                        "401" => return OpenCodeGoUsage::Rejected,
-                        "403" => return OpenCodeGoUsage::NotEntitled,
-                        "500" => return OpenCodeGoUsage::Unavailable,
+                        "200" => return status_only(OpenCodeGoUsage::VerifiedWithoutMeters),
+                        "401" => return status_only(OpenCodeGoUsage::Rejected),
+                        "403" => return status_only(OpenCodeGoUsage::NotEntitled),
+                        "500" => return status_only(OpenCodeGoUsage::Unavailable),
                         _ => {}
                     }
                 }
@@ -1077,10 +1344,10 @@ fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage 
     }
     #[cfg(test)]
     match std::env::var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS").as_deref() {
-        Ok("200") => return OpenCodeGoUsage::VerifiedWithoutMeters,
-        Ok("401") => return OpenCodeGoUsage::Rejected,
-        Ok("403") => return OpenCodeGoUsage::NotEntitled,
-        Ok("500") => return OpenCodeGoUsage::Unavailable,
+        Ok("200") => return status_only(OpenCodeGoUsage::VerifiedWithoutMeters),
+        Ok("401") => return status_only(OpenCodeGoUsage::Rejected),
+        Ok("403") => return status_only(OpenCodeGoUsage::NotEntitled),
+        Ok("500") => return status_only(OpenCodeGoUsage::Unavailable),
         _ => {}
     }
     let response = crate::outbound_dial::agent_builder()
@@ -1096,24 +1363,27 @@ fn opencode_go_usage_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoUsage 
             .ok()
             .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
         {
-            Some(value) => opencode_go_usage_from_value(&value, observed_at_ms)
-                .map(OpenCodeGoUsage::Available)
-                .unwrap_or(OpenCodeGoUsage::VerifiedWithoutMeters),
-            None => OpenCodeGoUsage::VerifiedWithoutMeters,
+            Some(value) => OpenCodeGoProbe {
+                usage: opencode_go_usage_from_value(&value, observed_at_ms)
+                    .map(OpenCodeGoUsage::Available)
+                    .unwrap_or(OpenCodeGoUsage::VerifiedWithoutMeters),
+                identity: opencode_console_sync::opencode_identity_summary(None, Some(&value)),
+            },
+            None => status_only(OpenCodeGoUsage::VerifiedWithoutMeters),
         },
-        Err(ureq::Error::Status(401, _)) => OpenCodeGoUsage::Rejected,
+        Err(ureq::Error::Status(401, _)) => status_only(OpenCodeGoUsage::Rejected),
         Err(ureq::Error::Status(403, response)) => {
             let body = response
                 .into_string()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if body.contains("entitlement") || body.contains("subscription required") {
-                OpenCodeGoUsage::NotEntitled
+                status_only(OpenCodeGoUsage::NotEntitled)
             } else {
-                OpenCodeGoUsage::Unavailable
+                status_only(OpenCodeGoUsage::Unavailable)
             }
         }
-        Err(_) => OpenCodeGoUsage::Unavailable,
+        Err(_) => status_only(OpenCodeGoUsage::Unavailable),
     }
 }
 
@@ -1296,7 +1566,8 @@ fn observed_opencode_services(
             (Some(go_key), Some(zen_key)) if go_key == zen_key => {
                 matches!(go, OpenCodeGoUsage::Rejected)
             }
-            (_, Some(zen_key)) => matches!(
+            (None, Some(_)) => matches!(go, OpenCodeGoUsage::Rejected),
+            (Some(_), Some(zen_key)) => matches!(
                 opencode_go_usage_for_key(zen_key, crate::session::unix_epoch_ms()),
                 OpenCodeGoUsage::Rejected
             ),
@@ -1466,23 +1737,33 @@ fn remove_account_auth_environment(command: &mut Command, provider: &str) {
 }
 
 fn command_version(executable: &std::path::Path) -> Result<String, DaemonError> {
-    let output = bounded_status_output(
-        crate::provider::managed_isolated_utility_command(
-            executable.display().to_string(),
-            vec!["--version".to_string()],
-            BTreeMap::new(),
-            None,
-            "provider:version",
-        )?,
-        "provider version",
-    )?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!text.is_empty())
-        .then_some(text)
-        .ok_or_else(|| DaemonError::LocalTransport {
+    crate::provider::cached_provider_version_probe(
+        "provider:version",
+        executable,
+        || {
+            let output = bounded_status_output(
+                crate::provider::managed_isolated_utility_command(
+                    executable.display().to_string(),
+                    vec!["--version".to_string()],
+                    BTreeMap::new(),
+                    None,
+                    "provider:version",
+                )?,
+                "provider version",
+            )?;
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            (!text.is_empty())
+                .then_some(text)
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "provider_version",
+                    message: "provider returned no version text".to_string(),
+                })
+        },
+        |message| DaemonError::LocalTransport {
             operation: "provider_version",
-            message: "provider returned no version text".to_string(),
-        })
+            message,
+        },
+    )
 }
 
 fn find_numeric_field(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
@@ -1504,23 +1785,33 @@ fn find_numeric_field(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
 
 fn claude_version() -> Result<String, DaemonError> {
     let executable = resolve_claude_executable()?;
-    let output = bounded_status_output(
-        crate::provider::managed_isolated_utility_command(
-            executable.display().to_string(),
-            vec!["--version".to_string()],
-            BTreeMap::new(),
-            None,
-            "claude:version",
-        )?,
-        "Claude version",
-    )?;
-    if !output.status.success() {
-        return Err(DaemonError::LocalTransport {
+    crate::provider::cached_provider_version_probe(
+        "claude:version",
+        &executable,
+        || {
+            let output = bounded_status_output(
+                crate::provider::managed_isolated_utility_command(
+                    executable.display().to_string(),
+                    vec!["--version".to_string()],
+                    BTreeMap::new(),
+                    None,
+                    "claude:version",
+                )?,
+                "Claude version",
+            )?;
+            if !output.status.success() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "get_provider_auth_status",
+                    message: "Claude version command failed".to_string(),
+                });
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        },
+        |message| DaemonError::LocalTransport {
             operation: "get_provider_auth_status",
-            message: "Claude version command failed".to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            message,
+        },
+    )
 }
 
 fn claude_auth_status_from_value(
@@ -3443,6 +3734,52 @@ mod bounded_output_tests {
             accepted.load(Ordering::SeqCst),
             0,
             "cancelled catalog load must not start relay queries"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row_1362_provider_version_probes_cache_by_binary_revision_and_invalidate_on_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::test_support::TestTempDir::new("row-1362-version-cache");
+        let calls = temp.path().join("calls");
+        let executable = temp.path().join("opencode");
+        let write_stub = |version: &str| {
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nprintf 'hit\\n' >> '{}'\nprintf '%s\\n' '{}'\n",
+                    calls.display(),
+                    version
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let hit_count = || {
+            std::fs::read_to_string(&calls)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+
+        write_stub("1.2.3");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.3");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.3");
+        assert_eq!(
+            hit_count(),
+            1,
+            "unchanged binary must reuse cached --version probe without forking again"
+        );
+
+        // Replacing the binary changes its revision and invalidates the cache immediately.
+        write_stub("1.2.40");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.40");
+        assert_eq!(command_version(&executable).unwrap(), "1.2.40");
+        assert_eq!(
+            hit_count(),
+            2,
+            "upgraded binary must re-probe once and cache the new version"
         );
     }
 }

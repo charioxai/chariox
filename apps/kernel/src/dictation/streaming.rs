@@ -9,8 +9,12 @@ use super::audio::{MAX_UPLOADS, UPLOAD_TTL};
 use crate::local::DICTATION_SAMPLE_RATE_HZ;
 
 /// 0.5 s of 16 kHz mono signed 16-bit PCM (16,000 bytes) required before running
-/// another partial Whisper pass.
+/// another local partial Whisper pass.
 pub const MIN_PARTIAL_DELTA_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 / 2;
+
+/// 1.0 s of 16 kHz mono signed 16-bit PCM (32,000 bytes) required before running
+/// another remote partial transcription pass.
+pub const REMOTE_MIN_PARTIAL_DELTA_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2;
 
 /// 30 s sliding tail window of 16 kHz mono signed 16-bit PCM (960,000 bytes) so
 /// streaming partials stay fast on long recordings.
@@ -68,6 +72,7 @@ struct PartialState {
     previous_text: String,
     stable_prefix: String,
     language: String,
+    slow: bool,
     touched: Instant,
 }
 
@@ -100,15 +105,61 @@ impl StreamingPartialTracker {
         generation: u64,
         total_bytes: u64,
     ) -> Option<PartialHypothesis> {
-        self.cached_if_fresh_at(owner, upload_id, generation, total_bytes, Instant::now())
+        self.cached_if_fresh_with_delta(
+            owner,
+            upload_id,
+            generation,
+            total_bytes,
+            MIN_PARTIAL_DELTA_BYTES,
+        )
     }
 
+    /// Returns a cached partial hypothesis if fewer than `min_delta_bytes` of new audio have
+    /// arrived since the last pass (or since byte 0 for a brand-new upload).
+    pub fn cached_if_fresh_with_delta(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        total_bytes: u64,
+        min_delta_bytes: usize,
+    ) -> Option<PartialHypothesis> {
+        self.cached_if_fresh_with_delta_at(
+            owner,
+            upload_id,
+            generation,
+            total_bytes,
+            min_delta_bytes,
+            Instant::now(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn cached_if_fresh_at(
         &mut self,
         owner: &str,
         upload_id: &str,
         generation: u64,
         total_bytes: u64,
+        now: Instant,
+    ) -> Option<PartialHypothesis> {
+        self.cached_if_fresh_with_delta_at(
+            owner,
+            upload_id,
+            generation,
+            total_bytes,
+            MIN_PARTIAL_DELTA_BYTES,
+            now,
+        )
+    }
+
+    pub(crate) fn cached_if_fresh_with_delta_at(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        total_bytes: u64,
+        min_delta_bytes: usize,
         now: Instant,
     ) -> Option<PartialHypothesis> {
         self.evict_expired(now);
@@ -121,7 +172,7 @@ impl StreamingPartialTracker {
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             let delta = total_bytes - entry.last_processed_bytes;
-            if delta < MIN_PARTIAL_DELTA_BYTES as u64 {
+            if delta < min_delta_bytes as u64 {
                 entry.touched = now;
                 return Some(PartialHypothesis {
                     text: entry.previous_text.clone(),
@@ -132,7 +183,7 @@ impl StreamingPartialTracker {
             }
             return None;
         }
-        if total_bytes < MIN_PARTIAL_DELTA_BYTES as u64 {
+        if total_bytes < min_delta_bytes as u64 {
             return Some(PartialHypothesis {
                 text: String::new(),
                 stable_prefix: String::new(),
@@ -283,6 +334,7 @@ impl StreamingPartialTracker {
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
+                slow: false,
                 touched: now,
             },
         );
@@ -291,6 +343,23 @@ impl StreamingPartialTracker {
             stable_prefix,
             language: language.to_string(),
             processed_bytes: total_bytes,
+        }
+    }
+
+    pub(crate) fn is_slow(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.slow)
+    }
+
+    pub(crate) fn mark_slow(&mut self, owner: &str, upload_id: &str, generation: u64) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+        {
+            entry.slow = true;
         }
     }
 
@@ -615,6 +684,15 @@ impl BargeInDetector {
         self.steady_level = None;
         self.observed_idle = false;
         self.pending.clear();
+    }
+
+    pub(crate) fn voiced_frame(&self) -> bool {
+        self.speaking && self.silence_streak == 0
+    }
+
+    /// A pause within an active turn. Keep waiting for the normal endpoint before publishing text.
+    pub(crate) fn ready_for_early_decode(&self, minimum: usize) -> bool {
+        self.speaking && self.silence_streak >= 8 && self.utterance_speech_frames >= minimum
     }
 
     pub fn is_speaking(&self) -> bool {

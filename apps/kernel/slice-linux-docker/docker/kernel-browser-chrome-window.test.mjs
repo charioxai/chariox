@@ -1026,12 +1026,12 @@ test("MP-11 band input admission uses the cached active Tab and asks the browser
 // vidlat r22 (coordinator 22:55Z): source publication may reuse the native owner verdict only while nothing
 // it depends on changed. Every owner/resize/detach/geometry/window trigger forces the next publication fresh.
 const publishFixture=async()=>{
- const {ChromeTabGroups,TAB_GROUPS_EXTENSION_ID}=await import('./kernel-browser-tab-groups.mjs');
+ const {ChromeTabGroups,TAB_GROUPS_EXTENSION_ID,TAB_GROUPS_REVISION_CHECK}=await import('./kernel-browser-tab-groups.mjs');
  let listener,viewport={target_id:'tb',width:1280,height:800},reads=0;
  const connection={subscribe(fn){listener=fn;return()=>{listener=null}},isOpen:()=>true,async send(method,params){
   if(method==='Target.getTargets')return {targetInfos:[{type:'service_worker',targetId:'worker',url:`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js`}]};
   if(method==='Target.attachToTarget')return {sessionId:'worker-session'};
-  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 10')return{result:{value:true}};reads++;return {result:{value:viewport}};}
+  if(method==='Runtime.evaluate'){if(params.expression===TAB_GROUPS_REVISION_CHECK)return{result:{value:true}};reads++;return {result:{value:viewport}};}
   if(method==='Browser.getWindowForTarget')return {windowId:1,bounds:{left:0,top:0,width:1280,height:887,windowState:'normal'}};
   return {};
  }};
@@ -1167,4 +1167,194 @@ test('MP-08/MP-10/MP-11 band dispatch announces the person selection before Chro
   const arbiter = new InputArbiter(host, {});
   await arbiter.dispatchInput({ stream: { regionSource: { surface: 'browser_chrome', isCurrent: () => true, click: async () => calls.push('click') } }, command: { tab_id: 'shown', generation: 3, input: { kind: 'click', x: 100, y: 10 } } }, {});
   assert.deepEqual(calls, ['person', 'click']);
+});
+
+test('row 871: ChromeWindows resolves 3 watched windows independently and retiring one leaves the others live', async t => {
+  const real = new OwnedDisplay((await import('node:os')).tmpdir());
+  let started = false;
+  try { await real.start(); started = true; } catch {}
+  if (!started) return t.skip('no Xvfb');
+  try {
+  const rows = [
+    { id: 101, x: 0, y: 0, width: 1280, height: 800, visible: true, override_redirect: false, transient_for: 0, focused: true, frame_insets: [0, 0, 0, 0] },
+    { id: 102, x: 16, y: 16, width: 1280, height: 800, visible: true, override_redirect: false, transient_for: 0, focused: false, frame_insets: [0, 0, 0, 0] },
+    { id: 103, x: 32, y: 32, width: 1280, height: 800, visible: true, override_redirect: false, transient_for: 0, focused: false, frame_insets: [0, 0, 0, 0] },
+  ];
+  const byTarget = new Map([
+    ['t1', { windowId: 10, bounds: { left: 0, top: 0, width: 1280, height: 800, windowState: 'normal' }, info: { target_id: 't1', width: 1280, height: 713, window_id: 10, active: true } }],
+    ['t2', { windowId: 20, bounds: { left: 16, top: 16, width: 1280, height: 800, windowState: 'normal' }, info: { target_id: 't2', width: 1280, height: 713, window_id: 20, active: true } }],
+    ['t3', { windowId: 30, bounds: { left: 32, top: 32, width: 1280, height: 800, windowState: 'normal' }, info: { target_id: 't3', width: 1280, height: 713, window_id: 30, active: true } }],
+  ]);
+  const activeByWin = new Map([[10, 't1'], [20, 't2'], [30, 't3']]);
+  const tabs = new Map([
+    ['tab-1', { tab_id: 'tab-1', target_id: 't1', document_id: 'd1' }],
+    ['tab-2', { tab_id: 'tab-2', target_id: 't2', document_id: 'd2' }],
+    ['tab-3', { tab_id: 'tab-3', target_id: 't3', document_id: 'd3' }],
+  ]);
+  const host = {
+    generation: 1,
+    tabs,
+    chromium: { display: real, browserPid: 4242, scale: 1 },
+    browser: {
+      connection: {
+        async send(method, params) {
+          if (method === 'Browser.getWindowForTarget') {
+            const entry = byTarget.get(params.targetId);
+            return { windowId: entry.windowId, bounds: entry.bounds };
+          }
+          return {};
+        },
+      },
+    },
+    tabGroups: {
+      async viewport(target) { return target ? byTarget.get(target).info : byTarget.get('t1').info; },
+      async tabWindow(target) { return byTarget.get(target).info; },
+      async active(winId) { return activeByWin.get(winId ?? 10) ?? null; },
+    },
+  };
+  const cw = new ChromeWindows(host, { inventory: async () => rows });
+  const arbiter = new InputArbiter(host, cw);
+
+  await cw.resolve();
+  const w1 = await cw.resolveForTarget('t1');
+  const w2 = await cw.resolveForTarget('t2');
+  const w3 = await cw.resolveForTarget('t3');
+  assert.deepEqual([w1.xid, w2.xid, w3.xid], [101, 102, 103]);
+  assert.deepEqual([w1.chrome_window_id, w2.chrome_window_id, w3.chrome_window_id], [10, 20, 30]);
+  assert.equal(await arbiter.isActiveTab(tabs.get('tab-1'), w1), true);
+  assert.equal(await arbiter.isActiveTab(tabs.get('tab-2'), w2), true);
+  assert.equal(await arbiter.isActiveTab(tabs.get('tab-3'), w3), true);
+  assert.equal(await w2.isPageCurrent('t2'), true);
+  assert.equal(await w3.isPageCurrent('t3'), true);
+
+  // Retiring window 20 leaves main (10) and window 30 completely live
+  const retired = [];
+  cw.onRetire(e => retired.push(e));
+  cw.retireWindow(20, 'view_unwatched');
+  assert.equal(w2.isCurrent(), false);
+  assert.equal(w1.isCurrent(), true);
+  assert.equal(w3.isCurrent(), true);
+  assert.equal(retired.length, 1);
+  assert.equal(retired[0].chrome_window_id, 20);
+  } finally { await real.close(); }
+});
+
+// Row 1341: on the phone's owned desktop openbox framed Chrome's window at 10,10 while Chrome reported 0,0
+// (and an unmapped helper window shares its PID), so the exact-position match never bound and every
+// resize was refused: the page stayed 1280x887 and the phone showed it shrunk with grey margins.
+test("row 1341: a window the window manager placed away from Chrome's own position still binds", async t => {
+  const placed = { id: 0x40000b, x: 10, y: 10, width: 1280, height: 887, visible: true, focused: true, override_redirect: false, transient_for: 0, frame_insets: [4, 4, 0, 4] };
+  const helper = { id: 0x400007, x: 0, y: 0, width: 162, height: 64, visible: false, focused: false, override_redirect: false, transient_for: 0 };
+  const sibling = { id: 0x400008, x: 0, y: 0, width: 200, height: 100, visible: true, focused: false, override_redirect: false, transient_for: 0 };
+  const { host, windows } = fake({ rows: [sibling, placed, helper], bounds: { left: 0, top: 0, width: 1280, height: 887, windowState: "normal" }, viewport: { width: 1272, height: 796 } });
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    Object.assign(host.chromium, { display: real, scale: 1 });
+    const bound = (await windows.resolve()).tabbed;
+    assert.equal(bound.xid, 0x40000b);
+    assert.deepEqual({ ...bound.bounds }, { x: 10, y: 10, width: 1280, height: 887 }, "the binding keeps where X placed the window");
+    assert.deepEqual({ ...bound.page_rect }, { left: 4, top: 87, width: 1272, height: 796 });
+  } finally { await real.close(); }
+});
+
+test("row 1341: Chrome's size binds one window; its position only tells apart two of that size, never picks a closest", async t => {
+  const at = (id, x, y) => ({ id, x, y, width: 1280, height: 887, visible: true, focused: false, override_redirect: false, transient_for: 0 });
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    const bounds = { left: 0, top: 0, width: 1280, height: 887, windowState: "normal" };
+    const tie = fake({ rows: [at(0x500001, 40, 40), at(0x500002, 0, 0)], bounds, viewport: { width: 1280, height: 800 } });
+    Object.assign(tie.host.chromium, { display: real, scale: 1 });
+    assert.equal((await tie.windows.resolve()).tabbed.xid, 0x500002, "the one at Chrome's position");
+    const none = fake({ rows: [at(0x500001, 40, 40), at(0x500003, 80, 80)], bounds, viewport: { width: 1280, height: 800 } });
+    Object.assign(none.host.chromium, { display: real, scale: 1 });
+    await assert.rejects(none.windows.resolve(), error => error.code === "user_domain_stale_reference", "two of Chrome's size, neither at its position: no binding");
+  } finally { await real.close(); }
+});
+
+test("row 1341 + row 871: resolveForTarget binds a WM-placed window after bound retirement (openbox 10,10 vs Chrome 0,0)", async t => {
+  const placed = { id: 0x40000b, x: 10, y: 10, width: 432, height: 827, visible: true, focused: true, override_redirect: false, transient_for: 0, frame_insets: [4, 4, 0, 4] };
+  const { host, windows } = fake({ rows: [placed], bounds: { left: 0, top: 0, width: 432, height: 827, windowState: "normal" }, viewport: { width: 424, height: 736 } });
+  host.tabGroups.tabWindow = async target => ({ target_id: target, width: 424, height: 736, window_id: 1, active: true });
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    Object.assign(host.chromium, { display: real, scale: 1 });
+    // Before resolve() or right after viewport_resize retires this.bound, resolveForTarget must still match the WM-placed window.
+    const bound = await windows.resolveForTarget("tb");
+    assert.equal(bound.xid, 0x40000b);
+    assert.deepEqual({ ...bound.bounds }, { x: 10, y: 10, width: 432, height: 827 });
+    assert.deepEqual({ ...bound.page_rect }, { left: 4, top: 87, width: 424, height: 736 });
+  } finally { await real.close(); }
+});
+
+test("row 1348: resolveForTarget and resolve convert transient tabGroups and closed-tab errors to stale_reference while preserving cancellation, disconnect, and bugs", async t => {
+  const real = new OwnedDisplay((await import("node:os")).tmpdir());
+  try { await real.start(); } catch { return t.skip("no Xvfb"); }
+  try {
+    for (const message of [
+      "MP-11: kernel tab-groups extension unavailable",
+      "MP-11: kernel tab-groups extension failed",
+      "MP-11: native state observer closed",
+      "No tab with id: 42",
+    ]) {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.tabWindow = async () => { throw new Error(message); };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err.code === "user_domain_stale_reference" && err.race === "region_retired", `tabWindow error "${message}" must refuse as retryable stale_reference`);
+    }
+
+    for (const error of [
+      new Error("No target with given id"),
+      new Error("Target closed"),
+      new Error("No browser window found"),
+      Object.assign(new Error("gone"), { code: "browser_target_not_found" }),
+    ]) {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.tabWindow = async target => ({ target_id: target, width: 1280, height: 800, window_id: 1, active: true });
+      host.browser.connection.send = async method => {
+        if (method === "Browser.getWindowForTarget") throw error;
+        return {};
+      };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err.code === "user_domain_stale_reference" && err.race === "region_retired", `Browser.getWindowForTarget error "${error.message}" must refuse as retryable stale_reference`);
+    }
+
+    // resolve() (resolveNow) also converts transient viewport / closed-target errors to stale_reference.
+    {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.viewport = async () => { throw new Error("MP-11: kernel tab-groups extension unavailable"); };
+      await assert.rejects(windows.resolve(), err => err.code === "user_domain_stale_reference" && err.race === "region_retired");
+    }
+    {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.browser.connection.send = async method => {
+        if (method === "Browser.getWindowForTarget") throw new Error("No target with given id");
+        return {};
+      };
+      await assert.rejects(windows.resolve(), err => err.code === "user_domain_stale_reference" && err.race === "region_retired");
+    }
+
+    // Cancellation, CDP disconnect (or closed connection), and programming bugs must NEVER be masked.
+    for (const preserved of [
+      Object.assign(new Error("cancelled"), { code: "browser_action_cancelled" }),
+      Object.assign(new Error("disconnected"), { code: "browser_cdp_disconnected" }),
+      new TypeError("unexpected null dereference"),
+    ]) {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.tabGroups.tabWindow = async () => { throw preserved; };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err === preserved, `must preserve ${preserved.code ?? preserved.name}`);
+    }
+    {
+      const { host, windows } = fake();
+      host.chromium.display = real;
+      host.browser.connection.isOpen = () => false;
+      host.tabGroups.tabWindow = async () => { throw new Error("MP-11: kernel tab-groups extension unavailable"); };
+      await assert.rejects(windows.resolveForTarget("tb"), err => err.message === "MP-11: kernel tab-groups extension unavailable", "closed CDP connection must not mask disconnect as stale_reference");
+    }
+  } finally { await real.close(); }
 });

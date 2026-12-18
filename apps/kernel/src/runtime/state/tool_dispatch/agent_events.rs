@@ -427,15 +427,6 @@ impl KernelRuntimeState {
                     };
                 let result = self.owned.durable_state_store.agent_lifecycle(operation)?;
                 let mut blocked = true;
-                self.supersede_prior_agent_questions(
-                    room,
-                    actor,
-                    Some(task_id),
-                    Some(prompt.id()),
-                    None,
-                    false,
-                )
-                .await?;
                 if let Outcome::Task(task) = result {
                     // Other work of the task still runs: it keeps working and the question stays
                     // open beside it (`agent_working_question`).

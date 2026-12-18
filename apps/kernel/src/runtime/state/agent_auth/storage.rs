@@ -121,6 +121,7 @@ impl KernelRuntimeState {
                             .origin()
                             .ascii_serialization(),
                     },
+                    extra_targets: Vec::new(),
                     value_kind: crate::config::VaultValueKind::Secret,
                 }),
                 created_by_kind: Some("agent_auth".into()),

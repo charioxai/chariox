@@ -55,6 +55,9 @@ pub enum KernelBrowserCommand {
         /// Protocol 1012: the `favicon_hash` values whose PNG the viewer holds (<= 128); such an icon is named, not sent.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         known_favicons: Vec<String>,
+        /// Row 871 (protocol 1040): when `Some(Person)`, returns only person-owned Tabs (`owner_room_id == null`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_scope: Option<KernelBrowserOwnerScope>,
     },
     /// MP-08/MP-10: protocol 482 `wire: 2` selects the author-CSS snapshot
     /// plus delta mirror; absent keeps the 443 computed-style packets.
@@ -180,6 +183,10 @@ pub enum KernelBrowserCommand {
         /// (`binding_sequence`) that input must use. The reply echoes it when accepted.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resize_rebind: bool,
+        /// Row 871 (local 1041): whether this Browser view currently has focus, used only when CPU-bound to keep
+        /// the focused view at full rate while other watched views lower fps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused: Option<bool>,
     },
     DisplayNext {
         subscription_id: String,
@@ -202,6 +209,12 @@ pub enum KernelBrowserCommand {
         subscription_id: String,
         generation: u64,
         parked: bool,
+    },
+    /// Row 871 (local 1041): update whether a watched Browser display's view is focused for CPU-bound fallback.
+    DisplayFocus {
+        subscription_id: String,
+        generation: u64,
+        focused: bool,
     },
     /// MP-08/MP-10: protocol 491 pushed display. Acknowledges the newest
     /// presented sequence on a relay display subscription (the first ack
@@ -309,6 +322,12 @@ pub enum KernelBrowserCommand {
         subscription_id: String,
         generation: u64,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelBrowserOwnerScope {
+    Person,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,17 +540,4 @@ pub struct KernelBrowserOpenMirror {
     pub known_sheets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_fonts: Vec<String>,
-}
-
-/// MP-08/MP-10/MP-11: kernel-private §2a target, ready for the 519 adapter.
-/// This type is not yet a command field; adding it to the public request belongs
-/// to the coordinated 519/127 protocol bump. Clients never choose crop geometry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KernelBrowserMirrorRegionTarget {
-    pub mirror_subscription_id: String,
-    pub generation: u64,
-    pub document_id: String,
-    pub sequence: u64,
-    pub region_id: String,
 }

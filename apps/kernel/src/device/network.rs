@@ -5,7 +5,7 @@ use super::{
     error_name, log_debug, log_warn, properties, refusal_name, timed_out, uncached, vanished,
 };
 use crate::error::DaemonError;
-use crate::local::{WifiCommand, WifiNetwork, WifiPassword, WifiSecurity, WifiState};
+use crate::local::{WifiCommand, WifiNetwork, WifiSecurity, WifiState};
 use futures_util::StreamExt as _;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -41,13 +41,13 @@ const STATE_CONNECTED_GLOBAL: u32 = 70;
 
 type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
 
-/// NetworkManager says each change of what it reaches on its own object.
+/// NetworkManager says each change of what it reaches and of its devices on its own object.
 pub(super) const WATCHED: Watched = Watched {
     service: super::NETWORK,
     objects: Place::At(MANAGER),
-    properties: &[(SERVICE, &["Connectivity", "State"])],
+    properties: &[(SERVICE, &["Connectivity", "State", "Devices"])],
     levels: &[],
-    signals: &[],
+    signals: &[(SERVICE, "DeviceAdded")],
     object_manager: None,
 };
 
@@ -218,7 +218,7 @@ impl KeyManagement {
     fn join_security<'p>(
         self,
         ssid: &str,
-        password: Option<&'p WifiPassword>,
+        password: Option<&'p str>,
     ) -> Result<Option<Security<'p>>, DaemonError> {
         let key_mgmt = match (self, password) {
             (Self::Wep, _) => {
@@ -257,14 +257,12 @@ impl KeyManagement {
 /// The `802-11-wireless-security` section of a profile, as a join writes it.
 struct Security<'p> {
     key_mgmt: &'static str,
-    password: Option<&'p WifiPassword>,
+    password: Option<&'p str>,
 }
 
 impl Security<'_> {
     fn entries(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let password = self
-            .password
-            .map(|password| ("psk", password.expose_secret()));
+        let password = self.password.map(|password| ("psk", password));
         std::iter::once(("key-mgmt", self.key_mgmt)).chain(password)
     }
 }
@@ -290,6 +288,51 @@ fn strongest(found: Vec<InRange>) -> Vec<InRange> {
     networks
 }
 
+/// Resolve the name before looking up a saved profile. Two access points for one
+/// SSID are fine, but two distinct SSIDs differing only by case are ambiguous.
+fn select_network<'a>(
+    ssid: &str,
+    networks: &'a [InRange],
+    exact: bool,
+) -> Result<&'a InRange, DaemonError> {
+    if exact {
+        return networks
+            .iter()
+            .find(|ap| ap.ssid == ssid)
+            .ok_or_else(|| not_in_range(ssid));
+    }
+    let wanted = ssid.to_lowercase();
+    let matches: Vec<_> = networks
+        .iter()
+        .filter(|ap| ap.ssid.to_lowercase() == wanted)
+        .collect();
+    match matches.as_slice() {
+        [ap] => Ok(*ap),
+        [] => {
+            let Some(closest) = networks
+                .iter()
+                .min_by_key(|ap| strsim::levenshtein(&ap.ssid.to_lowercase(), &wanted))
+            else {
+                return Err(not_in_range(ssid));
+            };
+            Err(failure("wifi_network_not_in_range", format!(
+                "No network named {ssid} is in range. The closest name is {}. Scan again or move closer.", closest.ssid
+            )))
+        }
+        _ => {
+            let mut names: Vec<_> = matches.iter().map(|ap| ap.ssid.as_str()).collect();
+            names.sort_unstable();
+            Err(failure(
+                "wifi_network_ambiguous",
+                format!(
+                    "Several networks match {ssid}: {}. Check the network names and scan again.",
+                    names.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
 /// A saved network the phone joins as a client. A hotspot the phone itself makes is saved under
 /// a network name too, and is not one of these.
 struct Saved {
@@ -300,7 +343,23 @@ struct Saved {
     settings: SettingsMap,
 }
 
+// A Vault use is bound to the exact SSID. Lossy decoding would give
+// distinct byte strings the same credential and saved profile.
+fn network_name(raw: &OwnedValue) -> Option<String> {
+    let bytes = Vec::<u8>::try_from(raw.clone()).ok()?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
 impl Saved {
+    fn latest<'a>(profiles: &'a [Self], ssid: &str) -> Option<&'a Self> {
+        profiles
+            .iter()
+            .filter(|profile| profile.ssid == ssid)
+            .max_by_key(|profile| profile.last_used)
+    }
+
     fn read(path: OwnedObjectPath, settings: SettingsMap) -> Option<Self> {
         let text = |section: &str, key: &str| {
             settings
@@ -321,7 +380,7 @@ impl Saved {
         let ssid = settings
             .get("802-11-wireless")
             .and_then(|wifi| wifi.get("ssid"))
-            .and_then(|ssid| Vec::<u8>::try_from(ssid.clone()).ok())?;
+            .and_then(network_name)?;
         let last_used = settings
             .get("connection")
             .and_then(|connection| connection.get("timestamp"))
@@ -329,7 +388,7 @@ impl Saved {
             .unwrap_or(0);
         Some(Self {
             path,
-            ssid: String::from_utf8_lossy(&ssid).into_owned(),
+            ssid,
             last_used,
             settings,
         })
@@ -353,12 +412,33 @@ impl<'a> Wifi<'a> {
         Self { bus, join_wait }
     }
 
-    pub(super) async fn run(&self, command: WifiCommand) -> Result<WifiState, DaemonError> {
+    pub(super) async fn run<F>(
+        &self,
+        command: WifiCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<WifiState, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         match command {
-            WifiCommand::Status => self.status().await,
+            WifiCommand::Status {} => self.status().await,
             WifiCommand::SetEnabled { enabled } => self.set_enabled(enabled).await,
-            WifiCommand::Scan => self.scan().await,
-            WifiCommand::Connect { ssid, password } => self.connect(&ssid, password.as_ref()).await,
+            WifiCommand::Scan {} => self.scan().await,
+            WifiCommand::Connect {
+                ssid,
+                selection_id,
+                password_ref,
+                request_password,
+            } => {
+                self.connect(
+                    &ssid,
+                    selection_id.is_some(),
+                    password_ref,
+                    request_password,
+                    password,
+                )
+                .await
+            }
             WifiCommand::Forget { ssid } => self.forget(&ssid).await,
         }
     }
@@ -437,37 +517,82 @@ impl<'a> Wifi<'a> {
         self.status().await
     }
 
-    async fn connect(
+    async fn connect<F>(
         &self,
         ssid: &str,
-        password: Option<&WifiPassword>,
-    ) -> Result<WifiState, DaemonError> {
+        exact: bool,
+        password_ref: Option<String>,
+        request_password: bool,
+        resolve: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<WifiState, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         let manager = self.manager().await?;
         let device = self.device(&manager).await?;
         let wireless = self.wireless(&device).await?;
-        let in_range = strongest(self.in_range(&wireless).await?)
-            .into_iter()
-            .find(|ap| ap.ssid == ssid);
-        let saved = self
-            .saved()
-            .await?
-            .into_iter()
-            .filter(|profile| profile.ssid == ssid)
-            .max_by_key(|profile| profile.last_used);
+        let scanned = self.in_range(&wireless).await?;
+        let previous_ap = wireless.active_access_point().await.map_err(refused)?;
+        let previous_name = scanned
+            .iter()
+            .find(|ap| ap.path == previous_ap)
+            .map(|ap| ap.ssid.clone());
+        let networks = strongest(scanned);
+        let ap = select_network(ssid, &networks, exact)?;
+        let ssid = ap.ssid.as_str();
+        let mut profiles = self.saved().await?;
+        let saved = Saved::latest(&profiles, ssid);
+        // Only ask for a secret once we know the exact network and its security.
+        let secret = if matches!(ap.key_management, KeyManagement::Psk | KeyManagement::Sae)
+            && (request_password || password_ref.is_some() || saved.is_none())
+        {
+            let supplied = password_ref.is_some();
+            let value = resolve(ssid.to_owned(), password_ref).await?;
+            if supplied && value.is_none() {
+                return Err(failure(
+                    "wifi_password_required",
+                    format!("Choose a Vault password for {ssid}."),
+                ));
+            }
+            value
+        } else {
+            if request_password || password_ref.is_some() {
+                ap.key_management.join_security(ssid, Some(""))?;
+            }
+            None
+        };
+        // A shared card can remain open while the owner switches networks or
+        // forgets a profile. Never use a stale D-Bus path for a fresh secret.
+        if secret.is_some() {
+            let current = strongest(self.in_range(&wireless).await?);
+            let selected = select_network(ssid, &current, exact)?;
+            let refreshed = self.saved().await?;
+            if selected.ssid != ssid
+                || selected.path != ap.path
+                || selected.key_management != ap.key_management
+                || wireless.active_access_point().await.map_err(refused)? != previous_ap
+                || Saved::latest(&refreshed, ssid).map(|p| &p.path) != saved.map(|p| &p.path)
+            {
+                return Err(failure(
+                    "wifi_network_changed",
+                    "Wi-Fi changed while waiting for the password. Check the network and join again.".into(),
+                ));
+            }
+            profiles = refreshed;
+        }
+        let saved = Saved::latest(&profiles, ssid);
+        let password = secret.as_ref().map(|value| value.as_str());
         let root = ObjectPath::from_static_str_unchecked("/");
         let (join, mut changes) = match saved {
             Some(profile) => {
                 // A password is for a network in range, whose security says how it is used.
                 let security = match password {
-                    Some(_) => in_range
-                        .ok_or_else(|| not_in_range(ssid))?
-                        .key_management
-                        .join_security(ssid, password)?,
+                    Some(_) => ap.key_management.join_security(ssid, password)?,
                     None => None,
                 };
                 let changes = self.changes(&device).await?;
                 if let Some(security) = security {
-                    self.set_security(&profile, &security).await?;
+                    self.set_security(profile, &security).await?;
                 }
                 let active = manager
                     .activate_connection(&profile.path, device.inner().path(), &root)
@@ -480,7 +605,6 @@ impl<'a> Wifi<'a> {
                 (join, changes)
             }
             None => {
-                let ap = in_range.ok_or_else(|| not_in_range(ssid))?;
                 let security = ap.key_management.join_security(ssid, password)?;
                 let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
                 if let Some(security) = &security {
@@ -504,6 +628,28 @@ impl<'a> Wifi<'a> {
         };
         if let Err(not_joined) = self.joined(&device, &mut changes, &join.active, ssid).await {
             self.end_attempt(&manager, join).await;
+            if matches!(&not_joined, DaemonError::MachineRequest { code, .. } if code == "wifi_password_wrong")
+            {
+                if let Some(previous) = previous_name
+                    .as_deref()
+                    .filter(|name| *name != ssid)
+                    .and_then(|name| Saved::latest(&profiles, name))
+                {
+                    // Do not replace a connection the owner has since made elsewhere.
+                    if device.state().await.map_err(refused)? != DEVICE_ACTIVATED {
+                        if let Err(error) = manager
+                            .activate_connection(&previous.path, device.inner().path(), &root)
+                            .await
+                        {
+                            log_warn(
+                                "Could not reconnect to the previous Wi-Fi network",
+                                serde_json::json!({"error": error_name(&error)}),
+                            );
+                            return Err(failure("wifi_password_wrong", format!("Wrong password for {ssid}. Reconnect to your previous network or try again.")));
+                        }
+                    }
+                }
+            }
             return Err(not_joined);
         }
         self.status().await
@@ -554,7 +700,7 @@ impl<'a> Wifi<'a> {
                 | (DEVICE_FAILED, REASON_NO_SECRETS) => {
                     return Err(failure(
                         "wifi_password_wrong",
-                        format!("The password for {ssid} is wrong. Type it again."),
+                        format!("Wrong password for {ssid}. Try again."),
                     ))
                 }
                 (DEVICE_FAILED, REASON_SSID_NOT_FOUND) => return Err(not_in_range(ssid)),
@@ -584,7 +730,7 @@ impl<'a> Wifi<'a> {
                 if let Err(error) = deleted.await {
                     log_warn(
                         "the profile of a failed Wi-Fi join stays saved",
-                        serde_json::json!({"error": error.to_string()}),
+                        serde_json::json!({"error": error_name(&error)}),
                     );
                 }
             }
@@ -593,7 +739,7 @@ impl<'a> Wifi<'a> {
                     // NetworkManager ends a failed attempt itself; only a waiting one is left.
                     log_debug(
                         "the failed Wi-Fi join was already over",
-                        serde_json::json!({"error": error.to_string()}),
+                        serde_json::json!({"error": error_name(&error)}),
                     );
                 }
             }
@@ -694,15 +840,9 @@ impl<'a> Wifi<'a> {
                 Err(error) if vanished(&error) => continue,
                 Err(error) => return Err(refused(error)),
             };
-            let ssid = ap
-                .get("Ssid")
-                .and_then(|ssid| Vec::<u8>::try_from(ssid.clone()).ok())
-                .map(|ssid| String::from_utf8_lossy(&ssid).into_owned())
-                .unwrap_or_default();
-            // Hidden networks have no name to show or join by.
-            if ssid.is_empty() {
+            let Some(ssid) = ap.get("Ssid").and_then(network_name) else {
                 continue;
-            }
+            };
             let flags = |name: &str| {
                 ap.get(name)
                     .and_then(|flags| flags.downcast_ref::<u32>().ok())
@@ -793,7 +933,7 @@ fn refused(error: zbus::Error) -> DaemonError {
         Some(name) if name.starts_with(SERVICE) => {
             log_warn(
                 "NetworkManager refused a Wi-Fi request",
-                serde_json::json!({"error": error.to_string()}),
+                serde_json::json!({"error": error_name(&error)}),
             );
             failure(
                 "wifi_refused",
@@ -804,7 +944,7 @@ fn refused(error: zbus::Error) -> DaemonError {
         _ => {
             log_warn(
                 "NetworkManager does not answer a Wi-Fi request",
-                serde_json::json!({"error": error.to_string()}),
+                serde_json::json!({"error": error_name(&error)}),
             );
             failure(
                 "wifi_unavailable",

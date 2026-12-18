@@ -230,10 +230,22 @@ async fn projected_room_list_full_snapshot(
             operation: "project Room list provider accounts",
             message: error.to_string(),
         })?;
+    // Row 1134: the owner's assistants; their threads' Rooms are hidden, so never in `sessions`.
+    let assistants = if runtime_state.is_gateway_owner(caller_user_id) {
+        runtime_state.list_assistants()
+    } else {
+        Vec::new()
+    };
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(snapshot.structural_version.as_bytes());
     hasher.update(account_fingerprint);
+    hasher.update(serde_json::to_vec(&assistants).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "project Room list assistants",
+            message: error.to_string(),
+        }
+    })?);
     hasher.update(serde_json::to_vec(&git_credentials).map_err(|error| {
         DaemonError::LocalTransport {
             operation: "project Room list Git credentials",
@@ -248,6 +260,7 @@ async fn projected_room_list_full_snapshot(
     snapshot.inventory_version = format!("{:x}", ordering.finalize());
     snapshot.provider_accounts = accounts;
     snapshot.git_credentials = git_credentials;
+    snapshot.assistants = assistants;
     Ok(snapshot)
 }
 

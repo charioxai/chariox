@@ -397,22 +397,32 @@ fn per_installation_operation_guard_and_shared_admission_prevent_duplicate_prepa
             .is_some_and(|v| v.phase == WorkerPhase::Failed)
     });
     assert!(control.active_app_lease("alice", "installed").is_none());
-    wait(|| service.0.live.available_permits() == LIVE_LIMIT);
-    // Only a full live-worker set reports LiveLimit, the one Busy cause that
-    // stopping an idle worker can relieve.
-    let live = service
-        .0
-        .live
-        .clone()
-        .try_acquire_many_owned(LIVE_LIMIT as u32)
-        .unwrap();
+    // Under real memory pressure with another live entry present, starts report
+    // LiveLimit so on-demand eviction pauses an LRU background App first.
+    let _pressure = crate::runtime::app_memory_pressure::TestMemoryPressureGuard::set(true);
+    {
+        let mut entries = service.0.entries.lock().unwrap();
+        entries.insert(
+            ("alice".into(), "other".into()),
+            Arc::new(Entry {
+                attempt: "other".into(),
+                control: Arc::new(Control::new()),
+                thread: Mutex::new(None),
+            }),
+        );
+    }
     assert!(matches!(
         service.start_active_blocking("alice", "installed", runtime.handle().clone()),
         Err(LifecycleError::LiveLimit)
     ));
-    drop(live);
+    service
+        .0
+        .entries
+        .lock()
+        .unwrap()
+        .remove(&("alice".into(), "other".into()));
+    drop(_pressure);
     service.shutdown_blocking().unwrap();
-    assert_eq!(service.0.live.available_permits(), LIVE_LIMIT);
     assert_eq!(service.0.preparation.available_permits(), 1);
     assert_eq!(service.0.admission.available_permits(), 8);
 }
@@ -463,7 +473,6 @@ fn concurrent_starts_queue_for_the_preparation_slot_instead_of_refusing_busy() {
     assert!(control.active_app_lease("alice", "third").is_none());
     service.shutdown_blocking().unwrap();
     wait(|| all_reaped(&observations));
-    assert_eq!(service.0.live.available_permits(), LIVE_LIMIT);
     assert_eq!(service.0.preparation.available_permits(), 1);
     assert_eq!(service.0.admission.available_permits(), 8);
 }
@@ -931,7 +940,6 @@ fn a_stop_while_queued_for_the_claim_is_recorded_under_a_slot_without_waiting_fo
     assert!(observations.lock().unwrap().is_empty());
     assert!(control.active_app_lease("alice", "installed").is_none());
     service.shutdown_blocking().unwrap();
-    assert_eq!(service.0.live.available_permits(), LIVE_LIMIT);
     assert_eq!(service.0.preparation.available_permits(), 1);
     assert_eq!(service.0.admission.available_permits(), 8);
 }

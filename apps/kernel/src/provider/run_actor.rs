@@ -42,9 +42,10 @@ use finished_jobs::{
     drain_finished_submits, push_finished_submit,
 };
 pub(crate) use finished_jobs::{
-    FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob, FinishedProviderPromptSubmitJob,
-    FinishedProviderRunSelectionSyncJob, OutputPublicationClaim, ProviderOutputPromptIdentity,
-    ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
+    DeliveryFailureReport, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
+    FinishedProviderPromptSubmitJob, FinishedProviderRunSelectionSyncJob, LocalDeliveryFailure,
+    OutputPublicationClaim, ProviderOutputPromptIdentity, ProviderPromptSubmitAcknowledgement,
+    ProviderPromptSubmitReceipt,
 };
 use in_flight::ProviderRunInFlightState;
 pub(crate) use native_interaction::{

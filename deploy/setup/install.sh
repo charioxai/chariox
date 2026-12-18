@@ -6,8 +6,8 @@ version='@VERSION@'
 release_key='@RELEASE_PUBLIC_KEY@'
 base='@RELEASE_BASE@'
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64) platform=linux-x64 ;;
-  Linux:aarch64) platform=linux-arm64 ;;
+  Linux:x86_64) @LINUX_X64_SETUP@ ;;
+  Linux:aarch64) @LINUX_ARM64_SETUP@ ;;
   Darwin:arm64) @DARWIN_SETUP@ ;;
   *) printf '%s\n' 'MP-07/MP-08/MP-11: unsupported Setup platform' >&2; exit 1 ;;
 esac

@@ -1,27 +1,53 @@
 //! vCard 3.0 (RFC 2426), the form evolution-data-server keeps a contact in: the fields Chariox
 //! reads and writes, and every other line of a card carried through exactly as it came, so a
 //! change from here never costs the person a photo, an address or what another app added.
+//! Also reads and normalizes vCard 2.1, 3.0 and 4.0 cards for import.
 use crate::local::{ContactEmail, ContactEmailLabel, ContactPhone, ContactPhoneLabel};
+use base64::alphabet::STANDARD as BASE64_STANDARD_ALPHABET;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::Engine as _;
+use std::collections::HashMap;
+
+/// Maximum decoded size of an inline contact photo (256 KiB).
+const MAX_PHOTO_BYTES: usize = 256 * 1024;
+/// Upper bound on stripped base64 characters before decoding (256 KiB encodes to 349,528 chars).
+const MAX_PHOTO_B64_CHARS: usize = 350_000;
+
+const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &BASE64_STANDARD_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 /// The fields Chariox writes of a contact, trimmed; a blank note or organization is `None`.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Fields {
     pub(super) name: String,
     pub(super) phones: Vec<ContactPhone>,
     pub(super) emails: Vec<ContactEmail>,
     pub(super) note: Option<String>,
     pub(super) organization: Option<String>,
+    pub(super) favorite: bool,
+    pub(super) is_me: bool,
 }
 
 /// One content line of a card: `[group.]NAME[;parameter]*:value`.
 #[derive(Clone)]
-struct Line {
+pub(super) struct Line {
     /// The line as it is written out: as the address book sent it, folds included, or folded
     /// here for a line Chariox wrote.
     text: String,
+    /// Optional group prefix in capitals (`item1.TEL` -> `Some("ITEM1")`).
+    group: Option<String>,
     /// The property's name in capitals, without its group.
     name: String,
     /// The values of its `TYPE` parameters, in capitals.
     types: Vec<String>,
+    /// `ENCODING` parameter in capitals (`QUOTED-PRINTABLE`, `BASE64`, `B`, ...).
+    encoding: Option<String>,
+    /// `CHARSET` parameter in capitals (`UTF-8`, `ISO-8859-1`, ...).
+    charset: Option<String>,
+    /// `MEDIATYPE` parameter in lower case (`image/jpeg`, ...).
+    mediatype: Option<String>,
     /// The value as written, escapes included.
     value: String,
 }
@@ -34,27 +60,75 @@ impl Line {
             None => (unfolded, ""),
         };
         let mut parts = split_unquoted(head, ';').into_iter();
-        let name = parts.next().unwrap_or_default();
-        let name = name.rsplit('.').next().unwrap_or(name).to_ascii_uppercase();
+        let raw_name = parts.next().unwrap_or_default().trim();
+        let (group, name) = match raw_name.rsplit_once('.') {
+            Some((grp, prop)) if !grp.is_empty() => (
+                Some(grp.trim().to_ascii_uppercase()),
+                prop.trim().to_ascii_uppercase(),
+            ),
+            _ => (None, raw_name.to_ascii_uppercase()),
+        };
         let mut types = Vec::new();
+        let mut encoding = None;
+        let mut charset = None;
+        let mut mediatype = None;
         for parameter in parts {
-            let values = match parameter.split_once('=') {
-                Some((key, values)) if key.trim().eq_ignore_ascii_case("TYPE") => values,
-                Some(_) => continue,
-                // vCard 2.1 wrote a type bare: `TEL;CELL:`.
-                None => parameter,
-            };
-            types.extend(
-                values
-                    .split(',')
-                    .map(|value| value.trim().trim_matches('"').to_ascii_uppercase())
-                    .filter(|value| !value.is_empty()),
-            );
+            let parameter = parameter.trim();
+            if parameter.is_empty() {
+                continue;
+            }
+            match parameter.split_once('=') {
+                Some((key, values)) => {
+                    let key = key.trim();
+                    let cleaned = values.trim().trim_matches('"');
+                    if key.eq_ignore_ascii_case("TYPE") {
+                        types.extend(
+                            values
+                                .split(',')
+                                .map(|value| value.trim().trim_matches('"').to_ascii_uppercase())
+                                .filter(|value| !value.is_empty()),
+                        );
+                    } else if key.eq_ignore_ascii_case("ENCODING") {
+                        if !cleaned.is_empty() {
+                            encoding = Some(cleaned.to_ascii_uppercase());
+                        }
+                    } else if key.eq_ignore_ascii_case("CHARSET") {
+                        if !cleaned.is_empty() {
+                            charset = Some(cleaned.to_ascii_uppercase());
+                        }
+                    } else if key.eq_ignore_ascii_case("MEDIATYPE") && !cleaned.is_empty() {
+                        mediatype = Some(cleaned.to_ascii_lowercase());
+                    }
+                }
+                // vCard 2.1 wrote a type or encoding bare: `TEL;CELL:`, `PHOTO;BASE64;JPEG:`.
+                None => {
+                    let upper = parameter.trim_matches('"').to_ascii_uppercase();
+                    match upper.as_str() {
+                        "QUOTED-PRINTABLE" | "BASE64" | "B" => {
+                            encoding = Some(upper);
+                        }
+                        "8BIT" | "7BIT" | "UTF-8" | "UTF8" => {}
+                        _ => {
+                            types.extend(
+                                upper
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_owned),
+                            );
+                        }
+                    }
+                }
+            }
         }
         Self {
             text: unfolded.to_owned(),
+            group,
             name,
             types,
+            encoding,
+            charset,
+            mediatype,
             value: value.to_owned(),
         }
     }
@@ -71,36 +145,82 @@ impl Line {
         line
     }
 
-    /// The text the value stands for, without the blanks around it.
-    fn text(&self) -> String {
-        unescape(&self.value).trim().to_owned()
+    fn is_quoted_printable(&self) -> bool {
+        self.encoding
+            .as_deref()
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("QUOTED-PRINTABLE"))
     }
 
-    fn phone(&self) -> ContactPhone {
+    fn is_base64(&self) -> bool {
+        self.encoding
+            .as_deref()
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("B") || enc.eq_ignore_ascii_case("BASE64"))
+    }
+
+    /// The text the value stands for, without the blanks around it.
+    fn text(&self) -> String {
+        if self.is_quoted_printable() {
+            decode_quoted_printable(&self.value, self.charset.as_deref())
+                .replace("\r\n", "\n")
+                .trim()
+                .to_owned()
+        } else {
+            unescape(&self.value).trim().to_owned()
+        }
+    }
+
+    fn components(&self) -> Vec<String> {
+        if self.is_quoted_printable() {
+            split_unescaped_semicolons(&self.value)
+                .into_iter()
+                .map(|part| {
+                    decode_quoted_printable(&part, self.charset.as_deref()).replace("\r\n", "\n")
+                })
+                .collect()
+        } else {
+            components(&self.value)
+        }
+    }
+
+    fn phone_with_labels(&self, ab_labels: &HashMap<String, String>) -> ContactPhone {
         let has = |kind: &str| self.types.iter().any(|value| value == kind);
+        let group_label = self
+            .group
+            .as_deref()
+            .and_then(|group| ab_labels.get(group))
+            .and_then(|label| parse_ab_phone_label(label));
         let label = if has("CELL") {
             Some(ContactPhoneLabel::Mobile)
         } else if has("WORK") {
             Some(ContactPhoneLabel::Work)
         } else if has("HOME") {
             Some(ContactPhoneLabel::Home)
+        } else if group_label.is_some() {
+            group_label
         } else if self.types.iter().any(|value| value != "PREF") {
             Some(ContactPhoneLabel::Other)
         } else {
             None
         };
         ContactPhone {
-            number: self.text(),
+            number: strip_uri_prefix(&self.text(), "tel:"),
             label,
         }
     }
 
-    fn email(&self) -> ContactEmail {
+    fn email_with_labels(&self, ab_labels: &HashMap<String, String>) -> ContactEmail {
         let has = |kind: &str| self.types.iter().any(|value| value == kind);
+        let group_label = self
+            .group
+            .as_deref()
+            .and_then(|group| ab_labels.get(group))
+            .and_then(|label| parse_ab_email_label(label));
         let label = if has("WORK") {
             Some(ContactEmailLabel::Work)
         } else if has("HOME") || has("PERSONAL") {
             Some(ContactEmailLabel::Home)
+        } else if group_label.is_some() {
+            group_label
         } else if self
             .types
             .iter()
@@ -111,9 +231,105 @@ impl Line {
             None
         };
         ContactEmail {
-            address: self.text(),
+            address: strip_uri_prefix(&self.text(), "mailto:"),
             label,
         }
+    }
+
+    /// Rewrites an extra vCard 2.1 QP line into a clean vCard 3.0 UTF-8 line.
+    fn normalize_extra_for_vcard3(&self) -> Self {
+        if !self.is_quoted_printable() {
+            return self.clone();
+        }
+        let head = match find_unquoted(&self.text, ':') {
+            Some(colon) => &self.text[..colon],
+            None => return self.clone(),
+        };
+        let mut kept_parts = Vec::new();
+        for (index, part) in split_unquoted(head, ';').into_iter().enumerate() {
+            if index == 0 {
+                kept_parts.push(part.trim().to_owned());
+                continue;
+            }
+            let trimmed = part.trim();
+            if trimmed.eq_ignore_ascii_case("QUOTED-PRINTABLE") {
+                continue;
+            }
+            if let Some((key, _)) = trimmed.split_once('=') {
+                let key = key.trim();
+                if key.eq_ignore_ascii_case("ENCODING") || key.eq_ignore_ascii_case("CHARSET") {
+                    continue;
+                }
+            }
+            kept_parts.push(trimmed.to_owned());
+        }
+        let clean_head = kept_parts.join(";");
+        if matches!(self.name.as_str(), "ADR" | "CATEGORIES") {
+            let joined = self
+                .components()
+                .into_iter()
+                .map(|part| escape(&part))
+                .collect::<Vec<_>>()
+                .join(";");
+            Self::structured(&clean_head, &joined)
+        } else {
+            Self::written(&clean_head, &self.text())
+        }
+    }
+}
+
+fn strip_uri_prefix(text: &str, prefix: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| trimmed.get(prefix.len()..))
+    {
+        rest.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn strip_ab_label_wrapper(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("_$!<")
+        .and_then(|rest| rest.strip_suffix(">!$_"))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+fn parse_ab_phone_label(raw: &str) -> Option<ContactPhoneLabel> {
+    let clean = strip_ab_label_wrapper(raw);
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.eq_ignore_ascii_case("mobile")
+        || clean.eq_ignore_ascii_case("cell")
+        || clean.eq_ignore_ascii_case("iphone")
+    {
+        Some(ContactPhoneLabel::Mobile)
+    } else if clean.eq_ignore_ascii_case("home") {
+        Some(ContactPhoneLabel::Home)
+    } else if clean.eq_ignore_ascii_case("work") || clean.eq_ignore_ascii_case("office") {
+        Some(ContactPhoneLabel::Work)
+    } else {
+        Some(ContactPhoneLabel::Other)
+    }
+}
+
+fn parse_ab_email_label(raw: &str) -> Option<ContactEmailLabel> {
+    let clean = strip_ab_label_wrapper(raw);
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.eq_ignore_ascii_case("home") || clean.eq_ignore_ascii_case("personal") {
+        Some(ContactEmailLabel::Home)
+    } else if clean.eq_ignore_ascii_case("work") || clean.eq_ignore_ascii_case("office") {
+        Some(ContactEmailLabel::Work)
+    } else {
+        Some(ContactEmailLabel::Other)
     }
 }
 
@@ -137,7 +353,38 @@ fn email_head(label: Option<ContactEmailLabel>) -> &'static str {
     }
 }
 
+/// Splits a multi-contact `.vcf` text into individual `BEGIN:VCARD` .. `END:VCARD` blocks,
+/// ignoring BOM, blank lines and text outside cards.
+pub(super) fn split_vcards(text: &str) -> Vec<String> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut cards = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let folded = line.starts_with([' ', '\t']);
+        if !folded {
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("BEGIN:VCARD") {
+                current = Some(vec![trimmed]);
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("END:VCARD") {
+                if let Some(mut lines) = current.take() {
+                    lines.push(trimmed);
+                    cards.push(lines.join("\r\n"));
+                }
+                continue;
+            }
+        }
+        if let Some(lines) = current.as_mut() {
+            lines.push(line);
+        }
+    }
+    cards
+}
+
 /// One contact's card: the lines between `BEGIN:VCARD` and `END:VCARD`, in their order.
+#[derive(Clone)]
 pub(super) struct Card {
     lines: Vec<Line>,
 }
@@ -153,21 +400,57 @@ impl Card {
     }
 
     /// Reads a card leniently, as the phone's own apps do: what is no content line is skipped.
+    /// Supports RFC 2425/6350 folding, vCard 2.1 `QUOTED-PRINTABLE` soft line breaks, and
+    /// vCard 2.1 base64 `PHOTO` continuation blocks.
     pub(super) fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         // Each line as it came and as it reads with its folds taken out. A fold is a line break
         // followed by one blank, which belongs to the fold and not to the value.
         let mut unfolded: Vec<(String, String)> = Vec::new();
+        let mut in_qp_soft_break = false;
+        let mut in_raw_b64_photo = false;
         for physical in text.split('\n') {
             let physical = physical.strip_suffix('\r').unwrap_or(physical);
-            match (physical.strip_prefix([' ', '\t']), unfolded.last_mut()) {
-                (Some(continued), Some((came, reads))) => {
+            if in_qp_soft_break {
+                if let Some((came, reads)) = unfolded.last_mut() {
                     came.push_str("\r\n");
                     came.push_str(physical);
-                    reads.push_str(continued);
+                    if reads.ends_with('=') {
+                        reads.pop();
+                    }
+                    reads.push_str(physical);
+                    in_qp_soft_break = physical.ends_with('=');
+                    continue;
                 }
-                _ if physical.trim().is_empty() => {}
-                _ => unfolded.push((physical.to_owned(), physical.to_owned())),
+                in_qp_soft_break = false;
             }
+            if let (Some(continued), Some((came, reads))) =
+                (physical.strip_prefix([' ', '\t']), unfolded.last_mut())
+            {
+                came.push_str("\r\n");
+                came.push_str(physical);
+                reads.push_str(continued);
+                if has_quoted_printable_head(reads) && physical.ends_with('=') {
+                    in_qp_soft_break = true;
+                }
+                continue;
+            }
+            if physical.trim().is_empty() {
+                in_raw_b64_photo = false;
+                in_qp_soft_break = false;
+                continue;
+            }
+            if in_raw_b64_photo && looks_like_raw_base64(physical) {
+                if let Some((came, reads)) = unfolded.last_mut() {
+                    came.push_str("\r\n");
+                    came.push_str(physical);
+                    reads.push_str(physical);
+                    continue;
+                }
+            }
+            in_qp_soft_break = has_quoted_printable_head(physical) && physical.ends_with('=');
+            in_raw_b64_photo = is_base64_photo_head(physical);
+            unfolded.push((physical.to_owned(), physical.to_owned()));
         }
         let mut lines: Vec<Line> = unfolded
             .into_iter()
@@ -200,6 +483,42 @@ impl Card {
         text
     }
 
+    /// Builds a clean vCard 3.0 card ready to be created in EDS from an imported card,
+    /// preserving normalized inline photo and non-managed extra properties (addresses, birthday,
+    /// custom `X-` lines) while stripping source `UID`/`REV`/`X-ABLabel`.
+    pub(super) fn to_imported_vcard3(&self, sanitized: &Fields) -> Self {
+        let mut out = Self::new(sanitized);
+        if let Some(photo_line) = self.normalized_photo_line() {
+            out.lines.push(photo_line);
+        }
+        for line in &self.lines {
+            if matches!(
+                line.name.as_str(),
+                "VERSION"
+                    | "UID"
+                    | "REV"
+                    | "FN"
+                    | "N"
+                    | "TEL"
+                    | "EMAIL"
+                    | "NOTE"
+                    | "ORG"
+                    | "PHOTO"
+                    | "X-FOLKS-FAVOURITE"
+                    | "X-EVOLUTION-STARRED"
+                    | "X-CHARIOX-MY-CARD"
+                    | "X-ABLABEL"
+            ) {
+                continue;
+            }
+            if find_unquoted(&line.text, ':').is_none() {
+                continue;
+            }
+            out.lines.push(line.normalize_extra_for_vcard3());
+        }
+        out
+    }
+
     fn named(&self, name: &'static str) -> impl Iterator<Item = &Line> {
         self.lines.iter().filter(move |line| line.name == name)
     }
@@ -207,6 +526,20 @@ impl Card {
     /// The first line of this name that holds a value.
     fn value(&self, name: &'static str) -> Option<&Line> {
         self.named(name).find(|line| !line.value.trim().is_empty())
+    }
+
+    /// Map of Apple grouped labels (`item1.X-ABLabel:_$!<Mobile>!$_`).
+    fn ab_labels(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for line in self.named("X-ABLABEL") {
+            if let Some(group) = &line.group {
+                let text = line.text();
+                if !text.is_empty() {
+                    map.entry(group.clone()).or_insert(text);
+                }
+            }
+        }
+        map
     }
 
     /// The address book's id of the contact.
@@ -224,7 +557,7 @@ impl Card {
             return String::new();
         };
         // `N` is family; given; additional; prefixes; suffixes.
-        let parts = components(&structured.value);
+        let parts = structured.components();
         [3, 1, 2, 0, 4]
             .into_iter()
             .filter_map(|index| parts.get(index))
@@ -235,15 +568,17 @@ impl Card {
     }
 
     pub(super) fn phones(&self) -> Vec<ContactPhone> {
+        let ab_labels = self.ab_labels();
         self.named("TEL")
-            .map(Line::phone)
+            .map(|line| line.phone_with_labels(&ab_labels))
             .filter(|phone| !phone.number.is_empty())
             .collect()
     }
 
     pub(super) fn emails(&self) -> Vec<ContactEmail> {
+        let ab_labels = self.ab_labels();
         self.named("EMAIL")
-            .map(Line::email)
+            .map(|line| line.email_with_labels(&ab_labels))
             .filter(|email| !email.address.is_empty())
             .collect()
     }
@@ -255,14 +590,88 @@ impl Card {
     /// The organization's name; its departments, which follow in the same value, are not read.
     pub(super) fn organization(&self) -> Option<String> {
         self.named("ORG")
-            .filter_map(|line| components(&line.value).into_iter().next())
+            .filter_map(|line| line.components().into_iter().next())
             .map(|name| name.trim().to_owned())
             .find(|name| !name.is_empty())
     }
 
+    /// Whether the contact is starred / favourite (GNOME Contacts `X-FOLKS-FAVOURITE` or
+    /// Evolution `X-EVOLUTION-STARRED`).
+    pub(super) fn favorite(&self) -> bool {
+        let mut saw_folks = false;
+        let mut folks_true = false;
+        for line in self.named("X-FOLKS-FAVOURITE") {
+            saw_folks = true;
+            if is_truthy(&line.text()) {
+                folks_true = true;
+            }
+        }
+        if saw_folks {
+            return folks_true;
+        }
+        self.named("X-EVOLUTION-STARRED")
+            .any(|line| is_truthy(&line.text()))
+    }
+
+    /// Whether this contact is the owner's My Card (`X-CHARIOX-MY-CARD`).
+    pub(super) fn is_me(&self) -> bool {
+        self.named("X-CHARIOX-MY-CARD")
+            .any(|line| is_truthy(&line.text()))
+    }
+
+    /// Removes `X-CHARIOX-MY-CARD` from the card. Returns `true` if the card changed.
+    pub(super) fn clear_is_me(&mut self) -> bool {
+        let before = self.lines.len();
+        self.lines.retain(|line| line.name != "X-CHARIOX-MY-CARD");
+        self.lines.len() != before
+    }
+
+    /// Extracts validated inline base64 photo as `data:image/<subtype>;base64,<clean_b64>`.
+    pub(super) fn photo_data_url(&self) -> Option<String> {
+        self.named("PHOTO").find_map(|line| {
+            let (subtype, clean_b64) = parse_inline_photo(line)?;
+            Some(format!("data:image/{subtype};base64,{clean_b64}"))
+        })
+    }
+
+    /// Builds a clean vCard 3.0 `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:<b64>` line if this card has a
+    /// valid inline photo.
+    pub(super) fn normalized_photo_line(&self) -> Option<Line> {
+        self.named("PHOTO").find_map(|line| {
+            let (subtype, clean_b64) = parse_inline_photo(line)?;
+            let head = format!("PHOTO;ENCODING=b;TYPE={}", subtype.to_ascii_uppercase());
+            Some(Line::structured(&head, &clean_b64))
+        })
+    }
+
+    /// Whether this card already carries any non-empty `PHOTO` line (inline or URI).
+    pub(super) fn has_photo_line(&self) -> bool {
+        self.named("PHOTO")
+            .any(|line| !line.value.trim().is_empty())
+    }
+
+    /// Appends or replaces the card's `PHOTO` line with `photo`.
+    pub(super) fn set_photo_line(&mut self, photo: Line) {
+        self.replace("PHOTO", Some(photo));
+    }
+
+    /// Reads all Chariox-managed fields from the card.
+    pub(super) fn fields(&self) -> Fields {
+        Fields {
+            name: self.name(),
+            phones: self.phones(),
+            emails: self.emails(),
+            note: self.note(),
+            organization: self.organization(),
+            favorite: self.favorite(),
+            is_me: self.is_me(),
+        }
+    }
+
     /// Makes the card hold these fields. A field that already reads the same keeps its lines as
     /// they came, with whatever else they carry: a number's own parameters, a name's structure,
-    /// an organization's departments. Lines of other properties are never touched.
+    /// an organization's departments. Lines of other properties (including `PHOTO`) are never
+    /// touched.
     pub(super) fn set(&mut self, fields: &Fields) {
         if self.name() != fields.name {
             let name = (!fields.name.is_empty()).then_some(fields.name.as_str());
@@ -272,28 +681,35 @@ impl Card {
                 name.map(|name| Line::structured("N", &structured_name(name))),
             );
         }
+        let ab_labels = self.ab_labels();
         let mut kept: Vec<Line> = self.named("TEL").cloned().collect();
         let phones: Vec<Line> = fields
             .phones
             .iter()
-            .map(
-                |phone| match kept.iter().position(|line| line.phone() == *phone) {
+            .map(|phone| {
+                match kept
+                    .iter()
+                    .position(|line| line.phone_with_labels(&ab_labels) == *phone)
+                {
                     Some(same) => kept.remove(same),
                     None => Line::written(phone_head(phone.label), &phone.number),
-                },
-            )
+                }
+            })
             .collect();
         self.replace("TEL", phones);
         let mut kept: Vec<Line> = self.named("EMAIL").cloned().collect();
         let emails: Vec<Line> = fields
             .emails
             .iter()
-            .map(
-                |email| match kept.iter().position(|line| line.email() == *email) {
+            .map(|email| {
+                match kept
+                    .iter()
+                    .position(|line| line.email_with_labels(&ab_labels) == *email)
+                {
                     Some(same) => kept.remove(same),
                     None => Line::written(email_head(email.label), &email.address),
-                },
-            )
+                }
+            })
             .collect();
         self.replace("EMAIL", emails);
         if self.note() != fields.note {
@@ -303,6 +719,27 @@ impl Card {
         if self.organization() != fields.organization {
             let organization = fields.organization.as_deref();
             self.replace("ORG", organization.map(|name| Line::written("ORG", name)));
+        }
+        if self.favorite() != fields.favorite {
+            if fields.favorite {
+                self.replace(
+                    "X-FOLKS-FAVOURITE",
+                    Some(Line::written("X-FOLKS-FAVOURITE", "true")),
+                );
+            } else {
+                self.replace("X-FOLKS-FAVOURITE", None);
+                self.replace("X-EVOLUTION-STARRED", None);
+            }
+        }
+        if self.is_me() != fields.is_me {
+            if fields.is_me {
+                self.replace(
+                    "X-CHARIOX-MY-CARD",
+                    Some(Line::written("X-CHARIOX-MY-CARD", "true")),
+                );
+            } else {
+                self.replace("X-CHARIOX-MY-CARD", None);
+            }
         }
     }
 
@@ -317,6 +754,198 @@ impl Card {
         self.lines.retain(|line| line.name != name);
         self.lines.splice(place..place, lines);
     }
+}
+
+fn is_truthy(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("true") || trimmed == "1" || trimmed.eq_ignore_ascii_case("yes")
+}
+
+/// Checks if a physical line header carries `QUOTED-PRINTABLE` encoding.
+fn has_quoted_printable_head(line: &str) -> bool {
+    let Some(colon) = find_unquoted(line, ':') else {
+        return false;
+    };
+    let head = &line[..colon];
+    split_unquoted(head, ';').into_iter().skip(1).any(|param| {
+        let trimmed = param.trim();
+        if trimmed.eq_ignore_ascii_case("QUOTED-PRINTABLE") {
+            return true;
+        }
+        trimmed.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("ENCODING")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("QUOTED-PRINTABLE")
+        })
+    })
+}
+
+/// Checks if a physical line header starts an inline base64 `PHOTO` property.
+fn is_base64_photo_head(line: &str) -> bool {
+    let Some(colon) = find_unquoted(line, ':') else {
+        return false;
+    };
+    let head = &line[..colon];
+    let mut parts = split_unquoted(head, ';').into_iter();
+    let raw_name = parts.next().unwrap_or_default().trim();
+    let prop = raw_name.rsplit('.').next().unwrap_or(raw_name).trim();
+    if !prop.eq_ignore_ascii_case("PHOTO") {
+        return false;
+    }
+    parts.any(|param| {
+        let trimmed = param.trim();
+        if trimmed.eq_ignore_ascii_case("BASE64") || trimmed.eq_ignore_ascii_case("B") {
+            return true;
+        }
+        trimmed.split_once('=').is_some_and(|(key, value)| {
+            let value = value.trim().trim_matches('"');
+            key.trim().eq_ignore_ascii_case("ENCODING")
+                && (value.eq_ignore_ascii_case("BASE64") || value.eq_ignore_ascii_case("B"))
+        })
+    })
+}
+
+fn looks_like_raw_base64(line: &str) -> bool {
+    !line.is_empty()
+        && !line.contains(':')
+        && line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+fn normalize_image_subtype(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let sub = lower.strip_prefix("image/").unwrap_or(&lower);
+    match sub {
+        "jpeg" | "jpg" => Some("jpeg"),
+        "png" => Some("png"),
+        "webp" => Some("webp"),
+        "gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn sniff_image_subtype(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("jpeg")
+    } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("png")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn parse_inline_photo(line: &Line) -> Option<(&'static str, String)> {
+    let raw_value = line.value.trim();
+    if raw_value.is_empty() {
+        return None;
+    }
+    let (declared_subtype, payload) = if let Some(rest) = raw_value
+        .get(..5)
+        .filter(|head| head.eq_ignore_ascii_case("data:"))
+        .and_then(|_| raw_value.get(5..))
+    {
+        let (meta, data) = rest.split_once(',')?;
+        let mut meta_parts = meta.split(';');
+        let mime = meta_parts.next()?.trim();
+        let is_b64 = meta_parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+        if !is_b64 {
+            return None;
+        }
+        if !mime.to_ascii_lowercase().starts_with("image/") {
+            return None;
+        }
+        let subtype = normalize_image_subtype(mime)?;
+        (Some(subtype), data)
+    } else if line.is_base64() {
+        let mut declared = None;
+        if let Some(media) = line.mediatype.as_deref() {
+            declared = Some(normalize_image_subtype(media)?);
+        }
+        for kind in &line.types {
+            if kind == "PREF" {
+                continue;
+            }
+            declared = Some(normalize_image_subtype(kind)?);
+        }
+        (declared, raw_value)
+    } else {
+        return None;
+    };
+
+    let clean_input: String = payload
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    if clean_input.is_empty() || clean_input.len() > MAX_PHOTO_B64_CHARS {
+        return None;
+    }
+    let decoded = BASE64_LENIENT.decode(clean_input.as_bytes()).ok()?;
+    if decoded.is_empty() || decoded.len() > MAX_PHOTO_BYTES {
+        return None;
+    }
+    let sniffed = sniff_image_subtype(&decoded)?;
+    // If declared subtype was valid and matches or differs, prefer actual magic bytes so the
+    // data URL always matches the image payload.
+    let _ = declared_subtype;
+    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&decoded);
+    Some((sniffed, clean_b64))
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_quoted_printable(value: &str, charset: Option<&str>) -> String {
+    let raw = value.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == b'=' {
+            if index + 2 < raw.len() {
+                if let (Some(hi), Some(lo)) = (
+                    decode_hex_nibble(raw[index + 1]),
+                    decode_hex_nibble(raw[index + 2]),
+                ) {
+                    bytes.push((hi << 4) | lo);
+                    index += 3;
+                    continue;
+                }
+            }
+            if index + 2 < raw.len() && raw[index + 1] == b'\r' && raw[index + 2] == b'\n' {
+                index += 3;
+                continue;
+            }
+            if index + 1 < raw.len() && raw[index + 1] == b'\n' {
+                index += 2;
+                continue;
+            }
+        }
+        bytes.push(raw[index]);
+        index += 1;
+    }
+    let force_latin1 = charset.is_some_and(|cs| {
+        cs.eq_ignore_ascii_case("ISO-8859-1")
+            || cs.eq_ignore_ascii_case("LATIN1")
+            || cs.eq_ignore_ascii_case("LATIN-1")
+            || cs.eq_ignore_ascii_case("WINDOWS-1252")
+    });
+    if force_latin1 {
+        return bytes.into_iter().map(char::from).collect();
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect())
 }
 
 /// `N` for a name typed as one text: its last word as the family name and the words before it
@@ -390,15 +1019,13 @@ fn escape(text: &str) -> String {
     value
 }
 
-/// The parts of a structured value such as `N` or `ORG`: split at each semicolon that is not
-/// escaped, each part as the text it stands for.
-fn components(value: &str) -> Vec<String> {
+fn split_unescaped_semicolons(value: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
         match character {
-            ';' => parts.push(unescape(&std::mem::take(&mut part))),
+            ';' => parts.push(std::mem::take(&mut part)),
             '\\' => {
                 part.push(character);
                 part.extend(characters.next());
@@ -406,8 +1033,17 @@ fn components(value: &str) -> Vec<String> {
             plain => part.push(plain),
         }
     }
-    parts.push(unescape(&part));
+    parts.push(part);
     parts
+}
+
+/// The parts of a structured value such as `N` or `ORG`: split at each semicolon that is not
+/// escaped, each part as the text it stands for.
+fn components(value: &str) -> Vec<String> {
+    split_unescaped_semicolons(value)
+        .into_iter()
+        .map(|part| unescape(&part))
+        .collect()
 }
 
 /// Folds a line as vCard asks: at most 75 bytes on each line, a fold being a line break and one

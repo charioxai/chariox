@@ -44,6 +44,8 @@ pub(super) struct VerifiedReleaseEvidence {
     pub(super) digest: String,
     pub(super) source_commit: String,
     pub(super) source_tree: String,
+    /// Read only by the Linux resource telemetry's release evidence.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) target: String,
     pub(super) active_release_path: PathBuf,
     pub(super) manifest_signature_verified: bool,
@@ -339,7 +341,11 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
     let codec_names = [
         "libavcodec.so.61",
         "libavutil.so.59",
+        "libva.so.2",
+        "libva-drm.so.2",
+        "libdrm.so.2",
         "COPYING.LGPLv2.1",
+        "COPYING.VAAPI-MIT",
         "FFMPEG-NOTICE.txt",
     ];
     let codec_count = manifest
@@ -491,6 +497,7 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
         digest: verified.digest,
         source_commit,
         source_tree,
+        #[cfg(any(target_os = "linux", test))]
         target: attestation.target,
         active_release_path,
         manifest_signature_verified: true,

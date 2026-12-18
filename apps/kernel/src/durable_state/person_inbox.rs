@@ -4,7 +4,7 @@
 //! not stored here.
 use super::DurableKernelStateStore;
 use crate::error::DaemonError;
-use crate::local::{InboxCardChange, PersonInboxOrigin, PersonInboxPriority};
+use crate::local::{AppNotificationRule, InboxCardChange, PersonInboxOrigin, PersonInboxPriority};
 use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -27,10 +27,23 @@ pub(crate) const DEVICE_NOTICE_PREFIX: &str = "device:";
 const DEVICE_NOTICE_PATTERN: &str = "device:*";
 /// Origin prefix of the notices the kernel raises from what its presence source tells (row 682).
 pub(crate) const KERNEL_PRESENCE_NOTICE_PREFIX: &str = "kernel-presence:";
+/// Origin prefix of FYI notices posted by installed Chariox Apps (`host.notify_person`, Row 1403).
+pub(crate) const APP_NOTIFY_NOTICE_PREFIX: &str = "app-notify:";
 const WORKFLOW_START_NOTICE_PATTERN: &str = "workflow-start:*";
 const CARD_STATE: &str = "person_inbox.card_state";
 const MUTE: &str = "person_inbox.mute";
-/// The kernel's existing retention for finished records.
+const APP_RULE: &str = "person_inbox.app_rule";
+const REMOVE_NOTICE_PREFIX: &str = "person_inbox.notice_prefix_removed";
+/// Origin prefix of Phone missed-call App notifications (row 1225).
+pub(crate) const PHONE_NOTICE_PREFIX: &str = "phone:";
+/// Origin prefix of generic installed-App notifications (row 1225, e.g. Mail).
+pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
+const SMS_NOTICE_PATTERN: &str = "sms:*";
+const PHONE_NOTICE_PATTERN: &str = "phone:*";
+const APP_NOTICE_PATTERN: &str = "app:*";
+/// Seen notices leave after 24 hours; unseen notices leave after 7 days (row 1225 / plan 17.2).
+pub(crate) const SEEN_NOTICE_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
+/// The kernel's existing retention for unseen notices and finished records (7 days).
 pub(crate) const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// Per owner; past it the oldest read notice goes first, then the oldest.
 const NOTICES_PER_OWNER: i64 = 1_024;
@@ -51,12 +64,23 @@ pub(crate) struct StoredNotice {
     pub(crate) priority: PersonInboxPriority,
     pub(crate) created_at_ms: u64,
     pub(crate) read: bool,
+    /// When the person first opened the Notification Center while this notice was visible.
+    #[serde(default)]
+    pub(crate) seen_at_ms: Option<u64>,
     /// 0 for one notice; n when this card stands for n notices sent past the rate limit, the
     /// latest one in `title`/`body`/`link`.
     pub(crate) folded: u32,
 }
 
 impl StoredNotice {
+    pub(crate) fn is_phone_missed_call(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(PHONE_NOTICE_PREFIX)
+    }
+
+    pub(crate) fn is_generic_app_notice(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(APP_NOTICE_PREFIX)
+    }
+
     pub(crate) fn is_workflow_start_refusal(&self) -> bool {
         self.card_id.starts_with(WORKFLOW_START_NOTICE_PREFIX)
     }
@@ -75,6 +99,10 @@ impl StoredNotice {
 
     pub(crate) fn is_device(&self) -> bool {
         self.session_id.is_empty() && self.agent_id.starts_with(DEVICE_NOTICE_PREFIX)
+    }
+
+    pub(crate) fn is_app_notice(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(APP_NOTIFY_NOTICE_PREFIX)
     }
 
     /// A notice the kernel raised about a machine, the connected service's or its own, in the
@@ -114,6 +142,13 @@ struct Mute {
     muted: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+struct AppRuleWrite {
+    owner_user_id: String,
+    app_id: String,
+    rule: AppNotificationRule,
+}
+
 /// One owner's stored Inbox state, as of `now_ms`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PersonInboxState {
@@ -121,6 +156,7 @@ pub(crate) struct PersonInboxState {
     pub(crate) notices: Vec<StoredNotice>,
     pub(crate) snoozes: BTreeMap<String, u64>,
     pub(crate) mutes: Vec<PersonInboxOrigin>,
+    pub(crate) app_rules: BTreeMap<String, AppNotificationRule>,
 }
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
@@ -140,6 +176,10 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS person_inbox_mutes (
             owner_user_id TEXT NOT NULL, session_id TEXT NOT NULL, agent_id TEXT NOT NULL,
             PRIMARY KEY (owner_user_id, session_id, agent_id)
+        );
+        CREATE TABLE IF NOT EXISTS person_inbox_app_rules (
+            owner_user_id TEXT NOT NULL, app_id TEXT NOT NULL, rule TEXT NOT NULL,
+            PRIMARY KEY (owner_user_id, app_id)
         );
         CREATE TRIGGER IF NOT EXISTS person_inbox_session_deleted
         AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
@@ -165,6 +205,17 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     if !has_dismissed {
         connection.execute(
             "ALTER TABLE person_inbox_notices ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let has_seen_at: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('person_inbox_notices') WHERE name = 'seen_at_ms')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_seen_at {
+        connection.execute(
+            "ALTER TABLE person_inbox_notices ADD COLUMN seen_at_ms INTEGER",
             [],
         )?;
     }
@@ -217,11 +268,11 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
             }
             tx.execute(
                 "INSERT INTO person_inbox_notices (card_id, owner_user_id, session_id,
-                    agent_id, title, body, link, priority, created_at_ms, read, folded, dismissed)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                    agent_id, title, body, link, priority, created_at_ms, read, folded, dismissed, seen_at_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?13)
                 ON CONFLICT(card_id) DO UPDATE SET title = excluded.title, body = excluded.body,
                     link = excluded.link, priority = excluded.priority, created_at_ms = excluded.created_at_ms,
-                    read = excluded.read, folded = excluded.folded, dismissed = 0
+                    read = excluded.read, folded = excluded.folded, dismissed = 0, seen_at_ms = excluded.seen_at_ms
                 WHERE ?12 AND person_inbox_notices.owner_user_id = excluded.owner_user_id",
                 params![
                     notice.card_id,
@@ -235,7 +286,8 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                     notice.created_at_ms as i64,
                     read,
                     notice.folded,
-                    kind == REPLACE_NOTICE
+                    kind == REPLACE_NOTICE,
+                    notice.seen_at_ms.map(|ms| ms as i64),
                 ],
             )?;
             if kind == REPLACE_NOTICE {
@@ -259,6 +311,19 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
             )?;
             Ok(())
         }
+        REMOVE_NOTICE_PREFIX => {
+            let (owner, pattern): (String, String) =
+                serde_json::from_str(payload).map_err(decode)?;
+            tx.execute(
+                "DELETE FROM person_inbox_snoozes WHERE owner_user_id = ?1 AND card_id GLOB ?2",
+                params![owner, pattern],
+            )?;
+            tx.execute(
+                "DELETE FROM person_inbox_notices WHERE owner_user_id = ?1 AND card_id GLOB ?2",
+                params![owner, pattern],
+            )?;
+            Ok(())
+        }
         WORKFLOW_STARTED => {
             let pattern: String = serde_json::from_str(payload).map_err(decode)?;
             tx.execute(
@@ -279,6 +344,20 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                         "UPDATE person_inbox_notices SET read = ?3
                         WHERE owner_user_id = ?1 AND card_id = ?2",
                         params![state.owner_user_id, card_id, read],
+                    )?,
+                    InboxCardChange::Seen {} => tx.execute(
+                        "UPDATE person_inbox_notices
+                        SET seen_at_ms = COALESCE(seen_at_ms, ?3)
+                        WHERE owner_user_id = ?1 AND card_id = ?2
+                          AND card_id NOT GLOB ?4 AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6",
+                        params![
+                            state.owner_user_id,
+                            card_id,
+                            state.at_ms as i64,
+                            SMS_NOTICE_PATTERN,
+                            PHONE_NOTICE_PATTERN,
+                            APP_NOTICE_PATTERN,
+                        ],
                     )?,
                     InboxCardChange::Snooze { until_ms: Some(until) } => tx.execute(
                         "INSERT INTO person_inbox_snoozes (owner_user_id, card_id, until_ms)
@@ -324,22 +403,39 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
             )?;
             Ok(())
         }
+        APP_RULE => {
+            let write: AppRuleWrite = serde_json::from_str(payload).map_err(decode)?;
+            tx.execute(
+                "INSERT INTO person_inbox_app_rules (owner_user_id, app_id, rule)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(owner_user_id, app_id) DO UPDATE SET rule = excluded.rule",
+                params![write.owner_user_id, write.app_id, app_rule_text(write.rule)],
+            )?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
 
-/// Drops expired and excess notices. A refused workflow start stays active until another
-/// start succeeds or its Room is removed.
+/// Drops expired and excess notices. Seen notices expire after 24 hours; unseen notices expire
+/// after 7 days (row 1225). Refused workflow starts, device alerts, and App notifications leave
+/// by explicit resolution instead of the notice clock.
 fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM person_inbox_notices
-         WHERE owner_user_id = ?1 AND created_at_ms < ?2
-           AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4",
+         WHERE owner_user_id = ?1
+           AND (created_at_ms < ?2 OR (seen_at_ms IS NOT NULL AND seen_at_ms < ?3))
+           AND card_id NOT GLOB ?4 AND card_id NOT GLOB ?5
+           AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7 AND card_id NOT GLOB ?8",
         params![
             owner_user_id,
             now_ms.saturating_sub(RETENTION_MS) as i64,
+            now_ms.saturating_sub(SEEN_NOTICE_RETENTION_MS) as i64,
             WORKFLOW_START_NOTICE_PATTERN,
-            DEVICE_NOTICE_PATTERN
+            DEVICE_NOTICE_PATTERN,
+            SMS_NOTICE_PATTERN,
+            PHONE_NOTICE_PATTERN,
+            APP_NOTICE_PATTERN,
         ],
     )?;
     tx.execute(
@@ -350,18 +446,39 @@ fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Re
         "DELETE FROM person_inbox_notices WHERE card_id IN (
             SELECT card_id FROM person_inbox_notices WHERE owner_user_id = ?1
                 AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4
+                AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7
             ORDER BY dismissed DESC, read DESC, created_at_ms ASC, card_id ASC
             LIMIT max(0, (SELECT count(*) FROM person_inbox_notices WHERE owner_user_id = ?1
-                AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4) - ?2)
+                AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4
+                AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7) - ?2)
         )",
         params![
             owner_user_id,
             NOTICES_PER_OWNER,
             WORKFLOW_START_NOTICE_PATTERN,
-            DEVICE_NOTICE_PATTERN
+            DEVICE_NOTICE_PATTERN,
+            SMS_NOTICE_PATTERN,
+            PHONE_NOTICE_PATTERN,
+            APP_NOTICE_PATTERN,
         ],
     )?;
     Ok(())
+}
+
+fn app_rule_text(rule: AppNotificationRule) -> &'static str {
+    match rule {
+        AppNotificationRule::BannerAndSound => "banner_and_sound",
+        AppNotificationRule::CenterOnly => "center_only",
+        AppNotificationRule::Off => "off",
+    }
+}
+
+fn parse_app_rule(raw: &str) -> AppNotificationRule {
+    match raw {
+        "banner_and_sound" => AppNotificationRule::BannerAndSound,
+        "off" => AppNotificationRule::Off,
+        _ => AppNotificationRule::CenterOnly,
+    }
 }
 
 fn priority_text(priority: PersonInboxPriority) -> &'static str {
@@ -394,6 +511,45 @@ impl DurableKernelStateStore {
         )?;
         Ok(())
     }
+
+    pub(crate) fn remove_person_notices_by_prefix(
+        &self,
+        owner: &str,
+        prefix: &str,
+    ) -> Result<bool, DaemonError> {
+        let pattern = format!("{prefix}*");
+        let present: bool = self
+            .lock_connection("person_inbox.remove_prefix")?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_inbox_notices WHERE owner_user_id = ?1 AND card_id GLOB ?2)",
+                params![owner, pattern],
+                |row| row.get(0),
+            )
+            .map_err(|error| error_for(error.to_string()))?;
+        if present {
+            self.append_event(REMOVE_NOTICE_PREFIX, None, to_payload(&(owner, &pattern))?)?;
+        }
+        Ok(present)
+    }
+
+    pub(crate) fn set_app_notification_rule(
+        &self,
+        owner_user_id: &str,
+        app_id: &str,
+        rule: AppNotificationRule,
+    ) -> Result<(), DaemonError> {
+        self.append_event(
+            APP_RULE,
+            Some(app_id.to_owned()),
+            to_payload(&AppRuleWrite {
+                owner_user_id: owner_user_id.into(),
+                app_id: app_id.into(),
+                rule,
+            })?,
+        )?;
+        Ok(())
+    }
+
     /// Stores a notice; a muted origin's notice arrives read. Past the origin's rate limit the
     /// notice folds into the origin's Noisy card, and the returned notice carries that card's id.
     pub(crate) fn record_person_notice(
@@ -513,10 +669,21 @@ impl DurableKernelStateStore {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut app_rules_stmt = connection.prepare(
+                "SELECT app_id, rule FROM person_inbox_app_rules WHERE owner_user_id = ?1",
+            )?;
+            let app_rules = app_rules_stmt
+                .query_map(params![owner_user_id], |row| {
+                    let app_id: String = row.get(0)?;
+                    let rule: String = row.get(1)?;
+                    Ok((app_id, parse_app_rule(&rule)))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             Ok(PersonInboxState {
                 notices,
                 snoozes,
                 mutes,
+                app_rules,
             })
         };
         read().map_err(|error| error_for(error.to_string()))
@@ -543,13 +710,25 @@ fn read_notices(
 ) -> rusqlite::Result<Vec<StoredNotice>> {
     let sql = if include_dismissed {
         "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
-            folded
-        FROM person_inbox_notices WHERE owner_user_id = ?1 AND (created_at_ms >= ?2 OR card_id GLOB ?3 OR card_id GLOB ?4)
+            folded, seen_at_ms
+        FROM person_inbox_notices
+        WHERE owner_user_id = ?1
+          AND (
+              (created_at_ms >= ?2 AND (seen_at_ms IS NULL OR seen_at_ms >= ?3))
+              OR card_id GLOB ?4 OR card_id GLOB ?5
+              OR card_id GLOB ?6 OR card_id GLOB ?7 OR card_id GLOB ?8
+          )
         ORDER BY created_at_ms DESC, card_id ASC"
     } else {
         "SELECT card_id, session_id, agent_id, title, body, link, priority, created_at_ms, read,
-            folded
-        FROM person_inbox_notices WHERE owner_user_id = ?1 AND dismissed = 0 AND (created_at_ms >= ?2 OR card_id GLOB ?3 OR card_id GLOB ?4)
+            folded, seen_at_ms
+        FROM person_inbox_notices
+        WHERE owner_user_id = ?1 AND dismissed = 0
+          AND (
+              (created_at_ms >= ?2 AND (seen_at_ms IS NULL OR seen_at_ms >= ?3))
+              OR card_id GLOB ?4 OR card_id GLOB ?5
+              OR card_id GLOB ?6 OR card_id GLOB ?7 OR card_id GLOB ?8
+          )
         ORDER BY created_at_ms DESC, card_id ASC"
     };
     let mut stmt = connection.prepare(sql)?;
@@ -558,8 +737,12 @@ fn read_notices(
             params![
                 owner_user_id,
                 now_ms.saturating_sub(RETENTION_MS) as i64,
+                now_ms.saturating_sub(SEEN_NOTICE_RETENTION_MS) as i64,
                 WORKFLOW_START_NOTICE_PATTERN,
-                DEVICE_NOTICE_PATTERN
+                DEVICE_NOTICE_PATTERN,
+                SMS_NOTICE_PATTERN,
+                PHONE_NOTICE_PATTERN,
+                APP_NOTICE_PATTERN,
             ],
             |row| {
                 Ok(StoredNotice {
@@ -578,6 +761,7 @@ fn read_notices(
                     created_at_ms: row.get::<_, i64>(7)? as u64,
                     read: row.get(8)?,
                     folded: row.get(9)?,
+                    seen_at_ms: row.get::<_, Option<i64>>(10)?.map(|ms| ms as u64),
                 })
             },
         )?
@@ -612,6 +796,7 @@ mod tests {
             priority: PersonInboxPriority::Normal,
             created_at_ms,
             read: false,
+            seen_at_ms: None,
             folded: 0,
         }
     }
@@ -903,5 +1088,137 @@ mod tests {
             ["n2", "n1"],
             "reconcilers still see dismissed rows so unchanged conditions are not resurrected"
         );
+    }
+
+    #[test]
+    fn seen_notices_expire_after_24h_unseen_after_7d_and_app_rules_persist() {
+        let dir = crate::test_support::TestWorktree::new("person-inbox-seen-and-rules");
+        let path = dir.path().join("state.sqlite3");
+        let base = 10 * RETENTION_MS;
+        let seen_at = base + 5_000;
+        {
+            let store = DurableKernelStateStore::open(path.clone()).unwrap();
+            store.record_person_notice(notice("seen-1", base)).unwrap();
+            store
+                .record_person_notice(notice("unseen-1", base))
+                .unwrap();
+            store
+                .replace_person_notice(StoredNotice {
+                    card_id: format!("{PHONE_NOTICE_PREFIX}owner:call-1"),
+                    owner_user_id: "owner".into(),
+                    session_id: String::new(),
+                    agent_id: format!("{PHONE_NOTICE_PREFIX}call-1"),
+                    title: "Missed call".into(),
+                    body: None,
+                    link: None,
+                    priority: PersonInboxPriority::High,
+                    created_at_ms: base,
+                    read: false,
+                    seen_at_ms: None,
+                    folded: 0,
+                })
+                .unwrap();
+            // Opening Notification Center marks visible notices seen (idempotent once set; App notices stay untouched).
+            store
+                .set_person_inbox_card_state(
+                    "owner",
+                    vec![
+                        "seen-1".into(),
+                        format!("{PHONE_NOTICE_PREFIX}owner:call-1"),
+                    ],
+                    InboxCardChange::Seen {},
+                    seen_at,
+                )
+                .unwrap();
+            // A second Seen call later must not reset seen_at_ms or extend the 24h window.
+            store
+                .set_person_inbox_card_state(
+                    "owner",
+                    vec!["seen-1".into()],
+                    InboxCardChange::Seen {},
+                    seen_at + 10 * 60 * 60 * 1_000,
+                )
+                .unwrap();
+            store
+                .set_app_notification_rule(
+                    "owner",
+                    crate::local::BUILTIN_MAIL_APP_ID,
+                    AppNotificationRule::BannerAndSound,
+                )
+                .unwrap();
+            store
+                .set_app_notification_rule(
+                    "owner",
+                    crate::local::BUILTIN_PHONE_APP_ID,
+                    AppNotificationRule::Off,
+                )
+                .unwrap();
+        }
+        let store = DurableKernelStateStore::open(path).unwrap();
+        // Before 24h after seen_at: seen-1 still present with original seen_at_ms; App card unaffected.
+        let before_24h = store
+            .person_inbox_state("owner", seen_at + SEEN_NOTICE_RETENTION_MS - 1)
+            .unwrap();
+        let seen_row = before_24h
+            .notices
+            .iter()
+            .find(|n| n.card_id == "seen-1")
+            .expect("seen notice stays within 24h");
+        assert_eq!(seen_row.seen_at_ms, Some(seen_at));
+        let phone_row = before_24h
+            .notices
+            .iter()
+            .find(|n| n.card_id == format!("{PHONE_NOTICE_PREFIX}owner:call-1"))
+            .expect("app notice stays until handled");
+        assert_eq!(phone_row.seen_at_ms, None);
+        assert_eq!(
+            before_24h.app_rules.get(crate::local::BUILTIN_MAIL_APP_ID),
+            Some(&AppNotificationRule::BannerAndSound)
+        );
+        assert_eq!(
+            before_24h.app_rules.get(crate::local::BUILTIN_PHONE_APP_ID),
+            Some(&AppNotificationRule::Off)
+        );
+
+        // Just past 24h after seen_at: seen-1 is pruned, unseen-1 and phone card remain.
+        let after_24h = store
+            .person_inbox_state("owner", seen_at + SEEN_NOTICE_RETENTION_MS + 1)
+            .unwrap();
+        assert!(
+            !after_24h.notices.iter().any(|n| n.card_id == "seen-1"),
+            "seen notice leaves after 24h"
+        );
+        assert!(
+            after_24h.notices.iter().any(|n| n.card_id == "unseen-1"),
+            "unseen notice stays past 24h"
+        );
+        assert!(after_24h
+            .notices
+            .iter()
+            .any(|n| n.card_id == format!("{PHONE_NOTICE_PREFIX}owner:call-1")));
+
+        // Past 7 days: unseen-1 leaves, phone card remains until handled in Phone.
+        let after_7d = store
+            .person_inbox_state("owner", base + RETENTION_MS + 1)
+            .unwrap();
+        assert!(
+            !after_7d.notices.iter().any(|n| n.card_id == "unseen-1"),
+            "unseen notice leaves after 7d"
+        );
+        assert!(
+            after_7d
+                .notices
+                .iter()
+                .any(|n| n.card_id == format!("{PHONE_NOTICE_PREFIX}owner:call-1")),
+            "app notification stays until handled"
+        );
+        assert!(store
+            .remove_person_notices_by_prefix("owner", PHONE_NOTICE_PREFIX)
+            .unwrap());
+        assert!(store
+            .person_inbox_state("owner", base + RETENTION_MS + 2)
+            .unwrap()
+            .notices
+            .is_empty());
     }
 }

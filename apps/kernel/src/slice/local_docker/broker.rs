@@ -674,13 +674,19 @@ pub(super) fn capture_home_archive(
     unreachable!()
 }
 
+pub(super) enum ManagedHomeArchiveVerification {
+    NotManaged,
+    Verified { size_bytes: u64, sha256: String },
+    AlreadyQuarantined,
+}
+
 pub(super) fn verify_home_archive(
     scope: &str,
     id: &str,
     path: &std::path::Path,
-) -> io::Result<Option<(u64, String)>> {
+) -> io::Result<ManagedHomeArchiveVerification> {
     if !broker_is_configured() {
-        return Ok(None);
+        return Ok(ManagedHomeArchiveVerification::NotManaged);
     }
     #[cfg(unix)]
     {
@@ -692,9 +698,12 @@ pub(super) fn verify_home_archive(
         })?;
         let output = execute(&BrokerRequest::HomeArchiveVerify { scope, id, path })?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("already quarantined as corrupt") {
+                return Ok(ManagedHomeArchiveVerification::AlreadyQuarantined);
+            }
             return Err(io::Error::other(format!(
-                "managed home archive verification failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "managed home archive verification failed: {stderr}"
             )));
         }
         let verified: HomeArchiveCaptureResponse = serde_json::from_slice(&output.stdout)
@@ -713,7 +722,10 @@ pub(super) fn verify_home_archive(
                 "managed home archive verification response is invalid",
             ));
         }
-        Ok(Some((verified.size_bytes, verified.sha256)))
+        Ok(ManagedHomeArchiveVerification::Verified {
+            size_bytes: verified.size_bytes,
+            sha256: verified.sha256,
+        })
     }
     #[cfg(not(unix))]
     unreachable!()

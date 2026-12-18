@@ -1,5 +1,6 @@
 use super::{Budget, ResourcePolicy, Sample, CHECK_INTERVAL};
 use crate::worker_process::WorkerError;
+use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
 use std::{
     mem::{size_of, MaybeUninit},
     time::Instant,
@@ -11,7 +12,7 @@ use std::{
 pub(in crate::worker_process) struct MacResourceMonitor {
     pid: libc::pid_t,
     budget: Budget,
-    timebase: libc::mach_timebase_info_data_t,
+    timebase: mach_timebase_info_data_t,
 }
 
 impl MacResourceMonitor {
@@ -19,8 +20,8 @@ impl MacResourceMonitor {
         pid: libc::pid_t,
         now: Instant,
     ) -> Result<Self, WorkerError> {
-        let mut timebase = MaybeUninit::<libc::mach_timebase_info_data_t>::zeroed();
-        if unsafe { libc::mach_timebase_info(timebase.as_mut_ptr()) } != 0 {
+        let mut timebase = MaybeUninit::<mach_timebase_info_data_t>::zeroed();
+        if unsafe { mach_timebase_info(timebase.as_mut_ptr()) } != 0 {
             return Err(WorkerError::ResourceTelemetry);
         }
         let timebase = unsafe { timebase.assume_init() };
@@ -60,7 +61,7 @@ impl MacResourceMonitor {
 
 fn sample_owned(
     pid: libc::pid_t,
-    timebase: &libc::mach_timebase_info_data_t,
+    timebase: &mach_timebase_info_data_t,
 ) -> Result<Sample, WorkerError> {
     if pid <= 1 {
         return Err(WorkerError::ResourceTelemetry);

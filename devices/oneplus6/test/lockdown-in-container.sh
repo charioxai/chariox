@@ -44,6 +44,8 @@ check "passwords locked" "[ \"\$(passwd -S root | cut -d' ' -f2)\$(passwd -S mob
 check "sshd masked" "[ \"\$(systemctl is-enabled ssh.service 2>&1)\" = masked ]"
 check "gettys masked" "for u in getty@tty1 getty@tty6 serial-getty@ttyMSM0; do [ \"\$(systemctl is-enabled \$u.service 2>&1)\" = masked ] || exit 1; done"
 check "logind keeps no VT" "grep -q '^NAutoVTs=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^ReserveVT=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
+check "logind ignores short power press and keeps long-press poweroff" "grep -q '^HandlePowerKey=ignore' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^HandlePowerKeyLongPress=poweroff' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
+check "kiosk screen controller installed" "[ -f /usr/local/libexec/chariox/kiosk_screen.py ] && [ \"\$(stat -c %a /usr/local/libexec/chariox/kiosk_screen.py)\" = 644 ]"
 check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphical.target.wants/chariox-kiosk.service ] && grep -q '^User=mobian' /etc/systemd/system/chariox-kiosk.service && grep -q '^ExecStart=/usr/bin/phoc' /etc/systemd/system/chariox-kiosk.service"
 check "kiosk unit verifies (systemd-analyze)" "systemd-analyze verify /etc/systemd/system/chariox-kiosk.service > /tmp/verify.txt 2>&1"
 check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.target ]"
@@ -62,12 +64,18 @@ PYTHON
 # site and the sign-in hosts load there; everything else is blocked.
 site_policy() {
   python3 - "$@" <<'PYTHON'
-import json, sys
+import json, re, sys
 p = json.load(open("/etc/chromium/policies/managed/chariox.json"))
 assert "*" in p["URLBlocklist"], p["URLBlocklist"]
 sign_in = [line.split("#")[0].strip() for line in open("/src/bundle/lockdown/sign-in-hosts") if line.split("#")[0].strip()]
-for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "accounts.google.com", "github.com/login"):
+for host in ("cloudflareaccess.com", "workos.com", "authkit.app", "https://.accounts.google.com", "github.com/login"):
     assert host in sign_in, host
+for host in ("accounts.google.fi", "accounts.google.co.uk", "accounts.google.com.br"):
+    assert "https://." + host in sign_in, host
+regional = [entry for entry in sign_in if "google." in entry]
+assert len(set(regional)) == len(regional)
+for entry in regional:
+    assert re.fullmatch(r"https://\.accounts\.google\.(?:com?\.)?[a-z]{2,3}", entry), entry
 assert "github.com" not in sign_in, "a general site opens at its sign-in pages only"
 assert p["URLAllowlist"] == [sys.argv[1], *sign_in, *sys.argv[2:]], p["URLAllowlist"]
 PYTHON
@@ -89,6 +97,19 @@ for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGe
 PYTHON"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
 check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
+check "kiosk gates squeekboard via kiosk-osk-gate while keeping Wayland IME for external sign-in hosts" "test -x /usr/local/libexec/chariox/kiosk-osk-gate && grep -q '/usr/local/libexec/chariox/kiosk-osk-gate' /usr/local/libexec/chariox/kiosk-session && grep -q -- '--enable-wayland-ime --wayland-text-input-version=3' /usr/local/libexec/chariox/kiosk-session"
+check "kiosk-osk-gate decision helper suppresses squeekboard only when active toplevel carries U+2060 sentinel" "python3 - <<'PY'
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader('kiosk_osk_gate', '/usr/local/libexec/chariox/kiosk-osk-gate')
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+assert mod.should_run_squeekboard({}) is True
+assert mod.should_run_squeekboard({1: {'title': 'Sign in', 'activated': True}}) is True
+assert mod.should_run_squeekboard({1: {'title': 'Sign in to Chariox - WorkOS', 'activated': True}}) is True
+assert mod.should_run_squeekboard({1: {'title': 'Chariox\u2060', 'activated': True}}) is False
+assert mod.should_run_squeekboard({1: {'title': 'Chariox\u2060', 'activated': False}, 2: {'title': 'Wi-Fi', 'activated': True}}) is True
+PY"
 check "no page scale unless asked" "! grep -q CHARIOX_KIOSK_PAGE_SCALE /etc/chariox/kiosk.env"
 check "default search and suggestions disabled" "python3 -c 'import json; p=json.load(open(\"/etc/chromium/policies/managed/chariox.json\")); assert p[\"DefaultSearchProviderEnabled\"] is False and p[\"SearchSuggestEnabled\"] is False'"
 check "five fast Chromium exits restart only the ancestor phoc" "unshare -m bash /src/test/kiosk-crash-in-container.sh 0"
@@ -116,7 +137,9 @@ L=(bash /src/lockdown.sh --user mobian --app-url 'https://other.example.test/ter
 "${L[@]}" --profile dev > /tmp/dev1.txt 2>&1; rc=$?
 check "dev run 1 exits 0" "[ $rc = 0 ]"
 check "changed app URL reaches the managed policy intact" "app_policy 'https://other.example.test/terminal?ui=os&view=phone&kiosk=1#start'"
-check "dev: sshd enabled, keys only" "systemctl is-enabled --quiet ssh.service && [ \"\$(sshd -T 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication) ' | sort | tr '\n' ' ')\" = 'kbdinteractiveauthentication no passwordauthentication no ' ]"
+# shellcheck disable=SC2034  # read inside the eval'd check
+sshd_out=$(sshd -T 2>/dev/null || true)
+check "dev: sshd enabled, keys only, IPv4+IPv6 listeners" "systemctl is-enabled --quiet ssh.service && [ \"\$(grep -E '^(passwordauthentication|kbdinteractiveauthentication|addressfamily) ' <<<\"\$sshd_out\" | sort | tr '\n' ' ')\" = 'addressfamily any kbdinteractiveauthentication no passwordauthentication no ' ] && grep -Fxq 'listenaddress 0.0.0.0:22' <<<\"\$sshd_out\" && grep -Fxq 'listenaddress [::]:22' <<<\"\$sshd_out\""
 # shellcheck disable=SC2034  # read inside the eval'd checks
 after2=$(snap)
 "${L[@]}" --profile dev > /tmp/dev2.txt 2>&1; rc=$?
@@ -153,13 +176,27 @@ check "OnePlus 6 notch without page scale: top_inset=40, before the fragment" "[
 # machine=: the kiosk asks the phone's own Chariox installation at every start.
 sed -n '/^app_url() {/,/^}/p' /src/bundle/lockdown/kiosk-session > /tmp/app-url.sh
 mkdir -p /tmp/kh/.chariox/kernels/active
-app_url_for() { HOME=/tmp/kh CHARIOX_KIOSK_URL=$1 sh -c '. /tmp/app-url.sh; app_url'; }
+app_url_for() {
+  if [ "$#" -ge 2 ]; then
+    HOME=/tmp/kh CHARIOX_KIOSK_URL="$1" CHARIOX_KIOSK_AT_SPI="$2" sh -c '. /tmp/app-url.sh; app_url'
+  else
+    HOME=/tmp/kh CHARIOX_KIOSK_URL="$1" sh -c 'unset CHARIOX_KIOSK_AT_SPI; . /tmp/app-url.sh; app_url'
+  fi
+}
 check "no installation yet: the URL as configured" "[ \"\$(app_url_for 'https://a.test/?kiosk=1#x')\" = 'https://a.test/?kiosk=1#x' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-0123abcd.json
-check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd#x' ]"
-check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "the phone's machine id joins the URL before the fragment (default AT-SPI off omits local_wifi)" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd#x' ]"
+check "machine id without a fragment (default AT-SPI off omits local_wifi)" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "explicit CHARIOX_KIOSK_AT_SPI=0 omits local_wifi" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 0)\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "CHARIOX_KIOSK_AT_SPI=1 adds local_wifi=1 before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x' 1)\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd&local_wifi=1#x' ]"
+check "CHARIOX_KIOSK_AT_SPI=1 adds local_wifi=1 without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 1)\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd&local_wifi=1' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-4567ef01.json
 check "two installations: no machine id guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1' ]"
+check "two installations with CHARIOX_KIOSK_AT_SPI=1: no machine id or local_wifi guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 1)\" = 'https://a.test/?kiosk=1' ]"
+check "kiosk_toplevel.py installed" "[ -f /usr/local/libexec/chariox/kiosk_toplevel.py ]"
+check "kiosk_toplevel unit tests pass" "python3 -m unittest /src/test/kiosk-toplevel-test.py >/dev/null 2>&1"
+check "wide-spacebar squeekboard layouts installed" "[ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ] && [ -f /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml ] && grep -q 'spaceline:' /usr/local/share/chariox/squeekboard/keyboards/us.yaml"
+check "kiosk-session omits --force-renderer-accessibility by default and enables it only with CHARIOX_KIOSK_AT_SPI=1" "grep -q 'CHARIOX_KIOSK_AT_SPI' /usr/local/libexec/chariox/kiosk-session && ! grep -q '^[^#]*--force-renderer-accessibility --ozone-platform=wayland' /usr/local/libexec/chariox/kiosk-session"
 
 if (( fails )); then
   for f in /tmp/verify.txt /tmp/dry.txt /tmp/run1.txt /tmp/run2.txt /tmp/dev-nokey.txt /tmp/dev1.txt /tmp/dev2.txt; do echo "==== $f"; cat "$f"; done

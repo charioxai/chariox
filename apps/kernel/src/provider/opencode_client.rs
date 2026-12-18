@@ -28,6 +28,7 @@ pub use message::{
     OpenCodeToolAttachment, OpenCodeToolState,
 };
 pub use session::{OpenCodeSessionSnapshot, OpenCodeSessionStatus};
+pub(crate) use skills::opencode_listing_is_stale;
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeClient {

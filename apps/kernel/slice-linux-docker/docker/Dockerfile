@@ -12,6 +12,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     binutils \
     curl \
     nasm \
+    pkg-config \
     python3 \
     xz-utils \
   && rm -rf /var/lib/apt/lists/*
@@ -81,17 +82,26 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
         install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
       fi \
       && if [ -f /opt/chariox-prebuilt/libavcodec.so.61 ] && [ -f /opt/chariox-prebuilt/libavutil.so.59 ]; then \
-        bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-prebuilt/libavutil.so.59 \
+        bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-prebuilt/libva.so.2 /opt/chariox-prebuilt/libva-drm.so.2 /opt/chariox-prebuilt/libdrm.so.2 \
         && test -f /opt/chariox-prebuilt/COPYING.LGPLv2.1 \
+        && test -f /opt/chariox-prebuilt/COPYING.VAAPI-MIT \
         && test -f /opt/chariox-prebuilt/FFMPEG-NOTICE.txt \
         && install -m 0644 /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
         && install -m 0644 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+        && install -m 0644 /opt/chariox-prebuilt/libva.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libva.so.2 \
+        && install -m 0644 /opt/chariox-prebuilt/libva-drm.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libva-drm.so.2 \
+        && install -m 0644 /opt/chariox-prebuilt/libdrm.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libdrm.so.2 \
         && install -m 0644 /opt/chariox-prebuilt/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+        && install -m 0644 /opt/chariox-prebuilt/COPYING.VAAPI-MIT /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.VAAPI-MIT \
         && install -m 0644 /opt/chariox-prebuilt/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
       else \
         install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
         && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/libva.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libva.so.2 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/libva-drm.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libva-drm.so.2 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/libdrm.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libdrm.so.2 \
         && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.VAAPI-MIT \
         && install -m 0644 /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
       fi; \
     else \
@@ -115,7 +125,11 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
       && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
       && install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
       && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/libva.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libva.so.2 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/libva-drm.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libva-drm.so.2 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/libdrm.so.2 /opt/chariox-runtime-lib/chariox/display-codecs/libdrm.so.2 \
       && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.VAAPI-MIT \
       && install -m 0644 /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
     fi
 
@@ -142,7 +156,11 @@ COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-wasm-wor
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-node-worker /chariox-app-node-worker
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libva.so.2 /libva.so.2
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libva-drm.so.2 /libva-drm.so.2
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libdrm.so.2 /libdrm.so.2
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /COPYING.VAAPI-MIT
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt
 
 FROM node:26-bookworm-slim@sha256:367679cf9792759492a486e4aa4b421764d71a9546a6dae8aab81a99eb797b3e AS selkies-build
@@ -449,6 +467,8 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-display-admission.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-display-regions.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-screencast-region.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-h264.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-direct-video.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-region-display.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-display.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-error-label.mjs \
@@ -483,6 +503,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-regions.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-motion.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-cpu-governor.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-credit.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-pipe.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-window-geometry.mjs \
@@ -511,6 +532,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-sample-lane.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-shared-raster.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-sites.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-audio.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-tab-groups.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-tiles.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-timing.mjs \

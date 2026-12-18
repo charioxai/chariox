@@ -1,9 +1,11 @@
 //! The macOS Trash: an item goes to the system trash through `NSFileManager trashItemAtURL`, which
 //! picks the right folder for the volume and keeps the name unique. It runs in `osascript` (JavaScript
 //! for Automation), so the kernel needs no Objective-C bindings and no Finder permission.
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+use super::dir::{remove_within_trash_root, Dir};
 
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
@@ -143,6 +145,53 @@ impl Trash {
         }
         rename_without_replacing(trash_path, wanted)?;
         Ok(wanted.to_path_buf())
+    }
+
+    pub(super) fn empty_all(&self) -> Result<Vec<String>, DaemonError> {
+        let home_trash = self.home.join(".Trash");
+        let dir = match Dir::open(&home_trash) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                return Err(fail(
+                    "file_trash_failed",
+                    format!("{} is not a real Trash folder.", home_trash.display()),
+                ));
+            }
+            Err(err) => return Err(io_failure(&home_trash, &err)),
+        };
+        let mut removed = Vec::new();
+        for name in dir.entries().map_err(|err| io_failure(&home_trash, &err))? {
+            let path = home_trash.join(&name);
+            dir.remove_at(&name)
+                .map_err(|err| io_failure(&path, &err))?;
+            removed.push(path.display().to_string());
+        }
+        Ok(removed)
+    }
+
+    pub(super) fn empty_one(&self, trash_path: &Path) -> Result<PathBuf, DaemonError> {
+        if !trash_path.is_absolute()
+            || trash_path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(fail(
+                "file_not_in_trash",
+                format!("{} is not an item in the Trash.", trash_path.display()),
+            ));
+        }
+        let Some(trash_root) = self
+            .trash_folder_of(trash_path)
+            .filter(|folder| folder != trash_path)
+        else {
+            return Err(fail(
+                "file_not_in_trash",
+                format!("{} is not an item in the Trash.", trash_path.display()),
+            ));
+        };
+        remove_within_trash_root(&trash_root, trash_path)?;
+        Ok(trash_path.to_path_buf())
     }
 }
 
@@ -307,5 +356,35 @@ mod tests {
         assert_eq!(back, wanted);
         assert_eq!(std::fs::read(&wanted).unwrap(), b"a");
         assert!(!in_trash.exists());
+    }
+
+    #[test]
+    fn empty_one_refuses_parent_traversal_and_intermediate_symlinks() {
+        let dir = crate::test_temp_dir::TestTempDir::new("macos-empty-safe");
+        let home = dir.join("home");
+        let trash_dir = home.join(".Trash");
+        let docs = home.join("Documents");
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        let report = docs.join("report.txt");
+        std::fs::write(&report, b"keep").unwrap();
+        let trash = on_machine(&home, OSASCRIPT.into(), &[]);
+
+        let traversal = trash_dir.join("../Documents/report.txt");
+        let err = trash.empty_one(&traversal).unwrap_err();
+        assert!(
+            matches!(err, DaemonError::MachineRequest { ref code, .. } if code == "file_not_in_trash"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&report).unwrap(), b"keep");
+
+        let link = trash_dir.join("escape");
+        std::os::unix::fs::symlink(&docs, &link).unwrap();
+        let err = trash.empty_one(&link.join("report.txt")).unwrap_err();
+        assert!(
+            matches!(err, DaemonError::MachineRequest { ref code, .. } if code == "file_not_in_trash"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&report).unwrap(), b"keep");
     }
 }

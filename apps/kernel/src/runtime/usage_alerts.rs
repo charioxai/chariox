@@ -592,6 +592,7 @@ fn evaluate_agent_rule_with_profile(
                 priority: PersonInboxPriority::Normal,
                 created_at_ms: now_ms,
                 read: false,
+                seen_at_ms: None,
                 folded: 0,
             }) {
                 let _ = durable_state_store.reset_usage_alert_triggered(&rule.rule_id, now_ms);
@@ -665,6 +666,7 @@ pub(crate) fn evaluate_account_rule_with_profile(
                 priority: PersonInboxPriority::Normal,
                 created_at_ms: now_ms,
                 read: false,
+                seen_at_ms: None,
                 folded: 0,
             }) {
                 let _ = durable_state_store.reset_usage_alert_triggered(&rule.rule_id, now_ms);

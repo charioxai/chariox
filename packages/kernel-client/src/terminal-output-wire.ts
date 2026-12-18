@@ -38,12 +38,25 @@ export function decodeTerminalOutput(bytes: Uint8Array, rawPacket = false): Reco
     return output
   }
   // A Browser reply keeps its bytes raw, in this order: a mirror packet's deflated body (handed on as bytes, `packet`),
-  // each whole resource, then a picture's pixels.
+  // each whole resource, an inline subscribe `initial_packet` in the same order, then a picture's pixels.
   if (Object.keys(output).length === 1 && output.KernelBrowser) {
     const result = (output.KernelBrowser as { result?: Record<string, unknown> }).result
     if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
-    const holders: [Record<string, unknown>, string][] = [[result, "packet_base64"]]
-    if (Array.isArray(result.resources)) for (const resource of result.resources) if (resource && typeof resource === "object") holders.push([resource as Record<string, unknown>, "data_base64"])
+    const holders: [Record<string, unknown>, string][] = []
+    const collectPacket = (packet: Record<string, unknown>) => {
+      holders.push([packet, "packet_base64"])
+      if (Array.isArray(packet.resources)) {
+        for (const resource of packet.resources) {
+          if (resource && typeof resource === "object" && !Array.isArray(resource)) {
+            holders.push([resource as Record<string, unknown>, "data_base64"])
+          }
+        }
+      }
+    }
+    collectPacket(result)
+    if (result.initial_packet && typeof result.initial_packet === "object" && !Array.isArray(result.initial_packet)) {
+      collectPacket(result.initial_packet as Record<string, unknown>)
+    }
     holders.push([result, "data_base64"])
     let cursor = 0
     for (const [holder, key] of holders) {

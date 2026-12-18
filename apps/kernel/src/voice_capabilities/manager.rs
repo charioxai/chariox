@@ -18,8 +18,9 @@ use zeroize::Zeroizing;
 
 use super::duplex::{
     duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker, BoxFuture,
-    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexToolCall, DuplexUplink,
-    OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS, OPENAI_REALTIME_URL,
+    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexMark, DuplexToolCall,
+    DuplexUplink, OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS,
+    OPENAI_REALTIME_URL,
 };
 use super::gemini_live::{
     GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE, GEMINI_LIVE_URL,
@@ -38,7 +39,7 @@ pub const DEFAULT_AGENT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum PCM16 audio chunk size accepted per `send_audio_pcm16` call (128 KiB).
 pub const MAX_DUPLEX_AUDIO_CHUNK_BYTES: usize = 128 * 1024;
 /// Default voice name sent to OpenAI Realtime when none is requested.
-pub const DEFAULT_DUPLEX_VOICE: &str = "alloy";
+pub const DEFAULT_DUPLEX_VOICE: &str = "marin";
 /// Default system instructions given to the duplex voice front.
 pub const DEFAULT_DUPLEX_INSTRUCTIONS: &str = "You are the Chariox voice front. Speak concisely and naturally. Use ask_chariox_agent whenever the user asks about files, code, commands, tools, or technical details.";
 /// Concise spoken fallback when an agent produces an empty reply.
@@ -46,8 +47,11 @@ pub const EMPTY_AGENT_REPLY_FALLBACK: &str = "Done. The agent finished without a
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_COMMAND_BUFFER: usize = 32;
-const SESSION_ACTION_BUFFER: usize = 64;
+/// A call's opening line streams in while the phone answers and opens its audio, before anyone reads the actions:
+/// the buffer holds the whole line (OpenAI sends about ten audio deltas a second of speech, faster than real time).
+const SESSION_ACTION_BUFFER: usize = 1024;
 const SESSION_TOOL_RESULT_BUFFER: usize = 8;
+const USER_ROLE: &str = "user";
 
 /// Prompt request dispatched from a duplex voice front to a Room's Chariox agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +203,8 @@ pub struct DuplexSessionSummary {
     pub agent_id: String,
     pub input_sample_rate_hz: u32,
     pub started_at_ms: u64,
+    /// The session talks to a stand-in endpoint instead of the provider's own.
+    pub endpoint_overridden: bool,
 }
 
 /// Request to start a managed duplex voice session.
@@ -326,11 +332,72 @@ impl Drop for SlotReservation {
     }
 }
 
+/// Realtime transport serving one duplex-tagged voice provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DuplexFront {
+    OpenAiRealtime,
+    GeminiLive,
+}
+
+impl DuplexFront {
+    const ALL: [Self; 2] = [Self::OpenAiRealtime, Self::GeminiLive];
+
+    pub(super) fn for_provider(provider_id: &str) -> Option<Self> {
+        match provider_id {
+            "openai" => Some(Self::OpenAiRealtime),
+            "gemini" => Some(Self::GeminiLive),
+            _ => None,
+        }
+    }
+
+    fn provider_id(self) -> &'static str {
+        match self {
+            Self::OpenAiRealtime => "openai",
+            Self::GeminiLive => "gemini",
+        }
+    }
+
+    fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::OpenAiRealtime => OPENAI_REALTIME_URL,
+            Self::GeminiLive => GEMINI_LIVE_URL,
+        }
+    }
+
+    fn default_voice(self) -> &'static str {
+        match self {
+            Self::OpenAiRealtime => DEFAULT_DUPLEX_VOICE,
+            Self::GeminiLive => GEMINI_LIVE_DEFAULT_VOICE,
+        }
+    }
+
+    /// Environment variable that points this front at a stand-in endpoint for drills.
+    fn endpoint_override_env(self) -> &'static str {
+        match self {
+            Self::OpenAiRealtime => "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+            Self::GeminiLive => "CHARIOX_DUPLEX_VOICE_ENDPOINT_GEMINI",
+        }
+    }
+}
+
+/// Reads the stand-in endpoint of every duplex front from `lookup` (the environment in production).
+pub(super) fn endpoint_overrides_from(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> HashMap<DuplexFront, String> {
+    DuplexFront::ALL
+        .into_iter()
+        .filter_map(|front| {
+            let url = lookup(front.endpoint_override_env())?.trim().to_owned();
+            (!url.is_empty()).then_some((front, url))
+        })
+        .collect()
+}
+
 /// Kernel-owned manager of active full-duplex voice sessions.
 pub struct DuplexSessionManager {
     state: Arc<Mutex<ManagerState>>,
     key_resolver: Arc<dyn VaultKeyResolver>,
-    ws_url_override: Option<String>,
+    endpoint_overrides: HashMap<DuplexFront, String>,
     max_sessions_per_owner: usize,
     max_total_sessions: usize,
 }
@@ -344,30 +411,35 @@ pub struct ConfiguredDuplexProviders {
 
 impl DuplexSessionManager {
     pub fn new() -> Arc<Self> {
-        Self::with_key_resolver(Arc::new(KernelVaultKeyResolver))
-    }
-
-    pub fn with_key_resolver(key_resolver: Arc<dyn VaultKeyResolver>) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(ManagerState::default())),
-            key_resolver,
-            ws_url_override: None,
+            key_resolver: Arc::new(KernelVaultKeyResolver),
+            endpoint_overrides: endpoint_overrides_from(|name| std::env::var(name).ok()),
             max_sessions_per_owner: MAX_SESSIONS_PER_OWNER,
             max_total_sessions: MAX_TOTAL_SESSIONS,
         })
     }
 
+    /// Test manager whose every duplex front connects to `endpoint_override` when set.
     #[cfg(test)]
     pub(crate) fn with_test_config(
         key_resolver: Arc<dyn VaultKeyResolver>,
-        ws_url_override: Option<String>,
+        endpoint_override: Option<String>,
         max_sessions_per_owner: usize,
         max_total_sessions: usize,
     ) -> Arc<Self> {
+        let endpoint_overrides: HashMap<DuplexFront, String> = endpoint_override
+            .map(|url| {
+                DuplexFront::ALL
+                    .into_iter()
+                    .map(|front| (front, url.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         Arc::new(Self {
             state: Arc::new(Mutex::new(ManagerState::default())),
             key_resolver,
-            ws_url_override,
+            endpoint_overrides,
             max_sessions_per_owner,
             max_total_sessions,
         })
@@ -392,7 +464,7 @@ impl DuplexSessionManager {
             ));
         }
 
-        validate_duplex_provider(provider_id)?;
+        let front = validate_duplex_provider(provider_id)?;
         let reservation = self.reserve_slot(owner_id)?;
 
         // Resolve the Vault key off the async runtime thread and never cache it.
@@ -412,17 +484,12 @@ impl DuplexSessionManager {
             )
         })??;
 
-        let default_voice = if provider_id == "gemini" {
-            GEMINI_LIVE_DEFAULT_VOICE
-        } else {
-            DEFAULT_DUPLEX_VOICE
-        };
         let voice = request
             .voice
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or(default_voice);
+            .unwrap_or(front.default_voice());
         let instructions = request
             .instructions
             .as_deref()
@@ -430,8 +497,8 @@ impl DuplexSessionManager {
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_DUPLEX_INSTRUCTIONS);
 
-        let transport = self
-            .connect_transport(provider_id, &api_key, voice, instructions)
+        let (transport, endpoint_overridden) = self
+            .connect_transport(front, &api_key, voice, instructions)
             .await?;
         let uplink = transport.uplink();
         let input_sample_rate_hz = uplink.input_sample_rate_hz();
@@ -446,6 +513,7 @@ impl DuplexSessionManager {
             agent_id: agent_id.to_owned(),
             input_sample_rate_hz,
             started_at_ms: now_unix_ms(),
+            endpoint_overridden,
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(SESSION_COMMAND_BUFFER);
@@ -747,53 +815,48 @@ impl DuplexSessionManager {
         Ok(entry.cmd_tx.clone())
     }
 
+    /// Connects `front` to its provider endpoint, or to the configured stand-in;
+    /// the flag tells whether a stand-in was used.
     async fn connect_transport(
         &self,
-        provider_id: &str,
+        front: DuplexFront,
         api_key: &str,
         voice: &str,
         instructions: &str,
-    ) -> Result<Box<dyn DuplexFrontTransport>, DaemonError> {
-        match provider_id {
-            "openai" => {
-                let url = self
-                    .ws_url_override
-                    .as_deref()
-                    .unwrap_or(OPENAI_REALTIME_URL);
-                let transport =
-                    OpenAiRealtimeTransport::connect_to_url(url, api_key, voice, instructions)
-                        .await?;
-                Ok(Box::new(transport))
-            }
-            "gemini" => {
-                let url = self.ws_url_override.as_deref().unwrap_or(GEMINI_LIVE_URL);
-                let transport = GeminiLiveTransport::connect_to_url(
+    ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
+        let override_url = self.endpoint_overrides.get(&front);
+        if let Some(url) = override_url {
+            tracing::info!(
+                provider = front.provider_id(),
+                endpoint = %endpoint_for_log(url),
+                "duplex voice session uses a stand-in endpoint"
+            );
+        }
+        let url = override_url.map_or(front.default_endpoint(), String::as_str);
+        let transport: Box<dyn DuplexFrontTransport> = match front {
+            DuplexFront::OpenAiRealtime => Box::new(
+                OpenAiRealtimeTransport::connect_to_url(url, api_key, voice, instructions).await?,
+            ),
+            DuplexFront::GeminiLive => Box::new(
+                GeminiLiveTransport::connect_to_url(
                     url,
                     GEMINI_LIVE_DEFAULT_MODEL,
                     api_key,
                     voice,
                     instructions,
                 )
-                .await?;
-                Ok(Box::new(transport))
-            }
-            other => {
-                if let Some(url) = self.ws_url_override.as_deref() {
-                    let transport =
-                        OpenAiRealtimeTransport::connect_to_url(url, api_key, voice, instructions)
-                            .await?;
-                    Ok(Box::new(transport))
-                } else {
-                    Err(duplex_error(
-                        "voice_duplex_transport_unavailable",
-                        &format!(
-                            "Realtime duplex transport for provider '{other}' is not wired yet. Select 'openai' or 'gemini' in Settings -> Voice."
-                        ),
-                        false,
-                    ))
-                }
-            }
-        }
+                .await?,
+            ),
+        };
+        Ok((transport, override_url.is_some()))
+    }
+}
+
+/// Origin and path only: a stand-in URL's query may carry credentials.
+fn endpoint_for_log(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => format!("{}{}", parsed.origin().ascii_serialization(), parsed.path()),
+        Err(_) => "<invalid URL>".to_owned(),
     }
 }
 
@@ -812,7 +875,7 @@ impl Drop for DuplexSessionManager {
     }
 }
 
-fn validate_duplex_provider(provider_id: &str) -> Result<(), DaemonError> {
+fn validate_duplex_provider(provider_id: &str) -> Result<DuplexFront, DaemonError> {
     let eligible: Vec<&str> = providers_matching_capabilities(&[VoiceCapability::Duplex])
         .into_iter()
         .map(|provider| provider.id)
@@ -828,16 +891,17 @@ fn validate_duplex_provider(provider_id: &str) -> Result<(), DaemonError> {
             false,
         ));
     };
-    if !descriptor.supports(VoiceCapability::Duplex) {
-        return Err(duplex_error(
-            "voice_duplex_provider_unsupported",
-            &format!(
-                "Voice provider '{provider_id}' does not support full-duplex voice sessions. Choose a duplex-capable provider: {eligible_list}."
-            ),
-            false,
-        ));
-    }
-    Ok(())
+    DuplexFront::for_provider(provider_id)
+        .filter(|_| descriptor.supports(VoiceCapability::Duplex))
+        .ok_or_else(|| {
+            duplex_error(
+                "voice_duplex_provider_unsupported",
+                &format!(
+                    "Voice provider '{provider_id}' does not support full-duplex voice sessions. Choose a duplex-capable provider: {eligible_list}."
+                ),
+                false,
+            )
+        })
 }
 
 async fn shutdown_managed_session(mut managed: ManagedSession) {
@@ -879,6 +943,10 @@ async fn run_duplex_session(
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
     let mut response_active = false;
     let mut interrupted = false;
+    let mut lines = TranscriptLines::default();
+    let send = |action: DuplexAction| {
+        let _ = actions_tx.send(action);
+    };
 
     loop {
         tokio::select! {
@@ -887,7 +955,8 @@ async fn run_duplex_session(
             _ = &mut cancel_rx => {
                 tool_tasks.abort_all();
                 let _ = uplink.close().await;
-                let _ = actions_tx.send(DuplexAction::Closed {
+                lines.flush_all().into_iter().for_each(send);
+                send(DuplexAction::Closed {
                     reason: Some("Duplex session stopped.".to_owned()),
                 });
                 break;
@@ -898,7 +967,7 @@ async fn run_duplex_session(
                     Some(SessionCommand::SendGuidance { guidance, reply }) => {
                         let result = uplink.send_guidance(&guidance).await;
                         if result.is_ok() {
-                            let _ = actions_tx.send(DuplexAction::GuidanceApplied {
+                            send(DuplexAction::GuidanceApplied {
                                 text: guidance.text,
                             });
                         }
@@ -909,14 +978,15 @@ async fn run_duplex_session(
                         if result.is_ok() {
                             interrupted = true;
                             response_active = false;
-                            let _ = actions_tx.send(DuplexAction::StopPlayback);
+                            send(DuplexAction::StopPlayback);
                         }
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::Stop { reply }) => {
                         tool_tasks.abort_all();
                         let result = uplink.close().await;
-                        let _ = actions_tx.send(DuplexAction::Closed {
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
                             reason: Some("Duplex session stopped.".to_owned()),
                         });
                         let _ = reply.send(result);
@@ -936,7 +1006,7 @@ async fn run_duplex_session(
                     .send_tool_result(&completion.call_id, &completion.output)
                     .await;
                 if send_res.is_ok() {
-                    let _ = actions_tx.send(DuplexAction::AgentToolCompleted {
+                    send(DuplexAction::AgentToolCompleted {
                         call_id: completion.call_id,
                         prompt: completion.prompt,
                         reply: completion.output,
@@ -944,7 +1014,8 @@ async fn run_duplex_session(
                 } else {
                     tool_tasks.abort_all();
                     let _ = uplink.close().await;
-                    let _ = actions_tx.send(DuplexAction::Closed {
+                    lines.flush_all().into_iter().for_each(send);
+                    send(DuplexAction::Closed {
                         reason: Some(
                             "Could not return the Chariox agent reply to the duplex speech service."
                                 .to_owned(),
@@ -959,10 +1030,15 @@ async fn run_duplex_session(
                     Ok(Some(DuplexEvent::ResponseStarted)) => {
                         response_active = true;
                         interrupted = false;
+                        // A reply starts once the caller's turn is over, so their line is complete.
+                        lines.flush(USER_ROLE).into_iter().for_each(send);
+                        send(DuplexAction::Mark(DuplexMark::ResponseStarted));
                     }
                     Ok(Some(DuplexEvent::ResponseFinished)) => {
                         response_active = false;
                         interrupted = false;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Mark(DuplexMark::ResponseFinished));
                     }
                     Ok(Some(DuplexEvent::RecoverableError { code, .. })) => {
                         if code == "response_cancel_not_active" {
@@ -973,18 +1049,23 @@ async fn run_duplex_session(
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {
                         if !interrupted {
                             response_active = true;
-                            let _ = actions_tx.send(DuplexAction::PlayAudio { pcm, sample_rate_hz });
+                            send(DuplexAction::PlayAudio { pcm, sample_rate_hz });
                         }
                     }
                     Ok(Some(DuplexEvent::TranscriptDelta { role, text })) => {
-                        let _ = actions_tx.send(DuplexAction::Transcript { role, text });
+                        lines.push(role, &text);
+                    }
+                    Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
+                        lines.finish(role, &text).into_iter().for_each(send);
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
+                        send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
                         if response_active {
                             if uplink.cancel_response().await.is_err() {
                                 tool_tasks.abort_all();
                                 let _ = uplink.close().await;
-                                let _ = actions_tx.send(DuplexAction::Closed {
+                                lines.flush_all().into_iter().for_each(send);
+                                send(DuplexAction::Closed {
                                     reason: Some(
                                         "Could not interrupt the duplex speech service.".to_owned(),
                                     ),
@@ -994,7 +1075,10 @@ async fn run_duplex_session(
                             interrupted = true;
                             response_active = false;
                         }
-                        let _ = actions_tx.send(DuplexAction::StopPlayback);
+                        send(DuplexAction::StopPlayback);
+                    }
+                    Ok(Some(DuplexEvent::SpeechStopped)) => {
+                        send(DuplexAction::Mark(DuplexMark::CallerSpeechStopped));
                     }
                     Ok(Some(DuplexEvent::ToolCall(call))) => {
                         if let Err(()) = dispatch_tool_call(
@@ -1009,7 +1093,8 @@ async fn run_duplex_session(
                         ).await {
                             tool_tasks.abort_all();
                             let _ = uplink.close().await;
-                            let _ = actions_tx.send(DuplexAction::Closed {
+                            lines.flush_all().into_iter().for_each(send);
+                            send(DuplexAction::Closed {
                                 reason: Some("The duplex speech connection was interrupted.".to_owned()),
                             });
                             break;
@@ -1018,18 +1103,21 @@ async fn run_duplex_session(
                     Ok(Some(DuplexEvent::SessionClosed { reason })) => {
                         tool_tasks.abort_all();
                         let _ = uplink.close().await;
-                        let _ = actions_tx.send(DuplexAction::Closed { reason });
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed { reason });
                         break;
                     }
                     Ok(None) => {
                         tool_tasks.abort_all();
-                        let _ = actions_tx.send(DuplexAction::Closed { reason: None });
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed { reason: None });
                         break;
                     }
                     Err(err) => {
                         tool_tasks.abort_all();
                         let _ = uplink.close().await;
-                        let _ = actions_tx.send(DuplexAction::Closed {
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
                             reason: Some(user_facing_error_message(&err)),
                         });
                         break;
@@ -1043,6 +1131,64 @@ async fn run_duplex_session(
         let mut guard = lock_state(&state);
         guard.sessions.remove(&session_id);
     }
+}
+
+/// Joins provider transcript fragments into complete lines, kept in the order each line began.
+#[derive(Default)]
+struct TranscriptLines {
+    pending: Vec<(String, String)>,
+}
+
+impl TranscriptLines {
+    fn push(&mut self, role: String, fragment: &str) {
+        match self
+            .pending
+            .iter_mut()
+            .find(|(pending, _)| *pending == role)
+        {
+            Some((_, text)) => text.push_str(fragment),
+            None => self.pending.push((role, fragment.to_owned())),
+        }
+    }
+
+    /// Ends `role`'s line; the provider's final text wins over the joined fragments.
+    fn finish(&mut self, role: String, final_text: &str) -> Option<DuplexAction> {
+        let fragments = self.take(&role).unwrap_or_default();
+        let text = if final_text.trim().is_empty() {
+            fragments.as_str()
+        } else {
+            final_text
+        };
+        transcript_line(role, text)
+    }
+
+    fn flush(&mut self, role: &str) -> Option<DuplexAction> {
+        let text = self.take(role)?;
+        transcript_line(role.to_owned(), &text)
+    }
+
+    fn flush_all(&mut self) -> Vec<DuplexAction> {
+        self.pending
+            .drain(..)
+            .filter_map(|(role, text)| transcript_line(role, &text))
+            .collect()
+    }
+
+    fn take(&mut self, role: &str) -> Option<String> {
+        let index = self
+            .pending
+            .iter()
+            .position(|(pending, _)| pending == role)?;
+        Some(self.pending.remove(index).1)
+    }
+}
+
+fn transcript_line(role: String, text: &str) -> Option<DuplexAction> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| DuplexAction::Transcript {
+        role,
+        text: text.to_owned(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

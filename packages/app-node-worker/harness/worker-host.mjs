@@ -813,6 +813,13 @@ const host = Object.freeze({
     const res = await brokerCall('host.clipboard_write', { text: String(text) });
     return { offerId: String(res.operationId), state: String(res.state) };
   },
+  async notifyPerson(opts) {
+    const payload = { title: String(opts?.title ?? '') };
+    if (opts?.body !== undefined && opts?.body !== null) payload.body = String(opts.body);
+    if (opts?.tag !== undefined && opts?.tag !== null) payload.tag = String(opts.tag);
+    const res = await brokerCall('host.notify_person', payload);
+    return { ok: Boolean(res?.ok), noticeId: String(res?.noticeId ?? '') };
+  },
   async requestFile(request) {
     const res = await brokerCall('host.pick_file', {
       multiple: Boolean(request?.multiple),
@@ -1829,6 +1836,69 @@ async function brokeredFetch(url, init = {}) {
   };
 }
 
+const notifications = Object.freeze({
+  async raise({ itemId, title, body = null, itemData = null } = {}) {
+    const params = {
+      itemId: String(itemId ?? ''),
+      title: String(title ?? ''),
+    };
+    if (body !== null && body !== undefined) {
+      params.body = String(body);
+    }
+    if (itemData !== null && itemData !== undefined) {
+      params.itemData = itemData;
+    }
+    const res = await brokerCall('notifications.raise', params);
+    return { cardId: res?.cardId ?? null };
+  },
+  async clear(itemIds = []) {
+    const ids = Array.isArray(itemIds) ? itemIds.map((id) => String(id)) : [];
+    const res = await brokerCall('notifications.clear', { itemIds: ids });
+    return { cleared: Number(res?.cleared ?? 0) };
+  },
+});
+
+const deviceCamera = Object.freeze({
+  async call(command) {
+    return brokerCall('device.camera', { command });
+  },
+  async previewFrame() {
+    return brokerCall('device.camera', { previewFrameOnly: true });
+  },
+  async readMediaPreview(path, opts = {}) {
+    const req = { path: String(path ?? '') };
+    if (opts?.maxDimension != null) {
+      req.maxDimension = toSafeInt(opts.maxDimension, 'readMediaPreview.maxDimension');
+    }
+    return brokerCall('device.camera', { readMediaPreview: req });
+  },
+  async waitChange(sinceRevision, timeoutMs = 25000) {
+    return brokerCall('device.camera', {
+      waitChangeSince: Number(sinceRevision) || 0,
+      timeoutMs: Number(timeoutMs) || 25000,
+    });
+  },
+});
+
+const agents = Object.freeze({
+  async list() {
+    const res = await brokerCall('agents.list', {});
+    return {
+      items: Array.isArray(res?.items) ? res.items : [],
+    };
+  },
+  async prompt(opts) {
+    const payload = {
+      targetId: String(opts?.targetId ?? ''),
+      text: String(opts?.text ?? ''),
+    };
+    if (opts?.kind !== undefined && opts?.kind !== null) payload.kind = String(opts.kind);
+    if (opts?.roomId !== undefined && opts?.roomId !== null) payload.roomId = String(opts.roomId);
+    const res = await brokerCall('agents.prompt', payload);
+    return { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
+  },
+});
+
 const broker = Object.freeze({
   brokerContract,
   paths: Object.freeze({
@@ -1844,7 +1914,9 @@ const broker = Object.freeze({
   http,
   log,
   host,
+  agents,
   validation,
+  notifications,
   eventRouting,
   schedules,
   workspace,
@@ -1852,6 +1924,7 @@ const broker = Object.freeze({
   harnesses,
   tcp,
   dns,
+  deviceCamera,
   fetch: brokeredFetch,
 });
 
@@ -1891,6 +1964,7 @@ const VIRTUAL_MODULES_1_0 = {
   'chariox:app/log@1.0.0': { prop: 'log', exports: ['write'] },
   'chariox:app/host@1.0.0': { prop: 'host', exports: ['openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile', 'pickFolder', 'requestFolder', 'awaitFolder'] },
   'chariox:app/validation@1.0.0': { prop: 'validation', exports: ['request', 'status'] },
+  'chariox:app/notifications@1.0.0': { prop: 'notifications', exports: ['raise', 'clear'] },
 };
 
 const VIRTUAL_MODULES_1_1 = {
@@ -1913,6 +1987,18 @@ const VIRTUAL_MODULES_1_1 = {
 };
 
 const VIRTUAL_MODULES_1_2 = {
+  'chariox:app/host@1.2.0': {
+    prop: 'host',
+    exports: [
+      'openLink', 'writeClipboard', 'notifyPerson',
+      'pickFile', 'requestFile', 'awaitFile',
+      'pickFolder', 'requestFolder', 'awaitFolder',
+    ],
+  },
+  'chariox:app/agents@1.2.0': {
+    prop: 'agents',
+    exports: ['list', 'prompt'],
+  },
   'chariox:app/tcp@1.2.0': {
     prop: 'tcp',
     exports: [
@@ -1923,6 +2009,10 @@ const VIRTUAL_MODULES_1_2 = {
   'chariox:app/dns@1.2.0': {
     prop: 'dns',
     exports: ['resolveSrv', 'resolveMx', 'resolveTxt'],
+  },
+  'chariox:app/device-camera@1.2.0': {
+    prop: 'deviceCamera',
+    exports: ['call', 'previewFrame', 'readMediaPreview', 'waitChange'],
   },
 };
 
@@ -2209,6 +2299,7 @@ async function handleIncomingRequest(msg) {
     finished: false,
   };
   activeCalls.set(id, callState);
+  cancelIdleGc();
   const timer = setTimeout(() => {
     if (!controller.signal.aborted) {
       controller.abort('DEADLINE_EXCEEDED');
@@ -2290,6 +2381,37 @@ async function handleIncomingRequest(msg) {
     for (const bid of callState.brokerCallIds) {
       cancelBrokerCall(bid, 'FINISHED');
     }
+    if (activeCalls.size === 0) {
+      scheduleIdleGc();
+    }
+  }
+}
+
+const IDLE_GC_DELAY_MS = 15_000;
+let idleGcTimer = null;
+
+function cancelIdleGc() {
+  if (idleGcTimer !== null) {
+    clearTimeout(idleGcTimer);
+    idleGcTimer = null;
+  }
+}
+
+function scheduleIdleGc() {
+  cancelIdleGc();
+  if (typeof globalThis.gc !== 'function') return;
+  idleGcTimer = setTimeout(() => {
+    idleGcTimer = null;
+    if (activeCalls.size === 0 && typeof globalThis.gc === 'function') {
+      try {
+        globalThis.gc();
+      } catch {
+        // Best-effort idle heap compaction.
+      }
+    }
+  }, IDLE_GC_DELAY_MS);
+  if (typeof idleGcTimer.unref === 'function') {
+    idleGcTimer.unref();
   }
 }
 

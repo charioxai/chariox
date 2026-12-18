@@ -97,6 +97,15 @@ impl AgentService {
                 operation,
             });
         }
+        // Row 1134: an assistant's Room hosts its thread's one agent, made with the Room, and nothing else.
+        if session.assistant().is_some()
+            && (requests.len() > 1 || !self.get_session_agents(session.id()).is_empty())
+        {
+            return Err(crate::room_exec::error(
+                "assistant_refused",
+                "an assistant has no sub-agent of its own; make it in a Room",
+            ));
+        }
 
         let mut aliases = self.store.session_aliases(session.id());
         let new_count = requests.len();

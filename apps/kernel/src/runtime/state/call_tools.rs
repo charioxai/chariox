@@ -87,7 +87,7 @@ fn call_agent_specs() -> Vec<RuntimeToolSpec> {
 
 fn in_call_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller spoke first, spoken_chars is zero and you get their words instead. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1},"wait":{"type":"boolean"}},"additionalProperties":false})),
+        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. On a live voice the result also has voice (what the voice said), event question (answer it with your next text) and voice_changed (you talk yourself from now on). Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Your words; on a live voice, guidance it says next (empty: just listen)"},"wait":{"type":"boolean"}},"additionalProperties":false})),
         spec(CALL_HANG_UP, "End the call: the farewell is said first. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_SEND_DTMF, "Press keypad tones on the call (0-9, *, #, A-D), up to 6 at a time; longer sequences are the person's.", serde_json::json!({"type":"object","required":["tones"],"properties":{"tones":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_HAND_OVER, "Ask the person to take the call over (the caller asked for them, or it is beyond what you may do). Say 'One moment, please.' first. Returns accepted, declined or no_answer (after 20 s); on declined or no_answer go on, for example take a message.", serde_json::json!({"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false})),
@@ -159,19 +159,48 @@ fn args<T: serde::de::DeserializeOwned>(arguments: serde_json::Value) -> Result<
     })
 }
 
-fn heard_payload(heard: Heard, spoken_chars: usize) -> serde_json::Value {
+/// Row 1297: the agent is told plainly when its words were not said, so it never assumes the caller heard them.
+const NOT_SAID: &str = "Your words were not said: the caller's newer words came first, a reply of yours is \
+     still playing or open, or the call ended. Answer the caller's newest words, or listen with empty text.";
+
+fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde_json::Value {
     use crate::calls::agent_call::ConversationEnd;
     let (event, text) = match heard {
         Heard::Reply(text) => ("reply", Some(text)),
         Heard::Interrupted(text) => ("interrupted", Some(text)),
         Heard::Instruction(text) => ("instruction", Some(text)),
+        Heard::Question(text) => ("question", Some(text)),
+        Heard::VoiceChanged(reason) => ("voice_changed", Some(reason)),
         Heard::Queued => ("queued", None),
         Heard::Waiting => ("waiting", None),
         Heard::Silence => ("silence", None),
         Heard::Ended(ConversationEnd::CallEnded) => ("ended", None),
         Heard::Ended(ConversationEnd::PersonTookOver) => ("person_took_over", None),
     };
-    serde_json::json!({ "event": event, "heard": text, "spoken_chars": spoken_chars })
+    let mut payload =
+        serde_json::json!({ "event": event, "heard": text, "spoken_chars": spoken_chars });
+    if !voice.is_empty() {
+        payload["voice"] = serde_json::json!(voice.join(" "));
+    }
+    payload
+}
+
+/// The person's answer to a hand-over card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandOver {
+    Accepted,
+    Declined,
+    NoAnswer,
+}
+
+impl HandOver {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Declined => "declined",
+            Self::NoAnswer => "no_answer",
+        }
+    }
 }
 
 /// The agent behind a tool call: its Room, its id, and that the Room is the kernel owner's.
@@ -316,7 +345,7 @@ impl KernelRuntimeState {
             CALL_PLACE | CALL_ANSWER if !self.owned.calls.discovered_call_tools(&agent.run_id) => {
                 return Err(refusal(
                     "call_agent_unavailable",
-                    super::calls_runtime::CALL_AGENT_WARMING,
+                    super::calls_runtime::call_agent_warming(),
                 ))
             }
             CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
@@ -341,7 +370,12 @@ impl KernelRuntimeState {
                 let SpeakArgs { text, wait } = args(arguments)?;
                 let (_, conversation) = self.bound_call(&agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
-                heard_payload(heard, spoken)
+                let not_said = spoken == 0 && !text.trim().is_empty();
+                let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
+                if not_said {
+                    payload["not_said"] = serde_json::json!(NOT_SAID);
+                }
+                payload
             }
             CALL_HANG_UP => self.agent_hang_up(token, &agent, args(arguments)?).await?,
             CALL_SEND_DTMF => {
@@ -352,7 +386,13 @@ impl KernelRuntimeState {
                         "More than 6 tones are the person's to press; ask them.",
                     ));
                 }
-                let (call_id, _) = self.bound_call(&agent)?;
+                let (call_id, conversation) = self.bound_call(&agent)?;
+                if conversation.has_agent_failed() || conversation.ended().is_some() {
+                    return Err(refusal(
+                        "call_not_active",
+                        "The call is no longer handled by the agent.",
+                    ));
+                }
                 let (modem_id, modem_call_id) = self
                     .owned
                     .calls
@@ -383,11 +423,15 @@ impl KernelRuntimeState {
         agent: &CallAgent,
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
+        let context = self.resolve_call_context(Some(&number)).await;
         let binding = AgentBinding {
+            owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
             agent_id: agent.agent_id.clone(),
             instruction: goal,
             opening: None,
+            live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
+            context,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -440,11 +484,15 @@ impl KernelRuntimeState {
                 "Answer a call only when the person asked you to while it rang.",
             ));
         }
+        let context = self.resolve_call_context(call.number.as_deref()).await;
         let binding = AgentBinding {
+            owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
             agent_id: agent.agent_id.clone(),
             instruction,
             opening: None,
+            live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
+            context,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -472,13 +520,46 @@ impl KernelRuntimeState {
         HangUpArgs { farewell, summary }: HangUpArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let (call_id, conversation) = self.bound_call(agent)?;
+        if conversation.has_agent_failed() {
+            return Err(refusal(
+                "call_handing_over",
+                "The kernel is already handing this call over.",
+            ));
+        }
         let requester = self.owned.calls.requester_of(&call_id);
+        let ended = self
+            .end_agent_call(
+                &agent.session,
+                &agent.agent_id,
+                &call_id,
+                &conversation,
+                farewell.as_deref(),
+                &summary,
+            )
+            .await?;
+        let requester_told = match requester {
+            Some(requester) => Some(self.tell_requester(token, agent, &requester, &ended).await),
+            None => None,
+        };
+        Ok(serde_json::json!({ "event": "ended", "call": ended, "requester_told": requester_told }))
+    }
+
+    /// Ends an agent's call with its farewell and summary, then keeps it in the history and tells the person.
+    pub(super) async fn end_agent_call(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        call_id: &str,
+        conversation: &AgentConversation,
+        farewell: Option<&str>,
+        summary: &str,
+    ) -> Result<CallSnapshot, DaemonError> {
         // A call the kernel ended (its voice stopped) is in the history before its summary is added.
         self.publish_calls(Vec::new()).await;
         let ended = match self
             .owned
             .calls
-            .agent_hang_up(&call_id, farewell.as_deref(), &summary)
+            .agent_hang_up(call_id, farewell, summary)
             .await?
         {
             AgentHangUp::Ended(call) => *call,
@@ -486,7 +567,7 @@ impl KernelRuntimeState {
                 let (mut call, _) = self
                     .owned
                     .durable_state_store
-                    .call(&call_id)?
+                    .call(call_id)?
                     .ok_or_else(|| refusal("call_not_found", "The call is not in the history."))?;
                 call.audit.summary = Some(summary.trim().to_string());
                 call
@@ -495,14 +576,11 @@ impl KernelRuntimeState {
         // Read after the farewell was said: the transcript ends with the agent's last words.
         let mut ended = ended;
         ended.audit.tools_used = conversation.tools_used();
+        ended.audit.voice_timing = conversation.voice_timing();
         self.store_call(&ended, &conversation.lines_after(0));
         self.owned.calls.changes().record_change();
-        self.call_summary_notice(&agent.session, &agent.agent_id, &ended);
-        let requester_told = match requester {
-            Some(requester) => Some(self.tell_requester(token, agent, &requester, &ended).await),
-            None => None,
-        };
-        Ok(serde_json::json!({ "event": "ended", "call": ended, "requester_told": requester_told }))
+        self.call_summary_notice(session, agent_id, &ended, conversation.live_voice_failure());
+        Ok(ended)
     }
 
     /// The agent that asked for the call gets one message from the call agent: the outcome and the summary.
@@ -577,10 +655,30 @@ impl KernelRuntimeState {
         ReasonArgs { reason }: ReasonArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let (call_id, conversation) = self.bound_call(agent)?;
+        if conversation.has_agent_failed() {
+            return Err(refusal(
+                "call_handing_over",
+                "The kernel is already handing this call over.",
+            ));
+        }
+        conversation.note(&format!(
+            "The agent asked you to take over: {}",
+            reason.trim()
+        ));
+        let outcome = self.hand_over_call(&call_id, reason.trim()).await?;
+        Ok(serde_json::json!({ "outcome": outcome.as_str() }))
+    }
+
+    /// Asks the person to take the call over (the hand-over card on every client); waits for their answer.
+    pub(super) async fn hand_over_call(
+        &self,
+        call_id: &str,
+        reason: &str,
+    ) -> Result<HandOver, DaemonError> {
         let call = self
             .owned
             .calls
-            .open_call(&call_id)
+            .open_call(call_id)
             .ok_or_else(|| refusal("call_not_active", "The call ended."))?;
         let copy = |key: &str, values: &[(&str, &str)]| {
             super::calls_runtime::card_copy(HAND_OVER_CARD_TYPE, key, values)
@@ -596,7 +694,7 @@ impl KernelRuntimeState {
                 config.daemon_id
             ),
             card.title(HAND_OVER_CARD_TYPE),
-            copy("message", &[("reason", reason.trim())]),
+            copy("message", &[("reason", reason)]),
             vec![
                 RuntimeInteractionChoice::new(
                     "take_over",
@@ -609,10 +707,6 @@ impl KernelRuntimeState {
         )
         .with_call(card)
         .with_timeout_sec(HAND_OVER_CARD_SECONDS);
-        conversation.note(&format!(
-            "The agent asked you to take over: {}",
-            reason.trim()
-        ));
         let answer = self
             .create_kernel_operation_interaction(
                 InteractionSurface::named(HAND_OVER_CARD_TYPE),
@@ -627,36 +721,35 @@ impl KernelRuntimeState {
                     let actor = CallActor::Person {
                         client: "hand-over card".into(),
                     };
-                    let call = if self.owned.calls.take_pending_remote_card(&call_id) {
+                    let call = if self.owned.calls.take_pending_remote_card(call_id) {
                         self.owned
                             .calls
-                            .take_over_for_remote(&call_id, actor)
+                            .take_over_for_remote(call_id, actor)
                             .await?
                     } else {
-                        self.owned.calls.take_over(&call_id, actor).await?
+                        self.owned.calls.take_over(call_id, actor).await?
                     };
                     self.publish_calls(vec![call]).await;
-                    "accepted"
+                    HandOver::Accepted
                 }
-                Some(_) => "declined",
-                None => "no_answer",
+                Some(_) => HandOver::Declined,
+                None => HandOver::NoAnswer,
             },
-            None => "no_answer",
+            None => HandOver::NoAnswer,
         };
-        Ok(serde_json::json!({ "outcome": outcome }))
+        Ok(outcome)
     }
 
-    /// The notice the person reads after an agent's call: who, how long, and the agent's summary.
+    /// The notice the person reads after an agent's call: who, how long, the agent's summary, and why the live voice
+    /// did not carry the call when it failed.
     fn call_summary_notice(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
         call: &CallSnapshot,
+        live_failure: Option<String>,
     ) {
-        let who = call
-            .number
-            .clone()
-            .unwrap_or_else(|| "an unknown caller".into());
+        let who = super::calls_runtime::call_peer_label(call);
         let minutes = call
             .ended_at_ms
             .zip(call.answered_at_ms)
@@ -665,13 +758,19 @@ impl KernelRuntimeState {
         let owner = self.owned.config_projection.local_owner_user_id();
         let notice = crate::runtime::person_inbox::PersonNotice {
             title: format!("Call with {who}, {minutes} min"),
-            body: match (&call.audit.summary, call.audit.guidance.is_empty()) {
-                (summary, true) => summary.clone(),
-                (summary, false) => Some(format!(
-                    "{}\nYour guidance: {}",
-                    summary.as_deref().unwrap_or(""),
-                    call.audit.guidance.join(" / ")
-                )),
+            body: {
+                let mut body = call.audit.summary.clone().unwrap_or_default();
+                if !call.audit.guidance.is_empty() {
+                    body.push_str(&format!(
+                        "\nYour guidance: {}",
+                        call.audit.guidance.join(" / ")
+                    ));
+                }
+                if let Some(failure) = live_failure {
+                    body.push_str(&format!("\n{failure}"));
+                }
+                let body = body.trim().to_string();
+                (!body.is_empty()).then_some(body)
             },
             link: None,
             priority: Default::default(),

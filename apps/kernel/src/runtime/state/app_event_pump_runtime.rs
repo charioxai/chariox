@@ -316,6 +316,7 @@ fn classify_failure(error: &AppEventDeliveryError) -> Option<AppEventClassificat
             | AppAutomationError::Storage(
                 DaemonError::WorkflowNotFound { .. }
                 | DaemonError::WorkflowEndpointNotFound { .. }
+                | DaemonError::WorkflowPublicationNotFound { .. }
                 | DaemonError::InvalidWorkflowGraphReference { .. },
             ),
         ) => Some(TargetGone),
@@ -374,6 +375,13 @@ mod tests {
             DaemonError::WorkflowNotFound {
                 session_id: "s".into(),
                 workflow_id: "w".into(),
+            }
+        )));
+        // Row 1115: a deleted publication is gone too, not a storage hiccup to retry.
+        assert!(gone(AppAutomationError::Storage(
+            DaemonError::WorkflowPublicationNotFound {
+                session_id: "s".into(),
+                publication_ref: "p".into(),
             }
         )));
         // A deleted queue fails queue resolution with an invalid graph reference.

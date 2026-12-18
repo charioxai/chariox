@@ -273,10 +273,10 @@ pub(super) fn selected_environment(
     state: &KernelRuntimeState,
     record: &Record,
 ) -> Result<BTreeMap<String, Zeroizing<String>>, DaemonError> {
-    let session = state.owned.session_store.get_session(&record.room_id)?;
     if record.request.env.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let session = state.owned.session_store.get_session(&record.room_id)?;
     let project = state
         .owned
         .session_store
@@ -370,10 +370,10 @@ impl KernelRuntimeState {
         } else {
             match selected_environment(self, &record) {
                 Err(error) => Err(error),
-                Ok(_) if record.runs_for_lease(&wake) && *cancelled.borrow() => {
+                Ok(_) if record.saved_only(&wake) && *cancelled.borrow() => {
                     Ok(cancelled_result(&record))
                 }
-                Ok(environment) if record.runs_for_lease(&wake) => {
+                Ok(environment) if record.saved_only(&wake) => {
                     self.run_local_job(&mut record, &environment, &mut output, &mut cancelled)
                         .await
                 }
@@ -419,7 +419,7 @@ impl KernelRuntimeState {
                 source_kind: "job_output".into(),
                 media_type: Some("text/plain".into()),
                 enqueue_archive: false,
-                session_id: Some(record.room_id.clone()),
+                session_id: (!record.is_owners()).then(|| record.room_id.clone()),
                 attachment_id: None,
                 workspace_id: None,
                 worktree_path: Some(record.workspace.to_string_lossy().into_owned()),
@@ -676,17 +676,24 @@ impl KernelRuntimeState {
         if matches!(release, Some(super::held::HeldRelease::Deleted)) {
             self.mark_held_job_deleted(record);
         }
+        // A held machine that is being released takes its command with it: there is nothing to
+        // stop by name, and the release notice below is the one thing to say about it.
+        let machine_going = release.is_some();
         let result = match result {
             Err(_) if cancelled && record.deleted => Ok(cancelled_result(record)),
             Err(_) if cancelled => {
-                self.stop_named_command(record).await;
-                uncollected_stop(self, record, output, JobOutcome::Cancelled)
+                if !machine_going {
+                    self.stop_named_command(record).await;
+                }
+                uncollected_stop(self, record, output, JobOutcome::Cancelled, machine_going)
             }
             Err(error) if record.remote.awaits_command() => {
                 // Its end was never read: stop it by deleting its worker (a held machine is not
                 // deleted, so its command is stopped by name); nothing is collected.
-                if let Some(notice) = self.stop_named_command(record).await {
-                    let _ = output.push(self, &record.room_id, notice.as_bytes(), true);
+                if !machine_going {
+                    if let Some(notice) = self.stop_named_command(record).await {
+                        let _ = output.push(self, &record.room_id, notice.as_bytes(), true);
+                    }
                 }
                 self.give_up_pending_return(record);
                 Err(error)
@@ -694,7 +701,10 @@ impl KernelRuntimeState {
             result => result,
         };
         let mut result = result.unwrap_or_else(|error| {
-            let _ = output.push(self, &record.room_id, error.to_string().as_bytes(), true);
+            // The release notice says why the job ended; a machine-released error would repeat it.
+            if !(machine_going && is_machine_removed_error(&error)) {
+                let _ = output.push(self, &record.room_id, error.to_string().as_bytes(), true);
+            }
             failed(record, "Job failed; see the protected output log".into())
         });
         if let Some(release) = release {
@@ -1019,7 +1029,7 @@ impl KernelRuntimeState {
         let outcome = match end {
             RemoteCommandEnd::Finished(outcome) => outcome,
             RemoteCommandEnd::Uncollected(outcome) => {
-                return uncollected_stop(self, record, output, outcome);
+                return uncollected_stop(self, record, output, outcome, false);
             }
         };
         note_failed_end(self, record, output, &outcome)?;
@@ -1090,33 +1100,43 @@ impl KernelRuntimeState {
                 progress.stopped = Some(outcome);
             }
             if last_samples.elapsed() >= Duration::from_secs(1) {
-                if let Ok(mut samples) = remote.samples().await {
-                    for sample in &mut samples {
-                        sample.owner =
-                            crate::runtime::process_resources::SessionProcessOwner::Agent(
-                                record.agent_id.clone(),
-                            );
-                        sample.process.process_id =
-                            format!("{}:{}", record.job_id, sample.process.process_id);
-                        sample.placement = Some(crate::local::RemoteJobPlacement {
-                            machine_label: record.machine_label.clone().unwrap_or_default(),
-                            address: record.address.clone(),
-                        });
+                let samples = self
+                    .unless_held_machine_goes(record, remote.samples())
+                    .await;
+                match samples {
+                    Err(error) if is_held_release(&error) => return Err(error),
+                    Ok(mut samples) => {
+                        for sample in &mut samples {
+                            sample.owner =
+                                crate::runtime::process_resources::SessionProcessOwner::Agent(
+                                    record.agent_id.clone(),
+                                );
+                            sample.process.process_id =
+                                format!("{}:{}", record.job_id, sample.process.process_id);
+                            sample.placement = Some(crate::local::RemoteJobPlacement {
+                                machine_label: record.machine_label.clone().unwrap_or_default(),
+                                address: record.address.clone(),
+                            });
+                        }
+                        if let Some(driver) = &self.job_wake_driver {
+                            driver
+                                .remote_samples
+                                .lock()
+                                .expect("remote job samples")
+                                .insert(record.job_id.clone(), samples);
+                        }
+                        self.owned
+                            .session_projection
+                            .record_session_change(&record.room_id);
                     }
-                    if let Some(driver) = &self.job_wake_driver {
-                        driver
-                            .remote_samples
-                            .lock()
-                            .expect("remote job samples")
-                            .insert(record.job_id.clone(), samples);
-                    }
-                    self.owned
-                        .session_projection
-                        .record_session_change(&record.room_id);
+                    Err(_) => {}
                 }
                 last_samples = tokio::time::Instant::now();
             }
-            match remote.read(exec_id, progress.cursor).await {
+            match self
+                .unless_held_machine_goes(record, remote.read(exec_id, progress.cursor))
+                .await
+            {
                 Ok(page) => {
                     disconnected = None;
                     last_service_check = None;
@@ -1136,6 +1156,9 @@ impl KernelRuntimeState {
                 Err(error) => {
                     if let Some(outcome) = progress.stopped {
                         return Ok(RemoteCommandEnd::Uncollected(outcome));
+                    }
+                    if is_held_release(&error) {
+                        return Err(error);
                     }
                     let since = disconnected.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= WORKER_PATIENCE {
@@ -1185,6 +1208,56 @@ impl KernelRuntimeState {
         }
         None
     }
+}
+
+impl KernelRuntimeState {
+    /// Awaits one request to a held machine's kernel. A machine that is released or deleted stops
+    /// answering, and the request would wait out the gateway's deadline; so once the request has
+    /// waited `WORKER_REMOVAL_CHECK_INTERVAL`, the machine service is asked at that interval whether
+    /// the machine is going, and the request ends with the release when it is. A request that
+    /// answers in time (every normal read) costs the service nothing, and a machine that is only
+    /// out of reach keeps its request until the gateway gives up, as before. A job's own worker is
+    /// not affected.
+    async fn unless_held_machine_goes<T>(
+        &self,
+        record: &Record,
+        request: impl std::future::Future<Output = Result<T, DaemonError>>,
+    ) -> Result<T, DaemonError> {
+        if !matches!(
+            record.request.machine,
+            Some(JobMachineTarget::Allocation(_))
+        ) {
+            return request.await;
+        }
+        let going = async {
+            loop {
+                tokio::time::sleep(WORKER_REMOVAL_CHECK_INTERVAL).await;
+                if let Some(release) = self.held_job_release(record).await {
+                    return release;
+                }
+            }
+        };
+        tokio::select! {
+            answer = request => answer,
+            release = going => Err(held_release_error(release)),
+        }
+    }
+}
+
+/// The held machine is being released or was: the job ends with the same error the reconnect
+/// check gives (`remote_machine_removed`), so its release notice is said once
+/// (`complete_remote_job`).
+fn held_release_error(release: super::held::HeldRelease) -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "machine_released".into(),
+        message: release.notice().trim().into(),
+    }
+}
+
+/// A request to the machine's kernel never answers with this code: only the machine service's
+/// answer does, so the read loop ends at once instead of reconnecting.
+fn is_held_release(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::MachineRequest { code, .. } if code == "machine_released")
 }
 
 fn is_machine_removed_error(error: &DaemonError) -> bool {
@@ -1342,9 +1415,11 @@ fn uncollected_stop(
     record: &mut Record,
     output: &mut Output,
     outcome: JobOutcome,
+    machine_going: bool,
 ) -> Result<JobResult, DaemonError> {
-    // Only a command that was opened can still run on a held machine.
-    let command_opened = matches!(record.remote, RemoteStage::Running { .. });
+    // Only a command that was opened can still run on a held machine, and only while the machine
+    // itself is not being released.
+    let command_opened = matches!(record.remote, RemoteStage::Running { .. }) && !machine_going;
     state.give_up_pending_return(record);
     let notice = if outcome == JobOutcome::TimeLimit {
         "Time limit reached. Command output is partial and returned files are unavailable.\n"

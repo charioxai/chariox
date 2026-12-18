@@ -508,6 +508,9 @@ impl KernelRuntimeState {
                 {
                     let _ = self.fail_prompt_dispatch(dispatch, error).await;
                 }
+            } else {
+                self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
+                    .await;
             }
             if cancellation.queue_head_deferred {
                 Box::pin(
@@ -994,6 +997,10 @@ impl KernelRuntimeState {
         if provider_run.turn_substitute().is_some() && !started_next_on_run {
             // The substitute served only this turn; the next starts on the agent's profile.
             self.retire_owned_provider_run_after_terminal_failure(session_id, provider_run_id)
+                .await;
+        }
+        if !started_next_on_run {
+            self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
                 .await;
         }
         if defer_queued_prompt
