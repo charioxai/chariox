@@ -125,6 +125,21 @@ impl<T: Send> state::HostWithStore<T> for HasSelf<Host> {
         accessor: &Accessor<T, Self>,
         tx: state::Transaction,
     ) -> Result<state::Committed, AppError> {
+        Self::transact_bounded(
+            accessor,
+            tx,
+            state::CommitWindow {
+                not_before_ms: None,
+                before_ms: None,
+            },
+        )
+        .await
+    }
+    async fn transact_bounded(
+        accessor: &Accessor<T, Self>,
+        tx: state::Transaction,
+        window: state::CommitWindow,
+    ) -> Result<state::Committed, AppError> {
         assert_eq!(tx.schema_version, 0, "template has no declared migration");
         accessor.with(|mut access| {
             let host = access.get();
@@ -135,6 +150,20 @@ impl<T: Send> state::HostWithStore<T> for HasSelf<Host> {
                         code: "CONFLICT".into(),
                         message: check.key,
                         retryable: Some(true),
+                    });
+                }
+            }
+            if window.not_before_ms.is_some() || window.before_ms.is_some() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                if window.not_before_ms.is_some_and(|lo| now_ms < lo)
+                    || window.before_ms.is_some_and(|hi| now_ms >= hi)
+                {
+                    return Err(AppError {
+                        code: "COMMIT_WINDOW_EXPIRED".into(),
+                        message: "App state commit window expired".into(),
+                        retryable: Some(false),
                     });
                 }
             }

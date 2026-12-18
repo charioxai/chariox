@@ -83,12 +83,12 @@ pub(super) fn generate_manifest(
         idempotent_tools: Vec::new(),
         runtime,
         build,
-        ui: crate::Ui {
+        ui: (!options.ui_entry.trim().is_empty()).then_some(crate::Ui {
             entry: options.ui_entry,
             agent_panel: None,
             window_mode: None,
             links: Vec::new(),
-        },
+        }),
         tools: options.tools,
         events: options.events,
         actions: options.actions,

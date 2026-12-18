@@ -4,13 +4,48 @@
 export const CALL = 'chariox.app-view.call';
 export const RESULT = 'chariox.app-view.result';
 export const FOOTER_ACTION = 'chariox.app-view.footer-action';
+export const DICTATION = 'chariox.app-view.dictation';
 export const NAVIGATE = 'chariox.app-view.navigate';
 export const EXTERNAL_FILES = 'chariox.app-view.external-files';
 export const BEFORE_UPDATE = 'chariox.app-view.before-update';
+export const BEFORE_CLOSE = 'chariox.app-view.before-close';
+export const BEFORE_CLOSE_DONE = 'chariox.app-view.before-close-done';
+export const BEFORE_CLOSE_CANCEL = 'chariox.app-view.before-close-cancel';
+export const BEFORE_CLOSE_CANCELLED = 'chariox.app-view.before-close-cancelled';
+export const BEFORE_CLOSE_RESUME = 'chariox.app-view.before-close-resume';
+export const UNSAVED_STATE = 'chariox.app-view.unsaved-state';
 export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
 export const HANDOFF_ABORT = 'chariox.app-view.handoff-abort';
 export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
+export const THEME = 'chariox.app-view.theme';
+
+// Public App theme contract: light/dark + palette colours only.
+export const APP_PUBLIC_THEME_TOKENS = Object.freeze([
+  'ink', 'muted',
+  'paper', 'panel', 'desktop', 'line',
+  'accent', 'on-accent', 'action-fill', 'action-label',
+  'surface-selected', 'surface-hover',
+  'status-idle', 'status-unread', 'status-waiting', 'warning', 'danger',
+]);
+
+// Built-in App extension: shell surfaces, glass washes, rims, blur, and radii (never exposed to third-party Apps).
+const APP_BUILTIN_ONLY_THEME_TOKENS = Object.freeze([
+  'call-decline-fill', 'call-action-label',
+  'chrome', 'frame-surface', 'window-header-surface',
+  'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
+  'mist', 'glass', 'lens', 'body-glass', 'card-glass',
+  'frost', 'edge', 'panel-edge', 'shine', 'lift',
+  'frame-curve', 'pane-curve', 'button-curve', 'cut',
+]);
+export const APP_THEME_TOKENS = Object.freeze([
+  ...APP_PUBLIC_THEME_TOKENS,
+  ...APP_BUILTIN_ONLY_THEME_TOKENS,
+]);
+const allowedThemeTokens = new Set(APP_THEME_TOKENS);
+const SAFE_THEME_LOOK_PATTERN = /^[a-z0-9-]{1,48}$/;
+const SAFE_THEME_VALUE_PATTERN = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/;
+const UNSAFE_THEME_KEYWORD_PATTERN = /\b(?:url|import|expression|behavior|var|attr|env)\b/i;
 
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
@@ -264,12 +299,26 @@ function validateDraftPayload(raw, code) {
   }
 }
 
+const DICTATION_ACTIONS = new Set(['toggle', 'stop', 'cancel']);
+const DICTATION_PHASES = new Set(['idle', 'listening', 'transcribing']);
+
+export function parseDictationInput(input) {
+  const action = typeof input === 'string' ? input : (plain(input) ? input.action : null);
+  if (typeof action !== 'string' || !DICTATION_ACTIONS.has(action)) {
+    throw coded('INVALID_DICTATION', 'dictation action must be toggle, stop, or cancel');
+  }
+  return { action };
+}
+
 export function validateReservedCall(method, input) {
   if (method === 'chariox.ui.setFooter') {
     return { method: 'chariox.ui.setFooter', input: parseFooterInput(input) };
   }
   if (method === 'chariox.ui.setAgentPane' || method === 'chariox.ui.setAgentPanel') {
     return { method: 'chariox.ui.setAgentPane', input: parseAgentPaneInput(input) };
+  }
+  if (method === 'chariox.ui.dictation') {
+    return { method: 'chariox.ui.dictation', input: parseDictationInput(input) };
   }
   if (method === 'chariox.view.prepareReady') {
     if (!plain(input)) throw coded('INVALID_HANDOFF', 'prepareReady requires an object');
@@ -517,6 +566,21 @@ export function readHostEvent(data) {
     if (data.pressed !== undefined && typeof data.pressed !== 'boolean') return null;
     return data.pressed !== undefined ? { type: FOOTER_ACTION, id: data.id, pressed: data.pressed } : { type: FOOTER_ACTION, id: data.id };
   }
+  if (data.type === DICTATION) {
+    const allowed = new Set(['type', 'phase', 'partialText', 'words', 'error']);
+    for (const k of Object.keys(data)) if (!allowed.has(k)) return null;
+    if (typeof data.phase !== 'string' || !DICTATION_PHASES.has(data.phase)) return null;
+    if (data.partialText !== undefined && (typeof data.partialText !== 'string' || data.partialText.length > 16384)) return null;
+    if (data.words !== undefined && (typeof data.words !== 'string' || data.words.length > 65536)) return null;
+    if (data.error !== undefined && data.error !== null && (typeof data.error !== 'string' || data.error.length > 1024)) return null;
+    return {
+      type: DICTATION,
+      phase: data.phase,
+      ...(data.partialText !== undefined ? { partialText: data.partialText } : {}),
+      ...(data.words !== undefined ? { words: data.words } : {}),
+      ...(data.error !== undefined ? { error: data.error } : {}),
+    };
+  }
   if (data.type === NAVIGATE) {
     const keys = Object.keys(data).sort().join();
     if (keys !== 'params,route,type' && keys !== 'route,type') return null;
@@ -528,6 +592,18 @@ export function readHostEvent(data) {
   }
   if (data.type === EXTERNAL_FILES) {
     return readExternalFilesEvent(data);
+  }
+  if (data.type === BEFORE_CLOSE) {
+    if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE, id: data.id };
+    return null;
+  }
+  if (data.type === BEFORE_CLOSE_CANCEL) {
+    if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE_CANCEL, id: data.id };
+    return null;
+  }
+  if (data.type === BEFORE_CLOSE_RESUME) {
+    if (sameKeys(data, 'id,type') && callNumber(data.id)) return { type: BEFORE_CLOSE_RESUME, id: data.id };
+    return null;
   }
   if (data.type === BEFORE_UPDATE) {
     if (!sameKeys(data, 'deadline_ms,generation,handoff_id,next_generation,type')) return null;
@@ -597,7 +673,82 @@ export function readHostEvent(data) {
     if (typeof data.handoff_id !== 'string' || !SAFE_ID_PATTERN.test(data.handoff_id)) return null;
     return { type: HANDOFF_ABORT, handoff_id: data.handoff_id };
   }
+  if (data.type === THEME) {
+    const keys = Object.keys(data).sort().join();
+    if (keys !== 'base,look,tokens,type' && keys !== 'base,tokens,type' && keys !== 'base,look,type' && keys !== 'base,type') return null;
+    return readThemePayload(data);
+  }
   return null;
+}
+
+function isSafeThemeValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!SAFE_THEME_VALUE_PATTERN.test(trimmed) || UNSAFE_THEME_KEYWORD_PATTERN.test(trimmed) || trimmed.includes('//')) return false;
+  let depth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export function readThemePayload(raw) {
+  if (!plain(raw)) return null;
+  if (raw.base !== 'light' && raw.base !== 'dark') return null;
+  let look;
+  if (raw.look !== undefined) {
+    if (typeof raw.look !== 'string' || !SAFE_THEME_LOOK_PATTERN.test(raw.look)) return null;
+    look = raw.look;
+  }
+  const tokens = {};
+  if (raw.tokens !== undefined) {
+    if (!plain(raw.tokens)) return null;
+    for (const [name, value] of Object.entries(raw.tokens)) {
+      if (!allowedThemeTokens.has(name) || !isSafeThemeValue(value)) return null;
+      tokens[name] = value.trim();
+    }
+  }
+  return look !== undefined ? { type: THEME, base: raw.base, look, tokens } : { type: THEME, base: raw.base, tokens };
+}
+
+export function normalizeThemePayload(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean) throw coded('INVALID_THEME', 'Theme must specify base ("light" or "dark") and safe Chariox theme tokens');
+  return clean;
+}
+
+/**
+ * Scopes a validated theme payload to either the full built-in contract (including look ID,
+ * glass washes, blur, rims, and radii) or the public third-party contract (light/dark + palette colours only).
+ */
+export function filterThemePayload(raw, { builtIn = false } = {}) {
+  const clean = readThemePayload(raw);
+  if (!clean) return null;
+  if (builtIn) return clean;
+  const publicTokens = {};
+  for (const name of APP_PUBLIC_THEME_TOKENS) {
+    if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
+      publicTokens[name] = clean.tokens[name];
+    }
+  }
+  return { type: THEME, base: clean.base, tokens: publicTokens };
+}
+
+export function themeStylesheetHref(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean) return null;
+  // Expose presentation tokens only: do not force color-scheme or body colours so
+  // third-party Apps that do not opt in keep their own default styling unchanged.
+  const declarations = [`--chariox-theme:${clean.base}`];
+  for (const name of APP_THEME_TOKENS) {
+    if (Object.prototype.hasOwnProperty.call(clean.tokens, name)) {
+      declarations.push(`--chariox-${name}:${clean.tokens[name]}`);
+    }
+  }
+  const css = `:root{${declarations.join(';')}}`;
+  return 'data:text/css;base64,' + encodeBase64(encoder.encode(css));
 }
 
 function readCallDraftRef(raw) {
@@ -658,6 +809,37 @@ export function readCall(data) {
   return Object.keys(options).length > 0
     ? { id: data.id, method: data.method, input: data.input, options }
     : { id: data.id, method: data.method, input: data.input };
+}
+
+export function readBeforeCloseDone(data) {
+  if (!plain(data) || data.type !== BEFORE_CLOSE_DONE || typeof data.ok !== 'boolean') return null;
+  for (const key of Object.keys(data)) {
+    if (key !== 'type' && key !== 'ok' && key !== 'id' && key !== 'reason' && key !== 'dirty' && key !== 'draft') return null;
+  }
+  if (data.id !== undefined && !callNumber(data.id)) return null;
+  if (data.reason !== undefined && (typeof data.reason !== 'string' || data.reason.length > 512)) return null;
+  if (data.dirty !== undefined && typeof data.dirty !== 'boolean') return null;
+  if (data.draft !== undefined && (typeof data.draft !== 'string' || encoder.encode(data.draft).length > MAX_HOST_DRAFT_BYTES)) return null;
+  return {
+    type: BEFORE_CLOSE_DONE,
+    ok: data.ok,
+    ...(data.id !== undefined ? { id: data.id } : {}),
+    ...(data.reason !== undefined ? { reason: data.reason } : {}),
+    ...(data.dirty !== undefined ? { dirty: data.dirty } : {}),
+    ...(data.draft !== undefined ? { draft: data.draft } : {}),
+  };
+}
+
+export function readBeforeCloseCancelled(data) {
+  if (!plain(data) || data.type !== BEFORE_CLOSE_CANCELLED || !sameKeys(data, 'id,type')) return null;
+  if (!callNumber(data.id)) return null;
+  return { type: BEFORE_CLOSE_CANCELLED, id: data.id };
+}
+
+export function readUnsavedState(data) {
+  if (!plain(data) || data.type !== UNSAVED_STATE || !sameKeys(data, 'dirty,type')) return null;
+  if (typeof data.dirty !== 'boolean') return null;
+  return { type: UNSAVED_STATE, dirty: data.dirty };
 }
 
 export function readAnswer(data) {
@@ -816,13 +998,29 @@ export function serveCalls(port, call) {
 }
 
 /** Host side: forward the page's calls & verified chunks to the client, and forward validated client answers & push events to the page. */
-export function relayCalls(app, client) {
+export function relayCalls(app, client, options = {}) {
+  const includeBuiltinTheme = options?.includeBuiltinTheme !== false;
   const waiting = new Map();
   let next = 0, stopped = false;
   app.onmessage = event => {
     if (plain(event.data) && event.data.type === HANDOFF_DRAFT_CHUNK) {
       const chunk = readDraftChunk(event.data);
       if (chunk) client.postMessage(chunk);
+      return;
+    }
+    if (plain(event.data) && event.data.type === BEFORE_CLOSE_DONE) {
+      const done = readBeforeCloseDone(event.data);
+      if (done) client.postMessage(done);
+      return;
+    }
+    if (plain(event.data) && event.data.type === BEFORE_CLOSE_CANCELLED) {
+      const cancelled = readBeforeCloseCancelled(event.data);
+      if (cancelled) client.postMessage(cancelled);
+      return;
+    }
+    if (plain(event.data) && event.data.type === UNSAVED_STATE) {
+      const state = readUnsavedState(event.data);
+      if (state) client.postMessage(state);
       return;
     }
     const request = readCall(event.data);
@@ -863,7 +1061,13 @@ export function relayCalls(app, client) {
       return;
     }
     const pushEvent = readHostEvent(event.data);
-    if (pushEvent) app.postMessage(pushEvent);
+    if (pushEvent) {
+      app.postMessage(
+        pushEvent.type === THEME && !includeBuiltinTheme
+          ? filterThemePayload(pushEvent, { builtIn: false })
+          : pushEvent,
+      );
+    }
   };
   return () => {
     if (stopped) return;

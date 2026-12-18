@@ -1,7 +1,7 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 VAUDIT S2: Vault capture from a command and
 //! use as env/stdin through the real MCP router and real child processes.
 //! Live provider acceptance is the separate drill.
-use super::tests::{fixture, Fixture};
+use super::tests::{fixture, fixture_with_options, Fixture};
 use super::vault_tests::{call, elevated, names, owner_unlocks, unlock, vault_path};
 use super::*;
 use serde_json::{json, Value};
@@ -12,6 +12,8 @@ const USE_ENV: &str = "chariox.vault.use_env";
 const CAPTURE_FILE: &str = "chariox.vault.capture_file";
 const WRITE_FILE: &str = "chariox.vault.write_file";
 const COPY_FOR_USE: &str = "chariox.vault.copy_for_use";
+const ROOM_RUN_COMMAND: &str = "chariox.room.run_command";
+const COMMANDS_DOCS: &str = "chariox.commands.docs";
 const REMOVE_CAPTURE: &str = "chariox.vault.remove_capture";
 const VAULT_GENERATE: &str = "chariox.vault.generate";
 const SECRET: &str = "sk_test_51CaptureValue9f8e7d";
@@ -1848,6 +1850,7 @@ async fn owner_create_command_secret(f: &Fixture, name: &str, value: &str) -> St
                 name: "GH_TOKEN".into(),
                 origin: "https://github.com".into(),
             },
+            extra_targets: Vec::new(),
             value_kind: crate::config::VaultValueKind::Secret,
         },
         value: VaultPassphrase::new(value),
@@ -2014,6 +2017,7 @@ async fn remove_capture_refuses_owner_generated_and_foreign_vault_copies() {
                             target: crate::config::VaultUseTarget::Site {
                                 origin: "https://api.github.com".into(),
                             },
+                            extra_targets: Vec::new(),
                             value_kind: crate::config::VaultValueKind::Secret,
                         }),
                         created_by_kind: Some("vault_copy".into()),
@@ -2052,5 +2056,511 @@ async fn remove_capture_refuses_owner_generated_and_foreign_vault_copies() {
             "{refused_id} must remain in registry after refusal"
         );
     }
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+async fn owner_vault_dispatch(
+    f: &Fixture,
+    request: crate::local::OwnerVaultRequest,
+) -> Result<crate::local::OwnerVaultResult, DaemonError> {
+    use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    let req = LocalDaemonRequest::OwnerVault(request);
+    let caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    let command = KernelCommand::from_local_request_with_caller(
+        "owner-vault-test",
+        KernelCommandSource::LocalCli,
+        caller,
+        None,
+        None,
+        &req,
+    );
+    match f.router.dispatch(command, req).await? {
+        LocalDaemonResponse::OwnerVault { result } => Ok(result),
+        other => panic!("expected OwnerVault response, got {other:?}"),
+    }
+}
+
+async fn vault_uses_line(f: &Fixture, command: &str) -> Result<Value, Value> {
+    let res = Box::pin(f.router.dispatch_authenticated_runtime_tool_call(
+        "sudo-fixture-bearer",
+        ROOM_RUN_COMMAND,
+        json!({ "command": command }),
+    ))
+    .await
+    .map_err(|error| json!(error.to_string()))?;
+    if res.ok {
+        Ok(res.payload)
+    } else {
+        Err(res.payload)
+    }
+}
+
+async fn vault_uses_cmd(f: &Fixture, action: &str, body: Value) -> Result<Value, Value> {
+    vault_uses_line(f, &format!("vault uses {action} '{body}'")).await
+}
+
+#[tokio::test]
+async fn row_1064_agent_adds_uses_exercises_env_http_file_and_rotates_once() {
+    use crate::config::{VaultUseBinding, VaultUseTarget};
+    use crate::local::{OwnerVaultRequest, OwnerVaultResult, VaultPassphrase};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    crate::test_support::isolated_env_test!();
+    let f = fixture_with_options(None, true);
+    unlock(&f);
+    assert!(
+        !names(&f).iter().any(|name| name == "chariox.vault.uses"),
+        "vault uses must be an on-demand room command, not a listed tool"
+    );
+    let docs = call(&f, COMMANDS_DOCS, json!({ "command": "vault uses" }))
+        .await
+        .unwrap();
+    assert_eq!(docs["name"], "vault uses", "vault uses doc: {docs}");
+    assert_ne!(
+        docs["metaagent_policy"], "deny",
+        "vault uses must be admitted on regular room surface: {docs}"
+    );
+
+    // Local HTTP server that records each Authorization header and echoes it back to test scrubbing.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let http_origin = format!("http://127.0.0.1:{port}");
+    let seen_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_headers.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let auth = req
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("")
+                .to_string();
+            seen_clone.lock().unwrap().push(auth.clone());
+            let body = format!("{{\"echo\":\"{auth}\"}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // 1. Owner creates ONE Password entry bound to console.twilio.test.
+    let OwnerVaultResult::Saved { id } = owner_vault_dispatch(
+        &f,
+        OwnerVaultRequest::Create {
+            name: "twilio-test".into(),
+            kind: "Password".into(),
+            use_binding: VaultUseBinding::single(VaultUseTarget::Site {
+                origin: "https://console.twilio.test".into(),
+            }),
+            value: VaultPassphrase::new("sk-twilio-v1-secret-999"),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Saved");
+    };
+
+    // 2. Agent adds command_environment, http_header, and workspace file uses to the SAME entry.
+    let env_file = workspace(&f).join(".twilio.env");
+    let env_file_str = env_file.to_str().unwrap().to_string();
+    let add_env = vault_uses_cmd(
+        &f,
+        "add",
+        json!({
+            "credential_id": "twilio-test",
+            "target": {"kind": "command_environment", "name": "TWILIO_AUTH_TOKEN", "origin": "https://api.twilio.test"}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_env["credential_id"], id);
+    assert_eq!(add_env["changed"], true);
+    assert!(!add_env.to_string().contains("sk-twilio-v1-secret-999"));
+    // Idempotent second add (case-insensitive command and unquoted JSON rest-of-line).
+    let add_env_again = vault_uses_line(
+        &f,
+        &format!(
+            "VAULT USES ADD {}",
+            json!({
+                "credential_id": id,
+                "target": {"kind": "command_environment", "name": "TWILIO_AUTH_TOKEN", "origin": "https://api.twilio.test"}
+            })
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_env_again["changed"], false);
+
+    let add_http = vault_uses_cmd(
+        &f,
+        "add",
+        json!({
+            "credential_id": id,
+            "target": {"kind": "http_header", "origin": http_origin}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_http["changed"], true);
+
+    let add_file = vault_uses_cmd(
+        &f,
+        "add",
+        json!({
+            "credential_id": id,
+            "target": {"kind": "file", "path": env_file_str}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(add_file["changed"], true);
+
+    // 3. Exercise command env, HTTP header, workspace file, and browser validation on the ONE entry.
+    let env_out = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.twilio.test",
+            "argv": ["/bin/sh", "-c", "printf '%s|%s' \"$TWILIO_AUTH_TOKEN\" \"$(printf '%s' \"$TWILIO_AUTH_TOKEN\" | wc -c | tr -d ' ')\""],
+            "env": {"TWILIO_AUTH_TOKEN": id}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env_out["exit_code"], 0);
+    assert_eq!(env_out["stdout"], format!("[vault:{id}]|23"));
+    // Wrong env name or wrong origin is refused.
+    assert!(call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://console.twilio.test",
+            "argv": ["/usr/bin/env"],
+            "env": {"TWILIO_AUTH_TOKEN": id}
+        }),
+    )
+    .await
+    .is_err());
+
+    let http_out = call(
+        &f,
+        "chariox.http_request_with_credential",
+        json!({
+            "credential_id": id,
+            "method": "GET",
+            "url": format!("{http_origin}/v1/calls")
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(http_out["status"], 200);
+    assert!(!http_out.to_string().contains("sk-twilio-v1-secret-999"));
+    assert!(call(
+        &f,
+        "chariox.http_request_with_credential",
+        json!({
+            "credential_id": id,
+            "method": "GET",
+            "url": "https://console.twilio.test/v1/calls"
+        }),
+    )
+    .await
+    .is_err());
+
+    let wrote = call(
+        &f,
+        WRITE_FILE,
+        json!({
+            "path": env_file_str,
+            "template": "TOKEN={{T}}\n",
+            "values": {"T": id}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrote["path"], env_file_str);
+    assert_eq!(
+        std::fs::read_to_string(&env_file).unwrap(),
+        "TOKEN=sk-twilio-v1-secret-999\n"
+    );
+
+    // Browser fill allows console.twilio.test and refuses the HTTP-only origin.
+    let service = f.state.home_runtime_secret_service().unwrap();
+    assert_eq!(
+        service
+            .browser_secret_input_for_target_url(&id, "https://console.twilio.test/login")
+            .unwrap(),
+        "sk-twilio-v1-secret-999"
+    );
+    assert!(service
+        .browser_secret_input_for_target_url(&id, &format!("{http_origin}/v1/calls"))
+        .is_err());
+
+    // 4. Owner rotates the secret ONCE -> env, HTTP, file, and browser all immediately observe v2.
+    owner_vault_dispatch(
+        &f,
+        OwnerVaultRequest::Replace {
+            id: id.clone(),
+            value: VaultPassphrase::new("sk-twilio-v2-rotated-12345"),
+        },
+    )
+    .await
+    .unwrap();
+
+    let env_v2 = call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.twilio.test",
+            "argv": ["/bin/sh", "-c", "printf '%s|%s' \"$TWILIO_AUTH_TOKEN\" \"$(printf '%s' \"$TWILIO_AUTH_TOKEN\" | wc -c | tr -d ' ')\""],
+            "env": {"TWILIO_AUTH_TOKEN": id}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env_v2["stdout"], format!("[vault:{id}]|26"));
+
+    let http_v2 = call(
+        &f,
+        "chariox.http_request_with_credential",
+        json!({
+            "credential_id": id,
+            "method": "GET",
+            "url": format!("{http_origin}/v1/calls")
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(http_v2["status"], 200);
+    assert!(!http_v2.to_string().contains("sk-twilio-v2-rotated-12345"));
+
+    call(
+        &f,
+        WRITE_FILE,
+        json!({
+            "path": env_file_str,
+            "template": "TOKEN={{T}}\n",
+            "values": {"T": id}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env_file).unwrap(),
+        "TOKEN=sk-twilio-v2-rotated-12345\n"
+    );
+
+    // 5. Remove command_environment use -> use_env refused immediately, http_header still works.
+    let removed = vault_uses_cmd(
+        &f,
+        "remove",
+        json!({
+            "credential_id": id,
+            "target": {"kind": "command_environment", "name": "TWILIO_AUTH_TOKEN", "origin": "https://api.twilio.test"}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["changed"], true);
+    assert!(call(
+        &f,
+        USE_ENV,
+        json!({
+            "origin": "https://api.twilio.test",
+            "argv": ["/usr/bin/env"],
+            "env": {"TWILIO_AUTH_TOKEN": id}
+        }),
+    )
+    .await
+    .is_err());
+    let http_v3 = call(
+        &f,
+        "chariox.http_request_with_credential",
+        json!({
+            "credential_id": id,
+            "method": "GET",
+            "url": format!("{http_origin}/v1/calls")
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(http_v3["status"], 200);
+
+    server.abort();
+    let headers = seen_headers.lock().unwrap().clone();
+    assert_eq!(headers.len(), 3);
+    assert!(headers[0].contains("Bearer sk-twilio-v1-secret-999"));
+    assert!(headers[1].contains("Bearer sk-twilio-v2-rotated-12345"));
+    assert!(headers[2].contains("Bearer sk-twilio-v2-rotated-12345"));
+
+    // 6. Verify encrypted Vault Activity captured add, replace, and remove without leaking values.
+    let OwnerVaultResult::Activity { events, .. } =
+        owner_vault_dispatch(&f, OwnerVaultRequest::Activity { id: id.clone() })
+            .await
+            .unwrap()
+    else {
+        panic!("expected Activity");
+    };
+    let joined = events
+        .iter()
+        .map(|e| e.event.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Use added by"), "{joined}");
+    assert!(joined.contains("Replaced by owner"), "{joined}");
+    assert!(joined.contains("Use removed by"), "{joined}");
+    assert!(!joined.contains("sk-twilio-v1-secret-999"));
+    assert!(!joined.contains("sk-twilio-v2-rotated-12345"));
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row_1064_vault_uses_refuses_protected_kinds_last_use_and_workspace_escape() {
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    use crate::local::{OwnerVaultRequest, OwnerVaultResult, VaultPassphrase};
+
+    crate::test_support::isolated_env_test!();
+    let f = fixture_with_options(None, true);
+    unlock(&f);
+
+    let OwnerVaultResult::Saved { id: totp_id } = owner_vault_dispatch(
+        &f,
+        OwnerVaultRequest::Create {
+            name: "2fa-entry".into(),
+            kind: "2FA code".into(),
+            use_binding: VaultUseBinding::single(VaultUseTarget::Totp {
+                origin: "https://example.test".into(),
+            }),
+            value: VaultPassphrase::new("JBSWY3DPEHPK3PXP"),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Saved");
+    };
+    let OwnerVaultResult::Saved { id: card_id } = owner_vault_dispatch(
+        &f,
+        OwnerVaultRequest::Create {
+            name: "corp-card".into(),
+            kind: "Payment card".into(),
+            use_binding: VaultUseBinding {
+                target: VaultUseTarget::AnySite,
+                extra_targets: Vec::new(),
+                value_kind: VaultValueKind::PaymentCard,
+            },
+            value: VaultPassphrase::new(
+                r#"{"number":"4242424242424242","expiry_month":8,"expiry_year":2099,"security_code":"123"}"#,
+            ),
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected Saved");
+    };
+    let OwnerVaultResult::Saved { id: pw_id } = owner_vault_dispatch(
+        &f,
+        OwnerVaultRequest::Create {
+            name: "single-pw".into(),
+            kind: "Password".into(),
+            use_binding: VaultUseBinding::single(VaultUseTarget::Site {
+                origin: "https://single.example.test".into(),
+            }),
+            value: VaultPassphrase::new("pw-only-once"),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Saved");
+    };
+
+    // Protected kinds cannot add extra uses.
+    let env_target = json!({"kind": "command_environment", "name": "TOKEN", "origin": "https://api.example.test"});
+    assert!(vault_uses_cmd(
+        &f,
+        "add",
+        json!({"credential_id": totp_id, "target": env_target})
+    )
+    .await
+    .is_err());
+    assert!(vault_uses_cmd(
+        &f,
+        "add",
+        json!({"credential_id": card_id, "target": env_target})
+    )
+    .await
+    .is_err());
+
+    // Workspace-escaping file path is refused.
+    assert!(vault_uses_cmd(
+        &f,
+        "add",
+        json!({"credential_id": pw_id, "target": {"kind": "file", "path": "/etc/chariox-outside-workspace"}})
+    )
+    .await
+    .is_err());
+
+    // Embedded action or unknown fields in JSON are refused.
+    assert!(vault_uses_cmd(
+        &f,
+        "add",
+        json!({"action": "remove", "credential_id": pw_id, "target": env_target})
+    )
+    .await
+    .is_err());
+    assert!(vault_uses_cmd(
+        &f,
+        "add",
+        json!({"credential_id": pw_id, "target": env_target, "unexpected": true})
+    )
+    .await
+    .is_err());
+
+    // Removing the last remaining use is refused.
+    assert!(vault_uses_cmd(
+        &f,
+        "remove",
+        json!({"credential_id": pw_id, "target": {"kind": "site", "origin": "https://single.example.test"}})
+    )
+    .await
+    .is_err());
+
+    // During a completion check, `vault uses` is refused by the shared room-command gate and
+    // mutates no Vault entry.
+    f.state.start_completion_check_for_test(
+        &f.request.session_id,
+        f.request.target_agent_id.as_deref().unwrap(),
+    );
+    let refused = vault_uses_cmd(
+        &f,
+        "add",
+        json!({"credential_id": pw_id, "target": env_target}),
+    )
+    .await
+    .expect_err("completion check must refuse vault uses");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("completion_check")),
+        "expected completion_check refusal: {refused}"
+    );
+    let OwnerVaultResult::Activity { events, .. } =
+        owner_vault_dispatch(&f, OwnerVaultRequest::Activity { id: pw_id.clone() })
+            .await
+            .unwrap()
+    else {
+        panic!("expected Activity");
+    };
+    assert!(
+        !events.iter().any(|e| e.event.contains("Use added by")),
+        "refused completion-check command must not mutate Vault entry uses"
+    );
     f.state.shutdown_cleanup().await.unwrap();
 }

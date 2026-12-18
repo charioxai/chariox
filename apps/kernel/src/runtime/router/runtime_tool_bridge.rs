@@ -177,6 +177,16 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
+            // Validate before leased forwarding. The home kernel still checks the live reach.
+            let (tool_name, arguments) = match tool_name {
+                crate::transport::runtime_tools::wifi::NAME
+                | "chariox_device_wifi"
+                | "mcp__chariox__chariox_device_wifi" => (
+                    "chariox_kernel_request",
+                    crate::transport::runtime_tools::wifi::request(arguments)?,
+                ),
+                _ => (tool_name, arguments),
+            };
             if tool_name == "chariox_kernel_request" {
                 // A10: a leased run passes its worker fence, then the home rechecks.
                 if let Some(run) = self.runtime_mcp_catalog_run(auth_token) {
@@ -235,7 +245,7 @@ impl CommandRouter {
     /// Row 405: an owner's agent runs a typed kernel request with the owner's authority, on
     /// this kernel or, through the gateway under its own live reach, on another kernel of the
     /// owner. Only payments and secrets are refused (`reach_need`).
-    async fn dispatch_owner_kernel_request(
+    pub(super) async fn dispatch_owner_kernel_request(
         &self,
         run_id: &str,
         arguments: serde_json::Value,
@@ -336,30 +346,8 @@ impl CommandRouter {
             None,
             &request,
         );
-        if matches!(
-            &request,
-            crate::local::LocalDaemonRequest::StartProviderLogin(_)
-                | crate::local::LocalDaemonRequest::SendProviderLoginVaultEntry(_)
-        ) {
-            command.session_id = self.runtime_state.reach_agent_session_id(&reach.agent_id);
-            command.agent_id = Some(reach.agent_id.clone());
-        }
-        command.caller = crate::runtime::command::KernelCaller::for_source(
-            &crate::runtime::command::KernelCommandSource::LocalIpc,
-        )
-        .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
-        command.provider_run_id = Some(reach.run_id.clone());
-        command.caller.caller_id = reach.id.clone();
-        command.caller.user_id = Some(reach.owner_user_id.clone());
-        // MP-08/MP-10/MP-11: an agent's spawns and workflows stay its own (spawn parent,
-        // child_finished, the workflow's controlling agent).
-        if command.command_type.starts_with("agent.")
-            || matches!(request, crate::local::LocalDaemonRequest::SpawnAgents(_))
-            || crate::runtime::workflow_actor::is_workflow_command(&request)
-        {
-            command.caller.caller_kind = crate::runtime::command::KernelCallerKind::Metaagent;
-            command.caller.metaagent_id = Some(reach.agent_id.clone());
-        }
+        self.runtime_state
+            .act_as_owner_agent(reach, &mut command, &request);
         let response = Box::pin(self.dispatch(command, request)).await?;
         serde_json::to_value(response).map_err(|_| {
             crate::runtime::kernel_access::error("kernel response serialization failed")
@@ -523,6 +511,35 @@ impl CommandRouter {
             .await
     }
 
+    pub(super) async fn dispatch_forwarded_kernel_request(
+        &self,
+        context: &crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
+        arguments: serde_json::Value,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        // Row 405: a leased agent acts as the owner like a local one, but only from a worker
+        // kernel of the same authenticated owner. Another account's worker could forge the
+        // call, so there it still needs the live /sudo window bound to this exact prompt.
+        if !self.runtime_state.forwarded_peer_is_owners_kernel() {
+            if arguments.get("kernel").is_some_and(|kernel| match kernel {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(name) => !name.trim().is_empty(),
+                _ => true,
+            }) {
+                return Err(crate::runtime::kernel_access::error(
+                    "an agent on another account's worker reaches only its home kernel",
+                ));
+            }
+            let turn = self.runtime_state.sudo_for_leased_context(context)?;
+            let request = parse_kernel_request(&arguments)?;
+            return self.dispatch_sudo_request(turn, request).await;
+        }
+        let run = crate::provider::projected_leased_provider_run_id(
+            &context.leased_agent_id,
+            &context.worker_provider_run_id,
+        );
+        self.dispatch_owner_kernel_request(&run, arguments).await
+    }
+
     pub(crate) async fn dispatch_forwarded_meta_runtime_tool_call(
         &self,
         context: crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
@@ -532,28 +549,9 @@ impl CommandRouter {
         self.runtime_state
             .authorize_forwarded_workspace_context(&context)?;
         if tool_name == "chariox_kernel_request" {
-            // Row 405: a leased agent acts as the owner like a local one, but only from a worker
-            // kernel of the same authenticated owner. Another account's worker could forge the
-            // call, so there it still needs the live /sudo window bound to this exact prompt.
-            if !self.runtime_state.forwarded_peer_is_owners_kernel() {
-                if arguments
-                    .get("kernel")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|kernel| !kernel.trim().is_empty())
-                {
-                    return Err(crate::runtime::kernel_access::error(
-                        "an agent on another account's worker reaches only its home kernel",
-                    ));
-                }
-                let turn = self.runtime_state.sudo_for_leased_context(&context)?;
-                let request = parse_kernel_request(&arguments)?;
-                return self.dispatch_sudo_request(turn, request).await;
-            }
-            let run = crate::provider::projected_leased_provider_run_id(
-                &context.leased_agent_id,
-                &context.worker_provider_run_id,
-            );
-            return self.dispatch_owner_kernel_request(&run, arguments).await;
+            return self
+                .dispatch_forwarded_kernel_request(&context, arguments)
+                .await;
         }
         if crate::transport::runtime_tools::canonical_meta_tool_name(&tool_name)
             == Some(crate::transport::runtime_tools::META_RUN_COMMAND_TOOL)
@@ -677,7 +675,62 @@ fn parse_kernel_request(
     serde_json::from_value(arguments.get("request").cloned().ok_or_else(|| {
         crate::runtime::kernel_access::error("kernel_request needs request")
     })?)
-    .map_err(|_| crate::runtime::kernel_access::error("invalid kernel request: use externally tagged JSON in request, for example {\"AliasSession\":{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}; do not use method/params or type fields"))
+    .map_err(|error| {
+        crate::runtime::kernel_access::error(format!(
+            "invalid kernel request ({}): use externally tagged JSON in request, for example {{\"AliasSession\":{{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}}}; do not use method/params or type fields",
+            request_shape_problem(&error)
+        ))
+    })
+}
+
+/// What is wrong with the request's shape, so the agent can fix the call: the missing or mistyped
+/// field, or for an unknown request name the requests whose names share a word with it (serde's
+/// list of every request is too long to read).
+fn request_shape_problem(error: &serde_json::Error) -> String {
+    let problem = error.to_string();
+    let Some((unknown, expected)) = problem.split_once(", expected one of ") else {
+        return problem;
+    };
+    let words = |name: &str| -> Vec<String> {
+        let mut words = Vec::new();
+        for c in name.chars() {
+            if c.is_uppercase() || words.is_empty() {
+                words.push(String::new());
+            }
+            if let Some(word) = words.last_mut() {
+                word.extend(c.to_lowercase());
+            }
+        }
+        words
+    };
+    let asked = words(unknown.rsplit('`').nth(1).unwrap_or_default());
+    // Most words in common first; on a tie, the one that starts with the same verb.
+    let mut similar: Vec<(usize, bool, &str)> = expected
+        .split(", ")
+        .map(|name| name.trim_matches(|c: char| c == '`' || c == ' '))
+        .filter_map(|name| {
+            let named = words(name);
+            let shared = named
+                .iter()
+                .filter(|word| word.len() > 2 && asked.contains(word))
+                .count();
+            (shared > 0).then(|| (shared, named.first() == asked.first(), name))
+        })
+        .collect();
+    similar.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    let similar: Vec<&str> = similar
+        .into_iter()
+        .take(12)
+        .map(|(.., name)| name)
+        .collect();
+    if similar.is_empty() {
+        unknown.to_owned()
+    } else {
+        format!(
+            "{unknown}; requests with a similar name: {}",
+            similar.join(", ")
+        )
+    }
 }
 
 /// `kernel` of `chariox_kernel_request`: absent or blank is this kernel; else one name, a list
@@ -696,4 +749,39 @@ fn parse_kernel_target(
             "invalid kernel: {error}. Name one kernel, a list of kernel names, or \"all\"."
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kernel_request;
+
+    #[test]
+    fn a_misshapen_kernel_request_says_what_is_wrong_with_it() {
+        let missing = parse_kernel_request(&serde_json::json!({
+            "request": { "SubmitPrompt": { "session_id": "room", "prompt": "hi" } }
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing.contains("missing field `attachment_id`"),
+            "{missing}"
+        );
+
+        let unknown = parse_kernel_request(&serde_json::json!({ "request": { "SendPrompt": {} } }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("unknown variant `SendPrompt`"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("expected one of"), "{unknown}");
+
+        let near = parse_kernel_request(&serde_json::json!({ "request": { "EndRoom": {} } }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            near.contains("requests with a similar name: EndSession"),
+            "{near}"
+        );
+    }
 }

@@ -68,6 +68,8 @@ pub(crate) struct ScopeKill {
 
 static KILLS: Mutex<VecDeque<ScopeKill>> = Mutex::new(VecDeque::new());
 
+/// Only Linux cgroups report the kills of a unit.
+#[cfg(target_os = "linux")]
 pub(super) fn push_kill(kill: ScopeKill) {
     let mut kills = KILLS.lock().unwrap_or_else(|e| e.into_inner());
     if kills.len() >= KEPT {

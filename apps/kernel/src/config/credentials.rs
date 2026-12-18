@@ -196,6 +196,7 @@ pub enum UserCredentialUse {
     Env,
     /// A file the kernel writes in the agent's workspace.
     File,
+    Wifi,
     Connector,
     Browser,
     Computer,
@@ -226,6 +227,7 @@ pub enum UserCredentialInjectionConfig {
     Pty,
     Env,
     File,
+    Wifi,
     Browser,
     Computer,
     Provider,
@@ -283,7 +285,7 @@ pub fn validate_credentials(credentials: &[UserCredentialConfig]) -> Result<(), 
             }
             UserCredentialInjectionConfig::Pty => {}
             UserCredentialInjectionConfig::Env => {}
-            UserCredentialInjectionConfig::File => {}
+            UserCredentialInjectionConfig::File | UserCredentialInjectionConfig::Wifi => {}
             UserCredentialInjectionConfig::Browser => {}
             UserCredentialInjectionConfig::Computer => {}
             UserCredentialInjectionConfig::Provider => {}

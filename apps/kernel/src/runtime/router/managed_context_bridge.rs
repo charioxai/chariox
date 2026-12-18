@@ -626,9 +626,14 @@ impl CommandRouter {
                 return Err(error);
             }
         };
+        let project_names = receipt.development.project_names();
         let launch_target = self
             .runtime_state
-            .ensure_managed_context_project(&launch_target, &caller.owner_user_id)
+            .ensure_managed_context_project_with_names(
+                &launch_target,
+                &project_names,
+                &caller.owner_user_id,
+            )
             .map(|()| launch_target);
         let launch_target = match launch_target {
             Ok(target) => target,

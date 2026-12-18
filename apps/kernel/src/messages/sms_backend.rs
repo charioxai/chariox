@@ -1,7 +1,6 @@
 //! ModemManager SMS backend over system D-Bus (`org.freedesktop.ModemManager1.Modem.Messaging`
 //! and `org.freedesktop.ModemManager1.Sms`) plus an in-memory mock backend for tests.
 use crate::error::DaemonError;
-use crate::session::unix_epoch_ms;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -258,6 +257,7 @@ impl SmsBackend for MockSmsBackend {
 #[cfg(target_os = "linux")]
 pub mod linux_dbus {
     use super::*;
+    use crate::session::unix_epoch_ms;
     use futures_util::StreamExt as _;
     use std::collections::HashMap;
     use std::time::Duration;

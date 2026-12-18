@@ -299,7 +299,7 @@ test("#1954-P2 hydrateOutlineToolBlobs fetches unprefetched provider_tool blobs 
 
 test("#1856-2 row 684 verdict requires repeat ACK outcome and settled inbox/card", () => {
   const base = {
-    dismissed: { InteractionResponded: { outcome: "answered" } },
+    dismissed: { InteractionResponded: { outcome: "dismissed" } },
     first: { ok: true, value: { acknowledged: 17 } },
     second: { ok: true, value: { acknowledged: 17 } },
     sequence: 17,
@@ -307,6 +307,7 @@ test("#1856-2 row 684 verdict requires repeat ACK outcome and settled inbox/card
     cardAfter: null,
   }
   assert.equal(verifyDismissOutcome(base), true)
+  assert.equal(verifyDismissOutcome({ ...base, dismissed: { InteractionResponded: { outcome: "answered" } } }), false)
   assert.equal(verifyDismissOutcome({ ...base, second: { ok: false, error: "unexpected error" } }), false)
   assert.equal(verifyDismissOutcome({ ...base, second: { ok: true, value: { acknowledged: 99 } } }), false)
   assert.equal(verifyDismissOutcome({ ...base, after: { sequence: 17, state: "pending" } }), false)

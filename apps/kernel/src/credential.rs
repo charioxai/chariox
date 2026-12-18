@@ -246,16 +246,49 @@ pub(crate) fn validate_credential_registration(
     credential: &UserCredentialConfig,
 ) -> Result<(), DaemonError> {
     validate_credentials(std::slice::from_ref(credential))?;
+    let extra_has_browser_site = credential
+        .metadata
+        .as_ref()
+        .and_then(|m| m.use_binding.as_ref())
+        .is_some_and(|binding| {
+            binding
+                .extra_targets
+                .iter()
+                .any(|t| matches!(t, crate::config::VaultUseTarget::Site { .. }))
+        });
     if let Some(binding) = credential
         .metadata
         .as_ref()
         .and_then(|m| m.use_binding.as_ref())
     {
         binding.validate()?;
+        if let crate::config::VaultUseTarget::Site { origin } = &binding.target {
+            let primary_is_http = matches!(
+                credential.injection,
+                crate::config::UserCredentialInjectionConfig::Header { .. }
+                    | crate::config::UserCredentialInjectionConfig::Query { .. }
+                    | crate::config::UserCredentialInjectionConfig::Basic { .. }
+                    | crate::config::UserCredentialInjectionConfig::Hmac { .. }
+            );
+            if primary_is_http
+                && binding.extra_targets.iter().any(|t| {
+                    matches!(t, crate::config::VaultUseTarget::HttpHeader { origin: extra, .. } if extra == origin)
+                })
+            {
+                return Err(DaemonError::LocalTransport {
+                    operation: "credential.register",
+                    message: format!(
+                        "credential `{}` already declares an HTTP use for {origin}",
+                        credential.id
+                    ),
+                });
+            }
+        }
     }
     if credential
         .allowed_uses
         .contains(&crate::config::UserCredentialUse::Browser)
+        && !extra_has_browser_site
         && !matches!(
             credential.injection,
             crate::config::UserCredentialInjectionConfig::Browser

@@ -1048,6 +1048,9 @@ impl KernelRuntimeState {
                     && !crate::scheduler::runtime::is_workflow_prompt_attachment(
                         prompt.source_attachment_id(),
                     )
+                    && !self
+                        .owned
+                        .agent_has_open_blocked_task(session_id, agent_id)?
                     && self
                         .owned
                         .agent_store
@@ -1804,6 +1807,8 @@ impl KernelRuntimeState {
                         target_agent_id,
                         &completion.completion,
                     )?;
+                    self.retire_stale_local_run_after_turn_end(session_id, target_agent_id)
+                        .await;
                     self.spawn_workflow_prompt_dispatches(
                         owned.workflow_maybe_start_next_queued_prompt(session_id),
                     );

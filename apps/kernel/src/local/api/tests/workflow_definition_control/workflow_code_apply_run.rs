@@ -599,3 +599,630 @@ workflow.endpoint(planner, { handle: "entry", alias: "entry" })
 
     std::fs::remove_dir_all(&workspace_root).expect("temporary workspace should be removed");
 }
+
+#[test]
+fn row_844_registry_reuses_one_copy_per_version_and_pins_runs() {
+    let Some(node_path) = find_node_for_workflow_code_local_api_test() else {
+        eprintln!("skipping row 844 test because node is not available");
+        return;
+    };
+    let workspace_root = std::env::temp_dir().join(format!(
+        "chariox-row844-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock should advance")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&workspace_root).expect("temp workspace should be created");
+    let harness = LocalRouterTestHarness::new();
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            harness.fixture_session_request(workspace_root.to_string_lossy().as_ref()),
+        ))
+        .expect("session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("unexpected local response"),
+    };
+
+    let v1_source = r#"
+workflow.define({ alias: "catalog_flow", maxConcurrent: 2 })
+const worker = workflow.node({
+  handle: "worker",
+  agent: workflow.newAgent({ alias: "worker-v1", provider: "dev-stub", model: "default" }),
+  instructions: "Version 1 instructions.",
+  canCompleteWorkflowRun: true
+})
+workflow.endpoint(worker, { handle: "entry", alias: "entry" })
+"#;
+    let v2_source = r#"
+workflow.define({ alias: "catalog_flow", maxConcurrent: 2 })
+const worker = workflow.node({
+  handle: "worker",
+  agent: workflow.newAgent({ alias: "worker-v2", provider: "dev-stub", model: "default" }),
+  instructions: "Version 2 instructions.",
+  canCompleteWorkflowRun: true
+})
+workflow.endpoint(worker, { handle: "entry", alias: "entry" })
+"#;
+
+    let added_v1 = match harness
+        .dispatch(LocalDaemonRequest::AddWorkflowRegistryEntry(
+            crate::local::AddWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "catalog-flow".to_string(),
+                scope: Some(crate::workflow_code::WorkflowRegistrySourceScope::Workspace),
+                node_path: node_path.display().to_string(),
+                source: crate::workflow_code::WorkflowRegistrySourceInput::SingleFile {
+                    source: v1_source.to_string(),
+                    source_path: Some("catalog-flow.js".to_string()),
+                },
+            },
+        ))
+        .expect("v1 registry add should succeed")
+    {
+        LocalDaemonResponse::WorkflowRegistryEntryAdded { entry } => entry,
+        other => panic!("unexpected add response: {other:?}"),
+    };
+
+    let run_once = |prompt: &str| match harness
+        .dispatch(LocalDaemonRequest::RunWorkflowRegistryEntry(
+            crate::local::RunWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "catalog-flow".to_string(),
+                parameters: std::collections::BTreeMap::new(),
+                provider_rebindings: Vec::new(),
+                agent_rebindings: Vec::new(),
+                endpoint: Some("entry".to_string()),
+                queue_ref: None,
+                prompt: prompt.to_string(),
+            },
+        ))
+        .expect("registry run should succeed")
+    {
+        LocalDaemonResponse::WorkflowRegistryEntryRun {
+            entry,
+            result,
+            session,
+        } => (entry, result, session),
+        other => panic!("unexpected run response: {other:?}"),
+    };
+
+    // Cell 1: two starts of the same entry + version reuse ONE installed workflow copy.
+    let (_entry1, res1, session1) = run_once("first v1 run");
+    let wf_v1_first = res1.apply.apply.workflow_id.clone();
+    let run1_id = match &res1.invocation {
+        crate::workflow_code::WorkflowCodeRunInvocation::Started { workflow_run, .. } => {
+            workflow_run.id().to_string()
+        }
+        other => panic!("expected started run 1, got {other:?}"),
+    };
+    assert_eq!(session1.workflows().len(), 1);
+    let agents_after_first = session1.agents().len();
+
+    let (_entry2, res2, session2) = run_once("second v1 run");
+    assert_eq!(
+        res2.apply.apply.workflow_id, wf_v1_first,
+        "second start of same catalog entry + version must reuse the one installed copy"
+    );
+    assert_eq!(
+        session2.workflows().len(),
+        1,
+        "two starts of the same entry + version must keep ONE installed workflow copy"
+    );
+    assert_eq!(
+        session2.agents().len(),
+        agents_after_first,
+        "reusing the installed copy must not duplicate node agents"
+    );
+    // With default max_instances=1, run2 is queued behind active run1 on v1 (reserving its run id).
+    let queued_run_id = match &res2.invocation {
+        crate::workflow_code::WorkflowCodeRunInvocation::Enqueued { queued_prompt, .. } => {
+            queued_prompt
+                .workflow_run_id()
+                .expect("queued prompt should reserve run id")
+                .to_string()
+        }
+        crate::workflow_code::WorkflowCodeRunInvocation::Started { workflow_run, .. } => {
+            workflow_run.id().to_string()
+        }
+        other => panic!("unexpected second v1 invocation: {other:?}"),
+    };
+
+    // Update catalog entry from v1 -> v2 while run1 is active and run2 is queued on v1.
+    harness
+        .dispatch(LocalDaemonRequest::DeleteWorkflowRegistryEntry(
+            crate::local::DeleteWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "catalog-flow".to_string(),
+                scope: Some(crate::workflow_code::WorkflowRegistrySourceScope::Workspace),
+            },
+        ))
+        .expect("delete v1 entry");
+    let added_v2 = match harness
+        .dispatch(LocalDaemonRequest::AddWorkflowRegistryEntry(
+            crate::local::AddWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "catalog-flow".to_string(),
+                scope: Some(crate::workflow_code::WorkflowRegistrySourceScope::Workspace),
+                node_path: node_path.display().to_string(),
+                source: crate::workflow_code::WorkflowRegistrySourceInput::SingleFile {
+                    source: v2_source.to_string(),
+                    source_path: Some("catalog-flow.js".to_string()),
+                },
+            },
+        ))
+        .expect("add v2 entry")
+    {
+        LocalDaemonResponse::WorkflowRegistryEntryAdded { entry } => entry,
+        other => panic!("unexpected v2 add response: {other:?}"),
+    };
+    assert_ne!(added_v1.source_sha256, added_v2.source_sha256);
+
+    // Cell 2: stopping run1 after catalog updated to v2 admits queued run2 on v1 copy and keeps v1 version.
+    harness
+        .dispatch(LocalDaemonRequest::CancelWorkflowRun(
+            crate::local::CancelWorkflowRunRequest {
+                session_id: session.id().to_string(),
+                workflow_run_ref: run1_id.clone(),
+            },
+        ))
+        .expect("cancel run1 to free v1 slot and admit queued run2");
+
+    // Cell 3: start after catalog update uses a new installed copy for v2; a second start on v2 reuses v2's copy.
+    let (_entry_v2_1, res_v2_1, session_v2_1) = run_once("first v2 run");
+    let wf_v2 = res_v2_1.apply.apply.workflow_id.clone();
+    assert_ne!(
+        wf_v2, wf_v1_first,
+        "start after update must install v2 copy without mutating v1"
+    );
+    assert_eq!(session_v2_1.workflows().len(), 2);
+    let run_v2_id = match &res_v2_1.invocation {
+        crate::workflow_code::WorkflowCodeRunInvocation::Started { workflow_run, .. } => {
+            workflow_run.id().to_string()
+        }
+        other => panic!("expected started v2 run, got {other:?}"),
+    };
+
+    let (_entry_v2_2, res_v2_2, session_v2_2) = run_once("second v2 run");
+    assert_eq!(
+        res_v2_2.apply.apply.workflow_id, wf_v2,
+        "second start of v2 must reuse v2 copy"
+    );
+    assert_eq!(session_v2_2.workflows().len(), 2);
+
+    // Cell 4: run details (GetWorkflowRun) record and expose the exact catalog entry + version.
+    let get_run_json = |run_id: &str| match harness
+        .dispatch(LocalDaemonRequest::GetWorkflowRun(
+            crate::local::GetWorkflowRunRequest {
+                session_id: session.id().to_string(),
+                workflow_run_ref: run_id.to_string(),
+            },
+        ))
+        .expect("get workflow run should succeed")
+    {
+        LocalDaemonResponse::WorkflowRun { workflow_run } => {
+            serde_json::to_value(&workflow_run).expect("workflow_run should serialize")
+        }
+        other => panic!("unexpected get run response: {other:?}"),
+    };
+    let run1_json = get_run_json(&run1_id);
+    assert_eq!(run1_json["registry_source"]["entry_name"], "catalog-flow");
+    assert_eq!(
+        run1_json["registry_source"]["version"],
+        added_v1.source_sha256
+    );
+
+    let queued_run_json = get_run_json(&queued_run_id);
+    assert_eq!(queued_run_json["workflow_id"], wf_v1_first);
+    assert_eq!(
+        queued_run_json["registry_source"]["entry_name"],
+        "catalog-flow"
+    );
+    assert_eq!(
+        queued_run_json["registry_source"]["version"],
+        added_v1.source_sha256
+    );
+
+    let run_v2_json = get_run_json(&run_v2_id);
+    assert_eq!(run_v2_json["workflow_id"], wf_v2);
+    assert_eq!(run_v2_json["registry_source"]["entry_name"], "catalog-flow");
+    assert_eq!(
+        run_v2_json["registry_source"]["version"],
+        added_v2.source_sha256
+    );
+
+    // Verify v1 workflow instructions stayed untouched after v2 update.
+    let wf_v1_after = session_v2_2
+        .workflow(&wf_v1_first)
+        .expect("v1 workflow copy should remain intact");
+    assert_eq!(
+        wf_v1_after.nodes()[0].instructions(),
+        Some("Version 1 instructions.")
+    );
+    let wf_v2_after = session_v2_2
+        .workflow(&wf_v2)
+        .expect("v2 workflow copy should exist");
+    assert_eq!(
+        wf_v2_after.nodes()[0].instructions(),
+        Some("Version 2 instructions.")
+    );
+    assert_eq!(
+        wf_v1_after.registry_source().map(|s| s.version.as_str()),
+        Some(added_v1.effective_version())
+    );
+    assert_eq!(
+        wf_v2_after.registry_source().map(|s| s.version.as_str()),
+        Some(added_v2.effective_version())
+    );
+
+    // Archiving the v2 copy forces the next v2 start to install a fresh copy instead of reusing the archived one.
+    harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "row844-test".to_string(),
+                op_id: "op-archive-v2".to_string(),
+                op: crate::local::WorkflowDesignOp::WorkflowArchive {
+                    workflow_id: wf_v2.clone(),
+                    archived: true,
+                },
+            },
+        ))
+        .expect("archive v2 workflow");
+    let (_entry_v2_3, res_v2_3, _session_v2_3) = run_once("v2 run after archive");
+    assert_ne!(
+        res_v2_3.apply.apply.workflow_id, wf_v2,
+        "archived catalog copy must not be reused"
+    );
+
+    // Non-catalog workflows omit registry_source on their runs.
+    let manual_session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            harness.fixture_session_request(workspace_root.to_string_lossy().as_ref()),
+        ))
+        .expect("manual session create")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        other => panic!("unexpected manual session response: {other:?}"),
+    };
+    let manual_wf = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(
+            crate::local::CreateWorkflowRequest {
+                session_id: manual_session.id().to_string(),
+                alias: Some("manual-flow".to_string()),
+            },
+        ))
+        .expect("manual workflow create")
+    {
+        LocalDaemonResponse::WorkflowCreated { workflow, .. } => workflow,
+        other => panic!("unexpected create workflow response: {other:?}"),
+    };
+    let manual_agent = match harness
+        .dispatch(LocalDaemonRequest::SpawnAgent(
+            crate::local::SpawnAgentRequest {
+                initial_task: None,
+                peer_spawn: None,
+                max_context_tokens: None,
+                no_subscribe: false,
+                account_profile: None,
+                session_id: manual_session.id().to_string(),
+                alias: Some("manual-worker".to_string()),
+                provider: Some("dev-stub".to_string()),
+                model: Some("default".to_string()),
+                effort: None,
+                service_tier: None,
+                execution_mode: None,
+                permission_level: None,
+                worktree_id: None,
+                kernel_ref: None,
+                slice_ref: None,
+                worktree_placement: None,
+                metaagent: false,
+            },
+        ))
+        .expect("manual agent spawn")
+    {
+        LocalDaemonResponse::AgentSpawned { agent, .. } => agent,
+        other => panic!("unexpected spawn response: {other:?}"),
+    };
+    let manual_node = match harness
+        .dispatch(LocalDaemonRequest::AddWorkflowNode(
+            crate::local::AddWorkflowNodeRequest {
+                session_id: manual_session.id().to_string(),
+                workflow_ref: manual_wf.id().to_string(),
+                agent_id: manual_agent.id().to_string(),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("manual add node")
+    {
+        LocalDaemonResponse::WorkflowNodeAdded { node, .. } => node,
+        other => panic!("unexpected add node response: {other:?}"),
+    };
+    let manual_ep = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            crate::local::CreateWorkflowEndpointRequest {
+                session_id: manual_session.id().to_string(),
+                workflow_ref: manual_wf.id().to_string(),
+                entry_node_id: manual_node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("manual create endpoint")
+    {
+        LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } => endpoint,
+        other => panic!("unexpected create endpoint response: {other:?}"),
+    };
+    let manual_run_id = match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            crate::local::InvokeWorkflowEndpointRequest {
+                session_id: manual_session.id().to_string(),
+                workflow_ref: manual_wf.id().to_string(),
+                endpoint_ref: manual_ep.id().to_string(),
+                prompt: Some("manual run".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("manual invoke")
+    {
+        LocalDaemonResponse::WorkflowRunInvoked { workflow_run, .. } => {
+            workflow_run.id().to_string()
+        }
+        other => panic!("unexpected invoke response: {other:?}"),
+    };
+    let manual_run_json = match harness
+        .dispatch(LocalDaemonRequest::GetWorkflowRun(
+            crate::local::GetWorkflowRunRequest {
+                session_id: manual_session.id().to_string(),
+                workflow_run_ref: manual_run_id,
+            },
+        ))
+        .expect("get manual run")
+    {
+        LocalDaemonResponse::WorkflowRun { workflow_run } => {
+            serde_json::to_value(&workflow_run).expect("manual workflow_run should serialize")
+        }
+        other => panic!("unexpected manual get run response: {other:?}"),
+    };
+    assert!(
+        manual_run_json.get("registry_source").is_none(),
+        "non-catalog runs must omit registry_source"
+    );
+
+    std::fs::remove_dir_all(&workspace_root).expect("temporary workspace should be removed");
+}
+
+#[test]
+fn row_844_registry_reuse_preserves_endpoint_identity_after_remove_and_recreate() {
+    let Some(node_path) = find_node_for_workflow_code_local_api_test() else {
+        eprintln!("skipping row 844 endpoint-identity test because node is not available");
+        return;
+    };
+    let workspace_root = std::env::temp_dir().join(format!(
+        "chariox-row844-ep-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock should advance")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&workspace_root).expect("temp workspace should be created");
+    let harness = LocalRouterTestHarness::new();
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            harness.fixture_session_request(workspace_root.to_string_lossy().as_ref()),
+        ))
+        .expect("session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("unexpected local response"),
+    };
+
+    let source = r#"
+workflow.define({ alias: "two_ep_flow", maxConcurrent: 4 })
+const nodeA = workflow.node({
+  handle: "nodeA",
+  agent: workflow.newAgent({ alias: "worker-a", provider: "dev-stub", model: "default" }),
+  instructions: "Handle endpoint A work.",
+  canCompleteWorkflowRun: true
+})
+const nodeB = workflow.node({
+  handle: "nodeB",
+  agent: workflow.newAgent({ alias: "worker-b", provider: "dev-stub", model: "default" }),
+  instructions: "Handle endpoint B work.",
+  canCompleteWorkflowRun: true
+})
+workflow.endpoint(nodeA, { handle: "A", alias: "alpha" })
+workflow.endpoint(nodeB, { handle: "B", alias: "beta" })
+"#;
+
+    harness
+        .dispatch(LocalDaemonRequest::AddWorkflowRegistryEntry(
+            crate::local::AddWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "two-ep-flow".to_string(),
+                scope: Some(crate::workflow_code::WorkflowRegistrySourceScope::Workspace),
+                node_path: node_path.display().to_string(),
+                source: crate::workflow_code::WorkflowRegistrySourceInput::SingleFile {
+                    source: source.to_string(),
+                    source_path: Some("two-ep-flow.js".to_string()),
+                },
+            },
+        ))
+        .expect("registry add should succeed");
+
+    let loaded = match harness
+        .dispatch(LocalDaemonRequest::LoadWorkflowRegistryEntry(
+            crate::local::LoadWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "two-ep-flow".to_string(),
+                parameters: std::collections::BTreeMap::new(),
+                provider_rebindings: Vec::new(),
+                agent_rebindings: Vec::new(),
+            },
+        ))
+        .expect("registry load should succeed")
+    {
+        LocalDaemonResponse::WorkflowRegistryEntryLoaded { result, .. } => result,
+        other => panic!("unexpected load response: {other:?}"),
+    };
+    let wf_id = loaded.apply.workflow_id.clone();
+    let node_a_id = loaded.apply.node_ids["nodeA"].clone();
+    let node_b_id = loaded.apply.node_ids["nodeB"].clone();
+    let orig_ep_a_id = loaded.apply.endpoint_ids["A"].clone();
+    let orig_ep_b_id = loaded.apply.endpoint_ids["B"].clone();
+
+    // Remove endpoint A and recreate it so installed endpoints order becomes [B, A'].
+    harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "test-client".to_string(),
+                op_id: "op-remove-a".to_string(),
+                op: crate::local::WorkflowDesignOp::EndpointRemove {
+                    workflow_id: wf_id.clone(),
+                    endpoint_id: orig_ep_a_id.clone(),
+                },
+            },
+        ))
+        .expect("endpoint remove A should succeed");
+
+    let recreated_ep_a_id = "ep-a-recreated".to_string();
+    harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "test-client".to_string(),
+                op_id: "op-add-a".to_string(),
+                op: crate::local::WorkflowDesignOp::EndpointAdd {
+                    workflow_id: wf_id.clone(),
+                    endpoint: crate::local::WorkflowDesignEndpoint {
+                        id: recreated_ep_a_id.clone(),
+                        entry_node_id: node_a_id.clone(),
+                        alias: Some("alpha".to_string()),
+                        max_instances: None,
+                    },
+                    position: None,
+                },
+            },
+        ))
+        .expect("endpoint add A' should succeed");
+
+    // Starting the catalog entry with handle "A" must invoke recreated A' (targeting nodeA), NOT B!
+    let (res_a, sess_a) = match harness
+        .dispatch(LocalDaemonRequest::RunWorkflowRegistryEntry(
+            crate::local::RunWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "two-ep-flow".to_string(),
+                parameters: std::collections::BTreeMap::new(),
+                provider_rebindings: Vec::new(),
+                agent_rebindings: Vec::new(),
+                endpoint: Some("A".to_string()),
+                queue_ref: None,
+                prompt: "route to nodeA".to_string(),
+            },
+        ))
+        .expect("registry run A should succeed")
+    {
+        LocalDaemonResponse::WorkflowRegistryEntryRun {
+            result, session, ..
+        } => (result, session),
+        other => panic!("unexpected run A response: {other:?}"),
+    };
+    assert_eq!(
+        res_a.apply.apply.workflow_id, wf_id,
+        "recreated matching endpoint should still reuse the installed copy"
+    );
+    assert_eq!(sess_a.workflows().len(), 1);
+    assert_eq!(
+        res_a.apply.apply.endpoint_ids["A"], recreated_ep_a_id,
+        "handle A must bind to recreated endpoint A', not positional endpoint B"
+    );
+    assert_eq!(res_a.apply.apply.endpoint_ids["B"], orig_ep_b_id);
+    let run_a = match &res_a.invocation {
+        crate::workflow_code::WorkflowCodeRunInvocation::Started { workflow_run, .. } => {
+            workflow_run
+        }
+        other => panic!("expected started run A, got {other:?}"),
+    };
+    assert_eq!(run_a.endpoint_id(), recreated_ep_a_id);
+    assert_eq!(
+        run_a.node_runs()[0].node_id(),
+        node_a_id,
+        "run A must dispatch to nodeA, not nodeB"
+    );
+    assert_ne!(run_a.node_runs()[0].node_id(), node_b_id);
+
+    // If an edited copy diverges (replaces A' with an endpoint targeting nodeB instead of nodeA),
+    // reuse must be rejected and a clean copy installed so handle A still targets nodeA.
+    harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "test-client".to_string(),
+                op_id: "op-remove-a2".to_string(),
+                op: crate::local::WorkflowDesignOp::EndpointRemove {
+                    workflow_id: wf_id.clone(),
+                    endpoint_id: recreated_ep_a_id.clone(),
+                },
+            },
+        ))
+        .expect("endpoint remove A' should succeed");
+    harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "test-client".to_string(),
+                op_id: "op-add-diverged".to_string(),
+                op: crate::local::WorkflowDesignOp::EndpointAdd {
+                    workflow_id: wf_id.clone(),
+                    endpoint: crate::local::WorkflowDesignEndpoint {
+                        id: "ep-diverged".to_string(),
+                        entry_node_id: node_b_id.clone(),
+                        alias: Some("alpha".to_string()),
+                        max_instances: None,
+                    },
+                    position: None,
+                },
+            },
+        ))
+        .expect("diverged endpoint add should succeed");
+
+    let (res_clean, sess_clean) = match harness
+        .dispatch(LocalDaemonRequest::RunWorkflowRegistryEntry(
+            crate::local::RunWorkflowRegistryEntryRequest {
+                session_id: session.id().to_string(),
+                name: "two-ep-flow".to_string(),
+                parameters: std::collections::BTreeMap::new(),
+                provider_rebindings: Vec::new(),
+                agent_rebindings: Vec::new(),
+                endpoint: Some("A".to_string()),
+                queue_ref: None,
+                prompt: "clean copy route to nodeA".to_string(),
+            },
+        ))
+        .expect("registry run after divergence should succeed")
+    {
+        LocalDaemonResponse::WorkflowRegistryEntryRun {
+            result, session, ..
+        } => (result, session),
+        other => panic!("unexpected clean run response: {other:?}"),
+    };
+    assert_ne!(
+        res_clean.apply.apply.workflow_id, wf_id,
+        "diverged endpoint binding must not be reused"
+    );
+    assert_eq!(sess_clean.workflows().len(), 2);
+    let clean_node_a_id = res_clean.apply.apply.node_ids["nodeA"].clone();
+    let run_clean = match &res_clean.invocation {
+        crate::workflow_code::WorkflowCodeRunInvocation::Started { workflow_run, .. } => {
+            workflow_run
+        }
+        other => panic!("expected started clean run, got {other:?}"),
+    };
+    assert_eq!(run_clean.node_runs()[0].node_id(), clean_node_a_id);
+
+    std::fs::remove_dir_all(&workspace_root).expect("temporary workspace should be removed");
+}

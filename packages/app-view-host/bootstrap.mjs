@@ -67,6 +67,23 @@ export function bootstrap() {
     'base_revision', 'baseRevision',
   ]);
   const VAULT_KEYS = new Set(['__charioxVaultFilled', 'vaultHandle', 'vault_handle', 'vaultFilled', 'vault_filled']);
+  const THEME_TOKEN_ORDER = [
+    'ink', 'muted',
+    'paper', 'panel', 'desktop', 'line',
+    'accent', 'on-accent', 'action-fill', 'action-label',
+    'surface-selected', 'surface-hover',
+    'status-idle', 'status-unread', 'status-waiting', 'warning', 'danger',
+    'call-decline-fill', 'call-action-label',
+    'chrome', 'frame-surface', 'window-header-surface',
+    'pane-surface', 'pane-active-surface', 'pane-active-header-surface', 'pane-prompt-surface', 'pane-focus-border',
+    'mist', 'glass', 'lens', 'body-glass', 'card-glass',
+    'frost', 'edge', 'panel-edge', 'shine', 'lift',
+    'frame-curve', 'pane-curve', 'button-curve', 'cut',
+  ];
+  const THEME_TOKENS = new Set(THEME_TOKEN_ORDER);
+  const SAFE_THEME_LOOK_RE = /^[a-z0-9-]{1,48}$/;
+  const SAFE_THEME_VALUE_RE = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/;
+  const UNSAFE_THEME_KEYWORD_RE = /\b(?:url|import|expression|behavior|var|attr|env)\b/i;
 
   const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -268,11 +285,45 @@ export function bootstrap() {
   let port = null, next = 0, nextDraftSeq = 0;
 
   const footerListeners = new Set();
+  const dictationListeners = new Set();
   const externalFilesListeners = new Set();
   const bufferedExternalFiles = [];
   const navigateListeners = new Set();
   const bufferedNavigations = [];
   const beforeUpdateHandlers = new Set();
+  let unsavedChanges = false;
+  const beforeCloseHandlers = new Set();
+  const activeCloseControllers = new Map();
+  const disconnectedCloseIds = new Set();
+  const markCloseDisconnected = id => {
+    if (disconnectedCloseIds.size >= 64) {
+      const oldest = disconnectedCloseIds.values().next().value;
+      if (oldest !== undefined) disconnectedCloseIds.delete(oldest);
+    }
+    disconnectedCloseIds.add(id);
+  };
+  const makeCloseSignal = () => {
+    if (typeof AbortController === 'function') {
+      const ac = new AbortController();
+      return { signal: ac.signal, abort: reason => ac.abort(reason) };
+    }
+    const listeners = new Set();
+    const signal = {
+      aborted: false,
+      reason: undefined,
+      addEventListener: (type, fn) => { if (type === 'abort' && typeof fn === 'function') listeners.add(fn); },
+      removeEventListener: (type, fn) => { if (type === 'abort') listeners.delete(fn); },
+    };
+    return {
+      signal,
+      abort: reason => {
+        if (signal.aborted) return;
+        signal.aborted = true;
+        signal.reason = reason;
+        for (const fn of [...listeners]) { try { fn(); } catch {} }
+      },
+    };
+  };
   const handoffListeners = new Set();
   const handoffInputListeners = new Set();
   const handoffAbortListeners = new Set();
@@ -720,7 +771,26 @@ export function bootstrap() {
   };
 
   addEventListener('message', event => {
-    if (port || event.source !== parent || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
+    if (event.source !== parent) return;
+    if (event.data?.type === 'chariox.app-view.host-disconnected') {
+      const disconnectReason = coded('VIEW_DISCONNECTED', 'Connection to the view was lost');
+      if (Number.isSafeInteger(event.data.id) && event.data.id >= 0) {
+        markCloseDisconnected(event.data.id);
+        const ctrl = activeCloseControllers.get(event.data.id);
+        if (ctrl) {
+          activeCloseControllers.delete(event.data.id);
+          ctrl.abort(disconnectReason);
+        }
+      } else {
+        for (const [id, ctrl] of [...activeCloseControllers.entries()]) {
+          markCloseDisconnected(id);
+          activeCloseControllers.delete(id);
+          ctrl.abort(disconnectReason);
+        }
+      }
+      return;
+    }
+    if (port || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
     port = event.ports[0];
     port.onmessage = message => {
       const { data } = message;
@@ -737,6 +807,17 @@ export function bootstrap() {
         if (typeof data.id !== 'string' || !FOOTER_ID_RE.test(data.id)) return;
         const action = Object.freeze(data.pressed !== undefined ? { id: data.id, pressed: Boolean(data.pressed) } : { id: data.id });
         notifyListeners(footerListeners, action);
+        return;
+      }
+      if (data.type === 'chariox.app-view.dictation') {
+        if (data.phase !== 'idle' && data.phase !== 'listening' && data.phase !== 'transcribing') return;
+        const payload = Object.freeze({
+          phase: data.phase,
+          ...(typeof data.partialText === 'string' ? { partialText: data.partialText } : {}),
+          ...(typeof data.words === 'string' ? { words: data.words } : {}),
+          ...(typeof data.error === 'string' || data.error === null ? { error: data.error } : {}),
+        });
+        notifyListeners(dictationListeners, payload);
         return;
       }
       if (data.type === 'chariox.app-view.navigate') {
@@ -788,6 +869,120 @@ export function bootstrap() {
         pushIncomingChunk(data);
         return;
       }
+      if (data.type === 'chariox.app-view.before-close-cancel') {
+        // Phase 1 of Stay: acknowledge reachability idempotently while keeping editing paused
+        // until the client commits Stay via before-close-resume (or marks terminal disconnect).
+        if (Number.isSafeInteger(data.id) && data.id >= 0
+            && activeCloseControllers.has(data.id) && !disconnectedCloseIds.has(data.id)) {
+          try {
+            port?.postMessage({ type: 'chariox.app-view.before-close-cancelled', id: data.id });
+          } catch {}
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-close-resume') {
+        // Phase 2 of Stay: client confirmed receipt and committed Stay.
+        if (Number.isSafeInteger(data.id) && data.id >= 0 && !disconnectedCloseIds.has(data.id)) {
+          const ctrl = activeCloseControllers.get(data.id);
+          if (ctrl) {
+            activeCloseControllers.delete(data.id);
+            ctrl.abort();
+          }
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-close') {
+        const closeId = Number.isSafeInteger(data.id) && data.id >= 0 ? data.id : undefined;
+        if (closeId === undefined) {
+          // Reject unnumbered close requests before invoking guest handlers; close() always assigns an ID.
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok: false,
+              dirty: unsavedChanges,
+              reason: 'Close request requires a numeric id',
+            });
+          } catch {}
+          return;
+        }
+        if (activeCloseControllers.has(closeId) || activeCloseControllers.size >= 16) {
+          // Never evict an accepted close controller without aborting it: reject excess or
+          // duplicate overlapping close requests before invoking any guest handler.
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok: false,
+              dirty: unsavedChanges,
+              id: closeId,
+              reason: 'Too many concurrent close requests',
+            });
+          } catch {}
+          return;
+        }
+        const ctrl = makeCloseSignal();
+        activeCloseControllers.set(closeId, ctrl);
+        const context = Object.freeze({ signal: ctrl.signal });
+        void (async () => {
+          let ok = true;
+          let reason;
+          let recoveryDraft;
+          for (const handler of [...beforeCloseHandlers]) {
+            if (ctrl.signal.aborted) {
+              ok = false;
+              reason = 'Saving did not finish before closing';
+              break;
+            }
+            try {
+              const outcome = await handler(context);
+              if (ctrl.signal.aborted) {
+                ok = false;
+                reason = 'Saving did not finish before closing';
+                break;
+              }
+              if (outcome === false || (plain(outcome) && outcome.ok === false)) {
+                ok = false;
+                reason = typeof outcome?.reason === 'string' && outcome.reason
+                  ? outcome.reason.slice(0, 512)
+                  : 'Unsaved changes could not be saved before closing';
+                if (typeof outcome?.draft === 'string' && utf8Encode(outcome.draft).length <= MAX_HOST_DRAFT_BYTES) {
+                  recoveryDraft = outcome.draft;
+                }
+                break;
+              }
+            } catch (error) {
+              ok = false;
+              reason = typeof error?.message === 'string' && error.message
+                ? error.message.slice(0, 512)
+                : 'Unsaved changes could not be saved before closing';
+              break;
+            }
+          }
+          if (ctrl.signal.aborted) {
+            if (activeCloseControllers.get(closeId) === ctrl) {
+              activeCloseControllers.delete(closeId);
+            }
+            return;
+          }
+          if (ok && unsavedChanges) {
+            ok = false;
+            reason = 'You have unsaved changes';
+          }
+          // Always retain the controller—even when ok === true—because only the host knows
+          // whether it already timed out and opened a Stay/Leave prompt before this reply arrived.
+          // It is removed on before-close-cancel (Stay) or on teardown (Leave).
+          try {
+            port?.postMessage({
+              type: 'chariox.app-view.before-close-done',
+              ok,
+              dirty: unsavedChanges,
+              id: closeId,
+              ...(reason !== undefined ? { reason } : {}),
+              ...(recoveryDraft !== undefined ? { draft: recoveryDraft } : {}),
+            });
+          } catch {}
+        })();
+        return;
+      }
       if (data.type === 'chariox.app-view.before-update') {
         if (typeof data.handoff_id === 'string' && SAFE_ID_RE.test(data.handoff_id)) void handleBeforeUpdate(data);
         return;
@@ -806,6 +1001,10 @@ export function bootstrap() {
         } else {
           notifyListeners(handoffInputListeners, item);
         }
+        return;
+      }
+      if (data.type === 'chariox.app-view.theme') {
+        applyThemePayload(data);
         return;
       }
       if (data.type === 'chariox.app-view.handoff-abort') {
@@ -862,12 +1061,26 @@ export function bootstrap() {
     const normalized = parseAgentPane(hint);
     return call('chariox.ui.setAgentPane', normalized);
   };
+  const dictation = async action => {
+    const value = typeof action === 'string' ? action : (plain(action) ? action.action : null);
+    if (value !== 'toggle' && value !== 'stop' && value !== 'cancel') {
+      throw coded('INVALID_DICTATION', 'dictation action must be toggle, stop, or cancel');
+    }
+    return call('chariox.ui.dictation', { action: value });
+  };
+  const onDictation = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onDictation requires a callback function');
+    dictationListeners.add(fn);
+    return () => { dictationListeners.delete(fn); };
+  };
   const ui = Object.freeze({
     setFooter,
     onFooterAction,
     setAgentPane,
     setAgentPanel: setAgentPane,
     onExternalFiles,
+    dictation,
+    onDictation,
   });
 
   const onNavigate = fn => {
@@ -889,6 +1102,14 @@ export function bootstrap() {
     }
     beforeUpdateHandlers.add(fn);
     return () => { beforeUpdateHandlers.delete(fn); };
+  };
+  const beforeClose = fn => {
+    if (typeof fn !== 'function') throw new TypeError('beforeClose requires a callback function');
+    if (!beforeCloseHandlers.has(fn) && beforeCloseHandlers.size >= MAX_BEFORE_UPDATE_HANDLERS) {
+      throw coded('TOO_MANY_HANDLERS', `At most ${MAX_BEFORE_UPDATE_HANDLERS} beforeClose handlers may be registered`);
+    }
+    beforeCloseHandlers.add(fn);
+    return () => { beforeCloseHandlers.delete(fn); };
   };
   const onHandoff = fn => {
     if (typeof fn !== 'function') throw new TypeError('onHandoff requires a callback function');
@@ -955,9 +1176,15 @@ export function bootstrap() {
     if (!plain(detail)) throw coded('INVALID_HANDOFF', 'draftConflict requires an object');
     return call('chariox.view.draftConflict', detail);
   };
+  const setUnsavedChanges = dirty => {
+    unsavedChanges = Boolean(dirty);
+    void postToPort({ type: 'chariox.app-view.unsaved-state', dirty: unsavedChanges }).catch(() => {});
+  };
   const view = Object.freeze({
     get initialDraft() { return currentInitialDraft; },
     beforeUpdate,
+    beforeClose,
+    setUnsavedChanges,
     onHandoff,
     onHandoffRestore: onHandoff,
     onHandoffInput,
@@ -965,6 +1192,63 @@ export function bootstrap() {
     handoffApplied,
     draftConflict,
   });
+
+  const isSafeThemeValue = value => {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    if (!SAFE_THEME_VALUE_RE.test(trimmed) || UNSAFE_THEME_KEYWORD_RE.test(trimmed) || trimmed.includes('//')) return false;
+    let depth = 0;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth < 0) return false;
+    }
+    return depth === 0;
+  };
+  const applyThemePayload = data => {
+    if (!plain(data) || (data.base !== 'light' && data.base !== 'dark')) return;
+    let look;
+    if (data.look !== undefined) {
+      if (typeof data.look !== 'string' || !SAFE_THEME_LOOK_RE.test(data.look)) return;
+      look = data.look;
+    }
+    const cleanTokens = Object.create(null);
+    if (data.tokens !== undefined) {
+      if (!plain(data.tokens)) return;
+      for (const [name, value] of Object.entries(data.tokens)) {
+        if (!THEME_TOKENS.has(name) || !isSafeThemeValue(value)) return;
+        cleanTokens[name] = value.trim();
+      }
+    }
+    const declarations = [`--chariox-theme:${data.base}`];
+    for (const name of THEME_TOKEN_ORDER) {
+      if (hasOwn(cleanTokens, name)) declarations.push(`--chariox-${name}:${cleanTokens[name]}`);
+    }
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.dataset.charioxTheme = data.base;
+      if (look !== undefined) document.documentElement.dataset.charioxLook = look;
+      else delete document.documentElement.dataset.charioxLook;
+      const href = 'data:text/css;base64,' + toBase64(utf8Encode(`:root{${declarations.join(';')}}`));
+      let sheet = document.getElementById('chariox-theme-sheet');
+      if (!sheet) {
+        sheet = document.createElement('link');
+        sheet.id = 'chariox-theme-sheet';
+        sheet.rel = 'stylesheet';
+        if (document.head) document.head.prepend(sheet);
+      }
+      sheet.href = href;
+      if (typeof CustomEvent === 'function' && typeof document.documentElement.dispatchEvent === 'function') {
+        try {
+          const detail = look !== undefined
+            ? { base: data.base, look, tokens: Object.freeze({ ...cleanTokens }) }
+            : { base: data.base, tokens: Object.freeze({ ...cleanTokens }) };
+          document.documentElement.dispatchEvent(new CustomEvent('chariox:themechange', {
+            detail: Object.freeze(detail),
+          }));
+        } catch { /* ignore listener errors */ }
+      }
+    }
+  };
 
   const chariox = Object.freeze({ call, changes, ui, view, onNavigate });
   Object.defineProperty(globalThis, 'chariox', { value: chariox, writable: false, configurable: false });

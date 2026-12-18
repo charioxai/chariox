@@ -359,6 +359,17 @@ pub struct ProviderAccountCopyOffer {
     pub label: String,
 }
 
+/// A peer machine or kernel whose account-copy offers could not be checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccountCopyUnavailablePeer {
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_ids: Vec<String>,
+    pub peer_label: String,
+    pub code: String,
+    pub message: String,
+}
+
 pub(crate) fn copy_profile_id(
     source_kernel: &str,
     source_key: &str,

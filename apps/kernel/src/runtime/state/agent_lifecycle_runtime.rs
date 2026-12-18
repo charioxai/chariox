@@ -657,6 +657,12 @@ impl KernelRuntimeState {
         if args.message.trim().is_empty() && args.attachments.is_empty() {
             return Err(ledger::error("message is empty"));
         }
+        let target_mode = parse_send_target_mode(&args)?;
+        if let Some(key) = args.idempotency_key.as_deref() {
+            if key.trim().is_empty() || key.len() > 128 {
+                return Err(ledger::error("invalid message occurrence"));
+            }
+        }
         self.require_message_authority(session, sender)?;
         let current = self
             .owned
@@ -688,36 +694,383 @@ impl KernelRuntimeState {
                 return Err(ledger::error(refusal));
             }
         };
-        if let Some(kernel) = args.kernel.as_deref() {
-            if let Some(kernel) = self.resolve_peer_kernel(kernel).await? {
-                return self
-                    .send_agent_message_to_kernel(sender, &kernel, args)
-                    .await;
+        let peer_kernel = match args.kernel.as_deref() {
+            Some(kernel) => self.resolve_peer_kernel(kernel).await?,
+            None => None,
+        };
+        match target_mode {
+            SendTargetMode::Single(agent_ref) => {
+                if let Some(kernel) = peer_kernel.as_deref() {
+                    let payload = self
+                        .send_agent_message_to_kernel(
+                            sender,
+                            kernel,
+                            args.room.as_deref(),
+                            &agent_ref,
+                            &args.message,
+                            &args.attachments,
+                            args.urgent,
+                            args.reply_requested,
+                            args.idempotency_key.clone(),
+                        )
+                        .await?;
+                    return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                        ok: true,
+                        payload,
+                    });
+                }
+                let target =
+                    self.resolve_message_target(session, sender, args.room.as_deref(), &agent_ref)?;
+                let payload = self
+                    .deliver_durable_agent_message_to_target(
+                        session,
+                        sender,
+                        current.id(),
+                        &target,
+                        &args.message,
+                        &args.attachments,
+                        args.urgent,
+                        args.reply_requested,
+                        args.idempotency_key.clone(),
+                    )
+                    .await?;
+                Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
+            }
+            SendTargetMode::NamedList(refs) => {
+                if let Some(kernel) = peer_kernel.as_deref() {
+                    return self
+                        .send_batch_agent_message_to_kernel(sender, kernel, &refs, &args)
+                        .await;
+                }
+                self.send_batch_durable_named_list(session, sender, current.id(), &refs, &args)
+                    .await
+            }
+            SendTargetMode::Scope(scope) => {
+                self.send_batch_durable_scope(session, sender, current.id(), scope, &args)
+                    .await
             }
         }
-        let target =
-            &self.resolve_message_target(session, sender, args.room.as_deref(), &args.agent)?;
+    }
+
+    async fn send_batch_agent_message_to_kernel(
+        &self,
+        sender: &crate::agent::AgentInstance,
+        kernel: &str,
+        refs: &[String],
+        args: &crate::transport::runtime_tools::SendAgentMessageArgs,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        if args.room.as_deref().is_none() {
+            return Err(ledger::error(
+                "a message to another kernel names the agent's room there",
+            ));
+        }
+        super::peer_agent_outbound::refuse_peer_attachments(&args.attachments)?;
+        if args.reply_requested {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "a reply to a message on another kernel is not supported yet: ask the agent there to message you back",
+            ));
+        }
+        // Share one request_id across the batch: the receiving kernel scopes occurrence
+        // uniqueness per (room_id, agent_id, source_id, occurrence_id), so distinct remote
+        // agents each receive one message while alias/ref/ID duplicates of the same remote
+        // agent collapse onto the same inbox row without double-delivering or double-steering.
+        let batch_request_id = args
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        let mut seen_inputs = std::collections::HashSet::new();
+        let mut seen_targets = std::collections::HashSet::new();
+        let mut recipients = Vec::new();
+        let mut delivered_count = 0usize;
+        let mut failed_count = 0usize;
+        for raw_ref in refs {
+            let trimmed = raw_ref.trim();
+            if trimmed.is_empty() {
+                failed_count += 1;
+                recipients.push(batch_recipient_failure(
+                    None,
+                    Some(raw_ref),
+                    &ledger::error("agent reference must not be empty"),
+                ));
+                continue;
+            }
+            let normalized = trimmed.trim_start_matches('@').to_ascii_lowercase();
+            if !seen_inputs.insert(normalized) {
+                continue;
+            }
+            match self
+                .send_agent_message_to_kernel(
+                    sender,
+                    kernel,
+                    args.room.as_deref(),
+                    trimmed,
+                    &args.message,
+                    &args.attachments,
+                    args.urgent,
+                    args.reply_requested,
+                    Some(batch_request_id.clone()),
+                )
+                .await
+            {
+                Ok(mut payload) => {
+                    if let Some((resolved_room, resolved_agent)) = payload
+                        .get("room")
+                        .and_then(serde_json::Value::as_str)
+                        .zip(payload.get("agent").and_then(serde_json::Value::as_str))
+                        .map(|(room, agent)| (room.to_owned(), agent.to_owned()))
+                    {
+                        seen_inputs.insert(resolved_agent.to_ascii_lowercase());
+                        if !seen_targets.insert((resolved_room, resolved_agent)) {
+                            continue;
+                        }
+                    }
+                    delivered_count += 1;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("target".into(), raw_ref.clone().into());
+                        obj.insert("ok".into(), true.into());
+                    }
+                    recipients.push(payload);
+                }
+                Err(error) => {
+                    failed_count += 1;
+                    recipients.push(batch_recipient_failure(None, Some(raw_ref), &error));
+                }
+            }
+        }
+        Ok(batch_message_tool_result(
+            None,
+            args.urgent,
+            args.reply_requested,
+            recipients,
+            delivered_count,
+            failed_count,
+        ))
+    }
+
+    async fn send_batch_durable_named_list(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+        current_prompt_id: &str,
+        refs: &[String],
+        args: &crate::transport::runtime_tools::SendAgentMessageArgs,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        let mut seen_agents = std::collections::HashSet::new();
+        let mut seen_unresolved = std::collections::HashSet::new();
+        let mut recipients = Vec::new();
+        let mut delivered_count = 0usize;
+        let mut failed_count = 0usize;
+        for raw_ref in refs {
+            let trimmed = raw_ref.trim();
+            if trimmed.is_empty() {
+                failed_count += 1;
+                recipients.push(batch_recipient_failure(
+                    None,
+                    Some(raw_ref),
+                    &ledger::error("agent reference must not be empty"),
+                ));
+                continue;
+            }
+            let target =
+                match self.resolve_message_target(session, sender, args.room.as_deref(), trimmed) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        let normalized = trimmed.trim_start_matches('@').to_ascii_lowercase();
+                        if !seen_unresolved.insert(normalized) {
+                            continue;
+                        }
+                        failed_count += 1;
+                        recipients.push(batch_recipient_failure(None, Some(raw_ref), &error));
+                        continue;
+                    }
+                };
+            if !seen_agents.insert((target.session_id().to_owned(), target.id().to_owned())) {
+                continue;
+            }
+            let per_target_key =
+                batch_recipient_idempotency_key(args.idempotency_key.as_deref(), target.id());
+            match self
+                .deliver_durable_agent_message_to_target(
+                    session,
+                    sender,
+                    current_prompt_id,
+                    &target,
+                    &args.message,
+                    &args.attachments,
+                    args.urgent,
+                    args.reply_requested,
+                    per_target_key,
+                )
+                .await
+            {
+                Ok(receipt) => {
+                    delivered_count += 1;
+                    recipients.push(batch_recipient_success(&target, Some(raw_ref), receipt));
+                }
+                Err(error) => {
+                    failed_count += 1;
+                    recipients.push(batch_recipient_failure(
+                        Some(&target),
+                        Some(raw_ref),
+                        &error,
+                    ));
+                }
+            }
+        }
+        Ok(batch_message_tool_result(
+            None,
+            args.urgent,
+            args.reply_requested,
+            recipients,
+            delivered_count,
+            failed_count,
+        ))
+    }
+
+    async fn send_batch_durable_scope(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+        current_prompt_id: &str,
+        scope: crate::transport::runtime_tools::SendAgentMessageScope,
+        args: &crate::transport::runtime_tools::SendAgentMessageArgs,
+    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        let targets =
+            self.resolve_scoped_message_targets(session, sender, scope, args.room.as_deref())?;
+        let mut recipients = Vec::with_capacity(targets.len());
+        let mut delivered_count = 0usize;
+        let mut failed_count = 0usize;
+        for target in &targets {
+            let per_target_key =
+                batch_recipient_idempotency_key(args.idempotency_key.as_deref(), target.id());
+            match self
+                .deliver_durable_agent_message_to_target(
+                    session,
+                    sender,
+                    current_prompt_id,
+                    target,
+                    &args.message,
+                    &args.attachments,
+                    args.urgent,
+                    args.reply_requested,
+                    per_target_key,
+                )
+                .await
+            {
+                Ok(receipt) => {
+                    delivered_count += 1;
+                    recipients.push(batch_recipient_success(target, None, receipt));
+                }
+                Err(error) => {
+                    failed_count += 1;
+                    recipients.push(batch_recipient_failure(Some(target), None, &error));
+                }
+            }
+        }
+        Ok(batch_message_tool_result(
+            Some(scope),
+            args.urgent,
+            args.reply_requested,
+            recipients,
+            delivered_count,
+            failed_count,
+        ))
+    }
+
+    pub(in crate::runtime::state) fn resolve_scoped_message_targets(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+        scope: crate::transport::runtime_tools::SendAgentMessageScope,
+        room: Option<&str>,
+    ) -> Result<Vec<crate::agent::AgentInstance>, DaemonError> {
+        use crate::transport::runtime_tools::{
+            SendAgentMessageScope, SEND_AGENT_MESSAGE_MAX_RECIPIENTS,
+        };
+        let targets = match scope {
+            SendAgentMessageScope::Descendants => {
+                let room_filter = match room.map(str::trim).filter(|room| !room.is_empty()) {
+                    Some(room) => {
+                        Some(self.resolve_message_scope_room(session, sender, Some(room))?)
+                    }
+                    None => None,
+                };
+                let is_guest = self.drives_as_room_guest(session, sender);
+                self.descendants_depth_first(sender.id())
+                    .into_iter()
+                    .filter(|agent| {
+                        agent.id() != sender.id()
+                            && !agent.archived()
+                            && (!is_guest || agent.session_id() == session.id())
+                            && room_filter
+                                .as_deref()
+                                .is_none_or(|room_id| agent.session_id() == room_id)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            SendAgentMessageScope::Room => {
+                let target_room = self.resolve_message_scope_room(session, sender, room)?;
+                let mut agents = self
+                    .session_agents(&target_room)
+                    .into_iter()
+                    .filter(|agent| agent.id() != sender.id() && !agent.archived())
+                    .collect::<Vec<_>>();
+                agents.sort_by(|left, right| {
+                    (left.created_at_ms(), left.id()).cmp(&(right.created_at_ms(), right.id()))
+                });
+                agents
+            }
+        };
+        if targets.len() > SEND_AGENT_MESSAGE_MAX_RECIPIENTS {
+            return Err(ledger::error(format!(
+                "scope `{}` matches {} recipients, exceeding the limit of {SEND_AGENT_MESSAGE_MAX_RECIPIENTS}",
+                scope.as_str(),
+                targets.len()
+            )));
+        }
+        Ok(targets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_durable_agent_message_to_target(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+        current_prompt_id: &str,
+        target: &crate::agent::AgentInstance,
+        message: &str,
+        attachments: &[crate::session::PromptAttachment],
+        urgent: bool,
+        reply_requested: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<serde_json::Value, DaemonError> {
         let target_room = target.session_id();
+        if target.archived() {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "agent is unavailable in this room",
+            ));
+        }
         if sender.id() == target.id() {
             return Err(ledger::error("self-trigger message denied"));
         }
-        if args.urgent {
+        if urgent {
             self.authorize_peer_control(sender, target, super::peer_rooms::PeerControl::Steer)?;
         }
         // Admission precedes resource lookup; another room reveals only its ordinary agents.
         // A key the sender chose names the message across turns, so it can promote the message by
         // sending it again; a key the kernel chose belongs to this turn.
-        let named = args.idempotency_key.is_some();
-        let id = args
-            .idempotency_key
-            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        let named = idempotency_key.is_some();
+        let id = idempotency_key.unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         if id.trim().is_empty() || id.len() > 128 {
             return Err(ledger::error("invalid message occurrence"));
         }
         let occurrence = if named {
             id.clone()
         } else {
-            format!("{}:{id}", current.id())
+            format!("{current_prompt_id}:{id}")
         };
         if let Some(first) = self
             .owned
@@ -726,13 +1079,14 @@ impl KernelRuntimeState {
             .into_iter()
             .find(|first| first.source_id == sender.id())
         {
-            return self
+            return Ok(self
                 .answer_resent_agent_message(
                     &first,
-                    args.urgent,
+                    urgent,
                     target.alias().unwrap_or(target.agent_ref()),
                 )
-                .await;
+                .await?
+                .payload);
         }
         if let Err(error) = self
             .owned
@@ -774,19 +1128,19 @@ impl KernelRuntimeState {
             sender.id(),
             &occurrence,
             "message",
-            serde_json::json!({"message":args.message,"sender_agent_id":sender.id(),"sender_room_id":session.id(),"sender_prompt_id":current.id(),
+            serde_json::json!({"message":message,"sender_agent_id":sender.id(),"sender_room_id":session.id(),"sender_prompt_id":current_prompt_id,
                 "cross_room_child": session.id() != target_room && target.parent_agent_id() == Some(sender.id()),
-                "no_reply":!args.reply_requested,"attachments":args.attachments}),
+                "no_reply":!reply_requested,"attachments":attachments}),
         );
-        event.urgent = args.urgent;
-        event.reply_requested = args.reply_requested;
+        event.urgent = urgent;
+        event.reply_requested = reply_requested;
         self.owned
             .durable_state_store
             .agent_lifecycle(Operation::Begin {
                 owner: sender.owner_user_id().into(),
                 room: session.id().into(),
                 agent: sender.id().into(),
-                prompt: current.id().into(),
+                prompt: current_prompt_id.into(),
                 run: self
                     .owned
                     .provider_store
@@ -797,7 +1151,7 @@ impl KernelRuntimeState {
         let task = self
             .owned
             .durable_state_store
-            .agent_turn_task(session.id(), sender.id(), current.id())?
+            .agent_turn_task(session.id(), sender.id(), current_prompt_id)?
             .ok_or_else(|| ledger::error("sender task unavailable"))?;
         let Outcome::Event(event) = self.owned.prompt_state_owner.while_agent_not_fenced(
             target.id(),
@@ -807,7 +1161,7 @@ impl KernelRuntimeState {
                     .durable_state_store
                     .agent_lifecycle(Operation::Send {
                         task: task.task_id,
-                        prompt: current.id().into(),
+                        prompt: current_prompt_id.into(),
                         event,
                     })
             },
@@ -836,15 +1190,14 @@ impl KernelRuntimeState {
                 "Agent inbox: event {} from {} ({})",
                 event.sequence,
                 sender.agent_ref(),
-                if args.urgent { "urgent" } else { "next turn" }
+                if urgent { "urgent" } else { "next turn" }
             ),
         );
         if waiting_for_usage {
             self.publish_task_change(target_room);
-            return Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                ok: true,
-                payload: serde_json::json!({"status":"queued","message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":event.urgent,"reply_requested":event.reply_requested,"held":true,"note":"Waiting for usage; this message is queued for the agent's next turn."}),
-            });
+            return Ok(
+                serde_json::json!({"status":"queued","message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":event.urgent,"reply_requested":event.reply_requested,"held":true,"note":"Waiting for usage; this message is queued for the agent's next turn."}),
+            );
         }
         // Only an urgent message acts on its recipient's turn; any other waits for the next one.
         if !event.urgent {
@@ -863,10 +1216,9 @@ impl KernelRuntimeState {
                 );
                 self.publish_task_change(target_room);
                 let name = target.alias().unwrap_or(target.agent_ref());
-                return Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                    ok: true,
-                    payload: serde_json::json!({"status":"starting","message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":false,"reply_requested":event.reply_requested,"note":super::agent_queued_messages::started_note(name)}),
-                });
+                return Ok(
+                    serde_json::json!({"status":"starting","message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":false,"reply_requested":event.reply_requested,"note":super::agent_queued_messages::started_note(name)}),
+                );
             }
             self.publish_task_change(target_room);
             let mut payload = serde_json::json!({"status":"queued","message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":false,"reply_requested":event.reply_requested,"note":super::agent_queued_messages::queued_note(target.alias().unwrap_or(target.agent_ref()))});
@@ -876,7 +1228,7 @@ impl KernelRuntimeState {
                 payload["held"] = true.into();
                 payload["note"] = note.into();
             }
-            return Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload });
+            return Ok(payload);
         }
         self.attempt_urgent_agent_message(&event).await;
         let mut payload = self.urgent_agent_message_receipt(&event)?;
@@ -886,7 +1238,7 @@ impl KernelRuntimeState {
             payload["held"] = true.into();
             payload["note"] = note.into();
         }
-        Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
+        Ok(payload)
     }
     pub(super) async fn attempt_urgent_agent_message(&self, event: &ledger::InboxEvent) {
         // A held receiver lane already tells us delivery cannot be confirmed yet.
@@ -935,21 +1287,27 @@ impl KernelRuntimeState {
     }
     /// A message or steer to an agent on another kernel lands there as a stamped inbox message.
     /// Nothing waits here for its answer: a reply comes back the same way, as a message.
+    #[allow(clippy::too_many_arguments)]
     async fn send_agent_message_to_kernel(
         &self,
         sender: &crate::agent::AgentInstance,
         kernel: &str,
-        args: crate::transport::runtime_tools::SendAgentMessageArgs,
-    ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-        let Some(room) = args.room.as_deref() else {
+        room: Option<&str>,
+        target_agent: &str,
+        message: &str,
+        attachments: &[crate::session::PromptAttachment],
+        urgent: bool,
+        reply_requested: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let Some(room) = room else {
             return Err(ledger::error(
                 "a message to another kernel names the agent's room there",
             ));
         };
-        super::peer_agent_outbound::refuse_peer_attachments(&args.attachments)?;
-        let request_id = args
-            .idempotency_key
-            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        super::peer_agent_outbound::refuse_peer_attachments(attachments)?;
+        let request_id =
+            idempotency_key.unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         if request_id.trim().is_empty() || request_id.len() > 128 {
             return Err(ledger::error("invalid message occurrence"));
         }
@@ -958,25 +1316,22 @@ impl KernelRuntimeState {
                 sender,
                 kernel,
                 room,
-                &args.agent,
+                target_agent,
                 super::peer_agent_outbound::PeerAgentCall::Message {
-                    message: args.message,
-                    urgent: args.urgent,
-                    reply_requested: args.reply_requested,
+                    message: message.to_owned(),
+                    urgent,
+                    reply_requested,
                 },
                 request_id.clone(),
             )
             .await?;
-        Ok(crate::transport::runtime_tools::RuntimeToolResult {
-            ok: true,
-            payload: if args.urgent {
-                let delivery = delivery.ok_or_else(|| {
-                    ledger::error("The receiving kernel did not report a message disposition.")
-                })?;
-                serde_json::json!({"status":delivery,"duplicate":duplicate,"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":true,"reply_requested":args.reply_requested})
-            } else {
-                serde_json::json!({"status":if duplicate {"duplicate"} else {"queued"},"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":false,"reply_requested":args.reply_requested,"note":super::agent_queued_messages::queued_note(&args.agent)})
-            },
+        Ok(if urgent {
+            let delivery = delivery.ok_or_else(|| {
+                ledger::error("The receiving kernel did not report a message disposition.")
+            })?;
+            serde_json::json!({"status":delivery,"duplicate":duplicate,"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":true,"reply_requested":reply_requested})
+        } else {
+            serde_json::json!({"status":if duplicate {"duplicate"} else {"queued"},"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":false,"reply_requested":reply_requested,"note":super::agent_queued_messages::queued_note(target_agent)})
         })
     }
     /// Claude native-bridge turns (native TUI and headless) end at the provider Stop event, which
@@ -1233,6 +1588,7 @@ impl KernelRuntimeState {
             return Ok(());
         };
         if task.state != ExecutionState::Working {
+            self.owned.agent_wakes.task_settled(&task.task_id);
             Box::pin(self.settle_prompts_steered_into(&task)).await?;
         }
         match task.state {
@@ -1273,12 +1629,26 @@ impl KernelRuntimeState {
                 }),
             );
         }
+        // A turn the kernel ended in failure, never a person's Stop, is told with its reason.
+        let failed = failure
+            .filter(|failure| failure.is_error() && task.state != ExecutionState::Working)
+            .map(|failure| {
+                (
+                    failure,
+                    self.failed_turn_reason(&task.agent_id, source, failure),
+                )
+            });
         if changed {
             let name = self.agent_notice_name(&task.agent_id);
             let message = self
                 .owned
                 .task_usage_wait(&task)
                 .map(|wait| format!("{name}: {wait}."))
+                .or_else(|| {
+                    failed
+                        .as_ref()
+                        .map(|(_, reason)| format!("{name} stopped: {reason}"))
+                })
                 .unwrap_or_else(|| super::agent_task_projection::task_status_notice(&task, &name));
             self.owned.record_notice_for_agent(
                 &task.room_id,
@@ -1397,6 +1767,9 @@ impl KernelRuntimeState {
         }
         // A followed agent's end is owed to its followers on other kernels now.
         self.spawn_peer_agent_outcome_delivery();
+        if let Some((failure, reason)) = &failed {
+            Box::pin(self.tell_failed_turn(&task, source, failure, reason, changed)).await?;
+        }
         // A retried settlement changed nothing: the sweep that found it would
         // find it again, so waking it here would spin.
         if changed {
@@ -2394,6 +2767,13 @@ impl KernelRuntimeState {
     }
 }
 
+/// Row 1274: a runtime tool called with an earlier turn's origin_prompt_id by an agent whose
+/// own turn `current` is running (a provider compaction can drop the turn's ids). The call
+/// is still refused; the refusal names the caller's own running turn so it can retry.
+pub(crate) fn earlier_turn_id_refusal(what: &str, current: &str) -> String {
+    format!("{what}. This turn's origin_prompt_id is `{current}`. Retry with origin_prompt_id `{current}`; never reuse ids from an earlier turn.")
+}
+
 /// Row 30: why an agent message from a turn that is not its sender's running one was not sent,
 /// and how to send it. `current_running_turn` is the sender's running turn, if it has one.
 pub(super) fn sender_turn_refusal(current_running_turn: Option<&str>) -> String {
@@ -2401,4 +2781,185 @@ pub(super) fn sender_turn_refusal(current_running_turn: Option<&str>) -> String 
         Some(current) => format!("stale sender turn. The current turn is `{current}`. Retry send_agent_message with origin_prompt_id set to `{current}`."),
         None => "sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn.".into(),
     }
+}
+
+pub(in crate::runtime::state) enum SendTargetMode {
+    Single(String),
+    NamedList(Vec<String>),
+    Scope(crate::transport::runtime_tools::SendAgentMessageScope),
+}
+
+pub(in crate::runtime::state) fn parse_send_target_mode(
+    args: &crate::transport::runtime_tools::SendAgentMessageArgs,
+) -> Result<SendTargetMode, DaemonError> {
+    use crate::transport::runtime_tools::SEND_AGENT_MESSAGE_MAX_RECIPIENTS;
+    let count = usize::from(args.agent.is_some())
+        + usize::from(args.agents.is_some())
+        + usize::from(args.scope.is_some());
+    if count == 0 {
+        return Err(ledger::error(
+            "provide one of `agent`, `agents`, or `scope`",
+        ));
+    }
+    if count > 1 {
+        return Err(ledger::error(
+            "provide only one of `agent`, `agents`, or `scope`",
+        ));
+    }
+    if let Some(agent) = args.agent.as_deref() {
+        let trimmed = agent.trim();
+        if trimmed.is_empty() {
+            return Err(ledger::error(
+                "agent must be a unique alias, agent ref, or agent id",
+            ));
+        }
+        return Ok(SendTargetMode::Single(trimmed.to_owned()));
+    }
+    if let Some(agents) = args.agents.as_ref() {
+        if agents.is_empty() {
+            return Err(ledger::error("agents must contain at least one recipient"));
+        }
+        if agents.len() > SEND_AGENT_MESSAGE_MAX_RECIPIENTS {
+            return Err(ledger::error(format!(
+                "at most {SEND_AGENT_MESSAGE_MAX_RECIPIENTS} recipients per call"
+            )));
+        }
+        return Ok(SendTargetMode::NamedList(agents.clone()));
+    }
+    let scope = args.scope.expect("target count checked");
+    if args.kernel.is_some() {
+        return Err(ledger::error("scope is only supported on the local kernel"));
+    }
+    Ok(SendTargetMode::Scope(scope))
+}
+
+pub(in crate::runtime::state) fn batch_recipient_idempotency_key(
+    base: Option<&str>,
+    discriminator: &str,
+) -> Option<String> {
+    let base = base?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let combined = format!("{base}:{discriminator}");
+    if combined.len() <= 128 {
+        return Some(combined);
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(combined.as_bytes());
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("batch:{hex}"))
+}
+
+fn classify_batch_recipient_error(error: &DaemonError) -> &'static str {
+    if matches!(error, DaemonError::MachineRequest { .. })
+        || crate::error::is_agent_deadline_refusal(error)
+    {
+        return "refused";
+    }
+    if let DaemonError::LocalTransport { message, .. } = error {
+        if message.contains("denied")
+            || message.contains("cannot steer")
+            || message.contains("unavailable")
+            || message.contains("must not be empty")
+            || message.contains("different target agent")
+            || message.contains("does not exist")
+            || message.contains("ambiguous")
+        {
+            return "refused";
+        }
+    }
+    "failed"
+}
+
+pub(in crate::runtime::state) fn batch_recipient_success(
+    target: &crate::agent::AgentInstance,
+    raw_target: Option<&str>,
+    mut receipt: serde_json::Value,
+) -> serde_json::Value {
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("agent_id".into(), target.id().into());
+        obj.insert("agent_ref".into(), target.agent_ref().into());
+        obj.insert("alias".into(), serde_json::json!(target.alias()));
+        obj.insert("room_id".into(), target.session_id().into());
+        if let Some(raw_target) = raw_target {
+            obj.insert("target".into(), raw_target.into());
+        }
+        obj.insert("ok".into(), true.into());
+    }
+    receipt
+}
+
+pub(in crate::runtime::state) fn batch_recipient_failure(
+    target: Option<&crate::agent::AgentInstance>,
+    raw_target: Option<&str>,
+    error: &DaemonError,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "ok": false,
+        "status": classify_batch_recipient_error(error),
+        "error": error.to_string(),
+    });
+    if let Some(raw_target) = raw_target {
+        entry["target"] = raw_target.into();
+    }
+    if let Some(target) = target {
+        entry["agent_id"] = target.id().into();
+        entry["agent_ref"] = target.agent_ref().into();
+        entry["alias"] = serde_json::json!(target.alias());
+        entry["room_id"] = target.session_id().into();
+    }
+    if crate::error::is_agent_deadline_refusal(error) {
+        entry["code"] = crate::error::AGENT_DEADLINE_REACHED.into();
+    }
+    entry
+}
+
+pub(in crate::runtime::state) fn batch_message_tool_result(
+    scope: Option<crate::transport::runtime_tools::SendAgentMessageScope>,
+    urgent: bool,
+    reply_requested: bool,
+    recipients: Vec<serde_json::Value>,
+    delivered_count: usize,
+    failed_count: usize,
+) -> crate::transport::runtime_tools::RuntimeToolResult {
+    let recipient_count = recipients.len();
+    let status = if failed_count == 0 {
+        "ok"
+    } else if delivered_count > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    let mut payload = serde_json::json!({
+        "status": status,
+        "urgent": urgent,
+        "reply_requested": reply_requested,
+        "recipient_count": recipient_count,
+        "delivered_count": delivered_count,
+        "failed_count": failed_count,
+        "recipients": recipients,
+    });
+    if let Some(scope) = scope {
+        payload["scope"] = scope.as_str().into();
+        if recipient_count == 0 {
+            payload["note"] = match scope {
+                crate::transport::runtime_tools::SendAgentMessageScope::Descendants => {
+                    "no matching descendants to message"
+                }
+                crate::transport::runtime_tools::SendAgentMessageScope::Room => {
+                    "no other active agents in room to message"
+                }
+            }
+            .into();
+        }
+    }
+    let ok = !(delivered_count == 0 && failed_count > 0);
+    if !ok {
+        payload["error"] = "no recipients accepted the message".into();
+    }
+    crate::transport::runtime_tools::RuntimeToolResult { ok, payload }
 }

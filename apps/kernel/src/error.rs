@@ -6,7 +6,7 @@ mod user_domain_refusal;
 pub(crate) use actionable_refusals::{
     message as actionable_refusal_message, PROVIDER_DEV_STUB_DISABLED_CODE,
 };
-pub use provider_profile_refusal::ProviderProfileRefusal;
+pub use provider_profile_refusal::{ProviderProfileRefusal, UsageExhaustion};
 pub(crate) use user_domain_refusal::HostFailure;
 pub use user_domain_refusal::UserDomainRefusalReason;
 
@@ -54,14 +54,42 @@ pub(crate) fn external_request_failure_message(code: &str) -> &'static str {
         "leased_backing_session_refused" => {
             "this session backs a leased agent; use its home session on the kernel that holds the lease"
         }
+        "provider_account_duplicate" => {
+            "this provider account is already signed in under another profile; use a different account"
+        }
         _ => "the kernel refused this request without a reason; update the kernel and try again",
     }
+}
+
+pub(crate) fn format_duplicate_provider_account_message(
+    provider: &str,
+    existing_label: &str,
+) -> String {
+    if provider == "antigravity" {
+        return format!(
+            "This Google account is already signed in as {existing_label}. Use a different Google account."
+        );
+    }
+    let display = crate::provider::provider_descriptor(provider)
+        .map(|descriptor| descriptor.display_name)
+        .unwrap_or(provider);
+    format!(
+        "This {display} account is already signed in as {existing_label}. Use a different account."
+    )
 }
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("An account named {label} already exists. Choose another name.")]
     ProviderAccountNameTaken { label: String },
+    #[error(
+        "{}",
+        format_duplicate_provider_account_message(provider, existing_label)
+    )]
+    DuplicateProviderAccount {
+        provider: String,
+        existing_label: String,
+    },
     #[error("The code looks incomplete. Copy the whole code, including # and the part after it.")]
     ProviderLoginCodeIncomplete,
     #[error("The code could not be read. Copy the whole code and try again.")]
@@ -74,7 +102,8 @@ pub enum DaemonError {
             requester.as_deref(),
             provider,
             account_name,
-            *reason
+            *reason,
+            usage.as_deref()
         )
     )]
     ProviderProfileRefused {
@@ -82,6 +111,9 @@ pub enum DaemonError {
         provider: String,
         account_name: String,
         requester: Option<String>,
+        /// Which allowance ran out and when it resets, when admission read it from the meters.
+        /// Boxed so that every `DaemonError` result stays small.
+        usage: Option<Box<UsageExhaustion>>,
     },
     #[error("User-domain request refused")]
     UserDomainRefused { reason: UserDomainRefusalReason },
@@ -108,6 +140,15 @@ pub enum DaemonError {
         operation: &'static str,
         message: String,
     },
+    /// Workflow-code compilation hit its OS CPU cap (`RLIMIT_CPU`).
+    /// `Display` is the plain reason shown to people; agent tool results add the cap and limit.
+    #[error("the workflow script used up its CPU time")]
+    WorkflowCodeCpuLimitExceeded { cpu_limit_seconds: u64 },
+    #[error(
+        "{}",
+        crate::durable_state::storage_full::client_message(volume.as_deref())
+    )]
+    StorageFull { volume: Option<String> },
     #[error("the worker rejected the prompt before admission ({reason:?})")]
     RemotePromptRejected {
         reason: crate::transport::relay_peer::LeasedPromptRejection,
@@ -210,6 +251,11 @@ pub enum DaemonError {
     WorkflowNotFound {
         session_id: String,
         workflow_id: String,
+    },
+    #[error("workflow publication `{publication_ref}` was not found in session `{session_id}`")]
+    WorkflowPublicationNotFound {
+        session_id: String,
+        publication_ref: String,
     },
     #[error("workflow endpoint `{endpoint_id}` was not found in workflow `{workflow_id}` for session `{session_id}`")]
     WorkflowEndpointNotFound {

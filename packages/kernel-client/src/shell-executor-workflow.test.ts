@@ -1082,3 +1082,32 @@ for (const workflowId of [undefined, "workflow-other"]) {
     assert.equal(fake.requests.length, 1)
   })
 }
+
+test("workflow show and runs format catalog entry and version when present", async () => {
+  const registrySource = {
+    entry_name: "catalog-flow",
+    version: "abcdef0123456789abcdef01",
+    source_scope: "workspace" as const,
+    source_sha256: "abcdef0123456789abcdef01",
+    definition_sha256: "0123456789abcdef01234567",
+  }
+  const workflow = makeWorkflow({ registry_source: registrySource })
+  const run = makeWorkflowRun({ registry_source: registrySource })
+  const fake = fakeClient((request) => {
+    if ("ResolveWorkflow" in request) return { WorkflowResolved: { workflow } }
+    if ("ListWorkflowRuns" in request) return { WorkflowRunsListed: { workflow_runs: [run] } }
+    if ("GetWorkflowRun" in request) return { WorkflowRun: { workflow_run: run } }
+    throw new Error(`unexpected request: ${JSON.stringify(request)}`)
+  })
+  const context = createDefaultShellContext({ sessionId: "session-1", workflowId: workflow.id })
+  const showResult = await executeShellCommand(parseShellCommand("workflow show workflow-1"), context, { client: fake.client })
+  const runsResult = await executeShellCommand(parseShellCommand("workflow runs"), context, { client: fake.client })
+  const runShowResult = await executeShellCommand(parseShellCommand("workflow run-show run-1"), context, { client: fake.client })
+  assert.equal(showResult.ok, true)
+  assert.match(showResult.message ?? "", /catalog=catalog-flow@abcdef012345/)
+  assert.equal(runsResult.ok, true)
+  assert.match(runsResult.message ?? "", /catalog=catalog-flow@abcdef012345/)
+  assert.equal(runShowResult.ok, true)
+  assert.match(runShowResult.message ?? "", /"entry_name": "catalog-flow"/)
+  assert.match(runShowResult.message ?? "", /"version": "abcdef0123456789abcdef01"/)
+})

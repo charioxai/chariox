@@ -20,11 +20,47 @@ fn state(workload: &Workload, name: &str) -> SessionProcessState {
     state
 }
 
+/// Waits until the watch has sampled `workload` at or above `mib` MiB and
+/// admitted its heavy command so a following workload sees actual pool
+/// occupancy instead of racing Python startup and page-faulting on slower VMs.
+fn wait_for_resident(workload: &Workload, mib: u64) {
+    let target = mib * MIB;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while {
+        let observation = workload.domain.state.lock().unwrap();
+        observation.resident() < target
+            || !observation
+                .admission
+                .values()
+                .any(|entry| entry.admitted_with_prediction().0)
+    } {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workload did not reach {mib} MiB resident memory"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until the watch has processed `workload`'s exit (recording its peak in
+/// the pool ledger and clearing its live admission entries).
+fn wait_for_exit_recorded(workload: &Workload) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !workload.domain.state.lock().unwrap().admission.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "finished workload's peak was not recorded in time"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A 1536 MiB pool that has seen `heavy(600, ..)` peak at 600 MiB, with A
 /// holding 900 MiB: B's run of that command does not fit and is held.
 fn held() -> (Workload, Workload, Arc<pool::Pool>) {
     let pool = pool(1536);
     let mut first = Workload::run(domain(&pool, "first", false), &[("job", heavy(600, 0, 2))]);
+    wait_for_resident(&first, 550);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while first.alive("job") || first.root_alive() {
         assert!(
@@ -33,10 +69,10 @@ fn held() -> (Workload, Workload, Arc<pool::Pool>) {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    settle(1);
+    wait_for_exit_recorded(&first);
     drop(first);
     let a = Workload::start(domain(&pool, "a", false), &[("big", 900, 0, 0)]);
-    settle(1);
+    wait_for_resident(&a, 850);
     let b = Workload::run(domain(&pool, "b", false), &[("job", heavy(600, 1, 2))]);
     settle(2);
     (a, b, pool)
@@ -565,8 +601,8 @@ fn an_agents_command_is_still_stopped_when_it_fills_the_disk_after_a_hot_reload(
 #[test]
 fn a_persons_own_terminal_command_never_waits() {
     let pool = pool(1536);
-    let _a = Workload::start(domain(&pool, "a", false), &[("big", 1100, 0, 0)]);
-    settle(1);
+    let a = Workload::start(domain(&pool, "a", false), &[("big", 1100, 0, 0)]);
+    wait_for_resident(&a, 1050);
     let prepared = domain(&pool, "person", false);
     let person = Workload::gated(
         prepared,
@@ -592,8 +628,8 @@ fn a_persons_own_terminal_command_never_waits() {
 #[test]
 fn an_agents_command_stays_pausable_when_a_person_submits_before_its_first_sample() {
     let pool = pool(1536);
-    let _a = Workload::start(domain(&pool, "a", false), &[("big", 1100, 0, 0)]);
-    settle(1);
+    let a = Workload::start(domain(&pool, "a", false), &[("big", 1100, 0, 0)]);
+    wait_for_resident(&a, 1050);
     let agent = Workload::gated(
         domain(&pool, "agent", false),
         &[(
@@ -634,18 +670,19 @@ fn a_launcher_chain_is_the_harness_and_only_its_later_commands_wait() {
     // starts with the root; the commands come from the server.
     let pool = pool(1536);
     let mut first = Workload::launched(domain(&pool, "first", false), &[("job", heavy(600, 0, 2))]);
+    wait_for_resident(&first, 550);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while first.alive("job") {
+    while first.alive("job") || first.root_alive() {
         assert!(
             std::time::Instant::now() < deadline,
             "first run did not end"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    settle(1);
+    wait_for_exit_recorded(&first);
     drop(first);
     let a = Workload::start(domain(&pool, "a", false), &[("big", 900, 0, 0)]);
-    settle(1);
+    wait_for_resident(&a, 850);
     let b = Workload::launched(domain(&pool, "b", false), &[("job", heavy(600, 1, 2))]);
     settle(2);
     assert!(
@@ -711,6 +748,7 @@ fn a_long_wait_inside_the_limit_does_not_emit_a_notice() {
 fn a_known_heavy_job_keeps_its_admission_when_its_shell_runs_a_second_job() {
     let pool = pool(1536);
     let mut first = Workload::run(domain(&pool, "first", false), &[("job", heavy(1000, 0, 2))]);
+    wait_for_resident(&first, 900);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while first.alive("job") || first.root_alive() {
         assert!(
@@ -719,7 +757,7 @@ fn a_known_heavy_job_keeps_its_admission_when_its_shell_runs_a_second_job() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    settle(1);
+    wait_for_exit_recorded(&first);
     drop(first);
 
     let mut shell = Workload::gated(

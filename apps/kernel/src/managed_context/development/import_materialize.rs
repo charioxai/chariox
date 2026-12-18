@@ -182,6 +182,7 @@ pub(super) fn materialize_prepared_repository(
         git_output_isolated(destination, &["remote", "remove", "origin"])?;
     }
     restore_upstream(repository, destination)?;
+    restore_git_info_exclude(repository, destination)?;
     verify_materialized_repository(repository, artifacts_root, destination)?;
     Ok(())
 }
@@ -211,6 +212,38 @@ fn restore_upstream(
     git_output_isolated(destination, &["config", "--local", &remote_key, "origin"])?;
     git_output_isolated(destination, &["config", "--local", &merge_key, &merge_ref])?;
     Ok(())
+}
+
+fn restore_git_info_exclude(
+    repository: &DevelopmentRepositoryManifest,
+    destination: &Path,
+) -> Result<(), DaemonError> {
+    let Some(exclude) = &repository.info_exclude else {
+        return Ok(());
+    };
+    let info_dir = destination.join(".git").join("info");
+    ensure_safe_materialized_parent(destination, &info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    match fs::symlink_metadata(&exclude_path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+            fs::remove_file(&exclude_path).map_err(|error| {
+                context_io_error("replace materialized `.git/info/exclude`", error)
+            })?;
+        }
+        Ok(_) => {
+            return Err(context_error(
+                "materialized repository `.git/info/exclude` is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(context_io_error(
+                "inspect materialized `.git/info/exclude`",
+                error,
+            ))
+        }
+    }
+    write_private_file(&exclude_path, exclude.as_bytes())
 }
 
 fn remove_materialized_path(repository: &Path, relative: &str) -> Result<(), DaemonError> {
@@ -311,6 +344,26 @@ fn verify_materialized_repository(
             &entry.worktree,
             artifacts_root,
         )?;
+    }
+    if let Some(exclude) = &repository.info_exclude {
+        let git_dir = destination.join(".git");
+        let git_metadata = fs::symlink_metadata(&git_dir)
+            .map_err(|error| context_io_error("inspect materialized `.git`", error))?;
+        if git_metadata.file_type().is_symlink() || !git_metadata.is_dir() {
+            return Err(context_error(
+                "materialized repository `.git` is not a real directory",
+            ));
+        }
+        let (bytes, _) = overlay::read_regular_file_without_following_symlinks(
+            &git_dir,
+            "info/exclude",
+            MAX_CONTEXT_IGNORE_BYTES,
+        )?;
+        if bytes != exclude.as_bytes() {
+            return Err(context_error(
+                "materialized repository `.git/info/exclude` does not match the manifest",
+            ));
+        }
     }
     Ok(())
 }

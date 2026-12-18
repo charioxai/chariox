@@ -298,6 +298,7 @@ impl ProviderAccountProfileRegistry {
                 public,
                 locator: locator.clone(),
                 provider_account_id,
+                antigravity_account_id: None,
                 label_source: Some(ProviderAccountLabelSource::Explicit),
                 materialized_replica: false,
                 pending_native_validation: false,

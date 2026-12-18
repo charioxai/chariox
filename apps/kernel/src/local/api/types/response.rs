@@ -16,6 +16,7 @@ pub enum LocalDaemonResponse {
     AccountKernelRemovalUndone { target_id: String },
     ControlPlane { result: ControlPlaneResponse },
     MachineAcquisition { result: MachineAcquisitionResult },
+    Store { result: StoreResponse },
     SessionProcessesStopped { result: crate::runtime::process_resources::ProcessControlResult },
     SessionProcessStartedNow { process_id: String },
     RemoteJobPolicy { result: RemoteJobPolicy },
@@ -55,6 +56,8 @@ pub enum LocalDaemonResponse {
     KernelAccessStatus { status: KernelAccessStatus },
     /// Protocol 641: the grant now covers this process by name.
     KernelAccessCovered { grant_id: String, process: CoveredProcess, },
+    /// Protocol 1041 (row 819): the grant or reach identity now covers this scheduled job.
+    KernelAccessJobCovered { grant_id: String, job: CoveredJob, },
     KernelAccessGrantsListed {
         grants: Vec<KernelAccessGrant>,
         sudo_turns: Vec<KernelSudoTurn>,
@@ -93,6 +96,9 @@ pub enum LocalDaemonResponse {
     KernelFileWritten { path: String, received: u64, complete: bool, sha256: Option<String>, },
     FileTransfer { job: FileTransferJob, },
     FileTransfers { jobs: Vec<FileTransferJob>, },
+    FolderSync { sync: FolderSyncSummary, },
+    FolderSyncs { syncs: Vec<FolderSyncSummary>, },
+    FolderSyncRemoved { sync_id: String, },
     RoomBrowserArtifact { result: crate::transport::runtime_tools::RuntimeToolResult },
     /// Protocol 477: the safe outcome of the owner's hand-off action.
     HandoffResolved { outcome: HandoffOutcome },
@@ -106,6 +112,7 @@ pub enum LocalDaemonResponse {
     Call { result: CallResult, },
     Messages { result: MessagesResult, },
     Voice { result: VoiceResult, },
+    VoiceConversation { result: VoiceConversationResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },
@@ -198,6 +205,8 @@ pub enum LocalDaemonResponse {
     ProjectArchived { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     ProjectDeleted { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     ProjectRestored { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
+    ArchivedSessionsListed { sessions: Vec<ArchivedSessionSummary>, },
+    SessionRestored { session: RuntimeSession, },
     SessionsListed { sessions: Vec<RuntimeSession>, },
     SessionResolved { session: RuntimeSession, },
     /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation; local 1023 names it work.
@@ -328,6 +337,7 @@ pub enum LocalDaemonResponse {
         effects: Vec<UserConfigMutationEffect>,
     },
     OwnerVault { result: OwnerVaultResult },
+    Assistants { result: AssistantsResult },
     CredentialSecretStored { key: String, },
     CredentialSecretDeleted { key: String, },
     CredentialVaultStatus {
@@ -390,6 +400,8 @@ pub enum LocalDaemonResponse {
     PersonInbox {
         cards: Vec<PersonInboxCard>,
         mutes: Vec<PersonInboxOrigin>,
+        #[serde(default)]
+        app_rules: Vec<AppNotificationRuleEntry>,
     },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
@@ -495,7 +507,11 @@ pub enum LocalDaemonResponse {
     ProviderAccountProfile { profile: crate::account_profile::ProviderAccountProfile, },
     ProviderAccountProfileRemoved { profile: crate::account_profile::ProviderAccountProfile, },
     ProviderAccountProfileDataDeleted { profile: crate::account_profile::ProviderAccountProfile, },
-    ProviderAccountCopyOffers { offers: Vec<crate::provider_account_copy::ProviderAccountCopyOffer>, },
+    ProviderAccountCopyOffers {
+        offers: Vec<crate::provider_account_copy::ProviderAccountCopyOffer>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unavailable_peers: Vec<crate::provider_account_copy::ProviderAccountCopyUnavailablePeer>,
+    },
     ProviderAccountCopyWaiting { wait: crate::provider_account_copy::ProviderAccountCopyWait, },
     ProviderAccountCopied { receipt: crate::provider_account_copy::ProviderAccountCopyReceipt, },
     VaultEntryCopied { receipt: crate::vault_entry_copy::VaultEntryCopyReceipt, },

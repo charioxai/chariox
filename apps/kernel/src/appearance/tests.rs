@@ -40,7 +40,9 @@ fn the_kernel_check_gives_every_verdict_cloud_s_check_gave() {
 #[test]
 fn the_registry_copy_names_its_default_and_reset_themes_among_the_built_in_ones() {
     let registry = registry();
-    assert_eq!(registry.themes.len(), 8);
+    assert_eq!(registry.themes.len(), 10);
+    assert_eq!(registry.built_in("opal-light").unwrap().base, Base::Light);
+    assert_eq!(registry.built_in("opal-dark").unwrap().base, Base::Dark);
     for id in [
         &registry.default_theme,
         &registry.reset.light,

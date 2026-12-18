@@ -508,7 +508,12 @@ async fn full_inventory_drill() {
             .collect::<Vec<_>>()
     };
     let listed = cached(&drill);
-    assert_eq!(listed.len(), 1025, "1,024 sources and the Room's own");
+    // Row 1223: the person's cards are the kernel's own source, outside the limit like the Room's.
+    assert_eq!(
+        listed.len(),
+        1026,
+        "1,024 sources, the Room's own and the person's cards"
+    );
     assert!(listed.iter().all(|s| s.available));
     drill.follow().await;
 

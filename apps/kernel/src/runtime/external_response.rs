@@ -224,6 +224,7 @@ response_policies! {
         Dictation,
         Call,
         Voice,
+        VoiceConversation,
         VisibleRegionCaptured,
     ],
     Public => [
@@ -235,8 +236,10 @@ response_policies! {
         // The Messages handler verifies the live owner before returning SMS data.
         // Keep normal credential redaction on the CLI response.
         Messages,
+        Assistants,
         ControlPlane,
         MachineAcquisition,
+        Store,
         EventSubscription,
         NotificationSources,
         EventsListed,
@@ -265,6 +268,7 @@ response_policies! {
         KernelAccessGranted,
         KernelAccessStatus,
         KernelAccessCovered,
+        KernelAccessJobCovered,
         KernelAccessGrantsListed,
         OwnerInteractionsListed,
         UserDomainInteractionAnswered,
@@ -287,6 +291,9 @@ response_policies! {
         KernelTrashRestored,
         FileTransfer,
         FileTransfers,
+        FolderSync,
+        FolderSyncs,
+        FolderSyncRemoved,
         RoomBrowserArtifact,
         RoomTerminal,
         AppPublisherEnrollmentStatus,
@@ -348,6 +355,8 @@ response_policies! {
         ProjectArchived,
         ProjectDeleted,
         ProjectRestored,
+        ArchivedSessionsListed,
+        SessionRestored,
         // Value-free Environment: names, presence and Setup output with Secret values replaced.
         ProjectEnvironment,
         ProjectEnvironmentSaved,

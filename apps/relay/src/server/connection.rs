@@ -363,6 +363,7 @@ pub(crate) async fn handle_connection_with_turn(
                     .and_then(|sender| usage_routes.scope_for_sender(subscription_id, &sender))
             },
             outgoing_tx.queue(),
+            Some(peer_addr),
         ),
     )));
     let mut uploads = crate::frame_transport::FrameReceiver::default();
@@ -570,7 +571,16 @@ pub(crate) async fn handle_connection_with_turn(
                                 if receipt_tx.try_send((transfer_id, offset)).is_err() { end_reason = "receipt_queue_full"; break; }
                                 continue;
                             }
-                            _ => { end_reason = "invalid_receipt"; break; }
+                            _ => {
+                                let _ = control_tx.try_send(Message::Close(Some(
+                                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                        reason: "invalid transport receipt".into(),
+                                    },
+                                )));
+                                end_reason = "invalid_receipt";
+                                break;
+                            }
                         }
                     }
                     first_message_received = true;

@@ -1,6 +1,6 @@
 {
-  "local": 1040,
-  "peer": 463,
+  "local": 1041,
+  "peer": 464,
   "requests": [
     {
       "OwnerVault": {
@@ -72,6 +72,29 @@
     },
     {
       "OwnerVault": {
+        "action": "add_use",
+        "id": "credential-1",
+        "target": {
+          "kind": "http_header",
+          "origin": "https://api.twilio.com",
+          "name": "Authorization",
+          "value": "Bearer ${secret}"
+        }
+      }
+    },
+    {
+      "OwnerVault": {
+        "action": "remove_use",
+        "id": "credential-1",
+        "target": {
+          "kind": "command_environment",
+          "name": "TWILIO_AUTH_TOKEN",
+          "origin": "https://api.twilio.com"
+        }
+      }
+    },
+    {
+      "OwnerVault": {
         "action": "run_privileged",
         "id": "credential-1",
         "argv": [
@@ -79,6 +102,21 @@
         ],
         "machine": "this",
         "timeout_seconds": 30
+      }
+    },
+    {
+      "OwnerVault": {
+        "action": "create",
+        "kind": "Machine login",
+        "name": "MacBook sudo",
+        "value": "owner-input",
+        "use_binding": {
+          "target": {
+            "kind": "machine_login",
+            "kernel_id": "kernel-1"
+          },
+          "value_kind": "secret"
+        }
       }
     }
   ],

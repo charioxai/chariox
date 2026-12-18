@@ -86,7 +86,18 @@ impl KernelRuntimeState {
             }
         };
         let lock_watch = self.device_services().watch_lock_state();
-        tokio::join!(watch, take, lock_watch);
+        let lock_cleanup = async {
+            let mut lock_changes = self.device_services().subscribe_lock_changes();
+            let mut was_locked = *lock_changes.borrow_and_update();
+            while lock_changes.changed().await.is_ok() {
+                let locked = *lock_changes.borrow_and_update();
+                if locked && !was_locked {
+                    self.on_device_screen_locked().await;
+                }
+                was_locked = locked;
+            }
+        };
+        tokio::join!(watch, take, lock_watch, lock_cleanup);
     }
 
     /// Puts one report of the device services where it belongs.
@@ -99,8 +110,9 @@ impl KernelRuntimeState {
                 let source = self.ensure_device_source()?;
                 let at = unix_epoch_ms();
                 self.durable_state_store()
-                    .notify(NotificationOperation::EmitDeviceEvent {
+                    .notify(NotificationOperation::EmitKernelEvent {
                         source_id: source.source_id,
+                        after: None,
                         occurrence_id: format!(
                             "device:{}:{at}:{:08x}",
                             event.name(),

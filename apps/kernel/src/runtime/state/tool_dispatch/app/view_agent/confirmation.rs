@@ -9,14 +9,10 @@
 use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
-    format_confirmation_input, resolve_confirmation_outcome,
+    build_confirmation_interaction, format_confirmation_input, resolve_confirmation_outcome,
     validate_confirmation_preview_for_installation, ConfirmationAnswer, DesktopConfirmationError,
-    CONFIRMATION_TIMEOUT_SEC,
+    CANCEL_CHOICE_ID, CONFIRMATION_TIMEOUT_SEC, CONFIRM_CHOICE_ID,
 };
-use crate::runtime::state::runtime_vault_unlock_state::CloseInteractionOnDrop;
-
-const CONFIRM: &str = "confirm";
-const CANCEL: &str = "cancel";
 
 /// The rows a backend answered, within what a card shows: an object with only `rows`, at most
 /// twelve of `{label, value}` plain text with nothing else in them.
@@ -98,55 +94,34 @@ impl KernelRuntimeState {
         let id = format!("app-confirm-{:032x}", rand::random::<u128>());
         let action_name = frame.action_name.clone();
         // Store the exact kernel-held confirmed input JSON for paginated read-only
-        // inspection via `InspectAppConfirmationInput` while this card is live.
+        // inspection via `InspectAppConfirmationInput` while this card is live: the guard goes
+        // with the card, so it outlives a dropped call and leaves when the card closes.
         let full_input = serde_json::to_string_pretty(input).unwrap_or_default();
-        let _input_guard = self.app_control().confirmation_inputs().insert(
+        let input_guard = self.app_control().confirmation_inputs().insert(
             id.clone(),
             context.binding.owner.clone(),
             session_id.to_owned(),
             full_input,
         );
         // The exact input is formatted here once: the card's frame carries it to every client,
-        // and the message below repeats it for one that reads no frame.
+        // and `build_confirmation_interaction` formats the card's title, message, and choices.
         let frame = AppConfirmationFrame {
             input: format_confirmation_input(input, None, None),
             ..frame
         };
-        let shown = frame.input.clone();
-        let interaction = RuntimeInteraction::new(
-            id.clone(),
-            agent.id(),
-            RuntimeInteractionKind::Choice,
-            RuntimeInteractionLevel::Warning,
-            Some(format!("Confirm {action_name}")),
-            format!(
-                "{} by {} asks you to confirm {action_name}.\nInput:\n{shown}",
-                frame.app_name, frame.publisher_name
-            ),
-            vec![
-                RuntimeInteractionChoice::new(
-                    CONFIRM,
-                    "Confirm",
-                    CONFIRM,
-                    Some(RuntimeInteractionChoiceStyle::Primary),
-                ),
-                RuntimeInteractionChoice::new(
-                    CANCEL,
-                    "Cancel",
-                    CANCEL,
-                    Some(RuntimeInteractionChoiceStyle::Danger),
-                ),
-            ],
-            None,
-            Some(CONFIRMATION_TIMEOUT_SEC),
-            Some(CANCEL.into()),
-        )
-        .with_app_confirmation(frame)
-        .with_native_origin(self.owned.capture_native_interaction_origin(
-            session_id,
-            agent.id(),
-            run_id,
-        ));
+        let interaction =
+            build_confirmation_interaction(id.clone(), agent.id(), frame, CONFIRMATION_TIMEOUT_SEC)
+                .with_native_origin(self.owned.capture_native_interaction_origin(
+                    session_id,
+                    agent.id(),
+                    run_id,
+                ));
+        let card_label = interaction
+            .title()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Confirm {action_name}"));
         let receiver = self
             .create_runtime_interaction(
                 crate::runtime::state::InteractionSurface::named("app_view_confirmation"),
@@ -155,13 +130,33 @@ impl KernelRuntimeState {
             )
             .await
             .map_err(unavailable)?;
-        // An abandoned call withdraws its card instead of leaving a dead one.
-        let _close = CloseInteractionOnDrop {
-            state: self.clone(),
-            session_id: session_id.to_owned(),
-            interaction_id: id.clone(),
-            handed_over: None,
+        // Row 1216: the card outlives the call and the turn. A Confirm that arrives after them
+        // runs exactly this input then, after the same checks, and the agent reads the outcome.
+        let late = LateConfirmation {
+            agent_id: agent.id().to_owned(),
+            context: context.clone(),
+            action_name: action_name.clone(),
+            input: input.clone(),
         };
+        let mut card = self
+            .card_call(
+                session_id,
+                Some(agent.id()),
+                &id,
+                &card_label,
+                receiver,
+                None,
+            )
+            .after_call({
+                let late = late.clone();
+                Box::new(move |state, resolution| {
+                    Box::pin(async move {
+                        // The card has closed: its input leaves the inspection store with it.
+                        drop(input_guard);
+                        Some(state.run_late_confirmation(late, resolution).await)
+                    })
+                })
+            });
         let state = self.clone();
         let (timeout_session, timeout_id) = (session_id.to_owned(), id);
         tokio::spawn(async move {
@@ -170,10 +165,26 @@ impl KernelRuntimeState {
                 .timeout_runtime_interaction(&timeout_session, &timeout_id)
                 .await;
         });
-        let resolution = tokio::select! {
-            resolution = receiver => resolution,
-            () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
+        let answered = tokio::select! {
+            resolution = card.answer() => Some(resolution),
+            () = context.authority.cancelled() => None,
+            never = self.keep_bound_view_leased(context) => match never {},
         };
+        let Some(resolution) = answered else {
+            // The grant ended: the action can no longer run, so the card goes with the call.
+            card.close();
+            return Err(app_view_authority::not_granted());
+        };
+        if !card.turn_still_runs() {
+            // The turn ended while the call still waited: its result would reach no one.
+            let outcome = self.run_late_confirmation(late, resolution).await;
+            card.deliver(outcome);
+            return Err(failure(
+                "confirmation_expired",
+                "The confirmation belongs to a turn that has ended; its outcome is in your inbox",
+            ));
+        }
+        drop(card);
         let answer = match resolution {
             Ok(answer) => match answer.explicit_choice() {
                 Some(choice) => ConfirmationAnswer::Choice(choice.to_owned()),
@@ -195,5 +206,100 @@ impl KernelRuntimeState {
                 ),
                 other => failure(other.code(), other.to_string()),
             })
+    }
+}
+
+/// What a Confirm that arrives after its call runs: exactly the input the card showed.
+#[derive(Clone)]
+struct LateConfirmation {
+    agent_id: String,
+    context: ViewContext,
+    action_name: String,
+    input: Value,
+}
+
+/// The inbox payload holds at most this much of an action's answer.
+const LATE_RESULT_LIMIT: usize = 4_096;
+
+impl KernelRuntimeState {
+    /// Runs a confirmed action whose call is gone, after the checks the call would have made
+    /// (the agent still exists, its grant, the App's binding and generation are current), and
+    /// says what happened in the Room and in the agent's inbox. A refused run starts nothing.
+    async fn run_late_confirmation(
+        &self,
+        late: LateConfirmation,
+        resolution: crate::runtime::state::card_call::Resolution,
+    ) -> Value {
+        let LateConfirmation {
+            agent_id,
+            context,
+            action_name,
+            input,
+        } = late;
+        let session = context.session.clone();
+        let confirmed = matches!(&resolution, Ok(answer) if answer.explicit_choice() == Some(CONFIRM_CHOICE_ID));
+        let (status, message, result) = if !confirmed {
+            let message = match &resolution {
+                Ok(answer) if answer.explicit_choice() == Some(CANCEL_CHOICE_ID) => format!(
+                    "The person did not confirm {action_name}. Nothing ran. Do not retry it unless they ask."
+                ),
+                _ => format!("The person did not confirm {action_name} in time. Nothing ran."),
+            };
+            ("not_confirmed", message, None)
+        } else if self
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .map_or(true, |agent| agent.archived())
+        {
+            (
+                "refused",
+                format!(
+                    "The person confirmed {action_name}, but its agent is gone, so nothing ran."
+                ),
+                None,
+            )
+        } else {
+            let approved = ViewContext {
+                approved: true,
+                ..context
+            };
+            match self.run_in_view(&approved, &action_name, input).await {
+                Ok(answer) => (
+                    "ran",
+                    format!("The person confirmed {action_name} after your call ended; the kernel ran it with the confirmed input."),
+                    Some(answer),
+                ),
+                Err(error) => (
+                    "refused",
+                    format!(
+                        "The person confirmed {action_name} after your call ended, but it did not run ({}): {}",
+                        error.code, error.message
+                    ),
+                    None,
+                ),
+            }
+        };
+        if confirmed {
+            self.owned.record_notice_for_agent(
+                &session,
+                None,
+                Some(&agent_id),
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(&session),
+                message.clone(),
+            );
+        }
+        let mut payload = json!({ "status": status, "message": message, "action": action_name });
+        if let Some(answer) = result {
+            if serde_json::to_vec(&answer).map_or(0, |bytes| bytes.len()) <= LATE_RESULT_LIMIT {
+                payload["result"] = answer;
+            } else {
+                payload["result_note"] =
+                    "The action's answer is too large for the inbox; read the App's state with chariox.app_view_state.".into();
+            }
+        }
+        payload
     }
 }

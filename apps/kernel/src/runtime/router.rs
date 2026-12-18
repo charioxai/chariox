@@ -33,6 +33,7 @@ mod composition;
 mod dispatch;
 pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
+pub(crate) use kernel_access::is_human_frontend_request;
 mod managed_context_bridge;
 mod pane_feed;
 pub(crate) mod person_doc;
@@ -45,24 +46,28 @@ mod app_pre_lane;
 mod created_peer_release;
 mod meta_runtime_command;
 mod peer_agent_spawn;
+mod peer_workflow_start;
 mod pre_lane_dispatch;
 mod pre_lane_request;
-mod priority_dispatch;
+pub(crate) mod priority_dispatch;
 mod refresh_dispatch;
 mod relay_collaborator_gate;
 mod relay_peer_bridge;
 mod room_exec_place;
 mod runtime_tool_bridge;
+mod service_parity;
 mod skills_v2_dispatch;
 mod slice_relay_token_bridge;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
 pub(in crate::runtime) use slice_relay_token_bridge::{
     managed_slice_relay_identity_from_environment, ManagedSliceRelayIdentity,
 };
+mod archived_rooms;
 mod provider_discovery;
 mod provider_updates;
 mod status_projection_bridge;
 mod transport_bridge;
+mod voice_conversation;
 
 pub(crate) const INTERACTIVE_COMMAND_QUEUE_LIMIT: usize = 128;
 
@@ -257,6 +262,7 @@ mod tests {
     mod app_open;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_tools;
+    mod assistants;
     mod browser_import;
     mod credential_enrollment;
     mod interactive_command_admission;
@@ -288,11 +294,13 @@ mod tests {
     mod remote_agent_message_origin;
     mod remote_authorization;
     mod remote_workspace_live_sync_authorization;
+    mod stale_turn_ids;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
     // Device services are Linux services; other platforms answer every area as absent.
+    mod archived_rooms;
     mod call_agent;
     mod calls;
     #[cfg(target_os = "linux")]
@@ -300,6 +308,8 @@ mod tests {
     mod dictation;
     mod messages;
     mod outside_events;
+    #[cfg(unix)]
+    mod owner_jobs;
     mod peer_rooms;
     #[cfg(target_os = "linux")]
     mod resource_telemetry;
@@ -307,6 +317,7 @@ mod tests {
     #[cfg(unix)]
     mod room_terminal;
     mod runtime_persistence;
+    mod service_parity;
     mod session_actor_projection;
     mod session_lifecycle_projection;
     mod session_read_projection;
@@ -316,6 +327,7 @@ mod tests {
     mod terminal_output_projection;
     mod terminal_tools;
     mod voice;
+    mod voice_conversation;
     mod workflow_revision;
 
     fn attach_request(session_id: &str, client_id: &str) -> LocalDaemonRequest {

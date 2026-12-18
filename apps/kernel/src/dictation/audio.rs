@@ -23,6 +23,7 @@ struct Upload {
     generation: u64,
     pcm: Vec<u8>,
     touched: Instant,
+    from_device_screen: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub(crate) struct AudioUploads {
 
 impl AudioUploads {
     /// A recording belongs to the user who started it: the same id from another user is another recording.
+    #[cfg(test)]
     pub(crate) fn append(
         &mut self,
         owner: &str,
@@ -40,9 +42,28 @@ impl AudioUploads {
         offset: u64,
         pcm_base64: &str,
     ) -> Result<u64, AudioError> {
-        self.append_at(owner, upload_id, offset, pcm_base64, Instant::now())
+        self.append_with_origin(owner, upload_id, offset, pcm_base64, false)
     }
 
+    pub(crate) fn append_with_origin(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        from_device_screen: bool,
+    ) -> Result<u64, AudioError> {
+        self.append_at_with_origin(
+            owner,
+            upload_id,
+            offset,
+            pcm_base64,
+            Instant::now(),
+            from_device_screen,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn append_at(
         &mut self,
         owner: &str,
@@ -50,6 +71,18 @@ impl AudioUploads {
         offset: u64,
         pcm_base64: &str,
         now: Instant,
+    ) -> Result<u64, AudioError> {
+        self.append_at_with_origin(owner, upload_id, offset, pcm_base64, now, false)
+    }
+
+    pub(crate) fn append_at_with_origin(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        now: Instant,
+        from_device_screen: bool,
     ) -> Result<u64, AudioError> {
         self.uploads
             .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
@@ -83,6 +116,7 @@ impl AudioUploads {
             }
             upload.pcm.extend_from_slice(&chunk);
             upload.touched = now;
+            upload.from_device_screen |= from_device_screen;
             return Ok(upload.pcm.len() as u64);
         }
         if self.uploads.len() >= MAX_UPLOADS {
@@ -102,9 +136,25 @@ impl AudioUploads {
                 generation: self.next_generation,
                 pcm: chunk,
                 touched: now,
+                from_device_screen,
             },
         );
         Ok(len)
+    }
+
+    /// Discards every buffered upload that received audio from this device's own screen and
+    /// returns their `(owner, upload_id)` keys so callers can clear streaming partial state.
+    pub(crate) fn discard_device_screen(&mut self) -> Vec<(String, String)> {
+        let mut removed = Vec::new();
+        self.uploads.retain(|key, upload| {
+            if upload.from_device_screen {
+                removed.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
 
     /// Evicts expired uploads, refreshes this upload's timestamp, and returns its
@@ -190,11 +240,68 @@ impl AudioUploads {
     }
 }
 
-/// Converts little-endian signed 16-bit PCM to the float samples whisper expects.
+/// Target RMS level for utterance-level AGC before local recognition (-18 dBFS), capped so
+/// quiet mic speech becomes clear without clipping loud speech or amplifying silence.
+const SPEECH_AGC_MIN_RMS: f32 = 0.001_259; // -58 dBFS
+const SPEECH_AGC_TARGET_RMS: f32 = 0.125_893; // -18 dBFS
+const SPEECH_AGC_MAX_GAIN: f32 = 7.943_282; // +18 dB
+const SPEECH_AGC_PEAK_CEILING: f32 = 0.891_251; // -1 dBFS
+
+/// Leading/trailing silence padding (250 ms at 16 kHz) added before Whisper inference so
+/// tightly-cropped utterances keep clean acoustic boundaries.
+pub(crate) const WHISPER_PAD_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 4;
+
+/// Converts little-endian signed 16-bit PCM to the float samples local engines expect.
 pub(crate) fn pcm16_to_f32(pcm: &[u8]) -> Vec<f32> {
     pcm.as_chunks::<2>()
         .0
         .iter()
         .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
         .collect()
+}
+
+/// Applies peak-safe utterance-level AGC to lift quiet speech toward `-18 dBFS` RMS before
+/// local recognition. Returns the applied gain in dB (`0.0` when unchanged).
+pub(crate) fn normalize_speech_pcm(samples: &mut [f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &sample in samples.iter() {
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += f64::from(sample) * f64::from(sample);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    if rms <= SPEECH_AGC_MIN_RMS || rms >= SPEECH_AGC_TARGET_RMS || peak <= 0.0 {
+        return 0.0;
+    }
+    let desired = (SPEECH_AGC_TARGET_RMS / rms).min(SPEECH_AGC_MAX_GAIN);
+    let safe_peak_gain = SPEECH_AGC_PEAK_CEILING / peak;
+    let gain = desired.min(safe_peak_gain).max(1.0);
+    if gain <= 1.01 {
+        return 0.0;
+    }
+    for sample in samples.iter_mut() {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+    20.0 * gain.log10()
+}
+
+/// Converts 16 kHz mono s16le PCM to float, applies peak-safe AGC, and optionally pads
+/// 250 ms of leading and trailing silence for Whisper.
+pub(crate) fn prepare_local_samples(pcm: &[u8], pad_whisper_silence: bool) -> Vec<f32> {
+    let mut speech = pcm16_to_f32(pcm);
+    normalize_speech_pcm(&mut speech);
+    if !pad_whisper_silence {
+        return speech;
+    }
+    let mut padded = Vec::with_capacity(speech.len() + WHISPER_PAD_SAMPLES * 2);
+    padded.resize(WHISPER_PAD_SAMPLES, 0.0);
+    padded.append(&mut speech);
+    padded.resize(padded.len() + WHISPER_PAD_SAMPLES, 0.0);
+    padded
 }

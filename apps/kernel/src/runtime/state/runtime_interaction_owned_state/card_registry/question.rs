@@ -75,14 +75,14 @@ mod tests {
             "work-blocked-test",
             "Need direction",
             Some("worker"),
-            ("cancel", "stop"),
+            ("dismiss", "stop"),
             InteractionRequest::question_reply(None, None),
         );
         let dismiss = card
             .1
             .choices()
             .iter()
-            .find(|choice| choice.id() == "cancel")
+            .find(|choice| choice.id() == "dismiss")
             .expect("dismiss choice");
         assert_eq!(dismiss.description(), Some(expected));
     }

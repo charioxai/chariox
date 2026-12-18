@@ -48,6 +48,50 @@ pub(super) fn context_compaction_matches_thread(
     }
 }
 
+/// Row 1274: Codex compacted the running turn's conversation and dropped the hidden developer
+/// item naming this turn's work_id and origin_prompt_id; an agent left with an earlier turn's
+/// ids has every runtime tool refused. Deliver the turn's whole context again, through the
+/// same injection seam a steer uses mid-turn, and record why. A failed delivery is logged and
+/// leaves the base invalid, so the next turn still sends it in full.
+fn redeliver_running_turn_context(
+    run: &RuntimeProviderRun,
+    state: &mut CodexRuntimeState,
+    client: &crate::provider::CodexClient,
+    thread_id: &str,
+) {
+    state.running_turn_context_redelivery_due = false;
+    let Some((base, context)) = state.running_turn_hidden_context.clone() else {
+        return;
+    };
+    let fields = serde_json::json!({
+        "provider_run_id": run.id(),
+        "thread_id": thread_id,
+        "turn_id": state.active_turn_id,
+        "context_bytes": context.len(),
+    });
+    match client.thread_inject_hidden_context(
+        &mut state.socket,
+        &mut state.next_request_id,
+        thread_id,
+        &context,
+        &mut state.buffered_notifications,
+    ) {
+        Ok(()) => {
+            state.delivered_hidden_base = (!base.is_empty()).then_some(base);
+            crate::logging::info_with_fields(
+                "provider.codex",
+                "re-delivered the running turn's context after Codex compacted its conversation",
+                fields,
+            );
+        }
+        Err(error) => crate::logging::warn_with_fields(
+            "provider.codex",
+            "could not re-deliver the running turn's context after a Codex compaction",
+            serde_json::json!({ "detail": fields, "error": error.to_string() }),
+        ),
+    }
+}
+
 pub fn drain_codex_events(
     run: &RuntimeProviderRun,
     state: &mut CodexRuntimeState,
@@ -153,6 +197,15 @@ pub fn drain_codex_events(
             notification,
             crate::provider::CodexNotification::StreamClosed { .. }
         );
+        if state.active_turn_id.is_some()
+            && context_compaction_matches_thread(
+                &notification,
+                &thread_id,
+                state.active_turn_id.as_deref(),
+            )
+        {
+            state.running_turn_context_redelivery_due = true;
+        }
         state.observe_context_compaction(&notification);
         apply_notification_with_manifest(
             notification,
@@ -256,6 +309,11 @@ pub fn drain_codex_events(
         );
     }
 
+    if state.active_turn_id.is_none() || prompt_completed || terminal_failure.is_some() {
+        state.running_turn_context_redelivery_due = false;
+    } else if state.running_turn_context_redelivery_due && drained_to_quiet {
+        redeliver_running_turn_context(run, state, &client, &thread_id);
+    }
     if state.active_turn_id.is_some() {
         chunks.extend(
             state

@@ -66,6 +66,10 @@ pub(super) struct PendingInteraction {
     pub(super) codex_approval_transfer:
         Option<crate::runtime::native_interaction_bridge::CodexApprovalTransfer>,
     pub(super) async_task_id: Option<String>,
+    /// Row 1216: the wake source the answer reaches the asking agent on. A card bound to one
+    /// outlives the call and the turn that raised it: it closes when answered, expired, withdrawn
+    /// by its asker or when its asker is removed, and its answer wakes the agent.
+    pub(super) answer_wake: Option<String>,
     /// Kernel-wide decisions live on the same interaction board without a session.
     pub(super) kernel_wide_interaction: Option<crate::session::RuntimeInteraction>,
     pub(super) session_id: String,
@@ -127,6 +131,7 @@ impl PendingInteraction {
             goal_approval: None,
             codex_approval_transfer: None,
             async_task_id: None,
+            answer_wake: None,
             kernel_wide_interaction: None,
             session_id: String::new(),
             user_domain_interaction: None,
@@ -168,6 +173,15 @@ impl PendingInteraction {
             Some("it unlocks the Vault")
         } else if super::vault_use::is_vault_payment_decision(interaction.id()) {
             Some("it approves a payment")
+        } else if interaction.app_confirmation().is_some() {
+            // A person-confirmed App action runs on the person's Confirm alone (row 1177), as on
+            // the Room-command path (`decision_holder::UserOnly::AppConfirmation`).
+            Some("it confirms an App action")
+        } else if interaction.kernel_operation_id().is_some_and(|id| {
+            id.starts_with(crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_OPERATION)
+        }) {
+            // A remote assistant's App action waits on the person here (row 1182).
+            Some("it decides an assistant's App action")
         } else if interaction
             .choices()
             .iter()
@@ -178,13 +192,18 @@ impl PendingInteraction {
                 .is_some_and(|prompt| prompt.kind != crate::local::PasskeyPromptKind::AppInstall)
         {
             Some("it needs the passkey")
-        } else if super::agent_deadline_status::is_deadline_status(interaction.id()) {
-            Some("it changes the agent’s time limit")
+        } else if super::messages_runtime::is_sms_send_preview_decision(interaction) {
+            Some("it confirms sending a text message")
         } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
             && !super::provider_stall::is_provider_stall_decision(interaction)
+            && !(interaction.kind() == crate::session::RuntimeInteractionKind::Choice
+                && interaction.agent_id().is_some()
+                && interaction.card_type() == "Question")
         {
             // A critical decision is the risky, irreversible kind the passkey guards.
-            // A provider stall uses Critical for visibility, not human-only custody.
+            // Provider stalls and registered agent Question cards use Critical for
+            // visibility, not human-only custody (secrets, passkeys, Vault unlocks,
+            // payments and deadlines are already gated above).
             Some("it is a critical decision")
         } else {
             None
@@ -204,7 +223,7 @@ impl PendingInteraction {
     /// The component that asked is gone or the interaction was answered: no
     /// receiver waits for a resolution any more.
     pub(super) fn nobody_waits(&self) -> bool {
-        if self.async_task_id.is_some()
+        if self.answer_wake.is_some()
             || self
                 .checking_answer
                 .load(std::sync::atomic::Ordering::SeqCst)

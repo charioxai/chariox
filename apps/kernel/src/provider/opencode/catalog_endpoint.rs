@@ -74,25 +74,38 @@ impl OpenCodeCatalogStartup {
     }
 
     fn version(&self) -> Option<String> {
-        let command = crate::provider::managed_isolated_utility_command(
-            self.executable.clone(),
-            vec!["--version".into()],
-            BTreeMap::new(),
-            None,
-            "opencode:version",
+        crate::provider::cached_provider_version_probe(
+            "opencode:catalog-version",
+            std::path::Path::new(&self.executable),
+            || {
+                let command = crate::provider::managed_isolated_utility_command(
+                    self.executable.clone(),
+                    vec!["--version".into()],
+                    BTreeMap::new(),
+                    None,
+                    "opencode:version",
+                )
+                .map_err(|error| error.to_string())?;
+                let output = crate::runtime::bounded_process::capture::capture(
+                    command,
+                    Duration::from_secs(2),
+                )
+                .map_err(|error| format!("{error:?}"))?;
+                let version = std::str::from_utf8(&output.stdout)
+                    .map_err(|_| "invalid utf8".to_string())?
+                    .trim();
+                (output.status.success()
+                    && version.len() <= 32
+                    && version.split('.').count() == 3
+                    && version.split('.').all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    }))
+                .then(|| version.to_string())
+                .ok_or_else(|| "invalid opencode version".to_string())
+            },
+            std::convert::identity,
         )
-        .ok()?;
-        let output =
-            crate::runtime::bounded_process::capture::capture(command, Duration::from_secs(2))
-                .ok()?;
-        let version = std::str::from_utf8(&output.stdout).ok()?.trim();
-        (output.status.success()
-            && version.len() <= 32
-            && version.split('.').count() == 3
-            && version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
-        .then(|| version.to_string())
+        .ok()
     }
 }
 
@@ -154,10 +167,13 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         .and_then(|(_, port)| port.parse().ok())
                         .expect("managed OpenCode port"),
                 };
-                let mut launch =
-                    crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                let launch = crate::provider::apply_managed_provider_isolation(launch, &request)?;
                 #[cfg(target_os = "linux")]
-                bind_launch_to_parent_death(&mut launch);
+                let launch = {
+                    let mut launch = launch;
+                    bind_launch_to_parent_death(&mut launch);
+                    launch
+                };
                 let mut command = crate::provider::command_from_provider_launch(launch)?;
                 command
                     .stdin(Stdio::null())

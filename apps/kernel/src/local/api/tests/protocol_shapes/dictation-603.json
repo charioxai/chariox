@@ -16,8 +16,9 @@
   "language_request": {
     "Dictation": {
       "command": {
-        "op": "set_language",
-        "language": "es"
+        "op": "set_languages",
+        "languages": ["es", "en"],
+        "auto_detect": false
       }
     }
   },
@@ -49,7 +50,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "local",
           "vault_key": null,
           "configured": false,
@@ -70,7 +73,9 @@
             "received_bytes": 1048576,
             "total_bytes": 59707625
           },
-          "language": "es",
+          "languages": ["es", "en"],
+          "auto_detect": false,
+          "languages_chosen": true,
           "service": "local",
           "vault_key": null,
           "configured": false,
@@ -90,7 +95,9 @@
             "state": "failed",
             "reason": "The model download failed."
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "local",
           "vault_key": null,
           "configured": false,
@@ -135,7 +142,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "local",
           "vault_key": null,
           "configured": false,
@@ -162,7 +171,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "openai",
           "vault_key": "dictation-owner-openai",
           "configured": true,
@@ -189,7 +200,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "elevenlabs",
           "vault_key": "dictation-owner-elevenlabs",
           "configured": true,
@@ -227,7 +240,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "local",
           "vault_key": null,
           "configured": false,
@@ -246,7 +261,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "openai",
           "vault_key": "dictation-owner-openai",
           "configured": true,
@@ -265,7 +282,9 @@
           "model": {
             "state": "not_downloaded"
           },
-          "language": null,
+          "languages": ["en"],
+          "auto_detect": false,
+          "languages_chosen": false,
           "service": "openai",
           "vault_key": "dictation-owner-openai",
           "configured": true,

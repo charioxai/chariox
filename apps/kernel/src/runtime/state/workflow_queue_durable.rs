@@ -229,9 +229,22 @@ impl KernelRuntimeOwnedState {
                 }
                 self.durable_state_store
                     .commit_workflow_queue_start(prepared.clone())
-                    .map_err(|error| DaemonError::LocalTransport {
-                        operation: "workflow durable queue start",
-                        message: error.to_string(),
+                    .map_err(|error| match &error {
+                        crate::durable_state::workflow_queue_start::WorkflowQueueStartError::Database(
+                            db_error,
+                        ) if crate::durable_state::storage_full::is_storage_full(db_error) => {
+                            crate::durable_state::storage_full::storage_full_error(
+                                "workflow durable queue start",
+                                &db_error.to_string(),
+                                crate::durable_state::storage_full::volume_label(Some(
+                                    self.durable_state_store.path(),
+                                )),
+                            )
+                        }
+                        _ => DaemonError::LocalTransport {
+                            operation: "workflow durable queue start",
+                            message: error.to_string(),
+                        },
                     })?;
                 sessions.restore_session(prepared.after().clone());
                 Ok(prepared.next().cloned())

@@ -18,8 +18,8 @@ export function areaBitrate(ceiling,width,height){
  return Number.isFinite(area)&&area>0?Math.min(ceiling,Math.max(Math.min(ceiling,500_000),Math.round(area*AREA_BITS_PER_PIXEL))):ceiling;
 }
 export class MotionEncoder {
- constructor(source,encoder,{bitrate,codec,areaRate=false,independent=false,stripes=false,bootstrapExact=false,latest=false,valid=()=>true,shouldEncode=()=>true,timing=()=>{},now=()=>performance.now()}={}){
-  Object.assign(this,{source,encoder,bitrate,codec,areaRate,independent,stripes,bootstrapExact,latest,valid,shouldEncode,timing,now});this.frames=[];this.pending=null;this.active=null;this.key=true;this.resetRows=new Set();this.rate=new CreditBudget(bitrate,now);this.revision=0;this.lastSerial=-1;this.closed=false;this.readyWaiters=new Set();
+ constructor(source,encoder,{bitrate,codec,areaRate=false,independent=false,stripes=false,bootstrapExact=false,latest=false,valid=()=>true,shouldEncode=()=>true,minIntervalMs=()=>0,onEncode=()=>{},timing=()=>{},now=()=>performance.now()}={}){
+  Object.assign(this,{source,encoder,bitrate,codec,areaRate,independent,stripes,bootstrapExact,latest,valid,shouldEncode,minIntervalMs,onEncode,timing,now});this.frames=[];this.pending=null;this.active=null;this.key=true;this.resetRows=new Set();this.rate=new CreditBudget(bitrate,now);this.revision=0;this.lastSerial=-1;this.closed=false;this.readyWaiters=new Set();this.lastEncodedAt=undefined;this.paceTimer=null;
   this.off=source.subscribe(sample=>this.offer(sample));this.offer(source.sample());
  }
  wakeReady(){for(const wake of [...this.readyWaiters])wake();}
@@ -33,16 +33,36 @@ export class MotionEncoder {
  // MP-08/MP-10: encode a sample previously skipped as a lossless candidate.
  // Nothing was encoded for it, so no reference chain is retired.
  retry(sample){if(sample?.serial===this.lastSerial&&!this.pending&&!this.closed){this.lastSerial=sample.serial-1;this.offer(sample)}}
- offer(sample){if(!sample||this.closed||!this.valid()||sample.serial<=this.lastSerial)return;this.lastSerial=sample.serial;if(!this.shouldEncode(sample,this)){this.wakeReady();return;}if(this.pending)this.source.rejected?.('serial_skipped');this.pending?.raw?.release?.();sample.raw?.retain?.();this.pending={...sample,offeredAt:this.now()};
+ offer(sample){if(!sample||this.closed||!this.valid()||sample.serial<=this.lastSerial)return;this.lastSerial=sample.serial;if(!this.shouldEncode(sample,this)){this.wakeReady();return;}if(this.pending)this.source.rejected?.('serial_skipped',sample);this.pending?.raw?.release?.();sample.raw?.retain?.();this.pending={...sample,offeredAt:this.now()};
   // PERF_AUDIT 4.2.1: Chrome UI (band, popups) shows the newest sample rather than deltas queued behind a
   // closed ACK gate; the next encode is a key (a band crop IDR is cheap). Page streams keep every delta.
   if(this.latest&&this.frames.length>=2){for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.keyed('latest');this.revision++;this.timing('motion_stale_dropped',performance.timeOrigin+this.now());}
   this.pump();}
  // MP-08/MP-10: coalesce only unencoded samples. Every completed
  // packet retains its decoder reference until delivery.
- pump(){if(this.active||!this.pending||this.closed||this.frames.length>=2)return;this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});}
+ // Row 1218: pre-encoded push sources (DirectVideoCapture) finish encode() in <0.1ms; buffer up to 6
+ // compact chunks (still bounded by 1 MB) so brief relay/ACK jitter never drops deltas into IDR cascades.
+ maxFrames(){return this.source?.preencoded===true?6:2;}
+ pump(){
+  if(this.starting||this.active||!this.pending||this.closed||this.frames.length>=this.maxFrames())return;
+  const minGap=this.minIntervalMs();
+  if(minGap>0&&this.lastEncodedAt!==undefined){
+   const wait=this.lastEncodedAt+minGap-this.now();
+   if(wait>0){
+    if(!this.paceTimer){this.paceTimer=setTimeout(()=>{this.paceTimer=null;this.pump();},Math.ceil(wait));this.paceTimer.unref?.();}
+    return;
+   }
+  }
+  if(this.paceTimer){clearTimeout(this.paceTimer);this.paceTimer=null;}
+  this.starting=true;
+  try{
+   this.active=this.run().catch(()=>{if(!this.closed)this.failure=Error('MD-DISPLAY: motion encoder failed')}).finally(()=>{this.active=null;if(this.failure)this.wakeReady();if(this.pending&&!this.closed&&!this.failure)this.pump()});
+  }finally{this.starting=false;}
+ }
  async run(){
-  while(this.pending&&!this.closed&&!this.failure&&this.frames.length<2){
+  while(this.pending&&!this.closed&&!this.failure&&this.frames.length<this.maxFrames()){
+   const minGap=this.minIntervalMs();
+   if(minGap>0&&this.lastEncodedAt!==undefined&&this.now()<this.lastEncodedAt+minGap)break;
    const sample=this.pending;this.pending=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;this.activeKey=key;this.activeDocumentId=sample.document_id;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
    try{
    // MP-08/MP-10/MP-11: one small protected native PNG establishes the
@@ -60,10 +80,12 @@ export class MotionEncoder {
     }
    }
    let encoded;const bitrate=this.areaRate?areaBitrate(this.rate.bitrate,sample.raw?.width??sample.width,sample.raw?.height??sample.height):this.rate.bitrate;
+   const encodeStart=this.now();
    try{encoded=rowMode?await this.encoder.encodeStripes({...sample.raw,motion:true},bitrate,reset,this.codec):await this.encoder.encode(sample.raw?{...sample.raw,motion:true}:sample.data_base64,bitrate,key,this.codec,sample[displayMaskRegions]??[],sample.crop?{crop:sample.crop}:{});}
    // MP-11: an overlapping exact encode (busy) or one refused protected frame
    // skips this sample; the next one starts an independent reference chain.
    catch(error){if(!error?.busy&&!error?.refused)throw error;this.keyed(error.busy?'busy':'refused');continue;}
+   const encodeEnd=this.now();this.lastEncodedAt=encodeEnd;this.onEncode(Math.max(0,encodeEnd-encodeStart));
    this.timing('motion_encode',at);
    if(encoded.dropped){
     // MP-11: discard every lossy byte, retire its references, and present only
@@ -101,14 +123,14 @@ export class MotionEncoder {
    if(this.closed||!this.valid()){this.encoder.discard?.(encoded);return;}
    if(encoded.stripes?.length===0)continue;
    if(revision!==this.revision){this.encoder.discard?.(encoded);if(encoded.stripes&&!this.key)for(const row of encoded.stripes)this.resetRows.add(row.row);else this.keyed('stale_revision');continue;}
-   if(this.frames.length>=2||this.frames.reduce((n,f)=>n+frameBytes(f),(JSON.stringify(encoded).length+(encoded.packet?.length??0)))>1024*1024){this.encoder.discard?.(encoded);this.invalidate(true,'queue_bound');continue;}
+   if(this.frames.length>=this.maxFrames()||this.frames.reduce((n,f)=>n+frameBytes(f),(JSON.stringify(encoded).length+(encoded.packet?.length??0)))>1024*1024){this.encoder.discard?.(encoded);this.invalidate(true,'queue_bound');continue;}
    this.frames.push({...sample,encoded,encode_started_ms:at,encoded_ms:performance.timeOrigin+this.now()});this.wakeReady();
    }finally{this.activeKey=false;this.activeDocumentId=null;sample.raw?.release?.()}
   }
  }
- // MP-08/MP-10: native x264 sessions retune their rate live (no IDR);
+ // MP-08/MP-10: native x264 and WebCodecs sessions retune their rate live (no forced IDR);
  // other encoders restart their reference chain on a rate change.
- feedback(lag){if(this.rate.feedback(lag)&&!this.native)this.keyed('rate');}
+ feedback(lag){if(this.rate.feedback(lag)&&!this.native&&!this.encoder?.liveRateControl)this.keyed('rate');}
  // MP-08/MP-10: the queue is bounded (two frames) and the client ACK gate
  // bounds delivery, so queued deltas are never dropped (Selkies keeps every
  // encoded frame of a live chain; a drop would force an IDR and a rate cut).
@@ -131,7 +153,7 @@ export class MotionEncoder {
  invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.pending?.raw?.release?.();this.pending=null;if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  // Diagnostics: the first reason a key was asked for since the last one shipped (display_key timing label).
  keyed(cause){this.key=true;this.keyCause??=cause;}
- async close(){if(this.closed)return;this.closed=true;this.wakeReady();this.off?.();this.invalidate();await this.active;}
+ async close(){if(this.closed)return;this.closed=true;clearTimeout(this.paceTimer);this.paceTimer=null;this.wakeReady();this.off?.();this.invalidate();await this.active;}
 }
 
 // MD-DISPLAY-02/04: credit pressure, not a bandwidth estimator. Never exceed

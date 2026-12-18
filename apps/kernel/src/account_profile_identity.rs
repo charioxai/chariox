@@ -3,8 +3,25 @@
 use super::*;
 
 const CLAUDE_STATE_FILE: &str = ".claude.json";
+const ANTIGRAVITY_PROJECT_ID_RELATIVE_PATH: &str = "antigravity-acp/cache/default_project_id.txt";
+const MAX_ANTIGRAVITY_ACCOUNT_ID_BYTES: usize = 256;
 
 impl ProviderAccountLocator {
+    /// Non-secret Google Cloud Code companion project ID written by official `agy usage --json`.
+    /// Never reads credentials or OAuth tokens.
+    pub(super) fn antigravity_account_id(&self) -> Option<String> {
+        let Self::Antigravity { gemini_dir } = self else {
+            return None;
+        };
+        let contents = read_bounded_regular_file_no_follow(
+            &gemini_dir.join(ANTIGRAVITY_PROJECT_ID_RELATIVE_PATH),
+            MAX_ANTIGRAVITY_ACCOUNT_ID_BYTES,
+            ANTIGRAVITY_PROJECT_ID_RELATIVE_PATH,
+        )
+        .ok()??;
+        normalize_antigravity_account_id(std::str::from_utf8(&contents).ok()?)
+    }
+
     pub(super) fn claude_account_id(&self) -> Option<String> {
         let Self::Claude {
             claude_config_dir,
@@ -35,6 +52,18 @@ impl StoredProviderAccountProfile {
             &self.public.provider,
             &self.public.profile_id,
         )
+    }
+
+    pub(super) fn observe_antigravity_account_id(&mut self) {
+        if let Some(observed) = self.locator.antigravity_account_id() {
+            self.antigravity_account_id = Some(observed);
+        }
+    }
+
+    pub(super) fn resolved_antigravity_account_id(&self) -> Option<String> {
+        self.locator
+            .antigravity_account_id()
+            .or_else(|| self.antigravity_account_id.clone())
     }
 
     pub(super) fn observe_claude_account_id(&mut self) -> Result<(), DaemonError> {
@@ -115,6 +144,9 @@ impl RegistryDocument {
         &self,
         stored: &StoredProviderAccountProfile,
     ) -> Option<ProviderAccountProfile> {
+        if stored.public.provider != "claude" {
+            return Some(project_usage_freshness(stored.public.clone()));
+        }
         let Some(account_id) = stored.provider_account_id.as_deref() else {
             return Some(project_usage_freshness(stored.public.clone()));
         };
@@ -148,6 +180,9 @@ impl RegistryDocument {
         &'a self,
         stored: &'a StoredProviderAccountProfile,
     ) -> &'a StoredProviderAccountProfile {
+        if stored.public.provider != "claude" {
+            return stored;
+        }
         stored
             .provider_account_id
             .as_deref()
@@ -160,6 +195,9 @@ impl RegistryDocument {
         &'a self,
         stored: &'a StoredProviderAccountProfile,
     ) -> &'a StoredProviderAccountProfile {
+        if stored.public.provider != "claude" {
+            return stored;
+        }
         stored
             .provider_account_id
             .as_deref()
@@ -236,6 +274,19 @@ pub(super) struct ClaudeAccountMerge {
     profile_id: String,
     name: String,
     former_names: Vec<String>,
+}
+
+pub(super) fn normalize_antigravity_account_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 pub(super) fn imported_claude_account_id(

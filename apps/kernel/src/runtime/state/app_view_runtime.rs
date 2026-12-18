@@ -95,15 +95,17 @@ impl KernelRuntimeState {
             disposition: ViewCallErrorDisposition::AmbiguousExecution,
         };
         // MP-08/MP-11: an agent's call needs its own App grant before any lease,
-        // tool or host action (clipboard, links) runs.
+        // tool or host action (clipboard, links) runs. An assistant holds none: it acts in the
+        // person's view with the person's App permissions, past the agent gates (row 1176).
+        let granted_agent = caller
+            .agent()
+            .filter(|agent| !self.owned.is_assistant_agent(agent));
         let authority = crate::runtime::app_view_authority::AppViewAuthority::new(
             self.owned.agent_store.clone(),
-            caller.agent(),
+            granted_agent,
             &binding.installation,
             tracked.run_fence(),
-            caller
-                .agent()
-                .map(|agent| self.app_binding_epoch(agent.id(), &binding.installation)),
+            granted_agent.map(|agent| self.app_binding_epoch(agent.id(), &binding.installation)),
         );
         authority.check().map_err(domain_refusal)?;
         let cancelled = authority.clone();
@@ -177,7 +179,10 @@ impl KernelRuntimeState {
             .map_err(|_| not_admitted(coded(app_call_errors::admission_busy())))?;
         let store = self.owned.durable_state_store.clone();
         let turn = caller.agent().and_then(|agent| self.view_agent_turn(agent));
-        let approved = matches!(caller, ViewCaller::ApprovedAgent(_));
+        let approved = matches!(
+            caller,
+            ViewCaller::ApprovedAgent(_) | ViewCaller::RemoteAssistant { approved: true, .. }
+        );
         let caller = view_caller(binding, caller, turn);
         // Held until the call is answered or dropped: the approval is for this call alone.
         let _approval = approved.then(|| {
@@ -258,12 +263,19 @@ pub(super) enum ViewCaller<'a> {
     /// The agent's call, after a person approved this exact action: still the agent's
     /// grant and attribution, with the person's authority over routing for this call.
     ApprovedAgent(&'a crate::agent::AgentInstance),
+    /// Row 1176: an assistant of the owner on another machine, which the origin kernel vouched
+    /// for (`OnBehalfOf.assistant`); `actor` is its context id (`assistant@<origin kernel>`).
+    /// `approved` when the person's standing permission covers this exact action.
+    RemoteAssistant {
+        actor: &'a str,
+        approved: bool,
+    },
 }
 
 impl<'a> ViewCaller<'a> {
     pub(super) fn agent(&self) -> Option<&'a crate::agent::AgentInstance> {
         match self {
-            Self::Owner(_) => None,
+            Self::Owner(_) | Self::RemoteAssistant { .. } => None,
             Self::Agent(agent) | Self::ApprovedAgent(agent) => Some(agent),
         }
     }
@@ -279,6 +291,13 @@ fn view_caller(
         ViewCaller::Owner(room) => CallerContext {
             actor: Actor::Human(binding.owner.clone()),
             room_id: room.map(str::to_owned),
+            operation_id,
+            task_id: None,
+            turn_id: None,
+        },
+        ViewCaller::RemoteAssistant { actor, .. } => CallerContext {
+            actor: Actor::Agent(actor.to_owned()),
+            room_id: None,
             operation_id,
             task_id: None,
             turn_id: None,

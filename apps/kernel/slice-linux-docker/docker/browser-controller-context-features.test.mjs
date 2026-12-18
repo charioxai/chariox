@@ -637,6 +637,32 @@ test("M2 journal diagnostics are bounded, secret-safe, and explicit about replay
   assert.equal(defaults.get("target-a", "loader-a"), undefined);
 });
 
+test("MP-08/MP-10: beforeunload dialogs populate Chrome's standard message when CDP omits or empties message", () => {
+  const defaults = new BrowserDialogDefaults();
+  for (const params of [
+    { type: "beforeunload", message: "", url: "https://www.desmos.com/calculator" },
+    { type: "beforeunload", message: "   ", url: "https://www.desmos.com/calculator" },
+    { type: "beforeunload", url: "https://www.desmos.com/calculator" },
+  ]) {
+    defaults.observe({ method: "Page.javascriptDialogOpening", params }, "target-a", "loader-a");
+    const [dialog] = defaults.pending();
+    assert.equal(dialog.kind, "beforeunload");
+    assert.equal(dialog.message, "Leave site? Changes you made may not be saved.");
+  }
+
+  defaults.observe({
+    method: "Page.javascriptDialogOpening",
+    params: { type: "beforeunload", message: "Custom leave confirmation", url: "https://example.com/" },
+  }, "target-a", "loader-a");
+  assert.equal(defaults.pending()[0].message, "Custom leave confirmation");
+
+  defaults.observe({
+    method: "Page.javascriptDialogOpening",
+    params: { type: "alert", message: "", url: "https://example.com/" },
+  }, "target-a", "loader-a");
+  assert.equal(defaults.pending()[0].message, "", "empty alert messages stay empty");
+});
+
 function lastCall(connection, method) {
   return connection.calls.filter((call) => call.method === method).at(-1);
 }

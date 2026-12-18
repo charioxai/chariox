@@ -117,6 +117,7 @@ impl KernelRuntimeOwnedState {
         pending.responder.lock().expect("hand-off responder").take();
         self.passkey_prompts
             .record_answered(session_id, interaction_id);
+        drop(_mutation);
         let _ = self.session_snapshot(session_id);
         self.terminal_stream
             .notify_terminal_projection_change(session_id);

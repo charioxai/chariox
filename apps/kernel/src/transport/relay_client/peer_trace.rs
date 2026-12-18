@@ -140,6 +140,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::UnsubscribePeerAgent { .. } => "unsubscribe_peer_agent",
         RelayPeerRequest::SpawnRoomPeer { .. } => "spawn_room_peer",
         RelayPeerRequest::DeleteRoomPeer { .. } => "delete_room_peer",
+        RelayPeerRequest::StartRoomWorkflow { .. } => "start_room_workflow",
         RelayPeerRequest::DeliverPeerAgentOutcome { .. } => "deliver_peer_agent_outcome",
         RelayPeerRequest::RoomBrowserController { .. } => "room_browser_controller",
         RelayPeerRequest::OpenRoomSharedDisplay { .. } => "open_room_shared_display_with_audience",
@@ -181,6 +182,9 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::StartFileTransfer { .. } => "start_file_transfer",
         RelayPeerRequest::GetFileTransfer { .. } => "get_file_transfer",
         RelayPeerRequest::CancelFileTransfer { .. } => "cancel_file_transfer",
+        RelayPeerRequest::JoinFolderSyncPeer { .. } => "join_folder_sync_peer",
+        RelayPeerRequest::GetFolderSyncManifest { .. } => "get_folder_sync_manifest",
+        RelayPeerRequest::FolderSyncNotify { .. } => "folder_sync_notify",
         RelayPeerRequest::UpdateLeasedAgentRemoteExtensionManifest { .. } => {
             "update_leased_agent_remote_extension_manifest"
         }

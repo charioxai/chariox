@@ -1,5 +1,5 @@
 {
-  "local": 1040,
+  "local": 1041,
   "requests": [
     {
       "GetPersonInbox": null
@@ -13,6 +13,16 @@
           "read": {
             "read": true
           }
+        }
+      }
+    },
+    {
+      "SetInboxCardState": {
+        "card_ids": [
+          "notice_5_ab"
+        ],
+        "change": {
+          "seen": {}
         }
       }
     },
@@ -58,6 +68,12 @@
           "agent_id": "agent-1"
         },
         "muted": true
+      }
+    },
+    {
+      "SetAppNotificationRule": {
+        "app_id": "com.chariox.mail",
+        "rule": "banner_and_sound"
       }
     },
     {
@@ -117,6 +133,17 @@
             "card_id": "provider-account:codex:copy-1",
             "session_id": "",
             "snoozed_until_ms": null,
+            "origin": {
+              "kind": "chariox",
+              "label": "Chariox",
+              "item_target": {
+                "kind": "open_accounts",
+                "kernel_id": "kernel-target",
+                "provider": "codex",
+                "account_profile": "copy-1"
+              }
+            },
+            "delivery": "banner_and_sound",
             "body": {
               "notice": {
                 "agent_id": "provider-account:copy-1",
@@ -144,6 +171,19 @@
             "card_id": "notice_5_ab",
             "session_id": "room-1",
             "snoozed_until_ms": null,
+            "origin": {
+              "kind": "room_agent",
+              "label": "Reviewer \u00b7 Repo",
+              "agent_id": "agent-1",
+              "agent_name": "Reviewer",
+              "room_title": "Repo",
+              "item_target": {
+                "kind": "open_room",
+                "session_id": "room-1",
+                "agent_id": "agent-1"
+              }
+            },
+            "delivery": "banner_and_sound",
             "body": {
               "notice": {
                 "agent_id": "agent-1",
@@ -155,6 +195,7 @@
                 "priority": "high",
                 "created_at_ms": 5,
                 "read": false,
+                "seen_at_ms": 100,
                 "folded": 0,
                 "card_type": "notify_person_notice_origin_agent"
               }
@@ -164,6 +205,19 @@
             "card_id": "noisy_5_cd",
             "session_id": "room-1",
             "snoozed_until_ms": null,
+            "origin": {
+              "kind": "room_agent",
+              "label": "Reviewer \u00b7 Repo",
+              "agent_id": "agent-1",
+              "agent_name": "Reviewer",
+              "room_title": "Repo",
+              "item_target": {
+                "kind": "open_room",
+                "session_id": "room-1",
+                "agent_id": "agent-1"
+              }
+            },
+            "delivery": "center_only",
             "body": {
               "notice": {
                 "agent_id": "agent-1",
@@ -181,9 +235,100 @@
             }
           },
           {
+            "card_id": "phone:owner:call-1",
+            "session_id": "",
+            "snoozed_until_ms": null,
+            "origin": {
+              "kind": "app",
+              "label": "Phone",
+              "app_id": "builtin:phone",
+              "app_name": "Phone",
+              "item_target": {
+                "kind": "open_phone",
+                "kernel_id": "kernel-phone",
+                "call_id": "call-1"
+              }
+            },
+            "delivery": "banner_and_sound",
+            "body": {
+              "notice": {
+                "agent_id": "phone:call-1",
+                "agent_name": null,
+                "origin": "kernel",
+                "title": "Missed call from +491701234567",
+                "body": null,
+                "link": null,
+                "action": {
+                  "kind": "open_phone",
+                  "kernel_id": "kernel-phone",
+                  "call_id": "call-1",
+                  "label": "Open missed call from +491701234567"
+                },
+                "priority": "high",
+                "created_at_ms": 7,
+                "read": false,
+                "folded": 0,
+                "card_type": "missed_call_notice_origin_app"
+              }
+            }
+          },
+          {
+            "card_id": "app:owner:com.chariox.mail:msg-1",
+            "session_id": "",
+            "snoozed_until_ms": null,
+            "origin": {
+              "kind": "app",
+              "label": "Mail",
+              "app_id": "com.chariox.mail",
+              "app_name": "Mail",
+              "item_target": {
+                "kind": "open_app",
+                "kernel_id": "kernel-mail",
+                "app_id": "com.chariox.mail",
+                "item_id": "msg-1"
+              }
+            },
+            "delivery": "center_only",
+            "body": {
+              "notice": {
+                "agent_id": "app:com.chariox.mail",
+                "agent_name": null,
+                "origin": "kernel",
+                "title": "Alice: Contract signed",
+                "body": "Attached is the signed PDF.",
+                "link": null,
+                "action": {
+                  "kind": "open_app",
+                  "kernel_id": "kernel-mail",
+                  "app_id": "com.chariox.mail",
+                  "item_id": "msg-1",
+                  "label": "Open in Mail"
+                },
+                "priority": "normal",
+                "created_at_ms": 8,
+                "read": false,
+                "folded": 0,
+                "card_type": "app_notification_notice_origin_app"
+              }
+            }
+          },
+          {
             "card_id": "permission-1",
             "session_id": "room-1",
             "snoozed_until_ms": 9000,
+            "origin": {
+              "kind": "room_agent",
+              "label": "Reviewer \u00b7 Repo",
+              "agent_id": "agent-1",
+              "agent_name": "Reviewer",
+              "room_title": "Repo",
+              "item_target": {
+                "kind": "open_room",
+                "session_id": "room-1",
+                "agent_id": "agent-1"
+              }
+            },
+            "delivery": "center_only",
             "body": {
               "needs_you": {
                 "interaction": {
@@ -211,6 +356,23 @@
           {
             "session_id": "room-1",
             "agent_id": "agent-2"
+          }
+        ],
+        "app_rules": [
+          {
+            "app_id": "builtin:phone",
+            "display_name": "Phone",
+            "rule": "banner_and_sound"
+          },
+          {
+            "app_id": "builtin:messages",
+            "display_name": "Messages",
+            "rule": "banner_and_sound"
+          },
+          {
+            "app_id": "com.chariox.mail",
+            "display_name": "Mail",
+            "rule": "center_only"
           }
         ]
       }

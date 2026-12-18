@@ -1,13 +1,40 @@
 // MP-08/MP-10/MP-11: §2a kernel-private opaque-region leases.
 // Public subscribe/input wiring belongs to 519. No client crop or OS handle.
 import { randomUUID } from 'node:crypto';
-import { assertNotCancelled } from './browser-controller-actions.mjs';
+import { assertNotCancelled, assertCurrentDocument } from './browser-controller-actions.mjs';
+import { slotOf } from './kernel-browser-mirror2-frames.mjs';
 import {mediaLayerEvidence} from './kernel-browser-media-layers.mjs';
 
-const refuse = reason => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; throw error; };
+const FLUSH_SCROLL_EXPR = 'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true';
+
+const refuse = (reason, missingReason, extra) => { const error = new Error(`MP-11: ${reason}`); error.mirrorReason = reason; if (missingReason) error.missingReason = missingReason; if (extra) Object.assign(error, extra); throw error; };
 const fields = new Set(['mirror_subscription_id', 'generation', 'document_id', 'sequence', 'region_id']);
 const id = value => typeof value === 'string' && /^n[1-9][0-9]{0,15}$/.test(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const pageOriginOf = origin => origin && Number.isFinite(origin.pageX) && Number.isFinite(origin.pageY) && Number.isFinite(origin.scale)
+  ? Object.freeze({ pageX: origin.pageX, pageY: origin.pageY, scale: origin.scale, ...(Number.isSafeInteger(origin.scroll_gen) ? { scroll_gen: origin.scroll_gen } : {}) })
+  : null;
+const subpixelSame = (a, b, scale) => {
+  if (!a || !b || a.composited !== b.composited || !same(a.viewport, b.viewport)) return false;
+  const eps = 1 / Math.max(1, scale) - 1e-6;
+  return a.box.every((v, i) => Math.abs(v - b.box[i]) < eps) &&
+    ['x', 'y', 'width', 'height'].every(k => Math.abs(a.rect[k] - b.rect[k]) < eps);
+};
+function regionInSubtree(stream, scrollerId, regionId) {
+  if (!scrollerId) return true;
+  const target = stream.regionRecords?.get(scrollerId);
+  if (!target || target.kind === 'document' && target.parent === null) return true;
+  for (let at = regionId, depth = 0; at && depth < 4096; depth++, at = stream.regionRecords?.get(at)?.parent) {
+    if (at === scrollerId) return true;
+  }
+  return false;
+}
+const LAYOUT_REGION_ATTRS = new Set(['style', 'class', 'hidden', 'open', 'width', 'height', 'dir']);
+// Layout-affecting DOM/style mutations (including sibling banner collapses or CSS edits) can shift an active region's
+// on-screen crop box without mutating the region node itself or scrolling the page.
+export function packetAffectsRegionLayout(ops) {
+  return Array.isArray(ops) && ops.some(op => op.op === 'children' || op.op === 'css' || op.op === 'adopted' || (op.op === 'attr' && LAYOUT_REGION_ATTRS.has(op.name)));
+}
 function clipped(box, {width,height}) {
   if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) refuse('region_geometry');
   const [x,y,w,h] = box, left = Math.max(0,x), top = Math.max(0,y), right = Math.min(width,x+w), bottom = Math.min(height,y+h);
@@ -22,19 +49,23 @@ export class Mirror2Regions {
     }
     return false;
   }
-  endDirectLeases(stream) {
+  endDirectLeases(stream, scrollerId = null) {
     for (const lease of this.leases.values()) {
-      if (lease.mirror_subscription_id === stream.id) lease.endDirectLease?.();
+      if (lease.mirror_subscription_id === stream.id && regionInSubtree(stream, scrollerId, lease.region_id)) lease.endDirectLease?.();
     }
   }
   // V1-scroll: before a viewer scroll_to runs on the main document, end direct leases up front
   // for any region not yet proven scroll-stationary (strict MP-11 fence for in-flow regions),
   // and return the active main-document region IDs so scrollTo re-measures them synchronously.
-  prepareScroll(stream) {
+  // A container scroll (scrollerId) only touches regions inside that scroller's subtree; a kept
+  // scroll-pinned lease re-measures on publish until reconcileScroll confirms it.
+  prepareScroll(stream, scrollerId = null) {
     const watch = new Set();
     for (const lease of this.leases.values()) {
       if (lease.mirror_subscription_id !== stream.id || !lease.isAlive() || !lease.hasDisplay?.()) continue;
+      if (!regionInSubtree(stream, scrollerId, lease.region_id)) continue;
       if (lease.region_id.includes(':') || !lease.isScrollPinned?.()) lease.endDirectLease?.();
+      else lease.markMoved?.();
       if (!lease.region_id.includes(':')) watch.add(lease.region_id);
     }
     return [...watch];
@@ -42,13 +73,83 @@ export class Mirror2Regions {
   // Reconcile each active region lease against the synchronous post-scroll boxes from scrollTo.
   // Stationary sticky/fixed regions keep their direct lease and refresh publishCurrent; any region
   // that moved, clipped, or un-stuck immediately ends its direct lease before the next frame.
-  reconcileScroll(stream, boxes, movedAt) {
+  reconcileScroll(stream, boxes, movedAt, scrollerId = null) {
     const byId = new Map();
     for (const box of boxes ?? []) if (box?.id) byId.set(box.id, box);
     for (const lease of this.leases.values()) {
       if (lease.mirror_subscription_id !== stream.id || !lease.hasDisplay?.()) continue;
+      if (!regionInSubtree(stream, scrollerId, lease.region_id)) continue;
       lease.reconcileScrollBox?.(byId.get(lease.region_id), movedAt);
     }
+  }
+  endDirectLeasesForNodes(stream, nodeIds) {
+    const ids = nodeIds instanceof Set ? nodeIds : new Set(nodeIds ?? []);
+    if (!ids.size) return;
+    const affected = [];
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id && lease.matchesAnyNode?.(ids)) {
+        lease.endDirectLease?.();
+        affected.push(lease);
+      }
+    }
+    if (!affected.length) return;
+    stream.pendingAttrRevalidate ??= new Set();
+    for (const lease of affected) stream.pendingAttrRevalidate.add(lease);
+    if (stream.attrRevalidateScheduled) return;
+    stream.attrRevalidateScheduled = true;
+    void this.locked(stream, async () => {
+      stream.attrRevalidateScheduled = false;
+      const batch = [...stream.pendingAttrRevalidate];
+      stream.pendingAttrRevalidate.clear();
+      const live = batch.filter(l => l.isAlive());
+      if (!live.length) return;
+      const tab = this.host.tabs.get(stream.tab_id);
+      if (!tab) return;
+      let boxes;
+      try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
+      const viewport = this.host.pageSize(tab.tab_id);
+      for (const lease of live) {
+        if (!boxes || !lease.reconcileBoxes?.(boxes, viewport)) await lease.close();
+      }
+    }).catch(() => {});
+  }
+  // Re-measure live leases on this stream once per coalesced layout-affecting DOM delta so sibling/document layout shifts
+  // retire moved region crops immediately instead of waiting for new damage inside the stale crop box.
+  revalidateStreamLeases(stream) {
+    let hasLive = false;
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id && lease.isAlive()) { hasLive = true; break; }
+    }
+    if (!hasLive) return false;
+    if (stream.layoutRevalidateScheduled) { stream.layoutRevalidateAgain = true; return true; }
+    stream.layoutRevalidateScheduled = true;
+    const run = async () => {
+      try {
+        do {
+          stream.layoutRevalidateAgain = false;
+          const live = [];
+          for (const lease of this.leases.values()) {
+            if (lease.mirror_subscription_id === stream.id && lease.isAlive()) live.push(lease);
+          }
+          if (!live.length) break;
+          const tab = this.host.tabs.get(stream.tab_id);
+          if (!tab) break;
+          let boxes;
+          try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
+          const viewport = this.host.pageSize(tab.tab_id);
+          for (const lease of live) {
+            if (!boxes || !lease.reconcileBoxes?.(boxes, viewport)) {
+              lease.endDirectLease?.();
+              await lease.close();
+            }
+          }
+        } while (stream.layoutRevalidateAgain);
+      } finally {
+        stream.layoutRevalidateScheduled = false;
+      }
+    };
+    void this.locked(stream, run).catch(() => {});
+    return true;
   }
   // Only unencoded records actually issued to this viewer can become leases.
   record(stream, packet) {
@@ -99,16 +200,24 @@ export class Mirror2Regions {
     }
     return {stream,tab,identities};
   }
-  async measure(stream, tab, target, scope, signal) {
+  async measure(stream, tab, target, scope, signal, { single = false, resolve = false } = {}) {
     assertNotCancelled(signal);
-    const boxes = await this.mirror.regionBoxes(stream,tab,signal);
-    this.check(target,scope,stream); assertNotCancelled(signal);
-    const box = boxes.find(b => b.id === target.region_id);
-    if (!box) refuse('region_target');
+    let box = null, missingReason;
+    if (single && typeof this.mirror.regionBox === 'function') {
+      const res = await this.mirror.regionBox(stream, tab, target.region_id, signal);
+      this.check(target, scope, stream); assertNotCancelled(signal);
+      box = res?.box ?? null;
+      if (!box) missingReason = typeof res?.missing === 'string' && /^[a-z_]{1,24}$/.test(res.missing) ? res.missing : undefined;
+    } else {
+      const boxes = await this.mirror.regionBoxes(stream,tab,signal);
+      this.check(target,scope,stream); assertNotCancelled(signal);
+      box = boxes.find(b => b.id === target.region_id) ?? null;
+    }
+    if (!box) refuse('region_target', missingReason, resolve ? { resolveExcluded: true } : undefined);
     // A change of compositing (a fade, a rotation starting or ending) retires the lease: the viewer places a patch
     // over a composited region differently from one inside an untransformed element.
     const viewport = this.host.pageSize(tab.tab_id);
-    return {box:box.box,rect:clipped(box.clip ?? box.box,viewport),viewport,composited:box.distorted || false};
+    return {box:box.box,rect:clipped(box.clip ?? box.box,viewport),viewport,composited:box.distorted || false,page_origin:pageOriginOf(box.page_origin)};
   }
   async resolve(target, scope, {signal, bindingId} = {}) {
     if (!target || Object.keys(target).some(k => !fields.has(k)) || !id(target.region_id) || typeof target.document_id !== 'string' ||
@@ -117,67 +226,130 @@ export class Mirror2Regions {
     const request=Object.freeze({...target}), stream=this.check(request,scope).stream;
     return this.locked(stream,async()=>{
       const {tab,identities}=this.check(request,scope,stream), resetAt=stream.resetAt, policy=this.host.protection;
-      let measured=await this.measure(stream,tab,request,scope,signal);
+      // Row 1218 Fix 7: allow at most one active display subscription per (mirror stream, region_id);
+      // resizeRebind supplies the existing bindingId to replace its own lease cleanly.
+      if (!bindingId && this.hasActiveDisplay(stream, request.region_id)) refuse('region_duplicate');
+      let {page_origin:sampledOrigin,...measured}=await this.measure(stream,tab,request,scope,signal,{resolve:true});
       if (!same(identities,this.check(request,scope,stream).identities)) refuse('region_identity');
       const scale=this.host.scales.get(tab.tab_id) ?? 1;
       if (![1,2].includes(scale)) refuse('region_geometry');
       const binding_id=bindingId ?? `host-region-${randomUUID()}`;
       let retired=false,display=null;
-      const retire=async()=>{
+      const retire=async(reason='close')=>{
         if(retired)return; retired=true;
+        this.host.timing?.(`region_lease_retired ${reason}`, performance.timeOrigin + performance.now());
         if(this.leases.get(binding_id) === lease) this.leases.delete(binding_id);
         if(!display?.regionLease || display.regionLease === lease) display?.endLease?.();
         if(display && (!display.regionLease || display.regionLease === lease) && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
       };
-      const alive=()=>{
+      const aliveReason=()=>{
         try {
-          if(retired || stream.resetAt !== resetAt || this.host.protection !== policy || this.host.tabs.get(tab.tab_id)?.target_id !== tab.target_id ||
-            (this.host.scales.get(tab.tab_id) ?? 1) !== scale || !same(this.host.pageSize(tab.tab_id),measured.viewport) || !same(identities,this.check(request,scope,stream).identities)) return false;
-          return true;
-        } catch { return false; }
+          if(retired) return 'retired';
+          if(stream.resetAt !== resetAt) return 'alive_reset';
+          if(this.host.protection !== policy) return 'alive_policy';
+          if(this.host.tabs.get(tab.tab_id)?.target_id !== tab.target_id) return 'alive_target';
+          if((this.host.scales.get(tab.tab_id) ?? 1) !== scale) return 'alive_scale';
+          if(!same(this.host.pageSize(tab.tab_id),measured.viewport)) return 'alive_viewport';
+          if(!same(identities,this.check(request,scope,stream).identities)) return 'alive_identity';
+          return null;
+        } catch { return 'alive_check'; }
       };
-      let verifiedAt=performance.now(),verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0,verifiedMovedAt=stream.movedAt??0,scrollPinned=false;
-      const validate=async()=>{
-        if(!alive()){await retire();return false;}
+      const alive=()=>aliveReason()===null;
+      const ancestorIds = new Set(identities.map(([nid]) => nid));
+      const attrStamp = () => {
+        let max = 0;
+        for (const nid of ancestorIds) {
+          const seq = stream.attrSequence?.get(nid) ?? 0;
+          if (seq > max) max = seq;
+        }
+        return max;
+      };
+      let verifiedAt=performance.now(),verifiedAttrSeq=attrStamp(),leaseMoved=0,verifiedMoved=0,scrollPinned=false;
+      const measureCurrent=async()=>{
         try {
-          const now=await this.measure(stream,tab,request,scope);
-          if(!alive()){await retire();return false;}
+          return await this.measure(stream,tab,request,scope,undefined,{single:true});
+        } catch (error) {
+          // Row 1218 Fix 5: a same-document URL change (e.g. fragment/history traversal) can briefly
+          // suspend pageFramesByTarget while Page.frameStartedNavigating resolves to Page.navigatedWithinDocument.
+          // Confirm the live loaderId with CDP before retiring; a real cross-document navigation still retires at once.
+          const world=stream.world;
+          if(error?.code==='stale_document_reference'&&alive()&&world?.connection?.isOpen?.()!==false&&
+            (this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)?.frame?.loaderId===tab.document_id||
+             this.host.browser?.documentIdsByTarget?.get?.(tab.target_id)===tab.document_id)){
+            await assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
+            return await this.measure(stream,tab,request,scope,undefined,{single:true});
+          }
+          throw error;
+        }
+      };
+      const validate=async()=>{
+        const dead=aliveReason();
+        if(dead){await retire(dead);return false;}
+        try {
+          const movedSnap=leaseMoved;
+          const {page_origin:nowOrigin,...now}=await measureCurrent();
+          const deadAfter=aliveReason();
+          if(deadAfter){await retire(deadAfter);return false;}
           if(!same(now,measured)){
             scrollPinned=false;
-            if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCrop==='function'){
-              const moved=await display.moveRegionCrop(now);
-              if(moved===true&&alive()){
-                measured=now;
-                verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
+            if(now.composited===measured.composited&&same(now.viewport,measured.viewport)){
+              if(typeof display?.moveRegionCrop==='function'){
+                const moved=await display.moveRegionCrop(now);
+                if(moved===true&&alive()){
+                  measured=now;sampledOrigin=nowOrigin;
+                  verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=movedSnap;
+                  return true;
+                }
+              }else if(!display&&subpixelSame(now,measured,scale)){
+                measured=now;sampledOrigin=nowOrigin;
+                verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=movedSnap;
                 return true;
               }
             }
-            await retire();return false;
+            const why=now.composited!==measured.composited?'geometry_composited':!same(now.viewport,measured.viewport)?'geometry_viewport':'geometry_size';
+            await retire(why);return false;
           }
-          verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
+          sampledOrigin=nowOrigin;
+          verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=movedSnap;
           return true;
-        } catch { await retire();return false; }
+        } catch (error) {
+          const reason=error?.code==='stale_document_reference'?'measure_stale_doc':error?.mirrorReason?(error.missingReason?`measure_${error.mirrorReason}_${error.missingReason}`:`measure_${error.mirrorReason}`):'measure_error';
+          await retire(reason);return false;
+        }
       };
       const reconcileScrollBox=(box,movedAt)=>{
-        if(!alive()||!box){scrollPinned=false;display?.endLease?.();return false;}
+        if(!alive()||!box){leaseMoved++;scrollPinned=false;display?.endLease?.();return false;}
         try {
           const viewport=this.host.pageSize(tab.tab_id);
           const now={box:box.box,rect:clipped(box.clip??box.box,viewport),viewport,composited:box.distorted||false};
           if(same(now,measured)){
             scrollPinned=true;
-            verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=movedAt;
+            verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
             return true;
           }
         } catch {}
-        scrollPinned=false;display?.endLease?.();return false;
+        leaseMoved++;scrollPinned=false;display?.endLease?.();return false;
       };
-      // Steady-state frame publication skips per-frame CDP geometry round trips while the region's attributes and
-      // scroll have not changed since the last live check (re-verifying at least 4 Hz); unrelated DOM text mutations
-      // elsewhere on the page do not bust the cache. Start, attestation and input keep live isCurrent.
+      // Steady-state frame publication skips per-frame CDP geometry round trips while the region's (and its ancestors')
+      // attributes and enclosing scrollers have not changed since the last live check (re-verifying at least 4 Hz); unrelated DOM
+      // text mutations or sibling container scrolls elsewhere on the page do not bust the cache. Start, attestation
+      // and input keep live isCurrent.
       const publishCurrent=async()=>{
-        if(!alive()){await retire();return false;}
-        if((stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt&&performance.now()-verifiedAt<250)return true;
+        const dead=aliveReason();
+        if(dead){await retire(dead);return false;}
+        if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
+      };
+      const reconcileBoxes = (boxes, viewport) => {
+        if (!alive()) return false;
+        const box = boxes.find(b => b.id === request.region_id);
+        if (!box) return false;
+        try {
+          const now = { box: box.box, rect: clipped(box.clip ?? box.box, viewport), viewport, composited: box.distorted || false };
+          if (!same(now, measured)) return false;
+          verifiedAt = performance.now(); verifiedAttrSeq = attrStamp(); verifiedMoved = leaseMoved;
+          return true;
+        } catch { return false; }
       };
       const lease=Object.freeze({binding_id,...request,tab_id:tab.tab_id,rect:Object.freeze(measured.rect),
         // Private placement before the producer's inward codec rounding. The
@@ -186,7 +358,51 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,isScrollPinned:()=>scrollPinned,reconcileScrollBox,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{scrollPinned=false;display?.endLease?.();},close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),pageOrigin:()=>sampledOrigin,
+        flushScroll:async (timeoutMs=60)=>{
+          const chain=[];
+          let slot=slotOf(request.region_id);
+          const seen=new Set();
+          while(slot>0){
+            if(seen.has(slot))return false;
+            seen.add(slot);
+            let entry=stream.frameSlots?.get?.(slot);
+            if(!entry){
+              for(const candidate of stream.frames?.values?.()??[]){
+                if(candidate?.slot===slot){entry=candidate;break;}
+              }
+            }
+            if(!entry?.child)return false;
+            chain.push(entry.child);
+            slot=entry.hostSlot??0;
+          }
+          if(!stream.world)return false;
+          chain.push(stream.world);
+          for(const w of chain) if(!w?.connection?.send||w.connection.isOpen?.()===false) return false;
+          let timer;
+          try{
+            const flushes=Promise.all(chain.map(w=>
+              w.connection.send('Runtime.evaluate',{expression:FLUSH_SCROLL_EXPR,awaitPromise:true,...(Number.isSafeInteger(w.contextId)?{contextId:w.contextId}:{})},w.sessionId,{timeoutMs})
+                .then(r=>!r?.exceptionDetails&&r?.result?.value===true,()=>false)
+            )).then(results=>results.every(Boolean));
+            const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),timeoutMs);timer.unref?.();});
+            return await Promise.race([flushes,timeout]);
+          }finally{clearTimeout(timer);}
+        },
+        publishCurrent,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ancestorIds)if(ids.has(nid))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
+        // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
+        // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
+        // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).
+        directElement:()=>{
+          if(!alive()||measured.composited||request.region_id.includes(':'))return null;
+          if(measured.box[2]<=0||measured.box[3]<=0||measured.rect.width<2||measured.rect.height<2)return null;
+          const clipped=Math.abs(measured.rect.x-measured.box[0])>=1||Math.abs(measured.rect.y-measured.box[1])>=1||
+            Math.abs(measured.rect.width-measured.box[2])>=1||Math.abs(measured.rect.height-measured.box[3])>=1;
+          if(clipped&&(measured.rect.width<16||measured.rect.height<16))return null;
+          const world=stream.world;
+          if(!world?.connection||!world?.sessionId||typeof world.ref!=='string'||!Number.isSafeInteger(world.contextId)||world.contextId<=0)return null;
+          return {connection:world.connection,sessionId:world.sessionId,executionContextId:world.contextId,uniqueContextId:world.uniqueContextId??null,worldRef:world.ref,regionId:request.region_id,clipped,elementWidth:measured.box[2],elementHeight:measured.box[3]};
+        },
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{
@@ -222,5 +438,5 @@ export class Mirror2Regions {
       this.leases.set(binding_id,lease); return lease;
     });
   }
-  retireStream(stream) { for(const lease of this.leases.values()) if(lease.mirror_subscription_id === stream.id) void lease.close().catch(()=>{}); }
+  retireStream(stream, reason = 'stream_retire') { for(const lease of this.leases.values()) if(lease.mirror_subscription_id === stream.id) void lease.close(reason).catch(()=>{}); }
 }

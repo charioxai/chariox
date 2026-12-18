@@ -261,9 +261,50 @@ export async function runAccountsListRequest(
   return { profiles }
 }
 
+export interface ProviderAccountCopyUnavailablePeer {
+  machine_id: string
+  kernel_ids?: string[]
+  peer_label: string
+  code: string
+  message: string
+}
+
+function readUnavailablePeers(response: unknown): readonly ProviderAccountCopyUnavailablePeer[] {
+  const peers = (
+    response as { ProviderAccountCopyOffers?: { unavailable_peers?: unknown } } | null
+  )?.ProviderAccountCopyOffers?.unavailable_peers
+  if (!Array.isArray(peers)) return []
+  return (peers as ProviderAccountCopyUnavailablePeer[]).filter(
+    peer =>
+      Boolean(
+        peer
+        && typeof peer === "object"
+        && typeof peer.peer_label === "string"
+        && typeof peer.code === "string"
+        && typeof peer.message === "string",
+      ),
+  )
+}
+
+function matchUnavailablePeerFrom(
+  peers: readonly ProviderAccountCopyUnavailablePeer[],
+  from: string,
+): ProviderAccountCopyUnavailablePeer | null {
+  const exact = peers.find(
+    peer =>
+      peer.machine_id === from
+      || Boolean(Array.isArray(peer.kernel_ids) && peer.kernel_ids.includes(from)),
+  )
+  if (exact) return exact
+  const normalized = from.toLowerCase()
+  return peers.find(peer => peer.peer_label.toLowerCase() === normalized) ?? null
+}
+
 export async function runAccountsOffersRequest(send: SendRequest) {
   const response = await send({ ListProviderAccountCopyOffers: {} })
-  return { offers: readOffers(response) }
+  const offers = readOffers(response)
+  const unavailable_peers = readUnavailablePeers(response)
+  return unavailable_peers.length > 0 ? { offers, unavailable_peers } : { offers }
 }
 
 export async function runAccountsCopyRequest(
@@ -282,18 +323,20 @@ export async function runAccountsCopyRequest(
     ? nonEmpty(flags.get("--operation-id") as string | undefined, "--operation-id")
     : generateOperationId()
 
-  const offers = readOffers(await send({ ListProviderAccountCopyOffers: {} }))
+  const offersResponse = await send({ ListProviderAccountCopyOffers: {} })
+  const offers = readOffers(offersResponse)
+  const unavailablePeers = readUnavailablePeers(offersResponse)
   let offer: ProviderAccountCopyOffer
   try {
     offer = resolveCopyOffer(offers, provider, accountProfile, from)
   } catch (error) {
+    if (!(error instanceof CommandFailure) || error.code !== "not_found") {
+      throw error
+    }
     // ListProviderAccountCopyOffers omits copies already installed on the target kernel.
     // For --replace or --operation-id replays, resolve source kernel metadata from remaining
     // offers or the source kernel's own self-offers so CopyProviderAccountFromKernel can run.
-    if (!(error instanceof CommandFailure) || error.code !== "not_found" || (!replace && !hasOperationId)) {
-      throw error
-    }
-    const fromMatches = matchOffersFrom(offers, from)
+    const fromMatches = replace || hasOperationId ? matchOffersFrom(offers, from) : []
     if (fromMatches.length > 0) {
       const sample = fromMatches[0]!
       offer = {
@@ -302,15 +345,21 @@ export async function runAccountsCopyRequest(
         account_profile: accountProfile,
         label: accountProfile,
       }
-    } else if (options.resolveSourceSelfOffer) {
-      const targetKernelId = readDaemonId(await send({ RelayStatus: null }))
-      const selfOffer = await options.resolveSourceSelfOffer(from, normalizedProvider, accountProfile)
-      if (!targetKernelId || !selfOffer || selfOffer.source_kernel_id === targetKernelId) {
+    } else {
+      const unavailablePeer = matchUnavailablePeerFrom(unavailablePeers, from)
+      if (unavailablePeer) {
+        throw new CommandFailure(unavailablePeer.code, unavailablePeer.message)
+      }
+      if ((replace || hasOperationId) && options.resolveSourceSelfOffer) {
+        const targetKernelId = readDaemonId(await send({ RelayStatus: null }))
+        const selfOffer = await options.resolveSourceSelfOffer(from, normalizedProvider, accountProfile)
+        if (!targetKernelId || !selfOffer || selfOffer.source_kernel_id === targetKernelId) {
+          throw error
+        }
+        offer = { ...selfOffer, target_kernel_id: targetKernelId }
+      } else {
         throw error
       }
-      offer = { ...selfOffer, target_kernel_id: targetKernelId }
-    } else {
-      throw error
     }
   }
 

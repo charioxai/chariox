@@ -89,28 +89,24 @@ impl SpeechServices {
                 let mut bytes = Vec::new();
                 let _ = response.into_reader().take(65_536).read_to_end(&mut bytes);
                 let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-                let code = json
-                    .pointer("/detail/status")
-                    .or_else(|| json.pointer("/error/code"))
-                    .and_then(|code| code.as_str())
-                    .unwrap_or("");
-                return Err(
-                    if status == 429
-                        || status == 402
-                        || matches!(
+                let is_quota = ["/detail/status", "/error/code", "/error/type"]
+                    .into_iter()
+                    .filter_map(|ptr| json.pointer(ptr).and_then(|value| value.as_str()))
+                    .any(|code| {
+                        matches!(
                             code,
                             "quota_exceeded" | "insufficient_quota" | "payment_required"
                         )
-                    {
-                        refuse("dictation_quota", "The speech service quota or rate limit was reached. Check your account's billing and limits, then try again.", true)
-                    } else if status == 401 || status == 403 {
-                        refuse("dictation_bad_key", "The speech service rejected the API key. Replace it in Settings → Dictation.", false)
-                    } else if status >= 500 {
-                        network()
-                    } else {
-                        failed()
-                    },
-                );
+                    });
+                return Err(if status == 429 || status == 402 || is_quota {
+                    refuse("dictation_quota", "The speech service quota or rate limit was reached. Check your account's billing and limits, then try again.", true)
+                } else if status == 401 || status == 403 {
+                    refuse("dictation_bad_key", "The speech service rejected the API key. Replace it in Settings → Dictation.", false)
+                } else if status >= 500 {
+                    network()
+                } else {
+                    failed()
+                });
             }
             Err(ureq::Error::Transport(_)) => return Err(network()),
         };

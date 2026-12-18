@@ -13,6 +13,7 @@
  *   3. Combined single-shot mode (local dev/drills): omit `--bundle-only` and `--from-stage`.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -30,25 +31,191 @@ function hasFlag(flag) {
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const bundleOnly = hasFlag('--bundle-only');
-const stageOutArg = argValue('--stage-out');
-const fromStageArg = argValue('--from-stage');
-const ephemeralDevKey = hasFlag('--ephemeral-dev-key');
-const keyArg = argValue('--key');
-const trustArg = argValue('--trust');
-const outDir = path.resolve(argValue('--out-dir') || path.join(repoRoot, 'target/share/chariox/apps'));
-const packBin = path.resolve(argValue('--pack-bin') || path.join(repoRoot, 'target/debug/chariox-app-package'));
 
-if (bundleOnly) {
-  if (!stageOutArg) {
-    console.error('Usage: node scripts/pack-builtin-mail.mjs --bundle-only --stage-out <dir>');
+function listStageFilesSorted(dir, prefix = '') {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const out = [];
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...listStageFilesSorted(full, rel));
+    } else if (entry.isFile()) {
+      out.push({ rel, full });
+    }
+  }
+  return out;
+}
+
+/**
+ * Derives a deterministic SemVer build version (`<base>+b.<hash12>`) from the
+ * bundled stage files, base manifest, kernel protocol version, and publisher
+ * identity/public key so built-in releases with changed bytes or rotated keys
+ * always produce a distinct version and upgrade cleanly without ImmutableVersion.
+ */
+export function deriveBuiltinVersion(manifest, stageDir, protocolVersion, trust) {
+  const baseVersion = String(manifest.version || '0.1.0').split('+')[0];
+  const hash = createHash('sha256');
+  const normalizedManifest = {
+    ...manifest,
+    version: baseVersion,
+    publisher: {
+      id: trust?.publisher?.id ?? '',
+      keyId: trust?.publisher?.keyId ?? '',
+      name: trust?.publisher?.name ?? '',
+    },
+  };
+  hash.update('manifest\0');
+  hash.update(JSON.stringify(normalizedManifest));
+  hash.update('\0protocol\0');
+  hash.update(String(protocolVersion));
+  hash.update('\0publicKey\0');
+  hash.update(String(trust?.publicKey ?? trust?.publisher?.publicKey ?? ''));
+  for (const file of listStageFilesSorted(stageDir)) {
+    const bytes = fs.readFileSync(file.full);
+    hash.update('\0file\0');
+    hash.update(file.rel);
+    hash.update('\0');
+    hash.update(String(bytes.length));
+    hash.update('\0');
+    hash.update(bytes);
+  }
+  return `${baseVersion}+b.${hash.digest('hex').slice(0, 12)}`;
+}
+async function main() {
+  const bundleOnly = hasFlag('--bundle-only');
+  const stageOutArg = argValue('--stage-out');
+  const fromStageArg = argValue('--from-stage');
+  const ephemeralDevKey = hasFlag('--ephemeral-dev-key');
+  const keyArg = argValue('--key');
+  const trustArg = argValue('--trust');
+  const outDir = path.resolve(argValue('--out-dir') || path.join(repoRoot, 'target/share/chariox/apps'));
+  const packBin = path.resolve(argValue('--pack-bin') || path.join(repoRoot, 'target/debug/chariox-app-package'));
+
+  if (bundleOnly) {
+    if (!stageOutArg) {
+      console.error('Usage: node scripts/pack-builtin-mail.mjs --bundle-only --stage-out <dir>');
+      process.exit(1);
+    }
+  } else if (!ephemeralDevKey && (!keyArg || !trustArg)) {
+    console.error(
+      'Usage: node scripts/pack-builtin-mail.mjs [--from-stage <dir>] (--key <ed25519-key> --trust <trust-json> | --ephemeral-dev-key) [--out-dir <dir>] [--pack-bin <path>]',
+    );
     process.exit(1);
   }
-} else if (!ephemeralDevKey && (!keyArg || !trustArg)) {
-  console.error(
-    'Usage: node scripts/pack-builtin-mail.mjs [--from-stage <dir>] (--key <ed25519-key> --trust <trust-json> | --ephemeral-dev-key) [--out-dir <dir>] [--pack-bin <path>]',
-  );
-  process.exit(1);
+
+  if (bundleOnly) {
+    const stageDir = path.resolve(stageOutArg);
+    await buildBundleStage(stageDir);
+    console.log(JSON.stringify({ ok: true, stageDir }));
+    process.exit(0);
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-pack-'));
+  try {
+    const mailSrc = path.join(repoRoot, 'apps/mail');
+    let stageDir;
+    if (fromStageArg) {
+      stageDir = path.resolve(fromStageArg);
+      if (!fs.existsSync(path.join(stageDir, 'runtime/index.mjs'))) {
+        throw new Error(`--from-stage missing bundled runtime/index.mjs in ${stageDir}`);
+      }
+    } else {
+      stageDir = path.join(workDir, 'bundle');
+      await buildBundleStage(stageDir);
+    }
+
+    let keyPath = keyArg ? path.resolve(keyArg) : null;
+    let trustPath = trustArg ? path.resolve(trustArg) : null;
+    if (ephemeralDevKey) {
+      keyPath = path.join(workDir, 'dev.key');
+      trustPath = path.join(workDir, 'dev.trust.json');
+      const keygenJson = JSON.parse(
+        execFileSync(
+          packBin,
+          [
+            'keygen',
+            '--publisher-id', 'com.chariox',
+            '--publisher-name', 'Chariox',
+            '--key-out', keyPath,
+            '--trust-out', trustPath,
+          ],
+          { encoding: 'utf8' },
+        ),
+      );
+      if (!keygenJson.ok) throw new Error(`chariox-app-package keygen failed: ${JSON.stringify(keygenJson)}`);
+    }
+
+    const trust = JSON.parse(fs.readFileSync(trustPath, 'utf8'));
+    const protocolVersion = resolveKernelProtocolVersion();
+    const manifest = JSON.parse(fs.readFileSync(path.join(mailSrc, 'app.json'), 'utf8'));
+    manifest.publisher = {
+      id: trust.publisher.id,
+      keyId: trust.publisher.keyId,
+      name: trust.publisher.name,
+    };
+    manifest.version = deriveBuiltinVersion(manifest, stageDir, protocolVersion, trust);
+    const manifestOut = path.join(workDir, 'app.json');
+    fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+
+    fs.mkdirSync(outDir, { recursive: true });
+    const archiveOut = path.join(outDir, 'com.chariox.mail.chariox-app');
+    const pinOut = path.join(outDir, 'com.chariox.mail.publisher.json');
+
+    const packJson = JSON.parse(
+      execFileSync(
+        packBin,
+        [
+          'pack',
+          '--bundle', stageDir,
+          '--manifest', manifestOut,
+          '--key', keyPath,
+          '--output', archiveOut,
+          '--kernel-protocol', protocolVersion,
+        ],
+        { encoding: 'utf8' },
+      ),
+    );
+    if (!packJson.ok) throw new Error(`chariox-app-package pack failed: ${JSON.stringify(packJson)}`);
+
+    const validateJson = JSON.parse(
+      execFileSync(
+        packBin,
+        ['validate', archiveOut, '--trust', trustPath, '--kernel-protocol', protocolVersion],
+        { encoding: 'utf8' },
+      ),
+    );
+    if (!validateJson.ok) throw new Error(`chariox-app-package validate failed: ${JSON.stringify(validateJson)}`);
+
+    fs.writeFileSync(
+      pinOut,
+      JSON.stringify(
+        {
+          publisher_id: trust.publisher.id,
+          key_id: trust.publisher.keyId,
+          public_key_base64: trust.publicKey,
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    console.log(
+      JSON.stringify({
+        ok: true,
+        archive: archiveOut,
+        pin: pinOut,
+        version: manifest.version,
+        packageDigest: packJson.result?.packageDigest,
+        keyId: trust.publisher.keyId,
+        protocolVersion: Number(protocolVersion),
+      }),
+    );
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
 function resolveKernelProtocolVersion() {
@@ -142,112 +309,6 @@ async function buildBundleStage(stageDir) {
   });
 }
 
-if (bundleOnly) {
-  const stageDir = path.resolve(stageOutArg);
-  await buildBundleStage(stageDir);
-  console.log(JSON.stringify({ ok: true, stageDir }));
-  process.exit(0);
-}
-
-const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-pack-'));
-try {
-  const mailSrc = path.join(repoRoot, 'apps/mail');
-  let stageDir;
-  if (fromStageArg) {
-    stageDir = path.resolve(fromStageArg);
-    if (!fs.existsSync(path.join(stageDir, 'runtime/index.mjs'))) {
-      throw new Error(`--from-stage missing bundled runtime/index.mjs in ${stageDir}`);
-    }
-  } else {
-    stageDir = path.join(workDir, 'bundle');
-    await buildBundleStage(stageDir);
-  }
-
-  let keyPath = keyArg ? path.resolve(keyArg) : null;
-  let trustPath = trustArg ? path.resolve(trustArg) : null;
-  if (ephemeralDevKey) {
-    keyPath = path.join(workDir, 'dev.key');
-    trustPath = path.join(workDir, 'dev.trust.json');
-    const keygenJson = JSON.parse(
-      execFileSync(
-        packBin,
-        [
-          'keygen',
-          '--publisher-id', 'com.chariox',
-          '--publisher-name', 'Chariox',
-          '--key-out', keyPath,
-          '--trust-out', trustPath,
-        ],
-        { encoding: 'utf8' },
-      ),
-    );
-    if (!keygenJson.ok) throw new Error(`chariox-app-package keygen failed: ${JSON.stringify(keygenJson)}`);
-  }
-
-  const trust = JSON.parse(fs.readFileSync(trustPath, 'utf8'));
-  const manifest = JSON.parse(fs.readFileSync(path.join(mailSrc, 'app.json'), 'utf8'));
-  manifest.publisher = {
-    id: trust.publisher.id,
-    keyId: trust.publisher.keyId,
-    name: trust.publisher.name,
-  };
-  const manifestOut = path.join(workDir, 'app.json');
-  fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-
-  const protocolVersion = resolveKernelProtocolVersion();
-  fs.mkdirSync(outDir, { recursive: true });
-  const archiveOut = path.join(outDir, 'com.chariox.mail.chariox-app');
-  const pinOut = path.join(outDir, 'com.chariox.mail.publisher.json');
-
-  const packJson = JSON.parse(
-    execFileSync(
-      packBin,
-      [
-        'pack',
-        '--bundle', stageDir,
-        '--manifest', manifestOut,
-        '--key', keyPath,
-        '--output', archiveOut,
-        '--kernel-protocol', protocolVersion,
-      ],
-      { encoding: 'utf8' },
-    ),
-  );
-  if (!packJson.ok) throw new Error(`chariox-app-package pack failed: ${JSON.stringify(packJson)}`);
-
-  const validateJson = JSON.parse(
-    execFileSync(
-      packBin,
-      ['validate', archiveOut, '--trust', trustPath, '--kernel-protocol', protocolVersion],
-      { encoding: 'utf8' },
-    ),
-  );
-  if (!validateJson.ok) throw new Error(`chariox-app-package validate failed: ${JSON.stringify(validateJson)}`);
-
-  fs.writeFileSync(
-    pinOut,
-    JSON.stringify(
-      {
-        publisher_id: trust.publisher.id,
-        key_id: trust.publisher.keyId,
-        public_key_base64: trust.publicKey,
-      },
-      null,
-      2,
-    ) + '\n',
-    'utf8',
-  );
-
-  console.log(
-    JSON.stringify({
-      ok: true,
-      archive: archiveOut,
-      pin: pinOut,
-      packageDigest: packJson.result?.packageDigest,
-      keyId: trust.publisher.keyId,
-      protocolVersion: Number(protocolVersion),
-    }),
-  );
-} finally {
-  fs.rmSync(workDir, { recursive: true, force: true });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }

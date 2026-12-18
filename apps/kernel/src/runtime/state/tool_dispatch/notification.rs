@@ -125,6 +125,10 @@ impl KernelRuntimeState {
                         session.owner_user_id(),
                         &stored,
                     )?;
+                    self.owned.ensure_person_cards_notification_source(
+                        session.owner_user_id(),
+                        &stored,
+                    )?;
                 }
                 let (sources, _, _) = self
                     .owned
@@ -143,6 +147,7 @@ impl KernelRuntimeState {
                                             | crate::local::NotificationSourceKind::Watcher
                                             | crate::local::NotificationSourceKind::Device
                                             | crate::local::NotificationSourceKind::KernelPresence
+                                            | crate::local::NotificationSourceKind::PersonCards
                                     )))
                     })
                     .collect::<Vec<_>>();

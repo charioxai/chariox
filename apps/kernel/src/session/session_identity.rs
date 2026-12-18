@@ -151,6 +151,9 @@ pub struct CreateSessionRequest {
     /// The Room agent that asked for this Room. The kernel sets it from the verified caller; it is never on the wire.
     #[serde(skip)]
     pub created_by_agent_id: Option<String>,
+    /// Row 1134: the assistant whose thread this hidden Room hosts. Set by `CreateAssistant`, never on the wire.
+    #[serde(skip)]
+    pub assistant: Option<super::SessionAssistant>,
 }
 
 impl CreateSessionRequest {
@@ -172,6 +175,7 @@ impl CreateSessionRequest {
             setup: None,
             default_project_name_hint: None,
             created_by_agent_id: None,
+            assistant: None,
         }
     }
 

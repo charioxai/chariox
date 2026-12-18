@@ -69,9 +69,12 @@ pub(crate) mod remote_prompt_settlements;
 mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use messages::StoredSmsRecord;
+// Only the Linux device services raise device notices.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+pub(crate) use person_inbox::DEVICE_NOTICE_PREFIX;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,
-    KERNEL_PRESENCE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX,
+    PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX,
+    KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX,
     WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
@@ -151,13 +154,14 @@ pub(crate) fn durable_settlement_retry_delay_ms(attempt: u32) -> u64 {
 pub(crate) fn is_retryable_durable_write_error(error: &DaemonError) -> bool {
     matches!(
         error,
-        DaemonError::LocalTransport {
-            operation: "durable_state.lock_writer"
-                | "durable_state.enqueue_write"
-                | "durable_state.await_write"
-                | "durable_state.commit_write",
-            ..
-        }
+        DaemonError::StorageFull { .. }
+            | DaemonError::LocalTransport {
+                operation: "durable_state.lock_writer"
+                    | "durable_state.enqueue_write"
+                    | "durable_state.await_write"
+                    | "durable_state.commit_write",
+                ..
+            }
     )
 }
 
@@ -230,11 +234,33 @@ pub(crate) struct DurableIncrementalReclaimOutcome {
     pub(crate) free_pages_after: u64,
 }
 
+#[derive(Debug, Clone)]
+enum DurableWriteError {
+    StorageFull {
+        volume: Option<String>,
+        detail: String,
+    },
+    Other(String),
+}
+
+impl DurableWriteError {
+    fn from_sqlite(error: &rusqlite::Error) -> Self {
+        if storage_full::observe(error) {
+            Self::StorageFull {
+                volume: storage_full::current_volume_label(),
+                detail: error.to_string(),
+            }
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DurableWriteRequest {
     observation: Option<crate::runtime::request_metrics::RequestObservation>,
     operation: DurableWriteOperation,
-    response: mpsc::Sender<Result<u64, String>>,
+    response: mpsc::Sender<Result<u64, DurableWriteError>>,
 }
 
 #[derive(Debug)]
@@ -352,6 +378,10 @@ enum DurableWriteOperation {
         delivery_receipts: Vec<DurableDeliveryReceiptWrite>,
         prompt_state_jsons: Vec<String>,
         invocation_creator: Option<workflow_invocation_provenance::WorkflowUserInvocation>,
+        peer_workflow_start: Option<(
+            String,
+            workflow_invocation_provenance::PeerWorkflowStartRecord,
+        )>,
     },
     WorkflowRuntimeMigration {
         owner_id: String,
@@ -1599,6 +1629,10 @@ impl DurableKernelStateStore {
         self.writer.health.received.load(Ordering::Acquire)
     }
 
+    pub(crate) fn writer_queued_count(&self) -> u64 {
+        self.writer.health_snapshot().queued
+    }
+
     #[cfg(test)]
     pub(crate) fn set_writer_fatal_for_test(&self, fatal: bool) {
         self.writer.health.fatal.store(fatal, Ordering::Release);
@@ -1746,9 +1780,14 @@ impl DurableStateWriter {
                 operation: "durable_state.await_write",
                 message: error.to_string(),
             })?
-            .map_err(|message| DaemonError::LocalTransport {
-                operation: "durable_state.commit_write",
-                message,
+            .map_err(|error| match error {
+                DurableWriteError::StorageFull { volume, detail } => {
+                    storage_full::storage_full_error("durable_state.commit_write", &detail, volume)
+                }
+                DurableWriteError::Other(message) => DaemonError::LocalTransport {
+                    operation: "durable_state.commit_write",
+                    message,
+                },
             })
     }
 
@@ -2161,15 +2200,17 @@ fn commit_durable_write_batch(
     health: &DurableWriterHealth,
 ) {
     if health.fatal.load(Ordering::Acquire) {
-        send_durable_batch_error(batch, "durable writer requires recovery".into());
+        send_durable_batch_error(
+            batch,
+            DurableWriteError::Other("durable writer requires recovery".into()),
+        );
         return;
     }
     let sync_started = sync_timing::sync_us();
     let transaction = match connection.transaction() {
         Ok(transaction) => transaction,
         Err(error) => {
-            storage_full::observe(&error);
-            send_durable_batch_error(batch, error.to_string());
+            send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
             return;
         }
     };
@@ -2177,7 +2218,9 @@ fn commit_durable_write_batch(
     let mut failure = None;
     for request in &batch {
         if health.fatal.load(Ordering::Acquire) {
-            failure = Some("durable writer requires recovery".into());
+            failure = Some(DurableWriteError::Other(
+                "durable writer requires recovery".into(),
+            ));
             break;
         }
         let result = match &request.operation {
@@ -2346,6 +2389,7 @@ fn commit_durable_write_batch(
                 delivery_receipts,
                 prompt_state_jsons,
                 invocation_creator,
+                peer_workflow_start,
             } => workflow_runtime::write_workflow_runtime_transition(
                 &transaction,
                 workflow_runtime::WorkflowRuntimeTransitionWrite {
@@ -2361,6 +2405,7 @@ fn commit_durable_write_batch(
                     delivery_receipts,
                     prompt_state_jsons,
                     invocation_creator: invocation_creator.as_ref(),
+                    peer_workflow_start: peer_workflow_start.as_ref(),
                 },
             ),
             DurableWriteOperation::WorkflowRuntimeMigration {
@@ -2403,24 +2448,24 @@ fn commit_durable_write_batch(
         match result {
             Ok(sequence) => results.push(sequence),
             Err(error) => {
-                storage_full::observe(&error);
-                failure = Some(error.to_string());
+                failure = Some(DurableWriteError::from_sqlite(&error));
                 break;
             }
         }
     }
     if health.fatal.load(Ordering::Acquire) {
-        failure = Some("durable writer requires recovery".into());
+        failure = Some(DurableWriteError::Other(
+            "durable writer requires recovery".into(),
+        ));
     }
-    if let Some(message) = failure {
+    if let Some(error) = failure {
         drop(transaction);
-        send_durable_batch_error(batch, message);
+        send_durable_batch_error(batch, error);
         return;
     }
     let commit_started = Instant::now();
     if let Err(error) = transaction.commit() {
-        storage_full::observe(&error);
-        send_durable_batch_error(batch, error.to_string());
+        send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
         return;
     }
     let batch_len = batch.len() as u64;
@@ -2440,9 +2485,9 @@ fn commit_durable_write_batch(
     }
 }
 
-fn send_durable_batch_error(batch: Vec<DurableWriteRequest>, message: String) {
+fn send_durable_batch_error(batch: Vec<DurableWriteRequest>, error: DurableWriteError) {
     for request in batch {
-        let _ = request.response.send(Err(message.clone()));
+        let _ = request.response.send(Err(error.clone()));
     }
 }
 
@@ -3671,6 +3716,28 @@ pub(crate) fn await_writer_response<T>(receiver: Receiver<T>) -> Result<T, mpsc:
     let observation = crate::runtime::request_metrics::RequestObservation::current();
     let started = Instant::now();
     let receive = || receiver.recv();
+    let result = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(receive)
+    } else {
+        receive()
+    };
+    if let Some(observation) = observation {
+        observation.record_durable_wait(started.elapsed());
+    }
+    result
+}
+
+/// Bounded durable wait for callers that must return a finite hold reason when
+/// the writer is congested rather than waiting indefinitely.
+pub(crate) fn await_writer_response_timeout<T>(
+    receiver: Receiver<T>,
+    timeout: Duration,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let observation = crate::runtime::request_metrics::RequestObservation::current();
+    let started = Instant::now();
+    let receive = || receiver.recv_timeout(timeout);
     let result = if tokio::runtime::Handle::try_current()
         .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {

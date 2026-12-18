@@ -67,22 +67,30 @@ namespaces. A host that cannot provision or use the account returns
 and AppArmor profiles remain required on hosts restricting unprivileged user
 namespaces; disabling Chromium's sandbox is never a recovery step.
 
-OpenH264 and FFmpeg (`libavcodec`/`libavutil`) are loaded at runtime, never
-linked into the kernel and never resolved from the host's FFmpeg packages.
-Because `codec.c` accesses public `AVCodecContext`, `AVFrame`, `AVPacket` and
+OpenH264, FFmpeg (`libavcodec`/`libavutil`), and the VAAPI runtime libraries
+(`libva`, `libva-drm`, `libdrm`) are loaded at runtime, never linked into the
+kernel and never resolved from the host's FFmpeg or libva packages. Because
+`codec.c` accesses public `AVCodecContext`, `AVFrame`, `AVPacket` and
 `AVHWFramesContext` fields whose layouts change across FFmpeg majors, every
 Linux release ships its own pinned, LGPL-clean minimal FFmpeg libraries
 (`libavcodec.so.61` and `libavutil.so.59`, built from pinned FFmpeg 7.1.6 with
 `apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh`, H.264 decoder
-only, no `--enable-gpl` / `--enable-nonfree` / `libx264`, `DT_RPATH=$ORIGIN`)
-beside the kernel in `<prefix>/lib/chariox/display-codecs/` (or beside the
-executable in a flat release directory). The kernel resolves those libraries
-from its own executable location (or an explicit absolute
+and `h264_vaapi` hardware encoder, no `--enable-gpl` / `--enable-nonfree` /
+`libx264`, `DT_RPATH=$ORIGIN`) together with pinned MIT-licensed `libva.so.2`,
+`libva-drm.so.2`, `libdrm.so.2`, `COPYING.LGPLv2.1`, `COPYING.VAAPI-MIT`, and
+`FFMPEG-NOTICE.txt` beside the kernel in `<prefix>/lib/chariox/display-codecs/`
+(or beside the executable in a flat release directory). The kernel resolves
+those libraries from its own executable location (or an explicit absolute
 `CHARIOX_BROWSER_DISPLAY_CODEC_DIR` override) and never falls back to host
-library search paths. A missing bundled file fails clearly naming the exact
-release path; `--display-native-codec-probe` prints the loaded library paths
-and versions. `install-browser-dependencies.sh` installs only desktop and
-Chromium dependencies and does not depend on host FFmpeg packages. Codec
+library search paths. Bundled `libva.so.2` searches standard Linux distro DRI
+driver paths (`/usr/lib/x86_64-linux-gnu/dri:/usr/lib/aarch64-linux-gnu/dri:/usr/lib/dri:/usr/lib64/dri`,
+overridable via `LIBVA_DRIVERS_PATH` and `LIBVA_DRIVER_NAME`) to load the host
+GPU's VAAPI driver when `/dev/dri/renderD128..143` is accessible, and cleanly
+falls back to OpenH264 software encoding when hardware VAAPI is absent or
+unavailable. A missing bundled file fails clearly naming the exact release
+path; `--display-native-codec-probe` prints the loaded library paths and
+versions. `install-browser-dependencies.sh` installs only desktop and Chromium
+dependencies and does not depend on host FFmpeg or libva packages. Codec
 availability does not gate window inventory or resize. The default encoder uses
 Cisco's unmodified OpenH264 2.6 ABI 8 binary downloaded directly from Cisco by
 SHA-256 hash into kernel-owned state (`install-display-codec.py` +

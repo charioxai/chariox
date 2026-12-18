@@ -88,6 +88,41 @@ fn resolve_codex_executable_unlocked() -> Result<PathBuf, DaemonError> {
         })
 }
 
+fn resolve_codex_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let candidate = PathBuf::from(format!("codex{}", env::consts::EXE_SUFFIX));
+    dirs.iter()
+        .map(|directory| directory.join(&candidate))
+        .find(|path| is_executable_file(path))
+}
+
+fn resolve_codex_executable_for_launch(
+    request: Option<&LaunchProviderRequest>,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(request) = request {
+        let base_dir = request.working_directory.as_deref();
+        if let Some(override_path) = request
+            .provider_cli_env
+            .binary_override_path(CODEX_ENV_OVERRIDE, base_dir)
+        {
+            return resolve_candidate(override_path.clone(), true).ok_or_else(|| {
+                DaemonError::ProviderExecutableNotFound {
+                    adapter_key: "codex".to_string(),
+                    executable: override_path.display().to_string(),
+                }
+            });
+        }
+        let (before_dirs, after_dirs) = request.provider_cli_env.path_search_dirs_for(base_dir);
+        if let Some(found) = resolve_codex_in_dirs(&before_dirs) {
+            return Ok(found);
+        }
+        return match resolve_codex_executable_unlocked() {
+            Ok(found) => Ok(found),
+            Err(error) => resolve_codex_in_dirs(&after_dirs).ok_or(error),
+        };
+    }
+    resolve_codex_executable_unlocked()
+}
+
 pub fn plan_codex_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
@@ -118,10 +153,13 @@ fn plan_codex_launch_unlocked(
     let endpoint = format!("ws://127.0.0.1:{port}");
     let listen_endpoint = format!("ws://{}:{port}", resolve_codex_bind_host());
 
-    let executable = resolve_codex_executable_unlocked()?;
+    let executable = resolve_codex_executable_for_launch(request)?;
     let (config_args, mut env) = runtime_mcp_config(request)?;
     if let Some(request) = request {
         env.extend(request.provider_account_env.clone());
+        request
+            .provider_cli_env
+            .apply_to_process_env(&mut env, request.working_directory.as_deref());
     }
     let working_directory = request.and_then(|request| request.working_directory.clone());
     Ok(ProviderLaunchResult {
@@ -595,5 +633,107 @@ mod tests {
         let _ = fs::remove_file(&marker);
 
         assert_eq!(logged, "logout");
+    }
+
+    #[test]
+    fn per_room_cli_env_overrides_codex_binary_and_path() {
+        let _guard = env_guard();
+        let root = crate::test_support::TestTempDir::new("codex-room-cli-pin");
+        let dir_default = root.path().join("default");
+        let dir_v1 = root.path().join("v1");
+        let dir_v2 = root.path().join("v2");
+        for dir in [&dir_default, &dir_v1, &dir_v2] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let bin_default = dir_default.join("codex");
+        let bin_v1 = dir_v1.join("codex");
+        let bin_v2 = dir_v2.join("codex");
+        for bin in [&bin_default, &bin_v1, &bin_v2] {
+            fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let previous = std::env::var_os("CHARIOX_CODEX_BIN");
+        std::env::set_var("CHARIOX_CODEX_BIN", &bin_default);
+
+        let mut req_path = LaunchProviderRequest::new("s1", "codex", "codex", "default", "gpt-5.4");
+        req_path.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+            "PATH".into(),
+            dir_v1.display().to_string(),
+        )]);
+        let launch_path = super::plan_codex_launch_unlocked(Some(&req_path)).unwrap();
+        assert_eq!(
+            launch_path.pty_program.as_deref(),
+            Some(bin_v1.to_string_lossy().as_ref())
+        );
+
+        let mut req_bin = LaunchProviderRequest::new("s2", "codex", "codex", "default", "gpt-5.4");
+        req_bin.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+            "CHARIOX_CODEX_BIN".into(),
+            bin_v2.display().to_string(),
+        )]);
+        let launch_bin = super::plan_codex_launch_unlocked(Some(&req_bin)).unwrap();
+        assert_eq!(
+            launch_bin.pty_program.as_deref(),
+            Some(bin_v2.to_string_lossy().as_ref())
+        );
+
+        let mut req_missing =
+            LaunchProviderRequest::new("s3", "codex", "codex", "default", "gpt-5.4");
+        req_missing.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_CODEX_BIN".into(),
+                root.path().join("missing/codex").display().to_string(),
+            )]);
+        assert!(matches!(
+            super::plan_codex_launch_unlocked(Some(&req_missing)),
+            Err(crate::error::DaemonError::ProviderExecutableNotFound { .. })
+        ));
+
+        // Room-relative PATH and CHARIOX_CODEX_BIN resolve against working_directory, not kernel cwd.
+        let room_checkout = root.path().join("room-checkout");
+        let rel_dir = room_checkout.join("node_modules/.bin");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let rel_bin = rel_dir.join("codex");
+        fs::write(&rel_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), room_checkout);
+
+        let mut req_rel_path =
+            LaunchProviderRequest::new("s4", "codex", "codex", "default", "gpt-5.4")
+                .with_working_directory(room_checkout.clone());
+        req_rel_path.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "PATH".into(),
+                "./node_modules/.bin:$PATH".into(),
+            )]);
+        let launch_rel_path = super::plan_codex_launch_unlocked(Some(&req_rel_path)).unwrap();
+        assert_eq!(
+            launch_rel_path.pty_program.as_deref(),
+            Some(rel_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_rel_path
+                .pty_env
+                .get("PATH")
+                .and_then(|p| std::env::split_paths(p).next()),
+            Some(rel_dir)
+        );
+
+        let mut req_rel_bin =
+            LaunchProviderRequest::new("s5", "codex", "codex", "default", "gpt-5.4")
+                .with_working_directory(room_checkout);
+        req_rel_bin.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_CODEX_BIN".into(),
+                "./node_modules/.bin/codex".into(),
+            )]);
+        let launch_rel_bin = super::plan_codex_launch_unlocked(Some(&req_rel_bin)).unwrap();
+        assert_eq!(
+            launch_rel_bin.pty_program.as_deref(),
+            Some(rel_bin.to_string_lossy().as_ref())
+        );
+
+        match previous {
+            Some(val) => std::env::set_var("CHARIOX_CODEX_BIN", val),
+            None => std::env::remove_var("CHARIOX_CODEX_BIN"),
+        }
     }
 }

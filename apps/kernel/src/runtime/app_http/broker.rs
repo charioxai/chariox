@@ -161,7 +161,7 @@ impl AppHttpBroker {
                 store: &broker.store,
                 owner: &broker.owner,
                 installation: catalog.installation_id(),
-                vault: broker.vault.as_ref(),
+                vault: Arc::clone(&broker.vault),
             };
             let (job, receiver) = broker.streams.job(
                 &broker.policy,

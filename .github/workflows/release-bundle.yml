@@ -67,11 +67,17 @@ jobs:
           - platform: linux-x64
             # The oldest supported runner sets the glibc floor (2.35).
             runner: ubuntu-22.04
+            glibc_floor: "2.35"
             # The Room browser's resize and native capture run through this kernel ELF's native display worker.
             kernel_features: --features chariox-kernel/native-display
+            minimal_image: ubuntu:22.04
           - platform: linux-arm64
-            # Debian/Mobian arm64 phones (glibc 2.39+); desktop X11 display worker is not shipped on arm64.
+            # Debian/Mobian arm64 phones (glibc 2.39+). Row 1348: the phone's kernel browser runs in its own Xvfb, so
+            # its video needs the same native display worker and codec libraries as linux-x64.
             runner: ubuntu-24.04-arm
+            glibc_floor: "2.39"
+            kernel_features: --features chariox-kernel/native-display
+            minimal_image: ubuntu:24.04
           - platform: darwin-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
@@ -96,14 +102,14 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - name: Install native display build dependencies
-        if: matrix.platform == 'linux-x64'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
       - name: Build pinned LGPL FFmpeg display codec libraries
-        if: matrix.platform == 'linux-x64'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
-          CHARIOX_GLIBC_FLOOR=2.35 bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          CHARIOX_GLIBC_FLOOR=${{ matrix.glibc_floor }} bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
       - name: Build the kernel, relay and helpers
         env:
@@ -117,20 +123,29 @@ jobs:
           cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
           mkdir -p unsigned/bin
           cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
-          if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
+          if [[ "${{ matrix.platform }}" == linux-* ]]; then
             mkdir -p unsigned/lib/chariox/display-codecs
-            cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" unsigned/lib/chariox/display-codecs/
+            cp \
+              "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
+              "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \
+              "$RUNNER_TEMP/display-codecs/lib/libva.so.2" \
+              "$RUNNER_TEMP/display-codecs/lib/libva-drm.so.2" \
+              "$RUNNER_TEMP/display-codecs/lib/libdrm.so.2" \
+              "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" \
+              "$RUNNER_TEMP/display-codecs/lib/COPYING.VAAPI-MIT" \
+              "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
+              unsigned/lib/chariox/display-codecs/
           fi
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
       - name: Check the Node App worker starts
         run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"workerBuild\""
       - name: Check Linux kernel startup without display libraries
-        if: matrix.platform == 'linux-x64'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
           label_lines="$(node scripts/lib/drill-docker-owner.mjs labels release-bundle "$$")"
           mapfile -t labels <<< "$label_lines"
-          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ubuntu:22.04 /bundle/bin/chariox-kernel --help
+          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ${{ matrix.minimal_image }} /bundle/bin/chariox-kernel --help
       - name: Compile the CLI/TUI into one executable
         run: |
           pnpm install --frozen-lockfile
@@ -183,12 +198,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-x64
-      - name: Bundle built-in Mail (no signing secrets)
+      - name: Bundle built-in Mail and Camera (no signing secrets)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
-      - name: Pack and sign built-in Mail
+          node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
+      - name: Pack and sign built-in Mail and Camera
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
           BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
@@ -203,6 +219,12 @@ jobs:
           printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
           node scripts/pack-builtin-mail.mjs \
             --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-camera.mjs \
+            --from-stage "$RUNNER_TEMP/camera-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
@@ -262,12 +284,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-arm64
-      - name: Bundle built-in Mail (no signing secrets)
+      - name: Bundle built-in Mail and Camera (no signing secrets)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
-      - name: Pack and sign built-in Mail
+          node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
+      - name: Pack and sign built-in Mail and Camera
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
           BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
@@ -282,6 +305,12 @@ jobs:
           printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
           node scripts/pack-builtin-mail.mjs \
             --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-camera.mjs \
+            --from-stage "$RUNNER_TEMP/camera-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
@@ -342,11 +371,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-darwin-arm64
-      - name: Bundle built-in Mail (no signing secrets, before keychain load)
+      - name: Bundle built-in Mail and Camera (no signing secrets, before keychain load)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
+          node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
       - name: Load the Developer ID identity and notary profile into a temporary keychain
         env:
           P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
@@ -386,6 +416,12 @@ jobs:
           printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
           node scripts/pack-builtin-mail.mjs \
             --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-camera.mjs \
+            --from-stage "$RUNNER_TEMP/camera-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \
