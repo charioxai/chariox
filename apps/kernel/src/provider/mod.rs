@@ -641,6 +641,7 @@ pub(crate) fn run_blocking_provider_utility_prompt_with_admission(
 pub(crate) use workspace_write_fence::{
     apply_workspace_write_fence, workspace_write_fence_active, workspace_write_fence_backend,
     workspace_write_fence_supported, workspace_write_fence_unavailable_reason,
+    MACOS_SEATBELT_BACKEND, WORKSPACE_WRITE_FENCE_ENV,
 };
 
 #[cfg(test)]
