@@ -654,7 +654,7 @@ async fn without_a_sim_status_says_so_and_data_stays_off() {
     assert!(world.added_and_activated.is_empty() && world.activated.is_empty());
 }
 
-async fn ensure_default(phone: &Phone) -> bool {
+async fn ensure_default(phone: &Phone) -> mobile::DefaultData {
     let bus = phone.services.system(Duration::from_secs(5)).await.unwrap();
     mobile::Mobile::new(&bus)
         .ensure_default_data()
@@ -666,7 +666,7 @@ async fn ensure_default(phone: &Phone) -> bool {
 async fn a_ready_sim_with_no_mobile_connection_gets_the_default_one_with_data_on() {
     let phone = phone(Setup::default()).await;
 
-    assert!(ensure_default(&phone).await);
+    assert_eq!(ensure_default(&phone).await, mobile::DefaultData::Created);
 
     let world = phone.world();
     assert_eq!(world.added.len(), 1);
@@ -699,8 +699,11 @@ async fn a_ready_sim_with_no_mobile_connection_gets_the_default_one_with_data_on
 async fn the_default_connection_is_made_once() {
     let phone = phone(Setup::default()).await;
 
-    assert!(ensure_default(&phone).await);
-    assert!(!ensure_default(&phone).await);
+    assert_eq!(ensure_default(&phone).await, mobile::DefaultData::Created);
+    assert_eq!(
+        ensure_default(&phone).await,
+        mobile::DefaultData::AlreadyExists
+    );
 
     assert_eq!(phone.world().added.len(), 1);
 }
@@ -713,7 +716,10 @@ async fn a_mobile_connection_the_person_switched_off_is_left_alone() {
     })
     .await;
 
-    assert!(!ensure_default(&phone).await);
+    assert_eq!(
+        ensure_default(&phone).await,
+        mobile::DefaultData::AlreadyExists
+    );
 
     let world = phone.world();
     assert!(world.added.is_empty() && world.added_and_activated.is_empty());
@@ -731,7 +737,10 @@ async fn without_a_ready_sim_no_connection_is_made() {
         })
         .await;
 
-        assert!(!ensure_default(&phone).await);
+        assert_eq!(
+            ensure_default(&phone).await,
+            mobile::DefaultData::SimNotReady
+        );
         assert!(phone.world().added.is_empty());
     }
 }
