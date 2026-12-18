@@ -2554,8 +2554,8 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('R7 P2 #1: Mail Add account discovery prints a kernel-valid ^[a-z0-9-]{1,32}$ account slug', async () => {
-    const { normalizeAccountSlug, formatAccountGrantCommand } = await import('../ui/setup-helpers.mjs');
+  it('row 1354 + row 1327: normalizeAccountSlug emits kernel-valid account names, settings UI hides CLI grants, and viewAccount returns vaultAccountLabel', async () => {
+    const { normalizeAccountSlug } = await import('../ui/setup-helpers.mjs');
     const kernelAccountNameRe = /^[a-z0-9-]{1,32}$/;
     for (const email of [
       'alice@gmail.com',
@@ -2566,19 +2566,29 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     ]) {
       const slug = normalizeAccountSlug(email);
       assert.match(slug, kernelAccountNameRe, `slug for ${JSON.stringify(email)} must match kernel account_name(): got ${JSON.stringify(slug)}`);
-      const cmd = formatAccountGrantCommand(email, {
-        imap: { host: 'imap.fastmail.com', port: 993 },
-        smtp: { host: 'smtp.fastmail.com', port: 465 },
-      });
-      assert.ok(cmd && cmd.startsWith('/app account grant <mail-installation-id> '));
-      const parts = cmd.split(/\s+/);
-      assert.match(parts[4], kernelAccountNameRe, `printed /app account grant account arg must match kernel validator: ${parts[4]}`);
     }
     const settingsUiSrc = fs.readFileSync(new URL('../ui/components/settings.mjs', import.meta.url), 'utf8');
-    assert.ok(
-      settingsUiSrc.includes('formatAccountGrantCommand'),
-      'apps/mail/ui/components/settings.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
+    assert.doesNotMatch(
+      settingsUiSrc,
+      /CLI grant:|\/app account grant/,
+      'apps/mail/ui/components/settings.mjs must not print raw CLI grant instructions in person-facing UI (row 1354)',
     );
+
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-alice-example-com',
+      email: 'alice@example.com',
+      displayName: '',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const actions = new MailActions({ db, sync: {}, outbox: {}, log: { write() {} }, uiActions: [] });
+    assert.deepEqual(actions.viewAccount(), { account: 'alice' });
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('row 960: upsertFolder preserves uid_next across folder discovery and syncAccount only fetches new UIDs', async () => {
