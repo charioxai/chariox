@@ -476,6 +476,7 @@ impl CallService {
         let snapshot = self
             .finish_action(call_id, Some(snapshot))
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))?;
+        self.record_contact_lookup(call_id, snapshot.contact_name.as_deref());
         Ok((snapshot, conversation))
     }
 
@@ -565,6 +566,7 @@ impl CallService {
                 snapshot: snapshot.clone(),
                 acting: false,
                 routing: false,
+                contact_lookup_attempted: true,
             },
         );
         Ok(PlaceOutcome::Placed(Box::new(snapshot)))

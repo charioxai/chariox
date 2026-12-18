@@ -1229,9 +1229,11 @@ impl KernelRuntimeState {
         if changed.is_empty() {
             return;
         }
-        let needs_contacts = changed
-            .iter()
-            .any(|call| call.contact_name.is_none() && call.number.is_some());
+        let needs_contacts = changed.iter().any(|call| {
+            call.contact_name.is_none()
+                && call.number.is_some()
+                && self.owned.calls.needs_contact_lookup(&call.call_id)
+        });
         let (contacts, own_numbers) = if needs_contacts {
             (self.fetch_call_contacts().await, self.modem_own_numbers())
         } else {
@@ -1239,16 +1241,27 @@ impl KernelRuntimeState {
         };
         for call in &changed {
             let mut call = call.clone();
-            if call.contact_name.is_none() && call.number.is_some() && !contacts.is_empty() {
-                let resolved = crate::calls::CallContext::from_contacts(
-                    &contacts,
-                    &own_numbers,
-                    call.number.as_deref(),
-                );
-                if let Some(name) = resolved.peer_display_name() {
+            if call.contact_name.is_none()
+                && call.number.is_some()
+                && self.owned.calls.needs_contact_lookup(&call.call_id)
+            {
+                let resolved_name = if contacts.is_empty() {
+                    None
+                } else {
+                    crate::calls::CallContext::from_contacts(
+                        &contacts,
+                        &own_numbers,
+                        call.number.as_deref(),
+                    )
+                    .peer_display_name()
+                    .map(str::to_owned)
+                };
+                if let Some(name) = resolved_name.as_deref() {
                     call.contact_name = Some(name.to_owned());
-                    self.owned.calls.set_contact_name(&call.call_id, name);
                 }
+                self.owned
+                    .calls
+                    .record_contact_lookup(&call.call_id, resolved_name.as_deref());
             }
             if matches!(call.state, CallState::Ended { .. }) {
                 call.audit.tools_used = self.owned.calls.agent_tools_used(&call.call_id);

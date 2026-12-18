@@ -1085,6 +1085,14 @@ async fn row_1371_owner_self_live_call_greets_owner_by_name_and_never_leaks_numb
         "{instructions}"
     );
     assert!(
+        instructions.contains("Miguel called in on their own number and you answered."),
+        "{instructions}"
+    );
+    assert!(
+        !instructions.contains("Someone called Miguel"),
+        "owner-self call must not frame owner as a third-party caller: {instructions}"
+    );
+    assert!(
         instructions.contains("Address Miguel directly by name"),
         "{instructions}"
     );

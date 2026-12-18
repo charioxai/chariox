@@ -502,12 +502,25 @@ impl CallService {
         self.lock().active_calls.values().cloned().collect()
     }
 
-    /// Populates `contact_name` on an open call once resolved from Contacts (never overwrites).
-    pub fn set_contact_name(&self, call_id: &str, name: &str) {
+    /// Returns whether this open call has not yet had a Contacts lookup attempted.
+    pub fn needs_contact_lookup(&self, call_id: &str) -> bool {
+        self.lock().calls.get(call_id).is_some_and(|tracked| {
+            !tracked.contact_lookup_attempted
+                && tracked.snapshot.contact_name.is_none()
+                && tracked.snapshot.number.is_some()
+        })
+    }
+
+    /// Records the result of a Contacts lookup for an open call and marks it attempted so
+    /// subsequent updates for unknown callers do not re-query Contacts.
+    pub fn record_contact_lookup(&self, call_id: &str, name: Option<&str>) {
         let mut state = self.lock();
         if let Some(tracked) = state.calls.get_mut(call_id) {
-            if tracked.snapshot.contact_name.is_none() {
-                tracked.snapshot.contact_name = Some(name.to_owned());
+            tracked.contact_lookup_attempted = true;
+            if let Some(name) = name {
+                if tracked.snapshot.contact_name.is_none() {
+                    tracked.snapshot.contact_name = Some(name.to_owned());
+                }
             }
         }
     }

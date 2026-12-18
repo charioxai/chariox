@@ -59,10 +59,25 @@ pub struct LiveVoiceBrief<'a> {
 /// how to reach the supervising agent.
 pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
     let owner = brief.context.owner_label();
-    let side = if brief.incoming {
-        format!("Someone called {owner} and you answered.")
-    } else {
-        format!("You called someone for {owner} and they answered.")
+    let side = match (
+        brief.context.owner_name.as_deref(),
+        &brief.context.party,
+        brief.incoming,
+    ) {
+        (Some(name), super::context::CallParty::Owner, true) => {
+            format!("{name} called in on their own number and you answered.")
+        }
+        (None, super::context::CallParty::Owner, true) => {
+            "The person you work for called in on their own number and you answered.".to_owned()
+        }
+        (Some(name), super::context::CallParty::Owner, false) => {
+            format!("You called {name} on their own number and they answered.")
+        }
+        (None, super::context::CallParty::Owner, false) => {
+            "You called the person you work for on their own number and they answered.".to_owned()
+        }
+        (_, _, true) => format!("Someone called {owner} and you answered."),
+        (_, _, false) => format!("You called someone for {owner} and they answered."),
     };
     let party = brief.context.live_voice_party_note();
     let instruction = brief.instruction.trim();

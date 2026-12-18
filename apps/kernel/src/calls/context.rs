@@ -215,6 +215,7 @@ impl CallContext {
             (Some(owner), CallParty::Owner) => {
                 format!("Hello {owner}, this is your automated assistant.")
             }
+            (None, CallParty::Owner) => "Hello, this is your automated assistant.".to_owned(),
             (Some(owner), _) => match direction {
                 CallDirection::Incoming => {
                     format!("Hello, this is {owner}'s automated assistant.")
@@ -239,12 +240,19 @@ impl CallContext {
             None => "You work for this phone's owner.".to_owned(),
         };
         let party_note = match &self.party {
-            CallParty::Owner => format!(
-                "This call is on {owner}'s own phone number. Address {owner} directly by name \
-                 (never refer to {owner} in the third person as 'the owner'). If someone else \
-                 answers or asks to leave a message or appointment request for {owner}, take the \
-                 message smoothly without refusing."
-            ),
+            CallParty::Owner => match &self.owner_name {
+                Some(name) => format!(
+                    "This call is on {name}'s own phone number. Address {name} directly by name \
+                     (never refer to {name} in the third person as 'the owner'). If someone else \
+                     answers or asks to leave a message or appointment request for {name}, take \
+                     the message smoothly without refusing."
+                ),
+                None => "This call is on the person's own phone number. Address them directly as \
+                         'you' (never refer to them in the third person as 'the owner' or treat \
+                         them as a stranger). If someone else answers or asks to leave a message \
+                         or appointment request, take the message smoothly without refusing."
+                    .to_owned(),
+            },
             CallParty::Contact {
                 name, organization, ..
             } => match organization {
@@ -264,7 +272,6 @@ impl CallContext {
     /// own phone numbers, matched peer identity, and bounded saved contacts.
     pub fn call_agent_context_block(&self, peer_number: Option<&str>) -> String {
         let mut lines = Vec::new();
-        let owner = self.owner_label();
         match (&self.owner_name, self.owner_numbers.is_empty()) {
             (Some(name), false) => lines.push(format!(
                 "Person you work for: {name}. Own phone numbers: {}.",
@@ -282,12 +289,20 @@ impl CallContext {
         match &self.party {
             CallParty::Owner => {
                 let num_part = peer_num.map_or_else(String::new, |n| format!(" ({n})"));
-                lines.push(format!(
-                    "Other side: {owner}'s own number{num_part}. Address {owner} directly by \
-                     name (never in the third person as 'the owner'). If someone else answers or \
-                     asks to leave a message or appointment request for {owner}, take the \
-                     message smoothly without refusing."
-                ));
+                match &self.owner_name {
+                    Some(name) => lines.push(format!(
+                        "Other side: {name}'s own number{num_part}. Address {name} directly by \
+                         name (never in the third person as 'the owner'). If someone else answers \
+                         or asks to leave a message or appointment request for {name}, take the \
+                         message smoothly without refusing."
+                    )),
+                    None => lines.push(format!(
+                        "Other side: the person's own number{num_part}. Address them directly as \
+                         'you' (never in the third person as 'the owner' or as a stranger). If \
+                         someone else answers or asks to leave a message or appointment request, \
+                         take the message smoothly without refusing."
+                    )),
+                }
             }
             CallParty::Contact {
                 name,
@@ -520,6 +535,41 @@ mod tests {
                 MAX_BRIEF_CONTACTS + 10
             )),
             "{block}"
+        );
+    }
+
+    #[test]
+    fn row_1371_unnamed_owner_self_call_avoids_stranger_disclosure_and_garbled_instructions() {
+        let ctx = CallContext::from_contacts(&[], &["+358401000001".into()], Some("+358401000001"));
+        assert_eq!(ctx.owner_name, None);
+        assert_eq!(ctx.party, CallParty::Owner);
+        assert_eq!(
+            ctx.disclosure(CallDirection::Outgoing),
+            "Hello, this is your automated assistant."
+        );
+        assert_eq!(
+            ctx.disclosure(CallDirection::Incoming),
+            "Hello, this is your automated assistant."
+        );
+        let live_note = ctx.live_voice_party_note();
+        assert!(
+            live_note.contains("Address them directly as 'you'"),
+            "{live_note}"
+        );
+        assert!(
+            !live_note.contains("the person you work for's") && !live_note.contains("by name"),
+            "{live_note}"
+        );
+        assert!(!live_note.contains("1000001"), "{live_note}");
+
+        let agent_block = ctx.call_agent_context_block(Some("+358401000001"));
+        assert!(
+            agent_block.contains("Address them directly as 'you'"),
+            "{agent_block}"
+        );
+        assert!(
+            !agent_block.contains("the person you work for's") && !agent_block.contains("by name"),
+            "{agent_block}"
         );
     }
 

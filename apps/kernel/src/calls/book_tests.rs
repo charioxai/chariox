@@ -490,3 +490,47 @@ async fn sim_loss_never_blocks_a_persons_emergency_dial_on_the_mock_modem() {
     phone.service.place("112", person("phone")).await.unwrap();
     assert_eq!(phone.modem.list_calls("0").await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn row_1371_contact_lookup_runs_at_most_once_per_unknown_caller() {
+    let phone = Phone::new("calls-book-contact-lookup-once").await;
+    let placed = phone
+        .service
+        .place("+491709999999", person("phone"))
+        .await
+        .unwrap();
+    assert!(phone.service.needs_contact_lookup(&placed.call_id));
+    phone.service.record_contact_lookup(&placed.call_id, None);
+    assert!(
+        !phone.service.needs_contact_lookup(&placed.call_id),
+        "unknown caller must not trigger repeated Contacts fetches on subsequent call updates"
+    );
+    assert_eq!(
+        phone
+            .service
+            .open_call(&placed.call_id)
+            .unwrap()
+            .contact_name,
+        None
+    );
+
+    let known = phone
+        .service
+        .place("+491708888888", person("phone"))
+        .await
+        .unwrap();
+    assert!(phone.service.needs_contact_lookup(&known.call_id));
+    phone
+        .service
+        .record_contact_lookup(&known.call_id, Some("Ana Silva"));
+    assert!(!phone.service.needs_contact_lookup(&known.call_id));
+    assert_eq!(
+        phone
+            .service
+            .open_call(&known.call_id)
+            .unwrap()
+            .contact_name
+            .as_deref(),
+        Some("Ana Silva")
+    );
+}
