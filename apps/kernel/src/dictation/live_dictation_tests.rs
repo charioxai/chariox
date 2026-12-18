@@ -22,7 +22,7 @@ impl SpeechEngine for UnusedLocalEngine {
         &self,
         _model: &Path,
         _samples: &[f32],
-        _language: Option<&str>,
+        _languages: &languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
         Err("local engine should not run during remote live dictation".into())
     }
@@ -740,8 +740,9 @@ async fn live_whisper_en_long4_transcribes_all_four_sentences() {
     service
         .handle(
             OWNER,
-            DictationCommand::SetLanguage {
-                language: Some("en".into()),
+            DictationCommand::SetLanguages {
+                languages: vec!["en".into()],
+                auto_detect: false,
             },
         )
         .await

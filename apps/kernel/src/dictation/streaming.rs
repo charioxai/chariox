@@ -72,6 +72,7 @@ struct PartialState {
     previous_text: String,
     stable_prefix: String,
     language: String,
+    slow: bool,
     touched: Instant,
 }
 
@@ -334,6 +335,7 @@ impl StreamingPartialTracker {
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
+                slow: false,
                 touched: now,
             },
         );
@@ -342,6 +344,23 @@ impl StreamingPartialTracker {
             stable_prefix,
             language: language.to_string(),
             processed_bytes: total_bytes,
+        }
+    }
+
+    pub(crate) fn is_slow(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.slow)
+    }
+
+    pub(crate) fn mark_slow(&mut self, owner: &str, upload_id: &str, generation: u64) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+        {
+            entry.slow = true;
         }
     }
 
@@ -822,6 +841,15 @@ impl BargeInDetector {
         self.steady_level = None;
         self.observed_idle = false;
         self.pending.clear();
+    }
+
+    pub(crate) fn voiced_frame(&self) -> bool {
+        self.speaking && self.silence_streak == 0
+    }
+
+    /// A pause within an active turn. Keep waiting for the normal endpoint before publishing text.
+    pub(crate) fn ready_for_early_decode(&self, minimum: usize) -> bool {
+        self.speaking && self.silence_streak >= 8 && self.utterance_speech_frames >= minimum
     }
 
     pub fn is_speaking(&self) -> bool {

@@ -450,6 +450,9 @@ impl DaemonApp {
         provider_account_profiles
             .migrate_effective_defaults(crate::session::DEFAULT_LOCAL_USER_ID, &provider_home)?;
 
+        let dictation = crate::dictation::DictationService::new(
+            config.private_runtime_state_root().join("dictation"),
+        );
         let mut app = Self {
             agents: AgentServiceStore::new(
                 AgentService::new().with_durable_state(durable_state.clone()),
@@ -489,10 +492,9 @@ impl DaemonApp {
             #[cfg(not(test))]
             calls: crate::calls::CallService::new_with_mmcli(
                 config.private_runtime_state_root().join("calls"),
+                dictation.clone(),
             ),
-            dictation: crate::dictation::DictationService::new(
-                config.private_runtime_state_root().join("dictation"),
-            ),
+            dictation,
             device: Arc::new(crate::device::DeviceServices::new(
                 #[cfg(not(test))]
                 crate::device::DeviceEnvironment::of_this_machine(

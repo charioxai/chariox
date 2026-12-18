@@ -10,8 +10,8 @@ use crate::local::{
 };
 
 use super::agent_call::{
-    start_voice, AgentConversation, ConversationEnd, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
-    LOCAL_VOICE_SERVICES,
+    local_voice_services, start_voice, AgentConversation, ConversationEnd, DISCLOSURE_INCOMING,
+    DISCLOSURE_OUTGOING,
 };
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::book::{PlaceOutcome, TrackedCall};
@@ -23,6 +23,8 @@ use super::{refuse, CallService};
 /// The agent a call is handed to and what the person asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentBinding {
+    /// The owner of the agent's Room: call recognition uses this person's language choice.
+    pub owner_id: String,
     pub session_id: String,
     pub agent_id: String,
     pub instruction: String,
@@ -35,6 +37,7 @@ pub(super) struct AgentCall {
     voice: Option<std::thread::JoinHandle<()>>,
     /// An outgoing call's voice starts when the other side answers.
     greeting: String,
+    owner_id: String,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
 }
@@ -60,7 +63,10 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
     snapshot.audio_owner = Some(CallAudioOwner::Agent);
     snapshot.audit.instruction = Some(binding.instruction.clone());
     snapshot.audit.voice_mode = CallVoiceMode::Cascade;
-    snapshot.audit.voice_services = LOCAL_VOICE_SERVICES.iter().map(|s| s.to_string()).collect();
+    snapshot.audit.voice_services = local_voice_services()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 }
 
 fn greeting(direction: CallDirection, opening: Option<&str>) -> String {
@@ -110,6 +116,7 @@ impl CallService {
         tracked: &TrackedCall,
         conversation: &Arc<AgentConversation>,
         greeting: String,
+        owner_id: &str,
     ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
         let handle = self
             .lock()
@@ -124,7 +131,8 @@ impl CallService {
                 )
             })?;
         let kit = Arc::clone(&self.voice_kit);
-        let parts = tokio::task::spawn_blocking(move || kit.open(&handle))
+        let owner = owner_id.to_owned();
+        let parts = tokio::task::spawn_blocking(move || kit.open(&handle, &owner))
             .await
             .map_err(|error| refuse("calls_voice_unavailable", error.to_string(), true))??;
         let mut config = CallAgentConfig::new(
@@ -239,7 +247,7 @@ impl CallService {
         let conversation = self.new_conversation(call_id, &binding);
         let greeting = greeting(CallDirection::Incoming, binding.opening.as_deref());
         let voice = match self
-            .open_voice(&tracked, &conversation, greeting.clone())
+            .open_voice(&tracked, &conversation, greeting.clone(), &binding.owner_id)
             .await
         {
             Ok(voice) => voice,
@@ -271,6 +279,7 @@ impl CallService {
                     conversation: conversation.clone(),
                     voice: Some(voice),
                     greeting,
+                    owner_id: binding.owner_id,
                     requester: None,
                 },
             );
@@ -341,6 +350,7 @@ impl CallService {
                     conversation,
                     voice: None,
                     greeting: greeting(CallDirection::Outgoing, binding.opening.as_deref()),
+                    owner_id: binding.owner_id,
                     requester: None,
                 },
             );
@@ -369,12 +379,21 @@ impl CallService {
             calls
                 .get(call_id)
                 .filter(|call| call.voice.is_none())
-                .map(|call| (call.conversation.clone(), call.greeting.clone()))
+                .map(|call| {
+                    (
+                        call.conversation.clone(),
+                        call.greeting.clone(),
+                        call.owner_id.clone(),
+                    )
+                })
         };
-        let Some((conversation, greeting)) = pending else {
+        let Some((conversation, greeting, owner_id)) = pending else {
             return;
         };
-        match self.open_voice(&tracked, &conversation, greeting).await {
+        match self
+            .open_voice(&tracked, &conversation, greeting, &owner_id)
+            .await
+        {
             Ok(voice) => {
                 if let Some(call) = self
                     .agent_calls

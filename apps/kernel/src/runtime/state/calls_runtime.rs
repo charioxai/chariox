@@ -323,7 +323,10 @@ impl KernelRuntimeState {
                             .open_calls()
                             .into_iter()
                             .map(|call| OpenCall {
-                                lines: calls.lines(&call.call_id, 0),
+                                lines: calls
+                                    .conversation(&call.call_id)
+                                    .map(|conversation| conversation.live_lines())
+                                    .unwrap_or_default(),
                                 call,
                             })
                             .collect(),
@@ -615,12 +618,21 @@ impl KernelRuntimeState {
     ) -> Result<AgentBinding, &'static str> {
         let now = self.call_agent_now();
         match (now.bound, now.refusal) {
-            (Some(bound), None) => Ok(AgentBinding {
-                session_id: bound.session_id,
-                agent_id: bound.agent_id,
-                instruction: instruction.trim().to_string(),
-                opening,
-            }),
+            (Some(bound), None) => {
+                let owner_id = self
+                    .owned
+                    .session_store
+                    .get_session(&bound.session_id)
+                    .map(|session| session.owner_user_id().to_string())
+                    .unwrap_or_else(|_| self.owned.config_projection.local_owner_user_id());
+                Ok(AgentBinding {
+                    owner_id,
+                    session_id: bound.session_id,
+                    agent_id: bound.agent_id,
+                    instruction: instruction.trim().to_string(),
+                    opening,
+                })
+            }
             (_, refusal) => Err(refusal.unwrap_or(CALL_AGENT_NOT_SET_UP)),
         }
     }

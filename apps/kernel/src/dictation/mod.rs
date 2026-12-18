@@ -1,12 +1,14 @@
 //! Kernel dictation: speech-to-text on the kernel the person is connected to.
 //!
 //! Recordings arrive as 16 kHz mono PCM and are never stored. The kernel runs
-//! whisper.cpp locally or sends a WAV to the selected speech service using the
+//! the selected model locally or sends a WAV to the selected speech service using the
 //! authenticated user’s Vault key. The local model downloads only on first use.
 mod audio;
 mod catalog;
 mod download;
 mod engine;
+pub mod languages;
+mod parakeet;
 mod remote;
 pub mod streaming;
 
@@ -18,11 +20,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::audio::pcm16_to_f32;
+pub(crate) use self::audio::{normalize_speech_pcm, prepare_local_samples};
+#[cfg(test)]
+pub(crate) use self::audio::{pcm16_to_f32, WHISPER_PAD_SAMPLES};
 use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
-use self::engine::Transcription;
-pub(crate) use self::engine::{is_language_code, SpeechEngine, WhisperEngine};
+pub(crate) use self::engine::Transcription;
+use self::engine::{SpeechEngine, WhisperEngine};
 pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,
@@ -35,8 +39,36 @@ use crate::local::{
     DictationStatus, DICTATION_SAMPLE_RATE_HZ,
 };
 
+pub(crate) fn phone_runtime() -> Option<PathBuf> {
+    std::env::var_os("CHARIOX_PHONE_STT_RUNTIME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
 const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
+const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
+const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
+
+/// Filters remote-saved language choices down to Parakeet's 25 supported languages for phone calls.
+pub(crate) fn parakeet_call_languages(
+    languages: languages::RecognitionLanguages,
+) -> languages::RecognitionLanguages {
+    match languages {
+        languages::RecognitionLanguages::Only(codes) => {
+            let supported: Vec<String> = codes
+                .into_iter()
+                .filter(|code| parakeet::is_supported(code))
+                .collect();
+            if supported.is_empty() {
+                languages::RecognitionLanguages::Auto
+            } else {
+                languages::RecognitionLanguages::Only(supported)
+            }
+        }
+        languages::RecognitionLanguages::Auto => languages::RecognitionLanguages::Auto,
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,8 +76,8 @@ struct Settings {
     /// None migrates an already downloaded model or remote selection from earlier releases.
     configured: Option<bool>,
     service: DictationProvider,
-    /// The language each user chose; users without an entry get automatic detection.
-    languages: HashMap<String, String>,
+    /// Each person's recognition languages; without an entry, the phone's language.
+    recognition: HashMap<String, languages::LanguageChoice>,
 }
 
 enum Download {
@@ -59,6 +91,8 @@ struct Inner {
     settings: Settings,
     uploads: AudioUploads,
     partials: StreamingPartialTracker,
+    partial_slow_threshold: Duration,
+    partials_slow_until: Option<std::time::Instant>,
 }
 
 pub struct DictationService {
@@ -67,7 +101,7 @@ pub struct DictationService {
     engine: Arc<dyn SpeechEngine>,
     services: remote::SpeechServices,
     inner: Mutex<Inner>,
-    transcribing: tokio::sync::Semaphore,
+    transcribing: Arc<tokio::sync::Semaphore>,
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
 }
@@ -83,6 +117,13 @@ fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
 
 impl DictationService {
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
+        if let Some(runtime) = phone_runtime() {
+            return Self::with_parts(
+                dir,
+                ModelSpec::parakeet(),
+                Arc::new(parakeet::Parakeet::new(runtime)),
+            );
+        }
         Self::with_parts(dir, ModelSpec::pinned(), Arc::new(WhisperEngine::default()))
     }
 
@@ -105,8 +146,10 @@ impl DictationService {
                 settings,
                 uploads: AudioUploads::default(),
                 partials: StreamingPartialTracker::default(),
+                partial_slow_threshold: PARTIAL_SLOW_THRESHOLD,
+                partials_slow_until: None,
             }),
-            transcribing: tokio::sync::Semaphore::new(1),
+            transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -156,7 +199,10 @@ impl DictationService {
             }
             DictationCommand::SetService { service } => self.set_service(owner, service),
             DictationCommand::ClearService => self.set_configured(owner, false),
-            DictationCommand::SetLanguage { language } => self.set_language(owner, language),
+            DictationCommand::SetLanguages {
+                languages,
+                auto_detect,
+            } => self.set_languages(owner, languages, auto_detect),
             DictationCommand::AppendAudio {
                 upload_id,
                 offset,
@@ -227,7 +273,83 @@ impl DictationService {
         self.lock().settings.service
     }
 
+    pub(crate) fn model_path(&self) -> PathBuf {
+        self.spec.path(&self.dir)
+    }
+
+    pub(crate) fn uses_parakeet(&self) -> bool {
+        self.spec.id == parakeet::ID
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_partial_slow_threshold(&self, threshold: Duration) {
+        self.lock().partial_slow_threshold = threshold;
+    }
+
+    pub(crate) fn warm_for_call(&self) {
+        if self.model_ready() {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            if let Err(error) = self.engine.warm(&self.model_path()) {
+                tracing::warn!(%error, "could not preload the speech model");
+            }
+            self.release_model_when_idle();
+        }
+    }
+
+    pub(crate) async fn recognize_caller(
+        self: &Arc<Self>,
+        kernel: &tokio::runtime::Handle,
+        samples: Vec<f32>,
+        languages: languages::RecognitionLanguages,
+    ) -> Result<Transcription, DaemonError> {
+        if !self.model_ready() {
+            return Err(refuse(
+                "calls_stt_model_missing",
+                "Download the local dictation model before answering by voice.",
+                false,
+            ));
+        }
+        let permit = self
+            .transcribing
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                refuse(
+                    "calls_stt_failed",
+                    "Speech recognition is shutting down.",
+                    true,
+                )
+            })?;
+        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        let result = kernel
+            .spawn_blocking(move || {
+                // Aborting a speculative turn cannot stop native inference. Hold its permit
+                // until it actually finishes so a resumed sentence never queues unbounded work.
+                let _permit = permit;
+                let heard = service
+                    .engine
+                    .transcribe(&service.model_path(), &samples, &languages);
+                service.release_model_when_idle();
+                heard
+            })
+            .await;
+        result
+            .map_err(|e| {
+                refuse(
+                    "calls_stt_failed",
+                    &format!("Speech recognition stopped: {e}"),
+                    true,
+                )
+            })?
+            .map_err(|message| refuse("calls_stt_failed", &message, true))
+    }
+
     pub(crate) fn model_ready(&self) -> bool {
+        if self.uses_parakeet() {
+            return parakeet::ready(&self.model_path());
+        }
         std::fs::metadata(self.spec.path(&self.dir))
             .is_ok_and(|meta| meta.len() == self.spec.size_bytes)
     }
@@ -262,7 +384,16 @@ impl DictationService {
             model_id: self.spec.id.clone(),
             model_size_bytes: self.spec.size_bytes,
             model,
-            language: inner.settings.languages.get(owner).cloned(),
+            languages: match inner.settings.recognition.get(owner) {
+                Some(choice) => choice.languages.clone(),
+                None => vec![languages::phone_language()],
+            },
+            auto_detect: inner
+                .settings
+                .recognition
+                .get(owner)
+                .is_some_and(|choice| choice.auto_detect),
+            languages_chosen: inner.settings.recognition.contains_key(owner),
         }
     }
 
@@ -287,34 +418,36 @@ impl DictationService {
         self.status(owner)
     }
 
-    fn set_language(
+    fn set_languages(
         &self,
         owner: &str,
-        language: Option<String>,
+        languages: Vec<String>,
+        auto_detect: bool,
     ) -> Result<DictationResult, DaemonError> {
-        if language
-            .as_deref()
-            .is_some_and(|code| !engine::is_language_code(code))
-        {
-            return Err(refuse(
-                "dictation_language_invalid",
-                "Choose a two-letter language code such as `en` or `es`, or none to detect it.",
-                false,
-            ));
-        }
+        let choice = languages::checked_choice(languages, auto_detect)
+            .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
         {
             let mut inner = self.lock();
             let mut next = inner.settings.clone();
-            match language {
-                Some(code) => next.languages.insert(owner.to_string(), code),
-                None => next.languages.remove(owner),
-            };
+            if self.uses_parakeet()
+                && next.service == DictationProvider::Local
+                && !choice.auto_detect
+            {
+                parakeet::validate(&choice.languages)
+                    .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
+            }
+            next.recognition.insert(owner.to_string(), choice);
             self.save_settings(&next)?;
             inner.settings = next;
         }
         Ok(DictationResult::Status {
             status: self.status(owner),
         })
+    }
+
+    /// What `owner`'s speech is recognized as.
+    pub fn recognition_languages(&self, owner: &str) -> languages::RecognitionLanguages {
+        languages::RecognitionLanguages::of(self.lock().settings.recognition.get(owner))
     }
 
     fn set_configured(
@@ -405,13 +538,13 @@ impl DictationService {
                     .uploads
                     .take(owner, upload_id)
                     .map_err(audio_refusal)?,
-                inner.settings.languages.get(owner).cloned(),
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
             )
         };
         if pcm.len() < MIN_SPEECH_BYTES {
             return Ok(DictationResult::Transcript {
                 text: String::new(),
-                language: language.unwrap_or_default(),
+                language: language.label(),
             });
         }
         let _permit = self.transcribing.acquire().await.map_err(|_| {
@@ -428,22 +561,19 @@ impl DictationService {
         let owner_owned = owner.to_owned();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
+                let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
                 return service
                     .engine
-                    .transcribe(
-                        &service.spec.path(&service.dir),
-                        &pcm16_to_f32(&pcm),
-                        language.as_deref(),
-                    )
+                    .transcribe(&service.spec.path(&service.dir), &samples, &language)
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true));
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
             let text = service
                 .services
-                .transcribe(provider, &key, &pcm, language.as_deref())?;
+                .transcribe(provider, &key, &pcm, language.forced())?;
             Ok(Transcription {
                 text,
-                language: language.unwrap_or_default(),
+                language: language.label(),
             })
         })
         .await;
@@ -493,6 +623,13 @@ impl DictationService {
                     false,
                 ));
             }
+            if !self.engine.supports_fast_partials() {
+                return Err(refuse(
+                    "dictation_partial_unsupported",
+                    "Streaming partial transcription is disabled while local speech recognition is too slow for live updates.",
+                    false,
+                ));
+            }
             None
         } else {
             let Ok(key) = read_provider_key(owner, provider, vault.as_ref()) else {
@@ -515,7 +652,20 @@ impl DictationService {
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let language = inner.settings.languages.get(owner).cloned();
+            if provider == DictationProvider::Local {
+                let now = std::time::Instant::now();
+                if inner.partials_slow_until.is_some_and(|until| now < until)
+                    || inner.partials.is_slow(owner, upload_id, generation)
+                {
+                    return Err(refuse(
+                        "dictation_partial_unsupported",
+                        "Streaming partial transcription is paused because local speech recognition is slower than live updates.",
+                        false,
+                    ));
+                }
+            }
+            let language =
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
             let cached = inner.partials.cached_if_fresh_with_delta(
                 owner,
                 upload_id,
@@ -527,7 +677,7 @@ impl DictationService {
         };
         if let Some(mut hypothesis) = cached {
             if hypothesis.language.is_empty() {
-                hypothesis.language = language.unwrap_or_default();
+                hypothesis.language = language.label();
             }
             return Ok(hypothesis);
         }
@@ -537,12 +687,9 @@ impl DictationService {
                 let mut inner = self.lock();
                 let mut hypothesis = inner.partials.latest(owner, upload_id, generation);
                 if hypothesis.language.is_empty() {
-                    hypothesis.language = inner
-                        .settings
-                        .languages
-                        .get(owner)
-                        .cloned()
-                        .unwrap_or_default();
+                    hypothesis.language =
+                        languages::RecognitionLanguages::of(inner.settings.recognition.get(owner))
+                            .label();
                 }
                 return Ok(hypothesis);
             }
@@ -560,7 +707,8 @@ impl DictationService {
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let language = inner.settings.languages.get(owner).cloned();
+            let language =
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
             if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
                 owner,
                 upload_id,
@@ -569,7 +717,7 @@ impl DictationService {
                 min_delta,
             ) {
                 if hypothesis.language.is_empty() {
-                    hypothesis.language = language.unwrap_or_default();
+                    hypothesis.language = language.label();
                 }
                 return Ok(hypothesis);
             }
@@ -579,82 +727,83 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             (snap_gen, snap_total as u64, window_pcm, language)
         };
-        let heard = if provider == DictationProvider::Local {
+        let was_loaded = provider == DictationProvider::Local && self.engine.is_loaded();
+        let started = std::time::Instant::now();
+        let window_bytes = window_pcm.len();
+        if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
-            let service = self.clone();
-            let model_language = language.clone();
-            let attempt = tokio::task::spawn_blocking(move || {
-                service
-                    .engine
-                    .transcribe(
-                        &service.spec.path(&service.dir),
-                        &pcm16_to_f32(&window_pcm),
-                        model_language.as_deref(),
-                    )
-                    .map_err(|message| refuse("dictation_transcription_failed", &message, true))
-            })
-            .await;
-            self.release_model_when_idle();
-            attempt.map_err(|_| {
-                refuse(
-                    "dictation_transcription_failed",
-                    "Transcription stopped unexpectedly. Try again.",
-                    true,
-                )
-            })??
-        } else {
-            let service = self.clone();
-            let key = remote_key.expect("remote partial requires validated key");
-            let remote_language = language.clone();
-            let attempt = tokio::task::spawn_blocking(move || {
+        }
+        let service = self.clone();
+        let model_language = language.clone();
+        let attempt = tokio::task::spawn_blocking(move || {
+            if let Some(key) = remote_key {
                 let text = service.services.transcribe_partial(
                     provider,
                     &key,
                     &window_pcm,
-                    remote_language.as_deref(),
+                    model_language.forced(),
                 )?;
-                Ok::<Transcription, DaemonError>(Transcription {
+                return Ok(Transcription {
                     text,
-                    language: remote_language.unwrap_or_default(),
-                })
-            })
-            .await;
-            attempt.map_err(|_| {
-                refuse(
-                    "dictation_transcription_failed",
-                    "Transcription stopped unexpectedly. Try again.",
-                    true,
-                )
-            })??
-        };
+                    language: model_language.label(),
+                });
+            }
+            let samples = prepare_local_samples(&window_pcm, false);
+            service
+                .engine
+                .transcribe(&service.spec.path(&service.dir), &samples, &model_language)
+                .map_err(|message| refuse("dictation_transcription_failed", &message, true))
+        })
+        .await;
+        let elapsed = started.elapsed();
+        if provider == DictationProvider::Local {
+            self.release_model_when_idle();
+        }
+        let heard = attempt.map_err(|_| {
+            refuse(
+                "dictation_transcription_failed",
+                "Transcription stopped unexpectedly. Try again.",
+                true,
+            )
+        })??;
         let cleaned = if provider == DictationProvider::Local {
             spoken_text(&heard.text)
         } else {
             heard.text.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         let mut inner = self.lock();
-        if cleaned.is_empty() {
-            let mut latest = inner.partials.latest(owner, upload_id, generation);
-            if !latest.text.is_empty() {
-                if latest.language.is_empty() {
-                    latest.language = heard.language;
-                }
-                return Ok(latest);
-            }
+        let is_slow =
+            provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
+        // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
+        if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
+            inner.partials_slow_until = Some(std::time::Instant::now() + RELEASE_MODEL_AFTER);
         }
         if inner
             .uploads
             .meta(owner, upload_id)
             .is_some_and(|(current_gen, _)| current_gen == generation)
         {
-            Ok(inner.partials.record(
+            if cleaned.is_empty() {
+                let mut existing = inner.partials.latest(owner, upload_id, generation);
+                if !existing.text.is_empty() {
+                    if existing.language.is_empty() {
+                        existing.language = heard.language;
+                    }
+                    return Ok(existing);
+                }
+            }
+            let hypothesis = inner.partials.record(
                 owner,
                 upload_id,
                 generation,
                 total_bytes,
                 &cleaned,
                 &heard.language,
-            ))
+            );
+            if is_slow {
+                inner.partials.mark_slow(owner, upload_id, generation);
+            }
+            Ok(hypothesis)
         } else {
             Ok(PartialHypothesis {
                 text: cleaned,

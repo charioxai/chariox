@@ -21,7 +21,7 @@ impl SpeechEngine for UnusedLocalEngine {
         &self,
         _model: &Path,
         _samples: &[f32],
-        _language: Option<&str>,
+        _languages: &languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
         Err("local engine should not run in remote test".into())
     }
@@ -410,7 +410,7 @@ async fn local_append_audio_offset_zero_prewarms_model_asynchronously() {
             &self,
             _model: &Path,
             _samples: &[f32],
-            _language: Option<&str>,
+            _languages: &languages::RecognitionLanguages,
         ) -> Result<Transcription, String> {
             Ok(Transcription {
                 text: "ok".into(),

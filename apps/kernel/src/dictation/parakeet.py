@@ -1,0 +1,65 @@
+"""Private pipe for one warm CPU recognizer. The kernel checks the archive pin before install."""
+import json
+from pathlib import Path
+import signal
+import struct
+import sys
+
+
+def install(archive, directory):
+    import shutil
+    import tarfile
+    import tempfile
+
+    names = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
+    with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
+        staging = Path(temp) / "model"
+        staging.mkdir()
+        with tarfile.open(archive, "r|bz2") as bundle:
+            for member in bundle:
+                name = Path(member.name).name
+                if member.isfile() and name in names:
+                    with bundle.extractfile(member) as src, (staging / name).open("xb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    names.remove(name)
+        if names:
+            raise ValueError("Incomplete Parakeet archive")
+        # A previous interrupted or damaged installation may have left an incomplete
+        # directory. Only replace it after all four files have been read from the pinned archive.
+        if directory.is_dir():
+            directory.rename(Path(temp) / "incomplete")
+        staging.rename(directory)
+
+
+def serve(directory, runtime):
+    sys.path.insert(0, str(runtime))
+    import numpy as np
+    import sherpa_onnx
+
+    engine = sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=str(directory / "encoder.int8.onnx"),
+        decoder=str(directory / "decoder.int8.onnx"),
+        joiner=str(directory / "joiner.int8.onnx"),
+        tokens=str(directory / "tokens.txt"),
+        model_type="nemo_transducer", num_threads=4, provider="cpu",
+    )
+    signal.alarm(0)
+    source = sys.stdin.buffer
+    while header := source.read(4):
+        signal.alarm(120)
+        size, = struct.unpack("<I", header)
+        if size % 4 or size > 120 * 16000 * 4:
+            raise ValueError("Invalid audio length")
+        audio = source.read(size)
+        if len(audio) != size:
+            raise EOFError
+        stream = engine.create_stream()
+        stream.accept_waveform(16000, np.frombuffer(audio, dtype="<f4"))
+        engine.decode_stream(stream)
+        print(json.dumps(stream.result.text), flush=True)
+        signal.alarm(0)
+
+
+if __name__ == "__main__":
+    signal.alarm(540 if sys.argv[1] == "install" else 120)
+    {"install": install, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))
