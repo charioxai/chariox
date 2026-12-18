@@ -10,6 +10,11 @@ pub(crate) struct Transcription {
 }
 
 pub(crate) trait SpeechEngine: Send + Sync {
+    /// Pre-loads the model into memory before final transcription starts.
+    fn warm(&self, _model: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     fn transcribe(
         &self,
         model: &Path,
@@ -53,6 +58,10 @@ impl WhisperEngine {
 }
 
 impl SpeechEngine for WhisperEngine {
+    fn warm(&self, model: &Path) -> Result<(), String> {
+        self.context(model).map(|_| ())
+    }
+
     fn transcribe(
         &self,
         model: &Path,
@@ -72,7 +81,10 @@ impl SpeechEngine for WhisperEngine {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        params.set_no_context(true);
+        params.set_no_timestamps(true);
         params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
         state
             .full(params, samples)
             .map_err(|error| format!("transcription failed: {error}"))?;
