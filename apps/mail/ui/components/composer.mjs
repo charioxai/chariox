@@ -588,6 +588,7 @@ export function createComposerController({
               filename: p.filename,
               contentType: p.contentType,
               disposition: p.disposition,
+              ...(p.contentId ? { contentId: p.contentId } : {}),
             })),
           }
         : {}),
@@ -648,17 +649,49 @@ export function createComposerController({
     }
   }
 
+  function hasRestorableDraftContent(draft) {
+    if (!draft || typeof draft !== 'object') return false;
+    return (
+      'to' in draft ||
+      'cc' in draft ||
+      'bcc' in draft ||
+      'subject' in draft ||
+      'textBody' in draft ||
+      'htmlBody' in draft
+    );
+  }
+
   function open(state, { mode = 'new', message = null, restoreDraft = null } = {}) {
     populateIdentities(state);
     isOpen = true;
     dirty = false;
-    activeDraftId = restoreDraft?.draftId || null;
-    activeDraftVersion = restoreDraft?.draftVersion || 0;
-    stagedParts = restoreDraft?.stagedParts ? [...restoreDraft.stagedParts] : [];
-    isHtmlMode = Boolean(restoreDraft?.isHtmlMode);
-    replyContext = { inReplyTo: null, references: [], replyToMessageId: null, replyAll: false };
+    const restorable = hasRestorableDraftContent(restoreDraft);
+    activeDraftId = restorable ? (restoreDraft?.draftId || null) : null;
+    activeDraftVersion = restorable ? (restoreDraft?.draftVersion || 0) : 0;
+    stagedParts = restorable && restoreDraft?.stagedParts ? [...restoreDraft.stagedParts] : [];
+    isHtmlMode = Boolean(restorable && restoreDraft?.isHtmlMode);
+    replyContext = {
+      inReplyTo: restorable ? (restoreDraft?.inReplyTo || null) : null,
+      references: restorable && Array.isArray(restoreDraft?.references) ? [...restoreDraft.references] : [],
+      replyToMessageId: null,
+      replyAll: false,
+    };
 
     if (restoreDraft) {
+      if (restoreDraft.identityId || restoreDraft.accountId) {
+        let matchedIndex = availableIdentities.findIndex(
+          (i) =>
+            (!restoreDraft.accountId || i.accountId === restoreDraft.accountId) &&
+            restoreDraft.identityId &&
+            i.id === restoreDraft.identityId,
+        );
+        if (matchedIndex < 0 && restoreDraft.accountId) {
+          matchedIndex = availableIdentities.findIndex((i) => i.accountId === restoreDraft.accountId);
+        }
+        if (matchedIndex >= 0 && identityMenuEl?.children?.[matchedIndex]) {
+          selectIdentity(identityMenuEl.children[matchedIndex]);
+        }
+      }
       if (titleEl) titleEl.textContent = 'Restored Draft';
       toField.setValues(restoreDraft.to ?? []);
       ccField.setValues(restoreDraft.cc ?? []);

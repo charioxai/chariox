@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sanitizeSenderDisplayName } from './sender-name.mjs';
 
 const SCHEMA_VERSION = 1;
 
@@ -337,7 +338,7 @@ export class MailDatabase {
         .run(
           account.id,
           account.email,
-          account.displayName || '',
+          sanitizeSenderDisplayName(account.displayName, account.email),
           account.color ?? '#2563eb',
           JSON.stringify(account.imap),
           JSON.stringify(account.smtp),
@@ -349,8 +350,9 @@ export class MailDatabase {
           null,
           now,
         );
+      const safeName = sanitizeSenderDisplayName(account.displayName, account.email);
       const existingId = this.db
-        .prepare('SELECT id FROM identities WHERE account_id = ? AND is_default = 1')
+        .prepare('SELECT id, name FROM identities WHERE account_id = ? AND is_default = 1')
         .get(account.id);
       if (!existingId) {
         this.db
@@ -358,12 +360,11 @@ export class MailDatabase {
             `INSERT INTO identities (id, account_id, name, email, is_default)
              VALUES (?, ?, ?, ?, 1)`,
           )
-          .run(
-            `id-${account.id}-default`,
-            account.id,
-            account.displayName && account.displayName !== account.email ? account.displayName : '',
-            account.email,
-          );
+          .run(`id-${account.id}-default`, account.id, safeName, account.email);
+      } else if (!sanitizeSenderDisplayName(existingId.name, account.email) && existingId.name !== safeName) {
+        this.db
+          .prepare('UPDATE identities SET name = ? WHERE id = ?')
+          .run(safeName, existingId.id);
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -436,7 +437,12 @@ export class MailDatabase {
     if (!acc) return [];
     const list = Array.isArray(identities) && identities.length > 0
       ? identities
-      : [{ id: `id-${accountId}-default`, name: acc.displayName || acc.email, email: acc.email, isDefault: true }];
+      : [{
+          id: `id-${accountId}-default`,
+          name: sanitizeSenderDisplayName(acc.displayName, acc.email),
+          email: acc.email,
+          isDefault: true,
+        }];
     let hasDefault = list.some((it) => Boolean(it.isDefault));
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -449,11 +455,12 @@ export class MailDatabase {
       list.forEach((it, idx) => {
         const isDef = it.isDefault || (!hasDefault && idx === 0);
         if (isDef) hasDefault = true;
+        const email = String(it.email || acc.email);
         ins.run(
           String(it.id || `id-${accountId}-${idx}`),
           accountId,
-          String(it.name ?? ''),
-          String(it.email || acc.email),
+          sanitizeSenderDisplayName(it.name, email),
+          email,
           it.replyTo ? String(it.replyTo) : null,
           String(it.signatureText ?? ''),
           String(it.signatureHtml ?? ''),

@@ -1358,7 +1358,12 @@ const triageDrawer = createTriageDrawerView({
   callBackend,
   onToast: (msg, opts) => showToast(msg, opts),
   onOpenDraft: async (draftId) => {
-    composer.open(state, { restoreDraft: { draftId } });
+    try {
+      const hydrated = await callBackend('mail_draft_get', { draftId });
+      composer.open(state, { restoreDraft: hydrated });
+    } catch (err) {
+      showToast(err?.message || 'Draft is no longer available');
+    }
   },
 });
 el('btn-triage-drawer')?.addEventListener('click', () => {

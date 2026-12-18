@@ -620,7 +620,7 @@ export function createSettingsController({
     const identities = state.identitiesByAccount?.[acc.id] || [
       {
         id: `id-${acc.id}-default`,
-        name: acc.displayName || acc.email,
+        name: acc.displayName && acc.displayName !== acc.email ? acc.displayName : '',
         email: acc.email,
         replyTo: '',
         signatureText: '',
@@ -635,7 +635,8 @@ export function createSettingsController({
     const nameInput = document.createElement('input');
     nameInput.type = 'text';
     nameInput.placeholder = 'Your name (optional)';
-    nameInput.value = primaryIdent.name && primaryIdent.name !== acc.email ? primaryIdent.name : '';
+    const initialName = primaryIdent.name || (acc.displayName && acc.displayName !== acc.email ? acc.displayName : '');
+    nameInput.value = initialName && initialName !== acc.email ? initialName : '';
     nameField.append(nameInput);
 
     // Color swatches
@@ -729,9 +730,9 @@ export function createSettingsController({
     saveBtn.className = 'btn-primary';
     saveBtn.textContent = 'Save appearance & identity';
     saveBtn.addEventListener('click', () => {
-      const senderName = nameInput.value.trim();
+      const cleanName = nameInput.value.trim();
       callbacks.onUpdateAccountAppearance(acc.id, {
-        displayName: senderName || acc.email,
+        displayName: cleanName,
         color: chosenColor,
         avatar: {
           mode: avModeSel.value,
@@ -740,7 +741,7 @@ export function createSettingsController({
         },
         identity: {
           ...primaryIdent,
-          name: senderName,
+          name: cleanName,
           replyTo: replyToInp.value.trim(),
           signatureText: sigTextarea.value,
           signaturePosition: sigPosSel.value,
