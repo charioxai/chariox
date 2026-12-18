@@ -9,11 +9,16 @@ use self::mcp_config::runtime_mcp_env;
 use self::ports::resolve_opencode_launch_port;
 use super::executable_resolution::ExecutableResolutionState;
 
+mod catalog_cache;
 mod catalog_endpoint;
 mod discovery;
 mod mcp_config;
 mod ports;
 
+pub(crate) use catalog_cache::{
+    get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
+    store_cached_opencode_skills, CachedOpenCodeSkills,
+};
 pub use catalog_endpoint::opencode_catalog_endpoint;
 pub(super) use catalog_endpoint::OpenCodeCatalogStartup;
 pub(crate) use catalog_endpoint::OPENCODE_CATALOG_START;

@@ -11,7 +11,11 @@ use crate::provider::startup_diagnostic::ProviderStartupDiagnostic;
 use crate::provider::OpenCodeClient;
 
 pub(crate) const OPENCODE_CATALOG_START: &str = "start OpenCode catalog";
-const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// Row 1362: OpenCode's catalog and installed-skills results are cached in memory and on disk
+// (6 h TTL), so keep the helper daemon warm strictly above the 30 s cold-bootstrap HTTP read
+// timeout in `opencode_client/http.rs` (preventing mid-request kills on slower ARM64 hosts)
+// while retiring it well below the old 60 s window once idle.
+const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const OPENCODE_CATALOG_MAX_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(in crate::provider) struct OpenCodeCatalogStartup {
@@ -183,6 +187,10 @@ pub(crate) fn ensure_opencode_account_endpoint(
 }
 
 pub(crate) fn invalidate_opencode_account_endpoint(owner_user_id: &str, account_profile: &str) {
+    super::catalog_cache::invalidate_opencode_catalog_and_skills_cache(
+        owner_user_id,
+        account_profile,
+    );
     if let Some(endpoints) = OPENCODE_ACCOUNT_ENDPOINTS.get() {
         endpoints.invalidate(format!("{owner_user_id}\0{account_profile}"));
     }

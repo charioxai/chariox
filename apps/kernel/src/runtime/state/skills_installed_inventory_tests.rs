@@ -263,3 +263,228 @@ fn an_installed_execution_id_names_its_provider_kernel_and_project() {
     );
     assert!(parse_installed_execution_id("kernel-1:run-1", "kernel-1").is_none());
 }
+
+/// Row 1362: once OpenCode's model catalog and installed skills are cached, subsequent
+/// catalog loads and Skills refreshes after the helper daemon shuts down must hit the cache
+/// with zero `opencode serve` spawns, while an on-disk skill edit invalidates and re-queries.
+#[test]
+fn opencode_catalog_and_installed_skills_hit_cache_without_cold_spawning_serve() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("opencode-cache-e2e");
+    let home = worktree.path().join("home");
+    let skill_dir = home.join(".config/opencode/skills/opencode-helper");
+    let skill_file = skill_dir.join("SKILL.md");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
+    std::fs::write(
+        &skill_file,
+        "---\nname: opencode-helper\ndescription: OpenCode helper\n---\nVersion one instructions.\n",
+    )
+    .unwrap();
+    // Place spawn log under writable XDG_DATA_HOME (outside auth.json) so bwrap isolation can append.
+    let spawn_log = home.join(".local/share/opencode/spawns.log");
+    let fake_opencode = worktree.path().join("fake-opencode");
+    let server_script = format!(
+        r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("1.19.0")
+    sys.exit(0)
+host = "127.0.0.1"
+port = 0
+for i, arg in enumerate(args):
+    if arg == "--hostname" and i + 1 < len(args):
+        host = args[i + 1]
+    elif arg == "--port" and i + 1 < len(args):
+        port = int(args[i + 1])
+
+with open({spawn_log:?}, "a", encoding="utf-8") as log:
+    log.write("spawn\n")
+
+skill_path = {skill_path:?}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def send_json(self, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/global/health":
+            self.send_json({{"healthy": True, "version": "1.19.0"}})
+        elif path == "/doc":
+            self.send_json({{"paths": {{
+                "/skill": {{"get": {{"operationId": "app.skills"}}}},
+                "/agent": {{"get": {{"operationId": "app.agents"}}}},
+            }}}})
+        elif path == "/skill":
+            raw = open(skill_path, "r", encoding="utf-8").read()
+            body = raw.split("\n---\n", 1)[1] if "\n---\n" in raw else raw
+            self.send_json([{{
+                "name": "opencode-helper",
+                "description": "OpenCode helper",
+                "location": skill_path,
+                "content": body.strip(),
+            }}])
+        elif path == "/agent":
+            self.send_json([{{"name": "build", "permission": []}}])
+        elif path == "/provider":
+            self.send_json({{
+                "all": [{{
+                    "id": "opencode",
+                    "name": "OpenCode",
+                    "models": {{
+                        "free-model": {{"id": "free-model", "name": "Free Model"}}
+                    }}
+                }}],
+                "default": {{"opencode": "free-model"}},
+                "connected": ["opencode"],
+            }})
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+http.server.HTTPServer((host, port), Handler).serve_forever()
+"#,
+        spawn_log = spawn_log.display().to_string(),
+        skill_path = skill_file.display().to_string(),
+    );
+    executable(&fake_opencode, &server_script);
+
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+    std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &fake_opencode);
+    std::env::set_var("CHARIOX_CLAUDE_BIN", worktree.path().join("no-claude"));
+    std::env::set_var("CHARIOX_CODEX_BIN", worktree.path().join("no-codex"));
+    std::env::set_var(
+        "CHARIOX_ANTIGRAVITY_BIN",
+        worktree.path().join("no-antigravity"),
+    );
+
+    let spawn_count = || {
+        std::fs::read_to_string(&spawn_log)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    };
+
+    let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+    let mut request = worktree.session_request();
+    request.agent_defaults = Some(crate::session::SessionAgentDefaults {
+        provider: "claude".into(),
+        ..Default::default()
+    });
+    let (session, agent) = app.create_session(request).unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        1,
+    );
+    let state = router.runtime_state();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let installed = Installed {
+        _worktree: worktree,
+        state,
+        runtime,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+        project_id: session.project_id().to_string(),
+    };
+
+    // 1. First catalog load spawns `opencode serve` once and caches the result.
+    let config = installed.state.owned.config_projection.snapshot();
+    let registry = installed.state.owned.provider_account_profiles.clone();
+    let catalog_1 = crate::local::provider_requests::load_provider_catalog(
+        config.clone(),
+        registry.clone(),
+        OWNER.into(),
+        crate::local::GetProviderCatalogRequest::default(),
+    )
+    .unwrap();
+    assert!(
+        catalog_1
+            .all
+            .iter()
+            .any(|p| p.id == "opencode" && p.models.contains_key("free-model")),
+        "OpenCode catalog should be populated: {:?}",
+        catalog_1.all
+    );
+    assert_eq!(spawn_count(), 1, "first catalog load spawns opencode once");
+
+    // Shut down the helper daemon (simulating idle timeout) and reload the catalog:
+    // cache hit must avoid spawning `opencode serve`.
+    crate::provider::shutdown_opencode_account_endpoints();
+    let catalog_2 = crate::local::provider_requests::load_provider_catalog(
+        config,
+        registry,
+        OWNER.into(),
+        crate::local::GetProviderCatalogRequest::default(),
+    )
+    .unwrap();
+    assert!(catalog_2
+        .all
+        .iter()
+        .any(|p| p.id == "opencode" && p.models.contains_key("free-model")));
+    assert_eq!(
+        spawn_count(),
+        1,
+        "repeat catalog load after idle shutdown must hit cache with 0 spawns"
+    );
+
+    // 2. First installed-skills listing spawns `opencode serve` once and caches the result.
+    let (native_1, _) = installed.catalog(None, OWNER);
+    assert_eq!(native_1.len(), 1, "{:?}", listed(&native_1));
+    assert!(installed
+        .details(&native_1[0].selection, OWNER)
+        .unwrap()
+        .contains("Version one instructions."));
+    assert_eq!(
+        spawn_count(),
+        2,
+        "first skills listing spawns opencode once"
+    );
+
+    // Shut down the helper daemon again and repeat Skills catalog + details: 0 spawns!
+    crate::provider::shutdown_opencode_account_endpoints();
+    let (native_2, _) = installed.catalog(None, OWNER);
+    assert_eq!(native_2.len(), 1, "{:?}", listed(&native_2));
+    assert!(installed
+        .details(&native_2[0].selection, OWNER)
+        .unwrap()
+        .contains("Version one instructions."));
+    assert_eq!(
+        spawn_count(),
+        2,
+        "repeat Skills catalog + details after idle shutdown must hit cache with 0 spawns"
+    );
+
+    // 3. Editing SKILL.md on disk invalidates the cached digest and re-queries live server.
+    std::fs::write(
+        &skill_file,
+        "---\nname: opencode-helper\ndescription: OpenCode helper\n---\nVersion two instructions.\n",
+    )
+    .unwrap();
+    let (native_3, _) = installed.catalog(None, OWNER);
+    assert_eq!(native_3.len(), 1, "{:?}", listed(&native_3));
+    assert!(installed
+        .details(&native_3[0].selection, OWNER)
+        .unwrap()
+        .contains("Version two instructions."));
+    assert_eq!(
+        spawn_count(),
+        3,
+        "editing SKILL.md on disk must invalidate cache and re-query opencode serve"
+    );
+
+    crate::provider::shutdown_opencode_account_endpoints();
+}
