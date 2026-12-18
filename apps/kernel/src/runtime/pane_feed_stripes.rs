@@ -342,13 +342,35 @@ fn has_owner_card(session: &RuntimeSession, agent_id: &str, task: &AgentTaskExec
     })
 }
 
+/// A wake backed by a live person card (`owner_wait` / `interaction`) is already shown by the
+/// card itself in the pane; duplicating it as a separate `"Waiting"` stripe stacks clutter under
+/// the card.
+fn wake_has_active_card(
+    session: &RuntimeSession,
+    wake: &crate::durable_state::agent_lifecycle::AgentWake,
+) -> bool {
+    let card_id = match wake.kind.as_str() {
+        "owner_wait" => wake.detail["interaction_id"].as_str(),
+        "interaction" => Some(wake.id.as_str()),
+        _ => None,
+    };
+    card_id.is_some_and(|id| {
+        session
+            .active_interactions()
+            .iter()
+            .any(|interaction| interaction.id() == id)
+    })
+}
+
 /// A wake the agent armed shows while it is armed, with its reason and countdown: the task that
 /// waits on it shows no row of its own then.
 fn wakes(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
     session
         .agent_wakes()
         .iter()
-        .filter(|wake| wake.agent_id == agent_id && wake_is_armed(wake))
+        .filter(|wake| {
+            wake.agent_id == agent_id && wake_is_armed(wake) && !wake_has_active_card(session, wake)
+        })
         .map(|wake| {
             let kind = match (wake.kind.as_str(), wake.interval_ms) {
                 ("timer", Some(_)) => "/wait-every",

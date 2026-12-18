@@ -147,6 +147,12 @@ impl KernelRuntimeState {
             agent.id(),
             run_id,
         ));
+        let card_label = interaction
+            .title()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Confirm {action_name}"));
         let receiver = self
             .create_runtime_interaction(
                 crate::runtime::state::InteractionSurface::named("app_view_confirmation"),
@@ -168,7 +174,7 @@ impl KernelRuntimeState {
                 session_id,
                 Some(agent.id()),
                 &id,
-                &format!("Confirm {action_name}"),
+                &card_label,
                 receiver,
                 None,
             )
