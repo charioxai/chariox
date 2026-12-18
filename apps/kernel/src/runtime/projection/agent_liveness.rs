@@ -587,12 +587,18 @@ pub(crate) fn annotate_cards(
         };
         let since_ms = interaction.requested_at_ms();
         let card_id = interaction.id();
-        let before = activity.liveness.waiting_events.len();
-        activity
+        let replaced_wake_since = activity
             .liveness
             .waiting_events
-            .retain(|event| !(event.kind == AgentWaitKind::Card && event.id == card_id));
-        let replaced_card_wake = activity.liveness.waiting_events.len() < before;
+            .iter()
+            .find(|event| event.kind == AgentWaitKind::Card && event.id == card_id)
+            .map(|event| event.since_ms);
+        if replaced_wake_since.is_some() {
+            activity
+                .liveness
+                .waiting_events
+                .retain(|event| !(event.kind == AgentWaitKind::Card && event.id == card_id));
+        }
         activity.liveness.waiting_events.push(AgentWaitEvent {
             id: card_id.to_owned(),
             kind: AgentWaitKind::Card,
@@ -607,9 +613,15 @@ pub(crate) fn annotate_cards(
             .liveness
             .waiting_events
             .sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
+        let is_oldest_event = activity
+            .liveness
+            .waiting_events
+            .first()
+            .is_some_and(|first| first.kind == AgentWaitKind::Card && first.id == card_id);
+        let upgrading_oldest_card_wake = replaced_wake_since.is_some() && is_oldest_event;
         if activity.liveness.waiting_on.as_ref().is_none_or(|on| {
             matches!(on.kind, AgentWaitKind::Provider | AgentWaitKind::Tool)
-                || (replaced_card_wake && on.kind == AgentWaitKind::Card)
+                || (upgrading_oldest_card_wake && on.kind == AgentWaitKind::Card)
                 || since_ms < on.since_ms
         }) {
             activity.liveness.waiting_on = Some(AgentWaitingOn {
@@ -2355,5 +2367,95 @@ mod tests {
             .any(|e| e.kind == AgentWaitKind::Timer && e.label == "timer check review"));
         assert_eq!(with_timer["a"].liveness.stop_ends.len(), 1);
         assert_eq!(with_timer["a"].liveness.stop_ends[0].label, "check review");
+    }
+
+    /// Row 1382 review P2: when two active cards coexist (an older card without a wake and a
+    /// newer card that replaces its own `owner_wait` wake), `waiting_on` must preserve the older
+    /// card and stay consistent with `waiting_events[0]`.
+    #[test]
+    fn annotate_cards_keeps_older_card_in_waiting_on_when_newer_card_replaces_wake() {
+        use crate::session::{
+            ProjectId, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel, RuntimeSession,
+        };
+
+        let mut session = RuntimeSession::new(
+            "s-two-cards",
+            ProjectId::test(),
+            None,
+            "ws",
+            "wt",
+            "machine",
+            "daemon",
+        );
+        let older = RuntimeInteraction::new(
+            "app-confirm-1-older",
+            "a",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Warning,
+            Some("Older decision".into()),
+            "First",
+            vec![RuntimeInteractionChoice::new("ok", "OK", "ok", None)],
+            None,
+            Some(300),
+            Some("cancel".into()),
+        )
+        .with_asking_task_id("t1".to_owned());
+        let older_ms = older.requested_at_ms();
+        let mut newer = RuntimeInteraction::new(
+            "app-confirm-2-newer",
+            "a",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Warning,
+            Some("Send email to bob@example.com?".into()),
+            "Second",
+            vec![RuntimeInteractionChoice::new(
+                "confirm", "Send", "confirm", None,
+            )],
+            None,
+            Some(300),
+            Some("cancel".into()),
+        )
+        .with_asking_task_id("t2".to_owned());
+        // Ensure `newer` is strictly newer than `older`.
+        let mut newer_json = serde_json::to_value(&newer).unwrap();
+        newer_json["requested_at_ms"] = serde_json::json!(older_ms + 500);
+        newer = serde_json::from_value(newer_json).unwrap();
+        assert_eq!(newer.requested_at_ms(), older_ms + 500);
+
+        session.add_interaction_fixture(older);
+        session.add_interaction_fixture(newer);
+
+        let mut newer_wake = wake("a", "t2", "owner_wait", "starting", older_ms + 498);
+        newer_wake.id = "wake-card-2".into();
+        newer_wake.label = "Send email to bob@example.com?: waiting for the person".into();
+        newer_wake.detail = serde_json::json!({ "interaction_id": "app-confirm-2-newer" });
+
+        let sources = YieldedSources {
+            tasks: Vec::new(),
+            wakes: vec![newer_wake],
+            registrations: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        annotate_cards(&mut activity, &session, &std::collections::HashSet::new());
+
+        let liveness = &activity["a"].liveness;
+        assert_eq!(
+            liveness.waiting_events.len(),
+            2,
+            "{:?}",
+            liveness.waiting_events
+        );
+        assert_eq!(liveness.waiting_events[0].id, "app-confirm-1-older");
+        assert_eq!(liveness.waiting_events[1].id, "app-confirm-2-newer");
+        let on = liveness.waiting_on.as_ref().expect("waiting_on present");
+        assert_eq!(on.kind, AgentWaitKind::Card);
+        assert_eq!(
+            on.detail, "'Older decision'",
+            "newer card replacing its wake must not overwrite the older active card in waiting_on"
+        );
+        assert_eq!(on.since_ms, older_ms);
     }
 }

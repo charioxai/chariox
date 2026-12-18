@@ -286,6 +286,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
             && task.wait.is_some()
             && !armed.contains(&task.task_id.as_str())
             && !is_delivery_bookkeeping(&task.reason)
+            && !has_owner_card(session, agent_id, task)
         {
             let text = if task.reason.is_empty() {
                 "Waiting for the next event"
@@ -345,7 +346,7 @@ fn has_owner_card(session: &RuntimeSession, agent_id: &str, task: &AgentTaskExec
 /// A wake backed by a live person card (`owner_wait` / `interaction`) is already shown by the
 /// card itself in the pane; duplicating it as a separate `"Waiting"` stripe stacks clutter under
 /// the card.
-fn wake_has_active_card(
+pub(crate) fn wake_has_active_card(
     session: &RuntimeSession,
     wake: &crate::durable_state::agent_lifecycle::AgentWake,
 ) -> bool {
