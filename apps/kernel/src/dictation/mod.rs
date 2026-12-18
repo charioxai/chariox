@@ -205,16 +205,17 @@ impl DictationService {
         }?;
         Ok(match result {
             DictationResult::Status { mut status } => {
-                if let Some(key) = status.vault_key.as_deref() {
-                    status.key_state = match read_key(vault.as_ref(), key) {
-                        Ok(_) => DictationKeyState::Saved,
-                        Err(DaemonError::RelayTransport { code, .. })
-                            if code == "dictation_vault_locked" =>
-                        {
-                            DictationKeyState::Locked
-                        }
-                        Err(_) => DictationKeyState::Missing,
-                    };
+                if status.service != DictationProvider::Local {
+                    status.key_state =
+                        match read_provider_key(owner, status.service, vault.as_ref()) {
+                            Ok(_) => DictationKeyState::Saved,
+                            Err(DaemonError::RelayTransport { code, .. })
+                                if code == "dictation_vault_locked" =>
+                            {
+                                DictationKeyState::Locked
+                            }
+                            Err(_) => DictationKeyState::Missing,
+                        };
                 }
                 DictationResult::Status { status }
             }
@@ -424,7 +425,7 @@ impl DictationService {
             self.model_use.fetch_add(1, Ordering::SeqCst);
         }
         let service = self.clone();
-        let key = vault_key(owner, provider);
+        let owner_owned = owner.to_owned();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
                 return service
@@ -436,10 +437,7 @@ impl DictationService {
                     )
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true));
             }
-            let key = read_key(
-                vault.as_ref(),
-                key.as_deref().expect("remote service has a Vault handle"),
-            )?;
+            let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
             let text = service
                 .services
                 .transcribe(provider, &key, &pcm, language.as_deref())?;
@@ -497,7 +495,7 @@ impl DictationService {
             }
             None
         } else {
-            let Some(key) = read_partial_provider_key(vault.as_ref(), owner, provider) else {
+            let Ok(key) = read_provider_key(owner, provider, vault.as_ref()) else {
                 return Err(refuse(
                     "dictation_partial_unsupported",
                     "Live streaming partials require an unlocked Vault key or local speech model.",
@@ -726,25 +724,43 @@ fn vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
     Some(format!("dictation-{owner}-{name}"))
 }
 
-/// Reads an owner-scoped remote speech key for non-interactive live partials, falling back to
-/// the owner's shared Voice Vault key when no dedicated dictation key is stored.
-fn read_partial_provider_key(
-    vault: Option<&crate::config::UserCredentialVaultConfig>,
+/// Reads an owner-scoped remote speech key, falling back to the owner's shared Voice Vault key
+/// when no dedicated dictation key is stored. Shared by Status, live partials, and final Stop.
+fn read_provider_key(
     owner: &str,
     provider: DictationProvider,
-) -> Option<zeroize::Zeroizing<String>> {
-    if let Some(key_name) = vault_key(owner, provider) {
-        if let Ok(value) = read_key(vault, &key_name) {
-            return Some(value);
+    vault: Option<&crate::config::UserCredentialVaultConfig>,
+) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+    let primary = vault_key(owner, provider).ok_or_else(|| {
+        refuse(
+            "dictation_no_key",
+            "Add your speech service API key in Settings → Dictation, then try again.",
+            false,
+        )
+    })?;
+    match read_key(vault, &primary) {
+        Ok(secret) => Ok(secret),
+        Err(error)
+            if matches!(
+                &error,
+                DaemonError::RelayTransport { code, .. } if code == "dictation_vault_locked"
+            ) =>
+        {
+            Err(error)
+        }
+        Err(primary_err) => {
+            let voice_provider = match provider {
+                DictationProvider::Openai => crate::voice::VoiceProvider::Openai,
+                DictationProvider::Elevenlabs => crate::voice::VoiceProvider::Elevenlabs,
+                DictationProvider::Local => return Err(primary_err),
+            };
+            if let Some(shared) = crate::voice::vault_key(owner, voice_provider) {
+                read_key(vault, &shared)
+            } else {
+                Err(primary_err)
+            }
         }
     }
-    let voice_provider = match provider {
-        DictationProvider::Openai => crate::voice::VoiceProvider::Openai,
-        DictationProvider::Elevenlabs => crate::voice::VoiceProvider::Elevenlabs,
-        DictationProvider::Local => return None,
-    };
-    let shared_key = crate::voice::vault_key(owner, voice_provider)?;
-    read_key(vault, &shared_key).ok()
 }
 
 fn read_key(

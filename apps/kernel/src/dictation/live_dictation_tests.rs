@@ -328,8 +328,10 @@ async fn remote_transcribe_partial_streams_incremental_text_with_local_agreement
 
 #[tokio::test]
 async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owners() {
-    let (url, _accepts, server) =
-        scripted_keep_alive_server(vec![(Duration::ZERO, r#"{"text":"hola mundo"}"#.into())]);
+    let (url, accepts, server) = scripted_keep_alive_server(vec![
+        (Duration::ZERO, r#"{"text":"hola mundo"}"#.into()),
+        (Duration::ZERO, r#"{"text":"hola mundo final"}"#.into()),
+    ]);
     let shared_voice_key =
         crate::voice::vault_key(OWNER, crate::voice::VoiceProvider::Openai).unwrap();
     let (_dir, service, vault) = live_remote_service(
@@ -359,7 +361,24 @@ async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owne
     };
     assert_eq!(text, "hola mundo");
 
-    // Different user must not borrow OWNER's shared Voice Vault key.
+    // Final Stop must resolve the same shared Voice Vault key end-to-end instead of failing with dictation_no_key.
+    let DictationResult::Transcript { text, .. } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "es-1".into(),
+                context: None,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript using shared Voice Vault key");
+    };
+    assert_eq!(text, "hola mundo final");
+
+    // Different user must not borrow OWNER's shared Voice Vault key for either partials or final Stop.
     append(&service, "other-user", "es-2", 0, &one_sec).await;
     let err = request_partial(&service, "other-user", "es-2", &vault)
         .await
@@ -368,8 +387,24 @@ async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owne
         matches!(err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_partial_unsupported"),
         "expected owner-isolated refusal without key, got {err:?}"
     );
+    let final_err = service
+        .handle_with_vault(
+            "other-user",
+            DictationCommand::Transcribe {
+                upload_id: "es-2".into(),
+                context: None,
+            },
+            Some(vault),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(final_err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_no_key"),
+        "expected owner-isolated final refusal without key, got {final_err:?}"
+    );
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

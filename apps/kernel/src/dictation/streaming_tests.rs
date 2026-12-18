@@ -632,7 +632,10 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
         .unwrap_err();
     let (code, message, retryable) = error_parts(err);
     assert_eq!(code, "dictation_partial_unsupported");
-    assert!(!message.is_empty());
+    assert_eq!(
+        message,
+        "Live streaming partials require an unlocked Vault key or local speech model."
+    );
     assert!(!retryable);
     assert!(engine.calls().is_empty());
 
