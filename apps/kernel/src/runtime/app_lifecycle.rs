@@ -239,6 +239,7 @@ struct Control {
     retiring: AtomicBool,
     done: Mutex<bool>,
     wake: Condvar,
+    notify: Arc<tokio::sync::Notify>,
     drain: Mutex<Option<crate::runtime::app_worker::AppWorkerDrain>>,
     notification: Mutex<Option<notifications::Request>>,
     idle: AtomicBool,

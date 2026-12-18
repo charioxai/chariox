@@ -1989,3 +1989,189 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
         }
     }
 }
+
+/// Regression test for the Mail idle fork storm: when a contained Node child
+/// crashes repeatedly after `worker.ready`, the supervisor must back off and
+/// exit non-zero after the rapid-restart cap instead of respawning forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crashing_node_child_after_ready_hits_rapid_restart_cap_and_exits() {
+    use chariox_app_node_worker::{limits::Limits as WorkerRuntimeLimits, supervisor};
+    use chariox_app_runtime::worker_process::node_config::NodeLaunch;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tools = json!({
+        "tools": [
+            {
+                "name": "trigger_crash_loop",
+                "description": "Arm persistent post-ready crash flag and exit",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {}
+                }
+            }
+        ]
+    });
+    let index_mjs = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+import registry from 'chariox:app/registry@1.0.0';
+
+const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
+const dataDir = BROKER?.paths?.dataDir;
+const flagFile = path.join(dataDir, 'crash-loop.flag');
+const bootLog = path.join(dataDir, 'boots.log');
+
+fs.appendFileSync(bootLog, String(process.pid) + String.fromCharCode(10));
+if (fs.existsSync(flagFile)) {
+  // Crash shortly after restart worker.ready completes.
+  setTimeout(() => process.exit(1), 50);
+}
+
+export const handlers = {
+  register() {
+    registry.tool('trigger_crash_loop');
+  },
+  async callTool(name) {
+    if (name === 'trigger_crash_loop') {
+      fs.writeFileSync(flagFile, '1');
+      setTimeout(() => process.exit(1), 10);
+      return await new Promise(() => {});
+    }
+    throw { code: 'HANDLER_NOT_FOUND', message: name };
+  },
+  async deliverEvent() { return 'null'; },
+  async lifecycle() { return null; },
+  async deliverWake() {},
+};
+export default handlers;
+"#;
+    let app = InstalledNodeApp::new(
+        "com.example.crashloop",
+        BROKER_CONTRACT_1_0,
+        index_mjs,
+        tools,
+        vec![],
+        false,
+    );
+    let inst_root = app.root.join("inst-crashloop");
+    fs::create_dir_all(inst_root.join("data")).unwrap();
+    fs::create_dir_all(inst_root.join("tmp")).unwrap();
+    let generation = "gen-crash-loop-1".to_owned();
+    let store = ReleaseStore::open_or_create(&app.database).unwrap();
+    let mut archive = store
+        .open_stored_archive(app.binding.package_digest())
+        .unwrap();
+    let bytes = archive.read_bytes().unwrap();
+    let verified = verify_app(
+        &bytes,
+        &VerificationPolicy::new(1009, vec![app.trust.publisher().clone()]),
+    )
+    .unwrap();
+    let lease = store.lease_verified(&verified, &bytes).unwrap();
+    let manifest = lease.manifest().wasm().unwrap().clone();
+    let launch = NodeLaunch {
+        generation: generation.clone(),
+        installation_id: "node-crashloop-inst".into(),
+        release_digest: app.binding.package_digest().to_owned(),
+        entry_digest: "sha256:test".into(),
+        manifest,
+        release_root: lease.payload_path().to_string_lossy().into_owned(),
+        installation_root: Some(inst_root.to_string_lossy().into_owned()),
+        node_binary: find_node().to_string_lossy().into_owned(),
+        migrations: Vec::new(),
+        memory_limit_bytes: 256 * 1024 * 1024,
+    };
+
+    let (mut stream, server_stream) = tokio::net::UnixStream::pair().expect("unix pair");
+    let supervisor_task = tokio::spawn(async move {
+        supervisor::serve(launch, WorkerRuntimeLimits::default(), server_stream).await
+    });
+
+    async fn read_raw_frame(stream: &mut tokio::net::UnixStream) -> Value {
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("read frame len");
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.expect("read frame body");
+        serde_json::from_slice(&body).expect("valid frame json")
+    }
+    async fn write_raw_frame(stream: &mut tokio::net::UnixStream, value: &Value) {
+        let body = serde_json::to_vec(value).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    // Complete initial worker.ready handshake.
+    let ready = tokio::time::timeout(Duration::from_secs(10), read_raw_frame(&mut stream))
+        .await
+        .expect("timed out waiting for worker.ready");
+    assert_eq!(ready["method"], "worker.ready");
+    write_raw_frame(
+        &mut stream,
+        &json!({
+            "kind": "response",
+            "version": 1,
+            "generation": generation,
+            "id": ready["id"],
+            "result": null,
+        }),
+    )
+    .await;
+
+    // Trigger the repeated post-ready crash loop.
+    let started = std::time::Instant::now();
+    let deadline_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000;
+    write_raw_frame(
+        &mut stream,
+        &json!({
+            "kind": "request",
+            "version": 1,
+            "generation": generation,
+            "id": "req-crash-1",
+            "method": "tools.invoke",
+            "params": { "name": "trigger_crash_loop", "input": {} },
+            "deadline_ms": deadline_ms,
+        }),
+    )
+    .await;
+    let crash_reply = tokio::time::timeout(Duration::from_secs(10), read_raw_frame(&mut stream))
+        .await
+        .expect("timed out waiting for crash reply");
+    assert_eq!(crash_reply["id"], "req-crash-1");
+
+    // Supervisor must hit the rapid-restart cap and return Err within 15 s
+    // instead of looping forever.
+    let outcome = tokio::time::timeout(Duration::from_secs(15), supervisor_task).await;
+    let boot_count = fs::read_to_string(inst_root.join("data/boots.log"))
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let elapsed = started.elapsed();
+    let supervisor_result = outcome
+        .expect("supervisor must exit after rapid-restart cap instead of respawning forever")
+        .expect("supervisor task must not panic");
+    assert!(
+        supervisor_result.is_err(),
+        "supervisor must exit with Err so kernel lifecycle can quarantine (boots={boot_count})"
+    );
+    assert_eq!(
+        boot_count, 4,
+        "expected initial boot + 3 bounded restarts before exiting (saw {boot_count} boots in {elapsed:?})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(4_500),
+        "expected exponential backoff across rapid restarts (elapsed={elapsed:?})"
+    );
+}
