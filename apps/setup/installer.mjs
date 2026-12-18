@@ -103,10 +103,33 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
     return identity
   } finally { clearTimeout(timer); if (child.exitCode === null && child.signalCode === null) stop() }
 }
+function kernelHome(home, id) { return `${home}/.chariox/dev/machines/${id}` }
 function kernelEnv(home, id, port) {
   const env = { ...process.env, HOME: home }
   for (const name of Object.keys(env)) if (name.startsWith("CHARIOX_")) delete env[name]
-  return { ...env, CHARIOX_HOME: `${home}/.chariox/dev/machines/${id}`, CHARIOX_KERNEL_HOST: "127.0.0.1", CHARIOX_KERNEL_PORT: String(port), CHARIOX_MCP_HOST: "127.0.0.1", CHARIOX_MCP_PORT: String(port + 1) }
+  return { ...env, CHARIOX_HOME: kernelHome(home, id), CHARIOX_KERNEL_HOST: "127.0.0.1", CHARIOX_KERNEL_PORT: String(port), CHARIOX_MCP_HOST: "127.0.0.1", CHARIOX_MCP_PORT: String(port + 1) }
+}
+// Write `[store] url` when Setup was invoked with `--store-url`, preserving existing settings and any owner-chosen URL.
+async function writeStoreUrlConfig(home, id, storeUrl) {
+  const dir = kernelHome(home, id)
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const file = join(dir, "config.toml")
+  const existing = await readFile(file, "utf8").catch(e => e.code === "ENOENT" ? "" : Promise.reject(e))
+  const lines = existing ? existing.split(/\r?\n/) : []
+  const storeStart = lines.findIndex(line => /^\s*\[store\]\s*(#.*)?$/.test(line))
+  let next
+  if (storeStart >= 0) {
+    for (let i = storeStart + 1; i < lines.length; i++) {
+      if (/^\s*\[/.test(lines[i])) break
+      if (/^\s*url\s*=/.test(lines[i])) return
+    }
+    lines.splice(storeStart + 1, 0, `url = ${JSON.stringify(storeUrl)}`)
+    next = lines.join("\n").replace(/\n*$/, "\n")
+  } else {
+    const prefix = existing.trimEnd()
+    next = `${prefix ? `${prefix}\n\n` : ""}[store]\nurl = ${JSON.stringify(storeUrl)}\n`
+  }
+  await writeFile(file, next, { mode: 0o600 })
 }
 // One exclusive link: refuse existing unowned CLI executables rather than replacing them.
 function cliNames(id) { return ["chariox", "chariox-setup"].map(name => ({ name, link: id === "local" ? name : `${name}-${id}` })) }
@@ -126,12 +149,13 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, servicePersistence, agentConfinement, kernelCommand } = options
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, servicePersistence, agentConfinement, kernelCommand } = options
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
 
   if (!apiUrl) fail("a control plane URL is required (build Setup with one or pass --api-url)")
   publicUrl(apiUrl)
+  const normalizedStoreUrl = storeUrl ? publicUrl(storeUrl) : null
   validateRequest({ action, installId, port, releaseDigest: `sha256:${"a".repeat(64)}` })
   if (!home || !home.startsWith("/") || home === "/" || await realpath(home) !== home) fail("user HOME must be canonical and absolute")
   // Linux services run in the user's systemd manager: prove it exists before creating or downloading anything.
@@ -163,6 +187,7 @@ export async function installLocal(options) {
     const installed = await runMachine(request, { ...deps, enrollKernel: async () => { throw new Error("start requires enrollment") } })
     if (action === "remove") { await cliLink(home, root, installId, true); return installed }
     await cliLink(home, root, installId)
+    if (normalizedStoreUrl) await writeStoreUrlConfig(home, installId, normalizedStoreUrl)
     if (options.installOnly || action === "upgrade") return installed
     const env = kernelEnv(home, installId, port)
     const enrollKernel = async invoke => {

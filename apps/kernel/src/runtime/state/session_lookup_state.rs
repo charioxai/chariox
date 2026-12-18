@@ -124,9 +124,27 @@ impl KernelRuntimeState {
     }
 
     pub(crate) fn list_session_health_snapshots(&self) -> Vec<crate::session::RuntimeSession> {
-        self.owned
+        self.attach_session_agents(self.owned.session_store.list_sessions())
+    }
+
+    /// Active visible Rooms plus hidden Assistant threads for `PersonInbox`; internal hidden Rooms
+    /// (Apps, provider launches, workflow publications, leases) stay excluded.
+    pub(crate) fn list_inbox_session_snapshots(&self) -> Vec<crate::session::RuntimeSession> {
+        let sessions = self
+            .owned
             .session_store
-            .list_sessions()
+            .list_non_ended_sessions_including_hidden()
+            .into_iter()
+            .filter(|session| !session.is_hidden() || session.assistant().is_some())
+            .collect();
+        self.attach_session_agents(sessions)
+    }
+
+    fn attach_session_agents(
+        &self,
+        sessions: Vec<crate::session::RuntimeSession>,
+    ) -> Vec<crate::session::RuntimeSession> {
+        sessions
             .into_iter()
             .map(|mut session| {
                 let mut agents = self.owned.agent_store.get_session_agents(session.id());

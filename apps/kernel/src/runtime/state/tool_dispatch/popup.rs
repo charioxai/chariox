@@ -468,51 +468,8 @@ impl KernelRuntimeState {
         }
         // Row 655 (one card per Tab): a waiting card and a wait:false card alike replace the agent's open plain card on
         // their Tab (popupcard 11-26: a wait:false card followed by a waiting one left both open).
+        // Plain question cards stay independent across turns so older open cards remain answerable (Row 1295).
         let replaced = self.one_card_per_tab(session_id, agent_id, &interaction)?;
-        let plain_question = interaction.view().is_none()
-            && interaction.closes_with_wake().is_none()
-            && interaction.secret_request().is_none()
-            && interaction.handoff().is_none()
-            && interaction.app_confirmation().is_none();
-        if plain_question {
-            let current_prompt_id = asking_task
-                .as_ref()
-                .map(|task| task.prompt_id.clone())
-                .or_else(|| {
-                    self.owned
-                        .session_store
-                        .get_session(session_id)
-                        .ok()
-                        .and_then(|session| {
-                            self.owned
-                                .prompt_state_owner
-                                .active_prompt_for_agent(&session, agent_id)
-                                .map(|prompt| prompt.id().to_owned())
-                        })
-                });
-            let current_task_id = asking_task
-                .as_ref()
-                .map(|task| task.task_id.clone())
-                .or_else(|| {
-                    current_prompt_id.as_deref().and_then(|prompt_id| {
-                        self.owned
-                            .durable_state_store
-                            .agent_turn_task(session_id, agent_id, prompt_id)
-                            .ok()
-                            .flatten()
-                            .map(|task| task.task_id)
-                    })
-                });
-            self.supersede_prior_agent_questions(
-                session_id,
-                agent_id,
-                current_task_id.as_deref(),
-                current_prompt_id.as_deref(),
-                Some(interaction.id()),
-                true,
-            )
-            .await?;
-        }
         if let Some(task) = asking_task {
             let interaction_id = interaction.id().to_owned();
             let mut result = self.arm_interaction_wake_for_task(&task, interaction)?;
@@ -615,15 +572,17 @@ impl KernelRuntimeState {
                 waiting_reg,
             )
             .await?;
-        // The card is only answerable while this tool call waits: when the
-        // provider gives up on the call, withdraw it instead of leaving a dead card.
-        // A hot reload disarms this guard so the successor kernel keeps the card open.
-        let _close = super::super::runtime_vault_unlock_state::CloseInteractionOnDrop {
-            state: self.clone(),
-            session_id: session_id.clone(),
-            interaction_id: interaction_id.clone(),
-            handed_over: Some(Arc::clone(&handed_over)),
-        };
+        // Row 1216: when the provider gives up on the call or the turn ends first, the card stays
+        // open and its answer wakes the agent. A hot reload disarms this guard so the successor
+        // kernel keeps the waiting call.
+        let mut card = self.card_call(
+            &session_id,
+            Some(agent_id),
+            &interaction_id,
+            "Question",
+            resolution_rx,
+            Some(Arc::clone(&handed_over)),
+        );
         self.resume_browser_region_cards();
         if let Some(timeout_sec) = timeout_sec {
             let state = self.clone();
@@ -640,7 +599,7 @@ impl KernelRuntimeState {
                     .await;
             });
         }
-        let resolution = match resolution_rx.await {
+        let resolution = match card.answer().await {
             Ok(resolution) => resolution,
             Err(_) if handed_over.load(std::sync::atomic::Ordering::SeqCst) => {
                 // Handed over across `SIGUSR2`: keep the HTTP handler suspended until `mcp_task`
@@ -671,6 +630,18 @@ impl KernelRuntimeState {
                 });
             }
         };
+        // Row 1216: the turn ended while the call still waited; the answer wakes the agent.
+        if !card.turn_still_runs()
+            && !self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            card.deliver(super::super::card_call::answer_payload(
+                &interaction_id,
+                Ok(resolution.clone()),
+            ));
+        }
         let mut payload = serde_json::json!({
             "interaction_id": interaction_id,
             "status": popup_status(resolution.status, resolution.choice_id.as_deref()),

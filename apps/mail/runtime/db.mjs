@@ -337,7 +337,7 @@ export class MailDatabase {
         .run(
           account.id,
           account.email,
-          account.displayName ?? account.email,
+          account.displayName || '',
           account.color ?? '#2563eb',
           JSON.stringify(account.imap),
           JSON.stringify(account.smtp),
@@ -358,7 +358,12 @@ export class MailDatabase {
             `INSERT INTO identities (id, account_id, name, email, is_default)
              VALUES (?, ?, ?, ?, 1)`,
           )
-          .run(`id-${account.id}-default`, account.id, account.displayName ?? '', account.email);
+          .run(
+            `id-${account.id}-default`,
+            account.id,
+            account.displayName && account.displayName !== account.email ? account.displayName : '',
+            account.email,
+          );
       }
       this.db.exec('COMMIT');
     } catch (err) {

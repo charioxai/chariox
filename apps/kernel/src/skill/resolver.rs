@@ -13,6 +13,11 @@ pub const UNKNOWN_MODEL_CONTEXT_FLOOR: u64 = 128_000;
 /// tokenize densely.
 pub const BYTES_PER_TOKEN: u64 = 3;
 
+/// Conservative token estimate for carried text bytes.
+pub(crate) fn conservative_tokens_for_bytes(bytes: u64) -> u64 {
+    bytes.div_ceil(BYTES_PER_TOKEN)
+}
+
 /// Context left for selected skill bodies after what the turn already carries.
 pub(crate) fn remaining_turn_budget(
     context_window: Option<u64>,
@@ -22,7 +27,7 @@ pub(crate) fn remaining_turn_budget(
     context_window
         .unwrap_or(UNKNOWN_MODEL_CONTEXT_FLOOR)
         .saturating_sub(context_tokens.unwrap_or(0))
-        .saturating_sub(carried_bytes.div_ceil(BYTES_PER_TOKEN))
+        .saturating_sub(conservative_tokens_for_bytes(carried_bytes))
 }
 
 pub fn effective_state(skill: &SkillRecord, project_override: Option<SkillState>) -> SkillState {

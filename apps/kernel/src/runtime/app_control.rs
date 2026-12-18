@@ -432,6 +432,13 @@ impl AppControlService {
         &self.user_views
     }
 
+    /// Kernel-authoritative visibility across every attached client (desktop,
+    /// phone, browser, CLI/terminal user views, and projected Room App Tabs).
+    pub(crate) fn has_visible_app_view(&self, owner: &str, installation: &str) -> bool {
+        self.user_views.has_open_view(owner, installation)
+            || self.views.has_open_view(owner, installation)
+    }
+
     pub(crate) fn handoff_handle(&self) -> super::client_app_views::HandoffSlotHandle {
         self.client_views.handoff_handle()
     }

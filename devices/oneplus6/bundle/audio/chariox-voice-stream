@@ -1,0 +1,204 @@
+#!/usr/bin/python3 -I
+"""Own the OnePlus 6 VoiceMMode1 pair for q6voiced.service. No PCM samples are read or written."""
+import ctypes
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+CONTROL = Path("/run/chariox-voice-stream/reopen")
+MM = "org.freedesktop.ModemManager1"
+ROOT = "/org/freedesktop/ModemManager1"
+CALL = MM + ".Call"
+# MMCallState: dialing, ringing out, active or held. Never open for an unanswered ring.
+LIVE = {1, 2, 4, 5}
+
+
+class VoiceStream:
+    def __init__(self, alsa, live_calls=set, now=time.time):
+        self.alsa = alsa
+        # Returns the paths of the modem's live calls, read from ModemManager now.
+        self.live_calls = live_calls
+        self.now = now
+        self.handles = []
+        self.lines = set()
+
+    def close(self):
+        failed = False
+        while self.handles:
+            failed |= self.alsa.snd_pcm_close(self.handles.pop()) < 0
+        if failed:
+            print("Voice stream close failed", file=sys.stderr)
+        return not failed
+
+    def prepare(self):
+        # The Q6 driver binds the current mixer ports at startup of the second direction.
+        # Prepare both like q6voiced. The DSP moves the sound without a userspace transfer.
+        for direction in (0, 1):
+            handle = ctypes.c_void_p()
+            if self.alsa.snd_pcm_open(ctypes.byref(handle), b"hw:0,6", direction, 1) < 0:
+                break
+            self.handles.append(handle)
+            # S16_LE, interleaved, mono, 8 kHz, no resampling.
+            if self.alsa.snd_pcm_set_params(handle, 2, 3, 1, 8000, 0, 100000) < 0:
+                break
+            if self.alsa.snd_pcm_prepare(handle) < 0:
+                break
+        else:
+            return True
+        self.close()
+        print("Voice stream preparation failed", file=sys.stderr)
+        return False
+
+    def update(self, lines):
+        self.lines = lines
+        if not lines:
+            self.close()
+        elif not self.handles:
+            self.prepare()
+
+    def reconcile(self):
+        # A restart, or a ModemManager restart, misses state changes that already happened:
+        # read the calls that are live now instead of waiting for the next signal. An unreadable
+        # modem (None) is unknown, not "no calls": keep what we know and try again later.
+        lines = self.live_calls()
+        if lines is not None:
+            self.update(lines)
+        elif self.lines and not self.handles:
+            self.prepare()
+
+    def missing(self):
+        # A live call without its voice paths: the caller hears nothing until a retry succeeds.
+        return bool(self.lines) and not self.handles
+
+    def reopen(self, connection, request):
+        # "reopen <deadline in Unix ms>": a request the kernel stopped waiting for changes nothing.
+        words = request.split()
+        if len(words) != 2 or words[0] != "reopen" or not words[1].isdigit():
+            connection.sendall(b"0")
+            return
+        if int(words[1]) <= self.now() * 1000:
+            return
+        if not self.lines:
+            self.reconcile()
+        ready = bool(self.lines) and self.close() and self.prepare()
+        connection.sendall(b"1" if ready else b"0")
+
+
+def modem_calls(bus):
+    """Paths of the calls ModemManager has in a live state now, or None when it cannot be read."""
+    from gi.repository import GLib
+    try:
+        objects = bus.call_sync(MM, ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                                None, GLib.VariantType("(a{oa{sa{sv}}})"), 0, 5000, None).unpack()[0]
+        modems = [path for path, interfaces in objects.items() if MM + ".Modem.Voice" in interfaces]
+        calls = []
+        for modem in modems:
+            props = bus.call_sync(MM, modem, "org.freedesktop.DBus.Properties", "Get",
+                                  GLib.Variant("(ss)", (MM + ".Modem.Voice", "Calls")),
+                                  GLib.VariantType("(v)"), 0, 5000, None).unpack()[0]
+            calls.extend(props)
+        live = set()
+        for call in calls:
+            try:
+                state = bus.call_sync(MM, call, "org.freedesktop.DBus.Properties", "Get",
+                                      GLib.Variant("(ss)", (CALL, "State")),
+                                      GLib.VariantType("(v)"), 0, 5000, None).unpack()[0]
+            except GLib.Error as error:
+                # A call removed between the listing and this read is simply over.
+                if "UnknownObject" in error.message or "UnknownMethod" in error.message:
+                    continue
+                raise
+            if state in LIVE:
+                live.add(call)
+        return live
+    except GLib.Error as error:
+        print(f"Could not read the modem's calls: {error.message}", file=sys.stderr)
+        return None
+
+
+def idle():
+    """Exit 0 when no call is live, 3 when one is or the modem cannot be read: provisioning
+    never restarts us mid-call."""
+    from gi.repository import Gio
+    sys.exit(0 if modem_calls(Gio.bus_get_sync(Gio.BusType.SYSTEM, None)) == set() else 3)
+
+
+def main():
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    voice = VoiceStream(ctypes.CDLL("libasound.so.2"), lambda: modem_calls(bus))
+    retry = {"source": None, "delay": 250}
+
+    def retry_missing():
+        retry["source"] = None
+        voice.reconcile()
+        settle()
+        return False
+
+    def settle():
+        # Keep trying while a live call has no voice paths: 0.25 s, doubling to 4 s.
+        if not voice.missing():
+            retry["delay"] = 250
+            return
+        if retry["source"] is None:
+            print(f"Voice paths missing on a live call, retrying in {retry['delay']} ms", file=sys.stderr)
+            retry["source"] = GLib.timeout_add(retry["delay"], retry_missing)
+            retry["delay"] = min(retry["delay"] * 2, 4000)
+
+    def state_changed(_bus, _name, path, _interface, _member, params):
+        state = params.unpack()[1]
+        voice.update(voice.lines | {path} if state in LIVE else voice.lines - {path})
+        settle()
+
+    def deleted(_bus, _name, _path, _interface, _member, params):
+        voice.update(voice.lines - {params.unpack()[0]})
+        settle()
+
+    def owner_changed(_bus, _name, _path, _interface, _member, params):
+        # A new ModemManager owner can already hold live calls; none means no calls.
+        if params.unpack()[2]:
+            voice.reconcile()
+        else:
+            voice.update(set())
+        settle()
+
+    bus.signal_subscribe(MM, CALL, "StateChanged", None, None, 0, state_changed)
+    bus.signal_subscribe(MM, MM + ".Modem.Voice", "CallDeleted", None, None, 0, deleted)
+    bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                         "/org/freedesktop/DBus", MM, 0, owner_changed)
+
+    def incoming(_fd, _condition):
+        try:
+            client, _ = server.accept()
+            with client:
+                client.settimeout(0.5)
+                request = client.makefile("r", encoding="ascii", errors="replace").readline(64)
+                voice.reopen(client, request)
+        except OSError as error:
+            print(f"Voice stream acknowledgement failed: {error}", file=sys.stderr)
+        finally:
+            # A reopen can fail after the kernel stopped waiting: the retry must not depend on
+            # the reply reaching it.
+            settle()
+        return True
+
+    with socket.socket(socket.AF_UNIX) as server:
+        CONTROL.unlink(missing_ok=True)
+        server.bind(str(CONTROL))
+        CONTROL.chmod(0o660)
+        server.listen(4)
+        server.setblocking(False)
+        GLib.io_add_watch(server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, incoming)
+        voice.reconcile()
+        settle()
+        try:
+            GLib.MainLoop().run()
+        finally:
+            voice.close()
+
+
+if __name__ == "__main__":
+    idle() if sys.argv[1:] == ["--idle"] else main()

@@ -8,7 +8,7 @@ pub(crate) mod migration;
 mod store;
 mod wakes;
 
-pub use changes::{StateChanges, StateCheck, StateWrite};
+pub use changes::{CommitWindow, StateChanges, StateCheck, StateWrite};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 pub use wakes::{
@@ -35,6 +35,8 @@ pub enum StateError {
     Invalid,
     #[error("app_state_conflict")]
     Conflict,
+    #[error("app_state_commit_window_expired")]
+    CommitWindowExpired,
     #[error("app_state_schema_mismatch")]
     SchemaMismatch,
     #[error("app_state_limit")]
@@ -145,6 +147,41 @@ impl<'a> ManagedStateStore<'a> {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = Self::apply_in(&mut transaction, scope, changes)?;
+        Self::verify_commit_window(changes)?;
+        transaction.commit()?;
+        Ok(revision)
+    }
+
+    /// Re-verifies an explicit `CommitWindow` against a fresh kernel wall clock.
+    /// Encompassing writers (such as the kernel's state+outbox+wakes transaction)
+    /// call this immediately before `transaction.commit()` so work performed after
+    /// `apply_in` cannot commit past an expired deadline. Zero-cost when empty.
+    pub fn verify_commit_window(changes: &StateChanges) -> Result<()> {
+        if changes.commit_window.is_empty() {
+            return Ok(());
+        }
+        store::check_commit_window(changes.commit_window, store::current_time_ms())
+    }
+
+    /// Deterministic test helper for `verify_commit_window`.
+    pub fn verify_commit_window_at(changes: &StateChanges, now_ms: u64) -> Result<()> {
+        store::check_commit_window(changes.commit_window, now_ms)
+    }
+
+    /// Standalone structured mutation evaluated at an explicit commit timestamp `now_ms`
+    /// (for deterministic commit-time deadline verification in tests).
+    pub fn transaction_at(
+        &mut self,
+        scope: StateScope<'_>,
+        changes: &StateChanges,
+        now_ms: u64,
+    ) -> Result<u64> {
+        let mut transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let savepoint = transaction.savepoint()?;
+        let revision = store::apply_at(&savepoint, scope, changes, now_ms)?;
+        savepoint.commit()?;
         transaction.commit()?;
         Ok(revision)
     }

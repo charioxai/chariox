@@ -6,10 +6,17 @@
 import {
   ACCOUNT_AVATAR_ICONS,
   ACTOR_COLORS,
-  SUPPORTED_MAIL_PORTS,
   validateMailPort,
 } from './utils.mjs';
 import { formatAccountGrantCommand } from '../setup-helpers.mjs';
+
+const GOOGLE_DEFAULT_CONFIG = Object.freeze({
+  providerId: 'google',
+  recommendedAuth: 'oauth2',
+  oauth: Object.freeze({ scopes: Object.freeze(['https://mail.google.com/']) }),
+  imap: Object.freeze({ host: 'imap.gmail.com', port: 993 }),
+  smtp: Object.freeze({ host: 'smtp.gmail.com', port: 465 }),
+});
 
 const OAUTH_PROVIDER_SCOPES = Object.freeze({
   google: ['https://mail.google.com/'],
@@ -21,6 +28,9 @@ const OAUTH_PROVIDER_SCOPES = Object.freeze({
   yahoo: ['mail-w'],
   aol: ['mail-w'],
 });
+
+// A provider Mail can sign in to with its own button (Google, Microsoft, Yahoo, AOL).
+const offersProviderSignIn = (cfg) => Boolean(OAUTH_PROVIDER_SCOPES[(cfg?.providerId || '').toLowerCase()]);
 
 const OAUTH_PROVIDER_LABELS = Object.freeze({
   google: 'Google',
@@ -104,6 +114,8 @@ export function createSettingsController({
 }) {
   let activeTab = 'setup';
   let latestDiscovery = null;
+  // An address another part of Mail (or an agent's mail_open_add_account) wants the setup form to start with.
+  let pendingSetupEmail = null;
   let editingAccountId = null;
   let activeOAuthCleanup = null;
 
@@ -133,356 +145,435 @@ export function createSettingsController({
     modalEl?.classList.add('hidden');
   });
 
-  // ---- Tab 1: Setup Wizard (Autoconfig -> OAuth / App Password / Manual with port validation) ----
+  // ---- Tab 1: Add Account (Google-first in plain words; server details tucked behind Manual setup) ----
   function renderSetupTab(panel) {
     if (!panel) return;
     activeOAuthCleanup?.();
     panel.replaceChildren();
 
     const intro = document.createElement('p');
-    intro.style.margin = '0';
-    intro.style.fontSize = 'var(--text-xs)';
-    intro.style.color = 'var(--muted)';
-    intro.textContent = 'Enter your email address to discover IMAP/SMTP servers automatically via ISPDB, HTTPS autoconfig, MX, or DNS SRV. Supported ports: ' + SUPPORTED_MAIL_PORTS.join(', ') + '.';
+    intro.className = 'setup-intro';
+    intro.textContent = 'Connect your email account to read and send mail here.';
 
     const emailField = document.createElement('label');
     emailField.className = 'field';
-    emailField.innerHTML = '<span>Email address</span>';
+    const emailLabel = document.createElement('span');
+    emailLabel.textContent = 'Email address';
     const emailInput = document.createElement('input');
     emailInput.type = 'email';
-    emailInput.placeholder = 'you@example.com';
+    emailInput.placeholder = 'you@gmail.com';
+    emailInput.setAttribute('inputmode', 'email');
+    emailInput.setAttribute('autocomplete', 'email');
     emailInput.value = latestDiscovery?.email || '';
-    emailField.append(emailInput);
+    emailField.append(emailLabel, emailInput);
 
-    const discoverRow = document.createElement('div');
-    discoverRow.className = 'reader-toolbar-group';
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'setup-actions';
+
+    const oauthRow = document.createElement('div');
+    oauthRow.className = 'setup-oauth-row';
+    const oauthBtn = document.createElement('button');
+    oauthBtn.type = 'button';
+    oauthBtn.className = 'btn-primary setup-google-btn';
+    oauthBtn.dataset.setupAction = 'oauth';
+    oauthBtn.textContent = 'Sign in with Google';
+    const cancelOAuthBtn = document.createElement('button');
+    cancelOAuthBtn.type = 'button';
+    cancelOAuthBtn.className = 'btn-ghost setup-cancel-oauth-btn hidden';
+    cancelOAuthBtn.textContent = 'Cancel sign-in';
+    oauthRow.append(oauthBtn, cancelOAuthBtn);
+
     const discoverBtn = document.createElement('button');
     discoverBtn.type = 'button';
-    discoverBtn.className = 'btn-primary';
-    discoverBtn.textContent = 'Discover server settings';
-    const manualBtn = document.createElement('button');
-    manualBtn.type = 'button';
-    manualBtn.className = 'btn-ghost';
-    manualBtn.textContent = 'Manual setup';
-    discoverRow.append(discoverBtn, manualBtn);
+    discoverBtn.className = 'btn-secondary setup-discover-btn';
+    discoverBtn.dataset.setupAction = 'discover';
+    discoverBtn.textContent = 'Continue with another provider';
+
+    actionsWrap.append(oauthRow, discoverBtn);
 
     const statusMsg = document.createElement('div');
-    statusMsg.style.fontSize = 'var(--text-xs)';
-    statusMsg.style.color = 'var(--muted)';
+    statusMsg.className = 'setup-status';
+    statusMsg.setAttribute('role', 'status');
+    statusMsg.setAttribute('aria-live', 'polite');
 
+    const errBox = document.createElement('div');
+    errBox.className = 'setup-error';
+    errBox.setAttribute('role', 'alert');
+
+    const manualDetails = document.createElement('details');
+    manualDetails.className = 'setup-manual-details';
+    manualDetails.open = false;
+    const manualSummary = document.createElement('summary');
+    manualSummary.className = 'setup-manual-summary';
+    manualSummary.textContent = 'Manual setup';
     const formWrap = document.createElement('div');
-    formWrap.className = 'hidden';
-    formWrap.style.display = 'flex';
-    formWrap.style.flexDirection = 'column';
-    formWrap.style.gap = '10px';
+    formWrap.className = 'setup-form-wrap';
+    manualDetails.append(manualSummary, formWrap);
 
-    const showConfigForm = (cfg = {}) => {
-      activeOAuthCleanup?.();
-      formWrap.classList.remove('hidden');
-      formWrap.replaceChildren();
-
-      const authKind = cfg.authKind || (cfg.oauth ? 'oauth2' : 'app_password');
-      const authNote = document.createElement('div');
-      authNote.className = 'reader-banner info';
-      authNote.textContent =
-        authKind === 'oauth2'
-          ? `Provider (${cfg.providerId || 'OAuth'}) supports OAuth 2.0 via Chariox kernel browser. Credentials stay exclusively in the Encrypted Vault.`
-          : 'App password / password auth — bind credentials via Chariox Encrypted Vault (never stored in Mail SQLite).';
-      formWrap.append(authNote);
-
-      const mkField = (label, type, value, placeholder = '') => {
-        const wrap = document.createElement('label');
-        wrap.className = 'field';
-        const sp = document.createElement('span');
-        sp.textContent = label;
-        const inp = document.createElement('input');
-        inp.type = type;
-        inp.value = value ?? '';
-        inp.placeholder = placeholder;
-        wrap.append(sp, inp);
-        return { wrap, inp };
-      };
-
-      const displayName = mkField('Display name', 'text', cfg.displayName || emailInput.value.split('@')[0], 'Work Mail');
-      const vaultLabel = mkField('Vault account label', 'text', cfg.vaultAccountLabel || emailInput.value.split('@')[0].replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'mail-acct', 'my-mail');
-
-      const imapRow = document.createElement('div');
-      imapRow.className = 'field-row';
-      const imapHost = mkField('IMAP host', 'text', cfg.imap?.host || '', 'imap.example.com');
-      const imapPort = mkField('IMAP port (993 or 143)', 'number', String(cfg.imap?.port || 993));
-      imapRow.append(imapHost.wrap, imapPort.wrap);
-
-      const smtpRow = document.createElement('div');
-      smtpRow.className = 'field-row';
-      const smtpHost = mkField('SMTP host', 'text', cfg.smtp?.host || '', 'smtp.example.com');
-      const smtpPort = mkField('SMTP port (465, 587, 2525)', 'number', String(cfg.smtp?.port || 465));
-      smtpRow.append(smtpHost.wrap, smtpPort.wrap);
-
-      const authField = document.createElement('label');
-      authField.className = 'field';
-      const authSpan = document.createElement('span');
-      authSpan.textContent = 'Authentication method';
-      const authSel = document.createElement('select');
-      authSel.innerHTML = '<option value="oauth2">OAuth 2.0 (Kernel Browser)</option><option value="app_password">App Password / Vault Secret</option>';
-      authSel.value = authKind;
-      authField.append(authSpan, authSel);
-
-      const errBox = document.createElement('div');
-      errBox.style.fontSize = 'var(--text-xs)';
-      errBox.style.color = 'var(--color-danger)';
-
-      const oauthRow = document.createElement('div');
-      oauthRow.className = 'reader-toolbar-group';
-      const oauthBtn = document.createElement('button');
-      oauthBtn.type = 'button';
-      oauthBtn.className = 'btn-primary';
-      const providerId = (cfg.providerId || '').toLowerCase();
-      const providerLabel = OAUTH_PROVIDER_LABELS[providerId] || 'OAuth';
-      oauthBtn.textContent = `Sign in with ${providerLabel}`;
-      const cancelOAuthBtn = document.createElement('button');
-      cancelOAuthBtn.type = 'button';
-      cancelOAuthBtn.className = 'btn-ghost hidden';
-      cancelOAuthBtn.textContent = 'Cancel sign-in';
-      oauthRow.append(oauthBtn, cancelOAuthBtn);
-
-      const saveBtn = document.createElement('button');
-      saveBtn.type = 'button';
-      saveBtn.className = 'btn-primary';
-      saveBtn.textContent = 'Save & register account';
-
-      const syncAuthButtons = () => {
-        const supportsHostOAuth =
-          authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_SCOPES[providerId]);
-        oauthRow.classList.toggle('hidden', !supportsHostOAuth);
-        saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
-      };
-      authSel.addEventListener('change', syncAuthButtons);
-      syncAuthButtons();
-
-      let activeFlowId = null;
-      let pollTimer = null;
-      let pollInFlight = false;
-      let pollFailures = 0;
-      // Each sign-in attempt gets a number; stopping bumps it, so a start that
-      // resolves after the form closed or was cancelled knows it is stale.
-      let attempt = 0;
-      const stopOAuthPoll = () => {
-        attempt += 1;
-        if (pollTimer) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-        pollInFlight = false;
-        pollFailures = 0;
-        activeFlowId = null;
-        oauthBtn.disabled = false;
-        cancelOAuthBtn.classList.add('hidden');
-        if (activeOAuthCleanup === stopOAuthPoll) {
-          activeOAuthCleanup = null;
-        }
-      };
-
-      const registerAccount = async (accountLabelOverride) => {
-        const email = emailInput.value.trim();
-        const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
-        if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
-        const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
-        if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
-        const id = `acc-${email.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 48)}`;
-        await callBackend('mail_account_register', {
-          id,
-          email,
-          displayName: displayName.inp.value.trim() || email,
-          color: ACTOR_COLORS[0].hex,
-          authKind: authSel.value,
-          vaultAccountLabel:
-            accountLabelOverride || normalizeAccountLabel(vaultLabel.inp.value, 'mail-default'),
-          providerId: cfg.providerId || 'generic',
-          imap: {
-            host: imapHost.inp.value.trim(),
-            port: checkImap.port,
-            tls: checkImap.port === 993,
-            starttls: checkImap.port === 143,
-            username: email,
-          },
-          smtp: {
-            host: smtpHost.inp.value.trim(),
-            port: checkSmtp.port,
-            tls: checkSmtp.port === 465,
-            starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-            username: email,
-          },
-        });
-      };
-
-      cancelOAuthBtn.addEventListener('click', async () => {
-        const flowId = activeFlowId;
-        stopOAuthPoll();
-        statusMsg.textContent = 'Cancelling OAuth sign-in…';
-        if (flowId) {
-          await callBackend('chariox.oauth.cancel', { flow_id: flowId }).catch(() => undefined);
-        }
-        statusMsg.textContent = describeOAuthErrorCode('cancelled', providerId);
-      });
-
-      oauthBtn.addEventListener('click', async () => {
-        errBox.textContent = '';
-        const email = emailInput.value.trim();
-        if (!email || !email.includes('@')) {
-          errBox.textContent = 'Enter a valid email address.';
-          return;
-        }
-        const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
-        if (!checkImap.ok) {
-          errBox.textContent = `${checkImap.code}: ${checkImap.message}`;
-          return;
-        }
-        const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
-        if (!checkSmtp.ok) {
-          errBox.textContent = `${checkSmtp.code}: ${checkSmtp.message}`;
-          return;
-        }
-        const payload = buildHostOAuthStartPayload({
-          providerId,
-          email,
-          vaultAccountLabel: vaultLabel.inp.value,
-          imap: {
-            host: imapHost.inp.value.trim(),
-            port: checkImap.port,
-            starttls: checkImap.port === 143,
-          },
-          smtp: {
-            host: smtpHost.inp.value.trim(),
-            port: checkSmtp.port,
-            starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-          },
-          scopes: cfg.oauth?.scopes,
-        });
-        stopOAuthPoll();
-        const thisAttempt = attempt;
-        activeOAuthCleanup = stopOAuthPoll;
-        oauthBtn.disabled = true;
-        statusMsg.textContent = `Opening ${providerLabel} sign-in in Chariox browser card…`;
-        try {
-          const started = await callBackend('chariox.oauth.start', payload);
-          if (thisAttempt !== attempt) {
-            // The form closed or the attempt was cancelled while the flow started:
-            // end the flow so no sign-in card stays open without a form to finish it.
-            if (started?.flow_id) {
-              await callBackend('chariox.oauth.cancel', { flow_id: started.flow_id }).catch(() => undefined);
-            }
-            return;
-          }
-          if (started?.status === 'failed' || !started?.flow_id) {
-            stopOAuthPoll();
-            errBox.textContent = describeOAuthErrorCode(started?.error_code, providerId);
-            return;
-          }
-          activeFlowId = started.flow_id;
-          cancelOAuthBtn.classList.remove('hidden');
-          statusMsg.textContent = `Complete ${providerLabel} sign-in in the live browser card…`;
-          pollTimer = setInterval(async () => {
-            if (!activeFlowId || pollInFlight) return;
-            pollInFlight = true;
-            let flow;
-            try {
-              flow = await callBackend('chariox.oauth.status', { flow_id: activeFlowId });
-            } catch (err) {
-              pollInFlight = false;
-              if (thisAttempt !== attempt) return;
-              // Ride out a few transient hiccups; a flow the kernel no longer knows
-              // (restart, eviction) or a run of failures ends the attempt.
-              pollFailures += 1;
-              if (err?.code === 'NOT_FOUND' || pollFailures >= OAUTH_POLL_MAX_FAILURES) {
-                stopOAuthPoll();
-                errBox.textContent = `Lost track of the ${providerLabel} sign-in. Try signing in again.`;
-              }
-              return;
-            }
-            pollFailures = 0;
-            try {
-              if (thisAttempt !== attempt || !activeFlowId) return;
-              if (flow.status === 'exchanging') {
-                statusMsg.textContent = `Finishing ${providerLabel} token exchange…`;
-              } else if (flow.status === 'failed') {
-                stopOAuthPoll();
-                errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
-              } else if (flow.status === 'completed') {
-                if (flow.binding_status === 'awaiting_approval') {
-                  statusMsg.textContent = 'Approve the account binding card to finish connecting.';
-                } else if (flow.binding_status === 'bound') {
-                  stopOAuthPoll();
-                  try {
-                    await registerAccount(flow.bound_account?.account || payload.bind_on_complete.account);
-                    statusMsg.textContent = `Connected ${email} with ${providerLabel} OAuth.`;
-                    callbacks.onAccountsChanged?.();
-                  } catch (regErr) {
-                    errBox.textContent = regErr?.message || 'OAuth succeeded, but registering the mail account failed.';
-                  }
-                } else if (flow.binding_status === 'denied') {
-                  stopOAuthPoll();
-                  errBox.textContent = 'Account binding was denied; no credentials were kept.';
-                } else if (flow.binding_status === 'failed') {
-                  stopOAuthPoll();
-                  errBox.textContent = 'OAuth sign-in succeeded, but binding the account failed. Retry binding.';
-                }
-              }
-            } finally {
-              pollInFlight = false;
-            }
-          }, 800);
-        } catch (err) {
-          if (thisAttempt !== attempt) return;
-          stopOAuthPoll();
-          errBox.textContent = describeOAuthErrorCode(err?.code, providerId);
-        }
-      });
-
-      saveBtn.addEventListener('click', async () => {
-        errBox.textContent = '';
-        const email = emailInput.value.trim();
-        if (!email || !email.includes('@')) {
-          errBox.textContent = 'Enter a valid email address.';
-          return;
-        }
-        try {
-          await registerAccount();
-          statusMsg.textContent = `Account ${email} registered.`;
-          callbacks.onAccountsChanged?.();
-        } catch (err) {
-          errBox.textContent = err?.message || 'Registration failed';
-        }
-      });
-
-      formWrap.append(displayName.wrap, vaultLabel.wrap, authField, imapRow, smtpRow, errBox, oauthRow, saveBtn);
+    const mkField = (label, type, value, placeholder = '') => {
+      const wrap = document.createElement('label');
+      wrap.className = 'field';
+      const sp = document.createElement('span');
+      sp.textContent = label;
+      const inp = document.createElement('input');
+      inp.type = type;
+      inp.value = value ?? '';
+      inp.placeholder = placeholder;
+      wrap.append(sp, inp);
+      return { wrap, inp };
     };
 
-    discoverBtn.addEventListener('click', async () => {
+    const authNote = document.createElement('div');
+    authNote.className = 'setup-manual-note';
+
+    const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
+    const vaultLabel = mkField('Vault account label', 'text', '', 'my-mail');
+
+    const authField = document.createElement('label');
+    authField.className = 'field';
+    const authSpan = document.createElement('span');
+    authSpan.textContent = 'Sign-in method';
+    const authSel = document.createElement('select');
+    authSel.innerHTML =
+      '<option value="oauth2">Browser sign-in (OAuth 2.0)</option><option value="app_password">App password</option>';
+    authField.append(authSpan, authSel);
+
+    const imapRow = document.createElement('div');
+    imapRow.className = 'field-row';
+    const imapHost = mkField('Incoming server (IMAP)', 'text', '', 'imap.example.com');
+    const imapPort = mkField('IMAP port', 'number', '993');
+    imapRow.append(imapHost.wrap, imapPort.wrap);
+
+    const smtpRow = document.createElement('div');
+    smtpRow.className = 'field-row';
+    const smtpHost = mkField('Outgoing server (SMTP)', 'text', '', 'smtp.example.com');
+    const smtpPort = mkField('SMTP port', 'number', '465');
+    smtpRow.append(smtpHost.wrap, smtpPort.wrap);
+
+    const grantHint = document.createElement('div');
+    grantHint.className = 'setup-grant-hint hidden';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'btn-secondary';
+    saveBtn.textContent = 'Save account';
+
+    formWrap.append(
+      authNote,
+      displayName.wrap,
+      vaultLabel.wrap,
+      authField,
+      imapRow,
+      smtpRow,
+      grantHint,
+      saveBtn,
+    );
+
+    let activeCfg = GOOGLE_DEFAULT_CONFIG;
+    let activeProviderId = 'google';
+    let activeProviderLabel = 'Google';
+
+    const syncAuthButtons = () => {
+      const supportsHostOAuth =
+        authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_SCOPES[activeProviderId]);
+      oauthRow.classList.toggle('hidden', !supportsHostOAuth);
+      oauthBtn.textContent = `Sign in with ${activeProviderLabel}`;
+      saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
+      authNote.textContent = supportsHostOAuth
+        ? `Sign in with ${activeProviderLabel} in Browser. Your credentials stay in Chariox Vault.`
+        : 'Use an app password stored in Chariox Vault to connect this account.';
+    };
+
+    const applyConfig = (cfg = {}, { expandManual = false, grantCmd = null } = {}) => {
+      activeOAuthCleanup?.();
+      activeCfg = cfg;
+      // Discovery names the route the provider wants as `recommendedAuth` (Gmail: oauth2): start on it when Mail can sign in
+      // to that provider, so "Sign in with Google" shows without touching the method. A provider Mail has no sign-in for
+      // (Exchange autodiscover, a custom domain's autoconfig) stays on App password: OAuth there would have no button.
+      const authKind =
+        cfg.authKind ||
+        (cfg.recommendedAuth === 'oauth2' && offersProviderSignIn(cfg)
+          ? 'oauth2'
+          : cfg.oauth && offersProviderSignIn(cfg)
+            ? 'oauth2'
+            : 'app_password');
+      activeProviderId = (cfg.providerId || '').toLowerCase();
+      activeProviderLabel = OAUTH_PROVIDER_LABELS[activeProviderId] || 'Google';
+
       const email = emailInput.value.trim();
-      if (!email) return;
-      statusMsg.textContent = 'Discovering IMAP/SMTP settings…';
+      const localPart = email.split('@')[0] || '';
+      vaultLabel.inp.value =
+        cfg.vaultAccountLabel || localPart.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'mail-acct';
+      imapHost.inp.value = cfg.imap?.host || '';
+      imapPort.inp.value = String(cfg.imap?.port || 993);
+      smtpHost.inp.value = cfg.smtp?.host || '';
+      smtpPort.inp.value = String(cfg.smtp?.port || 465);
+      authSel.value = authKind;
+
+      if (grantCmd) {
+        grantHint.textContent = `CLI grant: ${grantCmd}`;
+        grantHint.classList.remove('hidden');
+      } else {
+        grantHint.textContent = '';
+        grantHint.classList.add('hidden');
+      }
+
+      syncAuthButtons();
+      manualDetails.open = Boolean(expandManual);
+    };
+
+    authSel.addEventListener('change', syncAuthButtons);
+
+    let activeFlowId = null;
+    let pollTimer = null;
+    let pollInFlight = false;
+    let pollFailures = 0;
+    // Each sign-in attempt gets a number; stopping bumps it, so a start that
+    // resolves after the form closed or was cancelled knows it is stale.
+    let attempt = 0;
+    const stopOAuthPoll = () => {
+      attempt += 1;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      pollInFlight = false;
+      pollFailures = 0;
+      activeFlowId = null;
+      oauthBtn.disabled = false;
+      cancelOAuthBtn.classList.add('hidden');
+      if (activeOAuthCleanup === stopOAuthPoll) {
+        activeOAuthCleanup = null;
+      }
+    };
+
+    const registerAccount = async (accountLabelOverride, vaultBindingIdOverride = '') => {
+      const email = emailInput.value.trim();
+      const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
+      if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
+      const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
+      if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
+      const id = `acc-${email.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 48)}`;
+      await callBackend('mail_account_register', {
+        id,
+        email,
+        displayName: displayName.inp.value.trim(),
+        color: ACTOR_COLORS[0].hex,
+        authKind: authSel.value,
+        vaultAccountLabel:
+          accountLabelOverride || normalizeAccountLabel(vaultLabel.inp.value, 'mail-default'),
+        vaultBindingId: vaultBindingIdOverride || '',
+        providerId: activeCfg.providerId || 'generic',
+        imap: {
+          host: imapHost.inp.value.trim(),
+          port: checkImap.port,
+          tls: checkImap.port === 993,
+          starttls: checkImap.port === 143,
+          username: email,
+        },
+        smtp: {
+          host: smtpHost.inp.value.trim(),
+          port: checkSmtp.port,
+          tls: checkSmtp.port === 465,
+          starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
+          username: email,
+        },
+      });
+      return id;
+    };
+
+    cancelOAuthBtn.addEventListener('click', async () => {
+      const flowId = activeFlowId;
+      stopOAuthPoll();
+      statusMsg.textContent = 'Cancelling sign-in…';
+      if (flowId) {
+        await callBackend('chariox.oauth.cancel', { flow_id: flowId }).catch(() => undefined);
+      }
+      statusMsg.textContent = describeOAuthErrorCode('cancelled', activeProviderId);
+    });
+
+    oauthBtn.addEventListener('click', async () => {
+      errBox.textContent = '';
+      const email = emailInput.value.trim();
+      if (!email || !email.includes('@')) {
+        errBox.textContent = `Enter your ${activeProviderLabel} email address first.`;
+        emailInput.focus?.();
+        return;
+      }
+      if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value === 'mail-acct') {
+        vaultLabel.inp.value =
+          email.split('@')[0].replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'mail-acct';
+      }
+      const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
+      if (!checkImap.ok) {
+        errBox.textContent = `${checkImap.code}: ${checkImap.message}`;
+        return;
+      }
+      const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
+      if (!checkSmtp.ok) {
+        errBox.textContent = `${checkSmtp.code}: ${checkSmtp.message}`;
+        return;
+      }
+      const providerId = activeProviderId;
+      const providerLabel = activeProviderLabel;
+      const payload = buildHostOAuthStartPayload({
+        providerId,
+        email,
+        vaultAccountLabel: vaultLabel.inp.value,
+        imap: {
+          host: imapHost.inp.value.trim(),
+          port: checkImap.port,
+          starttls: checkImap.port === 143,
+        },
+        smtp: {
+          host: smtpHost.inp.value.trim(),
+          port: checkSmtp.port,
+          starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
+        },
+        scopes: activeCfg.oauth?.scopes,
+      });
+      stopOAuthPoll();
+      const thisAttempt = attempt;
+      activeOAuthCleanup = stopOAuthPoll;
+      oauthBtn.disabled = true;
+      statusMsg.textContent = `Opening ${providerLabel} sign-in in Browser…`;
+      try {
+        const started = await callBackend('chariox.oauth.start', payload);
+        if (thisAttempt !== attempt) {
+          // The form closed or the attempt was cancelled while the flow started:
+          // end the flow so no sign-in stays open without a form to finish it.
+          if (started?.flow_id) {
+            await callBackend('chariox.oauth.cancel', { flow_id: started.flow_id }).catch(() => undefined);
+          }
+          return;
+        }
+        if (started?.status === 'failed' || !started?.flow_id) {
+          stopOAuthPoll();
+          errBox.textContent = describeOAuthErrorCode(started?.error_code, providerId);
+          return;
+        }
+        activeFlowId = started.flow_id;
+        cancelOAuthBtn.classList.remove('hidden');
+        statusMsg.textContent = `Finish signing in to ${providerLabel} in Browser. You'll return to Mail when done.`;
+        pollTimer = setInterval(async () => {
+          if (!activeFlowId || pollInFlight) return;
+          pollInFlight = true;
+          let flow;
+          try {
+            flow = await callBackend('chariox.oauth.status', { flow_id: activeFlowId });
+          } catch (err) {
+            pollInFlight = false;
+            if (thisAttempt !== attempt) return;
+            // Ride out a few transient hiccups; a flow the kernel no longer knows
+            // (restart, eviction) or a run of failures ends the attempt.
+            pollFailures += 1;
+            if (err?.code === 'NOT_FOUND' || pollFailures >= OAUTH_POLL_MAX_FAILURES) {
+              stopOAuthPoll();
+              errBox.textContent = `Lost track of the ${providerLabel} sign-in. Try signing in again.`;
+            }
+            return;
+          }
+          pollFailures = 0;
+          try {
+            if (thisAttempt !== attempt || !activeFlowId) return;
+            if (flow.status === 'exchanging') {
+              statusMsg.textContent = `Finishing ${providerLabel} sign-in…`;
+            } else if (flow.status === 'failed') {
+              stopOAuthPoll();
+              errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
+            } else if (flow.status === 'completed') {
+              if (flow.binding_status === 'awaiting_approval') {
+                statusMsg.textContent = 'Approve connecting your account to finish.';
+              } else if (flow.binding_status === 'bound') {
+                stopOAuthPoll();
+                try {
+                  const accountId = await registerAccount(
+                    flow.bound_account?.account || payload.bind_on_complete.account,
+                    flow.bound_account?.vault_binding_id || '',
+                  );
+                  latestDiscovery = null;
+                  statusMsg.textContent = `Connected ${email}.`;
+                  callbacks.onAccountsChanged?.({ added: true, accountId });
+                } catch (regErr) {
+                  errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
+                }
+              } else if (flow.binding_status === 'denied') {
+                stopOAuthPoll();
+                errBox.textContent = 'Account connection was cancelled; nothing was saved.';
+              } else if (flow.binding_status === 'failed') {
+                stopOAuthPoll();
+                errBox.textContent = 'Sign-in succeeded, but connecting the account failed. Try again.';
+              }
+            }
+          } finally {
+            pollInFlight = false;
+          }
+        }, 800);
+      } catch (err) {
+        if (thisAttempt !== attempt) return;
+        stopOAuthPoll();
+        errBox.textContent = describeOAuthErrorCode(err?.code, providerId);
+      }
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      errBox.textContent = '';
+      const email = emailInput.value.trim();
+      if (!email || !email.includes('@')) {
+        errBox.textContent = 'Enter a valid email address.';
+        emailInput.focus?.();
+        return;
+      }
+      try {
+        const accountId = await registerAccount();
+        latestDiscovery = null;
+        statusMsg.textContent = `Connected ${email}.`;
+        callbacks.onAccountsChanged?.({ added: true, accountId });
+      } catch (err) {
+        errBox.textContent = err?.message || 'Could not save account.';
+      }
+    });
+
+    const runDiscovery = async () => {
+      errBox.textContent = '';
+      const email = emailInput.value.trim();
+      if (!email || !email.includes('@')) {
+        errBox.textContent = 'Enter your email address first.';
+        emailInput.focus?.();
+        return;
+      }
+      statusMsg.textContent = 'Checking your email provider…';
       try {
         const res = await callBackend('mail_setup_discover', { email });
         latestDiscovery = { email, ...res };
         if (res?.found || res?.imap) {
-          const grantCmd = formatAccountGrantCommand(email, res);
-          statusMsg.textContent = grantCmd
-            ? `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}). CLI grant: ${grantCmd}`
-            : `Found settings via ${res.source || 'autoconfig'} (${res.providerId || 'generic'}).`;
-          showConfigForm(res);
+          const isProviderOAuth =
+            offersProviderSignIn(res) && (res.recommendedAuth === 'oauth2' || Boolean(res.oauth));
+          const grantCmd = isProviderOAuth ? null : formatAccountGrantCommand(email, res);
+          applyConfig(res, { expandManual: !isProviderOAuth, grantCmd });
+          statusMsg.textContent = isProviderOAuth
+            ? `Ready to sign in with ${activeProviderLabel}.`
+            : 'Review your account details in Manual setup below to connect.';
         } else {
-          statusMsg.textContent = 'Automatic discovery found no record. Enter server settings manually below.';
-          showConfigForm({});
+          applyConfig({}, { expandManual: true });
+          statusMsg.textContent = 'We could not find settings automatically. Enter them in Manual setup below.';
         }
       } catch (err) {
-        statusMsg.textContent = err?.message || 'Discovery failed — use manual setup.';
-        showConfigForm({});
+        applyConfig({}, { expandManual: true });
+        statusMsg.textContent = err?.message || 'Could not check your provider. Use Manual setup below.';
       }
-    });
+    };
+    discoverBtn.addEventListener('click', runDiscovery);
 
-    manualBtn.addEventListener('click', () => showConfigForm(latestDiscovery || {}));
+    // Start Google-first with Manual setup collapsed.
+    applyConfig(latestDiscovery?.imap ? latestDiscovery : GOOGLE_DEFAULT_CONFIG, { expandManual: false });
 
-    panel.append(intro, emailField, discoverRow, statusMsg, formWrap);
+    panel.append(intro, emailField, actionsWrap, statusMsg, errBox, manualDetails);
+    if (pendingSetupEmail) {
+      emailInput.value = pendingSetupEmail;
+      pendingSetupEmail = null;
+      void runDiscovery();
+    }
   }
 
   // ---- Tab 2: Accounts & Appearance (name, color, avatar, identities, signatures, remove) ----
@@ -491,7 +582,10 @@ export function createSettingsController({
     panel.replaceChildren();
     const accounts = state.accounts ?? [];
     if (accounts.length === 0) {
-      panel.textContent = 'No accounts configured yet. Use the Add Account tab first.';
+      const empty = document.createElement('p');
+      empty.className = 'settings-empty';
+      empty.textContent = 'No accounts connected yet. Use the Add tab to connect an account.';
+      panel.append(empty);
       return;
     }
 
@@ -532,10 +626,11 @@ export function createSettingsController({
 
     const nameField = document.createElement('label');
     nameField.className = 'field';
-    nameField.innerHTML = '<span>Account display name</span>';
+    nameField.innerHTML = '<span>Your name (shown to recipients)</span>';
     const nameInput = document.createElement('input');
     nameInput.type = 'text';
-    nameInput.value = acc.displayName || acc.email;
+    nameInput.placeholder = 'Your name (optional)';
+    nameInput.value = primaryIdent.name && primaryIdent.name !== acc.email ? primaryIdent.name : '';
     nameField.append(nameInput);
 
     // Color swatches
@@ -629,8 +724,9 @@ export function createSettingsController({
     saveBtn.className = 'btn-primary';
     saveBtn.textContent = 'Save appearance & identity';
     saveBtn.addEventListener('click', () => {
+      const senderName = nameInput.value.trim();
       callbacks.onUpdateAccountAppearance(acc.id, {
-        displayName: nameInput.value.trim() || acc.email,
+        displayName: senderName || acc.email,
         color: chosenColor,
         avatar: {
           mode: avModeSel.value,
@@ -639,7 +735,7 @@ export function createSettingsController({
         },
         identity: {
           ...primaryIdent,
-          name: nameInput.value.trim() || acc.email,
+          name: senderName,
           replyTo: replyToInp.value.trim(),
           signatureText: sigTextarea.value,
           signaturePosition: sigPosSel.value,
@@ -843,20 +939,16 @@ export function createSettingsController({
 
     // Remote-image allowlist manager (RD-02)
     const allowTitle = document.createElement('div');
-    allowTitle.className = 'rail-section-title';
-    allowTitle.style.padding = '8px 0 2px';
+    allowTitle.className = 'rail-section-title settings-section-title';
     allowTitle.textContent = 'Remote-Image Sender Allowlist';
 
     const allowListWrap = document.createElement('div');
-    allowListWrap.style.display = 'flex';
-    allowListWrap.style.flexDirection = 'column';
-    allowListWrap.style.gap = '4px';
+    allowListWrap.className = 'settings-list-stack';
 
     const allowed = state.remoteImagePolicy.listAllowedSenders();
     if (allowed.length === 0) {
       const empty = document.createElement('div');
-      empty.style.fontSize = 'var(--text-xs)';
-      empty.style.color = 'var(--muted)';
+      empty.className = 'settings-hint';
       empty.textContent = 'No senders allowed. Remote images remain blocked for all senders.';
       allowListWrap.append(empty);
     } else {
@@ -880,8 +972,7 @@ export function createSettingsController({
 
     // Settings JSON Export / Import (ACC-12)
     const dataTitle = document.createElement('div');
-    dataTitle.className = 'rail-section-title';
-    dataTitle.style.padding = '12px 0 4px';
+    dataTitle.className = 'rail-section-title settings-section-title';
     dataTitle.textContent = 'Settings Export & Import (Non-Secret JSON)';
 
     const dataRow = document.createElement('div');
@@ -915,26 +1006,21 @@ export function createSettingsController({
     importLabel.append(importInput);
 
     const dataNote = document.createElement('small');
-    dataNote.style.color = 'var(--muted)';
-    dataNote.textContent = 'Passwords and OAuth tokens are never exported; credentials remain in Chariox Encrypted Vault.';
+    dataNote.className = 'settings-hint';
+    dataNote.textContent = 'Passwords and OAuth tokens are never exported; credentials remain in Chariox Vault.';
 
     // Agent Endpoint Access (per-endpoint opt-out; all enabled by default)
     const agentTitle = document.createElement('div');
-    agentTitle.className = 'rail-section-title';
-    agentTitle.style.padding = '12px 0 4px';
+    agentTitle.className = 'rail-section-title settings-section-title';
     agentTitle.textContent = 'Agent Endpoint Access';
 
     const agentDesc = document.createElement('small');
-    agentDesc.style.color = 'var(--muted)';
-    agentDesc.style.display = 'block';
-    agentDesc.style.marginBottom = '6px';
+    agentDesc.className = 'settings-hint';
     agentDesc.textContent = 'All Mail actions are available to Chariox agents by default (send, permanent delete, account changes, and preferences still require confirmation). Uncheck any endpoint you do not want agents to access.';
 
     const agentListWrap = document.createElement('div');
     agentListWrap.id = 'agent-permissions-list';
-    agentListWrap.style.display = 'flex';
-    agentListWrap.style.flexDirection = 'column';
-    agentListWrap.style.gap = '4px';
+    agentListWrap.className = 'settings-list-stack';
 
     const disabledSet = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
     const availableActions = Array.isArray(state.availableAgentActions) && state.availableAgentActions.length > 0
@@ -943,8 +1029,7 @@ export function createSettingsController({
 
     if (availableActions.length === 0) {
       const emptyAgents = document.createElement('div');
-      emptyAgents.style.fontSize = 'var(--text-xs)';
-      emptyAgents.style.color = 'var(--muted)';
+      emptyAgents.className = 'settings-hint';
       emptyAgents.textContent = 'Connect to the Mail engine to configure per-endpoint agent access.';
       agentListWrap.append(emptyAgents);
     } else {
@@ -991,7 +1076,8 @@ export function createSettingsController({
     panel.append(toggles, agentTitle, agentDesc, agentListWrap, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
   }
 
-  function open(state, tab = 'setup') {
+  function open(state, tab = 'setup', { email = null } = {}) {
+    pendingSetupEmail = email;
     setTab(tab);
     render(state);
     modalEl?.classList.remove('hidden');

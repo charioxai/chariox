@@ -1866,6 +1866,126 @@ test('W0-T1: an SVG stack pins its :target rules to the fragment the resource wa
   assert.equal(svgTargetPinned(outside, 'x'), outside, 'only style elements change');
 });
 
+test('R1106-UNIT-SVG-STACK-IMG-FRAGMENT: materializeWorld reads fragmented SVG stack body via unhashed responseBodies key and pins fragment', async () => {
+  const stack = '<svg xmlns="http://www.w3.org/2000/svg"><style>.sprite{display:none}.sprite:target{display:inline}</style><g class="sprite" id="user-blue"/></svg>';
+  const seenUrls = [];
+  const mirror = new Mirror2({
+    host: {
+      browser: {
+        responseBodies: {
+          read: async (_w, url) => {
+            seenUrls.push(url);
+            return url === 'https://public.example/icons.svg' ? Buffer.from(stack, 'utf8') : null;
+          },
+        },
+      },
+    },
+  });
+  const entry = { key: 'r2', kind: 'image', url: 'https://public.example/icons.svg#user-blue', state: 'new' };
+  const world = { ref: 'm', connection: { send: async () => { throw new Error('must not fall back to CDP when unhashed responseBodies holds SVG'); } } };
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { near: [['r2', 18, 18]], all: ['r2'] } : [];
+  const out = await mirror.materializeWorld(world, [entry], 0, 256 * 1024, { issued: 1, movedAt: 0, loadedCount: 1, resources: new Map([['r2', entry]]) });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].mime_type, 'image/svg+xml');
+  const decoded = Buffer.from(out[0].data_base64, 'base64').toString('utf8');
+  assert(decoded.includes('.sprite[id="user-blue"]{display:inline}'), `expected pinned #user-blue: ${decoded}`);
+  assert.deepEqual(seenUrls, ['https://public.example/icons.svg#user-blue', 'https://public.example/icons.svg']);
+});
+
+test('R1106-UNIT-SVG-STACK-IMG-FRAGMENT: observer imageChoice preserves element and source fragments when Blink MemoryCache returns an earlier fragment in currentSrc', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const HTML = 'http://www.w3.org/1999/xhtml';
+  const makeEl = (tag, { attrs = {}, src = '', currentSrc = '' } = {}) => {
+    const el = {
+      nodeType: 1, namespaceURI: HTML, localName: tag, tagName: tag.toUpperCase(),
+      baseURI: 'https://public.example/', isConnected: true, childNodes: [], children: [],
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      src, currentSrc, complete: true, naturalWidth: 18, naturalHeight: 18,
+      getAttribute(name) { return Object.hasOwn(attrs, name) ? attrs[name] : null; },
+      hasAttribute(name) { return Object.hasOwn(attrs, name); },
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 18, height: 18, left: 0, top: 0, right: 18, bottom: 18 }),
+      getRootNode() { return doc; },
+      matches: () => false,
+      querySelectorAll: () => [],
+      getElementsByTagName: () => [],
+      addEventListener() {}, removeEventListener() {},
+      style: { cssText: '' },
+      classList: [],
+    };
+    return el;
+  };
+  const imgA = makeEl('img', {
+    attrs: { id: 'a', src: 'https://public.example/icons.svg#hamburger-blue' },
+    src: 'https://public.example/icons.svg#hamburger-blue',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const imgB = makeEl('img', {
+    attrs: { id: 'b', src: 'https://public.example/icons.svg#user-blue' },
+    src: 'https://public.example/icons.svg#user-blue',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const imgBare = makeEl('img', {
+    attrs: { id: 'bare', src: 'https://public.example/icons.svg' },
+    src: 'https://public.example/icons.svg',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const sourceC = makeEl('source', { attrs: { srcset: 'https://public.example/icons.svg#search-blue 1x' } });
+  const imgPic = makeEl('img', {
+    attrs: { id: 'pic', src: 'https://public.example/fallback.png' },
+    src: 'https://public.example/fallback.png',
+    currentSrc: 'https://public.example/icons.svg#hamburger-blue',
+  });
+  const picture = makeEl('picture');
+  picture.childNodes = picture.children = [sourceC, imgPic];
+  sourceC.parentNode = sourceC.parentElement = imgPic.parentNode = imgPic.parentElement = picture;
+  const imgRedirect = makeEl('img', {
+    attrs: { id: 'redir', src: 'https://public.example/go' },
+    src: 'https://public.example/go',
+    currentSrc: 'https://cdn.example/final.png',
+  });
+  const body = makeEl('body');
+  body.childNodes = body.children = [imgA, imgB, imgBare, picture, imgRedirect];
+  for (const child of body.childNodes) child.parentNode = child.parentElement = body;
+  const html = makeEl('html');
+  html.childNodes = html.children = [body];
+  body.parentNode = body.parentElement = html;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', baseURI: 'https://public.example/',
+    location: { href: 'https://public.example/', hash: '' }, documentElement: html, body,
+    childNodes: [html], styleSheets: [], adoptedStyleSheets: [],
+    fonts: { status: 'loaded', size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    activeElement: body,
+    getSelection: () => null,
+    addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [],
+    getElementsByTagName: () => [],
+  };
+  html.parentNode = doc;
+  for (const node of [html, body, imgA, imgB, imgBare, picture, sourceC, imgPic, imgRedirect]) node.ownerDocument = doc;
+  const win = {
+    document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    matchMedia: () => ({ matches: true }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const snap = win.__charioxMirror2.get('s-svg-stack').snapshot([]);
+  const urlByKey = new Map(snap.resources.map(r => [r.key, r.url]));
+  const urlById = id => urlByKey.get(snap.nodes.find(n => n.tag === 'img' && n.attrs?.id === id)?.res);
+  assert.equal(urlById('a'), 'https://public.example/icons.svg#hamburger-blue');
+  assert.equal(urlById('b'), 'https://public.example/icons.svg#user-blue', 'second <img> keeps its own #user-blue fragment');
+  assert.equal(urlById('bare'), 'https://public.example/icons.svg', 'fragmentless <img> does not inherit #hamburger-blue');
+  assert.equal(urlById('pic'), 'https://public.example/icons.svg#search-blue', '<picture> <source> keeps its own #search-blue fragment');
+  assert.equal(urlById('redir'), 'https://cdn.example/final.png', 'redirected <img> still keeps final currentSrc');
+});
+
 // T3 review 4: a cover's opacity is the opacity of the still that went out, never of an earlier read of a moving cover. A video
 // cover whose first still was proven opaque and whose next still is not (an opaque-to-transparent transition) must let the
 // region under it travel again; the proof never reaches the viewer (tile shape unchanged).
@@ -2743,6 +2863,69 @@ test('observer skips synchronous scrollX/scrollY layout reads on urgent non-scro
  assert.deepEqual(Array.from(scrollDelta.scroll), [0, 480]);
  assert.ok(scrollReads > readsAfterSnap);
  obs.dispose();
+});
+
+test('MP-11: observer preserves class attributes with Tailwind arbitrary url() utility tokens while stripping external paint-server url()', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}, ns = 'http://www.w3.org/1999/xhtml') => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: ns,
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://supabase.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 477, height: 400, top: 0, left: 0, right: 477, bottom: 400 }),
+    };
+    return el;
+  };
+  const cardCls = "col-span-6 hover:cursor-[url('/images/cursor.svg'),_auto] bg-[url('/hero.png')]";
+  const stickerCls = 'absolute inset-0 filter-[url(#lw16-sticker-edge)]';
+  const html = mkEl('html'), body = mkEl('body');
+  const card = mkEl('a', { class: cardCls });
+  const sticker = mkEl('span', { class: stickerCls });
+  const badClass = mkEl('div', { class: 'bg-[url(javascript:alert(1))]' });
+  const svg = mkEl('svg', {}, 'http://www.w3.org/2000/svg');
+  const badPath = mkEl('path', { fill: 'url(https://leak.test/#a)' }, 'http://www.w3.org/2000/svg');
+  const goodPath = mkEl('path', { fill: 'url(#grad-1)' }, 'http://www.w3.org/2000/svg');
+  for (const child of [card, sticker, badClass, svg]) { body.childNodes.push(child); child.parentNode = body; }
+  for (const p of [badPath, goodPath]) { svg.childNodes.push(p); p.parentNode = svg; }
+  html.childNodes.push(body); body.parentNode = html;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://supabase.test/', location: { href: 'https://supabase.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, card, sticker, badClass, svg, badPath, goodPath],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, card, sticker, badClass, svg, badPath, goodPath]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1066, innerHeight: 650, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-class-url');
+  const snap = obs.snapshot([]);
+  const byTag = tag => snap.nodes.filter(n => n.tag === tag);
+  assert.equal(byTag('a')[0]?.attrs?.class, cardCls);
+  assert.equal(byTag('span')[0]?.attrs?.class, stickerCls);
+  assert.equal(byTag('div')[0]?.attrs?.class, undefined, 'javascript: in class must still be stripped');
+  assert.equal(byTag('path')[0]?.attrs?.fill, undefined, 'external paint-server url() must still be stripped');
+  assert.equal(byTag('path')[1]?.attrs?.fill, 'url(#grad-1)', 'fragment paint-server url() stays');
+  obs.dispose();
 });
 
 test('MP-08/MP-10/MP-11 protocol 1024 inline_initial_packet returns early reset once and rejects invalid negotiation', async () => {
@@ -3667,4 +3850,1228 @@ test('observer mirrors in-effect WAAPI Animation computed styles on snapshot, up
   assert.equal(d4.ops.some(op => op.op === 'attr' && op.id === maskNode.id && op.name === 'style'), false, 'mask emits no WAAPI style attr op');
 
   obs.dispose();
+});
+
+test('row 1106: scroll_to and leave do not stamp stream.inputAt or pause image materialization while click still does', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression.includes('.scrollTo(')) return { result: { value: [0, 600] } };
+        if (params.expression.includes('.point(')) return { result: { value: { x: 40, y: 20, visible: true } } };
+        if (params.expression.includes('.hitCheck(')) return { result: { value: true } };
+      }
+      return {};
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+    },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.inputAt = 0;
+  stream.movedAt = 0;
+  stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  service.streams.set('m1', stream);
+  try {
+    const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+    const scrolled = await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 600 } },
+      'owner',
+    );
+    await scrolled.perform();
+    assert.equal(stream.inputAt, 0, 'scroll_to must not stamp stream.inputAt');
+    assert.equal(service.v2.inputBurst(stream), false, 'scroll_to must not trigger inputBurst and pause image materialization');
+    assert.equal(service.v2.recentInput(stream), false, 'scroll_to must not trigger recentInput and hold below-the-fold continuation');
+    assert.ok(stream.movedAt > 0, 'scroll_to still stamps stream.movedAt for motion preview/refine');
+
+    await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'leave' } },
+      'owner',
+    );
+    assert.equal(stream.inputAt, 0, 'leave must not stamp stream.inputAt');
+
+    await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'move', node_id: 'n1', x: 5, y: 5 } },
+      'owner',
+    );
+    // Row 924 (union base) supersedes: move, like scroll/scroll_to/leave, never stamps inputAt; click/key still do.
+    assert.equal(stream.inputAt, 0, 'move does not stamp stream.inputAt (Row 924)');
+
+    stream.inputAt = 0;
+    await service.v2.resolveInput(
+      stream,
+      tab,
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } },
+      'owner',
+    );
+    assert.ok(stream.inputAt > 0, 'click still stamps stream.inputAt so click echoes stay fast');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chariox-wheel attrs without bumping attrSequence, and strips untrusted page chariox-wheel', async () => {
+  const vm = await import('node:vm');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  // 1. Verify observer DENY_ATTR strips untrusted page-supplied chariox-wheel attribute.
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 200, height: 100, top: 0, left: 0, right: 200, bottom: 100 }),
+    };
+    return el;
+  };
+  const html = mkEl('html'), body = mkEl('body'), spoof = mkEl('div', { 'chariox-wheel': '1', class: 'box' });
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(spoof); spoof.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, spoof],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, spoof]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const spoofRec = snap.nodes.find(n => n.attrs?.class === 'box');
+  assert.ok(spoofRec, 'box node mirrored');
+  assert.equal(spoofRec.attrs['chariox-wheel'], undefined, 'untrusted page chariox-wheel attribute must be stripped');
+  obs.dispose();
+
+  // 2. Verify Mirror2.askWheel + packet() discovers subtree non-passive wheel listeners via depth:-1 and emits chariox-wheel attr ops.
+  let docListeners = [
+    { type: 'wheel', passive: false, backendNodeId: 128 },
+    { type: 'wheel', passive: true, backendNodeId: 129 },
+  ];
+  const resolvedByBackend = new Map([[128, 'n5'], [129, 'n6'], [130, 'n7']]);
+  let sawDepthMinusOne = false;
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'globalThis') return { result: { objectId: 'obj-global' } };
+        if (params.expression === 'document') return { result: { objectId: 'obj-doc' } };
+        return { result: { value: true } };
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        if (params.objectId === 'obj-global') return { listeners: [] };
+        if (params.depth === -1) sawDepthMinusOne = true;
+        return { listeners: params.depth === -1 ? docListeners : [] };
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: `node-${params.backendNodeId}` } };
+      if (method === 'Runtime.callFunctionOn') {
+        const bid = Number(String(params.objectId).replace('node-', ''));
+        return { result: { value: resolvedByBackend.get(bid) ?? null } };
+      }
+      return {};
+    },
+  };
+  const service = new MirrorService({
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const stream = service.v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  try {
+    await service.v2.askWheel(stream, world, true);
+    assert.equal(sawDepthMinusOne, true, 'askWheel must inspect full document depth (-1) for subtree wheel listeners');
+    assert.equal(stream.pageWheel, false, 'subtree wheel listener must not force full-page pageWheel');
+    assert.deepEqual([...(stream.wheelNodes ?? [])], ['n5'], 'non-passive subtree wheel target resolved (passive ignored)');
+
+    // Verify reset injection skips masks (n7) and marks eligible element (n5).
+    stream.wheelNodes = new Set(['n5', 'n7']);
+    const nodes = [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: {} },
+      { id: 'n3', parent: 'n2', kind: 'element', tag: 'head', attrs: {} },
+      { id: 'n4', parent: 'n2', kind: 'element', tag: 'body', attrs: {} },
+      { id: 'n5', parent: 'n4', kind: 'element', tag: 'div', attrs: {} },
+      { id: 'n6', parent: 'n4', kind: 'tile', tag: 'canvas', size: [300, 150], attrs: {} },
+      { id: 'n7', parent: 'n4', kind: 'mask', tag: 'div', size: [100, 30], attrs: {} },
+    ];
+    const resetOps = service.v2.applyWheelAttrs(stream, true, nodes, []);
+    assert.deepEqual(resetOps, []);
+    assert.equal(nodes.find(n => n.id === 'n5').attrs['chariox-wheel'], '1');
+    assert.equal(nodes.find(n => n.id === 'n7').attrs['chariox-wheel'], undefined, 'mask must never receive chariox-wheel');
+
+    // Delta: listener moves from n5 to n6 (canvas tile) -> removes on n5, adds on n6.
+    stream.wheelNodes = new Set(['n6']);
+    assert.equal(service.v2.wheelNodeOpsDue(stream), true);
+    const deltaOps = service.v2.applyWheelAttrs(stream, false, null, []);
+    assert.deepEqual(deltaOps, [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: '1' },
+      { op: 'attr', id: 'n5', name: 'chariox-wheel', value: null },
+    ]);
+    assert.equal(service.v2.wheelNodeOpsDue(stream), false);
+
+    // Non-passive listener on body/document/html sets pageWheel=true and clears subtree wheelNodes.
+    resolvedByBackend.set(131, 'page');
+    docListeners = [{ type: 'wheel', passive: false, backendNodeId: 131 }];
+    await service.v2.askWheel(stream, world, true);
+    assert.equal(stream.pageWheel, true, 'body/document/html wheel listener sets pageWheel=true');
+    assert.deepEqual([...(stream.wheelNodes ?? [])], [], 'pageWheel=true leaves subtree wheelNodes empty');
+    assert.equal(service.v2.wheelNodeOpsDue(stream), true, 'previously sent subtree wheel attr must be cleared');
+    assert.deepEqual(service.v2.applyWheelAttrs(stream, false, null, []), [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: null },
+    ]);
+    assert.equal(stream.attrSequence.size, 0, 'synthetic chariox-wheel ops must not bump attrSequence');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('row 1106: nearImages includes horizontal carousel margin and container scroll invalidates nearStamp even when ownScrolls filters the scroll op', async () => {
+  const vm = await import('node:vm');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  // 1. Verify observer nearImages(800) pre-hydrates adjacent horizontal carousel images within +-800px.
+  const mkEl = (tag, attrs = {}, rect = { x: 0, y: 0, width: 300, height: 200, top: 100, left: 0, right: 300, bottom: 300 }) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      src: attrs.src ?? '', currentSrc: attrs.src ?? '', complete: true, naturalWidth: 300, naturalHeight: 200,
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => rect,
+    };
+  };
+  const html = mkEl('html'), body = mkEl('body');
+  const imgVis = mkEl('img', { src: 'https://example.test/vis.png' }, { x: 100, y: 100, width: 300, height: 200, top: 100, left: 100, right: 400, bottom: 300 });
+  const imgNearRight = mkEl('img', { src: 'https://example.test/near-right.png' }, { x: 1500, y: 100, width: 300, height: 200, top: 100, left: 1500, right: 1800, bottom: 300 });
+  const imgNearLeft = mkEl('img', { src: 'https://example.test/near-left.png' }, { x: -500, y: 100, width: 300, height: 200, top: 100, left: -500, right: -200, bottom: 300 });
+  const imgFarRight = mkEl('img', { src: 'https://example.test/far-right.png' }, { x: 2500, y: 100, width: 300, height: 200, top: 100, left: 2500, right: 2800, bottom: 300 });
+  const imgFarLeft = mkEl('img', { src: 'https://example.test/far-left.png' }, { x: -1200, y: 100, width: 300, height: 200, top: 100, left: -1200, right: -900, bottom: 300 });
+  html.childNodes.push(body); body.parentNode = html;
+  for (const img of [imgVis, imgNearRight, imgNearLeft, imgFarRight, imgFarLeft]) { body.childNodes.push(img); img.parentNode = body; }
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, imgVis, imgNearRight, imgNearLeft, imgFarRight, imgFarLeft],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, imgVis, imgNearRight, imgNearLeft, imgFarRight, imgFarLeft]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const keyByUrl = new Map(snap.resources.map(r => [r.url, r.key]));
+  const near = obs.nearImages(800);
+  const nearKeys = new Set(near.near.map(([k]) => k));
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/vis.png')), true, 'in-viewport image included');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/near-right.png')), true, 'off-right carousel image within +800px must be included');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/near-left.png')), true, 'off-left carousel image within -800px must be included');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/far-right.png')), false, 'distant off-right image stays deferred');
+  assert.equal(nearKeys.has(keyByUrl.get('https://example.test/far-left.png')), false, 'distant off-left image stays deferred');
+  obs.dispose();
+
+  // 2. Verify container scroll op matching ownScrolls still bumps stream.scrollEpoch and invalidates nearStamp.
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  let containerScrolled = false;
+  let drainStep = 0;
+  const evalCalls = [];
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const protection = { unknown: false, targets: [], values: [] };
+  const service = new MirrorService({
+    generation: 1,
+    protection,
+    pageSize,
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    tabs: new Map([['t1', { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' }]]),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+      responseBodies: { read: async (_w, url) => (url === 'https://example.test/far.png' ? pngBytes : null) },
+    },
+  });
+  const v2 = service.v2;
+  v2.askWheel = async () => false;
+  v2.askWheelBackground = () => {};
+  v2.syncScriptFonts = async () => {};
+  v2.refreshFonts = async () => false;
+  v2.tiles = async () => [];
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D', url: 'https://example.test/' } };
+  const stream = v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: protection, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  service.streams.set('m1', stream);
+  stream.world = world;
+  stream.document_id = 'D';
+  stream.policy = protection;
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.layoutKey = v2.layoutKey('t1');
+  stream.pageScroll = '[0,0]';
+  stream.sentScroll = [0, 0];
+  stream.header = {
+    snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null',
+    focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false',
+  };
+  stream.resources.set('r1', { key: 'r1', kind: 'image', url: 'https://example.test/far.png', state: 'new', tries: 0, sent: false });
+  stream.ownScrolls.set('n5', '[2200,0]');
+  v2.evaluate = async (_w, expr) => {
+    evalCalls.push(expr);
+    if (expr.includes('.nearImages(')) return containerScrolled ? { near: [['r1', 300, 200]], all: ['r1'] } : { near: [], all: ['r1'] };
+    if (expr.includes('.drain(')) {
+      drainStep++;
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true, focused: null, focus_visible: false, selection: null, fragment: null, loaded: 1 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      containerScrolled = true;
+      return { ops: [{ op: 'scroll', id: 'n5', scroll: [2200, 0] }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true, focused: null, focus_visible: false, selection: null, fragment: null, loaded: 1 };
+    }
+    return null;
+  };
+  try {
+    // First materialize caches nearStamp with r1 off-screen.
+    const before = await v2.materialize(world, stream, null, 1);
+    assert.equal(before.length, 0, 'far image initially deferred');
+    assert.ok(stream.nearStamp, 'nearStamp cached');
+    // Next credit long-polls, receives container scroll op (matching ownScrolls -> filtered out, pageScroll/issued/loadedCount unchanged!).
+    const packet = await v2.build(stream, { subscription_id: 'm1', generation: 1, after_sequence: 1, wait_ms: 500 }, 'owner', undefined, Date.now() + 500, stream.hurry);
+    assert.equal(packet.resources?.length, 1, 'container scroll must invalidate nearStamp and hydrate newly visible image');
+    assert.equal(packet.resources[0].key, 'r1');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('row 1106: hover move survives benign attrSequence churn while skipping identity-changed targets and preserving click/scroll refusal', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const protection = { unknown: false, targets: [], values: [] };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' };
+  const service = new MirrorService({
+    generation: 1,
+    protection,
+    pageSize,
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    tabs: new Map([['t1', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const v2 = service.v2;
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D', url: 'https://example.test/' } };
+  const stream = v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: protection, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  service.streams.set('m1', stream);
+  stream.world = world;
+  stream.document_id = 'D';
+  stream.policy = protection;
+  stream.issued = 6;
+  stream.resetAt = 1;
+  stream.identity = new Map();
+  v2.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 240, y: 120, visible: true };
+    return true;
+  };
+  try {
+    // 1. Benign hover attr churn (style/class/aria-*) bumps attrSequence=6 while viewer's next move carries sequence=5.
+    stream.attrSequence.set('n5', 6);
+    const moved = await v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'move', node_id: 'n5', x: 80, y: 20 } }, 'owner');
+    assert.deepEqual(moved.input, { kind: 'move', x: 240, y: 120 }, 'benign attrSequence churn must not drop continuous hover move');
+
+    // 2. Click still refuses a semantic attribute change (base: clickSequence, cosmetic churn excluded).
+    stream.clickSequence.set('n5', 6);
+    await assert.rejects(
+      () => v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'click', node_id: 'n5', x: 80, y: 20 } }, 'owner'),
+      /changed mirror input target/,
+      'click keeps strict semantic-attribute refusal'
+    );
+
+    // 3. Morphed/identity-changed target cleanly drops move (returns skip without throwing); scroll refuses it.
+    stream.identity.set('n5', 6);
+    await assert.rejects(
+      () => v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'scroll', node_id: 'n5', x: 80, y: 20, delta_x: 0, delta_y: 120 } }, 'owner'),
+      /changed mirror input target/,
+      'scroll keeps identity refusal'
+    );
+    const skipped = await v2.resolveInput(stream, tab, { subscription_id: 'm1', sequence: 5, action: { kind: 'move', node_id: 'n5', x: 80, y: 20 } }, 'owner');
+    assert.equal(skipped.input, undefined, 'identity-changed target drops hover move silently');
+    assert.equal(typeof skipped.perform, 'function');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('cross-origin child iframe scroll_to records ownScrolls and suppresses matching echo while delivering programmatic scrolls', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const { rebaseId } = await import('./kernel-browser-mirror2-frames.mjs');
+  const childDocId = rebaseId('n1', 1);
+  const childBoxId = rebaseId('n15', 1);
+  let childScroll = [0, 0];
+  let childBoxScroll = [0, 0];
+  let childBoxDirty = false;
+  const connection = { isOpen: () => true, send: async (_m, _p, sid) => ({ frameTree: { frame: { id: sid === 'S1' ? 'F1' : 'F0', loaderId: sid === 'S1' ? 'D2' : 'D1' } } }) };
+  const host = {
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S0']]) },
+    tabs: new Map([['t', { tab_id: 't', target_id: 'T', document_id: 'D1' }]]),
+    displayTarget: async () => ({ tab_id: 't', target_id: 'T', document_id: 'D1' }),
+    mirrorTarget: async () => ({ tab_id: 't', target_id: 'T', document_id: 'D1' }),
+    scales: new Map([['t', 1]]),
+    protection: { mode: 'standard', revision: 1 },
+    generation: 1,
+    pageSize: () => ({ width: 1280, height: 800 }),
+    layoutVersion: () => 1,
+  };
+  const streams = new Map();
+  const mirror = new Mirror2({ host, streams, require: id => streams.get(id), assertWebTab: () => {} });
+  const mainWorld = { ref: 'M', frame: { id: 'F0', loaderId: 'D1' }, connection, sessionId: 'S0' };
+  const childWorld = { ref: 'M', frame: { id: 'F1', loaderId: 'D2' }, connection, sessionId: 'S1' };
+  mirror.world = async () => mainWorld;
+  mirror.encode = async (_s, packet) => packet;
+  mirror.protectTargets = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.tiles = async () => [];
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => false;
+  mirror.materialize = async () => [];
+  const entry = { slot: 1, owner: 'n5', child: childWorld, loaderId: 'D2', hostSlot: 0, depth: 1, documentId: childDocId, scroll: '[0,0]', fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, pendingSheets: [] };
+  const stream = {
+    id: 's', wire: 2, chain: Promise.resolve(), tab_id: 't', world: mainWorld, issued: 1, acked: 1, resetAt: 1, document_id: 'D1',
+    policy: host.protection, fallback: null, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+    frames: new Map([['n5', entry]]), frameSlots: new Map([[1, entry]]), frameSlot: 1, tileKeys: '', hurry: 0,
+    movedAt: 0, tilesAt: Date.now(), sentScroll: [0, 0], layoutKey: mirror.layoutKey('t'),
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  streams.set('s', stream);
+  const emptyMain = () => ({ ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null, snapshot_complete: true, loaded: 0, media_playing: false });
+  mirror.evaluate = async (world, expr) => {
+    if (world === childWorld && expr.startsWith('M.scrollTo(')) {
+      const req = JSON.parse(expr.slice('M.scrollTo('.length, -1));
+      if (req.node_id === 'n1') { childScroll = [req.x, req.y]; return childScroll; }
+      childBoxScroll = [req.x, req.y]; childBoxDirty = true; return childBoxScroll;
+    }
+    if (world === childWorld && expr.startsWith('M.drain(')) {
+      const ops = childBoxDirty ? [{ op: 'scroll', id: 'n15', scroll: childBoxScroll }] : [];
+      childBoxDirty = false;
+      return { ops, sheets: [], resources: [], changed: [], scroll: childScroll, focused: null, focus_visible: false, selection: null, fragment: null, snapshot_complete: true, loaded: 0, media_playing: false };
+    }
+    if (world === mainWorld && expr.startsWith('M.waitDrain(')) {
+      await new Promise(r => setTimeout(r, 20));
+      return emptyMain();
+    }
+    if (world === mainWorld && expr.startsWith('M.drain(')) return emptyMain();
+    return {};
+  };
+
+  // 1) Viewer scrolls cross-origin child document and nested container.
+  const docAction = await mirror.resolveInput(stream, { tab_id: 't', target_id: 'T', document_id: 'D1' }, { subscription_id: 's', generation: 1, document_id: 'D1', sequence: 1, action: { kind: 'scroll_to', node_id: childDocId, x: 0, y: 240 } }, host.protection);
+  await docAction.perform();
+  const boxAction = await mirror.resolveInput(stream, { tab_id: 't', target_id: 'T', document_id: 'D1' }, { subscription_id: 's', generation: 1, document_id: 'D1', sequence: 1, action: { kind: 'scroll_to', node_id: childBoxId, x: 0, y: 120 } }, host.protection);
+  await boxAction.perform();
+  assert.equal(stream.ownScrolls.get(childDocId), '[0,240]', 'cross-origin child document scroll_to must record ownScrolls');
+  assert.equal(stream.ownScrolls.get(childBoxId), '[0,120]', 'cross-origin child container scroll_to must record ownScrolls');
+
+  // 2) Next delta must suppress both viewer-owned scroll echoes (0 scroll ops emitted).
+  const packet1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: stream.issued, wait_ms: 15 }, 'scope');
+  assert.equal(stream.frames.size, 1, 'child frame must remain attached');
+  assert.equal((packet1.ops ?? []).filter(op => op.op === 'scroll').length, 0, 'matching cross-origin child ownScrolls must not echo back');
+
+  // 3) Programmatic child iframe scroll to a different position must be delivered and clear ownScrolls.
+  childScroll = [0, 0];
+  const packet2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: stream.issued, wait_ms: 15 }, 'scope');
+  assert.deepEqual((packet2.ops ?? []).filter(op => op.op === 'scroll'), [{ op: 'scroll', id: childDocId, scroll: [0, 0] }]);
+  assert.equal(stream.ownScrolls.has(childDocId), false, 'emitted child scroll must clear ownScrolls');
+});
+
+test('observer emits same-origin child iframe document scrolls under the child document id using defaultView scrollX/scrollY', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const makeListeners = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) { (map.get(type) ?? map.set(type, []).get(type)).push(fn); },
+      removeEventListener() {},
+      dispatch(type, event) { for (const fn of map.get(type) ?? []) fn(event); },
+    };
+  };
+  const makeEl = (tag, doc) => ({
+    nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+    childNodes: [], parentNode: null, ownerDocument: doc, shadowRoot: null, scrollLeft: 0, scrollTop: 0,
+    attributes: [], getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect() { return { x: 0, y: 0, width: 400, height: 300, left: 0, top: 0, right: 400, bottom: 300 }; },
+    matches() { return false; },
+  });
+  const mainDocListeners = makeListeners();
+  const childDocListeners = makeListeners();
+  const mainDoc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'main', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName: () => [], getSelection: () => null,
+    addEventListener: mainDocListeners.addEventListener, removeEventListener: mainDocListeners.removeEventListener,
+  };
+  const childDoc = {
+    nodeType: 9, compatMode: 'BackCompat', readyState: 'complete', title: 'child', baseURI: 'https://example.test/child',
+    location: { href: 'https://example.test/child', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName: () => [], getSelection: () => null,
+    addEventListener: childDocListeners.addEventListener, removeEventListener: childDocListeners.removeEventListener,
+    dispatch: childDocListeners.dispatch,
+  };
+  const html = makeEl('html', mainDoc), body = makeEl('body', mainDoc), iframe = makeEl('iframe', mainDoc);
+  const cHtml = makeEl('html', childDoc), cBody = makeEl('body', childDoc);
+  html.parentNode = mainDoc; html.childNodes = [body]; body.parentNode = html; body.childNodes = [iframe]; iframe.parentNode = body;
+  mainDoc.documentElement = html; mainDoc.body = body; mainDoc.childNodes = [html]; mainDoc.activeElement = body;
+  cHtml.parentNode = childDoc; cHtml.childNodes = [cBody]; cBody.parentNode = cHtml;
+  childDoc.documentElement = cHtml; childDoc.body = cBody; childDoc.childNodes = [cHtml]; childDoc.activeElement = cBody;
+  const childWin = { document: childDoc, location: childDoc.location, scrollX: 0, scrollY: 0, addEventListener() {}, removeEventListener() {} };
+  childDoc.defaultView = childWin;
+  iframe.contentDocument = childDoc; iframe.contentWindow = childWin;
+  const win = {
+    document: mainDoc, location: mainDoc.location, scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; mainDoc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const childDocRec = snap.nodes.find(n => n.kind === 'document' && n.parent !== null);
+  assert.ok(childDocRec, 'child iframe document should be mirrored in snapshot');
+
+  // Quirks-mode child iframe scrolls: cHtml.scrollTop stays 0 while childWin.scrollY moves to 360.
+  childWin.scrollY = 360;
+  childDoc.dispatch('scroll', { target: childDoc });
+  const delta = obs.drain(false);
+  assert.deepEqual(JSON.parse(JSON.stringify(delta.ops.filter(op => op.op === 'scroll'))), [{ op: 'scroll', id: childDocRec.id, scroll: [0, 360] }]);
+  obs.dispose();
+});
+
+test('regionShape clips tile regions against enclosing overflow containers across DOM and Shadow DOM while respecting CSS containing blocks', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const styles = new Map();
+  const rects = new Map();
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+    rotate: 'none', scale: 'none', perspective: 'none', contain: 'none', mixBlendMode: 'normal',
+    contentVisibility: 'visible', fontFamily: 'sans-serif', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+  };
+  const mkEl = (tag, rect, style = {}, extra = {}) => {
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [], offsetWidth: rect.width, offsetHeight: rect.height,
+      clientLeft: extra.clientLeft ?? 0, clientTop: extra.clientTop ?? 0,
+      clientWidth: extra.clientWidth ?? rect.width, clientHeight: extra.clientHeight ?? rect.height,
+      getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      getRootNode() { let r = this; while (r.parentNode) r = r.parentNode; return r; },
+      ...extra,
+    };
+    rects.set(el, rect);
+    styles.set(el, { ...defaultStyle, ...style });
+    return el;
+  };
+  const append = (parent, child) => {
+    parent.childNodes.push(child);
+    child.parentNode = parent;
+    child.parentElement = parent.nodeType === 1 ? parent : null;
+  };
+  const html = mkEl('html', { x: 0, y: 0, width: 1280, height: 800 });
+  const body = mkEl('body', { x: 0, y: 0, width: 1280, height: 800 });
+  // 1. Nested scroll container (#pane) clipping bottom 50px of a 320x120 canvas (1px border -> padding box y: 108..346).
+  const pane = mkEl('div', { x: 20, y: 107, width: 400, height: 240 }, { overflowY: 'auto' }, { clientLeft: 1, clientTop: 1, clientWidth: 398, clientHeight: 238 });
+  const cNested = mkEl('canvas', { x: 30, y: 277, width: 320, height: 120 });
+  // 2. Shadow DOM scroll container clipping bottom 40px of a 320x120 canvas.
+  const hostEl = mkEl('div', { x: 440, y: 107, width: 400, height: 240 });
+  const shadowRoot = { nodeType: 11, host: hostEl, parentNode: null, childNodes: [], adoptedStyleSheets: [], styleSheets: [], addEventListener() {}, removeEventListener() {} };
+  hostEl.shadowRoot = shadowRoot;
+  const sbody = mkEl('div', { x: 440, y: 107, width: 400, height: 240 }, { overflowY: 'auto' }, { clientLeft: 1, clientTop: 1, clientWidth: 398, clientHeight: 238 });
+  const cShadow = mkEl('canvas', { x: 450, y: 266, width: 320, height: 120 });
+  // 3. Canvas fully scrolled outside its overflow container (still inside viewport!).
+  const cOff = mkEl('canvas', { x: 30, y: 400, width: 320, height: 120 });
+  // 4. position: absolute canvas inside static overflow:hidden wrapper -> must NOT be clipped by static wrapper.
+  const absWrap = mkEl('div', { x: 20, y: 500, width: 100, height: 40 }, { overflowX: 'hidden', overflowY: 'hidden', position: 'static' }, { clientWidth: 100, clientHeight: 40 });
+  const cAbs = mkEl('canvas', { x: 20, y: 500, width: 200, height: 90 }, { position: 'absolute' });
+  // 5. position: fixed canvas inside overflow:hidden parent -> must NOT be clipped by ordinary overflow parent.
+  const fixWrap = mkEl('div', { x: 20, y: 600, width: 100, height: 40 }, { overflowX: 'hidden', overflowY: 'hidden', position: 'relative' }, { clientWidth: 100, clientHeight: 40 });
+  const cFix = mkEl('canvas', { x: 20, y: 600, width: 200, height: 90 }, { position: 'fixed' });
+  // 6. Scaled ancestor (transform: scale(2)): 100x100 overflow:hidden container (2px border -> 96x96 padding box)
+  //    has 200x200 viewport box -> padding box maps to [504, 504, 192, 192], NOT unscaled [502, 502, 96, 96].
+  const scaleOuter = mkEl('div', { x: 500, y: 500, width: 200, height: 200 }, { transform: 'matrix(2, 0, 0, 2, 0, 0)' }, { offsetWidth: 100, offsetHeight: 100, clientWidth: 100, clientHeight: 100 });
+  const scaleClip = mkEl('div', { x: 500, y: 500, width: 200, height: 200 }, { overflowX: 'hidden', overflowY: 'hidden' }, { offsetWidth: 100, offsetHeight: 100, clientLeft: 2, clientTop: 2, clientWidth: 96, clientHeight: 96 });
+  const cScaled = mkEl('canvas', { x: 504, y: 504, width: 192, height: 240 }, {}, { offsetWidth: 96, offsetHeight: 120 });
+  // 7. Rotated ancestor: skip unscaled axis-aligned intersection rather than mis-clipping rotated coordinates.
+  const rotOuter = mkEl('div', { x: 800, y: 500, width: 140, height: 140 }, { transform: 'matrix(0.866, 0.5, -0.5, 0.866, 0, 0)' }, { offsetWidth: 100, offsetHeight: 100 });
+  const rotClip = mkEl('div', { x: 800, y: 500, width: 140, height: 140 }, { overflowX: 'hidden', overflowY: 'hidden' }, { offsetWidth: 100, offsetHeight: 100, clientWidth: 100, clientHeight: 100 });
+  const cRot = mkEl('canvas', { x: 800, y: 500, width: 140, height: 140 }, {}, { offsetWidth: 100, offsetHeight: 100 });
+
+  append(html, body);
+  append(body, pane); append(pane, cNested); append(pane, cOff);
+  append(body, hostEl); append(shadowRoot, sbody); append(sbody, cShadow);
+  append(body, absWrap); append(absWrap, cAbs);
+  append(body, fixWrap); append(fixWrap, cFix);
+  append(body, scaleOuter); append(scaleOuter, scaleClip); append(scaleClip, cScaled);
+  append(body, rotOuter); append(rotOuter, rotClip); append(rotClip, cRot);
+
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, pane, cNested, cOff, hostEl, shadowRoot, sbody, cShadow, absWrap, cAbs, fixWrap, cFix, scaleOuter, scaleClip, cScaled, rotOuter, rotClip, cRot]) n.ownerDocument = doc;
+  class FakeDOMMatrixReadOnly {
+    constructor(t) {
+      const m = /^matrix\(([^)]+)\)$/.exec(String(t || ''));
+      const [a = 1, b = 0, c = 0, d = 1] = m ? m[1].split(',').map(Number) : [];
+      Object.assign(this, { is2D: true, a, b, c, d });
+    }
+  }
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: el => styles.get(el) ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  const ctx = vm.createContext(win);
+  vm.runInContext('window = globalThis; top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('s-clip');
+  obs.snapshot([]);
+
+  const idOf = n => obs.idOfNode.call(n);
+  const nestedShape = obs.regionShape(idOf(cNested));
+  assert.deepEqual([...nestedShape.clip], [30, 277, 320, 69], 'nested overflow-y:auto container must clip bottom of canvas to container padding-box (108+238=346)');
+
+  const shadowShape = obs.regionShape(idOf(cShadow));
+  assert.deepEqual([...shadowShape.clip], [450, 266, 320, 80], 'Shadow DOM overflow-y:auto container must clip bottom of canvas to padding-box (108+238=346)');
+
+  assert.throws(() => obs.regionShape(idOf(cOff)), /mirror2 region offscreen/, 'canvas scrolled completely past its overflow container must throw offscreen');
+
+  const absShape = obs.regionShape(idOf(cAbs));
+  assert.deepEqual([...absShape.clip], [20, 500, 200, 90], 'position:absolute canvas must not be clipped by a position:static overflow ancestor');
+
+  const fixShape = obs.regionShape(idOf(cFix));
+  assert.deepEqual([...fixShape.clip], [20, 600, 200, 90], 'position:fixed canvas must not be clipped by an ordinary overflow ancestor');
+
+  const scaledShape = obs.regionShape(idOf(cScaled));
+  assert.deepEqual([...scaledShape.clip], [504, 504, 192, 192], 'overflow container under scale(2) ancestor must map padding box to viewport coordinates (192x192, not 96x96)');
+
+  const rotShape = obs.regionShape(idOf(cRot));
+  assert.deepEqual([...rotShape.clip], [800, 500, 140, 140], 'overflow container under rotated ancestor must not apply unscaled axis-aligned clip');
+
+  obs.dispose();
+});
+
+test('mirror2 observer regionBoxes skips visibility:hidden and opacity:0 regions including slotted and iframe ancestors and toggles cleanly', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver {
+    observe() {}
+    disconnect() {}
+  }
+  const HTML = 'http://www.w3.org/1999/xhtml';
+  const styles = new Map();
+  const rects = new Map();
+  const baseStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+    rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible',
+    fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+  };
+  const rect = (x, y, width, height) => ({ x, y, width, height, left: x, top: y, right: x + width, bottom: y + height });
+  const makeEl = (tag, doc, attrs = {}) => {
+    const el = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: HTML, isConnected: true,
+      ownerDocument: doc, parentNode: null, parentElement: null, childNodes: [],
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      getAttributeNames: () => Object.keys(attrs),
+      getAttribute: k => attrs[k] ?? null, hasAttribute: k => k in attrs,
+      getRootNode() { let cur = this; while (cur.parentNode) cur = cur.parentNode; return cur; },
+      matches: () => false,
+      getBoundingClientRect: () => rects.get(el) ?? rect(0, 0, 200, 120),
+      clientLeft: 0, clientTop: 0,
+      get clientWidth() { return (rects.get(el) ?? rect(0, 0, 200, 120)).width; },
+      get clientHeight() { return (rects.get(el) ?? rect(0, 0, 200, 120)).height; },
+      get offsetWidth() { return (rects.get(el) ?? rect(0, 0, 200, 120)).width; },
+      get offsetHeight() { return (rects.get(el) ?? rect(0, 0, 200, 120)).height; },
+      scrollLeft: 0, scrollTop: 0,
+    };
+    styles.set(el, { ...baseStyle });
+    return el;
+  };
+  const append = (parent, child) => {
+    child.parentNode = parent;
+    child.parentElement = parent.nodeType === 1 ? parent : null;
+    parent.childNodes.push(child);
+    return child;
+  };
+
+  const doc = {
+    nodeType: 9, childNodes: [], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: null,
+    getSelection: () => null, getElementsByTagName: () => [],
+    // Base coveredBy() hit-tests stacked regions; nothing stacks in this fixture.
+    elementsFromPoint: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  const html = makeEl('html', doc); html.parentNode = doc; doc.documentElement = html; doc.childNodes.push(html);
+  const body = append(html, makeEl('body', doc)); doc.body = body; doc.activeElement = body;
+
+  // 1. Visible canvas (control)
+  const visibleCanvas = append(body, makeEl('canvas', doc, { id: 'vis', width: '200', height: '120' }));
+  rects.set(visibleCanvas, rect(20, 20, 200, 120));
+
+  // 2. Hidden canvas (Figma logo pattern: visibility: hidden; opacity: 0)
+  const hiddenCanvas = append(body, makeEl('canvas', doc, { id: 'hid', width: '32', height: '48' }));
+  rects.set(hiddenCanvas, rect(40, 12, 32, 48));
+  styles.set(hiddenCanvas, { ...baseStyle, visibility: 'hidden', opacity: '0' });
+
+  // 3. Canvas inside opacity:0 ancestor (faded-out carousel slide)
+  const slideWrap = append(body, makeEl('div', doc, { id: 'slide' }));
+  const slideCanvas = append(slideWrap, makeEl('canvas', doc, { id: 'slide-c', width: '200', height: '120' }));
+  rects.set(slideCanvas, rect(240, 20, 200, 120));
+  styles.set(slideWrap, { ...baseStyle, opacity: '0' });
+
+  // 4. Visibility override: ancestor visibility:hidden, child canvas visibility:visible -> MUST stay admitted
+  const visParent = append(body, makeEl('div', doc, { id: 'vp' }));
+  styles.set(visParent, { ...baseStyle, visibility: 'hidden' });
+  const overrideCanvas = append(visParent, makeEl('canvas', doc, { id: 'override-c', width: '160', height: '90' }));
+  rects.set(overrideCanvas, rect(460, 20, 160, 90));
+
+  // 5. Slotted canvas inside shadow ancestor with opacity: 0
+  const shadowHost = append(body, makeEl('x-card', doc, { id: 'host' }));
+  const shadowRoot = { nodeType: 11, host: shadowHost, ownerDocument: doc, childNodes: [], adoptedStyleSheets: [], addEventListener() {}, removeEventListener() {} };
+  shadowHost.shadowRoot = shadowRoot;
+  const shadowBox = append(shadowRoot, makeEl('div', doc));
+  styles.set(shadowBox, { ...baseStyle, opacity: '0' });
+  const slotEl = append(shadowBox, makeEl('slot', doc));
+  const slottedCanvas = append(shadowHost, makeEl('canvas', doc, { id: 'slot-c', width: '140', height: '80' }));
+  slottedCanvas.assignedSlot = slotEl;
+  rects.set(slottedCanvas, rect(20, 180, 140, 80));
+
+  // 6. Canvas inside a same-origin child iframe whose <iframe> owner has visibility: hidden
+  const childDoc = {
+    nodeType: 9, childNodes: [], title: 'Child', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/child', location: { href: 'https://example.test/child', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: null,
+    getSelection: () => null, getElementsByTagName: () => [],
+    // Base coveredBy() hit-tests stacked regions; nothing stacks in this fixture.
+    elementsFromPoint: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  const childHtml = makeEl('html', childDoc); childHtml.parentNode = childDoc; childDoc.documentElement = childHtml; childDoc.childNodes.push(childHtml);
+  const childBody = append(childHtml, makeEl('body', childDoc)); childDoc.body = childBody;
+  const iframeCanvas = append(childBody, makeEl('canvas', childDoc, { id: 'frame-c', width: '120', height: '80' }));
+  rects.set(iframeCanvas, rect(10, 10, 120, 80));
+  const iframeEl = append(body, makeEl('iframe', doc, { id: 'subframe' }));
+  iframeEl.contentDocument = childDoc;
+  rects.set(iframeEl, rect(200, 180, 200, 140));
+  styles.set(iframeEl, { ...baseStyle, visibility: 'hidden' });
+
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: el => styles.get(el) ?? baseStyle,
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  const childWin = {
+    ...win, document: childDoc, innerWidth: 200, innerHeight: 140, frameElement: iframeEl, parent: null, top: null,
+    getComputedStyle: el => styles.get(el) ?? baseStyle,
+  };
+  childWin.window = childWin; childDoc.defaultView = childWin; iframeEl.contentWindow = childWin;
+  const ctx = vm.createContext(win);
+  const realWin = vm.runInContext('this.window = this; this.top = this; this.globalThis = this; this', ctx);
+  doc.defaultView = realWin;
+  childWin.parent = realWin;
+  childWin.top = realWin;
+
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = realWin.__charioxMirror2.get('s-invis');
+  try {
+    const snap = obs.snapshot([]);
+    const idByDomId = new Map(snap.nodes.filter(n => n.attrs?.id).map(n => [n.attrs.id, n.id]));
+
+    const initialIds = new Set(obs.regionBoxes().map(b => b.id));
+    assert.ok(initialIds.has(idByDomId.get('vis')), 'visible canvas must be admitted');
+    assert.ok(initialIds.has(idByDomId.get('override-c')), 'visibility:visible child inside visibility:hidden parent must remain admitted');
+    assert.ok(!initialIds.has(idByDomId.get('hid')), 'visibility:hidden + opacity:0 canvas must be omitted from regionBoxes');
+    assert.ok(!initialIds.has(idByDomId.get('slide-c')), 'canvas under opacity:0 ancestor must be omitted from regionBoxes');
+    assert.ok(!initialIds.has(idByDomId.get('slot-c')), 'slotted canvas under opacity:0 shadow ancestor must be omitted from regionBoxes');
+    assert.ok(!initialIds.has(idByDomId.get('frame-c')), 'canvas inside visibility:hidden iframe owner must be omitted from regionBoxes');
+
+    // Dynamic transition: reveal hidden slide & iframe, fade out control canvas -> regionBoxes reflects live visibility
+    styles.set(slideWrap, { ...baseStyle, opacity: '1' });
+    styles.set(iframeEl, { ...baseStyle, visibility: 'visible' });
+    styles.set(visibleCanvas, { ...baseStyle, opacity: '0' });
+    const afterIds = new Set(obs.regionBoxes().map(b => b.id));
+    assert.ok(afterIds.has(idByDomId.get('slide-c')), 'revealed slide canvas must be admitted');
+    assert.ok(afterIds.has(idByDomId.get('frame-c')), 'revealed iframe canvas must be admitted');
+    assert.ok(!afterIds.has(idByDomId.get('vis')), 'faded-out canvas must be omitted so its lease retires');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('scroll_to arms scroll-settled opaque tile capture for below-the-fold canvases when tileKeys is empty', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const world = { ref: 'W', sessionId: 'S', documentId: 'D1', connection: { isOpen: () => true } };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]), layoutRevisions: new Map(),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T', 'D1']]) },
+    mirrorTarget: async () => tab,
+  };
+  const stream = {
+    id: 's', scope: 'scope', tab_id: 't', issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null,
+    header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', tilesAt: Date.now(), tilesPending: false, hasOpaque: true, scrollTilesPending: false, movedAt: 0, inputAt: 0, chain: Promise.resolve(), world,
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  let wakes = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.wake()')) { wakes++; return true; }
+    if (expr.includes('.scrollTo(')) return [0, 1200];
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n9', box: [41, 20, 289, 221], foreign: false }];
+    if (expr.includes('.elementPixels(')) return { x: 0, y: 0, width: 289, height: 221, data_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP8z8DwnwEIGBgAAA/AAwH/a3cBAAAAAElFTkSuQmCC', opaque: true };
+    return [];
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  // 1. Viewer scrolls down to bring a below-the-fold <canvas> into view while tileKeys === '' and tilesAt is fresh.
+  const resolved = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 1200 } }, 'scope');
+  await resolved.perform();
+  assert.equal(stream.scrollTilesPending, true, 'scroll_to on a document with opaque nodes arms scrollTilesPending');
+  assert.ok(wakes >= 1, 'scroll_to wakes parked observer when opaque nodes exist');
+  // Mid-scroll (before SETTLE_MS) does not capture yet.
+  assert.equal(mirror.tilesDue(stream), false, 'scrollTilesPending waits until SETTLE_MS after scroll stops');
+
+  // Once SETTLE_MS elapses (even while tilesAt < TILE_REFRESH_MS and recentInput is still active), tilesDue wakes and captures.
+  stream.movedAt = Date.now() - 350;
+  stream.inputAt = Date.now();
+  assert.equal(mirror.tilesDue(stream), true, 'scrollTilesPending wakes tilesDue after SETTLE_MS even when tileKeys was empty and tilesAt is recent');
+  const tiles = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tiles.length, 1, 'below-the-fold canvas still is captured immediately after scroll settles');
+  assert.equal(tiles[0].node_id, 'n9');
+  assert.equal(stream.scrollTilesPending, false, 'scrollTilesPending clears once captured');
+
+  // 2. If another scroll arrives while tiles() is awaiting opaqueBoxes(), scrollTilesPending stays armed.
+  stream.scrollTilesPending = true;
+  stream.movedAt = Date.now() - 350;
+  const origEval = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.opaqueBoxes()')) { stream.movedAt = Date.now(); return []; }
+    return origEval(w, expr);
+  };
+  await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(stream.scrollTilesPending, true, 'newer scroll during opaqueBoxes keeps scrollTilesPending armed');
+  mirror.evaluate = origEval;
+  stream.scrollTilesPending = false;
+
+  // 3. A page with zero opaque nodes and zero child frames never arms scrollTilesPending.
+  stream.hasOpaque = false;
+  stream.tileKeys = '';
+  const resolvedNoOpaque = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 1500 } }, 'scope');
+  await resolvedNoOpaque.perform();
+  assert.equal(stream.scrollTilesPending, false, 'non-opaque pages do not arm scrollTilesPending');
+  stream.movedAt = Date.now() - 350;
+  assert.equal(mirror.tilesDue(stream), false);
+});
+
+test('observer reports defaultView scrollX/scrollY for quirks-mode child iframe documents on snapshot and drain', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const makeNode = (tag, parent, ownerDoc) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], children: [], parentNode: parent, ownerDocument: ownerDoc, isConnected: true,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: 640, scrollHeight: 420, clientWidth: 640, clientHeight: 420,
+      offsetWidth: 640, offsetHeight: 420,
+      getAttribute: () => null, hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 420, right: 640, bottom: 420 }),
+      matches: () => false, querySelectorAll: () => [],
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    return node;
+  };
+  const listeners = new Map();
+  const childWin = { scrollX: 90, scrollY: 420, innerWidth: 640, innerHeight: 420, addEventListener() {}, removeEventListener() {} };
+  const childDoc = {
+    nodeType: 9, compatMode: 'BackCompat', readyState: 'complete', title: '', baseURI: 'https://example.test/child.html',
+    location: { href: 'https://example.test/child.html', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    defaultView: childWin, activeElement: null, getElementsByTagName: () => [childHtml, childBody], getSelection: () => null,
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {},
+  };
+  const childHtml = makeNode('html', null, childDoc);
+  const childBody = makeNode('body', childHtml, childDoc);
+  childDoc.documentElement = childHtml; childDoc.body = childBody; childDoc.childNodes = [childHtml];
+  childDoc.scrollingElement = childBody;
+  childHtml.parentNode = childDoc;
+  childWin.document = childDoc;
+
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'host', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' }, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, getElementsByTagName: () => [html, body, iframe], addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+  };
+  const html = makeNode('html', null, doc);
+  const body = makeNode('body', html, doc);
+  const iframe = makeNode('iframe', body, doc);
+  iframe.contentDocument = childDoc;
+  childWin.frameElement = iframe;
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html];
+  html.parentNode = doc;
+
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout: () => {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  childWin.getComputedStyle = win.getComputedStyle;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const childHtmlRec = snap.nodes.find(n => n.tag === 'html' && n.parent !== 'n1');
+  assert.ok(childHtmlRec, 'child html record present');
+  assert.deepEqual([...(childHtmlRec.scroll ?? [])], [90, 420], 'initial snapshot captures quirks-mode child iframe scroll from defaultView');
+
+  // Scroll child iframe via window.scrollTo (documentElement.scrollTop stays 0 in quirks mode).
+  childWin.scrollX = 120; childWin.scrollY = 600;
+  for (const fn of listeners.get('scroll') ?? []) fn({ target: childDoc });
+  const delta = obs.drain(false);
+  // o#2304 (merged first): a child document's own scroll travels under the child document record's id, the id the
+  // viewer's scroll_to names, so its echo is suppressed; the viewer scrolls that document's view either way.
+  const childDocRec = snap.nodes.find(n => n.id === childHtmlRec.parent);
+  assert.equal(childDocRec?.kind, 'document', 'child html sits under the child document record');
+  const scrollOp = delta.ops.find(op => op.op === 'scroll' && op.id === childDocRec.id);
+  assert.ok(scrollOp, 'scroll op emitted for quirks-mode child iframe');
+  assert.deepEqual([...(scrollOp.scroll ?? [])], [120, 600], 'live drain captures quirks-mode child iframe scroll from defaultView');
+  obs.dispose();
+});
+
+test('mirror2 observer mirrors open Shadow DOM selections and handles cross-shadow select() with mask protection', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const makeNode = (nodeType, extra = {}) => ({
+    nodeType, childNodes: [], isConnected: true, attributes: [],
+    get firstChild() { return this.childNodes[0] ?? null; },
+    get nextSibling() {
+      const sibs = this.parentNode?.childNodes ?? [];
+      const i = sibs.indexOf(this);
+      return i >= 0 && i + 1 < sibs.length ? sibs[i + 1] : null;
+    },
+    getRootNode() { let cur = this; while (cur.parentNode) cur = cur.parentNode; return cur; },
+    ...extra,
+  });
+  const makeEl = (tag, extra = {}) => makeNode(1, {
+    localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    getAttribute: () => null, hasAttribute: () => false, matches: () => false,
+    getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: 200, bottom: 40, width: 200, height: 40 }),
+    getClientRects: () => [{ x: 0, y: 0, left: 0, top: 0, right: 200, bottom: 40, width: 200, height: 40 }],
+    clientWidth: 200, clientHeight: 40, offsetWidth: 200, offsetHeight: 40,
+    scrollLeft: 0, scrollTop: 0, scrollWidth: 200, scrollHeight: 40,
+    ...extra,
+  });
+  const makeText = (data, parent) => {
+    const t = makeNode(3, { data, length: data.length, parentNode: parent, parentElement: parent });
+    parent.childNodes.push(t);
+    return t;
+  };
+  const append = (parent, child) => { child.parentNode = parent; if (parent.nodeType === 1) child.parentElement = parent; parent.childNodes.push(child); return child; };
+
+  const html = makeEl('html'), head = append(html, makeEl('head')), body = append(html, makeEl('body'));
+  const lightDiv = append(body, makeEl('div'));
+  const lightText = makeText('LIGHT', lightDiv);
+  const maskEl = append(body, makeEl('input', { type: 'text', value: 'secret', validity: { customError: false } }));
+  const host = append(body, makeEl('div'));
+  const shadow = makeNode(11, { host, adoptedStyleSheets: [], styleSheets: [], addEventListener() {}, removeEventListener() {} });
+  host.shadowRoot = shadow;
+  const ed = append(shadow, makeEl('div', { isContentEditable: true, contentEditable: 'true' }));
+  const shadowText = makeText('ALPHA BETA', ed);
+  const plainSpan = append(shadow, makeEl('span', { isContentEditable: false }));
+  const plainText = makeText('PLAIN', plainSpan);
+  const afterDiv = append(body, makeEl('div'));
+  const afterText = makeText('AFTER', afterDiv);
+
+  const selectionState = {
+    rangeCount: 1,
+    isCollapsed: true,
+    anchorNode: body,
+    anchorOffset: 0,
+    focusNode: body,
+    focusOffset: 0,
+    direction: 'forward',
+    composed: null,
+    lastApplied: null,
+    getComposedRanges(opts) {
+      return opts?.shadowRoots?.includes(shadow) && this.composed ? [this.composed] : [];
+    },
+    setBaseAndExtent(a, ao, b, bo) { this.lastApplied = [a, ao, b, bo]; },
+  };
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => selectionState,
+    createRange: () => {
+      let sc = null, so = 0;
+      return {
+        setStart(n, o) { sc = n; so = o; },
+        setEnd() {},
+        collapse() {},
+        compareBoundaryPoints(_how, other) {
+          if (sc.getRootNode() !== other._sc.getRootNode()) throw new Error('WrongDocumentError');
+          return 0;
+        },
+        intersectsNode() { return false; },
+        get _sc() { return sc; },
+        get _so() { return so; },
+      };
+    },
+    getElementsByTagName: () => [html, head, body, lightDiv, maskEl, host, afterDiv],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, head, body, lightDiv, lightText, maskEl, host, shadow, ed, shadowText, plainSpan, plainText, afterDiv, afterText]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, Range: { START_TO_START: 0 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout: () => {},
+  };
+  const ctx = vm.createContext(win);
+  vm.runInContext('window = globalThis; top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('s1');
+  obs.protect.call(maskEl, null, 1);
+  const snap = obs.snapshot([]);
+  const idOf = text => snap.nodes.find(n => n.kind === 'text' && n.text === text)?.id;
+  const lightId = idOf('LIGHT'), shadowId = idOf('ALPHA BETA'), plainId = idOf('PLAIN'), afterId = idOf('AFTER');
+  assert.ok(snap.nodes.some(n => n.kind === 'mask'), 'protected input is mirrored as mask');
+  assert.ok(lightId && shadowId && plainId && afterId);
+
+  // 1. Forward non-collapsed selection inside open ShadowRoot
+  selectionState.direction = 'forward';
+  selectionState.composed = { startContainer: shadowText, startOffset: 6, endContainer: shadowText, endOffset: 10, collapsed: false };
+  const s1 = obs.drain(false);
+  assert.deepEqual({ ...s1.selection }, { anchor_id: shadowId, anchor_offset: 6, focus_id: shadowId, focus_offset: 10 });
+
+  // 2. Backward selection inside open ShadowRoot preserves direction
+  selectionState.direction = 'backward';
+  selectionState.composed = { startContainer: shadowText, startOffset: 0, endContainer: shadowText, endOffset: 5, collapsed: false };
+  const s2 = obs.drain(false);
+  assert.deepEqual({ ...s2.selection }, { anchor_id: shadowId, anchor_offset: 5, focus_id: shadowId, focus_offset: 0 });
+
+  // 3. Collapsed caret inside Shadow DOM contenteditable is mirrored; non-editable collapsed click is not
+  selectionState.direction = 'forward';
+  selectionState.composed = { startContainer: shadowText, startOffset: 3, endContainer: shadowText, endOffset: 3, collapsed: true };
+  assert.deepEqual({ ...obs.drain(false).selection }, { anchor_id: shadowId, anchor_offset: 3, focus_id: shadowId, focus_offset: 3 });
+  selectionState.composed = { startContainer: plainText, startOffset: 2, endContainer: plainText, endOffset: 2, collapsed: true };
+  assert.equal(obs.drain(false).selection, null);
+
+  // 4. Cross-shadow select() succeeds when no mask lies between endpoints (shadow -> after light text)
+  assert.equal(obs.select({ anchor_id: shadowId, anchor_offset: 2, focus_id: afterId, focus_offset: 4 }), true);
+  assert.deepEqual([...selectionState.lastApplied], [shadowText, 2, afterText, 4]);
+
+  // 5. Cross-shadow select() STILL refuses when a protected mask lies between endpoints (light -> shadow across maskEl)
+  assert.throws(
+    () => obs.select({ anchor_id: lightId, anchor_offset: 0, focus_id: shadowId, focus_offset: 5 }),
+    /mirror2 selection intersects protected content/,
+  );
+  // And in reverse order (shadow -> light across maskEl)
+  assert.throws(
+    () => obs.select({ anchor_id: shadowId, anchor_offset: 5, focus_id: lightId, focus_offset: 0 }),
+    /mirror2 selection intersects protected content/,
+  );
+  obs.dispose();
+});
+
+test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_element_reference and skips detached hover moves', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { BrowserActionError } = await import('./browser-controller-actions.mjs');
+  const { isTrustedStaleReferenceError } = await import('./browser-controller-cdp.mjs');
+  let mode = 'stale';
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression.includes('.ancestry(')) return { result: { value: ['n1'] } };
+        if (mode === 'stale') return { exceptionDetails: { exception: { description: 'Error: mirror2 stale node' } } };
+        if (mode === 'invisible') return { exceptionDetails: { exception: { description: 'Error: mirror2 invisible node' } } };
+        return { result: { value: { x: 20, y: 12, visible: true } } };
+      }
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      return {};
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+    },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm-stale', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.introduced = new Map([['n1', 1]]);
+  stream.identity = new Map();
+  stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  stream.frameSlots.set(1, { slot: 1, owner: 'n9', hostSlot: 0, child: { connection, sessionId: 's1', contextId: 2, ref: 'obs', frame: { id: 'C', loaderId: 'DC' } } });
+  service.streams.set('m-stale', stream);
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+  const isStaleRef = error => error instanceof BrowserActionError && error.code === 'stale_element_reference' && isTrustedStaleReferenceError(error);
+  try {
+    // Detached node on click (top document and child frame) throws trusted stale_element_reference so viewer re-aims.
+    await assert.rejects(
+      service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } }, 'owner'),
+      isStaleRef,
+      'top-doc detached click target must surface trusted stale_element_reference',
+    );
+    await assert.rejects(
+      service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'click', node_id: 'n1000000001', x: 5, y: 5 } }, 'owner'),
+      isStaleRef,
+      'child-frame detached click target must surface trusted stale_element_reference',
+    );
+    // Detached node on focus/set perform() also maps to trusted stale_element_reference.
+    const focusResolved = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'focus', node_id: 'n1' } }, 'owner');
+    await assert.rejects(focusResolved.perform(), isStaleRef, 'detached focus target must surface trusted stale_element_reference');
+    const setResolved = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'set', node_id: 'n1', value: '5' } }, 'owner');
+    await assert.rejects(setResolved.perform(), isStaleRef, 'detached set target must surface trusted stale_element_reference');
+    // Detached node on hover move silently skips instead of failing with an input error.
+    const movedTop = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'move', node_id: 'n1', x: 5, y: 5 } }, 'owner');
+    assert.equal(typeof movedTop.perform, 'function');
+    assert.equal(movedTop.input, undefined, 'top-doc hover move on detached node must skip silently');
+    const movedFrame = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'move', node_id: 'n1000000001', x: 5, y: 5 } }, 'owner');
+    assert.equal(movedFrame.input, undefined, 'child-frame hover move on detached node must skip silently');
+    // Non-stale observer refusals (e.g. invisible_node) keep existing observation-unavailable refusal, never stale_element_reference.
+    mode = 'invisible';
+    await assert.rejects(
+      service.v2.resolveInput(stream, tab, { subscription_id: 'm-stale', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } }, 'owner'),
+      error => !(error instanceof BrowserActionError) && error.mirrorReason === 'invisible_node',
+      'invisible_node must remain an ordinary mirror observation refusal',
+    );
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
 });

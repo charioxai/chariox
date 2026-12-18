@@ -16,6 +16,8 @@ mod app_connection_broker;
 pub(crate) mod app_control;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_dev_push;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod app_device_camera_broker;
 pub(crate) mod app_event_pump;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_broker;
@@ -36,6 +38,7 @@ pub(crate) mod app_lifecycle;
 pub(crate) mod app_lock;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_log_broker;
+pub(crate) mod app_memory_pressure;
 pub(crate) mod app_oauth;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_on_demand;
@@ -61,6 +64,7 @@ pub(crate) mod app_wake_pump;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_worker;
 mod app_workspace_broker;
+pub(crate) mod assistant_view;
 pub(crate) mod bounded_process;
 pub(crate) mod browser_artifact;
 pub(crate) mod browser_controller_action;
@@ -161,7 +165,7 @@ pub(crate) mod provider_catalog_control;
 pub mod provider_launch_executor;
 mod provider_login_input;
 mod provider_login_terminal;
-mod provider_login_vault_entry;
+pub(crate) mod provider_login_vault_entry;
 pub(crate) mod provider_process_control;
 pub(crate) mod provider_run_control;
 pub(crate) mod provider_usage_refresh;
@@ -192,6 +196,7 @@ pub(crate) mod slice_command_executor;
 pub(crate) mod stall_watchdog;
 pub(crate) mod start_gate;
 pub(crate) mod state;
+pub(crate) mod store;
 pub(crate) mod terminal_command_catalog;
 pub mod terminal_output_executor;
 pub(crate) mod terminal_pairings;

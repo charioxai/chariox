@@ -1,5 +1,5 @@
-//! `room create` (also `session create|new`) and `room delete`: an agent makes Rooms of its own
-//! and removes only those. Who may do either is the kernel's call, in `room_agent_admission`.
+//! `room create` (also `session create|new`) and `room delete`: an owner's agent creates Rooms
+//! and deletes any of the owner's Rooms. Who may do either is the kernel's call, in `room_agent_admission`.
 use super::result::meta_command_error;
 use super::*;
 use crate::session::{CreateSessionRequest, SessionAgentDefaults, SessionProjectSelection};

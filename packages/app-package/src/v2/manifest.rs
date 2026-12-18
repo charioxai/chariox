@@ -119,7 +119,9 @@ pub struct ManifestV2 {
     pub idempotent_tools: Vec<String>,
     pub runtime: RuntimeV2,
     pub build: Build,
-    pub ui: Ui,
+    /// Optional UI entry; omitted for headless/background Apps without a view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<Ui>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,8 +150,8 @@ impl ManifestV2 {
         features.extend(self.ui_actions.as_ref().map(|_| RequiredFeature::UiActions));
         features.extend(
             self.ui
-                .agent_panel
                 .as_ref()
+                .and_then(|ui| ui.agent_panel.as_ref())
                 .map(|_| RequiredFeature::AgentPanel),
         );
         if !self.capabilities.connections.is_empty() {
@@ -287,21 +289,24 @@ impl ManifestV2 {
                 "requiredFeatures must list exactly the features the package uses, sorted",
             ));
         }
-        validate_path(&self.ui.entry, limits)?;
-        if !self.ui.entry.starts_with("ui/") || !self.ui.entry.ends_with(".html") {
-            return Err(invalid("UI entry must be HTML inside ui/"));
+        if let Some(ui) = &self.ui {
+            validate_path(&ui.entry, limits)?;
+            if !ui.entry.starts_with("ui/") || !ui.entry.ends_with(".html") {
+                return Err(invalid("UI entry must be HTML inside ui/"));
+            }
+            if ui
+                .agent_panel
+                .as_ref()
+                .is_some_and(|panel| !panel.size_valid())
+            {
+                return Err(invalid(
+                    "ui.agentPanel needs a size of 120 to 1200 CSS pixels (none/hidden/inline-prompt take no size)",
+                ));
+            }
+            ui.validate_links()?;
+        } else if self.ui_actions.is_some() {
+            return Err(invalid("uiActions requires a ui entry"));
         }
-        if self
-            .ui
-            .agent_panel
-            .as_ref()
-            .is_some_and(|panel| !panel.size_valid())
-        {
-            return Err(invalid(
-                "ui.agentPanel needs a size of 120 to 1200 CSS pixels (none/hidden/inline-prompt take no size)",
-            ));
-        }
-        self.ui.validate_links()?;
         let language_ok = !self.build.language.is_empty()
             && self.build.language.len() <= 32
             && self
@@ -348,7 +353,10 @@ impl ManifestV2 {
     }
 
     pub(crate) fn required_paths(&self) -> Vec<&str> {
-        let mut paths = vec![self.runtime.entry_path(), self.ui.entry.as_str()];
+        let mut paths = vec![self.runtime.entry_path()];
+        if let Some(ui) = &self.ui {
+            paths.push(ui.entry.as_str());
+        }
         paths.extend(self.declaration_paths());
         paths.extend(self.icon.as_deref());
         if let Some(migrations) = &self.migrations {

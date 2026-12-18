@@ -1,5 +1,7 @@
 mod agent;
 mod capability;
+mod phone;
+mod service;
 mod system;
 mod workflow;
 
@@ -11,6 +13,8 @@ const COMMAND_GROUPS: &[&[MetaCommandDoc]] = &[
     agent::COMMANDS,
     workflow::COMMANDS,
     capability::COMMANDS,
+    phone::COMMANDS,
+    service::COMMANDS,
     system::COMMANDS,
 ];
 

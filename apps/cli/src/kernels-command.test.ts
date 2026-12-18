@@ -420,6 +420,9 @@ test("--help answers with usage and exit 0 for every agent command; bare termina
       [["request", "--help"], /Usage: chariox request/],
       [["kernels", "--help"], /Usage: chariox kernels/],
       [["terminal", "open", "--help"], /Usage: chariox terminal open/],
+      // Row 514: a command's help says what it does, so exec states what ends with the command and --detach.
+      [["exec", "--help"], /Usage: chariox exec [^]*\n {2}run argv after -- [^]*Everything the command starts ends when the command exits[^]*--detach instead starts it on the kernel as your job/],
+      [["jobs", "show", "--help"], /Usage: chariox jobs show [^]*\n {2}the job, the end of its output/],
       [["terminal", "--help"], /chariox terminal \[--session[^]*chariox terminal open\|/],
     ] as const) {
       printed.length = 0
@@ -446,6 +449,43 @@ test("exec place sends exec_place to this kernel and names the target in the ope
   } finally { console.log = log; await kernel.close() }
   assert.deepEqual(seen, [{ operation: { session: "room-1", operation: "exec_place", exec_id: "exec-held", kernel: "b3", directory: "/srv/work" }, kernel: undefined }])
   assert.deepEqual(JSON.parse(printed.at(-1)!), { exec_id: "exec-held" })
+})
+
+test("exec --detach starts the command as the owner's job on the kernel and prints it at once", async () => {
+  const seen: unknown[] = []
+  const job = { job_id: "job-7", agent_id: "owner", command: "make serve", state: "starting", placement: "local", started_at_ms: 1, deleted: false }
+  const kernel = await startFakeKernel((socket, frame) => {
+    seen.push(frame.request.RunCommand)
+    replyWith(socket, frame, { response: { RunCommand: { result: { result: "job_started", job } } } })
+  })
+  const printed: string[] = []
+  const written: string[] = []
+  const log = console.log
+  const write = process.stderr.write.bind(process.stderr)
+  console.log = (line: string) => { printed.push(line) }
+  process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true }) as typeof process.stderr.write
+  try {
+    await runKernelsCommand(["exec", "--detach", "--directory", "/srv/app", "--timeout", "600", "--socket", kernel.path, "--", "make", "serve"])
+  } finally { console.log = log; process.stderr.write = write; await kernel.close() }
+  assert.deepEqual(seen, [{ target: { kind: "kernel" }, operation: { operation: "job_run", command: ["make", "serve"], directory: "/srv/app", timeout_s: 600 } }])
+  assert.deepEqual(JSON.parse(printed.at(-1)!), { job })
+  assert.match(written.join(""), /started job job-7; it runs on after this call\. Read it with chariox jobs show job-7/)
+})
+
+test("exec --detach takes no Room and no stdin: a usage error that sends nothing", async () => {
+  let sent = 0
+  const kernel = await startFakeKernel(() => { sent += 1 })
+  const written: string[] = []
+  const write = process.stderr.write.bind(process.stderr)
+  process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true }) as typeof process.stderr.write
+  const code = process.exitCode
+  try {
+    for (const extra of [["--session", "room-1"], ["--workspace", "/srv"], ["--stdin"]]) {
+      await runKernelsCommand(["exec", "--detach", ...extra, "--socket", kernel.path, "--", "true"])
+    }
+  } finally { process.stderr.write = write; process.exitCode = code; await kernel.close() }
+  assert.equal(sent, 0)
+  assert.equal(written.join("").match(/"code":"usage"/g)?.length, 3)
 })
 
 test("exec place without a target kernel is a usage error and sends nothing", async () => {
@@ -541,8 +581,8 @@ test("kernels without an agent credential, or with an explicit --socket, still u
   } finally { console.log = log; await grantSocket.close() }
 })
 
-test("a process the kernel cannot confirm, inside an agent's shell, is told what works and is not told to retry", () => {
-  const kernelText = "The kernel could not confirm this process just now; access has not changed. Retry in a few seconds."
+test("a process the kernel cannot confirm, inside an agent's shell, distinguishes missing token from grant-socket path", () => {
+  const kernelText = "The kernel could not confirm this process or its host ancestry (for example, an ancestor process could not be inspected due to sandbox confinement, non-dumpable or hidden process visibility, or kernel shutdown); access has not changed. Run this command from an ordinary host shell outside that confinement, pass --holder-pid with a visible host ancestor PID, or connect through an authenticated kernel endpoint."
   const unconfirmed = () => failureOf(new LocalIpcError("handle kernel response", kernelText, "kernel_access_unconfirmed"))
   const names = ["CHARIOX_KERNEL_URL", "CHARIOX_KERNEL_STATE_CONFINED", "CHARIOX_AGENT_CLI_TOKEN"] as const
   const previous = names.map(name => process.env[name])
@@ -560,6 +600,20 @@ test("a process the kernel cannot confirm, inside an agent's shell, is told what
       assert.match(failure.message, /CHARIOX_AGENT_CLI_TOKEN/)
       assert.match(failure.message, /chariox access request/)
       assert.doesNotMatch(failure.message, /retry/i, "retrying cannot help here")
+    }
+    // Row 771: when CHARIOX_AGENT_CLI_TOKEN is present in an agent's shell, the refusal names the Unix grant
+    // socket path instead of falsely claiming the token is missing.
+    for (const agentShell of [
+      { CHARIOX_KERNEL_URL: "ws://127.0.0.1:43118", CHARIOX_AGENT_CLI_TOKEN: "agent-token-present" },
+      { CHARIOX_KERNEL_STATE_CONFINED: "1", CHARIOX_AGENT_CLI_TOKEN: "agent-token-present" },
+    ]) {
+      for (const name of names) delete process.env[name]
+      Object.assign(process.env, agentShell)
+      const failure = unconfirmed()
+      assert.equal(failure.code, "kernel_access_unconfirmed")
+      assert.match(failure.message, /Unix grant socket/)
+      assert.doesNotMatch(failure.message, /without that agent's credential/i)
+      assert.doesNotMatch(failure.message, /retry/i)
     }
   } finally {
     names.forEach((name, index) => { if (previous[index] === undefined) delete process.env[name]; else process.env[name] = previous[index] })

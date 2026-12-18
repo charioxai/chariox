@@ -1,0 +1,162 @@
+//! Row 1248: an agent's reply text while it streams, for reading it aloud as it is written. The provider output
+//! fan-out publishes every reply chunk here; with nobody listening, publishing costs one atomic load.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use tokio::sync::broadcast;
+
+const LISTENER_BUFFER: usize = 1024;
+
+/// One piece of an agent's reply. `replaces` carries the whole text of its `merge_key` so far instead of an addition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyText {
+    pub merge_key: Option<String>,
+    pub text: String,
+    pub replaces: bool,
+}
+
+#[derive(Default)]
+pub struct ReplyListeners {
+    listeners: Mutex<HashMap<(String, String), broadcast::Sender<ReplyText>>>,
+    /// Agents with at least one listener entry; zero lets publishing skip the lock.
+    listened: AtomicUsize,
+}
+
+impl ReplyListeners {
+    fn listeners(&self) -> MutexGuard<'_, HashMap<(String, String), broadcast::Sender<ReplyText>>> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Every reply chunk of `agent_id` in `session_id` from now on.
+    pub fn listen(&self, session_id: &str, agent_id: &str) -> broadcast::Receiver<ReplyText> {
+        let mut listeners = self.listeners();
+        let receiver = listeners
+            .entry((session_id.to_owned(), agent_id.to_owned()))
+            .or_insert_with(|| broadcast::channel(LISTENER_BUFFER).0)
+            .subscribe();
+        self.listened.store(listeners.len(), Ordering::SeqCst);
+        receiver
+    }
+
+    pub fn publish(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        merge_key: Option<&str>,
+        bytes: &[u8],
+        replaces: bool,
+    ) {
+        if self.listened.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut listeners = self.listeners();
+        let key = (session_id.to_owned(), agent_id.to_owned());
+        let Some(sender) = listeners.get(&key) else {
+            return;
+        };
+        let delivered = sender.send(ReplyText {
+            merge_key: merge_key.map(str::to_owned),
+            text: String::from_utf8_lossy(bytes).into_owned(),
+            replaces,
+        });
+        if delivered.is_err() {
+            // Every listener went away.
+            listeners.remove(&key);
+            self.listened.store(listeners.len(), Ordering::SeqCst);
+        }
+    }
+}
+
+/// Splits a reply into sentences to speak as soon as each is complete. It remembers how far each merge key has been
+/// handed out, so a replacement only yields what is new.
+#[derive(Default)]
+pub struct SentenceSplitter {
+    texts: HashMap<Option<String>, (String, usize)>,
+    order: Vec<Option<String>>,
+}
+
+impl SentenceSplitter {
+    /// The sentences this piece completes.
+    pub fn push(&mut self, piece: &ReplyText) -> Vec<String> {
+        if !self.texts.contains_key(&piece.merge_key) {
+            self.order.push(piece.merge_key.clone());
+        }
+        let (text, handed) = self.texts.entry(piece.merge_key.clone()).or_default();
+        if piece.replaces {
+            if !piece.text.starts_with(text.as_str()) {
+                // A rewrite of what was already spoken: speak from where the new text differs.
+                let same = text
+                    .char_indices()
+                    .zip(piece.text.chars())
+                    .take_while(|((_, a), b)| a == b)
+                    .last()
+                    .map(|((index, a), _)| index + a.len_utf8())
+                    .unwrap_or(0);
+                // Say the changed sentence again from its start.
+                *handed = (*handed).min(last_sentence_boundary(&piece.text, same));
+            }
+            *text = piece.text.clone();
+        } else {
+            text.push_str(&piece.text);
+        }
+        let mut sentences = Vec::new();
+        while let Some(end) = sentence_end(&text[*handed..]) {
+            let sentence = text[*handed..*handed + end].trim();
+            if !sentence.is_empty() {
+                sentences.push(sentence.to_owned());
+            }
+            *handed += end;
+        }
+        sentences
+    }
+
+    /// What is left unsaid once the reply went quiet, in the order the reply wrote it.
+    pub fn flush(&mut self) -> Vec<String> {
+        let mut rest = Vec::new();
+        for key in &self.order {
+            if let Some((text, handed)) = self.texts.get_mut(key) {
+                let tail = text[*handed..].trim();
+                if !tail.is_empty() {
+                    rest.push(tail.to_owned());
+                }
+                *handed = text.len();
+            }
+        }
+        rest
+    }
+}
+
+/// Where the last sentence that ends at or before `limit` ends; 0 when none does.
+fn last_sentence_boundary(text: &str, limit: usize) -> usize {
+    let mut boundary = 0;
+    while let Some(end) = sentence_end(&text[boundary..]) {
+        if boundary + end > limit {
+            break;
+        }
+        boundary += end;
+    }
+    boundary
+}
+
+/// The byte length of the first complete sentence: up to `.`, `!`, `?` or `:` followed by whitespace, or a blank line.
+fn sentence_end(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let next = chars.peek().map(|(_, next)| *next);
+        match (ch, next) {
+            ('.' | '!' | '?' | ':', Some(next)) if next.is_whitespace() => {
+                return Some(index + ch.len_utf8())
+            }
+            ('\n', Some('\n')) => return Some(index + 2),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[path = "replies_tests.rs"]
+mod tests;

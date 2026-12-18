@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,9 @@ pub struct Capabilities {
     /// empty so manifests without voice requirements stay byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voice: Vec<VoiceCapability>,
+    /// Access to this machine's kernel Camera device service (built-in Camera App).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_camera: bool,
 }
 
 /// Orthogonal voice capabilities a provider can advertise and an App can require.
@@ -321,6 +324,61 @@ pub struct CredentialRoute {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub redirect_hosts: Vec<String>,
+    /// Per-root-field safety policy for a GraphQL `POST` route. When present,
+    /// the kernel broker parses every request body before reading the account's
+    /// Vault entry or connecting, resolves `operationName`, aliases and root
+    /// fragments, and refuses any unlisted root field (never falling back to
+    /// `safety`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql: Option<GraphqlRoute>,
+}
+
+/// Root-field allow-list for a GraphQL `POST` route, separated by GraphQL
+/// operation type (`query` vs `mutation`). Subscriptions are never allowed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphqlRoute {
+    /// Allowed `query` root fields and their required safety.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub queries: BTreeMap<String, RouteSafety>,
+    /// Allowed `mutation` root fields and their required safety.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mutations: BTreeMap<String, RouteSafety>,
+}
+
+impl GraphqlRoute {
+    pub fn max_safety(&self) -> Option<RouteSafety> {
+        self.queries
+            .values()
+            .chain(self.mutations.values())
+            .copied()
+            .max()
+    }
+
+    pub(crate) fn validate(&self, route_safety: RouteSafety) -> Result<()> {
+        let total = self.queries.len().saturating_add(self.mutations.len());
+        if total == 0 || total > MAX_GRAPHQL_FIELDS {
+            return Err(invalid_manifest(
+                "graphql routes must declare 1 to 128 root fields",
+            ));
+        }
+        if !self
+            .queries
+            .keys()
+            .chain(self.mutations.keys())
+            .all(|name| valid_graphql_field_name(name))
+        {
+            return Err(invalid_manifest(
+                "graphql root field names must be valid non-introspection GraphQL names",
+            ));
+        }
+        if self.max_safety() != Some(route_safety) {
+            return Err(invalid_manifest(
+                "graphql route safety must equal the highest safety of its declared fields",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Ordered: a binding that allows `Write` also allows `Read`.
@@ -336,6 +394,8 @@ pub enum RouteSafety {
 const MAX_CREDENTIAL_ROUTES: usize = 128;
 /// Redirect host suffixes one route may declare.
 const MAX_REDIRECT_HOSTS: usize = 4;
+/// Root fields one GraphQL route may declare across queries and mutations.
+const MAX_GRAPHQL_FIELDS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -786,6 +846,14 @@ impl NetworkDestination {
                     "redirectHosts belong to a read route and are host suffixes like *.example.com",
                 ));
             }
+            if let Some(graphql) = &route.graphql {
+                if route.method != HttpMethod::Post || !route.redirect_hosts.is_empty() {
+                    return Err(invalid_manifest(
+                        "graphql field policies belong only to POST routes without redirectHosts",
+                    ));
+                }
+                graphql.validate(route.safety)?;
+            }
         }
         let methods: BTreeSet<_> = self.routes.iter().map(|route| route.method).collect();
         if methods != self.methods.iter().copied().collect() {
@@ -814,6 +882,19 @@ fn redirect_host(pattern: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
+}
+
+/// Valid GraphQL `Name` (`/[_A-Za-z][_0-9A-Za-z]*/`), bounded and excluding
+/// reserved `__*` introspection names.
+fn valid_graphql_field_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && !name.starts_with("__")
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 /// `/a/{b}/c`: segments are literal or one `{name}`; no query, fragment,
@@ -1032,6 +1113,7 @@ mod credential_tests {
                     path: (*path).into(),
                     safety: *safety,
                     redirect_hosts: Vec::new(),
+                    graphql: None,
                 })
                 .collect(),
         }
@@ -1142,6 +1224,72 @@ mod credential_tests {
         )
         .validate_credential()
         .is_err());
+    }
+
+    #[test]
+    fn a_graphql_post_route_declares_bounded_root_fields_matching_its_route_safety() {
+        let mut dest = destination(&[(HttpMethod::Post, "/graphql", RouteSafety::Destructive)]);
+        dest.routes[0].graphql = Some(GraphqlRoute {
+            queries: BTreeMap::from([("repository".into(), RouteSafety::Read)]),
+            mutations: BTreeMap::from([
+                ("removeLabelsFromLabelable".into(), RouteSafety::Write),
+                ("updateRefs".into(), RouteSafety::Destructive),
+            ]),
+        });
+        dest.validate_credential().unwrap();
+        let json = serde_json::to_string(&dest.routes[0]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CredentialRoute>(&json).unwrap(),
+            dest.routes[0]
+        );
+
+        // Route without graphql omits the key so existing manifests stay byte-for-byte stable.
+        let plain = destination(&[(HttpMethod::Get, "/user", RouteSafety::Read)]);
+        assert!(!serde_json::to_string(&plain.routes[0])
+            .unwrap()
+            .contains("graphql"));
+
+        // Mismatched route safety (understating destructive as write, or overstating read as write).
+        let mut under = dest.clone();
+        under.routes[0].safety = RouteSafety::Write;
+        assert!(under.validate_credential().is_err());
+
+        let mut over = destination(&[(HttpMethod::Post, "/graphql", RouteSafety::Write)]);
+        over.routes[0].graphql = Some(GraphqlRoute {
+            queries: BTreeMap::from([("viewer".into(), RouteSafety::Read)]),
+            mutations: BTreeMap::new(),
+        });
+        assert!(over.validate_credential().is_err());
+
+        // Non-POST route, empty fields, invalid field name, or introspection field.
+        let mut get_gql = destination(&[(HttpMethod::Get, "/graphql", RouteSafety::Read)]);
+        get_gql.routes[0].graphql = Some(GraphqlRoute {
+            queries: BTreeMap::from([("viewer".into(), RouteSafety::Read)]),
+            mutations: BTreeMap::new(),
+        });
+        assert!(get_gql.validate_credential().is_err());
+
+        for bad in [
+            GraphqlRoute::default(),
+            GraphqlRoute {
+                queries: BTreeMap::from([("__schema".into(), RouteSafety::Read)]),
+                mutations: BTreeMap::new(),
+            },
+            GraphqlRoute {
+                queries: BTreeMap::from([("bad-name".into(), RouteSafety::Read)]),
+                mutations: BTreeMap::new(),
+            },
+            GraphqlRoute {
+                queries: (0..=MAX_GRAPHQL_FIELDS)
+                    .map(|i| (format!("f_{i}"), RouteSafety::Read))
+                    .collect(),
+                mutations: BTreeMap::new(),
+            },
+        ] {
+            let mut candidate = destination(&[(HttpMethod::Post, "/graphql", RouteSafety::Read)]);
+            candidate.routes[0].graphql = Some(bad);
+            assert!(candidate.validate_credential().is_err());
+        }
     }
 }
 
@@ -1314,6 +1462,7 @@ mod workspace_tests {
                     path: "/user".into(),
                     safety: RouteSafety::Read,
                     redirect_hosts: Vec::new(),
+                    graphql: None,
                 })
                 .into_iter()
                 .collect(),

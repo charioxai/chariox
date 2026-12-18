@@ -99,8 +99,9 @@ impl KernelRuntimeState {
                 let source = self.ensure_device_source()?;
                 let at = unix_epoch_ms();
                 self.durable_state_store()
-                    .notify(NotificationOperation::EmitDeviceEvent {
+                    .notify(NotificationOperation::EmitKernelEvent {
                         source_id: source.source_id,
+                        after: None,
                         occurrence_id: format!(
                             "device:{}:{at}:{:08x}",
                             event.name(),

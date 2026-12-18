@@ -1455,10 +1455,7 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
             false,
             "for this request's first turn only, until that turn ends,",
         ),
-        (
-            true,
-            "for this request and its continuations after waits, until the work ends,",
-        ),
+        (true, "for this request, until the work ends,"),
     ] {
         let f = fixture_with_options(None, room_tools);
         let grant_id = f.state.insert_access_grant_for_test(&f.request.session_id);
@@ -1472,20 +1469,44 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
             prompt.title
         );
         let (scope, request) = prompt.message.split_once("\n\n").unwrap();
+        let agent_name = &prompt.sudo_request.as_ref().unwrap().agent_name;
         assert!(
             !scope.contains("critical approvals")
-                && scope.starts_with(
-                    "Sudo covers privileged operations and covered provider gates across this kernel "
-                )
+                && !scope.to_ascii_lowercase().contains("kernel")
+                && !scope.to_ascii_lowercase().contains("owner")
+                && scope.starts_with(&format!(
+                    "Sudo lets {agent_name} run privileged commands on this machine "
+                ))
                 && scope.contains(lifetime)
-                && scope.contains("the window expires or the owner revokes it")
-                && scope.contains("The owner still answers approval cards")
-                && scope.ends_with("unrelated prompts stay outside it."),
+                && scope.contains("the window runs out or you revoke it")
+                && scope.ends_with("You still answer any other approval cards."),
             "room tools {room_tools}: {scope}"
         );
         assert!(request.starts_with("Agent: "), "{request}");
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn row_1092_sudo_approval_card_names_target_machine_when_configured() {
+    let f = fixture();
+    let mut cfg = f.state.owned.config_projection.snapshot();
+    cfg.machine_name_for_tests = Some("b3".into());
+    f.state.owned.config_projection.update(cfg);
+    let grant_id = f.state.insert_access_grant_for_test(&f.request.session_id);
+    let request = external_request(&f);
+    let state = f.state.clone();
+    let task = tokio::spawn(async move { state.request_kernel_sudo(&grant_id, request).await });
+    let prompt = popup(&f.state).await;
+    assert!(
+        prompt.title.ends_with("run one request with sudo on b3"),
+        "{}",
+        prompt.title
+    );
+    let (scope, details) = prompt.message.split_once("\n\n").unwrap();
+    assert!(scope.contains("run privileged commands on b3 "), "{scope}");
+    assert!(details.starts_with("Machine: b3\nAgent: "), "{details}");
+    task.abort();
 }
 
 #[tokio::test]
@@ -1533,7 +1554,9 @@ async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt()
         .contains(&format!("Agent: {}", presentation.agent_name)));
     assert!(legacy
         .message
-        .contains(&format!("Session: {}", presentation.session_name)));
+        .contains(&format!("Room: {}", presentation.session_name)));
+    assert!(!prompt.title.to_ascii_lowercase().contains("kernel"));
+    assert!(!prompt.message.to_ascii_lowercase().contains("kernel"));
     // Before approval the card states what sudo covers and until when.
     assert!(
         prompt.title.ends_with("run one request with sudo"),
@@ -1698,6 +1721,7 @@ fn remote_origin() -> OnBehalfOf {
         origin_name: Some("laptop/main".into()),
         grant_id: "access-1".into(),
         harness: "codex".into(),
+        assistant: false,
     }
 }
 
@@ -2605,4 +2629,85 @@ async fn another_owners_agent_gets_no_owner_authority() {
         matches!(&listed, Err(error) if error.to_string().contains("only agents of this kernel's owner")),
         "a stranger's agent acted for the owner, or without saying why: {listed:?}"
     );
+}
+
+#[tokio::test]
+async fn row1161_owner_sudo_card_names_agent_and_omits_kernel_word() {
+    let f = fixture();
+    let state = f.state.clone();
+    let mut request = f.request.clone();
+    request.prompt =
+        "/sudo Inspect the live release queue and confirm the staging deployment window.".into();
+    let pending = tokio::spawn(async move {
+        state
+            .submit_sudo_prompt(request, "local", "sudo-terminal")
+            .await
+    });
+    let prompt = tokio::time::timeout(Duration::from_secs(2), popup(&f.state))
+        .await
+        .expect("owner sudo approval popup must appear");
+    let presentation = prompt
+        .sudo_request
+        .as_ref()
+        .expect("sudo presentation must be populated");
+    assert_eq!(
+        prompt.title,
+        format!(
+            "{} asks to run one request with sudo",
+            presentation.agent_name
+        )
+    );
+    assert_eq!(
+        presentation.task_summary,
+        "Inspect the live release queue and confirm the staging deployment window."
+    );
+    assert!(!prompt.title.to_ascii_lowercase().contains("kernel"));
+    assert!(!prompt.message.to_ascii_lowercase().contains("kernel"));
+    assert!(!prompt.message.to_ascii_lowercase().contains("owner"));
+    assert!(prompt.message.starts_with(&format!(
+        "Sudo lets {} run privileged commands on this machine for this request",
+        presentation.agent_name
+    )));
+    assert!(prompt
+        .message
+        .contains("You still answer any other approval cards."));
+    assert!(prompt
+        .message
+        .contains(&format!("Room: {}", presentation.session_name)));
+    assert!(prompt.message.contains(
+        "Request: Inspect the live release queue and confirm the staging deployment window."
+    ));
+    let session = f
+        .state
+        .owned
+        .session_store
+        .get_session(&prompt.session_id)
+        .unwrap();
+    let sudo_card = session
+        .active_interactions()
+        .iter()
+        .find(|item| item.id() == prompt.interaction_id)
+        .expect("sudo interaction card must be pending");
+    assert_eq!(
+        sudo_card
+            .choices()
+            .iter()
+            .find(|c| c.id() == "approve")
+            .and_then(|c| c.style()),
+        Some(crate::session::RuntimeInteractionChoiceStyle::Primary)
+    );
+    assert_eq!(
+        sudo_card
+            .choices()
+            .iter()
+            .find(|c| c.id() == "refuse")
+            .and_then(|c| c.style()),
+        Some(crate::session::RuntimeInteractionChoiceStyle::Danger)
+    );
+    f.state
+        .owned
+        .timeout_runtime_interaction(&prompt.session_id, &prompt.interaction_id)
+        .unwrap();
+    assert!(pending.await.unwrap().is_err());
+    f.state.owned.sweep_kernel_operation_interactions(true);
 }

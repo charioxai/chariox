@@ -476,34 +476,11 @@ pub async fn run_kernel_websocket_server<F>(
 where
     F: Future<Output = ()>,
 {
-    initialize_kernel_local_auth_from_env()?;
     let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
         Arc::clone(&app),
         crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
     ));
-    let (bind_host, bind_port) = router.kernel_websocket_bind_address();
-    let bind_started = Instant::now();
-    let listener = TcpListener::bind((bind_host.as_str(), bind_port))
-        .await
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "bind kernel websocket",
-            message: error.to_string(),
-        })?;
-    crate::logging::info_with_fields(
-        "daemon.startup",
-        "kernel websocket listener bound",
-        serde_json::json!({
-            "bind_ms": bind_started.elapsed().as_millis(),
-            "bind_host": bind_host,
-            "bind_port": bind_port,
-        }),
-    );
-    let (local_auth, _local_auth_token_file) = KernelLocalAuth::for_local_kernel(
-        configured_kernel_local_auth_token(),
-        listener.local_addr(),
-    )?;
-    let _local_presence = local_presence::LocalKernelPresenceLease::start(&router, &listener).await;
-    run_kernel_websocket_server_with_bound_listener(router, listener, local_auth, shutdown).await
+    run_kernel_websocket_server_with_router(router, shutdown).await
 }
 
 pub(crate) async fn run_kernel_websocket_server_with_router<F>(
@@ -513,15 +490,9 @@ pub(crate) async fn run_kernel_websocket_server_with_router<F>(
 where
     F: Future<Output = ()>,
 {
-    initialize_kernel_local_auth_from_env()?;
     let (bind_host, bind_port) = router.kernel_websocket_bind_address();
     let bind_started = Instant::now();
-    let listener = TcpListener::bind((bind_host.as_str(), bind_port))
-        .await
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "bind kernel websocket",
-            message: error.to_string(),
-        })?;
+    let boot_listener = KernelBootListener::bind(&bind_host, bind_port)?;
     crate::logging::info_with_fields(
         "daemon.startup",
         "kernel websocket listener bound",
@@ -531,12 +502,8 @@ where
             "bind_port": bind_port,
         }),
     );
-    let (local_auth, _local_auth_token_file) = KernelLocalAuth::for_local_kernel(
-        configured_kernel_local_auth_token(),
-        listener.local_addr(),
-    )?;
-    let _local_presence = local_presence::LocalKernelPresenceLease::start(&router, &listener).await;
-    run_kernel_websocket_server_with_bound_listener(router, listener, local_auth, shutdown).await
+    run_kernel_websocket_server_with_router_on_boot_listener(router, boot_listener, None, shutdown)
+        .await
 }
 
 pub async fn run_kernel_websocket_server_on_listener<F>(
@@ -557,6 +524,7 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_kernel_websocket_server_with_router_on_listener<F>(
     router: Arc<CommandRouter>,
     listener: StdTcpListener,
@@ -565,24 +533,56 @@ pub(crate) async fn run_kernel_websocket_server_with_router_on_listener<F>(
 where
     F: Future<Output = ()>,
 {
-    initialize_kernel_local_auth_from_env()?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "configure kernel websocket listener",
-            message: error.to_string(),
-        })?;
-    let listener =
-        TcpListener::from_std(listener).map_err(|error| DaemonError::LocalTransport {
-            operation: "adopt kernel websocket listener",
-            message: error.to_string(),
-        })?;
-    let (local_auth, _local_auth_token_file) = KernelLocalAuth::for_local_kernel(
-        configured_kernel_local_auth_token(),
-        listener.local_addr(),
-    )?;
-    let _local_presence = local_presence::LocalKernelPresenceLease::start(&router, &listener).await;
-    run_kernel_websocket_server_with_bound_listener(router, listener, local_auth, shutdown).await
+    let boot_listener = KernelBootListener::from_std_listener(listener)?;
+    run_kernel_websocket_server_with_router_on_boot_listener(router, boot_listener, None, shutdown)
+        .await
+}
+
+pub(crate) async fn run_kernel_websocket_server_with_router_on_boot_listener<F>(
+    router: Arc<CommandRouter>,
+    boot_listener: KernelBootListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    // Row 249: keep the booting 503 listener active (with the local auth token
+    // file already written) until every local transport dependency is ready,
+    // then hand off the same socket and auth credential directly to accept().
+    let mcp_listener = crate::transport::mcp_server::bind_mcp_http_server(&router).await?;
+    // The kernel binds the local socket at start; only listener-less callers bind it here.
+    let unix_listener = match unix_listener {
+        Some(listener) => listener,
+        None => crate::local::ipc::LocalIpcListener::bind(router.kernel_local_socket_path())
+            .map_err(|e| {
+                crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}"))
+            })?,
+    };
+    let transport_health = router.transport_health_store();
+    let event_counter_path = router.kernel_event_counter_path();
+    let runtime = Arc::new(KernelTransportRuntime::new_with_persistent_event_ids(
+        transport_health,
+        event_counter_path,
+    )?);
+    let _local_presence = match boot_listener.local_addr() {
+        Ok(local_addr) => {
+            local_presence::LocalKernelPresenceLease::start_for_addr(&router, local_addr).await
+        }
+        Err(_) => None,
+    };
+    let (std_listener, local_auth, _local_auth_token_file) = boot_listener.into_ready_parts()?;
+    let listener = adopt_std_listener(std_listener, "kernel websocket")?;
+    run_kernel_websocket_server_ready(
+        router,
+        listener,
+        mcp_listener,
+        unix_listener,
+        runtime,
+        local_auth,
+        shutdown,
+    )
+    .await
 }
 
 async fn run_kernel_websocket_server_on_listener_with_auth<F>(
@@ -654,17 +654,35 @@ async fn run_kernel_websocket_server_with_bound_listener<F>(
 where
     F: Future<Output = ()>,
 {
+    run_kernel_websocket_server_with_bound_listener_and_unix(
+        router, listener, None, local_auth, shutdown,
+    )
+    .await
+}
+
+async fn run_kernel_websocket_server_with_bound_listener_and_unix<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
     let mcp_listener = crate::transport::mcp_server::bind_mcp_http_server(&router).await?;
-    run_kernel_websocket_server_with_bound_listeners(
+    run_kernel_websocket_server_with_bound_listeners_and_unix(
         router,
         listener,
         mcp_listener,
+        unix_listener,
         local_auth,
         shutdown,
     )
     .await
 }
 
+#[cfg(test)]
 async fn run_kernel_websocket_server_with_bound_listeners<F>(
     router: Arc<CommandRouter>,
     listener: TcpListener,
@@ -675,18 +693,67 @@ async fn run_kernel_websocket_server_with_bound_listeners<F>(
 where
     F: Future<Output = ()>,
 {
-    let unix_listener = crate::local::ipc::LocalIpcListener::bind(
-        router.kernel_local_socket_path(),
+    run_kernel_websocket_server_with_bound_listeners_and_unix(
+        router,
+        listener,
+        mcp_listener,
+        None,
+        local_auth,
+        shutdown,
     )
-    .map_err(|e| crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}")))?;
+    .await
+}
+
+async fn run_kernel_websocket_server_with_bound_listeners_and_unix<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    mcp_listener: TcpListener,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    let unix_listener = match unix_listener {
+        Some(listener) => listener,
+        None => crate::local::LocalIpcListener::bind(router.kernel_local_socket_path()).map_err(
+            |e| crate::runtime::kernel_access::error(format!("bind Unix websocket: {e}")),
+        )?,
+    };
     let transport_health = router.transport_health_store();
-    let durable_snapshot_scheduler = router.durable_snapshot_scheduler();
     let event_counter_path = router.kernel_event_counter_path();
-    let local_addr = listener.local_addr().ok().map(|addr| addr.to_string());
     let runtime = Arc::new(KernelTransportRuntime::new_with_persistent_event_ids(
-        transport_health.clone(),
+        transport_health,
         event_counter_path,
     )?);
+    run_kernel_websocket_server_ready(
+        router,
+        listener,
+        mcp_listener,
+        unix_listener,
+        runtime,
+        local_auth,
+        shutdown,
+    )
+    .await
+}
+
+async fn run_kernel_websocket_server_ready<F>(
+    router: Arc<CommandRouter>,
+    listener: TcpListener,
+    mcp_listener: TcpListener,
+    unix_listener: crate::local::ipc::LocalIpcListener,
+    runtime: Arc<KernelTransportRuntime>,
+    local_auth: KernelLocalAuth,
+    shutdown: F,
+) -> Result<(), DaemonError>
+where
+    F: Future<Output = ()>,
+{
+    let transport_health = router.transport_health_store();
+    let durable_snapshot_scheduler = router.durable_snapshot_scheduler();
+    let local_addr = listener.local_addr().ok().map(|addr| addr.to_string());
     let process_inbound_request_limit = process_inbound_request_limit();
     let inbound_request_admission = InboundRequestAdmission::new(process_inbound_request_limit);
     crate::logging::info_with_fields(
@@ -787,6 +854,7 @@ where
                 _ = pump_router.wait_for_transport_runtime_pump_change_after(change_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_pty_output_change_after(pty_output_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_started_app_refreshes() => pass_requested = true,
+                _ = pump_state.wait_for_app_event_wake() => pass_requested = true,
                 _ = pump_state.wait_for_provider_output_ready_after(output_ready_sequence) => pass_requested = true,
                 // The pass sweeps grants when it starts. While one runs, a holder that
                 // exited after that sweep would resolve this wake on every iteration;
@@ -834,6 +902,7 @@ where
     router.adopt_handed_over_waiting_tool_calls();
     let _restart_recovery_task = router.runtime_state().spawn_durable_restart_recovery();
     router.runtime_state().resume_file_transfers();
+    router.runtime_state().attach_folder_syncs();
     let wake_state = router.runtime_state();
     let wake_scheduler_task =
         tokio::spawn(async move { wake_state.run_agent_wake_scheduler().await });
@@ -867,9 +936,14 @@ where
     let machine_notice_state = router.runtime_state();
     let machine_notice_task =
         tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_state = router.runtime_state();
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
+    let person_cards_state = router.runtime_state();
+    let person_cards_task =
+        tokio::spawn(async move { person_cards_state.run_person_cards().await });
     let messages_watcher_state = router.runtime_state();
     let messages_watcher_task =
         tokio::spawn(async move { messages_watcher_state.run_messages_watcher().await });
@@ -895,7 +969,9 @@ where
                 wake_scheduler_task.abort();
                 contended_claim_task.abort();
                 machine_notice_task.abort();
+                #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
                 device_events_task.abort();
+                person_cards_task.abort();
                 messages_watcher_task.abort();
                 shell_notifications_task.abort();
                 call_watch_task.abort();
@@ -1051,6 +1127,16 @@ async fn handle_kernel_connection(
                     *error.status_mut() = StatusCode::FORBIDDEN;
                     return Err(error);
                 }
+                if request
+                    .headers()
+                    .contains_key(unix_access::ACCESS_JOB_HEADER)
+                {
+                    let mut error = ErrorResponse::new(Some(
+                        "Access job credentials work over the local Unix socket only".to_string(),
+                    ));
+                    *error.status_mut() = StatusCode::FORBIDDEN;
+                    return Err(error);
+                }
                 let authorization = request.headers().get("authorization");
                 if peer_addr.is_some_and(|address| address.ip().is_loopback()) {
                     agent_holder = authorization
@@ -1101,6 +1187,7 @@ async fn handle_kernel_connection(
         socket,
         connection_class,
         None,
+        None,
         agent_holder,
         peer_addr.is_some_and(|address| address.ip().is_loopback()),
     )
@@ -1126,6 +1213,7 @@ where
         KernelConnectionClass::Terminal,
         None,
         None,
+        None,
         true,
     )
     .await
@@ -1139,6 +1227,7 @@ async fn serve_kernel_socket<S>(
     socket: tokio_tungstenite::WebSocketStream<S>,
     connection_class: KernelConnectionClass,
     peer: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
+    access_job_token: Option<zeroize::Zeroizing<String>>,
     agent_holder: Option<agent_cli::Holder>,
     same_computer: bool,
 ) -> Result<(), DaemonError>
@@ -1175,6 +1264,7 @@ where
     let outbound = outbound::OutboundBoundary::new(
         router.runtime_state(),
         peer.clone(),
+        access_job_token.clone(),
         bound_grant.clone(),
         connection_state.clone(),
     );
@@ -1277,7 +1367,12 @@ where
                 if peer.is_some() {
                     let state = router.runtime_state();
                     state.pump_kernel_access();
-                    if !unix_access::delivery_live(&state, peer.as_ref(), &bound_grant)
+                    if !unix_access::delivery_live(
+                        &state,
+                        peer.as_ref(),
+                        access_job_token.as_deref().map(String::as_str),
+                        &bound_grant,
+                    )
                         && connection_state.lock().await.outside_wait_requests.is_empty() { break; }
                 }
                 continue;
@@ -1308,6 +1403,7 @@ where
                         close_requested: &close_requested,
                         connection_class,
                         peer: peer.as_ref(),
+                        access_job_token: access_job_token.as_deref().map(String::as_str),
                         agent_holder: agent_holder.as_ref(),
                         bound_grant: &bound_grant,
                     },
@@ -1328,6 +1424,7 @@ where
                         close_requested: &close_requested,
                         connection_class,
                         peer: peer.as_ref(),
+                        access_job_token: access_job_token.as_deref().map(String::as_str),
                         agent_holder: agent_holder.as_ref(),
                         bound_grant: &bound_grant,
                     },
@@ -1507,6 +1604,7 @@ struct IncomingConnection<'a> {
     close_requested: &'a Arc<AtomicBool>,
     connection_class: KernelConnectionClass,
     peer: Option<&'a crate::runtime::kernel_access::process::ProcessIdentity>,
+    access_job_token: Option<&'a str>,
     agent_holder: Option<&'a agent_cli::Holder>,
     bound_grant: &'a Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -1663,6 +1761,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 }
                 return;
             }
+            let external_caller_id = external_caller
+                .as_ref()
+                .map(|caller| caller.caller_id.clone());
             let caller = match (external_caller, &agent_live) {
                 (Some(caller), _) => caller,
                 (None, Some(live)) => live.caller(),
@@ -1690,7 +1791,39 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 causation_id.clone(),
                 &request,
             );
-            if let Some(live) = &agent_live {
+            // An owner's agent acts as the owner's agent whichever way its shell reaches this
+            // kernel (row 1162): over the Unix socket as its run's reach, or with its run's CLI
+            // credential. Both are judged like its `chariox_kernel_request` tool: the reach
+            // refusal list, then Room admission.
+            let reach = match (&external_caller_id, &agent_live) {
+                (Some(caller_id), _) => router.runtime_state().reach_for_id(caller_id),
+                (None, Some(live)) => live
+                    .run()
+                    .and_then(|run| router.runtime_state().reach_caller_for_run(run.id()).ok()),
+                (None, None) => None,
+            };
+            if let Some(reach) = &reach {
+                if agent_live.is_some() {
+                    if let Err(error) = router
+                        .runtime_state()
+                        .authorize_reach_request(&reach.id, &request)
+                    {
+                        let _ = try_send_outgoing_frame(
+                            outgoing_tx,
+                            close_tx,
+                            close_requested,
+                            &runtime.transport_health,
+                            agent_cli::refusal(request_id, &error),
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+                }
+                router
+                    .runtime_state()
+                    .act_as_owner_agent(reach, &mut command, &request);
+            } else if let Some(live) = &agent_live {
                 command.provider_run_id = live.run().map(|run| run.id().to_string());
                 let targeted_session = command.session_id.clone().or_else(|| {
                     command
@@ -2450,6 +2583,8 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
 }
 pub struct KernelBootListener {
     listener: Option<StdTcpListener>,
+    local_auth: Option<KernelLocalAuth>,
+    local_auth_token_file: Option<local_auth::LocalAuthTokenFile>,
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -2465,6 +2600,23 @@ impl KernelBootListener {
             operation: "bind booting kernel websocket",
             message: error.to_string(),
         })?;
+        Self::from_std_listener(listener)
+    }
+
+    pub(crate) fn from_std_listener(listener: StdTcpListener) -> Result<Self, DaemonError> {
+        initialize_kernel_local_auth_from_env()?;
+        Self::from_std_listener_with_host_token(listener, configured_kernel_local_auth_token())
+    }
+
+    fn from_std_listener_with_host_token(
+        listener: StdTcpListener,
+        host_token: Option<Arc<str>>,
+    ) -> Result<Self, DaemonError> {
+        // Row 249: prepare and write the local auth token immediately once the
+        // port is owned, while the booting 503 responder stays active until
+        // the authenticated WebSocket server is ready to accept.
+        let (local_auth, local_auth_token_file) =
+            KernelLocalAuth::for_local_kernel(host_token, listener.local_addr())?;
         let boot_listener = listener
             .try_clone()
             .map_err(|error| DaemonError::LocalTransport {
@@ -2482,23 +2634,38 @@ impl KernelBootListener {
             .name("chariox-kernel-boot-listener".to_string())
             .spawn(move || {
                 let body = br#"{"phase":"booting","runtime_ready":false,"event_ready":false}"#;
+                let respond_booting = |mut stream: std::net::TcpStream| {
+                    consume_boot_request(&mut stream);
+                    let response = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                };
                 loop {
-                    if shutdown_rx.try_recv().is_ok() {
-                        break;
-                    }
+                    let stopping = shutdown_rx.try_recv().is_ok();
                     match boot_listener.accept() {
-                        Ok((mut stream, _)) => {
-                            consume_boot_request(&mut stream);
-                            let response = format!(
-                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(response.as_bytes());
-                            let _ = stream.write_all(body);
-                            let _ = stream.flush();
+                        Ok((stream, _)) => {
+                            respond_booting(stream);
+                            if stopping {
+                                // Drain any pre-ready backlog connections (bounded so
+                                // a client flood cannot stall handoff).
+                                for _ in 0..63 {
+                                    match boot_listener.accept() {
+                                        Ok((stream, _)) => respond_booting(stream),
+                                        Err(_) => break,
+                                    }
+                                }
+                                break;
+                            }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
+                            if stopping {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
                     }
@@ -2510,19 +2677,40 @@ impl KernelBootListener {
             })?;
         Ok(Self {
             listener: Some(listener),
+            local_auth: Some(local_auth),
+            local_auth_token_file,
             shutdown: Some(shutdown_tx),
             worker: Some(worker),
         })
     }
 
-    pub fn into_listener(mut self) -> Result<StdTcpListener, DaemonError> {
+    pub(crate) fn into_ready_parts(
+        mut self,
+    ) -> Result<
+        (
+            StdTcpListener,
+            KernelLocalAuth,
+            Option<local_auth::LocalAuthTokenFile>,
+        ),
+        DaemonError,
+    > {
         self.stop_worker();
-        self.listener
+        let listener = self
+            .listener
             .take()
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "adopt booting kernel websocket listener",
                 message: "boot listener was already consumed".to_string(),
-            })
+            })?;
+        let local_auth = self
+            .local_auth
+            .take()
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation: "adopt booting kernel local auth",
+                message: "boot listener local auth was already consumed".to_string(),
+            })?;
+        let token_file = self.local_auth_token_file.take();
+        Ok((listener, local_auth, token_file))
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -2544,6 +2732,7 @@ impl KernelBootListener {
 
 fn consume_boot_request(stream: &mut std::net::TcpStream) {
     const MAX_BOOT_REQUEST_HEADER_BYTES: usize = 8 * 1024;
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let mut request = [0_u8; MAX_BOOT_REQUEST_HEADER_BYTES];
     let mut consumed = 0;
@@ -2580,13 +2769,38 @@ impl Drop for KernelBootListener {
 
 #[cfg(test)]
 mod boot_listener_tests {
-    use super::KernelBootListener;
+    use super::{
+        run_kernel_websocket_server_with_router_on_boot_listener, KernelBootListener,
+        KernelLocalAuth,
+    };
+    use crate::config::DaemonConfig;
+    use crate::runtime::router::CommandRouter;
+    use crate::DaemonApp;
     use std::io::{Read, Write};
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::Arc;
+    use tokio::sync::{oneshot, Mutex};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
 
     #[test]
     fn boot_listener_reports_booting_then_hands_off_the_same_socket() {
-        let boot = KernelBootListener::bind("127.0.0.1", 0).expect("boot listener should bind");
+        crate::test_support::isolated_env_test!();
+        let raw = StdTcpListener::bind("127.0.0.1:0").expect("raw listener should bind");
+        let boot = KernelBootListener::from_std_listener_with_host_token(raw, None)
+            .expect("boot listener should bind");
         let address = boot.local_addr().expect("boot address should resolve");
+        let token_path = DaemonConfig::default_kernel_local_auth_token_path(address.port());
+        let written_token = std::fs::read_to_string(&token_path)
+            .expect("local auth token file must exist while booting")
+            .trim()
+            .to_string();
+        assert!(
+            written_token.starts_with("chx_kat_"),
+            "unexpected token prefix: {written_token}"
+        );
+
         let mut client = std::net::TcpStream::connect(address).expect("boot client should connect");
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(1)))
@@ -2597,7 +2811,13 @@ mod boot_listener_tests {
         assert!(response.starts_with("HTTP/1.1 503"));
         assert!(response.contains(r#""phase":"booting""#));
 
-        let listener = boot.into_listener().expect("listener should hand off");
+        let (listener, local_auth, _token_guard) =
+            boot.into_ready_parts().expect("listener should hand off");
+        let header = HeaderValue::from_str(&format!("Bearer {written_token}")).unwrap();
+        assert!(
+            local_auth.admit(Some(&header)).is_some(),
+            "handed-off auth must match the token file already written during boot"
+        );
         let second = std::thread::spawn(move || {
             std::net::TcpStream::connect(address).expect("runtime client should connect")
         });
@@ -2616,6 +2836,150 @@ mod boot_listener_tests {
             }
         }
         second.join().expect("runtime client should join");
+    }
+
+    #[test]
+    fn row249_failed_bind_does_not_overwrite_running_kernel_token_and_drop_cleans_up() {
+        crate::test_support::isolated_env_test!();
+        let raw = StdTcpListener::bind("127.0.0.1:0").expect("first listener should bind");
+        let port = raw.local_addr().unwrap().port();
+        let boot = KernelBootListener::from_std_listener_with_host_token(raw, None)
+            .expect("first boot listener should start");
+        let token_path = DaemonConfig::default_kernel_local_auth_token_path(port);
+        let first_token = std::fs::read_to_string(&token_path)
+            .expect("first kernel token file should exist")
+            .trim()
+            .to_string();
+
+        // A second bind on the same occupied port must fail before touching the token file.
+        let second = KernelBootListener::bind("127.0.0.1", port);
+        assert!(second.is_err(), "duplicate bind on occupied port must fail");
+        let after_failed_bind = std::fs::read_to_string(&token_path)
+            .expect("running kernel token file must remain intact")
+            .trim()
+            .to_string();
+        assert_eq!(after_failed_bind, first_token);
+
+        // Dropping an unhanded-off boot listener (e.g., failed bootstrap) removes its token file.
+        drop(boot);
+        assert!(
+            !token_path.exists(),
+            "dropping boot listener before handoff must clean up its token file"
+        );
+    }
+
+    #[test]
+    fn row249_boot_handoff_serves_503_before_ready_then_admits_prewritten_token_and_rejects_unauth()
+    {
+        crate::test_support::isolated_env_test!();
+        std::thread::Builder::new()
+            .name("row249-boot-handoff".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime should build")
+                    .block_on(async {
+            let raw = StdTcpListener::bind("127.0.0.1:0").expect("listener should bind");
+            let address = raw.local_addr().unwrap();
+            let boot = KernelBootListener::from_std_listener_with_host_token(raw, None)
+                .expect("boot listener should bind and prepare local auth");
+            let token_path = DaemonConfig::default_kernel_local_auth_token_path(address.port());
+            let token = std::fs::read_to_string(&token_path)
+                .expect("token file must already be written before bootstrap completes")
+                .trim()
+                .to_string();
+
+            // Early WebSocket client during boot gets retryable 503, never 401.
+            let early = connect_async(format!("ws://{address}/kernel")).await;
+            let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = early else {
+                panic!("early client during boot must receive HTTP 503, got {early:?}");
+            };
+            assert_eq!(response.status().as_u16(), 503);
+
+            // Start the real kernel server from that same boot listener.
+            let mut config = DaemonConfig::for_tests();
+            config.kernel_websocket_port = address.port();
+            let app = DaemonApp::bootstrap(config).expect("daemon app should bootstrap");
+            let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+                Arc::new(Mutex::new(app)),
+                8,
+            ));
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                run_kernel_websocket_server_with_router_on_boot_listener(
+                    router,
+                    boot,
+                    None,
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                )
+                .await
+            });
+
+            // Retry with the token that was already on disk during boot: gets either 503 (while
+            // finishing handoff) or immediate 101 Switching Protocols, NEVER 401.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut req = format!("ws://{address}/kernel")
+                    .into_client_request()
+                    .unwrap();
+                req.headers_mut().insert(
+                    "authorization",
+                    HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+                );
+                match connect_async(req).await {
+                    Ok((mut ws, _)) => {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                        if resp.status().as_u16() == 503 =>
+                    {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for boot handoff"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(other) => {
+                        panic!("client with prewritten token must never fail with 401 or error: {other:?}")
+                    }
+                }
+            }
+
+            // Once ready, a genuinely unauthenticated client is still rejected with HTTP 401.
+            let unauth = connect_async(format!("ws://{address}/kernel")).await;
+            let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = unauth else {
+                panic!("unauthenticated client after ready must receive HTTP 401, got {unauth:?}");
+            };
+            assert_eq!(response.status().as_u16(), 401);
+
+            // Host-token mode writes no local token file.
+            let host_raw = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let host_port = host_raw.local_addr().unwrap().port();
+            let host_boot = KernelBootListener::from_std_listener_with_host_token(
+                host_raw,
+                Some(Arc::from("host-sentinel-249")),
+            )
+            .expect("host boot listener should bind");
+            let (_, host_auth, host_guard) = host_boot.into_ready_parts().unwrap();
+            assert!(matches!(host_auth, KernelLocalAuth::HostToken(_)));
+            assert!(host_guard.is_none());
+            assert!(!DaemonConfig::default_kernel_local_auth_token_path(host_port).exists());
+
+            let _ = stop_tx.send(());
+            server
+                .await
+                .expect("server task should join")
+                .expect("server should shut down cleanly");
+                    });
+            })
+            .expect("test thread should spawn")
+            .join()
+            .unwrap_or_else(|error| std::panic::resume_unwind(error));
     }
 }
 

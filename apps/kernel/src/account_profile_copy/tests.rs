@@ -704,6 +704,7 @@ fn agy_copy_unsupported_provider_gives_honest_error_while_signed_out_keeps_sign_
                         gemini_dir: root.path().join(profile_id),
                     },
                     provider_account_id: None,
+                    antigravity_account_id: None,
                     label_source: Some(ProviderAccountLabelSource::Explicit),
                     materialized_replica: false,
                     pending_native_validation: false,

@@ -8,7 +8,7 @@ import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
 
 // Run on the release signer. Lane drills use an ephemeral TEST key only.
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, arg, i, args) => i % 2 ? pairs : [...pairs, [arg, args[i + 1]]], []))
-for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'ffmpeg-license', 'ffmpeg-notice', 'builtin-apps-dir', 'signing-key', 'source', 'output']) {
+for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm', 'ffmpeg-license', 'vaapi-license', 'ffmpeg-notice', 'builtin-apps-dir', 'signing-key', 'source', 'output']) {
   if (!options[`--${name}`]) throw new Error(`missing --${name}`)
 }
 const output = resolve(options['--output'])
@@ -31,7 +31,11 @@ const nodeWorker = await readFile(options['--node-worker'])
 const relay = await readFile(options['--relay'])
 const avcodec = await readFile(options['--avcodec'])
 const avutil = await readFile(options['--avutil'])
+const libva = await readFile(options['--libva'])
+const libvaDrm = await readFile(options['--libva-drm'])
+const libdrm = await readFile(options['--libdrm'])
 const ffmpegLicense = await readFile(options['--ffmpeg-license'])
+const vaapiLicense = await readFile(options['--vaapi-license'])
 const ffmpegNotice = await readFile(options['--ffmpeg-notice'])
 const builtinAppsDir = resolve(options['--builtin-apps-dir'])
 const builtinAppsMeta = await lstat(builtinAppsDir)
@@ -62,7 +66,8 @@ const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit,
   { name: 'chariox-app-wasm-worker', sha256: sha(worker) },
   { name: 'chariox-app-node-worker', sha256: sha(nodeWorker) },
   { name: 'libavcodec.so.61', sha256: sha(avcodec) }, { name: 'libavutil.so.59', sha256: sha(avutil) },
-  { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
+  { name: 'libva.so.2', sha256: sha(libva) }, { name: 'libva-drm.so.2', sha256: sha(libvaDrm) }, { name: 'libdrm.so.2', sha256: sha(libdrm) },
+  { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'COPYING.VAAPI-MIT', sha256: sha(vaapiLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
   { name: 'chariox-builtin-apps', sha256: builtinAppsTreeDigest },
 ] }) + '\n')
 const directory = dirname(fileURLToPath(import.meta.url))
@@ -70,7 +75,8 @@ const contents = new Map([
   ['chariox-kernel', kernel], ['chariox-managed-bootstrap', bootstrap],
   ['chariox-app-package', appPackage], ['chariox-app-wasm-worker', worker], ['chariox-app-node-worker', nodeWorker],
   ['libavcodec.so.61', avcodec], ['libavutil.so.59', avutil],
-  ['COPYING.LGPLv2.1', ffmpegLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
+  ['libva.so.2', libva], ['libva-drm.so.2', libvaDrm], ['libdrm.so.2', libdrm],
+  ['COPYING.LGPLv2.1', ffmpegLicense], ['COPYING.VAAPI-MIT', vaapiLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
   ['com.chariox.mail.chariox-app', mailArchive], ['com.chariox.mail.publisher.json', mailPin],
   ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],
   ['chariox-managed-bootstrap.service', await readFile(options['--bootstrap-unit'])],

@@ -11,6 +11,7 @@ use super::*;
 use crate::dictation::streaming::{DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES};
 use crate::local::{
     CallActor, CallEndReason, CallHandler, CallState, CallTranscriptSpeaker, CallVoiceMode,
+    CallVoiceStage,
 };
 use crate::test_temp_dir::TestTempDir;
 
@@ -97,10 +98,13 @@ impl Phone {
 
 fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
         session_id: "room-1".into(),
         agent_id: "agent-1".into(),
         instruction: instruction.into(),
         opening: opening.map(str::to_string),
+        context: Default::default(),
     }
 }
 
@@ -818,4 +822,173 @@ async fn a_take_over_whose_microphone_does_not_come_back_fails_and_can_be_retrie
 
     assert_eq!(taken.handler, CallHandler::Person);
     assert_eq!(loopback.audio_use(&incoming.id), Some(CallAudioUse::Person));
+}
+
+/// Row 1297 (Miguel's calls of 2026-12-16): the agent's answer lands while the caller says "hello?" again. It waits for
+/// the caller's pause and is then said, before their new words are even recognized; it is never thrown away.
+#[tokio::test]
+async fn row_1297_an_answer_while_the_caller_talks_is_said_when_they_pause() {
+    let phone = Phone::new("calls-1297-held").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+491701234567", "Screen the call.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    let talking = phone
+        .voice
+        .caller_talks("Hello?", Duration::from_millis(1_500));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let answer = "We are open until six.";
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak(answer, true).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !phone
+            .voice
+            .spoken()
+            .iter()
+            .any(|said| said.contains(answer)),
+        "not over the caller"
+    );
+    tokio::task::spawn_blocking(move || talking.join().unwrap())
+        .await
+        .unwrap();
+    phone.until_spoken(answer).await;
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Reply("Hello?".into()), answer.chars().count())
+    );
+}
+
+/// Row 1297 (review of fe00ecd8a7): the caller says "Hello?", pauses and says it again while the agent is slow, so the
+/// first "Hello?" is recognized while the answer is held for the second. The held answer is still said at the pause,
+/// and the newer words reach the agent with the real count of what was said.
+#[tokio::test]
+async fn row_1297_a_held_answer_is_said_after_newer_caller_words_arrive() {
+    let conversation = AgentConversation::new(
+        "call-1297".into(),
+        "session-1297".into(),
+        "agent-1".into(),
+        "Screen the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.caller_said("Hello.".into());
+    assert_eq!(
+        conversation.speak("", true).await,
+        (Heard::Reply("Hello.".into()), 0)
+    );
+    let answer = "We are open until six.";
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak(answer, true).await })
+    };
+    while !conversation.is_agent_speaking() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        conversation.take_speech_after_caller(true),
+        None,
+        "held while the caller talks"
+    );
+    conversation.caller_said("Hello?".into());
+    assert_eq!(
+        conversation.take_speech_after_caller(false),
+        Some(answer.to_string()),
+        "said at the caller's pause"
+    );
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Reply("Hello?".into()), answer.chars().count())
+    );
+}
+
+/// Row 1297: a call that ends before held words play never reports them as said.
+#[tokio::test]
+async fn row_1297_words_cut_by_the_end_of_the_call_are_not_reported_as_said() {
+    let conversation = AgentConversation::new(
+        "call-1297-end".into(),
+        "session-1297".into(),
+        "agent-1".into(),
+        "Screen the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.caller_said("Hello.".into());
+    conversation.speak("", true).await;
+    let reply = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("We are open until six.", true).await })
+    };
+    while !conversation.is_agent_speaking() {
+        tokio::task::yield_now().await;
+    }
+    conversation.end(ConversationEnd::PersonTookOver);
+    assert_eq!(
+        reply.await.unwrap(),
+        (Heard::Ended(ConversationEnd::PersonTookOver), 0)
+    );
+}
+
+/// Row 1334: Miguel's 17 December call ran on the cascade and its record had no response timing, so nobody could
+/// say which step made the reply late. A cascade call now times every step it has, like the live voice: the end of
+/// the caller's speech, the voice detector's endpoint, recognition, the words reaching the agent, the agent's words,
+/// the first synthesized audio and the first audio on the line.
+#[tokio::test]
+async fn row_1334_a_cascade_call_times_each_step_from_the_callers_words_to_the_reply_on_the_line() {
+    let phone = Phone::new("calls-agent-cascade-timing").await;
+    let (_call_id, _modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message for the person.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("", true).await })
+    };
+    phone
+        .voice
+        .caller_says("This is Anna. Please call me back.");
+    let (heard, _) = waiting.await.unwrap();
+    assert_eq!(
+        heard,
+        Heard::Reply("This is Anna. Please call me back.".into())
+    );
+    let (_, spoken) = conversation
+        .speak("Thank you, Anna, I will pass it on.", false)
+        .await;
+    assert!(spoken > 0, "the reply is queued");
+    phone.until_spoken("I will pass it on.").await;
+    phone.until_quiet(&conversation).await;
+
+    let timing = conversation
+        .voice_timing()
+        .expect("a cascade call records its response timing");
+    assert_eq!(timing.replies, 1, "{timing:?}");
+    assert!(
+        timing.greetings >= 1,
+        "the disclosure counts as a greeting: {timing:?}"
+    );
+    let has = |from: CallVoiceStage, to: CallVoiceStage| {
+        timing.stages.iter().any(|stage| {
+            stage.from == from && stage.to == to && stage.count == 1 && stage.p50_ms.is_some()
+        })
+    };
+    for (from, to) in [
+        (CallVoiceStage::SpeechEnd, CallVoiceStage::Endpoint),
+        (CallVoiceStage::Endpoint, CallVoiceStage::Recognized),
+        (CallVoiceStage::Recognized, CallVoiceStage::Delivered),
+        (CallVoiceStage::Delivered, CallVoiceStage::ModelFirstToken),
+        (
+            CallVoiceStage::ModelFirstToken,
+            CallVoiceStage::SynthFirstAudio,
+        ),
+        (
+            CallVoiceStage::SynthFirstAudio,
+            CallVoiceStage::FirstAudioOut,
+        ),
+        (CallVoiceStage::SpeechEnd, CallVoiceStage::FirstAudioOut),
+    ] {
+        assert!(has(from, to), "{from:?} -> {to:?} missing: {timing:?}");
+    }
 }

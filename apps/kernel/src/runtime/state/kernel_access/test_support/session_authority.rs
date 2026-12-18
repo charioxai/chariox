@@ -319,6 +319,7 @@ async fn revoking_a_pending_no_wait_request_records_its_end_for_status() {
     let pending = |owner: &str, id: &str, holder: &ProcessIdentity| PendingGrant {
         summary: KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: id.into(),
             owner_user_id: owner.into(),
             holder_pid: holder.pid,
@@ -382,6 +383,7 @@ async fn kernel_access_targeted_revocation_preserves_other_owners_pending_reques
     let pending = |owner: &str, id: &str| PendingGrant {
         summary: KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: id.into(),
             owner_user_id: owner.into(),
             holder_pid: 1,

@@ -619,3 +619,80 @@ test('push_delivery rejecting an encoded video frame on !currentBinding invalida
   if(prevRoot===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prevRoot;
  }
 });
+
+test('row 1218: push-mode region stream re-verifies and recovers after attr/scroll change instead of livelocking on isSteady',async()=>{
+ const {displayCredit}=await import('./kernel-browser-display-credit.mjs');
+ const {Mirror2Regions}=await import('./kernel-browser-mirror2-regions.mjs');
+ const policy={unknown:false,targets:[],values:[]};
+ const tab={tab_id:'t',target_id:'T',document_id:'doc'};
+ const mirrorStream={
+  id:'m1',wire:2,tab_id:'t',document_id:'doc',policy,fallback:null,
+  resetAt:1,issued:5,chain:Promise.resolve(),
+  attrSequence:new Map([['n1',1]]),movedAt:100,
+  introduced:new Map([['n1',1]]),identity:new Map([['n1',1]]),
+  regionRecords:new Map([['n1',{parent:null,kind:'tile',foreign:false,children:new Set()}]]),
+ };
+ const host={
+  generation:2,protection:policy,compositors:new Map(),displays:new Map(),
+  scales:new Map([['t',2]]),tabs:new Map([['t',tab]]),
+  inputEpochs:new Map(),inputChangedAt:new Map(),timing:()=>{},
+  pageSize:()=>({width:1280,height:800}),removeDisplay:async()=>{},
+ };
+ let measureCalls=0,box=[0,0,426,240],mutateAfterValidate=false;
+ const mirror={
+  host,service:{require:()=>mirrorStream},wake:()=>{},
+  regionBoxes:async()=>{
+   measureCalls++;
+   return [{id:'n1',box:[...box],clip:[...box],distorted:false}];
+  },
+ };
+ const regions=new Mirror2Regions(mirror);
+ const lease=await regions.resolve({mirror_subscription_id:'m1',generation:2,document_id:'doc',sequence:3,region_id:'n1'},'scope');
+ let serial=1;
+ const sample=()=>({serial,tab_id:'t',document_id:'doc',width:426,height:240,motion:true,data_base64:'sig'+serial,encoded:{key:true,data_base64:'YWJj'}});
+ const source={regionRevision:0,policy,tab,closed:false,connection:{send:async()=>({cssVisualViewport:{pageX:0,pageY:0,scale:1}})},sessionId:'s',valid:()=>true,allowed:()=>true,sample};
+ const stream=new DisplayStream({subscription_id:'s1',tab_id:'t',codec:'avc1.420033',bitrate:2_000_000,device_scale_factor:2,css_width:426,css_height:240,dependencies:true},{encoder:{close:async()=>{}},wait:async()=>{}});
+ const producer={source,frames:[],feedback(){},retireUnsent(){},invalidate(){},take:()=>sample(),close:async()=>{}};
+ Object.assign(stream,{regionSource:source,regionLease:lease,regionCurrent:lease.isCurrent,regionFrameCurrent:async()=>{const ok=await lease.publishCurrent();if(mutateAfterValidate){mutateAfterValidate=false;mirrorStream.attrSequence.set('n1',99);}return ok;},regionWindow:{isCurrent:()=>true},compositorRegionRevision:0,producer,refinerDocument:'doc',refiner:{request:()=>null,invalidate(){},close:async()=>{}}});
+ host.compositorFor=async()=>source;
+ try{
+  const r1=await displayCredit(host,stream,{generation:2,after_sequence:0,push:{congested:false}});
+  assert.equal(r1.frame_sent,true);
+  assert.equal(r1.display_frame.sequence,1);
+  // Benign attr mutation on <video> (e.g. YouTube quality switch 480p30 -> 720p60) must re-verify and deliver.
+  mirrorStream.attrSequence.set('n1',6);
+  assert.equal(lease.isSteady(),false);
+  serial++;
+  const r2=await displayCredit(host,stream,{generation:2,after_sequence:1,push:{congested:false}});
+  assert.equal(r2.frame_sent,true,'push credit must reach validate() after attr change instead of livelocking');
+  assert.equal(r2.display_frame.sequence,2);
+  assert.equal(lease.isSteady(),true);
+  assert.equal(measureCalls,2);
+  // Scroll mutation (root scroll via endDirectLeases) with stationary box must also re-verify and deliver.
+  mirrorStream.movedAt=200;
+  regions.endDirectLeases(mirrorStream);
+  assert.equal(lease.isSteady(),false);
+  serial++;
+  const r3=await displayCredit(host,stream,{generation:2,after_sequence:2,push:{congested:false}});
+  assert.equal(r3.frame_sent,true,'push credit must re-verify and deliver after scroll');
+  assert.equal(r3.display_frame.sequence,3);
+  assert.equal(measureCalls,3);
+  // Concurrent attr mutation arriving right after validate() must still fence that frame, and the next credit recovers.
+  mirrorStream.attrSequence.set('n1',7);
+  mutateAfterValidate=true;
+  serial++;
+  const r4=await displayCredit(host,stream,{generation:2,after_sequence:3,push:{congested:false}});
+  assert.equal(r4.frame_sent,false,'concurrent mutation after validate() must drop the in-flight frame');
+  serial++;
+  const r5=await displayCredit(host,stream,{generation:2,after_sequence:3,push:{congested:false}});
+  assert.equal(r5.frame_sent,true,'next credit after concurrent mutation must re-verify and recover');
+  assert.equal(r5.display_frame.sequence,4);
+  // Real geometry change (e.g. player grew) still retires the lease instead of shipping a stale crop.
+  mirrorStream.attrSequence.set('n1',100);
+  box=[0,0,854,480];
+  serial++;
+  const r6=await displayCredit(host,stream,{generation:2,after_sequence:4,push:{congested:false}});
+  assert.equal(r6.frame_sent,false);
+  assert.equal(lease.isAlive(),false,'changed box size must retire the old lease');
+ }finally{await stream.close();}
+});

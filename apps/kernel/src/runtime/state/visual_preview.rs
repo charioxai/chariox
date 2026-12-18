@@ -165,6 +165,46 @@ pub(super) async fn preview(page: &str, width: u32) -> Result<serde_json::Value,
     }))
 }
 
+fn render_args(
+    os: &str,
+    width: u32,
+    work: &std::path::Path,
+    picture: &std::path::Path,
+    file: &std::path::Path,
+    is_root: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--headless=new",
+        "--disable-gpu",
+        "--hide-scrollbars",
+        "--no-first-run",
+        "--disable-extensions",
+        "--force-device-scale-factor=1",
+        "--virtual-time-budget=5000",
+        "--enable-logging=stderr",
+        "--v=0",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    // Skip macOS CodeSignCloneManager (~2 GB APFS clone per Chrome launch in /var/folders/.../X/).
+    if os == "macos" {
+        args.push("--disable-features=MacAppCodeSignClone".to_string());
+    }
+    args.push(format!("--window-size={width},{WINDOW_HEIGHT}"));
+    args.push(format!(
+        "--user-data-dir={}",
+        work.join("profile").display()
+    ));
+    args.push(format!("--screenshot={}", picture.display()));
+    // Chromium refuses to start as root with its sandbox; the page is the agent's own work on the agent's own machine.
+    if is_root {
+        args.push("--no-sandbox".to_string());
+    }
+    args.push(format!("file://{}", file.display()));
+    args
+}
+
 async fn render(
     browser: &std::path::Path,
     work: &std::path::Path,
@@ -182,29 +222,15 @@ async fn render(
     command
         // Chromium puts a socket under TMPDIR, and a long TMPDIR makes the path too long for it.
         .env("TMPDIR", "/tmp")
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-first-run",
-            "--disable-extensions",
-            "--force-device-scale-factor=1",
-            "--virtual-time-budget=5000",
-            "--enable-logging=stderr",
-            "--v=0",
-        ])
-        .arg(format!("--window-size={width},{WINDOW_HEIGHT}"))
-        .arg(format!(
-            "--user-data-dir={}",
-            work.join("profile").display()
-        ))
-        .arg(format!("--screenshot={}", picture.display()));
-    // Chromium refuses to start as root with its sandbox; the page is the agent's own work on the agent's own machine.
-    if unsafe { libc::geteuid() } == 0 {
-        command.arg("--no-sandbox");
-    }
+        .args(render_args(
+            std::env::consts::OS,
+            width,
+            work,
+            &picture,
+            &file,
+            unsafe { libc::geteuid() } == 0,
+        ));
     let output = command
-        .arg(format!("file://{}", file.display()))
         .bounded_output()
         .await
         .map_err(|error| refusal(format!("the browser did not render the page: {error}")))?;
@@ -325,8 +351,33 @@ mod tests {
                 "{app} is not a macOS candidate of the kernel browser"
             );
         }
+        assert!(
+            macos.contains("MacAppCodeSignClone"),
+            "kernel-browser-macos.mjs must disable MacAppCodeSignClone"
+        );
         let linux = include_str!("../../../slice-linux-docker/docker/kernel-browser-linux.mjs");
         assert!(linux.contains(PINNED_LINUX_CHROMIUM));
+    }
+
+    #[test]
+    fn macos_render_disables_code_sign_clone_while_linux_stays_unchanged() {
+        let work = std::path::Path::new("/tmp/work");
+        let picture = std::path::Path::new("/tmp/work/page.png");
+        let file = std::path::Path::new("/tmp/work/page.html");
+        let mac_args = render_args("macos", 800, work, picture, file, false);
+        assert!(
+            mac_args
+                .iter()
+                .any(|arg| arg == "--disable-features=MacAppCodeSignClone"),
+            "macOS preview must disable MacAppCodeSignClone: {mac_args:?}"
+        );
+        let linux_args = render_args("linux", 800, work, picture, file, false);
+        assert!(
+            !linux_args
+                .iter()
+                .any(|arg| arg.contains("MacAppCodeSignClone")),
+            "Linux preview must not pass MacAppCodeSignClone: {linux_args:?}"
+        );
     }
 
     const FAKE_BROWSER: &str = r#"#!/bin/sh

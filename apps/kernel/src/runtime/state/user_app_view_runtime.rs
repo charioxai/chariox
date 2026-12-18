@@ -46,7 +46,10 @@ impl KernelRuntimeState {
         let for_person = matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
             && command.caller.connection_class
                 == Some(crate::local::KernelConnectionClass::ExternalAgent);
-        if !command.is_terminal_caller() && !for_person {
+        if !command.is_terminal_caller()
+            && !for_person
+            && !(assistant_app_view_request(request) && self.assistant_caller(command).is_some())
+        {
             return Some(Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
             }));
@@ -151,6 +154,31 @@ impl KernelRuntimeState {
             LocalDaemonRequest::CallUserAppView(request) => {
                 if request.method.is_empty() || request.method.len() > 256 {
                     return Ok(failed(AppRequestErrorCode::InvalidRequest));
+                }
+                // Row 1176: an assistant's call in the person's view goes through the same gates as
+                // any agent's App call (approval and confirmation cards), never as the person.
+                if let Some((reach, assistant)) = self.assistant_caller(command) {
+                    return Ok(
+                        match self
+                            .invoke_person_view_as_assistant(
+                                &reach.run_id,
+                                &assistant,
+                                &request.view_id,
+                                &request.method,
+                                request.input.clone(),
+                            )
+                            .await
+                        {
+                            Ok(result) => LocalDaemonResponse::UserAppViewCallResult {
+                                result: Some(result),
+                                error: None,
+                            },
+                            Err(error) => LocalDaemonResponse::UserAppViewCallResult {
+                                result: None,
+                                error: Some(error),
+                            },
+                        },
+                    );
                 }
                 let Some((binding, _)) = instances.get(owner, &request.view_id) else {
                     return Ok(failed(AppRequestErrorCode::NotFound));
@@ -297,6 +325,17 @@ impl KernelRuntimeState {
                     self.app_control().views().keep_pumping(&request.view_id);
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
+                // Track active foreground use so memory-pressure eviction always
+                // knows which visible App is currently in front (never lease renewals).
+                if !is_meta_method {
+                    if let Some(lease) = self
+                        .app_control()
+                        .active_app_lease(owner, &binding.installation)
+                    {
+                        lease.touch();
+                    }
+                }
+                let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
                 let result = self
                     .invoke_user_app_view_call_classified(
                         owner,
@@ -306,6 +345,7 @@ impl KernelRuntimeState {
                         request.input.clone(),
                         &mut tracked,
                         super::app_view_runtime::ViewCaller::Owner(None),
+                        origin_client,
                     )
                     .await;
                 if let Some(guard) = pending_guard.take() {
@@ -554,6 +594,9 @@ impl KernelRuntimeState {
             self.close_user_app_view(owner, &view.view_id);
             return Ok(Err(AppRequestErrorCode::Conflict));
         }
+        if let Some(lease) = self.app_control().active_app_lease(owner, installation) {
+            lease.touch();
+        }
         Ok(Ok((view, without_files(frontend))))
     }
 
@@ -585,7 +628,7 @@ impl KernelRuntimeState {
         caller: super::app_view_runtime::ViewCaller<'_>,
     ) -> Result<serde_json::Value, AppViewChannelError> {
         self.invoke_user_app_view_call_classified(
-            owner, view_id, binding, method, input, tracked, caller,
+            owner, view_id, binding, method, input, tracked, caller, None,
         )
         .await
         .map_err(|classified| classified.error)
@@ -601,6 +644,7 @@ impl KernelRuntimeState {
         input: serde_json::Value,
         tracked: &mut crate::runtime::app_views::ViewCall,
         caller: super::app_view_runtime::ViewCaller<'_>,
+        origin_client: Option<crate::runtime::ui_surface::UiClient>,
     ) -> Result<serde_json::Value, super::app_view_runtime::ClassifiedViewCallError> {
         use super::app_view_runtime::{ClassifiedViewCallError, ViewCallErrorDisposition};
         if self
@@ -671,7 +715,13 @@ impl KernelRuntimeState {
                 });
             }
             return self
-                .call_user_app_view_oauth(owner, &binding.installation, method, input)
+                .call_user_app_view_oauth(
+                    owner,
+                    origin_client,
+                    &binding.installation,
+                    method,
+                    input,
+                )
                 .await
                 .map_err(|error| ClassifiedViewCallError {
                     error,
@@ -744,6 +794,7 @@ impl KernelRuntimeState {
     async fn call_user_app_view_oauth(
         &self,
         owner: &str,
+        origin_client: Option<crate::runtime::ui_surface::UiClient>,
         installation_id: &str,
         method: &str,
         input: serde_json::Value,
@@ -791,7 +842,10 @@ impl KernelRuntimeState {
                     present_in_session_id: Some(session_id),
                     bind_on_complete: parsed.bind_on_complete,
                 };
-                match self.start_app_oauth_flow(owner.to_owned(), &request).await {
+                match self
+                    .start_app_oauth_flow(owner.to_owned(), origin_client, &request)
+                    .await
+                {
                     LocalDaemonResponse::AppOAuthFlow(summary) => serde_json::to_value(summary)
                         .map_err(|_| {
                             super::app_view_runtime::view_error(
@@ -914,6 +968,7 @@ impl KernelRuntimeState {
                 AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
                     AppRequestErrorCode::NotFound
                 }
+                AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
                 AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
                 _ => AppRequestErrorCode::StorageUnavailable,
             }
@@ -1140,6 +1195,86 @@ fn classify_view_call_error(
                 reason: code.to_owned(),
             },
         },
+    }
+}
+
+/// Row 1176: what an assistant does with the person's App views: open, list, close and call them.
+/// The rest of the person's frontend (their client's App delivery and Vault fills) stays theirs.
+pub(crate) fn assistant_app_view_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::OpenUserAppView(_)
+            | LocalDaemonRequest::ListUserAppViews(_)
+            | LocalDaemonRequest::CloseUserAppView(_)
+            | LocalDaemonRequest::CallUserAppView(_)
+    )
+}
+
+impl KernelRuntimeState {
+    /// Row 1176: the person's App views for an assistant of the owner on another machine, which
+    /// its kernel vouched for (`OnBehalfOf.assistant`): open, list and close as the person's view;
+    /// a call through `invoke_person_view_for_remote_assistant`.
+    pub(crate) async fn remote_assistant_app_view_request(
+        &self,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+        origin: &crate::local::OnBehalfOf,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let owner = crate::runtime::app_control::owner(command).map_err(|_| {
+            DaemonError::UserDomainRefused {
+                reason: crate::error::UserDomainRefusalReason::NotGranted,
+            }
+        })?;
+        let LocalDaemonRequest::CallUserAppView(call) = request else {
+            return self.user_app_view_request(&owner, command, request).await;
+        };
+        let actor = format!("assistant@{}", origin.origin_kernel);
+        // How the origin names itself, only shown on the person's card.
+        let machine: String = origin
+            .origin_name
+            .as_deref()
+            .unwrap_or(&origin.origin_kernel)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        Ok(
+            match self
+                .invoke_person_view_for_remote_assistant(
+                    &owner,
+                    &call.view_id,
+                    &call.method,
+                    call.input.clone(),
+                    &actor,
+                    &machine,
+                )
+                .await
+            {
+                Ok(result) => LocalDaemonResponse::UserAppViewCallResult {
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => LocalDaemonResponse::UserAppViewCallResult {
+                    result: None,
+                    error: Some(error),
+                },
+            },
+        )
+    }
+
+    /// The assistant behind `command`, when an assistant sent it through its run's reach.
+    pub(crate) fn assistant_caller(
+        &self,
+        command: &KernelCommand,
+    ) -> Option<(
+        crate::runtime::state::reach::ReachCaller,
+        crate::agent::AgentInstance,
+    )> {
+        let reach = self.reach_for_id(&command.reach_caller_id()?)?;
+        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
+        self.owned
+            .is_assistant_agent(&agent)
+            .then_some((reach, agent))
     }
 }
 

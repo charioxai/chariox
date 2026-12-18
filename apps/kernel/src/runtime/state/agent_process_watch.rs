@@ -3,7 +3,7 @@
 //! isolated process session, drains bounded sanitized output and reports exit or one
 //! output match. It never attaches to an arbitrary PID.
 use super::agent_process_group::{signal_session, Leader};
-use super::agent_process_output::{drain, room_protector, Output, OutputSnapshot, Signal};
+use super::agent_process_output::{room_protector, Output, OutputSnapshot, Signal};
 use super::*;
 use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
 use crate::runtime::bounded_process::BoundedChildExt as _;
@@ -39,6 +39,50 @@ const ENV_ALLOW: &[&str] = &[
     "GH_CONFIG_DIR",
 ];
 
+/// Whether a kernel-owned watched process runs inside the default kernel-state
+/// confinement sandbox or explicitly unconfined with owner authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::runtime::state) enum ProcessConfinement {
+    #[default]
+    Confined,
+    Unconfined,
+}
+
+impl ProcessConfinement {
+    pub(in crate::runtime::state) fn as_str(self) -> &'static str {
+        match self {
+            Self::Confined => "confined",
+            Self::Unconfined => "unconfined",
+        }
+    }
+
+    pub(in crate::runtime::state) fn parse(
+        value: Option<&serde_json::Value>,
+    ) -> Result<Self, DaemonError> {
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(Self::Confined),
+            Some(serde_json::Value::String(text)) => match text.as_str() {
+                "confined" => Ok(Self::Confined),
+                "unconfined" => Ok(Self::Unconfined),
+                _ => Err(crate::durable_state::agent_lifecycle::error(
+                    "confinement must be \"confined\" or \"unconfined\"",
+                )),
+            },
+            Some(_) => Err(crate::durable_state::agent_lifecycle::error(
+                "confinement must be \"confined\" or \"unconfined\"",
+            )),
+        }
+    }
+
+    pub(in crate::runtime::state) fn from_wake_detail(detail: &serde_json::Value) -> Self {
+        match detail["confinement"].as_str() {
+            Some("unconfined") => Self::Unconfined,
+            _ => Self::Confined,
+        }
+    }
+}
+
 struct OwnedChild {
     child: Leader,
     birth: u64,
@@ -60,6 +104,8 @@ struct OwnedChild {
     handed_over: Option<OutputSnapshot>,
     /// The run of a command no resource watch holds (a privileged one).
     run: Option<crate::runtime::process_resources::Run>,
+    /// True when Vault credentials were injected into this watched process.
+    vault_masked: bool,
 }
 
 impl OwnedChild {
@@ -108,6 +154,7 @@ impl OwnedChild {
             handing_over: false,
             handed_over: None,
             run: None,
+            vault_masked: false,
         }
     }
     fn fail_settlement(&mut self) {
@@ -253,15 +300,11 @@ fn signal_owned_session(child: &Owned, signal: libc::c_int) -> bool {
     signalled
 }
 
-/// Builds the managed isolated utility launch before creating a per-command
-/// cgroup directory, so isolation setup never widens the empty-cgroup window.
-fn isolated_launch(
+fn allowed_process_env(
     wake: &str,
-    argv: &[String],
-    cwd: &Path,
     env: &BTreeMap<String, String>,
     removed: &[String],
-) -> std::io::Result<crate::provider::ProviderLaunchResult> {
+) -> BTreeMap<String, String> {
     let mut environment = BTreeMap::new();
     for key in ENV_ALLOW {
         if removed.iter().any(|r| r == key) {
@@ -275,6 +318,19 @@ fn isolated_launch(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
         wake.into(),
     );
+    environment
+}
+
+/// Builds the managed isolated utility launch before creating a per-command
+/// cgroup directory, so isolation setup never widens the empty-cgroup window.
+fn isolated_launch(
+    wake: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    removed: &[String],
+) -> std::io::Result<crate::provider::ProviderLaunchResult> {
+    let environment = allowed_process_env(wake, env, removed);
     crate::provider::managed_isolated_utility_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
@@ -322,6 +378,45 @@ fn command(
     resources: &crate::runtime::process_resources::PreparedDomain,
 ) -> std::io::Result<Command> {
     wrap_isolated_launch(isolated_launch(wake, argv, cwd, env, removed)?, resources)
+}
+
+/// Builds an explicitly owner-authorized unconfined launch outside the
+/// Bubblewrap/Seatbelt sandbox so namespace-using programs (such as confined
+/// provider tests or drill kernels) can create their own namespaces, while
+/// still keeping scrubbed environment variables, kernel session ownership,
+/// wake-marker orphan reaping, output redaction, and the agent's resource
+/// domain.
+fn unconfined_command(
+    wake: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    removed: &[String],
+    resources: &crate::runtime::process_resources::PreparedDomain,
+) -> std::io::Result<Command> {
+    let mut environment = allowed_process_env(wake, env, removed);
+    for name in crate::provider::managed_provider_control_env_remove() {
+        environment.remove(&name);
+    }
+    for name in crate::room_terminal::KERNEL_SECRET_ENVIRONMENT {
+        environment.remove(*name);
+    }
+    environment.retain(|name, _| !crate::secret::secret_like_env_name(name));
+    environment.insert(
+        super::agent_process_group::WAKE_MARKER_ENV.into(),
+        wake.into(),
+    );
+    let (program, args) = resources.command(argv[0].clone(), argv[1..].to_vec());
+    let mut command = crate::process_spawn::command(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(environment)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
 }
 
 /// The launch of a privileged run: `sudo` as the kernel's own user, outside the
@@ -457,12 +552,19 @@ fn supervise(
                 }
                 return;
             }
-            match owned.lock().map(|mut c| c.poll()) {
-                Ok(Ok(Some(status))) => {
-                    // Every watched process is launched through `command`, so
-                    // its leader is the sandbox that confines it.
-                    signalled =
-                        crate::provider::state_confinement::confined_program_signal(&status);
+            match owned.lock().map(|mut c| {
+                let confined = c.origin.confinement == ProcessConfinement::Confined;
+                (c.poll(), confined)
+            }) {
+                Ok((Ok(Some(status)), confined)) => {
+                    // Confined watched processes run under Bubblewrap, which
+                    // turns a child signal into exit 128 + sig. Unconfined
+                    // processes report their signal directly on `status`.
+                    signalled = if confined {
+                        crate::provider::state_confinement::confined_program_signal(&status)
+                    } else {
+                        status.signal()
+                    };
                     break Some(
                         status
                             .code()
@@ -470,7 +572,7 @@ fn supervise(
                             .unwrap_or(-1),
                     );
                 }
-                Ok(Ok(None)) => std::thread::sleep(Duration::from_millis(200)),
+                Ok((Ok(None), _)) => std::thread::sleep(Duration::from_millis(200)),
                 // A failed ownership check cannot establish physical
                 // settlement. Keep supervision and the obligation live.
                 _ => {
@@ -711,6 +813,15 @@ pub(super) fn inactive_build_turn_refusal(action: &str) -> String {
     )
 }
 
+/// Parameters for starting a watched process with optional Vault credentials.
+pub(super) struct WatchedProcessStart<'a> {
+    pub(super) argv: Vec<String>,
+    pub(super) cwd: PathBuf,
+    pub(super) task: &'a str,
+    pub(super) prompt: &'a str,
+    pub(super) vault: super::vault_command::VaultCommandInjection,
+}
+
 impl KernelRuntimeState {
     /// Sudo replaces command permission, never execution or filesystem mode.
     /// Fetch again after consent: an owner can change modes while it is pending.
@@ -766,8 +877,55 @@ impl KernelRuntimeState {
         Err(crate::durable_state::agent_lifecycle::error(reason))
     }
 
+    /// Explicit unconfined mode runs outside Bubblewrap/Seatbelt so namespace-
+    /// using tests and tools work, so it is strictly gated to kernel-owner
+    /// agents running with Chariox Full-access unrestricted build authority on
+    /// a non-managed local host kernel.
+    pub(in crate::runtime::state) fn authorize_unconfined_watched_process(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        task_owner_user_id: &str,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Result<(), DaemonError> {
+        let err = crate::durable_state::agent_lifecycle::error;
+        if crate::provider::managed_provider_isolation_required() {
+            return Err(err(
+                "unconfined watched processes are disabled when managed provider isolation is enforced on this kernel",
+            ));
+        }
+        let session = self.owned.session_store.get_session(room_id)?;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if agent.remote_execution().is_some() {
+            return Err(err(
+                "unconfined watched processes are not supported on leased workers; run on the owner's local host kernel or use default confined mode",
+            ));
+        }
+        if self.drives_as_room_guest(&session, &agent)
+            || !self.acts_for_kernel_owner(agent.owner_user_id())
+            || !self.acts_for_kernel_owner(session.owner_user_id())
+            || !self.acts_for_kernel_owner(task_owner_user_id)
+        {
+            return Err(err(
+                "unconfined watched processes require kernel-owner authority; guest and non-owner agents must run confined",
+            ));
+        }
+        if run.state() != crate::provider::ProviderRunState::Running
+            || run.execution_mode() != crate::provider::AgentExecutionMode::Build
+            || run.write_access_mode() != crate::provider::ProviderWriteAccessMode::Unrestricted
+            || run.permission_level() != crate::provider::AgentPermissionLevel::Yolo
+            || !run.client_interface().is_chariox()
+        {
+            return Err(err(
+                "unconfined watched processes require an active Chariox Full-access unrestricted build run with owner authority",
+            ));
+        }
+        Ok(())
+    }
+
     /// Launch intent is durable before the process starts; a failed or
     /// uncertain launch is reported, never retried automatically.
+    #[cfg(test)]
     pub(super) async fn start_agent_process(
         &self,
         wake: AgentWake,
@@ -777,6 +935,33 @@ impl KernelRuntimeState {
         prompt: &str,
         run: &crate::provider::RuntimeProviderRun,
     ) -> Result<AgentWake, DaemonError> {
+        self.start_agent_process_with_vault(
+            wake,
+            run,
+            WatchedProcessStart {
+                argv,
+                cwd,
+                task,
+                prompt,
+                vault: super::vault_command::VaultCommandInjection::default(),
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_agent_process_with_vault(
+        &self,
+        wake: AgentWake,
+        run: &crate::provider::RuntimeProviderRun,
+        start: WatchedProcessStart<'_>,
+    ) -> Result<AgentWake, DaemonError> {
+        let WatchedProcessStart {
+            argv,
+            cwd,
+            task,
+            prompt,
+            vault,
+        } = start;
         // One immutable argv is approved and launched. A caller changing it
         // must return through admission and obtain a new approval.
         if argv != wake.command {
@@ -784,8 +969,30 @@ impl KernelRuntimeState {
                 "watched process argv differs from its approved command",
             ));
         }
-        let _admission = self.owned.begin_managed_activity_admission()?;
+        let confinement = ProcessConfinement::from_wake_detail(&wake.detail);
         let store = &self.owned.durable_state_store;
+        if confinement == ProcessConfinement::Unconfined {
+            if store.leased_process_receipt(&wake.id)?.is_some() {
+                return Err(crate::durable_state::agent_lifecycle::error(
+                    "unconfined watched processes are not supported on leased workers",
+                ));
+            }
+            let task_owner = store
+                .agent_task(task)?
+                .map(|entry| entry.owner_user_id)
+                .ok_or_else(|| {
+                    crate::durable_state::agent_lifecycle::error(
+                        "unconfined watched process task unavailable",
+                    )
+                })?;
+            self.authorize_unconfined_watched_process(
+                &wake.room_id,
+                &wake.agent_id,
+                &task_owner,
+                run,
+            )?;
+        }
+        let _admission = self.owned.begin_managed_activity_admission()?;
         if store.leased_process_receipt(&wake.id)?.is_none() {
             store.agent_lifecycle(Operation::CreateWake {
                 task: task.into(),
@@ -800,16 +1007,19 @@ impl KernelRuntimeState {
             );
             return Err(error);
         }
-        let launch =
+        let prepared_isolated = if confinement == ProcessConfinement::Confined {
             match isolated_launch(&wake.id, &argv, &cwd, run.pty_env(), run.pty_env_remove()) {
-                Ok(launch) => launch,
+                Ok(launch) => Some(launch),
                 Err(e) => {
                     self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                     return Err(crate::durable_state::agent_lifecycle::error(format!(
                         "process launch failed: {e}"
                     )));
                 }
-            };
+            }
+        } else {
+            None
+        };
         let resources = match crate::runtime::process_resources::PreparedDomain::new(
             run.agent_instance_id().unwrap_or(run.id()),
         ) {
@@ -821,8 +1031,29 @@ impl KernelRuntimeState {
                 )));
             }
         };
-        let spawned = wrap_isolated_launch(launch, &resources)
-            .and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
+        let vault_masked = !vault.masks.is_empty();
+        let vault_masks: Arc<[(String, zeroize::Zeroizing<String>)]> =
+            Arc::from(super::vault_command::line_masks(&vault.masks));
+        let command = match prepared_isolated {
+            Some(launch) => wrap_isolated_launch(launch, &resources),
+            None => unconfined_command(
+                &wake.id,
+                &argv,
+                &cwd,
+                run.pty_env(),
+                run.pty_env_remove(),
+                &resources,
+            ),
+        };
+        let spawned = command.and_then(|mut cmd| {
+            for (name, value) in &vault.env {
+                cmd.env(name, value.as_str());
+            }
+            if vault.stdin.is_some() {
+                cmd.stdin(Stdio::piped());
+            }
+            spawn_owned_session(cmd, &resources.run()?)
+        });
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -832,6 +1063,14 @@ impl KernelRuntimeState {
                 )));
             }
         };
+        if let (Some(mut pipe), Some(input)) = (child.stdin.take(), vault.stdin) {
+            // A command that never reads stdin must not stall the kernel; dropping
+            // the pipe closes stdin with EOF as soon as the value is written.
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = pipe.write_all(input.as_bytes());
+            });
+        }
         // Nonblocking pipes let bounded supervision loss stop its readers too.
         use std::os::fd::AsRawFd;
         for fd in [
@@ -869,6 +1108,8 @@ impl KernelRuntimeState {
             } else {
                 wake.room_id.clone()
             },
+            confinement,
+            vault_output_withheld: false,
         };
         let streams: Vec<OwnedFd> = [
             child.stdout.take().map(OwnedFd::from),
@@ -893,8 +1134,14 @@ impl KernelRuntimeState {
                 "watched process output setup failed",
             ));
         };
-        let readers =
-            self.drain_streams(streams, &origin, wake.match_text.clone(), &output, &sender);
+        let readers = self.drain_streams(
+            streams,
+            &origin,
+            wake.match_text.clone(),
+            &output,
+            &sender,
+            vault_masks,
+        );
         let pid = child.id();
         let owned: Owned = Arc::new(std::sync::Mutex::new(
             match OwnedChild::new(child, &wake.id) {
@@ -902,6 +1149,7 @@ impl KernelRuntimeState {
                     child.origin = origin.clone();
                     child.pipes = kept;
                     child.resources = watch_resources(resources, pid, &wake.id, &origin);
+                    child.vault_masked = vault_masked;
                     child
                 }
                 Err(_) => {
@@ -945,7 +1193,7 @@ impl KernelRuntimeState {
             .unwrap_or(wake);
         Ok(started)
     }
-    /// One reader thread per output pipe, scrubbed by the room's secrets.
+    /// One reader thread per output pipe, scrubbed by Vault masks and the room's secrets.
     fn drain_streams(
         &self,
         streams: Vec<OwnedFd>,
@@ -953,23 +1201,27 @@ impl KernelRuntimeState {
         pattern: Option<String>,
         output: &Arc<Output>,
         sender: &tokio::sync::mpsc::UnboundedSender<Signal>,
+        vault_masks: Arc<[(String, zeroize::Zeroizing<String>)]>,
     ) -> Vec<std::thread::JoinHandle<()>> {
         let protect = room_protector(
             self.owned.room_secret_observations.clone(),
             origin.protect_room.clone(),
         );
+        let withheld = origin.vault_output_withheld;
         streams
             .into_iter()
             .map(|stream| {
                 let (output, pattern, sender) = (output.clone(), pattern.clone(), sender.clone());
-                let protect = protect.clone();
+                let (protect, vault_masks) = (protect.clone(), vault_masks.clone());
                 std::thread::spawn(move || {
-                    drain(
+                    super::agent_process_output::drain_with_masks(
                         std::fs::File::from(stream),
                         output,
                         pattern,
                         sender,
                         protect,
+                        vault_masks,
+                        withheld,
                     )
                 })
             })

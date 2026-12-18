@@ -9,19 +9,21 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::DaemonError;
-use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker};
+use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker, CallVoiceStage};
 use crate::voice::engine::TtsEngine;
 
 use super::agent_loop::{
     CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
-    CallTranscriptSpeaker, DuplexConversation,
+    CallTranscriptSpeaker, DuplexConversation, LoopStage,
 };
 use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
 use super::bridge::BridgeHandle;
+use super::live_voice::{run_live_voice, LiveCall, LiveEnd};
+use super::turn_timing::TurnTimer;
 
 /// What the kernel says before any agent word, on every agent call (design 1029, section 6).
 pub const DISCLOSURE_INCOMING: &str =
@@ -29,9 +31,33 @@ pub const DISCLOSURE_INCOMING: &str =
 pub const DISCLOSURE_OUTGOING: &str =
     "Hello, this is an automated assistant, calling for the person I work for.";
 /// The services a cascade call uses on the phone itself.
-pub const LOCAL_VOICE_SERVICES: [&str; 2] = ["whisper (on this phone)", "piper (on this phone)"];
+pub fn local_voice_services() -> [&'static str; 2] {
+    let recognizer = if crate::dictation::phone_runtime().is_some() {
+        "Parakeet (on this phone)"
+    } else {
+        "whisper (on this phone)"
+    };
+    [recognizer, "piper (on this phone)"]
+}
 /// A `speak` that waits gives up after this much caller silence.
 pub const SPEAK_WAIT: Duration = Duration::from_secs(20);
+/// An answer waits at most this long for a caller who is still talking (row 1297), then plays anyway, so a voice
+/// detector held open by line noise never silences the agent.
+pub const HOLD_FOR_CALLER: Duration = Duration::from_secs(5);
+/// How long the live voice waits for the agent's answer to its question; it tells the caller it is checking.
+pub const QUESTION_WAIT: Duration = Duration::from_secs(45);
+/// What the cascade says first when the live voice failed during the call.
+pub const VOICE_RESUMED: &str = "Sorry, the line dropped for a moment. Please go on.";
+/// What the caller hears at once when the agent cannot go on (row 1273).
+pub const AGENT_FAILED_LINE: &str = "One moment, please.";
+/// The rules of every agent call, for the agent and for a live voice that talks for it.
+pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. Always \
+     take messages, callback details, or appointment/meeting requests (who is calling, what they want, any preferred \
+     time, and a callback number) and say you will pass them on — without agreeing to any appointment, amount, \
+     contract, payment or cancellation, and without giving schedule, card, bank, ID, address, location or one-time \
+     codes, or reading Vault or file content aloud. Tell an unknown caller nothing private about the person. If the \
+     caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' in the \
+     summary.";
 
 /// The streams and engines of one agent call.
 pub struct CallVoiceParts {
@@ -44,14 +70,14 @@ pub struct CallVoiceParts {
 
 /// Opens the voice of a call whose audio path the bridge holds.
 pub trait CallVoiceKit: Send + Sync {
-    fn open(&self, handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError>;
+    fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError>;
 }
 
 /// A machine without call audio: an agent cannot talk on its calls.
 pub struct NoCallVoice;
 
 impl CallVoiceKit for NoCallVoice {
-    fn open(&self, _handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+    fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
         Err(super::refuse(
             "calls_voice_unavailable",
             "This machine has no call voice for an agent.",
@@ -60,20 +86,23 @@ impl CallVoiceKit for NoCallVoice {
     }
 }
 
-/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local Whisper and the warm Piper worker.
+/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local recognition and the warm Piper worker.
 pub struct PhoneVoiceKit {
     streams: AlsaCallBridge,
-    dictation_dir: PathBuf,
+    dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
     tts: Arc<super::PersistentPiperEngine>,
 }
 
 impl PhoneVoiceKit {
     /// `state_root` is the kernel's private state, where dictation keeps its model and voice its voices.
-    pub fn new(state_root: &std::path::Path) -> Self {
+    pub fn new(
+        state_root: &std::path::Path,
+        dictation: Arc<crate::dictation::DictationService>,
+    ) -> Self {
         Self {
             streams: AlsaCallBridge::new(),
-            dictation_dir: state_root.join("dictation"),
+            dictation,
             voice_dir: state_root.join("voice"),
             tts: Arc::new(super::PersistentPiperEngine::new()),
         }
@@ -81,14 +110,13 @@ impl PhoneVoiceKit {
 }
 
 impl CallVoiceKit for PhoneVoiceKit {
-    fn open(&self, handle: &BridgeHandle) -> Result<CallVoiceParts, DaemonError> {
+    fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError> {
         Ok(CallVoiceParts {
             capture: Box::new(self.streams.open_capture(handle)?),
             sink: Arc::new(self.streams.open_sink(handle)?),
-            transcriber: Arc::new(super::LocalWhisperCallTranscriber::for_phone_call(
-                &self.dictation_dir,
-                &self.voice_dir,
-                None,
+            transcriber: Arc::new(super::LocalCallTranscriber::for_phone_call(
+                self.dictation.clone(),
+                owner,
             )),
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),
@@ -112,6 +140,10 @@ pub enum Heard {
     Interrupted(String),
     /// The person steered the agent.
     Instruction(String),
+    /// The live voice asks the agent; the agent's next `speak` words are the answer it gives the caller.
+    Question(String),
+    /// The live voice stopped (the reason): from now on the agent's words are said as they are, one reply per turn.
+    VoiceChanged(String),
     /// The agent requested playback without waiting for a reply.
     Queued,
     /// Another speak already owns this turn.
@@ -133,7 +165,16 @@ enum ReplyWindow {
 #[derive(Default)]
 struct ConversationState {
     lines: Vec<CallTranscriptLine>,
+    /// Reserved until the caller finishes, even if a note arrives in between.
+    partial: Option<CallTranscriptLine>,
+    next_seq: u64,
     speech: VecDeque<String>,
+    /// When the cascade's first queued words were queued: they wait while the caller talks (row 1297).
+    speech_queued_at: Option<Instant>,
+    /// The call ended with queued words not yet said.
+    ended_unsaid: bool,
+    /// The queued words are waiting for the caller to pause.
+    held_for_caller: bool,
     heard: VecDeque<Heard>,
     /// The caller talked over the agent since the last utterance.
     barged_in: bool,
@@ -142,6 +183,19 @@ struct ConversationState {
     reply: ReplyWindow,
     ended: Option<ConversationEnd>,
     tools_used: BTreeSet<String>,
+    /// A live voice talks with the caller; the agent supervises it.
+    live: bool,
+    /// What the live voice said since the agent last heard.
+    voice_lines: Vec<String>,
+    /// Where the answer to the live voice's open question goes.
+    question: Option<tokio::sync::oneshot::Sender<String>>,
+    timer: TurnTimer,
+    /// The agent is hanging up: its last words are said without waiting for a pause and are never dropped.
+    farewell: bool,
+    /// Why the live voice could not start or stopped, as the person reads it.
+    live_failure: Option<String>,
+    /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
+    agent_failed: Option<String>,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -188,26 +242,75 @@ impl AgentConversation {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn caller_partial(&self, text: &str) {
+        self.transcript_line(LineSpeaker::Caller, text, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_partial(&self) {
+        let cleared = self.lock().partial.take().is_some();
+        if cleared {
+            (self.on_line)();
+        }
+    }
+
     fn push_line(&self, speaker: LineSpeaker, text: &str) {
+        self.transcript_line(speaker, text, true);
+    }
+
+    fn transcript_line(&self, speaker: LineSpeaker, text: &str, is_final: bool) {
         {
             let mut state = self.lock();
-            let seq = state.lines.len() as u64 + 1;
-            state.lines.push(CallTranscriptLine {
-                seq,
-                at_ms: crate::session::unix_epoch_ms(),
-                speaker,
-                text: crate::secret_redaction::redact_secrets(text.trim()).into_owned(),
-                is_final: true,
+            let pending = if speaker == LineSpeaker::Caller {
+                state.partial.take()
+            } else {
+                None
+            };
+            if !is_final && state.ended.is_some() {
+                return;
+            }
+            let mut line = pending.unwrap_or_else(|| {
+                state.next_seq += 1;
+                CallTranscriptLine {
+                    seq: state.next_seq,
+                    at_ms: crate::session::unix_epoch_ms(),
+                    speaker,
+                    text: String::new(),
+                    is_final,
+                }
             });
+            line.text = crate::secret_redaction::redact_secrets(text.trim()).into_owned();
+            line.is_final = is_final;
+            if is_final {
+                let index = state.lines.partition_point(|other| other.seq < line.seq);
+                state.lines.insert(index, line);
+            } else {
+                state.partial = Some(line);
+            }
         }
         (self.on_line)();
     }
 
+    /// Only the active phone view includes tentative captions. History and agent
+    /// reads use lines_after, which contains final text only and stops before a
+    /// pending caption, so a reader's cursor never passes the caption's number.
+    pub(crate) fn live_lines(&self) -> Vec<CallTranscriptLine> {
+        let state = self.lock();
+        let mut lines = state.lines.clone();
+        if let Some(line) = &state.partial {
+            let index = lines.partition_point(|other| other.seq < line.seq);
+            lines.insert(index, line.clone());
+        }
+        lines
+    }
+
     pub fn lines_after(&self, after_seq: u64) -> Vec<CallTranscriptLine> {
-        self.lock()
+        let state = self.lock();
+        let before = state.partial.as_ref().map_or(u64::MAX, |line| line.seq);
+        state
             .lines
             .iter()
-            .filter(|line| line.seq > after_seq)
+            .filter(|line| line.seq > after_seq && line.seq < before)
             .cloned()
             .collect()
     }
@@ -224,6 +327,10 @@ impl AgentConversation {
         self.lock().ended
     }
 
+    pub fn has_agent_failed(&self) -> bool {
+        self.lock().agent_failed.is_some()
+    }
+
     pub fn is_agent_speaking(&self) -> bool {
         let state = self.lock();
         state.agent_speaking || !state.speech.is_empty()
@@ -231,6 +338,10 @@ impl AgentConversation {
 
     /// One waiting tool owns the turn, including its silence timeout. A cancelled wait leaves
     /// any queued words in place, so a retry listens instead of repeating them.
+    ///
+    /// Row 1297: an answer is never thrown away because the caller is talking. It waits, and the voice loop plays it
+    /// at the caller's pause; caller words recognized meanwhile reach the agent as usual and never cancel it. Words
+    /// are refused only before they are queued: caller words already waiting, or a reply already open.
     pub async fn speak(&self, text: &str, wait: bool) -> (Heard, usize) {
         let Ok(_speaker) = self.speaker.try_lock() else {
             return (Heard::Waiting, 0);
@@ -241,23 +352,55 @@ impl AgentConversation {
             if let Some(end) = state.ended {
                 return (Heard::Ended(end), 0);
             }
-            // The caller can finish while the agent is deciding what to say. Let the agent
-            // hear that line before it speaks, never as the answer to an unplayed question.
-            if let Some(heard) = state.heard.pop_front() {
-                state.reply = ReplyWindow::Ready;
-                return (heard, 0);
+            if state.agent_failed.is_some() {
+                return (Heard::Ended(ConversationEnd::CallEnded), 0);
             }
-            let waiting = match state.reply {
-                ReplyWindow::Ready => false,
-                ReplyWindow::Playing => true,
-                ReplyWindow::ListeningUntil(until) => tokio::time::Instant::now() < until,
-            };
-            if waiting || state.caller_speaking || text.is_empty() {
-                0
+            // Words while the live voice waits on a question are its answer, not guidance. Listening (no words)
+            // leaves the question open for the agent's next words.
+            let question = if text.is_empty() {
+                None
             } else {
-                state.speech.push_back(text.to_string());
-                state.reply = ReplyWindow::Playing;
+                state.question.take()
+            };
+            let answered = question.is_some();
+            if let Some(question) = question {
+                let _ = question.send(text.to_string());
+            }
+            if state.live {
+                // The voice takes guidance at any time: it says it next, in its own words.
+                if !text.is_empty() && !answered {
+                    state.speech.push_back(text.to_string());
+                }
+                state.reply = ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
+                if let Some(heard) = state.heard.pop_front() {
+                    return (heard, text.chars().count());
+                }
                 text.chars().count()
+            } else {
+                // The caller can finish while the agent is deciding what to say. Let the agent
+                // hear that line before it speaks, never as the answer to an unplayed question.
+                if let Some(heard) = state.heard.pop_front() {
+                    state.reply = ReplyWindow::Ready;
+                    return (heard, 0);
+                }
+                let waiting = match state.reply {
+                    ReplyWindow::Ready => false,
+                    ReplyWindow::Playing => true,
+                    ReplyWindow::ListeningUntil(until) => tokio::time::Instant::now() < until,
+                };
+                // A caller who is talking does not stop the answer: the voice loop holds it until they pause.
+                if waiting || text.is_empty() {
+                    0
+                } else {
+                    let now = Instant::now();
+                    if state.speech.is_empty() {
+                        state.speech_queued_at = Some(now);
+                    }
+                    state.timer.mark(CallVoiceStage::ModelFirstToken, now);
+                    state.speech.push_back(text.to_string());
+                    state.reply = ReplyWindow::Playing;
+                    text.chars().count()
+                }
             }
         };
         if !wait {
@@ -274,12 +417,18 @@ impl AgentConversation {
             let notified = self.changed.notified();
             let deadline = {
                 let mut state = self.lock();
+                if let Some(end) = state.ended {
+                    return (
+                        Heard::Ended(end),
+                        if state.ended_unsaid { 0 } else { spoken },
+                    );
+                }
+                if state.agent_failed.is_some() {
+                    return (Heard::Ended(ConversationEnd::CallEnded), spoken);
+                }
                 if let Some(heard) = state.heard.pop_front() {
                     state.reply = ReplyWindow::Ready;
                     return (heard, spoken);
-                }
-                if let Some(end) = state.ended {
-                    return (Heard::Ended(end), spoken);
                 }
                 if state.agent_speaking || !state.speech.is_empty() || state.caller_speaking {
                     None
@@ -311,6 +460,39 @@ impl AgentConversation {
 
     /// The closing words are part of hang-up and never start another turn.
     pub(super) fn queue_farewell(&self, text: &str) {
+        let mut state = self.lock();
+        if state.ended.is_none() {
+            state.speech.push_back(text.trim().to_string());
+            state.farewell = true;
+        }
+    }
+
+    pub(super) fn farewell_queued(&self) -> bool {
+        self.lock().farewell
+    }
+
+    /// The agent cannot go on (row 1273): the caller hears at once that someone is coming and the transcript says why.
+    /// False when it was already known, so the kernel hands the call over once.
+    pub fn agent_failed(&self, reason: &str) -> bool {
+        {
+            let mut state = self.lock();
+            if state.ended.is_some() || state.agent_failed.is_some() {
+                return false;
+            }
+            state.agent_failed = Some(reason.trim().to_string());
+            state.speech.clear();
+            state.speech.push_back(AGENT_FAILED_LINE.to_string());
+        }
+        self.push_line(
+            LineSpeaker::Note,
+            &format!("The assistant cannot go on: {}", reason.trim()),
+        );
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// The kernel's own words while it holds the line for the person, after the agent could not go on.
+    pub fn say_for_kernel(&self, text: &str) {
         let mut state = self.lock();
         if state.ended.is_none() {
             state.speech.push_back(text.trim().to_string());
@@ -367,14 +549,25 @@ impl AgentConversation {
             if state.ended.is_none() {
                 state.ended = Some(how);
             }
+            state.ended_unsaid = !state.speech.is_empty();
             state.agent_speaking = false;
             state.speech.clear();
+            state.question = None;
+            state.partial = None;
         }
         self.cancel.store(true, Ordering::Release);
         self.changed.notify_waiters();
     }
 
-    fn caller_said(&self, text: String) {
+    /// Hanging up: the words still queued or held are said before the line closes, like a farewell (row 1297).
+    pub(super) fn say_queued_before_hang_up(&self) {
+        let mut state = self.lock();
+        if !state.speech.is_empty() {
+            state.farewell = true;
+        }
+    }
+
+    pub(super) fn caller_said(&self, text: String) {
         {
             let mut state = self.lock();
             state.caller_speaking = false;
@@ -389,11 +582,207 @@ impl AgentConversation {
     }
 }
 
+impl AgentConversation {
+    /// The call's voice is a live voice model; the agent supervises it.
+    pub fn set_live(&self, live: bool) {
+        self.lock().live = live;
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.lock().live
+    }
+
+    /// Why the live voice could not start or stopped, when it did.
+    pub fn live_voice_failure(&self) -> Option<String> {
+        self.lock().live_failure.clone()
+    }
+
+    /// The disclosure plays first: the agent's words wait for it, and an incoming caller's first words answer it.
+    fn greeting_playing(&self, direction: super::modem::ModemCallDirection) {
+        let mut state = self.lock();
+        state.agent_speaking = true;
+        if direction == super::modem::ModemCallDirection::Incoming {
+            state.reply = ReplyWindow::Playing;
+        }
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    /// The next words the agent queued; the voice is speaking from now until it says it stopped.
+    pub(super) fn take_speech(&self) -> Option<String> {
+        let mut state = self.lock();
+        let next = state.speech.pop_front();
+        if next.is_some() {
+            state.agent_speaking = true;
+        }
+        next
+    }
+
+    /// The cascade's next words, held while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is not held.
+    pub(super) fn take_speech_after_caller(&self, caller_speaking: bool) -> Option<String> {
+        let mut state = self.lock();
+        let waited = state
+            .speech_queued_at
+            .map_or(Duration::ZERO, |at| at.elapsed());
+        if caller_speaking
+            && !state.farewell
+            && !state.speech.is_empty()
+            && waited < HOLD_FOR_CALLER
+        {
+            state.held_for_caller = true;
+            return None;
+        }
+        let next = state.speech.pop_front()?;
+        state.agent_speaking = true;
+        state.speech_queued_at = (!state.speech.is_empty()).then(Instant::now);
+        if std::mem::take(&mut state.held_for_caller) {
+            crate::logging::info_with_fields(
+                "calls.agent.reply_held",
+                "The agent's words waited for the caller to pause",
+                serde_json::json!({
+                    "call_id": self.call_id,
+                    "held_ms": waited.as_millis() as u64,
+                    "caller_still_speaking": caller_speaking,
+                }),
+            );
+        }
+        Some(next)
+    }
+
+    /// Who is talking now. A `speak` waiting after the agent's words starts its quiet wait when the voice stops.
+    pub(super) fn set_speaking(&self, agent_speaking: bool, caller_speaking: Option<bool>) {
+        let mut state = self.lock();
+        let caller_speaking = caller_speaking.unwrap_or(state.caller_speaking);
+        if state.agent_speaking && !agent_speaking && state.speech.is_empty() {
+            match state.reply {
+                ReplyWindow::Playing => {
+                    state.reply =
+                        ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
+                }
+                ReplyWindow::ListeningUntil(_) if state.live => {
+                    state.reply =
+                        ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
+                }
+                _ => {}
+            }
+        }
+        if state.agent_speaking != agent_speaking || state.caller_speaking != caller_speaking {
+            state.agent_speaking = agent_speaking;
+            state.caller_speaking = caller_speaking;
+            drop(state);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// The caller talked over the voice: their next words arrive as an interruption.
+    pub(super) fn barged_in(&self) {
+        self.lock().barged_in = true;
+    }
+
+    pub(super) fn caller_said_live(&self, text: String) {
+        self.push_line(LineSpeaker::Caller, &text);
+        self.caller_said(text);
+    }
+
+    /// The live voice's own words: in the transcript, and with the agent's next `speak` result.
+    pub(super) fn voice_said(&self, text: &str) {
+        self.push_line(LineSpeaker::Agent, text);
+        let text = crate::secret_redaction::redact_secrets(text.trim()).into_owned();
+        if !text.is_empty() {
+            self.lock().voice_lines.push(text);
+        }
+    }
+
+    /// What the live voice said since the agent last heard.
+    pub fn take_voice_lines(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().voice_lines)
+    }
+
+    /// The voice's question to the agent: its waiting `speak` gets it, its next words answer it.
+    pub async fn ask(&self, question: &str) -> Result<String, DaemonError> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        {
+            let mut state = self.lock();
+            if state.ended.is_some() {
+                return Err(super::refuse("call_not_active", "The call ended.", false));
+            }
+            // A newer question replaces one the agent has not answered.
+            state.question = Some(answer);
+            state
+                .heard
+                .push_back(Heard::Question(question.trim().to_string()));
+        }
+        self.changed.notify_waiters();
+        match tokio::time::timeout(QUESTION_WAIT, answered).await {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => Err(super::refuse(
+                "call_agent_no_answer",
+                "The assistant has no answer yet. Offer the caller a message or a call back.",
+                true,
+            )),
+        }
+    }
+
+    /// The live voice could not start or stopped: the person reads why in the transcript (`note`), and an agent
+    /// already briefed for the live voice hears it and talks itself from now on.
+    pub(super) fn live_voice_failed(&self, note: &str, tell_agent: bool) {
+        self.push_line(LineSpeaker::Note, note);
+        {
+            let mut state = self.lock();
+            state.live_failure = Some(note.trim().to_string());
+            state.live = false;
+            state.question = None;
+            state.speech.clear();
+            if tell_agent {
+                state
+                    .heard
+                    .push_back(Heard::VoiceChanged(note.trim().to_string()));
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn time(&self, mark: impl FnOnce(&mut TurnTimer)) {
+        mark(&mut self.lock().timer);
+    }
+
+    /// One line per reply with its stage times (no audio, text or numbers), as the reply reaches the line.
+    pub(super) fn log_reply_timing(&self) {
+        let Some(marks) = self.lock().timer.reply_marks() else {
+            return;
+        };
+        let stages = marks
+            .into_iter()
+            .filter_map(|(stage, ms)| {
+                let stage = serde_json::to_value(stage).ok()?.as_str()?.to_owned();
+                Some((stage, serde_json::json!(ms)))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        crate::logging::info_with_fields(
+            "calls.voice.turn",
+            "a reply reached the line",
+            serde_json::json!({ "call_id": self.call_id, "ms_from_speech_end": stages }),
+        );
+    }
+
+    /// The call's response timing, once its voice has timed anything.
+    pub fn voice_timing(&self) -> Option<crate::local::CallVoiceTiming> {
+        let timing = self.lock().timer.summary();
+        (timing.replies + timing.greetings + timing.interrupted + timing.unanswered > 0)
+            .then_some(timing)
+    }
+}
+
 /// The loop's responder: a caller utterance goes to the agent's waiting `speak`; the reply comes as `speak` words.
 struct ToConversation(Arc<AgentConversation>);
 
 impl CallAgentResponder for ToConversation {
     fn reply(&self, turn: CallAgentTurn) -> CallFuture<'_, String> {
+        let now = Instant::now();
+        self.0
+            .time(|timer| timer.mark(CallVoiceStage::Delivered, now));
         self.0.caller_said(turn.caller_transcript);
         Box::pin(async { Ok(String::new()) })
     }
@@ -402,6 +791,9 @@ impl CallAgentResponder for ToConversation {
 impl CallTranscriptObserver for ToConversation {
     fn on_transcript(&self, event: CallTranscriptEvent) {
         if !event.is_final {
+            if event.speaker == CallTranscriptSpeaker::Caller {
+                self.0.caller_partial(&event.text);
+            }
             return;
         }
         let speaker = match event.speaker {
@@ -415,61 +807,103 @@ impl CallTranscriptObserver for ToConversation {
 struct LoopHook(Arc<AgentConversation>);
 
 impl DuplexConversation for LoopHook {
-    fn next_speech(&mut self) -> Option<String> {
-        let mut state = self.0.lock();
-        let next = state.speech.pop_front();
-        if next.is_some() {
-            state.agent_speaking = true;
+    fn next_speech(&mut self, caller_speaking: bool) -> Option<String> {
+        self.0.take_speech_after_caller(caller_speaking)
+    }
+
+    fn on_stage(&mut self, stage: LoopStage) {
+        let now = Instant::now();
+        match stage {
+            LoopStage::CallerFrame { voiced } => {
+                self.0.time(|timer| timer.caller_frame(voiced, now))
+            }
+            LoopStage::Endpoint => self.0.time(|timer| timer.endpoint(now)),
+            LoopStage::Recognized => self
+                .0
+                .time(|timer| timer.mark(CallVoiceStage::Recognized, now)),
+            LoopStage::SynthFirstAudio => self
+                .0
+                .time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, now)),
+            LoopStage::AudioOut => {
+                // The first frame of a reply on the line logs its stage times once.
+                let first = {
+                    let mut state = self.0.lock();
+                    let first = !state.timer.on_line();
+                    state.timer.mark(CallVoiceStage::FirstAudioOut, now);
+                    first
+                };
+                if first {
+                    self.0.log_reply_timing();
+                }
+            }
+            LoopStage::ReplyFinished => self.0.time(|timer| timer.reply_finished()),
         }
-        next
     }
 
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool) {
-        let mut state = self.0.lock();
         let caller_speaking = matches!(
             event,
             CallLoopEvent::SpeechStarted
                 | CallLoopEvent::Listening
                 | CallLoopEvent::BargeInInterrupted
         );
-        match event {
-            CallLoopEvent::BargeInInterrupted => state.barged_in = true,
-            CallLoopEvent::EmptyTranscript => state.barged_in = false,
-            _ => {}
+        if matches!(
+            event,
+            CallLoopEvent::SpeechStarted | CallLoopEvent::BargeInInterrupted
+        ) {
+            self.0.time(TurnTimer::caller_started);
         }
-        if state.agent_speaking
-            && !agent_speaking
-            && matches!(state.reply, ReplyWindow::Playing)
-            && state.speech.is_empty()
-        {
-            state.reply = ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
-        }
-        if state.agent_speaking != agent_speaking || state.caller_speaking != caller_speaking {
-            state.agent_speaking = agent_speaking;
-            state.caller_speaking = caller_speaking;
-            drop(state);
-            self.0.changed.notify_waiters();
+        let cleared = match event {
+            CallLoopEvent::BargeInInterrupted => {
+                self.0.barged_in();
+                false
+            }
+            CallLoopEvent::EmptyTranscript => {
+                let mut state = self.0.lock();
+                state.barged_in = false;
+                state.partial.take().is_some()
+            }
+            _ => false,
+        };
+        self.0.set_speaking(agent_speaking, Some(caller_speaking));
+        if cleared {
+            (self.0.on_line)();
         }
     }
 }
 
-/// Starts the call's voice on its own thread (the streams block); the disclosure is the first thing said.
+/// The voice a call talks through.
+pub enum CallVoiceEngine {
+    /// Speech to text, the agent, text to speech on this phone.
+    Cascade,
+    /// A live voice model talks with the caller; the agent supervises (row 1053).
+    Live(LiveCall),
+}
+
+impl CallVoiceEngine {
+    /// Lets go of an engine whose call never got its voice.
+    pub async fn close(self) {
+        if let Self::Live(live) = self {
+            live.close().await;
+        }
+    }
+}
+
+/// Starts the call's voice on its own thread (the streams block); the disclosure is the first thing said. A live voice
+/// that fails hands the call's streams to the cascade: it says the disclosure when the caller has not heard the live
+/// voice yet, else a short apology, and `on_fallback` gets the line the person reads about it.
 pub fn start_voice(
     conversation: Arc<AgentConversation>,
     parts: CallVoiceParts,
     mut config: CallAgentConfig,
     greeting: String,
+    engine: CallVoiceEngine,
+    on_fallback: Box<dyn FnOnce(String) + Send>,
     on_exit: Box<dyn FnOnce() + Send>,
 ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
     config.voice_dir = parts.voice_dir.clone();
-    // The automatic greeting goes straight to the duplex loop, bypassing speak(). On
-    // incoming calls it is the first turn. Outgoing callers still need to state their goal.
-    {
-        let mut state = conversation.lock();
-        state.agent_speaking = true;
-        if config.direction == super::modem::ModemCallDirection::Incoming {
-            state.reply = ReplyWindow::Playing;
-        }
+    if matches!(engine, CallVoiceEngine::Cascade) {
+        conversation.greeting_playing(config.direction);
     }
     std::thread::Builder::new()
         .name(format!("call-voice-{}", conversation.call_id))
@@ -489,18 +923,70 @@ pub fn start_voice(
                     return;
                 }
             };
+            let CallVoiceParts {
+                capture,
+                sink,
+                transcriber,
+                tts,
+                ..
+            } = parts;
+            let (capture, greeting) = match engine {
+                CallVoiceEngine::Cascade => (capture, greeting),
+                CallVoiceEngine::Live(live) => {
+                    let started = tokio::time::Instant::now();
+                    let deadline =
+                        started + Duration::from_secs(u64::from(config.max_call_duration_secs));
+                    match runtime.block_on(run_live_voice(
+                        conversation.clone(),
+                        live,
+                        capture,
+                        sink.clone(),
+                        deadline,
+                    )) {
+                        LiveEnd::Ended => {
+                            conversation.lock().agent_speaking = false;
+                            conversation.changed.notify_waiters();
+                            on_exit();
+                            return;
+                        }
+                        LiveEnd::Failed {
+                            reason,
+                            capture,
+                            spoke,
+                        } => {
+                            crate::logging::warn_with_fields(
+                                "calls.voice",
+                                "the live voice failed; the call goes on in the cascade",
+                                serde_json::json!({ "call_id": conversation.call_id, "reason": reason }),
+                            );
+                            let used = u32::try_from(started.elapsed().as_secs()).unwrap_or(u32::MAX);
+                            config.max_call_duration_secs =
+                                config.max_call_duration_secs.saturating_sub(used).max(1);
+                            let note = format!(
+                                "The live voice stopped: {reason} The call goes on with this phone's voice."
+                            );
+                            // The record first: whoever the agent's event wakes reads the voice the call has now.
+                            on_fallback(note.clone());
+                            conversation.live_voice_failed(&note, true);
+                            conversation.greeting_playing(config.direction);
+                            (capture, if spoke { VOICE_RESUMED.to_string() } else { greeting })
+                        }
+                    }
+                }
+            };
+            transcriber.warm();
             let to_conversation = Arc::new(ToConversation(conversation.clone()));
             let session = CallAgentSession::new(
                 config,
-                parts.transcriber,
+                transcriber,
                 to_conversation.clone(),
-                parts.tts,
-                parts.sink,
+                tts,
+                sink,
             )
             .with_transcript_observer(to_conversation);
             let result = runtime.block_on(super::voice_driver::run_call_voice_duplex_owned(
                 session,
-                parts.capture,
+                capture,
                 conversation.cancel.clone(),
                 LoopHook(conversation.clone()),
                 Some(greeting),

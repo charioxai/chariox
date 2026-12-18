@@ -14,7 +14,8 @@ import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs
 import {captureVisiblePage,pngFallbackCommand,subscribeVisiblePage,visiblePageInputSource,viewerPageInputActive,nativeInputDocumentTarget} from './kernel-browser-page-display.mjs';
 import {reserveDisplay,maxDisplays} from './kernel-browser-display-admission.mjs';
 import { DesktopDisplay } from './kernel-desktop-display.mjs';
-import {displayGeometry as geometry,hostViewport,featureOn} from './kernel-browser-geometry.mjs';
+import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound} from './kernel-browser-geometry.mjs';
+import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
 import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -124,7 +125,7 @@ function restorationUrl(url) {
 export function navigationUrl(raw) {
   if (typeof raw !== "string" || raw.length > 8192) throw new Error("invalid browser URL");
   const url = new URL(raw);
-  if (raw !== "about:blank" && !["http:", "https:"].includes(url.protocol)) throw new Error("browser URL must be HTTP(S) or about:blank");
+  if (url.href !== "about:blank" && !["http:", "https:"].includes(url.protocol)) throw new Error("browser URL must be HTTP(S) or about:blank");
   if (url.username || url.password) throw new Error("browser URL credentials are forbidden");
   return url.href;
 }
@@ -165,6 +166,8 @@ export class KernelBrowserHost {
     this.webBotAuthProjects = new Map();
     this.popupEvidence = new BrowserPopupEvidence(TAB_LIMIT);
     this.displays = new Map();
+    this.cpuGovernor = new DisplayCpuGovernor();
+    this.watchedWindows = new Map();
     this.displayTeardowns = new Set();
     this.displayTeardownErrors = [];
     this.displaySessions = new DisplaySessions(this);
@@ -234,6 +237,7 @@ export class KernelBrowserHost {
       targets_before: before.targets.length, targets_after: policy.targets.length, targets_changed: changed(before.targets, policy.targets), unknown_before: Number(before.unknown === true), unknown_after: Number(policy.unknown === true) });
     // R1-S3/S4: a region screencast fences before the new policy (a Vault fill registers its target here first) takes effect.
     for (const entry of this.regionScreencasts?.values() ?? []) entry.source.fence('policy', true);
+    for (const source of this.directVideoRegions ?? []) source.fence('policy', true);
     this.protection = policy;
     this.stateSignal.notify();
     await this.desktopDisplay.retireSource();
@@ -414,6 +418,7 @@ export class KernelBrowserHost {
       ? { tab_id: saved.active_tab_id, until: Date.now() + 30_000 }
       : null;
     this.generation = saved.generation + 1;
+    this.watchedWindows.clear();
     this.chromeWindows.retire('browser_generation');
     // Publish the new generation before any restoration, so old references never revive.
     try {
@@ -501,13 +506,58 @@ export class KernelBrowserHost {
       this.stateSignal.notify();
     } catch (error) { await this.stopNow({ recovering: true, preserveDesktop }); throw error; }
   }
+  nativeWindowInventoryAvailable() {
+    return Boolean(process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER);
+  }
   // MP-08/MP-10/MP-11: native binding changes stay on the host mutation lane.
   async rebindWindows({ rethrow = false } = {}) {
-    if (!this.chromium.display) return;
+    if (!this.chromium.display || (this.nativeWindowInventoryAvailable && !this.nativeWindowInventoryAvailable())) return;
     try { await this.chromeWindows.resolve(); }
     catch (error) {
       this.chromeWindows.retire('window_changed');
       if (rethrow) throw error;
+    }
+  }
+  // Row 871: every watched Browser view gets its own normal Chrome window (same profile) so its front Tab paints
+  // and streams natively at full rate. Only human display subscriptions call this; agents never open or front windows.
+  async ensureWatchedWindow(tab, holderId) {
+    if (!tab?.target_id || !this.chromium?.display || typeof this.tabGroups?.assignWatchedWindow !== 'function') return null;
+    const existing = this.watchedWindows.get(tab.tab_id);
+    if (existing) {
+      existing.holders.add(holderId);
+      return existing;
+    }
+    const usedSlots = new Set([...this.watchedWindows.values()].map(entry => entry.slotIndex));
+    let slotIndex = 0;
+    while (usedSlots.has(slotIndex)) slotIndex++;
+    const size = this.pageSize?.(tab.tab_id) ?? geometry;
+    const assigned = await this.tabGroups.assignWatchedWindow(
+      tab.target_id,
+      slotIndex,
+      size.width,
+      size.height + chromeBandHeight,
+      pageBound.headed.side,
+      pageBound.headed.side + chromeBandHeight,
+    );
+    if (!assigned) return null;
+    const entry = { slotIndex: assigned.main ? 0 : slotIndex, windowId: assigned.window_id, holders: new Set([holderId]) };
+    this.watchedWindows.set(tab.tab_id, entry);
+    return entry;
+  }
+  async releaseWatchedWindow(tabId, holderId = null) {
+    const entry = this.watchedWindows.get(tabId);
+    if (!entry) return;
+    if (holderId !== null) {
+      entry.holders.delete(holderId);
+      if (entry.holders.size > 0) return;
+    }
+    this.watchedWindows.delete(tabId);
+    if (entry.slotIndex > 0) {
+      const tab = this.tabs.get(tabId);
+      if (tab?.target_id && typeof this.tabGroups?.releaseWatchedWindow === 'function') {
+        await this.tabGroups.releaseWatchedWindow(tab.target_id).catch(() => {});
+      }
+      this.chromeWindows.retireWindow?.(entry.windowId, 'view_unwatched');
     }
   }
   async syncTabGroups(groups,{restore=false}={}) {
@@ -724,6 +774,22 @@ export class KernelBrowserHost {
     this.displayTeardowns.add(closing);
     if(!detachOnly)await closing;
   }
+  async closeRegionScreencasts(tabId) {
+    if (!this.regionScreencasts?.size) return;
+    this.regionScreencastClosing ??= new Map();
+    const pending = [];
+    for (const [id, entry] of [...this.regionScreencasts]) {
+      if (tabId !== undefined && id !== tabId) continue;
+      this.regionScreencasts.delete(id);
+      const prev = this.regionScreencastClosing.get(id) ?? Promise.resolve();
+      const closing = prev.then(() => entry.source.close().catch(() => {})).finally(() => {
+        if (this.regionScreencastClosing.get(id) === closing) this.regionScreencastClosing.delete(id);
+      });
+      this.regionScreencastClosing.set(id, closing);
+      pending.push(closing);
+    }
+    if (pending.length) await Promise.all(pending);
+  }
   // MP-08/MP-10: one fixed-label diagnostic per change of native refusal scope.
   nativeScope(reason){if(this.nativeScopeReason!==reason){this.nativeScopeReason=reason;if(reason)this.timing('native_unavailable_scope '+reason,timestamp());}}
   // R1: a region of a browser without its own display is a crop of its Tab's raw region screencast (orch14 decision 11-22 under
@@ -734,10 +800,13 @@ export class KernelBrowserHost {
     this.regionScreencastClosing??=new Map();
     const takeOrRetire=()=>{
       const current=this.regionScreencasts.get(tab.tab_id);
-      if(!current||(current.document===tab.document_id&&current.scale===scale&&current.source.valid()))return current??null;
-      // Only a live same-document screencast with active users refuses a conflicting scale; a prior document or
-      // already-fenced source can no longer emit frames, so replace it cleanly instead of stalling the new document.
-      if(current.users&&current.document===tab.document_id&&current.source.valid())throw new UserDomainRefusal('stale_reference','region_retired');
+      if(!current)return null;
+      const size=this.pageSize(tab.tab_id);
+      const samePageSize=current.source?.width===size.width*current.scale&&current.source?.height===size.height*current.scale;
+      if(current.document===tab.document_id&&current.scale===scale&&samePageSize&&current.source.valid())return current;
+      // Only a live same-document, same-size screencast with active users refuses a conflicting scale; a prior document,
+      // resized viewport, or already-fenced source can no longer serve the new geometry, so replace it cleanly.
+      if(current.users&&current.document===tab.document_id&&samePageSize&&current.source.valid())throw new UserDomainRefusal('stale_reference','region_retired');
       this.regionScreencasts.delete(tab.tab_id);
       const prev=this.regionScreencastClosing.get(tab.tab_id)??Promise.resolve();
       const closing=prev.then(()=>current.source.close().catch(()=>{})).finally(()=>{if(this.regionScreencastClosing.get(tab.tab_id)===closing)this.regionScreencastClosing.delete(tab.tab_id);});
@@ -779,8 +848,10 @@ export class KernelBrowserHost {
     if(refusals&&performance.now()<entry.retryAt)return null;
     // MP-08/MP-10: a CDP fallback after a refused native start retries native
     // with backoff (nativeRetryDelayMs) for the same document.
+    const pageSize=this.pageSize(tab.tab_id),expectedW=pageSize.width*stream.device_scale_factor,expectedH=pageSize.height*stream.device_scale_factor;
     const retry=this.nativeRetryAt?.get(tab.tab_id),retryNative=entry&&!(entry.source instanceof LinuxCapture)&&retry?.document===tab.document_id&&performance.now()>=retry.at;
-    if(entry&&(entry.document!==tab.document_id||entry.source?.closed||retryNative)){await this.closeCompositors(tab.tab_id);entry=null;}
+    const sizeChanged=entry&&entry.source instanceof CompositorSource&&(entry.source.width!==expectedW||entry.source.height!==expectedH);
+    if(entry&&(entry.document!==tab.document_id||entry.source?.closed||retryNative||sizeChanged)){await this.closeCompositors(tab.tab_id);entry=null;}
     if(!entry){
       const {connection,sessionId}=await this.browser.resolvePageTarget(tab.target_id);
       const policy=this.protection,generation=this.generation;
@@ -812,8 +883,9 @@ export class KernelBrowserHost {
         // retires on that resize, so no live band may be left to notice it: rebind from the owner's inventory.
         finally{this.chromeWindows.resolve().catch(()=>{});}
       }});
-      source??=new CompositorSource({connection,sessionId,tab,scale:stream.device_scale_factor,policy,timing:this.timing,width:this.pageSize(tab.tab_id).width*stream.device_scale_factor,height:this.pageSize(tab.tab_id).height*stream.device_scale_factor,format:'jpeg',acquire:()=>this.sampleLane(tab).run('input',()=>this.browser.inputCapture.hold(connection,sessionId)),
-        screenshot:clip=>this.displayScreenshot(tab,clip),protect:()=>this.displayScreenshot(tab),allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&this.generation===generation});
+      const unprotectedRaw=!policy.unknown&&!policy.values.length&&!policy.targets.length&&!this.browser?.fillTargets?.size;
+      source??=new CompositorSource({connection,sessionId,tab,scale:stream.device_scale_factor,policy,timing:this.timing,width:expectedW,height:expectedH,format:'jpeg',unprotectedRaw,acquire:()=>this.sampleLane(tab).run('input',()=>this.browser.inputCapture.hold(connection,sessionId)),
+        screenshot:clip=>this.displayScreenshot(tab,clip),protect:unprotectedRaw?null:()=>this.displayScreenshot(tab),allowed:p=>this.protection===p&&!p.unknown&&!p.values.length&&!p.targets.length&&!this.browser?.fillTargets?.size&&this.generation===generation});
       // A credit still in flight for a removed display starts no compositor: nothing would stop it.
       if(this.displays.get(stream.subscription_id)!==stream){if(source instanceof LinuxCapture)await source.close();return null;}
       const created={source,document:tab.document_id,policy};
@@ -987,9 +1059,10 @@ export class KernelBrowserHost {
     // can tell its own page's popup from one another window's page opened.
     const tabIds = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab.tab_id]));
     return redactBrowserState({ state: "ready", generation: this.generation, _observation: this.observed, _tab_creation_actions,
-      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, ...tab }) => ({
+      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, audible, ...tab }) => ({
         ...tab,
         muted: Boolean(muted),
+        audible: Boolean(audible) && !Boolean(muted),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
@@ -1131,12 +1204,29 @@ export class KernelBrowserHost {
         continue;
       }
       const old = byTarget.get(tab.target_id);
-      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted) });
+      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted), audible: Boolean(old?.audible) });
     }
-    const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
-    if (Array.isArray(nativeMuted)) {
-      const mutedSet = new Set(nativeMuted);
-      for (const tab of this.tabs.values()) tab.muted = mutedSet.has(tab.target_id);
+    const nativeAudio = typeof this.tabGroups?.audioStates === "function"
+      ? await this.tabGroups.audioStates().catch(() => null)
+      : null;
+    if (nativeAudio && Array.isArray(nativeAudio.muted) && Array.isArray(nativeAudio.audible)) {
+      const mutedSet = new Set(nativeAudio.muted);
+      const audibleSet = new Set(nativeAudio.audible);
+      for (const tab of this.tabs.values()) {
+        tab.muted = mutedSet.has(tab.target_id);
+        tab.audible = !tab.muted && audibleSet.has(tab.target_id);
+      }
+    } else {
+      const nativeMuted = await this.tabGroups?.mutedTargets?.().catch(() => null);
+      if (Array.isArray(nativeMuted)) {
+        const mutedSet = new Set(nativeMuted);
+        for (const tab of this.tabs.values()) tab.muted = mutedSet.has(tab.target_id);
+      }
+      const nativeAudible = await this.tabGroups?.audibleTargets?.().catch(() => null);
+      if (Array.isArray(nativeAudible)) {
+        const audibleSet = new Set(nativeAudible);
+        for (const tab of this.tabs.values()) tab.audible = !tab.muted && audibleSet.has(tab.target_id);
+      }
     }
     for (const [id, tab] of this.tabs) {
       tab.tab_id = id;
@@ -1260,6 +1350,7 @@ export class KernelBrowserHost {
       if (committedDoc) tab.document_id = committedDoc;
       if (!background) {
         const previousTarget = this.activeTarget;
+        if (previousTarget !== tab.target_id) await this.retireNativeForeground(tab.target_id);
         this.activeTarget = tab.target_id;
         this.holdWatchedBackground(previousTarget);
       }
@@ -1285,7 +1376,7 @@ export class KernelBrowserHost {
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted) });
+    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted), audible: false });
     if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
     this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
@@ -1481,7 +1572,10 @@ export class KernelBrowserHost {
       }
     }).finally(()=>this.displayTeardowns.delete(closing));
     this.displayTeardowns.add(closing);
-    if(last)await this.releaseTabScale(stream.tab_id);
+    if(last){
+      await this.releaseWatchedWindow(stream.tab_id);
+      await this.releaseTabScale(stream.tab_id);
+    }
   }
   async displayResumeBinding(stream,signal) {
     assertNotCancelled(signal);
@@ -1737,15 +1831,19 @@ export class KernelBrowserHost {
     }
     const agentRequest = command.focused_agent || command._agent_input;
     if (agentRequest && ["open", "navigate"].includes(command.op) && extensionManagementUrl(command.url)) throw new Error(EXTENSIONS_REFUSED);
-    // Only the person changes the visible Tab: an agent's new Tab opens behind it.
+    // Regular Room agents open tabs in the background so they never steal the person's tab;
+    // Row 1373: an Assistant opening a page for the person carries kernel-trusted `_bring_to_front`.
     if (command.op === "open") {
+      const bringToFront = command._bring_to_front === true;
+      const background = Boolean(agentRequest) && !bringToFront;
+      if (bringToFront) await this.tabGroups?.personSelection?.().catch(() => {});
       const wantInlineMirror = !agentRequest && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR");
       const deferSession = Boolean(wantInlineMirror && navigationUrl(command.url) !== "about:blank");
       const preholdFocus = wantInlineMirror && !deferSession ? { release: null } : null;
       let opened;
       let mirrorSubscription = null;
       try {
-        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest), preholdFocus, deferSession });
+        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background, preholdFocus, deferSession });
         const deferredSession = opened.deferredSession === true;
         if (deferredSession) delete opened.deferredSession;
         if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) {
@@ -1754,7 +1852,7 @@ export class KernelBrowserHost {
           else void this.rebindWindows().catch(() => {});
         }
         const tab = this.tabs.get(opened.tab_id);
-        if (agentRequest && tab) await this.holdBackground(tab).catch(() => {});
+        if (background && tab) await this.holdBackground(tab).catch(() => {});
         if (wantInlineMirror && !deferredSession && tab) {
           if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
             const totalBudgetMs = Number.isFinite(this.inlineOpenMirrorMs) ? Math.max(0, this.inlineOpenMirrorMs) : 220;
@@ -1812,18 +1910,35 @@ export class KernelBrowserHost {
     // P1 (protocol 720): the viewer parks its Tab display while the DOM mirror paints; a commit unparks it.
     if(command.op==='display_park'){
       if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
-      const stream=this.displaySessions.require(command.subscription_id,scope,command.generation);
+      let stream;
+      try { stream = this.displaySessions.require(command.subscription_id, scope, command.generation); }
+      catch (error) {
+        if (command.watch === true && error instanceof UserDomainRefusal && error.race === 'display_retired') {
+          throw new UserDomainRefusal('stale_epoch', 'display_retired');
+        }
+        throw error;
+      }
       if(typeof command.parked!=='boolean')throw new UserDomainRefusal('stale_reference','display_retired');
       // The kernel pump parks an unwatched display (`watch`): no capture, source paused, and each park renews the host
       // binding's 60 s expiry. A viewer's own park (DOM mirror painting) is the Tab's next commit to clear.
       if(stream.source_kind==='desktop')await this.desktopDisplay.park(stream,command.parked);
       else stream.park(command.parked,command.watch===true);
+      this.cpuGovernor.setParked(stream.subscription_id, Boolean(stream.parked));
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
+    // Row 871: a viewer reports whether its Browser view has focus so CPU-bound fallback keeps the focused view at full rate.
+    if(command.op==='display_focus'){
+      if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
+      const stream=this.displaySessions.require(command.subscription_id,scope,command.generation);
+      if(typeof command.focused!=='boolean')throw new UserDomainRefusal('stale_reference','display_retired');
+      stream.viewFocused=command.focused;
+      this.cpuGovernor.setFocused(stream.subscription_id, command.focused);
+      return {generation:this.generation,focused:stream.viewFocused};
+    }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
-    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Error('MP-08: region video needs the browser\'s own display');
+    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Object.assign(Error('MP-08: region video needs the browser\'s own display'),{capabilityRefusal:'tab_display_no_desktop'});
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
     // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
@@ -1849,7 +1964,7 @@ export class KernelBrowserHost {
     if (encodedCapture || command.op === "display_attach" || (command.op === "unsubscribe" && this.displays.has(command.subscription_id))) {
       const stream = this.displays.get(command.display_subscription_id ?? command.subscription_id);
       if (stream && stream.observed_by !== scope) throw new UserDomainRefusal("not_granted");
-      if (!stream || command.generation !== this.generation) throw new UserDomainRefusal('stale_reference', 'display_retired');
+      if (!stream || command.generation !== this.generation) throw new UserDomainRefusal(command.push ? 'stale_epoch' : 'stale_reference', 'display_retired');
       if(stream.source_kind==='desktop')return this.desktopDisplay.request(command,scope,{signal});
       if (command.op === "unsubscribe") { await this.removeDisplay(stream); return { generation: this.generation, unsubscribed: true }; }
       if(stream.suspended)throw new UserDomainRefusal('stale_reference','display_suspended');
@@ -1882,7 +1997,10 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
-    if (agentRequest) await this.holdBackground(tab).catch(() => {});
+    // Row 1373: skip the background hold on an Assistant foreground `navigate` (matching `open`).
+    if (agentRequest && !(command.op === "navigate" && command._bring_to_front === true)) {
+      await this.holdBackground(tab).catch(() => {});
+    }
     if (agentRequest && command.op === "input" && !command._person_idle_checked) await this.personQuiet(tab.tab_id, signal);
     if(command.op==='resize')return resizeBrowserPage(this,tab,command,signal);
     if (["navigate", "input"].includes(command.op)) this.downloads.bind(tab, command._download_session);
@@ -1896,13 +2014,14 @@ export class KernelBrowserHost {
       const scale = this.viewport().device_scale_factor;
       this.scales.set(tab.tab_id, scale);
       const id = `host-display-${randomUUID()}`;
-      const codec=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER&&command.codecs.includes('avc1.420033')?'avc1.420033':command.codecs.find(c=>['vp8','vp09.00.50.08','vp09.00.40.08','vp09.00.10.08','avc1.420033'].includes(c))??'png';
+      const codec=command.codecs.includes('avc1.420033')?'avc1.420033':command.codecs.find(c=>['vp8','vp09.00.50.08','vp09.00.40.08','vp09.00.10.08','avc1.420033'].includes(c))??'png';
       const {DisplayStream} = await import('./kernel-browser-display.mjs');
       const {BrowserEncoder} = await import('./kernel-browser-webcodecs.mjs');
       // Row 332: the Tab's whole-page video sizes its rate by its picture (areaBitrate).
       const size = this.pageSize(tab.tab_id);
       const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:size.width, css_height:size.height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
       this.displays.set(id, stream);
+      this.timing('display_subscribe_whole_page', timestamp());
       this.armDisplayExpiry(stream);
       return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
@@ -1910,7 +2029,7 @@ export class KernelBrowserHost {
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
       const intent = this.pendingActive;
       if (intent && intent.tab_id === tab.tab_id) this.pendingActive = null;
-      this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);
+      this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);this.watchedWindows.delete(tab.tab_id);
       for (const [id, stream] of this.displays) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { await stream.close(); this.displays.delete(id); }
       await this.closeCompositors(tab.tab_id);if(this.foreground.tab===tab.tab_id)this.foreground.reset();
       this.sampleLanes.delete(tab.tab_id);
@@ -1928,7 +2047,14 @@ export class KernelBrowserHost {
           if (connection?.isOpen?.() !== false) await connection?.send("Target.activateTarget", { targetId: fallback.target_id }).catch(() => {});
         }
       }
-      await this.browser.manageTab({ ...binding, action: "close" }, { signal });
+      try {
+        await this.browser.manageTab({ ...binding, action: "close" }, { signal });
+      } catch (error) {
+        // Row 1219: a human closing a tab that redirected between target() and manageTab() refreshes once instead of refusing.
+        if (agentRequest || error?.code !== "stale_document_reference") throw error;
+        const fresh = await this.target(command);
+        await this.browser.manageTab({ target_id: fresh.target_id, document_id: fresh.document_id, action: "close" }, { signal });
+      }
       await this.browser.clearWebBotAuth?.(tab.tab_id);
       this.webBotAuthProjects.delete(tab.tab_id);
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
@@ -1939,6 +2065,7 @@ export class KernelBrowserHost {
       for (const [id, anchor] of this.cardAnchors) if (anchor.tab_id === tab.tab_id) forgetCardAnchor(this, id);
       const state = await this.reconcile();
       await this.rebindWindows();
+      this.stateSignal.notify();
       return state;
     }
     // Row 502 (protocol 1026): mute or unmute a Tab through Chromium's native tab mute state (both people and agents).
@@ -1950,6 +2077,7 @@ export class KernelBrowserHost {
       const applied = await this.tabGroups.setMuted(tab.target_id, command.muted);
       if (applied === null) throw new UserDomainRefusal("stale_reference", "display_retired");
       tab.muted = Boolean(applied);
+      if (tab.muted) tab.audible = false;
       this.stateSignal.notify();
       void this.save().catch(() => {});
       return this.observe(this.tabState(), null, scope);
@@ -1979,12 +2107,30 @@ export class KernelBrowserHost {
     if (command.op === "navigate") {
       this.browser?.deferredOpenOptionsByTarget?.delete(tab.target_id);
       // MP-08/MP-10/MP-11: a human navigation selects this owned desktop tab.
+      // Row 1373: an Assistant navigating a person-scope tab (`_bring_to_front`) also activates it.
       // Retire native claims before physical focus can show a different page.
-      if(this.chromium.desktop&&!command._agent_input&&!command.focused_agent){
+      const bringToFront = command._bring_to_front === true;
+      if (bringToFront) {
+        const alreadyFront = this.activeTarget === tab.target_id && (!this.chromium.desktop || await this.nativeFront(tab, { cached: true }).catch(() => false));
+        if (!alreadyFront) {
+          await this.retireNativeForeground(tab.target_id);
+          await this.tabGroups?.personSelection?.().catch(() => {});
+          this.foreground.reset();
+          await this.closeCompositors();
+          await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id });
+          const previousTarget = this.activeTarget;
+          this.activeTarget = tab.target_id;
+          this.observed = ++this.observations;
+          this.pendingActive = null;
+          this.holdWatchedBackground(previousTarget);
+          await this.releaseBackground(tab.target_id).catch(() => {});
+          void this.save().catch(() => {});
+        }
+      } else if (this.chromium.desktop && !command._agent_input && !command.focused_agent) {
         const alreadyFront = this.activeTarget === tab.target_id && await this.nativeFront(tab, { cached: true }).catch(() => false);
         if (!alreadyFront) {
-          this.foreground.reset();await this.closeCompositors();
-          await this.browser.manageTab({...binding,action:'activate'},{signal});
+          this.foreground.reset(); await this.closeCompositors();
+          await this.browser.manageTab({ ...binding, action: 'activate' }, { signal });
         }
       }
       const requestedUrl = navigationUrl(command.url);
@@ -2008,6 +2154,7 @@ export class KernelBrowserHost {
       // A redirect commits another address: read the committed target, fenced to this document.
       const committed = await this.displayTarget({ generation: this.generation, tab_id: tab.tab_id });
       if (committed.document_id !== navigated.document_id) return this.observe(await this.reconcile(), null, scope);
+      if (!stored.url && typeof navigated.url === "string" && navigated.url) stored.url = navigated.url;
       this.observed = ++this.observations; // an older in-flight reconcile cannot restore the previous document
       return this.observe(this.tabState(), null, scope);
     }
@@ -2464,7 +2611,7 @@ export class KernelBrowserHost {
       throw new Error("MD-2: unsupported host method");
     } catch (error) {
       // MP-11: only fixed error classes/codes and public source positions.
-      this.timing(hostErrorLabel(error),timestamp());
+      this.timing(error?.capabilityRefusal==='tab_display_no_desktop'?'tab_display_no_desktop':hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
         const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);

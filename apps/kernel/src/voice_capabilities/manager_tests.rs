@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,16 +7,22 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+use tokio::sync::{broadcast, Notify};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
-use super::duplex::{AgentToolInvoker, DuplexAction, DUPLEX_AGENT_TOOL_NAME};
-use super::manager::{
-    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,
-    KernelVaultKeyResolver, SpokenAgentToolBridge, StartDuplexSessionRequest, VaultKeyResolver,
-    EMPTY_AGENT_REPLY_FALLBACK, MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER,
+use super::duplex::{
+    AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark, DUPLEX_AGENT_TOOL_NAME,
 };
+use super::gemini_live::GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+use super::manager::{
+    duplex_vault_key, endpoint_overrides_from, AgentPromptHandler, AgentToolInvocation,
+    DuplexFront, DuplexSessionManager, KernelVaultKeyResolver, SpokenAgentToolBridge,
+    StartDuplexSessionRequest, VaultKeyResolver, EMPTY_AGENT_REPLY_FALLBACK,
+    MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER,
+};
+use super::{providers_matching_capabilities, VoiceCapability};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
@@ -246,7 +253,12 @@ Ready to deploy.
 #[tokio::test]
 async fn manager_rejects_non_duplex_and_unknown_providers() {
     let manager = DuplexSessionManager::new();
-    for provider_id in ["local-whisper", "local-piper", "unknown-provider"] {
+    for provider_id in [
+        "local-whisper",
+        "local-piper",
+        "elevenlabs",
+        "unknown-provider",
+    ] {
         let err = manager
             .start_session(base_request(
                 OWNER_A,
@@ -548,21 +560,20 @@ async fn manager_loopback_websocket_e2e_tool_bridge_spoken_stripping_barge_in_an
             captured_auth.lock().unwrap().as_deref(),
             Some("Bearer sk-duplex-synthetic-test-key-999")
         );
-        assert_eq!(
-            captured_beta.lock().unwrap().as_deref(),
-            Some("realtime=v1")
-        );
+        // The retired beta interface is selected by this header; GA requests must not send it.
+        assert_eq!(captured_beta.lock().unwrap().as_deref(), None);
 
-        // 1. session.update registers ask_chariox_agent + server_vad.
+        // 1. GA session.update registers ask_chariox_agent + semantic_vad.
         let session_update = next_ws_json(&mut ws).await;
         assert_eq!(session_update["type"], "session.update");
+        assert_eq!(session_update["session"]["type"], "realtime");
         assert_eq!(
             session_update["session"]["tools"][0]["name"],
             DUPLEX_AGENT_TOOL_NAME
         );
         assert_eq!(
-            session_update["session"]["turn_detection"]["type"],
-            "server_vad"
+            session_update["session"]["audio"]["input"]["turn_detection"]["type"],
+            "semantic_vad"
         );
 
         // 2. Client sends user PCM16 audio chunk.
@@ -807,7 +818,7 @@ async fn manager_immediate_remote_close_and_idle_barge_in_recover_cleanly() {
         .unwrap();
         ws.send(Message::Text(
             json!({
-                "type": "response.audio.delta",
+                "type": "response.output_audio.delta",
                 "delta": audio_b64
             })
             .to_string()
@@ -855,4 +866,370 @@ async fn manager_immediate_remote_close_and_idle_barge_in_recover_cleanly() {
         .await
         .unwrap();
     recover_server.await.unwrap();
+}
+
+fn static_resolver() -> Arc<dyn VaultKeyResolver> {
+    Arc::new(StaticKeyResolver {
+        key: SYNTHETIC_KEY.to_owned(),
+    })
+}
+
+/// Serves one duplex connection: takes the client's setup frame, sends `frames`,
+/// closes, and returns every later client frame.
+async fn spawn_scripted_ws_server(
+    frames: Vec<Value>,
+) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _setup = next_ws_json(&mut ws).await;
+        for frame in frames {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let _ = ws.close(None).await;
+        let mut later: Vec<Value> = Vec::new();
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Text(text) = frame {
+                later.push(serde_json::from_str(text.as_str()).unwrap());
+            }
+        }
+        later
+    });
+    (ws_url, handle)
+}
+
+async fn actions_until_closed(
+    actions: &mut broadcast::Receiver<DuplexAction>,
+) -> Vec<DuplexAction> {
+    let mut seen = Vec::new();
+    loop {
+        let action = tokio::time::timeout(Duration::from_secs(5), actions.recv())
+            .await
+            .expect("duplex action within 5s")
+            .expect("open duplex action stream");
+        let closed = matches!(action, DuplexAction::Closed { .. });
+        seen.push(action);
+        if closed {
+            return seen;
+        }
+    }
+}
+
+/// Runs one managed session of `provider_id` against a scripted stand-in endpoint and
+/// returns the actions before `Closed` and the client frames after setup.
+async fn run_scripted_session(
+    provider_id: &str,
+    frames: Vec<Value>,
+) -> (Vec<DuplexAction>, Vec<Value>) {
+    let (ws_url, server) = spawn_scripted_ws_server(frames).await;
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            provider_id,
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    assert!(started.summary.endpoint_overridden);
+    let mut actions = actions_until_closed(&mut started.actions).await;
+    assert!(matches!(actions.pop(), Some(DuplexAction::Closed { .. })));
+    let later = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    (actions, later)
+}
+
+fn transcript(role: &str, text: &str) -> DuplexAction {
+    DuplexAction::Transcript {
+        role: role.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+fn mark(mark: DuplexMark) -> DuplexAction {
+    DuplexAction::Mark(mark)
+}
+
+fn play(pcm: &[u8], sample_rate_hz: u32) -> DuplexAction {
+    DuplexAction::PlayAudio {
+        pcm: pcm.to_vec(),
+        sample_rate_hz,
+    }
+}
+
+#[tokio::test]
+async fn manager_joins_openai_transcript_deltas_into_one_line() {
+    let delta =
+        |text: &str| json!({ "type": "response.output_audio_transcript.delta", "delta": text });
+    let (actions, _) = run_scripted_session(
+        "openai",
+        vec![
+            json!({ "type": "response.created" }),
+            delta("The office "),
+            delta("is at "),
+            delta("42 Main Street."),
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "The office is at 42 Main Street."
+            }),
+            json!({ "type": "response.done" }),
+        ],
+    )
+    .await;
+    let lines: Vec<&DuplexAction> = actions
+        .iter()
+        .filter(|action| matches!(action, DuplexAction::Transcript { .. }))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![&transcript("assistant", "The office is at 42 Main Street.")]
+    );
+}
+
+#[tokio::test]
+async fn manager_emits_caller_and_response_marks_in_order() {
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode([1_u8, 2, 3, 4]);
+    let (actions, later) = run_scripted_session(
+        "openai",
+        vec![
+            json!({ "type": "input_audio_buffer.speech_started" }),
+            json!({ "type": "input_audio_buffer.speech_stopped" }),
+            json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "Where is the office?"
+            }),
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.output_audio.delta", "delta": audio_b64 }),
+            json!({ "type": "response.output_audio_transcript.delta", "delta": "On Main " }),
+            json!({ "type": "response.output_audio_transcript.delta", "delta": "Street." }),
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "On Main Street."
+            }),
+            json!({ "type": "response.done" }),
+        ],
+    )
+    .await;
+    assert_eq!(
+        actions,
+        vec![
+            mark(DuplexMark::CallerSpeechStarted),
+            DuplexAction::StopPlayback,
+            mark(DuplexMark::CallerSpeechStopped),
+            transcript("user", "Where is the office?"),
+            mark(DuplexMark::ResponseStarted),
+            play(&[1, 2, 3, 4], 24_000),
+            transcript("assistant", "On Main Street."),
+            mark(DuplexMark::ResponseFinished),
+        ]
+    );
+    // Caller speech while no reply plays must not cancel anything upstream.
+    assert!(later.is_empty(), "unexpected client frames: {later:?}");
+}
+
+#[tokio::test]
+async fn manager_flushes_gemini_transcript_deltas_into_one_line_per_turn() {
+    let content = |content: Value| json!({ "serverContent": content });
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode([1_u8, 2, 3, 4]);
+    let (actions, _) = run_scripted_session(
+        "gemini",
+        vec![
+            content(json!({ "inputTranscription": { "text": "Is Monday " } })),
+            content(json!({ "inputTranscription": { "text": "free?" } })),
+            content(json!({ "outputTranscription": { "text": "Monday " } })),
+            content(json!({ "modelTurn": { "parts": [{
+                "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": audio_b64 }
+            }] } })),
+            content(json!({ "outputTranscription": { "text": "is free." } })),
+            content(json!({ "generationComplete": true })),
+            content(json!({ "turnComplete": true })),
+        ],
+    )
+    .await;
+    assert_eq!(
+        actions,
+        vec![
+            transcript("user", "Is Monday free?"),
+            mark(DuplexMark::ResponseStarted),
+            play(&[1, 2, 3, 4], GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ),
+            transcript("assistant", "Monday is free."),
+            mark(DuplexMark::ResponseFinished),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn manager_stops_playback_on_gemini_interruption_without_ending_the_mic_stream() {
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode([5_u8, 6, 7, 8]);
+    let audio = json!({ "serverContent": { "modelTurn": { "parts": [{
+        "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": audio_b64 }
+    }] } } });
+    let (actions, later) = run_scripted_session(
+        "gemini",
+        vec![
+            audio.clone(),
+            json!({ "serverContent": { "interrupted": true } }),
+            json!({ "serverContent": { "turnComplete": true } }),
+            audio,
+        ],
+    )
+    .await;
+    assert_eq!(
+        actions,
+        vec![
+            mark(DuplexMark::ResponseStarted),
+            play(&[5, 6, 7, 8], 24_000),
+            mark(DuplexMark::CallerSpeechStarted),
+            DuplexAction::StopPlayback,
+            mark(DuplexMark::ResponseFinished),
+            mark(DuplexMark::ResponseStarted),
+            play(&[5, 6, 7, 8], 24_000),
+        ]
+    );
+    // Gemini already cancelled its reply; sending `audioStreamEnd` would end the caller's mic stream.
+    assert!(later.is_empty(), "unexpected client frames: {later:?}");
+}
+
+#[test]
+fn endpoint_override_variables_map_each_front_to_its_stand_in() {
+    let overrides = endpoint_overrides_from(|name| match name {
+        "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI" => Some(" ws://127.0.0.1:9/v1/realtime ".to_owned()),
+        "CHARIOX_DUPLEX_VOICE_ENDPOINT_GEMINI" => Some("  ".to_owned()),
+        _ => None,
+    });
+    assert_eq!(
+        overrides,
+        HashMap::from([(
+            DuplexFront::OpenAiRealtime,
+            "ws://127.0.0.1:9/v1/realtime".to_owned()
+        )])
+    );
+    assert!(endpoint_overrides_from(|_| None).is_empty());
+}
+
+#[test]
+fn every_duplex_provider_has_a_realtime_front() {
+    let duplex: Vec<&str> = providers_matching_capabilities(&[VoiceCapability::Duplex])
+        .into_iter()
+        .map(|provider| provider.id)
+        .collect();
+    assert_eq!(duplex, vec!["openai", "gemini"]);
+    for provider_id in duplex {
+        assert!(
+            DuplexFront::for_provider(provider_id).is_some(),
+            "duplex provider `{provider_id}` has no realtime transport"
+        );
+    }
+}
+
+/// Answers only after the test releases it, like an agent still running a long task.
+struct GatedAgentInvoker {
+    release: Arc<Notify>,
+}
+
+impl AgentToolInvoker for GatedAgentInvoker {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        Box::pin(async move {
+            self.release.notified().await;
+            Ok("Slow agent finished.".to_owned())
+        })
+    }
+}
+
+#[tokio::test]
+async fn manager_slow_agent_tool_does_not_block_caller_barge_in() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await;
+        for frame in [
+            json!({ "type": "response.created" }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_slow",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Run the full test suite"}"#,
+            }),
+            json!({ "type": "input_audio_buffer.speech_started" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        // The cancel reaches the service while the agent is still working.
+        assert_eq!(next_ws_json(&mut ws).await["type"], "response.cancel");
+        let item = next_ws_json(&mut ws).await;
+        assert_eq!(item["item"]["call_id"], "fc_slow");
+        assert_eq!(item["item"]["output"], "Slow agent finished.");
+        assert_eq!(next_ws_json(&mut ws).await["type"], "response.create");
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let release = Arc::new(Notify::new());
+    let invoker = Arc::new(GatedAgentInvoker {
+        release: Arc::clone(&release),
+    });
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(OWNER_A, "openai", None, invoker))
+        .await
+        .unwrap();
+
+    let mut early = Vec::new();
+    for _ in 0..3 {
+        early.push(
+            tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
+                .await
+                .expect("barge-in must not wait for the agent")
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        early,
+        vec![
+            mark(DuplexMark::ResponseStarted),
+            mark(DuplexMark::CallerSpeechStarted),
+            DuplexAction::StopPlayback,
+        ]
+    );
+
+    release.notify_one();
+    let completed = tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        completed,
+        DuplexAction::AgentToolCompleted {
+            call_id: "fc_slow".into(),
+            prompt: "Run the full test suite".into(),
+            reply: "Slow agent finished.".into(),
+        }
+    );
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }

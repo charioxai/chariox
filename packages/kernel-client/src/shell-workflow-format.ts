@@ -3,11 +3,17 @@ import type {
   WorkflowPromptQueueDefinition,
   WorkflowPublicationDefinition,
   WorkflowQueuedPrompt,
+  WorkflowRegistrySource,
   WorkflowRun,
   WorkflowScheduleDefinition,
   WorkflowScheduleTrigger,
   WorkflowWatchdogDefinition,
 } from "./kernel-types.js"
+
+export function formatWorkflowRegistrySource(source: WorkflowRegistrySource): string {
+  const shortVersion = source.version.length > 12 ? source.version.slice(0, 12) : source.version
+  return `${source.entry_name}@${shortVersion}`
+}
 
 export function formatWorkflowLabel(workflow: WorkflowDefinition): string {
   return workflow.alias ? `${workflow.id} (${workflow.alias})` : workflow.id
@@ -34,6 +40,7 @@ export function formatWorkflowDetails(workflow: WorkflowDefinition): string {
     `workflow ${formatWorkflowLabel(workflow)}`,
     `nodes=${workflow.nodes?.length ?? 0} edges=${workflow.edges?.length ?? 0} endpoints=${workflow.endpoints?.length ?? 0}`,
     `flush_context=${String(workflow.flush_agent_context_before_run ?? true)}`,
+    workflow.registry_source ? `catalog=${formatWorkflowRegistrySource(workflow.registry_source)}` : null,
     workflow.run_output_schema_ref ? `run_output_schema=${workflow.run_output_schema_ref}` : null,
     ...edgeLines,
   ].filter(Boolean).join("\n")
@@ -45,8 +52,9 @@ export function formatWorkflowRunList(workflowRuns: WorkflowRun[], workflowRef: 
   }
   return workflowRuns.map((run) => {
     const failures = (run.failure_events?.length ?? 0) > 0 ? ` failures=${run.failure_events?.length ?? 0}` : ""
+    const catalog = run.registry_source ? ` catalog=${formatWorkflowRegistrySource(run.registry_source)}` : ""
     const wait = run.outcome?.kind === "waiting" && run.outcome.on === "blocked_on_workspace_claim" ? run.outcome.detail : undefined
-    return `${run.id} workflow=${run.workflow_id} endpoint=${run.endpoint_id} [${String(run.status).toLowerCase()}${failures}]${wait ? ` ${wait}` : ""}`
+    return `${run.id} workflow=${run.workflow_id} endpoint=${run.endpoint_id}${catalog} [${String(run.status).toLowerCase()}${failures}]${wait ? ` ${wait}` : ""}`
   }).join("\n")
 }
 

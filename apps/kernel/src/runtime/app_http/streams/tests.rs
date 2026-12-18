@@ -611,3 +611,252 @@ fn an_approval_is_spent_durably_only_by_an_admitted_start_and_only_once() {
     ));
     assert_eq!(group.0.state.lock().unwrap().entries.len(), 1);
 }
+
+#[test]
+fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
+    use crate::durable_state::app_accounts::{AccountBinding, AccountCommand};
+    use crate::runtime::app_http::{
+        account::{AccountVault, Accounts},
+        decode::{Command, Open},
+        fixture::{FixedNetwork, NetworkFixture},
+        policy::fixture_graphql_account_policy,
+    };
+    use chariox_app_package::RouteSafety;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+    use zeroize::Zeroizing;
+
+    struct CountingVault {
+        reads: AtomicUsize,
+    }
+    impl AccountVault for CountingVault {
+        fn authorization(&self, _: &str, _: &str) -> Result<Zeroizing<String>> {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            Ok(Zeroizing::new("Bearer ghp_StreamTest".into()))
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let group = fixture.group();
+    let network = NetworkFixture::new(FixedNetwork::Echo);
+    group.fixture_network(network.clone());
+    let policy = fixture_graphql_account_policy(fixture.catalog.app_catalog().clone());
+    let installation = fixture.catalog.installation_id().to_owned();
+    let vault = Arc::new(CountingVault {
+        reads: AtomicUsize::new(0),
+    });
+
+    let bind = |allow: RouteSafety| {
+        fixture
+            .store
+            .app_account_command(AccountCommand::Bind {
+                owner: "alice".into(),
+                installation: installation.clone(),
+                binding: AccountBinding::http(
+                    "work".into(),
+                    "github".into(),
+                    "entry-work".into(),
+                    allow,
+                    1,
+                ),
+            })
+            .unwrap();
+    };
+
+    let run_graphql = |payload: Vec<u8>| -> Result<(u16, Vec<u8>)> {
+        let accounts = Accounts {
+            store: &fixture.store,
+            owner: "alice",
+            installation: &installation,
+            vault: Arc::clone(&vault) as Arc<dyn AccountVault>,
+        };
+        let admission = Arc::new(Semaphore::new(4));
+        let permit = admission.clone().try_acquire_owned().unwrap();
+        let command = Command::Open(Open {
+            url: "https://api.github.com/graphql".into(),
+            method: "POST".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            has_body: true,
+            connection: Some("account:work".into()),
+            operation: None,
+        });
+        fixture.runtime.block_on(async {
+            let cancellation = Cancellation::new().await;
+            let (job, open_rx) = group.job(
+                &policy,
+                command,
+                budget(),
+                Instant::now() + WAIT,
+                cancellation.token.clone(),
+                permit,
+                &|_, _| Err(HttpError::ValidationRequired),
+                &accounts,
+            )?;
+            fixture.store.enqueue_app_http(job);
+            let reply = timeout(WAIT, open_rx).await.unwrap().unwrap()?;
+            let (value, mut guard) = reply.into_publication();
+            let stream_id = value["streamId"].as_str().unwrap().to_owned();
+            if let Some(guard) = guard.as_mut() {
+                guard.published();
+            }
+            drop(guard);
+
+            // Stream the body in CHUNK_BYTES-bounded slices (and split small payloads in two)
+            // so both multi-chunk small requests and >64 KiB GraphQL bodies are exercised.
+            let chunks: Vec<&[u8]> = if payload.len() <= super::super::CHUNK_BYTES {
+                let split = payload.len() / 2;
+                if split > 0 {
+                    vec![&payload[..split], &payload[split..]]
+                } else {
+                    vec![&payload[..]]
+                }
+            } else {
+                payload.chunks(super::super::CHUNK_BYTES).collect()
+            };
+            let last_idx = chunks.len().saturating_sub(1);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                group
+                    .write(
+                        &stream_id,
+                        bytes::Bytes::copy_from_slice(chunk),
+                        idx == last_idx,
+                        Instant::now() + WAIT,
+                        cancellation.token.clone(),
+                    )
+                    .await?;
+            }
+
+            let head = group
+                .headers(
+                    &stream_id,
+                    Instant::now() + WAIT,
+                    cancellation.token.clone(),
+                )
+                .await;
+            let mut echoed = Vec::new();
+            if head.is_ok() {
+                loop {
+                    match group
+                        .read(
+                            &stream_id,
+                            Instant::now() + WAIT,
+                            cancellation.token.clone(),
+                        )
+                        .await
+                    {
+                        Ok(ReadResult::Chunk(bytes)) => echoed.extend_from_slice(&bytes),
+                        Ok(ReadResult::Pending) => continue,
+                        Ok(ReadResult::End) => break,
+                        Err(err) => {
+                            let _ = group.cancel(&stream_id);
+                            cancellation.close().await;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            let _ = group.cancel(&stream_id);
+            cancellation.close().await;
+            head.map(|head| (head.expect("headers resolved").status, echoed))
+        })
+    };
+
+    let read_body = serde_json::to_vec(&json!({
+        "query": "query { repository(owner: \"o\", name: \"r\") { id } }"
+    }))
+    .unwrap();
+    let write_body = serde_json::to_vec(&json!({
+        "query": "mutation { removeLabelsFromLabelable(input: {}) { clientMutationId } }"
+    }))
+    .unwrap();
+    let delete_body = serde_json::to_vec(&json!({
+        "query": "mutation { updateRefs(input: {}) { clientMutationId } }"
+    }))
+    .unwrap();
+    let aliased_delete = serde_json::to_vec(&json!({
+        "query": "mutation { safe: updateRefs(input: {}) { clientMutationId } }"
+    }))
+    .unwrap();
+    let fragment_delete = serde_json::to_vec(&json!({
+        "query": "mutation { ...Del } fragment Del on Mutation { updateRefs(input: {}) { clientMutationId } }"
+    }))
+    .unwrap();
+    let mixed_body = serde_json::to_vec(&json!({
+        "query": "mutation { removeLabelsFromLabelable(input: {}) { clientMutationId } updateRefs(input: {}) { clientMutationId } }"
+    }))
+    .unwrap();
+
+    // Write-only binding: refuses every destructive path with 0 Vault reads and 0 network uploads.
+    bind(RouteSafety::Write);
+    for denied in [&delete_body, &aliased_delete, &fragment_delete, &mixed_body] {
+        assert_eq!(
+            run_graphql(denied.clone()),
+            Err(HttpError::AccountNotAllowed)
+        );
+    }
+    assert_eq!(run_graphql(b"not-json".to_vec()), Err(HttpError::Invalid));
+    assert_eq!(
+        run_graphql(
+            serde_json::to_vec(&json!({
+                "query": "mutation { deleteRepository(input: {}) { clientMutationId } }"
+            }))
+            .unwrap()
+        ),
+        Err(HttpError::RouteNotDeclared)
+    );
+    assert_eq!(vault.reads.load(Ordering::Acquire), 0);
+    assert_eq!(network.uploaded.load(Ordering::Acquire), 0);
+
+    // Ordinary write mutation passes on write-only binding and uploads the exact verified bytes.
+    assert_eq!(
+        run_graphql(write_body.clone()),
+        Ok((200, b"reply".to_vec()))
+    );
+    assert_eq!(vault.reads.load(Ordering::Acquire), 1);
+    assert_eq!(network.uploaded.load(Ordering::Acquire), write_body.len());
+
+    // A >64 KiB (100 KiB) authorized GraphQL request (e.g. large variables object) must replay
+    // in CHUNK_BYTES-bounded frames without tripping UploadBody::poll_frame's chunk limit.
+    let large_write_body = serde_json::to_vec(&json!({
+        "query": "mutation($pad: String!) { removeLabelsFromLabelable(input: { clientMutationId: $pad }) { clientMutationId } }",
+        "variables": { "pad": "x".repeat(100 * 1024) }
+    }))
+    .unwrap();
+    assert!(large_write_body.len() > super::super::CHUNK_BYTES);
+    assert!(large_write_body.len() <= super::super::graphql::MAX_GRAPHQL_BODY_BYTES);
+    let uploaded_before_large = network.uploaded.load(Ordering::Acquire);
+    assert_eq!(
+        run_graphql(large_write_body.clone()),
+        Ok((200, b"reply".to_vec()))
+    );
+    assert_eq!(
+        network.uploaded.load(Ordering::Acquire) - uploaded_before_large,
+        large_write_body.len()
+    );
+
+    // Plain query passes on read-only binding.
+    bind(RouteSafety::Read);
+    assert_eq!(run_graphql(read_body.clone()), Ok((200, b"reply".to_vec())));
+    assert_eq!(
+        run_graphql(write_body.clone()),
+        Err(HttpError::AccountNotAllowed)
+    );
+
+    // Destructive binding allows updateRefs and uploads the exact verified bytes.
+    bind(RouteSafety::Destructive);
+    let uploaded_before = network.uploaded.load(Ordering::Acquire);
+    assert_eq!(
+        run_graphql(delete_body.clone()),
+        Ok((200, b"reply".to_vec()))
+    );
+    assert_eq!(
+        network.uploaded.load(Ordering::Acquire) - uploaded_before,
+        delete_body.len()
+    );
+
+    fixture.runtime.block_on(async {
+        timeout(WAIT, group.join()).await.unwrap();
+    });
+    fixture.shutdown();
+}

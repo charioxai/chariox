@@ -227,8 +227,8 @@ pub(crate) async fn execute_connect_cloud_relay_request(
     let expected = profile.clone();
     profile.kernel_removal_pending = false;
     profile.token_expires_at_ms = Some(issued_token_expiry_ms(&issued.token)?);
-    runtime_state
-        .connect_cloud_relay(expected, profile.clone(), issued.token)
+    let profile = runtime_state
+        .connect_cloud_relay(expected, profile, issued.token)
         .await?;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     {

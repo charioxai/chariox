@@ -2,7 +2,7 @@
 //! A publisher declaration is insufficient by itself: require_current must run
 //! on the existing writer before an admitted request can write to its socket.
 use super::{HttpError, Result};
-use chariox_app_package::{HttpMethod, RouteSafety, VerifiedApp};
+use chariox_app_package::{GraphqlRoute, HttpMethod, RouteSafety, VerifiedApp};
 use chariox_app_runtime::app_catalog::AppCatalog;
 use hyper::{
     header::{HeaderName, HeaderValue},
@@ -43,6 +43,8 @@ struct Route {
     safety: RouteSafety,
     /// Host suffixes (`*.example.com`) the answer of this route may be redirected to.
     redirect_hosts: Vec<String>,
+    /// Per-root-field safety policy for a GraphQL `POST` route.
+    graphql: Option<GraphqlRoute>,
 }
 enum Segment {
     Literal(String),
@@ -72,6 +74,7 @@ pub(super) struct AccountCall {
     pub(super) credential: String,
     pub(super) origin: String,
     pub(super) safety: RouteSafety,
+    pub(super) graphql: Option<GraphqlRoute>,
 }
 /// Produced only by the signed policy. It contains no secret headers or IDs.
 pub(super) struct ApprovedTarget {
@@ -146,6 +149,7 @@ impl AppHttpPolicy {
                                 .collect(),
                             safety: route.safety,
                             redirect_hosts: route.redirect_hosts.clone(),
+                            graphql: route.graphql.clone(),
                         })
                         .collect();
                     Some((entry.origin.clone(), Credentialed { label, routes }))
@@ -262,11 +266,15 @@ impl Rules {
                         })
             })
             .ok_or(HttpError::RouteNotDeclared)?;
+        if route.graphql.is_some() && !super::graphql::is_json_content_type(headers) {
+            return Err(HttpError::Invalid);
+        }
         let mut target = target;
         target.redirect_hosts = route.redirect_hosts.clone();
         Ok(AccountCall {
             credential: destination.label.clone(),
             safety: route.safety,
+            graphql: route.graphql.clone(),
             origin,
             target,
         })
@@ -645,5 +653,47 @@ pub(super) fn fixture_account_policy(catalog: Arc<AppCatalog>) -> AppHttpPolicy 
     AppHttpPolicy {
         catalog,
         rules: tests::github_rules(),
+    }
+}
+
+/// A policy with GitHub's `POST /graphql` declaring per-root-field safety
+/// (`read` queries, `write` ordinary mutations, `destructive` `updateRefs`).
+#[cfg(test)]
+pub(super) fn fixture_graphql_account_policy(catalog: Arc<AppCatalog>) -> AppHttpPolicy {
+    AppHttpPolicy {
+        catalog,
+        rules: Rules {
+            destinations: BTreeMap::from([(
+                "https://api.github.com".into(),
+                BTreeSet::from([HttpMethod::Post]),
+            )]),
+            protected_origins: BTreeSet::new(),
+            protected_routes: BTreeMap::new(),
+            credentialed: BTreeMap::from([(
+                "https://api.github.com".into(),
+                Credentialed {
+                    label: "github".into(),
+                    routes: vec![Route {
+                        method: HttpMethod::Post,
+                        path: vec![Segment::Literal("graphql".into())],
+                        safety: RouteSafety::Destructive,
+                        redirect_hosts: Vec::new(),
+                        graphql: Some(GraphqlRoute {
+                            queries: BTreeMap::from([
+                                ("repository".into(), RouteSafety::Read),
+                                ("node".into(), RouteSafety::Read),
+                                ("viewer".into(), RouteSafety::Read),
+                            ]),
+                            mutations: BTreeMap::from([
+                                ("removeLabelsFromLabelable".into(), RouteSafety::Write),
+                                ("markPullRequestReadyForReview".into(), RouteSafety::Write),
+                                ("enablePullRequestAutoMerge".into(), RouteSafety::Write),
+                                ("updateRefs".into(), RouteSafety::Destructive),
+                            ]),
+                        }),
+                    }],
+                },
+            )]),
+        },
     }
 }

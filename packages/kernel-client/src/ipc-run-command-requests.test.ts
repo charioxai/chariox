@@ -23,7 +23,7 @@ test("binary command requests and results share the kernel's golden byte contrac
       const value = shape.wire.RunCommand
       assert.deepEqual(runCommandRequest(value.target, value.operation, value.acting_agent), shape.wire)
     } else {
-      assert.ok(shape.wire.RunCommand.result.result.startsWith("exec_"))
+      assert.match(shape.wire.RunCommand.result.result, /^(exec|jobs?)_/)
     }
   }
 })

@@ -203,3 +203,29 @@ test('V5-C region resize_rebind: an unclipped element region follows a window re
   await rebindResizedDisplays(r.host);
   assert.deepEqual(r.removed,[res.subscription_id],'placement change refuses rebind and falls back to remove');}
 });
+
+test('Row 871: resize_rebind in a non-main watched window preserves its watched-window holder until the rebound stream closes',async()=>{
+ const r=rig();
+ const holders=new Set();
+ let retiredCount=0;
+ r.host.ensureWatchedWindow=async(_tab,holder)=>{holders.add(holder);};
+ r.host.releaseWatchedWindow=async(_tabId,holder)=>{
+  holders.delete(holder);
+  if(holders.size===0)retiredCount++;
+ };
+ const result=await subscribe(r,{resize_rebind:true});
+ assert.equal(holders.size,1,'initial subscribe holds the watched window');
+ assert.equal(retiredCount,0);
+ const stream=r.host.displays.get(result.subscription_id);
+
+ // Resize and rebind: replacement acquires its holder before old lease releases, so count never drops to 0.
+ r.resize(1600,900);
+ await rebindResizedDisplays(r.host);
+ assert.equal(retiredCount,0,'resize rebind must never drop the last watched-window holder or retire the window');
+ assert.equal(holders.size,1,'rebound lease holds exactly one replacement holder');
+
+ // Closing the rebound stream releases the replacement holder cleanly.
+ await stream.close();
+ assert.equal(holders.size,0);
+ assert.equal(retiredCount,1);
+});

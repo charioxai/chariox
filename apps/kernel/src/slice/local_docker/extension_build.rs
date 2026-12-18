@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use std::fs::File;
 use std::process::Command;

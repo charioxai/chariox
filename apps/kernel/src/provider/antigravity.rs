@@ -90,6 +90,49 @@ fn resolve_antigravity_executable_unlocked() -> Result<PathBuf, DaemonError> {
         })
 }
 
+fn resolve_antigravity_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let agy = PathBuf::from(format!("agy{}", env::consts::EXE_SUFFIX));
+    let antigravity = PathBuf::from(format!("antigravity{}", env::consts::EXE_SUFFIX));
+    for name in [&agy, &antigravity] {
+        if let Some(found) = dirs
+            .iter()
+            .map(|directory| directory.join(name))
+            .find(|path| is_executable_file(path))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_antigravity_executable_for_launch(
+    request: Option<&LaunchProviderRequest>,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(request) = request {
+        let base_dir = request.working_directory.as_deref();
+        if let Some(override_path) = request
+            .provider_cli_env
+            .binary_override_path(ANTIGRAVITY_ENV_OVERRIDE, base_dir)
+        {
+            return resolve_candidate(override_path.clone(), true).ok_or_else(|| {
+                DaemonError::ProviderExecutableNotFound {
+                    adapter_key: "antigravity".to_string(),
+                    executable: override_path.display().to_string(),
+                }
+            });
+        }
+        let (before_dirs, after_dirs) = request.provider_cli_env.path_search_dirs_for(base_dir);
+        if let Some(found) = resolve_antigravity_in_dirs(&before_dirs) {
+            return Ok(found);
+        }
+        return match resolve_antigravity_executable_unlocked() {
+            Ok(found) => Ok(found),
+            Err(error) => resolve_antigravity_in_dirs(&after_dirs).ok_or(error),
+        };
+    }
+    resolve_antigravity_executable_unlocked()
+}
+
 pub fn plan_antigravity_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
@@ -116,12 +159,15 @@ fn plan_antigravity_launch_unlocked(
         });
     }
 
-    let executable = resolve_antigravity_executable_unlocked()?;
+    let executable = resolve_antigravity_executable_for_launch(request)?;
     let mut env = antigravity_base_process_env();
     let mut args = vec!["acp".to_string()];
 
     if let Some(request) = request {
         env = antigravity_acp_profile_env(&request.provider_account_env);
+        request
+            .provider_cli_env
+            .apply_to_process_env(&mut env, request.working_directory.as_deref());
         args = antigravity_acp_profile_args(&request.provider_account_env);
         if request.permission_level.unwrap_or_default() == AgentPermissionLevel::Yolo
             && request.execution_mode.unwrap_or_default() == AgentExecutionMode::Build
@@ -467,6 +513,127 @@ mod tests {
         match previous_isolation {
             Some(value) => std::env::set_var("CHARIOX_MANAGED_PROVIDER_ISOLATION", value),
             None => std::env::remove_var("CHARIOX_MANAGED_PROVIDER_ISOLATION"),
+        }
+    }
+
+    #[test]
+    fn per_room_cli_env_overrides_antigravity_binary_and_path() {
+        let _guard = crate::env_lock::lock();
+        let root = crate::test_support::TestTempDir::new("antigravity-room-cli-pin");
+        let dir_default = root.path().join("default");
+        let dir_v1 = root.path().join("v1");
+        let dir_v2 = root.path().join("v2");
+        for dir in [&dir_default, &dir_v1, &dir_v2] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let bin_default = dir_default.join("agy");
+        let bin_v1 = dir_v1.join("agy");
+        let bin_v2 = dir_v2.join("agy");
+        for bin in [&bin_default, &bin_v1, &bin_v2] {
+            fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let previous = std::env::var_os("CHARIOX_ANTIGRAVITY_BIN");
+        std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &bin_default);
+
+        let mut req_path = LaunchProviderRequest::new(
+            "s1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3-pro",
+        );
+        req_path.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+            "PATH".into(),
+            dir_v1.display().to_string(),
+        )]);
+        let launch_path = super::plan_antigravity_launch_unlocked(Some(&req_path)).unwrap();
+        assert_eq!(
+            launch_path.pty_program.as_deref(),
+            Some(bin_v1.to_string_lossy().as_ref())
+        );
+
+        let mut req_bin = LaunchProviderRequest::new(
+            "s2",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3-pro",
+        );
+        req_bin.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+            "CHARIOX_ANTIGRAVITY_BIN".into(),
+            bin_v2.display().to_string(),
+        )]);
+        let launch_bin = super::plan_antigravity_launch_unlocked(Some(&req_bin)).unwrap();
+        assert_eq!(
+            launch_bin.pty_program.as_deref(),
+            Some(bin_v2.to_string_lossy().as_ref())
+        );
+
+        let mut req_missing = LaunchProviderRequest::new(
+            "s3",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3-pro",
+        );
+        req_missing.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_ANTIGRAVITY_BIN".into(),
+                root.path().join("missing/agy").display().to_string(),
+            )]);
+        assert!(matches!(
+            super::plan_antigravity_launch_unlocked(Some(&req_missing)),
+            Err(crate::error::DaemonError::ProviderExecutableNotFound { .. })
+        ));
+
+        let room_checkout = root.path().join("room-checkout");
+        let rel_dir = room_checkout.join("node_modules/.bin");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let rel_bin = rel_dir.join("agy");
+        fs::write(&rel_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), room_checkout);
+
+        let mut req_rel_path = LaunchProviderRequest::new(
+            "s4",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3-pro",
+        )
+        .with_working_directory(room_checkout.clone());
+        req_rel_path.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "PATH".into(),
+                "./node_modules/.bin:$PATH".into(),
+            )]);
+        let launch_rel_path = super::plan_antigravity_launch_unlocked(Some(&req_rel_path)).unwrap();
+        assert_eq!(
+            launch_rel_path.pty_program.as_deref(),
+            Some(rel_bin.to_string_lossy().as_ref())
+        );
+
+        let mut req_rel_bin = LaunchProviderRequest::new(
+            "s5",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3-pro",
+        )
+        .with_working_directory(room_checkout);
+        req_rel_bin.provider_cli_env =
+            crate::provider::ProviderCliEnvironment::from_variables(&[(
+                "CHARIOX_ANTIGRAVITY_BIN".into(),
+                "./node_modules/.bin/agy".into(),
+            )]);
+        let launch_rel_bin = super::plan_antigravity_launch_unlocked(Some(&req_rel_bin)).unwrap();
+        assert_eq!(
+            launch_rel_bin.pty_program.as_deref(),
+            Some(rel_bin.to_string_lossy().as_ref())
+        );
+
+        match previous {
+            Some(val) => std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", val),
+            None => std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN"),
         }
     }
 }

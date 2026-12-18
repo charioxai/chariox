@@ -17,7 +17,7 @@ pub(crate) struct Registry {
     pub(crate) layers: BTreeMap<String, u32>,
     /// Each service with its own tokens, and the prefix of their names.
     pub(crate) services: BTreeMap<String, String>,
-    /// The eight built-in themes (their token values are for the clients, which compile them in).
+    /// The built-in themes (their token values are for the clients, which compile them in).
     pub(crate) themes: Vec<BuiltInTheme>,
     /// The theme a person who never chose one sees.
     pub(crate) default_theme: String,

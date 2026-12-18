@@ -5,8 +5,8 @@
 //! connection that drops for a second or a headset that reconnects at once says nothing.
 use super::signals::{self, Signals, Told, Watched};
 use super::{
-    bluetooth, bus_name, error_name, log_debug, mobile, network, power, Bus, DeviceCondition,
-    DeviceEvent, DeviceServices, DeviceSignal,
+    bluetooth, bus_name, error_name, log_debug, log_info, log_warn, mobile, network, power, Bus,
+    DeviceCondition, DeviceEvent, DeviceServices, DeviceSignal,
 };
 use futures_util::stream::{select_all, SelectAll};
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -397,7 +397,21 @@ impl Watcher {
                 ])
             }
             Area::Modem => {
-                let sim = mobile::Mobile::new(&self.reading).sim().await?;
+                let mobile = mobile::Mobile::new(&self.reading);
+                let sim = mobile.sim().await?;
+                if sim.ready {
+                    match mobile.ensure_default_data().await {
+                        Ok(true) => log_info(
+                            "the phone had no mobile connection: saved the default one with data on",
+                            serde_json::json!({}),
+                        ),
+                        Ok(false) => {}
+                        Err(error) => log_warn(
+                            "could not save the default mobile connection",
+                            serde_json::json!({"error": error.to_string()}),
+                        ),
+                    }
+                }
                 Some(vec![
                     (Fact::SimMissing, sim.missing),
                     (Fact::SimPinRequired, sim.pin_required),

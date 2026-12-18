@@ -27,6 +27,9 @@ const LOCK_SIM_PUK2: u32 = 5;
 const RETRIES_UNKNOWN: u32 = 999;
 // MMModemStateFailedReason.
 const FAILED_SIM_MISSING: u32 = 2;
+/// NetworkManager's route priority of the mobile connection: above its Wi-Fi (600), so Wi-Fi keeps the default
+/// route and mobile data carries the traffic only when Wi-Fi cannot (the lowest metric wins).
+const DATA_ROUTE_METRIC: i64 = 1100;
 // MMModemAccessTechnology bits, grouped by generation.
 const TECH_5G: u32 = 1 << 15;
 const TECH_4G: u32 = (1 << 14) | (1 << 16) | (1 << 17);
@@ -127,6 +130,7 @@ struct Modem {
     /// Set whenever `sim` is not `Missing`.
     sim_path: Option<OwnedObjectPath>,
     sim: SimState,
+    own_number: Option<String>,
     operator: Option<String>,
     registration: MobileRegistration,
     access_technology: Option<MobileAccessTechnology>,
@@ -159,6 +163,22 @@ impl Modem {
         } else {
             sim_state(modem)
         };
+        // A modem may retain the last reported numbers while the SIM is locked or absent.
+        let own_number = if sim == SimState::Ready {
+            modem
+                .get("OwnNumbers")
+                .and_then(|value| value.try_clone().ok())
+                .and_then(|value| Vec::<String>::try_from(value).ok())
+                .and_then(|numbers| {
+                    numbers
+                        .iter()
+                        .map(|number| number.trim())
+                        .find(|number| !number.is_empty())
+                        .map(str::to_owned)
+                })
+        } else {
+            None
+        };
         // The 3GPP interface appears once the SIM is unlocked and the modem is up.
         let network = interfaces.get(MODEM_3GPP);
         let operator = network
@@ -179,6 +199,7 @@ impl Modem {
             path,
             sim_path,
             sim,
+            own_number,
             operator,
             registration,
             signal_percent,
@@ -287,8 +308,8 @@ impl DataConnection {
     }
 }
 
-/// The connection created the first time data is switched on or roaming is set: NetworkManager
-/// picks the APN for the SIM's carrier from its provider database.
+/// The connection created the first time data is switched on, roaming is set, or a phone with a ready SIM
+/// has none: NetworkManager picks the APN for the SIM's carrier from its provider database.
 fn new_data_connection(
     autoconnect: bool,
     roaming_allowed: bool,
@@ -309,6 +330,14 @@ fn new_data_connection(
                 ("auto-config", Value::from(true)),
                 ("home-only", Value::from(!roaming_allowed)),
             ]),
+        ),
+        (
+            "ipv4",
+            HashMap::from([("route-metric", Value::from(DATA_ROUTE_METRIC))]),
+        ),
+        (
+            "ipv6",
+            HashMap::from([("route-metric", Value::from(DATA_ROUTE_METRIC))]),
         ),
     ])
 }
@@ -350,6 +379,7 @@ pub(super) const PANEL: &[Watched] = &[
                 MODEM,
                 &[
                     "AccessTechnologies",
+                    "OwnNumbers",
                     "PrimarySimSlot",
                     "Sim",
                     "SimSlots",
@@ -432,6 +462,32 @@ impl<'a> Mobile<'a> {
         })
     }
 
+    /// Every phone has mobile data on, below Wi-Fi, like any phone (Miguel, row 1309): when the SIM is ready and
+    /// the phone has no mobile connection yet, the default one is saved with its switch on and NetworkManager
+    /// brings it up. A connection the phone already has, on or off, is the person's and is never touched.
+    /// Returns whether it was created.
+    pub(super) async fn ensure_default_data(&self) -> Result<bool, DaemonError> {
+        let modem = self.modem().await?;
+        if !matches!(modem.sim, SimState::Ready) {
+            return Ok(false);
+        }
+        let manager = self.manager().await?;
+        let Some(device) = self.device(&manager, &modem.path).await? else {
+            // NetworkManager has not taken up the modem yet; its device appearing is another reading.
+            return Ok(false);
+        };
+        if !self.connections(Some(&device)).await?.is_empty() {
+            return Ok(false);
+        }
+        SettingsProxy::new(self.bus)
+            .await
+            .map_err(network_refused)?
+            .add_connection(new_data_connection(true, false))
+            .await
+            .map_err(network_refused)?;
+        Ok(true)
+    }
+
     async fn status(&self) -> Result<MobileState, DaemonError> {
         let modem = self.modem().await?;
         let manager = self.manager().await?;
@@ -446,6 +502,7 @@ impl<'a> Mobile<'a> {
         };
         Ok(MobileState {
             sim: modem.sim,
+            own_number: modem.own_number,
             operator: modem.operator,
             registration: modem.registration,
             access_technology: modem.access_technology,

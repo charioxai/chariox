@@ -145,6 +145,9 @@ impl KernelRuntimeState {
     /// shows them. The cache follows the Cloud inventory, which does not change when a kernel
     /// makes a source, so ask the peers of the current inventory now. A kernel without peers
     /// (a slice) or a room of another owner than the signed-in profile has nothing to refresh.
+    /// Connected, an inventory older than two heartbeats is renewed first, as the machine list
+    /// is: a kernel that started or was enrolled since knows no other kernel until something
+    /// renews it, so an outside agent there would never find another machine's sources (row 1223).
     pub(super) async fn refresh_peer_notification_sources(
         &self,
         owner: &str,
@@ -153,6 +156,30 @@ impl KernelRuntimeState {
             || self.ensure_notification_profile_owner(owner).is_err()
         {
             return Ok(());
+        }
+        let stale_after_ms = self
+            .owned
+            .config_projection
+            .snapshot()
+            .relay_heartbeat_ms
+            .saturating_mul(2)
+            .max(1_000);
+        let stale = !self
+            .owned
+            .notification_inventory_projection
+            .is_fresh(crate::session::unix_epoch_ms(), stale_after_ms);
+        // As the machine list: only a connected kernel has a list to renew from.
+        if stale && self.owned.relay_state.read().await.connected() {
+            // A renewal slower than the budget goes on; the peers of the last list are asked.
+            let _ = tokio::time::timeout(
+                TIMEOUT,
+                crate::transport::relay_client::refresh_remote_inventory_projection(
+                    self.owned.config_projection.clone(),
+                    self.owned.notification_inventory_projection.clone(),
+                    Some(std::sync::Arc::clone(&self.owned.relay_state)),
+                ),
+            )
+            .await;
         }
         self.refresh_notification_sources_from_inventory(owner, true)
             .await
@@ -388,6 +415,13 @@ impl KernelRuntimeState {
             }
         ) {
             self.owned.ensure_owner_action_notification_sources(owner)?;
+            // The person's cards are followed from the owner's other kernels before the first card.
+            let (stored, _, _) = self
+                .owned
+                .durable_state_store
+                .notification_inventory(owner)?;
+            self.owned
+                .ensure_person_cards_notification_source(owner, &stored)?;
         }
         // Another kernel dropping the subscription of its responsible agent is that agent
         // going away: the workflow's person answers again once the drop is applied.
@@ -1210,8 +1244,9 @@ mod tests {
         let RelayPeerResponse::WorkflowNotificationSources { sources, .. } = response else {
             panic!("wrong source list")
         };
-        // The room's "Agent needs your action" source is listed with its workflow exit.
-        assert_eq!(sources.len(), 2);
+        // The room's "Agent needs your action" source is listed with its workflow exit, and the
+        // person's cards (row 1223).
+        assert_eq!(sources.len(), 3);
         assert!(sources
             .iter()
             .any(|s| s.source_id == source_record.source_id));

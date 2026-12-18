@@ -114,6 +114,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/kernel-client
 
+  apps/store: {}
+
   packages/agent-trigger-gateway:
     dependencies:
       '@chariox/transcript-view':

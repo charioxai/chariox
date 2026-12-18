@@ -460,16 +460,14 @@ test("MD-5: unavailable observation policy fences captures and leaves shutdown a
   assert.equal((await host.request({ op: "stop" })).state, "stopped");
 }));
 
-test('MP-11 a refused compositor attestation is cached per document with backoff',()=>using(async({host,connection,handlers,pages})=>{
+test('MP-11 a refused compositor attestation is cached per document with backoff',()=>using(async({host,connection,pages})=>{
  const opened=await host.request({op:'open',url:'about:blank'}),tab=host.tabs.get(opened.tab_id);
- let attempts=0,shots=0;host.browser.inputCapture.hold=async()=>{attempts++;return async()=>{}};
+ let attempts=0;host.browser.inputCapture.hold=async()=>{attempts++;return async()=>{}};
  const send=connection.send;
  connection.send=async(method,params,session)=>{
-  // An animated page: every protected capture differs from the previous one.
-  if(method==='Page.captureScreenshot')return {data:encodePng(1280,800,Buffer.alloc(1280*800*4,++shots%2?255:0))};
-  const result=await send(method,params,session);
-  if(method==='Page.startScreencast')for(const handler of handlers)handler({method:'Page.screencastFrame',sessionId:session,params:{data:encodePng(1280,800,Buffer.alloc(1280*800*4,255)),sessionId:1}});
-  return result;
+  // Force compositor start refusal to verify per-document refusal caching and exponential backoff.
+  if(method==='Page.startScreencast')throw Error('MD-DISPLAY: screencast refused');
+  return send(method,params,session);
  };
  const stream={subscription_id:'host-display-a',codec:'avc1.420033',device_scale_factor:1};host.displays.set(stream.subscription_id,stream);
  for(let n=0;n<4;n++)assert.equal(await host.compositorFor(tab,stream),null);
@@ -480,6 +478,28 @@ test('MP-11 a refused compositor attestation is cached per document with backoff
  pages.get(tab.target_id).document_id='next';tab.document_id='next';
  assert.equal(await host.compositorFor(tab,stream),null);assert.equal(attempts,3,'a new document retries at once');
  host.displays.delete(stream.subscription_id);
+}));
+test('row 1218: unprotected animated page starts whole-page CompositorSource without PNG attestation and fences immediately on Vault protection',()=>using(async({host,connection,handlers})=>{
+ const opened=await host.request({op:'open',url:'about:blank'}),tab=host.tabs.get(opened.tab_id);
+ let screenshots=0;
+ const send=connection.send;
+ connection.send=async(method,params,session)=>{
+  if(method==='Page.captureScreenshot'){screenshots++;throw Error('unprotected whole-page compositor must not call captureScreenshot');}
+  return send(method,params,session);
+ };
+ const stream={subscription_id:'host-display-raw',whole_page:true,codec:'avc1.420033',device_scale_factor:1,invalidate(){}};host.displays.set(stream.subscription_id,stream);
+ try{
+  const source=await host.compositorFor(tab,stream);
+  assert(source&&source.unprotectedRaw===true&&source.attested===true,'unprotected whole-page compositor starts immediately');
+  assert.equal(screenshots,0);
+  const jpeg=Buffer.from([255,216,255,192,0,11,8,3,32,5,0,3,1,17,0,2,17,1,3,17,1,255,218,1,255,217]).toString('base64');
+  for(const handler of handlers)handler({method:'Page.screencastFrame',sessionId:`session-${tab.target_id}`,params:{data:jpeg,sessionId:1,metadata:{timestamp:Date.now()/1000+1}}});
+  assert.equal(source.sample()?.serial,1);
+  await host.protect({unknown:false,values:['vault-secret'],targets:[{tab_id:tab.tab_id}]});
+  assert.equal(source.sample(),null,'Vault protection immediately fences raw whole-page compositor');
+ }finally{
+  host.displays.delete(stream.subscription_id);
+ }
 }));
 // F-5 (b3, browserfix r5): a credit still in flight when its display was removed started a compositor that nobody
 // stopped; its protected capture per screencast frame held the sample lane, and each typed key waited 30-50 ms.
@@ -5812,6 +5832,48 @@ test("Row 502: mute updates tab muted state through tabGroups and refuses invali
   );
 }));
 
+test("Row 1264: tab audible state flows from tabGroups into tabState and clears on mute", () => using(async ({ host }) => {
+  const started = await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://example.com/audio" });
+  const tabId = opened.tab_id;
+  const target = host.tabs.get(tabId).target_id;
+  const mutedTargets = new Set();
+  const audibleTargets = new Set([target]);
+  host.tabGroups = {
+    async setMuted(targetId, muted) {
+      if (muted) {
+        mutedTargets.add(targetId);
+        audibleTargets.delete(targetId);
+      } else {
+        mutedTargets.delete(targetId);
+      }
+      return Boolean(muted);
+    },
+    async audioStates() {
+      return { muted: [...mutedTargets], audible: [...audibleTargets] };
+    },
+    async mutedTargets() { return [...mutedTargets]; },
+    async audibleTargets() { return [...audibleTargets]; },
+    close() {},
+  };
+
+  const playing = await host.reconcile();
+  const playingTab = playing.tabs.find(t => t.tab_id === tabId);
+  assert.equal(playingTab?.audible, true, "playing tab must report audible=true");
+  assert.equal(playingTab?.muted, false, "playing tab must report muted=false");
+
+  const muted = await host.request({ op: "mute", tab_id: tabId, generation: started.generation, muted: true });
+  const mutedTab = muted.tabs.find(t => t.tab_id === tabId);
+  assert.equal(mutedTab?.muted, true, "muted tab must report muted=true");
+  assert.equal(mutedTab?.audible, false, "muted tab must clear audible=false immediately");
+
+  // Silence without muting also clears audible=false
+  audibleTargets.clear();
+  mutedTargets.clear();
+  const quiet = await host.reconcile();
+  assert.equal(quiet.tabs.find(t => t.tab_id === tabId)?.audible, false, "stopped audio must report audible=false");
+}));
+
 // Review o#2096 (P2): native tab muting needs only the owned Tab and its generation, never a read of every page's renderer.
 test("Row 502: mute reaches the tab extension while another Tab's renderer does not answer", { timeout: 8000 }, () => using(async ({ host }) => {
   const playing = await host.request({ op: "open", url: "https://example.com/playing" });
@@ -5911,4 +5973,153 @@ test("row 665: whole-page display_subscribe on a background tab falls back to CD
     if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
     else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
   }
+}));
+
+test("row 1219: navigating a tab to about:blank succeeds and closing the last tab retries across a redirect and notifies stateSignal", () => using(async ({ host, pages }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/start" });
+  const targetId = host.tabs.get(opened.tab_id).target_id;
+  // Simulate Chromium returning an empty targetInfo.url right after Page.navigate("about:blank").
+  const conn = await host.browser.ensureConnection();
+  const origSend = conn.send.bind(conn);
+  conn.send = async (method, params, sessionId) => {
+    const res = await origSend(method, params, sessionId);
+    if (method === "Target.getTargetInfo" && params?.targetId === targetId && res?.targetInfo?.url === "about:blank") {
+      return { targetInfo: { ...res.targetInfo, url: "" } };
+    }
+    return res;
+  };
+  const nav = await host.request({ op: "navigate", tab_id: opened.tab_id, generation: opened.generation, url: "about:blank" });
+  assert.equal(nav.tabs.find(t => t.tab_id === opened.tab_id)?.url, "about:blank");
+
+  // Simulate a redirect changing the tab's document right before human close reaches manageTab.
+  const origManage = host.browser.manageTab.bind(host.browser);
+  let attempts = 0;
+  host.browser.manageTab = async (req, opts) => {
+    attempts++;
+    if (attempts === 1 && req.action === "close") {
+      const page = pages.get(targetId);
+      if (page) page.document_id = `${page.document_id}-redirected`;
+      const err = new Error("browser target moved away from the requested document");
+      err.code = "stale_document_reference";
+      throw err;
+    }
+    return origManage(req, opts);
+  };
+  const signalBefore = host.stateSignal.count;
+  const closed = await host.request({ op: "close", tab_id: opened.tab_id, generation: nav.generation });
+  assert.equal(attempts, 2, "human close retries once when document changes mid-close");
+  assert.deepEqual(closed.tabs, [], "closing the last tab leaves an empty tab list");
+  assert.ok(host.stateSignal.count > signalBefore, "closing the last tab wakes parked stateSignal readers");
+}));
+
+test("row 1264: reconcile suppresses audible when Chrome reports both muted and audible on a muted playing tab", () => using(async ({ host }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/audio" });
+  const target = host.tabs.get(opened.tab_id).target_id;
+  host.tabGroups = {
+    active: async () => target,
+    cachedActive: () => target,
+    sync: async () => true,
+    close() {},
+    keepalive: async () => {},
+    viewport: () => null,
+    audioStates: async () => ({ muted: [target], audible: [target] }),
+  };
+  const state = await host.reconcile();
+  const tab = state.tabs.find(t => t.tab_id === opened.tab_id);
+  assert.equal(tab.muted, true);
+  assert.equal(tab.audible, false, "muted tab must never project audible=true after reconcile");
+}));
+
+test("row 1373: Assistant _bring_to_front opens and navigates in foreground while regular Room agents stay backgrounded", () => using(async ({ host, connection, sent }) => {
+  let active = null;
+  let personSelections = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    const res = await origSend(method, params, session);
+    if (method === "Target.createTarget" && params?.background !== true && res?.targetId) active = res.targetId;
+    if (method === "Target.activateTarget" && params?.targetId) active = params.targetId;
+    return res;
+  };
+  await host.request({ op: "start" });
+  host.tabGroups = {
+    active: async () => active,
+    cachedActive: () => active,
+    personSelection: async () => { personSelections++; },
+    sync: async () => true,
+    close() {},
+    keepalive: async () => {},
+    viewport: () => null,
+  };
+
+  const google = await host.request({ op: "open", url: "https://google.com" });
+  assert.equal(google.active_tab_id, google.tab_id, "person open sets active_tab_id");
+
+  // 1. Regular Room agent open (no _bring_to_front): opens in background, never steals active_tab_id (BTAB-01).
+  sent.length = 0;
+  const roomDocs = await host.request({ op: "open", url: "https://docs.example", focused_agent: true });
+  const roomCreate = sent.find(call => call.method === "Target.createTarget");
+  assert.equal(roomCreate?.params?.background, true, "regular agent open passes background: true");
+  assert.equal(roomDocs.active_tab_id, google.tab_id, "regular agent open leaves person tab in front");
+  assert.ok(host.backgroundHolds.has(host.tabs.get(roomDocs.tab_id).target_id), "regular agent tab holds background lease");
+
+  // 2. Assistant open (_bring_to_front: true): opens in foreground, clears tabGroups guard, updates active_tab_id to Wikipedia.
+  sent.length = 0;
+  const selBeforeOpen = personSelections;
+  const wiki = await host.request({ op: "open", url: "https://wikipedia.org", focused_agent: true, _bring_to_front: true });
+  const wikiCreate = sent.find(call => call.method === "Target.createTarget");
+  assert.notEqual(wikiCreate?.params?.background, true, "Assistant _bring_to_front open must not pass background: true");
+  assert.equal(personSelections, selBeforeOpen + 1, "Assistant _bring_to_front open retires creation-time activation guards");
+  assert.equal(wiki.active_tab_id, wiki.tab_id, "Assistant _bring_to_front open brings Wikipedia to front");
+  assert.equal(host.backgroundHolds.has(host.tabs.get(wiki.tab_id).target_id), false, "foreground Assistant tab does not take a background hold");
+
+  // 3. Person switches back to Google; Assistant navigating its reused/person tab with _bring_to_front activates it again.
+  await host.request({ op: "show_tab", tab_id: google.tab_id, generation: wiki.generation });
+  assert.equal(host.tabState().active_tab_id, google.tab_id);
+
+  sent.length = 0;
+  const selBeforeNav = personSelections;
+  const observedBeforeNav = host.observed;
+  let observedDuringNavigate = observedBeforeNav;
+  let bgHeldDuringNavigate = null;
+  const origNavigate = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (...args) => {
+    observedDuringNavigate = host.observed;
+    bgHeldDuringNavigate = host.backgroundHolds.has(host.tabs.get(wiki.tab_id).target_id);
+    return origNavigate(...args);
+  };
+  const navWiki = await host.request({
+    op: "navigate",
+    tab_id: wiki.tab_id,
+    generation: wiki.generation,
+    url: "https://en.wikipedia.org/wiki/Mars",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  host.browser.navigate = origNavigate;
+  const wikiTarget = host.tabs.get(wiki.tab_id).target_id;
+  assert.equal(personSelections, selBeforeNav + 1, "Assistant _bring_to_front navigate retires creation-time activation guards");
+  assert.ok(observedDuringNavigate > observedBeforeNav, "Assistant _bring_to_front navigate advances observation fence before awaiting browser.navigate");
+  assert.equal(bgHeldDuringNavigate, false, "Assistant _bring_to_front navigate skips holdBackground before navigating");
+  assert.equal(host.backgroundHolds.has(wikiTarget), false, "Assistant _bring_to_front navigate does not leave a background hold on the foreground tab");
+  assert.ok(
+    sent.some(call => call.method === "Target.activateTarget" && call.params?.targetId === wikiTarget),
+    "Assistant _bring_to_front navigate activates the target tab in Chromium",
+  );
+  assert.equal(navWiki.active_tab_id, wiki.tab_id, "Assistant _bring_to_front navigate moves active_tab_id to navigated tab");
+
+  // 4. Regular Room agent navigate (no _bring_to_front) never activates or steals active_tab_id.
+  sent.length = 0;
+  const navRoom = await host.request({
+    op: "navigate",
+    tab_id: roomDocs.tab_id,
+    generation: wiki.generation,
+    url: "https://docs.example/page2",
+    focused_agent: true,
+  });
+  assert.equal(
+    sent.some(call => call.method === "Target.activateTarget"),
+    false,
+    "regular agent navigate must not activate its background tab",
+  );
+  assert.equal(navRoom.active_tab_id, wiki.tab_id, "regular agent navigate leaves active_tab_id unchanged");
 }));

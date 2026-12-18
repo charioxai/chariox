@@ -1704,6 +1704,11 @@ impl PtyManager {
         self.processes.get(key)?.resources.memory_limit_bytes()
     }
 
+    pub(crate) fn memory_stop_notice(&self, provider_run_id: &str) -> Option<String> {
+        let key = self.process_aliases.get(provider_run_id)?;
+        self.processes.get(key)?.resources.memory_stop_notice()
+    }
+
     /// The memory controller's kill of the run's process, which ended by
     /// `signal` (its number, as `PtyProcessState` reports it).
     pub(crate) fn oom_killed(

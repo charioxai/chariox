@@ -40,6 +40,7 @@ mod settings_args;
 mod spawn_args;
 mod summary;
 mod workflow_responsible;
+mod workflow_start;
 
 #[cfg(test)]
 mod tests;

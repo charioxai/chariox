@@ -343,6 +343,16 @@ pub enum SkillsV2Request {
         agent_id: Option<String>,
         selection: SkillSelection,
     },
+    /// Read native details for all native skills of a Project (and/or focused agent) in one
+    /// paged request instead of one `native_details` request per skill.
+    NativeDetailsBatch {
+        project_id: Option<String>,
+        agent_id: Option<String>,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     Loads {
         session_id: String,
         agent_id: Option<String>,
@@ -403,6 +413,11 @@ pub enum SkillsV2Response {
     },
     NativeDetails {
         details: NativeSkillDetails,
+    },
+    NativeDetailsBatch {
+        revision: u64,
+        details: Vec<NativeSkillDetails>,
+        next_cursor: Option<String>,
     },
     Loads {
         records: Vec<SkillLoadRecord>,
