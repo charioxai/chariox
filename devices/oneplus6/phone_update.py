@@ -57,6 +57,10 @@ def release_files(user, home, root, *, kiosk, bundle):
         files.append(File(stream, lib / "chariox-voice-stream", "q6voiced", 0o755))
         files.append(File(stream + ".conf", units / "q6voiced.service.d/chariox.conf", "q6voiced",
                           substitutions=((b"@KIOSK_USER@", user.encode()),)))
+    touch_boost = "power/chariox-touch-boost"
+    if (bundle / touch_boost).is_file() or (bundle / (touch_boost + ".service")).is_file():
+        files.append(File(touch_boost, lib / "chariox-touch-boost", "chariox-touch-boost", 0o755))
+        files.append(File(touch_boost + ".service", units / "chariox-touch-boost.service", "chariox-touch-boost"))
     for name in ("chariox-ringd", "chariox-volume-osd"):
         files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
     files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
@@ -153,6 +157,7 @@ def verify_bundle(bundle, items):
         "BUILD_INFO", "provision-phone.sh", "lockdown.sh", "autologin.sh", "phone_update.py",
         "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
         "polkit/50-chariox-device.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
+        "camera/camera-access.sh", "power/install-touch-boost.sh",
     })
     known.add("lockdown/cx-monogram.png")
     known.update("lockdown/" + name for name in KIOSK_MODULES)

@@ -66,7 +66,7 @@ class PhoneUpdate(unittest.TestCase):
     def manifest(self):
         lines = []
         for f in self.bundle.rglob("*"):
-            if f.is_file() and f.name != "SHA256SUMS":
+            if f.is_file() and f != self.bundle / "SHA256SUMS":
                 lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(self.bundle)}\n")
         (self.bundle / "SHA256SUMS").write_text("".join(lines))
 
@@ -478,6 +478,73 @@ class PhoneUpdate(unittest.TestCase):
         self.apply()
         self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v2\n")
         self.assertEqual(self.system.actions, [(None, "daemon-reload"), ("chariox-kiosk", "restart")])
+
+    def test_touch_boost_and_camera_access_ship_and_roll_back_together(self):
+        power = self.bundle / "power"
+        power.mkdir(parents=True, exist_ok=True)
+        (power / "chariox-touch-boost").write_bytes(b"#!/usr/bin/python3\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing application files.*chariox-touch-boost.service"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+        (power / "chariox-touch-boost.service").write_bytes(b"[Unit]\nDescription=Touch boost\n")
+        (power / "install-touch-boost.sh").write_bytes(b"#!/usr/bin/env bash\n")
+        camera = self.bundle / "camera"
+        camera.mkdir(parents=True, exist_ok=True)
+        (camera / "camera-access.sh").write_bytes(b"#!/usr/bin/env bash\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+
+        program = self.helper.parent / "chariox-touch-boost"
+        unit = self.unit.parent / "chariox-touch-boost.service"
+        self.system.failure = ("chariox-touch-boost", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertFalse(program.exists())
+        self.assertFalse(unit.exists())
+        self.assertNotIn("chariox-touch-boost", self.system.enabled)
+        self.assertNotIn("chariox-touch-boost", self.system.running)
+
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"#!/usr/bin/python3\n")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=Touch boost\n")
+        self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+        self.assertIn("chariox-touch-boost", self.system.running & self.system.enabled)
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_every_committed_bundle_file_is_mapped_by_verify_bundle(self):
+        bundle_src = PHONE / "bundle"
+        for src in sorted(bundle_src.rglob("*")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(bundle_src)
+            dest = self.bundle / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+        for rel in (
+            "BUILD_INFO",
+            "provision-phone.sh",
+            "lockdown.sh",
+            "autologin.sh",
+            "phone_update.py",
+            "call-audio/call-audio-modules.sh",
+            "lib/chariox/call-audio/MANIFEST",
+            "lib/chariox/call-audio/SHA256SUMS",
+            "local-linux/install-user.sh",
+            "local-linux/chariox-app-bwrap.apparmor",
+        ):
+            dest = self.bundle / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if not dest.exists():
+                dest.write_bytes(rel.encode())
+        self.manifest()
+        items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        update.verify_bundle(self.bundle, items)
 
 
 if __name__ == "__main__":
