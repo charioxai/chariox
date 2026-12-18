@@ -27,6 +27,9 @@ const LOCK_SIM_PUK2: u32 = 5;
 const RETRIES_UNKNOWN: u32 = 999;
 // MMModemStateFailedReason.
 const FAILED_SIM_MISSING: u32 = 2;
+/// NetworkManager's route priority of the mobile connection: above its Wi-Fi (600), so Wi-Fi keeps the default
+/// route and mobile data carries the traffic only when Wi-Fi cannot (the lowest metric wins).
+const DATA_ROUTE_METRIC: i64 = 1100;
 // MMModemAccessTechnology bits, grouped by generation.
 const TECH_5G: u32 = 1 << 15;
 const TECH_4G: u32 = (1 << 14) | (1 << 16) | (1 << 17);
@@ -287,8 +290,8 @@ impl DataConnection {
     }
 }
 
-/// The connection created the first time data is switched on or roaming is set: NetworkManager
-/// picks the APN for the SIM's carrier from its provider database.
+/// The connection created the first time data is switched on, roaming is set, or a phone with a ready SIM
+/// has none: NetworkManager picks the APN for the SIM's carrier from its provider database.
 fn new_data_connection(
     autoconnect: bool,
     roaming_allowed: bool,
@@ -308,6 +311,20 @@ fn new_data_connection(
             HashMap::from([
                 ("auto-config", Value::from(true)),
                 ("home-only", Value::from(!roaming_allowed)),
+            ]),
+        ),
+        (
+            "ipv4",
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("route-metric", Value::from(DATA_ROUTE_METRIC)),
+            ]),
+        ),
+        (
+            "ipv6",
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("route-metric", Value::from(DATA_ROUTE_METRIC)),
             ]),
         ),
     ])
@@ -394,6 +411,19 @@ pub(super) struct Sim {
     pub(super) on_network: bool,
 }
 
+/// What checking the phone's default mobile data connection found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DefaultData {
+    /// Saved the default mobile data connection with data on.
+    Created,
+    /// A mobile data connection is already saved (on or off) and was left alone.
+    AlreadyExists,
+    /// The SIM is missing or locked, so no connection is created yet.
+    SimNotReady,
+    /// NetworkManager has not exposed the modem device yet; retry once it does.
+    WaitingForNetworkDevice,
+}
+
 pub(super) struct Mobile<'a> {
     bus: &'a Connection,
 }
@@ -430,6 +460,30 @@ impl<'a> Mobile<'a> {
                 MobileRegistration::Home | MobileRegistration::Roaming
             ),
         })
+    }
+
+    /// Every phone has mobile data on, below Wi-Fi, like any phone (Miguel, row 1309): when the SIM is ready and
+    /// the phone has no mobile connection yet, the default one is saved with its switch on and NetworkManager
+    /// brings it up. A connection the phone already has, on or off, is the person's and is never touched.
+    pub(super) async fn ensure_default_data(&self) -> Result<DefaultData, DaemonError> {
+        let modem = self.modem().await?;
+        if !matches!(modem.sim, SimState::Ready) {
+            return Ok(DefaultData::SimNotReady);
+        }
+        let manager = self.manager().await?;
+        let Some(device) = self.device(&manager, &modem.path).await? else {
+            return Ok(DefaultData::WaitingForNetworkDevice);
+        };
+        if !self.connections(Some(&device)).await?.is_empty() {
+            return Ok(DefaultData::AlreadyExists);
+        }
+        SettingsProxy::new(self.bus)
+            .await
+            .map_err(network_refused)?
+            .add_connection(new_data_connection(true, false))
+            .await
+            .map_err(network_refused)?;
+        Ok(DefaultData::Created)
     }
 
     async fn status(&self) -> Result<MobileState, DaemonError> {

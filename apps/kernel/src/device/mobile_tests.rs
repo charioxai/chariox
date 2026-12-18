@@ -43,6 +43,25 @@ fn settings_path(index: usize) -> OwnedObjectPath {
     path(&format!("/org/freedesktop/NetworkManager/Settings/{index}"))
 }
 
+/// Real NetworkManager (`NMSettingIPConfig::verify`) rejects any supplied `ipv4` or `ipv6`
+/// dictionary that omits `method`.
+fn validate_ip_methods(connection: &SettingsMap) -> zbus::fdo::Result<()> {
+    for section in ["ipv4", "ipv6"] {
+        if let Some(values) = connection.get(section) {
+            let valid = values
+                .get("method")
+                .and_then(|value| value.downcast_ref::<&str>().ok())
+                .is_some_and(|method| !method.is_empty());
+            if !valid {
+                return Err(zbus::fdo::Error::Failed(format!(
+                    "{section}.method: property is missing"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What both services know, shared by their objects, and what Chariox asked of them.
 struct World {
     unlock_required: u32,
@@ -218,7 +237,8 @@ impl Manager {
         connection: SettingsMap,
         device: OwnedObjectPath,
         specific_object: OwnedObjectPath,
-    ) -> (OwnedObjectPath, OwnedObjectPath) {
+    ) -> zbus::fdo::Result<(OwnedObjectPath, OwnedObjectPath)> {
+        validate_ip_methods(&connection)?;
         let mut world = self.0.get();
         let saved = settings_path(world.connections.len() + 1);
         world.connections.push((saved.clone(), connection.clone()));
@@ -227,7 +247,7 @@ impl Manager {
             device.to_string(),
             specific_object.to_string(),
         ));
-        (saved, Self::activate(&mut world))
+        Ok((saved, Self::activate(&mut world)))
     }
 
     #[zbus(property)]
@@ -311,12 +331,13 @@ impl Settings {
             .collect()
     }
 
-    fn add_connection(&self, connection: SettingsMap) -> OwnedObjectPath {
+    fn add_connection(&self, connection: SettingsMap) -> zbus::fdo::Result<OwnedObjectPath> {
+        validate_ip_methods(&connection)?;
         let mut world = self.0.get();
         let saved = settings_path(world.connections.len() + 1);
         world.connections.push((saved.clone(), connection.clone()));
         world.added.push(connection);
-        saved
+        Ok(saved)
     }
 }
 
@@ -652,6 +673,118 @@ async fn without_a_sim_status_says_so_and_data_stays_off() {
     );
     let world = phone.world();
     assert!(world.added_and_activated.is_empty() && world.activated.is_empty());
+}
+
+async fn ensure_default(phone: &Phone) -> mobile::DefaultData {
+    let bus = phone.services.system(Duration::from_secs(5)).await.unwrap();
+    mobile::Mobile::new(&bus)
+        .ensure_default_data()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_sim_with_no_mobile_connection_gets_the_default_one_with_data_on() {
+    let phone = phone(Setup::default()).await;
+
+    assert_eq!(ensure_default(&phone).await, mobile::DefaultData::Created);
+
+    let world = phone.world();
+    assert_eq!(world.added.len(), 1);
+    let settings = &world.added[0];
+    let text = |section: &str, key: &str| String::try_from(settings[section][key].clone()).unwrap();
+    let flag = |section: &str, key: &str| bool::try_from(settings[section][key].clone()).unwrap();
+    assert_eq!(text("connection", "type"), "gsm");
+    assert_eq!(text("connection", "id"), "Mobile data");
+    assert!(flag("connection", "autoconnect"), "data starts on");
+    assert!(
+        flag("gsm", "auto-config"),
+        "NetworkManager picks the carrier's APN"
+    );
+    assert!(flag("gsm", "home-only"), "roaming starts forbidden");
+    // Wi-Fi's route priority is 600: the lower number wins, so Wi-Fi keeps the default route.
+    for section in ["ipv4", "ipv6"] {
+        assert_eq!(
+            text(section, "method"),
+            "auto",
+            "NetworkManager requires {section}.method whenever the {section} section is supplied"
+        );
+        assert_eq!(
+            i64::try_from(settings[section]["route-metric"].clone()).unwrap(),
+            1100,
+            "{section} mobile data sits below Wi-Fi"
+        );
+    }
+    assert!(
+        world.activated.is_empty(),
+        "NetworkManager brings it up itself"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_connection_is_made_once() {
+    let phone = phone(Setup::default()).await;
+
+    assert_eq!(ensure_default(&phone).await, mobile::DefaultData::Created);
+    assert_eq!(
+        ensure_default(&phone).await,
+        mobile::DefaultData::AlreadyExists
+    );
+
+    assert_eq!(phone.world().added.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mobile_connection_the_person_switched_off_is_left_alone() {
+    let phone = phone(Setup {
+        saved_data: Some((false, false)),
+        ..Setup::default()
+    })
+    .await;
+
+    assert_eq!(
+        ensure_default(&phone).await,
+        mobile::DefaultData::AlreadyExists
+    );
+
+    let world = phone.world();
+    assert!(world.added.is_empty() && world.added_and_activated.is_empty());
+    assert!(world.updated.is_empty());
+    drop(world);
+    assert!(!flag(phone.setting(2, "connection", "autoconnect")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_ready_sim_no_connection_is_made() {
+    for card in [Card::Missing, Card::PinLocked] {
+        let phone = phone(Setup {
+            card,
+            ..Setup::default()
+        })
+        .await;
+
+        assert_eq!(
+            ensure_default(&phone).await,
+            mobile::DefaultData::SimNotReady
+        );
+        assert!(phone.world().added.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_a_modem_makes_no_connection() {
+    let phone = phone(Setup {
+        modem: false,
+        ..Setup::default()
+    })
+    .await;
+    let bus = phone.services.system(Duration::from_secs(5)).await.unwrap();
+
+    assert!(mobile::Mobile::new(&bus)
+        .ensure_default_data()
+        .await
+        .is_err());
+    assert!(phone.world().added.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
