@@ -97,6 +97,8 @@ mod tab_mutation_concurrency_tests;
 mod upload_cancellation_tests;
 
 const DEFAULT_CONTROLLER_COMMAND_TIMEOUT_MS: u64 = 10_000;
+/// Row 1392: bounded graceful stop budget for a browser controller child during shutdown or restart.
+pub(crate) const BROWSER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROLLER_SCRIPT_ENV: &str = "CHARIOX_BROWSER_CONTROLLER_SCRIPT";
 const CONTROLLER_NODE_ENV: &str = "CHARIOX_BROWSER_CONTROLLER_NODE";
 const CONTROLLER_COMMAND_TIMEOUT_ENV: &str = "CHARIOX_BROWSER_CONTROLLER_COMMAND_TIMEOUT_MS";
@@ -298,6 +300,54 @@ pub(crate) fn resolve_browser_controller_node() -> Result<PathBuf, String> {
     }
 }
 
+struct LiveProcessKill {
+    child: Arc<Mutex<Child>>,
+    owned_group: owned_process_group::OwnedProcessGroup,
+    pending_responses: pending_responses::PendingResponses<BrowserControllerRpcResponse>,
+}
+
+/// Out-of-band kill handle for a live browser controller process so kernel shutdown can
+/// terminate a wedged or lock-bound controller without deadlocking on its operation or stdin lock.
+#[derive(Clone, Default)]
+pub(crate) struct ShutdownHandle(Arc<Mutex<Option<LiveProcessKill>>>);
+
+impl ShutdownHandle {
+    fn attach(
+        &self,
+        child: &Arc<Mutex<Child>>,
+        owned_group: owned_process_group::OwnedProcessGroup,
+        pending_responses: &pending_responses::PendingResponses<BrowserControllerRpcResponse>,
+    ) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(LiveProcessKill {
+            child: Arc::clone(child),
+            owned_group,
+            pending_responses: pending_responses.clone(),
+        });
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    pub(crate) fn force_kill(&self) -> bool {
+        let live = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let Some(mut live) = live else {
+            return false;
+        };
+        live.pending_responses
+            .fail_all("browser controller killed during shutdown");
+        kill_owned_child(
+            &mut live.child.lock().unwrap_or_else(|error| error.into_inner()),
+            &mut live.owned_group,
+        );
+        true
+    }
+}
+
 pub(crate) struct BrowserControllerProcessStdioBackend {
     command: PathBuf,
     command_error: Option<String>,
@@ -308,6 +358,7 @@ pub(crate) struct BrowserControllerProcessStdioBackend {
     host: bool,
     action_cancellation: Option<Arc<cancellation::CancellationSignal>>,
     retire_lane: RetireLane,
+    shutdown_handle: ShutdownHandle,
     protected_values: BTreeMap<String, Vec<zeroize::Zeroizing<String>>>,
     /// Row 61: a controller whose profile was purged never starts again; the host admits a new one.
     retired: bool,
@@ -325,6 +376,7 @@ impl BrowserControllerProcessStdioBackend {
             host: false,
             action_cancellation: None,
             retire_lane: RetireLane::default(),
+            shutdown_handle: ShutdownHandle::default(),
             protected_values: BTreeMap::new(),
             retired: false,
         }
@@ -339,6 +391,10 @@ impl BrowserControllerProcessStdioBackend {
 
     pub(crate) fn retire_lane(&self) -> RetireLane {
         self.retire_lane.clone()
+    }
+
+    pub(crate) fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown_handle.clone()
     }
 
     pub(crate) fn for_host(mut self) -> Self {
@@ -472,11 +528,14 @@ impl BrowserControllerProcessStdioBackend {
         let _ = std::thread::Builder::new()
             .name("chariox-browser-controller-stderr".to_string())
             .spawn(move || controller_log::forward(stderr));
+        let child = Arc::new(Mutex::new(child));
+        self.shutdown_handle
+            .attach(&child, owned_group.witness(), &pending_responses);
         let stdin = Arc::new(Mutex::new(stdin));
         self.retire_lane.attach(&stdin);
         self.process = Some(BrowserControllerChild {
             owned_group,
-            child: Arc::new(Mutex::new(child)),
+            child,
             stdin,
             responses,
             pending_responses,
@@ -615,6 +674,68 @@ impl BrowserControllerProcessStdioBackend {
         let result = self.host_request_classified(method, params);
         self.action_cancellation = previous;
         result
+    }
+
+    /// Row 1392: bounded controller stop. Attempts a graceful `"shutdown"` RPC within a slice of
+    /// `budget`, then force-kills the controller and its verified owned process group on timeout,
+    /// rejection (`ok: false`), or stdin contention.
+    pub(crate) fn stop_within(&mut self, budget: Duration) -> Result<(), String> {
+        if self.process.is_none() {
+            self.shutdown_handle.clear();
+            return Ok(());
+        }
+        let deadline = Instant::now() + budget;
+        let stdin_free = self
+            .process
+            .as_ref()
+            .is_some_and(|process| process.stdin.try_lock().is_ok());
+        let rpc_budget = if budget.is_zero() || !stdin_free {
+            Duration::ZERO
+        } else {
+            (budget / 2).max(Duration::from_millis(50)).min(budget)
+        };
+        let shutdown_requested = if !rpc_budget.is_zero() {
+            matches!(
+                self.request_serializable("shutdown", &serde_json::json!({}), rpc_budget),
+                Ok(response) if response.ok
+            )
+        } else {
+            false
+        };
+        if let Some(mut process) = self.process.take() {
+            process.pending_responses.fail_all_on_exit();
+            let wait_left = deadline.saturating_duration_since(Instant::now());
+            if shutdown_requested && !wait_left.is_zero() {
+                terminate_child(
+                    &mut process
+                        .child
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                    &mut process.owned_group,
+                    wait_left,
+                );
+            } else {
+                if !shutdown_requested {
+                    crate::logging::warn_with_fields(
+                        "browser_controller.shutdown",
+                        "browser controller graceful shutdown did not complete in time; force-killing process group",
+                        serde_json::json!({
+                            "budget_ms": budget.as_millis() as u64,
+                            "stdin_contended": !stdin_free,
+                        }),
+                    );
+                }
+                kill_owned_child(
+                    &mut process
+                        .child
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                    &mut process.owned_group,
+                );
+            }
+        }
+        self.shutdown_handle.clear();
+        Ok(())
     }
 
     fn request_serializable<P: Serialize>(
@@ -872,6 +993,7 @@ impl BrowserControllerProcessStdioBackend {
                 process.owned_group.signal();
             }
             self.process.take();
+            self.shutdown_handle.clear();
             return Ok(Some(process_id));
         }
         Ok(None)
@@ -1017,6 +1139,7 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
         match self.health_request() {
             Ok(health) => Ok(health),
             Err(error) => {
+                self.shutdown_handle.clear();
                 if let Some(mut process) = self.process.take() {
                     kill_owned_child(
                         &mut process
@@ -1032,31 +1155,7 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
     }
 
     fn stop(&mut self) -> Result<(), String> {
-        if self.process.is_none() {
-            return Ok(());
-        }
-        let shutdown_requested = self.request("shutdown", serde_json::json!({})).is_ok();
-        if let Some(mut process) = self.process.take() {
-            if shutdown_requested {
-                terminate_child(
-                    &mut process
-                        .child
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()),
-                    &mut process.owned_group,
-                    self.timeout,
-                );
-            } else {
-                kill_owned_child(
-                    &mut process
-                        .child
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()),
-                    &mut process.owned_group,
-                );
-            }
-        }
-        Ok(())
+        self.stop_within(self.timeout.min(BROWSER_SHUTDOWN_TIMEOUT))
     }
 
     fn reconcile_browser(
@@ -1865,6 +1964,7 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessOwnership<B> {
 #[derive(Clone, Default)]
 pub(crate) struct BrowserControllerProcessStore {
     ownership: Option<Arc<Mutex<StdioOwnership>>>,
+    shutdown_handle: Option<ShutdownHandle>,
     executions: cancellation::BrowserActionExecutions,
     tab_mutation_barrier: Arc<RwLock<()>>,
     tab_mutation_lanes: BrowserTabMutationLanes,
@@ -1923,23 +2023,25 @@ impl BrowserControllerProcessStore {
 
     #[cfg(test)]
     pub(crate) fn new(command: impl Into<PathBuf>, args: Vec<String>, timeout: Duration) -> Self {
+        let backend = BrowserControllerProcessStdioBackend::new(command, args, timeout);
+        let shutdown_handle = backend.shutdown_handle();
         Self {
             ownership: Some(Arc::new(Mutex::new(
-                BrowserControllerProcessOwnership::new(BrowserControllerProcessStdioBackend::new(
-                    command, args, timeout,
-                )),
+                BrowserControllerProcessOwnership::new(backend),
             ))),
+            shutdown_handle: Some(shutdown_handle),
             ..Self::default()
         }
     }
 
     pub(crate) fn from_script(script_path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        let backend = BrowserControllerProcessStdioBackend::from_script(script_path, timeout);
+        let shutdown_handle = backend.shutdown_handle();
         Self {
             ownership: Some(Arc::new(Mutex::new(
-                BrowserControllerProcessOwnership::new(
-                    BrowserControllerProcessStdioBackend::from_script(script_path, timeout),
-                ),
+                BrowserControllerProcessOwnership::new(backend),
             ))),
+            shutdown_handle: Some(shutdown_handle),
             ..Self::default()
         }
     }
@@ -2330,19 +2432,85 @@ impl BrowserControllerProcessStore {
     }
 
     pub(crate) fn shutdown(&self) -> Result<Option<BrowserControllerProcessSnapshot>, String> {
-        let _barrier = self.lock_global_tab_mutation_barrier()?;
+        self.shutdown_with_budget(BROWSER_SHUTDOWN_TIMEOUT)
+    }
+
+    /// Row 1392: bounded controller-store shutdown. If the global barrier, supervisor lock, or
+    /// graceful stop hangs past `budget`, force-kills the live controller via its out-of-band
+    /// `ShutdownHandle` so daemon shutdown and hot reload always continue.
+    pub(crate) fn shutdown_with_budget(
+        &self,
+        budget: Duration,
+    ) -> Result<Option<BrowserControllerProcessSnapshot>, String> {
         let Some(ownership) = &self.ownership else {
             return Ok(None);
         };
+        self.authorize()?;
         #[cfg(test)]
         if let Some(probe) = &self.lock_wait_probe {
             probe.notify_one();
         }
-        let mut ownership = ownership
-            .lock()
-            .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
-        self.authorize()?;
-        ownership.shutdown().map(Some)
+        let store = self.clone();
+        let ownership = Arc::clone(ownership);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawn = std::thread::Builder::new()
+            .name("chariox-browser-controller-shutdown".into())
+            .spawn(move || {
+                let result = (|| {
+                    let _barrier = store.lock_global_tab_mutation_barrier()?;
+                    let mut ownership = ownership
+                        .lock()
+                        .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
+                    ownership.shutdown().map(Some)
+                })();
+                let _ = tx.send(result);
+            });
+        if let Err(error) = spawn {
+            crate::logging::warn_with_fields(
+                "browser_controller.shutdown",
+                "failed to spawn bounded browser controller shutdown worker; force-killing process group",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            if let Some(handle) = &self.shutdown_handle {
+                handle.force_kill();
+            }
+            return Ok(Some(BrowserControllerProcessSnapshot {
+                state: BrowserControllerProcessState::Stopped,
+                process_id: None,
+                diagnostic_code: None,
+                runtime_generation: 0,
+                restart_count: 0,
+            }));
+        }
+        match rx.recv_timeout(budget) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                crate::logging::warn_with_fields(
+                    "browser_controller.shutdown",
+                    "browser controller shutdown timed out; force-killing controller and continuing restart",
+                    serde_json::json!({ "timeout_ms": budget.as_millis() as u64 }),
+                );
+                if let Some(handle) = &self.shutdown_handle {
+                    handle.force_kill();
+                }
+                if let Ok(Ok(snapshot)) = rx.recv_timeout(Duration::from_millis(200)) {
+                    return Ok(snapshot);
+                }
+                Ok(Some(BrowserControllerProcessSnapshot {
+                    state: BrowserControllerProcessState::Stopped,
+                    process_id: None,
+                    diagnostic_code: None,
+                    runtime_generation: 0,
+                    restart_count: 0,
+                }))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(handle) = &self.shutdown_handle {
+                    handle.force_kill();
+                }
+                Err("browser controller shutdown worker exited unexpectedly".into())
+            }
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Result<Option<BrowserControllerProcessSnapshot>, String> {
