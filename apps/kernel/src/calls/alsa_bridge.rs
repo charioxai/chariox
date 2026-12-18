@@ -272,6 +272,7 @@ struct ActivePlayback {
     child: Child,
     stdin: ChildStdin,
     stderr_reader: Option<JoinHandle<()>>,
+    written: bool,
 }
 
 /// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
@@ -362,32 +363,61 @@ impl AlsaCallAudioSink {
             child,
             stdin,
             stderr_reader,
+            written: false,
         })
+    }
+
+    fn ensure_playback_ready(
+        &self,
+        guard: &mut MutexGuard<'_, Option<ActivePlayback>>,
+    ) -> Result<(), DaemonError> {
+        if let Some(active) = guard.as_mut() {
+            if active.child.try_wait().ok().flatten().is_some() {
+                if let Some(dead) = guard.take() {
+                    close_playback(dead);
+                }
+            }
+        }
+        if guard.is_none() {
+            **guard = Some(self.spawn_aplay()?);
+            self.spawns.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
 impl CallAudioSink for AlsaCallAudioSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let mut guard = self.lock();
+        self.ensure_playback_ready(&mut guard)
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let mut guard = self.lock();
+        if guard.as_ref().is_some_and(|active| active.written) {
+            if let Some(active) = guard.take() {
+                close_playback(active);
+            }
+        }
+        Ok(())
+    }
+
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         if pcm_16khz_s16le.is_empty() {
             return Ok(());
         }
         let mut guard = self.lock();
-        if guard.is_none() {
-            *guard = Some(self.spawn_aplay()?);
-            self.spawns.fetch_add(1, Ordering::Relaxed);
-        }
+        self.ensure_playback_ready(&mut guard)?;
         let write_result = if let Some(active) = guard.as_mut() {
-            active.stdin.write_all(pcm_16khz_s16le)
+            active.stdin.write_all(pcm_16khz_s16le).map(|()| {
+                active.written = true;
+            })
         } else {
             Ok(())
         };
         if let Err(error) = write_result {
-            if let Some(mut active) = guard.take() {
-                drop(active.stdin);
-                terminate_and_reap(&mut active.child);
-                if let Some(reader) = active.stderr_reader.take() {
-                    let _ = reader.join();
-                }
+            if let Some(active) = guard.take() {
+                close_playback(active);
             }
             return Err(super::refuse(
                 "calls_audio_playback_failed",
@@ -400,12 +430,8 @@ impl CallAudioSink for AlsaCallAudioSink {
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
         let mut guard = self.lock();
-        if let Some(mut active) = guard.take() {
-            drop(active.stdin);
-            terminate_and_reap(&mut active.child);
-            if let Some(reader) = active.stderr_reader.take() {
-                let _ = reader.join();
-            }
+        if let Some(active) = guard.take() {
+            close_playback(active);
         }
         Ok(())
     }
@@ -422,6 +448,14 @@ impl CallAudioSink for AlsaCallAudioSink {
 impl Drop for AlsaCallAudioSink {
     fn drop(&mut self) {
         let _ = self.stop_playback();
+    }
+}
+
+fn close_playback(mut active: ActivePlayback) {
+    drop(active.stdin);
+    terminate_and_reap(&mut active.child);
+    if let Some(reader) = active.stderr_reader.take() {
+        let _ = reader.join();
     }
 }
 
