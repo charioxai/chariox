@@ -365,6 +365,40 @@ pub(crate) fn load_bounded_media_preview(
     })
 }
 
+/// Shrink an in-memory viewfinder JPEG that exceeded `MAX_APP_MEDIA_RAW_BYTES` so live
+/// `camera_preview_frame` responses never breach `app_catalog::MAX_CALL_BYTES` (512 KiB).
+pub(crate) fn bound_jpeg_bytes(
+    raw: &[u8],
+    hint_width: u32,
+    hint_height: u32,
+    tool_path: Option<&OsStr>,
+) -> Option<Vec<u8>> {
+    if raw.len() <= MAX_APP_MEDIA_RAW_BYTES {
+        return Some(raw.to_vec());
+    }
+    let (src_w, src_h) = jpeg_dimensions(raw).unwrap_or((hint_width, hint_height));
+    let (w, h) = fit_dimensions(src_w, src_h, 640);
+    let seq = DISK_THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "chariox-camera-bound-{}-{seq}.jpg",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, raw).is_err() {
+        return None;
+    }
+    let mut bounded = None;
+    for quality in [70u8, 55, 42] {
+        if let Ok(encoded) = run_gst_transcode(&tmp, "jpegdec", true, w, h, quality, tool_path) {
+            if encoded.len() <= MAX_APP_MEDIA_RAW_BYTES {
+                bounded = Some(encoded);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    bounded
+}
+
 fn run_gst_transcode(
     path: &Path,
     decoder: &str,
