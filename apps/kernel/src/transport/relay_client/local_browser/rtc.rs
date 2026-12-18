@@ -542,8 +542,30 @@ fn invalid_offer(message: &str) -> RelayError {
 }
 
 /// Unicast interface addresses a peer could reach: LAN, public and VPN
-/// (Tailscale is an interface like any other). Loopback and link-local are
-/// left out; a same-machine browser reaches the LAN address.
+/// (Tailscale is an interface like any other). Loopback, link-local, and
+/// Linux USB gadget ethernet interfaces (`usb0`, `usb1`, ...) are left out:
+/// a same-machine browser reaches the LAN address, while SDM845 USB gadget
+/// links stay latched `IFF_UP` after unplug with no internet route and only
+/// generate STUN binding timeouts.
+fn is_usb_gadget_interface(name: &str) -> bool {
+    name.strip_prefix("usb").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn is_usable_host_interface(name: Option<&str>, flags: u32, ip: IpAddr) -> bool {
+    if flags & libc::IFF_UP as u32 == 0 {
+        return false;
+    }
+    if name.is_some_and(is_usb_gadget_interface) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
+        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local(),
+    }
+}
+
 pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
     let mut addresses = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -556,9 +578,17 @@ pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
         // SAFETY: `cursor` walks the list returned by getifaddrs.
         let entry = unsafe { &*cursor };
         cursor = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_flags & libc::IFF_UP as u32 == 0 {
+        if entry.ifa_addr.is_null() {
             continue;
         }
+        let name = if entry.ifa_name.is_null() {
+            None
+        } else {
+            // SAFETY: `ifa_name` from getifaddrs is a NUL-terminated C string when non-null.
+            unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
+                .to_str()
+                .ok()
+        };
         // SAFETY: the family tag says which sockaddr layout follows.
         let ip = unsafe {
             match i32::from((*entry.ifa_addr).sa_family) {
@@ -573,13 +603,7 @@ pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
                 _ => continue,
             }
         };
-        let usable = match ip {
-            IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
-            IpAddr::V6(ip) => {
-                !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local()
-            }
-        };
-        if usable && !addresses.contains(&ip) {
+        if is_usable_host_interface(name, entry.ifa_flags, ip) && !addresses.contains(&ip) {
             addresses.push(ip);
         }
     }
@@ -1245,5 +1269,24 @@ mod tests {
     #[test]
     fn mp08_host_addresses_leave_out_loopback() {
         assert!(host_addresses().iter().all(|ip| !ip.is_loopback()));
+    }
+
+    #[test]
+    fn host_addresses_exclude_usb_gadget_interfaces_and_keep_routable_links() {
+        let up = libc::IFF_UP as u32;
+        let usb_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 66, 0, 1));
+        let lan_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
+        let lte_ip = IpAddr::V4(std::net::Ipv4Addr::new(100, 126, 90, 10));
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+        assert!(!is_usable_host_interface(Some("usb0"), up, usb_ip));
+        assert!(!is_usable_host_interface(Some("usb1"), up, usb_ip));
+        assert!(is_usable_host_interface(Some("wlan0"), up, lan_ip));
+        assert!(is_usable_host_interface(Some("eth0"), up, lan_ip));
+        assert!(is_usable_host_interface(Some("qmapmux0.0"), up, lte_ip));
+        assert!(is_usable_host_interface(Some("tailscale0"), up, lte_ip));
+        assert!(is_usable_host_interface(Some("usbnet0"), up, lan_ip));
+        assert!(!is_usable_host_interface(Some("wlan0"), 0, lan_ip));
+        assert!(!is_usable_host_interface(Some("lo"), up, loopback));
     }
 }
