@@ -1829,15 +1829,10 @@ input[type="checkbox"]:checked {
   border-top: 1px solid var(--line);
 }
 .setup-manual-note,
-.setup-grant-hint,
 .settings-hint {
   font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--muted);
-}
-.setup-grant-hint {
-  font-family: var(--font-mono);
-  overflow-wrap: anywhere;
 }
 .settings-empty {
   margin: 0;

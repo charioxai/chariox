@@ -421,7 +421,6 @@
     gap: 14px;
   }
   #settings-modal .setup-manual-note,
-  #settings-modal .setup-grant-hint,
   #settings-modal .settings-hint {
     font-size: 14px;
     line-height: 1.45;
