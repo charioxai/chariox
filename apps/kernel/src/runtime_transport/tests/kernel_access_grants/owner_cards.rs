@@ -59,6 +59,7 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
     let answerable = [
         ("capability-request-card", "allow"),
         ("machine-acquisition-card", "approve"),
+        ("agent-deadline-ended-access-sub-agent-1000", "dismiss"),
         ("app-install-card", "approve"),
         ("sub-agent-question", "green"),
         ("app_host_detached", "decline"),

@@ -1663,6 +1663,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 }
                 return;
             }
+            let external_caller_id = external_caller
+                .as_ref()
+                .map(|caller| caller.caller_id.clone());
             let caller = match (external_caller, &agent_live) {
                 (Some(caller), _) => caller,
                 (None, Some(live)) => live.caller(),
@@ -1690,7 +1693,39 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 causation_id.clone(),
                 &request,
             );
-            if let Some(live) = &agent_live {
+            // An owner's agent acts as the owner's agent whichever way its shell reaches this
+            // kernel (row 1162): over the Unix socket as its run's reach, or with its run's CLI
+            // credential. Both are judged like its `chariox_kernel_request` tool: the reach
+            // refusal list, then Room admission.
+            let reach = match (&external_caller_id, &agent_live) {
+                (Some(caller_id), _) => router.runtime_state().reach_for_id(caller_id),
+                (None, Some(live)) => live
+                    .run()
+                    .and_then(|run| router.runtime_state().reach_caller_for_run(run.id()).ok()),
+                (None, None) => None,
+            };
+            if let Some(reach) = &reach {
+                if agent_live.is_some() {
+                    if let Err(error) = router
+                        .runtime_state()
+                        .authorize_reach_request(&reach.id, &request)
+                    {
+                        let _ = try_send_outgoing_frame(
+                            outgoing_tx,
+                            close_tx,
+                            close_requested,
+                            &runtime.transport_health,
+                            agent_cli::refusal(request_id, &error),
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+                }
+                router
+                    .runtime_state()
+                    .act_as_owner_agent(reach, &mut command, &request);
+            } else if let Some(live) = &agent_live {
                 command.provider_run_id = live.run().map(|run| run.id().to_string());
                 let targeted_session = command.session_id.clone().or_else(|| {
                     command

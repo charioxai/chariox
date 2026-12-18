@@ -10,6 +10,9 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         if self.config_projection.snapshot().room_agent_tools {
             let actor = self.agent_store.get_agent(metaagent_id)?;
+            if self.is_assistant_agent(&actor) {
+                return Ok(());
+            }
             if let Some(
                 crate::runtime::session_membership::scope::SessionMembershipScope::SessionId(room),
             ) = crate::runtime::session_membership::scope::request_session_scope(request)

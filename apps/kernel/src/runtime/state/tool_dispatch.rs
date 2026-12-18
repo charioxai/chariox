@@ -423,6 +423,7 @@ impl KernelRuntimeState {
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         let kernel_browser = tool_name == "chariox.kernel_browser";
         let kernel_snapshot = kernel_browser && arguments["command"]["op"] == "snapshot";
+        let arguments_op_is_open = kernel_browser && arguments["command"]["op"] == "open";
         let chosen_clipboard = tool_name == "chariox.kernel_computer"
             && arguments["command"]["op"] == "clipboard_read";
         let browser_state = kernel_browser
@@ -479,6 +480,15 @@ impl KernelRuntimeState {
                 result.payload = protection.scrub_kernel_browser_state(&room, result.payload)?;
             } else if !chosen_clipboard {
                 result = protection.scrub_runtime_result(&room, result)?;
+            }
+        }
+        // After the scrub, which keeps only the browser's own keys: the answer to the Assistant says whether the
+        // Browser now shows on the person's screen.
+        if kernel_browser && result.ok && arguments_op_is_open {
+            if let Some(shown) = self.show_browser_for_assistant_open(auth_token).await {
+                if let Some(object) = result.payload.as_object_mut() {
+                    object.insert("shown_on_screen".into(), shown.into());
+                }
             }
         }
         Ok(result)

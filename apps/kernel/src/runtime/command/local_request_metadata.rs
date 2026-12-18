@@ -235,6 +235,8 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
         }
         LocalDaemonRequest::OwnerVault(_) => LocalRequestMetadata::new("vault.owner", Normal),
+        // Creating an assistant makes its thread's Room, as CreateSession does.
+        LocalDaemonRequest::Assistants(_) => LocalRequestMetadata::new("assistants", Interactive),
         LocalDaemonRequest::SetProjectEnvironmentSecret(_) => {
             LocalRequestMetadata::new("project.environment.secret.set", Normal)
         }
@@ -997,6 +999,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SetUserConfigValue(_) => "config.set",
         LocalDaemonRequest::UnsetUserConfigValue(_) => "config.unset",
         LocalDaemonRequest::OwnerVault(_) => "vault.owner",
+        LocalDaemonRequest::Assistants(_) => "assistants",
         LocalDaemonRequest::SetCredentialSecret(_) => "credential.secret.set",
         LocalDaemonRequest::DeleteCredentialSecret(_) => "credential.secret.delete",
         LocalDaemonRequest::SetProviderAccountCredential(_) => "provider_account.credential.set",
