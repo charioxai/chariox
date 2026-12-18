@@ -22,10 +22,11 @@ export async function navigateBrowser({
   documentId,
   url,
   signal,
+  skipDocumentCheck = false,
 }) {
   assertNotCancelled(signal);
   const normalizedUrl = normalizeNavigationUrl(url);
-  await assertCurrentDocument(connection, sessionId, targetId, documentId);
+  if (!skipDocumentCheck) await assertCurrentDocument(connection, sessionId, targetId, documentId);
   assertNotCancelled(signal);
   const result = await connection.send(
     "Page.navigate",

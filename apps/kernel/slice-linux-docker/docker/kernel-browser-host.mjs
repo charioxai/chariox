@@ -362,7 +362,7 @@ export class KernelBrowserHost {
     // MP-08/MP-10: settle the last durable tab snapshot before replacing CDP.
     await this.saving?.catch(() => {});
     if (this.browser) {
-      const prevExit = await this.chromium?.awaitExitInfo?.(80, this.browser.connection) ?? this.browserExitInfo(this.browser);
+      const prevExit = await this.chromium?.awaitExitInfo?.(250, this.browser.connection) ?? this.browserExitInfo(this.browser);
       if (prevExit && !this.browser.exitInfo) this.browser.exitInfo = prevExit;
       if (isCrashExit(prevExit)) this.pendingCrashExit = prevExit;
       else { this.pendingCrashExit = null; this.rapidCrashes = 0; this.lastCrashAtMs = null; }
@@ -1038,6 +1038,14 @@ export class KernelBrowserHost {
         this.pendingCrashExit = null;
         if (this.tabs.size) needSave = true;
       }
+    } else if (!this.pendingCrashExit && this.browser && !this.isBrowserLive()) {
+      // Row 1322: capture a mid-restore crash exit before chromium.stop() marks the launch as stopping
+      // and clears this.browser, so the next recovery increments rapidCrashes and quarantines the tab.
+      const prevExit = await this.chromium?.awaitExitInfo?.(250, this.browser.connection)
+        ?? this.browserExitInfo(this.browser)
+        ?? classifyBrowserExit({ cdpCloseReason: this.browser.connection?.closeReason ?? 'browser_process_gone' });
+      if (prevExit && !this.browser.exitInfo) this.browser.exitInfo = prevExit;
+      if (isCrashExit(prevExit)) this.pendingCrashExit = prevExit;
     }
     if (this.browser && this.tabs.size > 0 && !this.restoring && this.isBrowserLive()) {
       await withinMs(this.snapshotTabHistories(), 500);
@@ -1096,6 +1104,7 @@ export class KernelBrowserHost {
         ...this.header.read(tab),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
         ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash (reload to restore)" } : {}),
+        ...(this.browser?.rendererRecovery?.isQuarantined?.(target_id) ? { title: "Tab crashed repeatedly (reload or navigate to restore)" } : {}),
       })), dialogs, viewport:this.viewport(), chrome_window: this.chromeWindow(),
       // MP-11: whether Chromium's managed policies apply, or only the kernel's CDP lockdown layer.
       browser_lockdown: this.chromium?.policy ?? null }, this.protection.values);
@@ -2021,7 +2030,22 @@ export class KernelBrowserHost {
       return waitForPage(this, command, scope, signal);
     }
     const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
-    let tab = command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
+    // Key modifiers use the CDP integer bitmask (Alt=1, Control=2, Meta=4, Shift=8).
+    const inputKey = command.op === 'input' && command.input?.kind === 'key' ? command.input.key : null;
+    const hasAccelModifier = command.op === 'input' && typeof command.input?.modifiers === 'number' && (command.input.modifiers & 6) !== 0;
+    const isReloadKey = inputKey === 'BrowserReload' || inputKey === 'F5'
+      || (typeof inputKey === 'string' && inputKey.toLowerCase() === 'r' && hasAccelModifier);
+    const crashedTab = (command.op === 'navigate' || isReloadKey)
+      && command.generation === this.generation
+      && this.tabs.has(command.tab_id)
+      && this.browser?.rendererRecovery?.crashed?.has(this.tabs.get(command.tab_id).target_id);
+    let tab = crashedTab
+      ? (() => {
+          const owned = this.ownedTab(command);
+          const liveDoc = this.browser.documentIdsByTarget?.get(owned.target_id);
+          return liveDoc && liveDoc !== owned.document_id ? { ...owned, document_id: liveDoc } : owned;
+        })()
+      : command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
       ? await slowMark(this.timing, 'input_wait display_target', this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
       // Show tab, native mute, and audio subscribe need only the owned Tab under its generation, never a read of every page's renderer.
       : ['show_tab', 'mute', 'audio_subscribe'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
@@ -2232,14 +2256,12 @@ export class KernelBrowserHost {
       const observed = command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       // Reloading a crash-quarantined tab resumes its saved URL instead of reloading about:blank.
-      // Key modifiers use the CDP integer bitmask (Alt=1, Control=2, Meta=4, Shift=8).
-      const key = command.input?.kind === 'key' ? command.input.key : null;
-      const modifiers = command.input?.modifiers;
-      const hasAccelModifier = typeof modifiers === 'number' && (modifiers & 6) !== 0;
-      const isReloadKey = key === 'BrowserReload' || key === 'F5'
-        || (typeof key === 'string' && key.toLowerCase() === 'r' && hasAccelModifier);
       if (isReloadKey && this.quarantinedRestoreUrls.has(tab.tab_id) && tab.url === 'about:blank') {
         await this.resumeQuarantinedRestore(tab.tab_id);
+        return this.observe(await this.reconcile(), null, scope);
+      }
+      if (isReloadKey && this.browser?.rendererRecovery?.crashed?.has(tab.target_id)) {
+        await this.browser.manageHistory({ target_id: tab.target_id, document_id: tab.document_id, action: 'reload' }, { signal });
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
@@ -2662,7 +2684,7 @@ export class KernelBrowserHost {
       this.timing(error?.capabilityRefusal==='tab_display_no_desktop'?'tab_display_no_desktop':hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
-        const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
+        const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(250, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
         return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: this.browserLostMessage('MP-08: browser disconnected; interrupted action was not replayed', exitInfo) } };
       }
       if (error instanceof AgentToolRefusal || error instanceof ResizeRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
