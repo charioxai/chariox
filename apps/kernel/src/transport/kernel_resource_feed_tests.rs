@@ -1532,4 +1532,117 @@ mod device {
         .unwrap();
         assert!(after_refused.is_empty(), "{after_refused:?}");
     }
+
+    #[tokio::test]
+    async fn row_1347_browser_audio_streams_remote_opus_skips_same_computer_and_detaches_on_disconnect(
+    ) {
+        use base64::Engine as _;
+
+        let kernel = Kernel::new();
+        let runtime = kernel.router.runtime_state();
+        let fixture_dir = crate::test_support::TestTempDir::new("browser-audio-feed");
+        runtime.install_kernel_browser_fixture(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            fixture_dir.path(),
+        );
+
+        let audio_watch = KernelResourceWatch {
+            resource: "browser_audio".to_string(),
+            params: json!({ "tab_id": "host-tab-fixture", "generation": 1 }),
+            known_revision: None,
+        };
+
+        // 1. Collaborator cannot watch browser_audio.
+        let (collab_inbox, _collab_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &collab_inbox,
+            vec![audio_watch.clone()],
+            collaborator(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            refused.len(),
+            1,
+            "collaborator must be refused browser_audio"
+        );
+        assert_eq!(refused[0].code, "browser_audio_watch_refused");
+
+        // 2. Same-computer owner gets local_audio and never starts host tabCapture (preserves row 1346 local audio).
+        let (local_inbox, mut local_events) = kernel.feed();
+        let refused =
+            submit_watch_set_with_locality(&local_inbox, vec![audio_watch.clone()], owner(), true)
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, local_body) = next_change(&mut local_events).await;
+        assert_eq!(local_body["snapshot"]["data"]["kind"], "local_audio");
+        assert_eq!(local_body["snapshot"]["data"]["tab_id"], "host-tab-fixture");
+        assert!(
+            !fixture_dir.path().join("audio-subscribes").exists(),
+            "same_computer viewer must not subscribe to host tabCapture"
+        );
+        drop(local_inbox);
+
+        // 3. Remote owner gets ready metadata, then live Opus frames pushed from the browser host.
+        let (remote_inbox, mut remote_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &remote_inbox,
+            vec![audio_watch.clone()],
+            owner(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+
+        let (_, ready_body) = next_change(&mut remote_events).await;
+        assert_eq!(ready_body["snapshot"]["data"]["kind"], "ready");
+        assert_eq!(ready_body["snapshot"]["data"]["codec"], "opus");
+        assert_eq!(ready_body["snapshot"]["data"]["sample_rate_hz"], 48_000);
+        assert_eq!(ready_body["snapshot"]["data"]["channels"], 2);
+
+        let opus_bytes = b"OpusTestPacket1347";
+        let opus_b64 = base64::engine::general_purpose::STANDARD.encode(opus_bytes);
+        std::fs::write(fixture_dir.path().join("audio-frame.b64"), &opus_b64).unwrap();
+        let (_, frame_body) = next_change(&mut remote_events).await;
+        assert_eq!(frame_body["snapshot"]["data"]["kind"], "frame");
+        assert_eq!(frame_body["snapshot"]["data"]["codec"], "opus");
+        assert_eq!(frame_body["snapshot"]["data"]["sample_rate_hz"], 48_000);
+        assert_eq!(frame_body["snapshot"]["data"]["data_base64"], opus_b64);
+
+        // 4. Retaining browser_audio in a replacement watch set keeps the same subscription without re-subscribing.
+        let refused = submit_watch_set_with_locality(
+            &remote_inbox,
+            vec![audio_watch.clone(), watch("vault_status", None)],
+            owner(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let subscribes =
+            std::fs::read_to_string(fixture_dir.path().join("audio-subscribes")).unwrap();
+        assert_eq!(
+            subscribes.lines().count(),
+            1,
+            "retaining browser_audio across watch-set replacement must not re-subscribe"
+        );
+
+        // 5. Removing browser_audio immediately unsubscribes on the browser host.
+        let refused = submit_watch_set_with_locality(&remote_inbox, vec![], owner(), false)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !fixture_dir.path().join("audio-unsubscribes").exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "removing browser_audio watch must call audio_unsubscribe on host"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(remote_inbox);
+    }
 }
