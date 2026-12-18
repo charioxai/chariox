@@ -113,9 +113,21 @@ function nativeJobs(source) {
   assert.equal(native.length, 2);
   for (const job of expanded) {
     const dispatch = job.steps.find(step => step.name === 'Test native CLI developer dispatch');
+    const nonTestCheck = job.steps.find(step => step.name === 'Check non-test kernel binaries');
     if (job.check === 'components') {
       assert.equal(dispatch, undefined, 'native compilation must not use the remainder of the kernel job deadline');
+      assert.equal(nonTestCheck, undefined, 'non-test kernel binary check belongs in the native-cli job');
     } else {
+      assert.ok(nonTestCheck, `${job.platform} must check non-test kernel binaries without cfg(test)`);
+      const nonTestCommands = logicalCommands(nonTestCheck);
+      assertNoMasking(nonTestCommands, `${job.platform} non-test kernel binary check`);
+      assert.deepEqual(
+        nonTestCommands,
+        [
+          'node scripts/ci-app-summary.mjs --step "Check non-test kernel binaries" --kind cargo -- cargo check --locked -p chariox-kernel --bin chariox-kernel --bin chariox-cli',
+        ],
+        'non-test kernel binary check runs without cfg(test) and without ignored failures',
+      );
       assert.ok(dispatch, `${job.platform} must actually run native CLI assertions`);
       assert.deepEqual(
         logicalCommands(dispatch),
@@ -303,6 +315,15 @@ test('moving native dispatch to the components guard is detected', () => {
   const wrong = workflow.replace(
     "name: Test native CLI developer dispatch\n        if: ${{ !cancelled() && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}",
     "name: Test native CLI developer dispatch\n        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
+  );
+  assert.notEqual(wrong, workflow);
+  assert.throws(() => nativeJobs(wrong));
+});
+
+test('moving non-test kernel binary check to the components guard is detected', () => {
+  const wrong = workflow.replace(
+    "name: Check non-test kernel binaries\n        if: ${{ !cancelled() && matrix.check == 'native-cli' && steps.swap.outcome != 'failure' }}",
+    "name: Check non-test kernel binaries\n        if: ${{ !cancelled() && matrix.check == 'components' && steps.swap.outcome != 'failure' }}",
   );
   assert.notEqual(wrong, workflow);
   assert.throws(() => nativeJobs(wrong));
@@ -570,6 +591,7 @@ test('excluding the macOS native job is detected', () => {
 });
 
 for (const [label, command, validate] of [
+  ['non-test kernel binaries', 'cargo check --locked -p chariox-kernel --bin chariox-kernel --bin chariox-cli', nativeJobs],
   ['native dispatch', 'run_kernel_test node scripts/ci-app-summary.mjs --step "Test native CLI developer dispatch" --kind cargo -- cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests::', nativeJobs],
   ['protocol snapshots', 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "protocol_shapes" -- cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1; then', protocolJobs],
   ['terminal catalog', 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "terminal_command_catalog::tests::" -- cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1; then', protocolJobs],
@@ -588,6 +610,12 @@ function appendToCommand(source, command, suffix) {
 }
 
 test('masking the native dispatch, protocol snapshots, terminal catalog or kernel compile with || true is detected', () => {
+  const nonTestCommand = 'cargo check --locked -p chariox-kernel --bin chariox-kernel --bin chariox-cli';
+  assert.throws(() => nativeJobs(appendToCommand(workflow, nonTestCommand, ' || true')), 'non-test kernel binaries');
+  assert.throws(
+    () => nativeJobs(workflow.replace(' --bin chariox-kernel --bin chariox-cli', ' --bin chariox-cli')),
+    'dropping chariox-kernel bin from non-test check',
+  );
   const nativeCommand = 'app_developer::tests:: -- --test-threads=1';
   assert.throws(() => nativeJobs(appendToCommand(workflow, nativeCommand, ' || true')), 'native dispatch');
   assert.throws(
