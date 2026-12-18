@@ -4,7 +4,7 @@
 // inventory, and every consumer re-checks isCurrent() before readback or input.
 import {nativePageRect} from './kernel-browser-page-geometry.mjs';
 import {ownsDisplay} from './kernel-browser-owned-display.mjs';
-import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
+import {UserDomainRefusal, isTransientTabGroupsError} from './kernel-browser-refusal.mjs';
 import {keysyms, ChromeWheel} from './kernel-browser-input.mjs';
 import {markDispatched} from './kernel-browser-input-queue.mjs';
 import {slowMark} from './kernel-browser-timing.mjs';
@@ -138,10 +138,22 @@ export class ChromeWindows {
     const live = () => host.generation === browserGeneration && ownsDisplay(display) && (chromium.browserPid ?? chromium.child?.pid) === pid;
     if (!live() || !Number.isSafeInteger(pid) || pid <= 1) throw new UserDomainRefusal('stale_reference');
     const connection = host.browser.connection;
-    const viewport = await host.tabGroups?.viewport();
+    let viewport;
+    try {
+      viewport = await host.tabGroups?.viewport();
+    } catch (error) {
+      if (isTransientTabGroupsError(error, { stale: !live(), connection })) throw new UserDomainRefusal('stale_reference', 'region_retired');
+      throw error;
+    }
     const page = [...host.tabs.values()].find(tab => tab.target_id === viewport?.target_id);
     if (!page) { this.retire('last_tab_closed'); throw new UserDomainRefusal('stale_reference'); }
-    const {windowId, bounds} = await connection.send('Browser.getWindowForTarget', {targetId: page.target_id});
+    let windowId, bounds;
+    try {
+      ({windowId, bounds} = await connection.send('Browser.getWindowForTarget', {targetId: page.target_id}));
+    } catch (error) {
+      if (isTransientTabGroupsError(error, { stale: !live(), connection })) throw new UserDomainRefusal('stale_reference', 'region_retired');
+      throw error;
+    }
     // Fullscreen/maximized windows hide or resize the band; only the launch geometry binds.
     if (bounds?.windowState !== 'normal') throw new UserDomainRefusal('stale_reference');
     const rows = await this.inventory(display, pid, live);
@@ -205,9 +217,22 @@ export class ChromeWindows {
     const live = () => host.generation === browserGeneration && ownsDisplay(display) && (chromium.browserPid ?? chromium.child?.pid) === pid;
     if (!live() || !Number.isSafeInteger(pid) || pid <= 1) throw new UserDomainRefusal('stale_reference');
     const connection = host.browser.connection;
-    const info = typeof host.tabGroups?.tabWindow === 'function' ? await host.tabGroups.tabWindow(targetId) : await host.tabGroups?.viewport?.(targetId);
+    const stale = () => !live() || (host.tabs instanceof Map && ![...host.tabs.values()].some(tab => tab.target_id === targetId));
+    let info;
+    try {
+      info = typeof host.tabGroups?.tabWindow === 'function' ? await host.tabGroups.tabWindow(targetId) : await host.tabGroups?.viewport?.(targetId);
+    } catch (error) {
+      if (isTransientTabGroupsError(error, { stale: stale(), connection })) throw new UserDomainRefusal('stale_reference', 'region_retired');
+      throw error;
+    }
     if (!info) throw new UserDomainRefusal('stale_reference');
-    const {windowId, bounds} = await connection.send('Browser.getWindowForTarget', {targetId});
+    let windowId, bounds;
+    try {
+      ({windowId, bounds} = await connection.send('Browser.getWindowForTarget', {targetId}));
+    } catch (error) {
+      if (isTransientTabGroupsError(error, { stale: stale(), connection })) throw new UserDomainRefusal('stale_reference', 'region_retired');
+      throw error;
+    }
     if (windowId === undefined || (this.bound?.tabbed?.chrome_window_id === windowId && this.bound.tabbed.isCurrent())) {
       if (this.bound?.tabbed?.isCurrent()) return this.bound.tabbed;
       return (await this.resolve()).tabbed;
