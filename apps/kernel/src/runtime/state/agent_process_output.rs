@@ -59,6 +59,7 @@ pub(super) fn sanitize(raw: &[u8]) -> String {
 pub(super) enum Signal {
     Matched(String),
     Exited(i32, String),
+    TimedOut(i32, String),
     Lost(String),
     SupervisionFailed,
 }

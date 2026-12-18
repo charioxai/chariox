@@ -25,6 +25,7 @@ struct FixtureOptions {
     permission_level: AgentPermissionLevel,
     client_interface: ProviderClientInterface,
     grant_watched_process: bool,
+    pty_env: BTreeMap<String, String>,
 }
 
 impl Default for FixtureOptions {
@@ -38,6 +39,7 @@ impl Default for FixtureOptions {
             permission_level: AgentPermissionLevel::Yolo,
             client_interface: ProviderClientInterface::Chariox,
             grant_watched_process: false,
+            pty_env: BTreeMap::new(),
         }
     }
 }
@@ -78,7 +80,7 @@ async fn confinement_fixture(options: FixtureOptions) -> ConfinementFixture {
             pty_target: None,
             pty_program: None,
             pty_args: vec![],
-            pty_env: BTreeMap::new(),
+            pty_env: options.pty_env,
             pty_env_remove: vec![],
             working_directory: Some(worktree.path().to_path_buf()),
             structured_endpoint: None,
@@ -586,4 +588,554 @@ async fn direct_start_enforces_unconfined_authority_and_dedup_reports_confinemen
     assert_eq!(second["confinement"], "unconfined");
     assert_ne!(third["wake_id"], first["wake_id"]);
     assert_eq!(third["confinement"], "confined");
+}
+
+#[tokio::test]
+async fn row1294_unconfined_timeout_enforces_deadline_and_cleans_disposable_home() {
+    let f = confinement_fixture(FixtureOptions::default()).await;
+    let before = crate::session::unix_epoch_ms();
+    let reply = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-timeout",
+                "confinement": "unconfined",
+                "timeout_ms": 1_000,
+                "disposable_home": true,
+                "argv": ["/bin/sleep", "30"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect("unconfined watched process with timeout_ms and disposable_home should start");
+
+    assert_eq!(reply["confinement"], "unconfined", "{reply}");
+    let deadline_ms = reply["deadline_ms"]
+        .as_u64()
+        .expect("unconfined response must include deadline_ms");
+    assert!(
+        deadline_ms >= before + 1_000 && deadline_ms <= before + 15_000,
+        "deadline_ms should match requested timeout_ms: before={before} reply={reply}"
+    );
+    let disposable_home = std::path::PathBuf::from(
+        reply["disposable_home"]
+            .as_str()
+            .expect("disposable_home path must be returned"),
+    );
+    let tmp_dir = std::path::PathBuf::from(
+        reply["tmp_dir"]
+            .as_str()
+            .expect("tmp_dir path must be returned"),
+    );
+    let disposable_root = disposable_home
+        .parent()
+        .expect("disposable_home must sit under its private root")
+        .to_path_buf();
+    assert!(
+        disposable_home.is_dir() && tmp_dir.is_dir(),
+        "disposable directories must exist while process runs"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = std::fs::metadata(&disposable_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let home_mode = std::fs::metadata(&disposable_home)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(root_mode, 0o700, "disposable root must be 0700");
+        assert_eq!(home_mode, 0o700, "disposable CHARIOX_HOME must be 0700");
+    }
+
+    let wake_id = reply["wake_id"].as_str().unwrap().to_string();
+    let reg_id = reply["registration_id"].as_str().unwrap().to_string();
+    yield_and_settle(&f.state, &f.task, f.run.id(), vec![reg_id]);
+    let (answer, _) = wait_for_wake_answer(&f.state, &f.task, &wake_id).await;
+    f.state.owned.agent_wakes.processes.shutdown();
+
+    assert_eq!(answer["confinement"], "unconfined", "{answer}");
+    assert_eq!(
+        answer["timed_out"], true,
+        "expired watched process must report timed_out=true: {answer}"
+    );
+    assert!(
+        answer["output_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "output_tail should mention timeout: {answer}"
+    );
+    assert!(
+        !disposable_root.exists(),
+        "disposable root {} must be removed after timeout settlement",
+        disposable_root.display()
+    );
+}
+
+#[tokio::test]
+async fn row1294_disposable_home_isolates_env_forwards_display_and_cleans_on_exit() {
+    let mut pty_env = BTreeMap::new();
+    pty_env.insert("DISPLAY".into(), ":99".into());
+    pty_env.insert("WAYLAND_DISPLAY".into(), "wayland-9".into());
+    pty_env.insert("XAUTHORITY".into(), "/tmp/row1294-xauth".into());
+    pty_env.insert("CHARIOX_RELAY_TOKEN".into(), "must-never-leak".into());
+    let f = confinement_fixture(FixtureOptions {
+        pty_env,
+        ..FixtureOptions::default()
+    })
+    .await;
+    let before = crate::session::unix_epoch_ms();
+    let reply = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-disposable-env",
+                "confinement": "unconfined",
+                "disposable_home": true,
+                "argv": [
+                    "/bin/sh",
+                    "-c",
+                    "printf 'home=%s tmp=%s xcfg=%s xcache=%s xdata=%s xrun=%s disp=%s way=%s xauth=%s tok=%s\\n' \"$CHARIOX_HOME\" \"$TMPDIR\" \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_DATA_HOME\" \"$XDG_RUNTIME_DIR\" \"${DISPLAY:-unset}\" \"${WAYLAND_DISPLAY:-unset}\" \"${XAUTHORITY:-unset}\" \"${CHARIOX_RELAY_TOKEN:-unset}\"; echo ok > \"$CHARIOX_HOME/probe.txt\""
+                ],
+            }),
+            &f.task,
+        )
+        .await
+        .expect("unconfined disposable_home watch should start");
+
+    // Default TTL on unconfined without explicit timeout_ms is 15 minutes (900_000 ms).
+    let deadline_ms = reply["deadline_ms"]
+        .as_u64()
+        .expect("default unconfined watch must include 15m deadline_ms");
+    assert!(
+        deadline_ms >= before + 895_000 && deadline_ms <= before + 920_000,
+        "default unconfined deadline_ms should be ~15 min: before={before} reply={reply}"
+    );
+    let disposable_home = std::path::PathBuf::from(reply["disposable_home"].as_str().unwrap());
+    let tmp_dir = std::path::PathBuf::from(reply["tmp_dir"].as_str().unwrap());
+    let disposable_root = disposable_home.parent().unwrap().to_path_buf();
+
+    let wake_id = reply["wake_id"].as_str().unwrap().to_string();
+    let reg_id = reply["registration_id"].as_str().unwrap().to_string();
+    yield_and_settle(&f.state, &f.task, f.run.id(), vec![reg_id]);
+    let (answer, _) = wait_for_wake_answer(&f.state, &f.task, &wake_id).await;
+    f.state.owned.agent_wakes.processes.shutdown();
+
+    assert_eq!(answer["exit_code"], 0, "{answer}");
+    assert_ne!(answer["timed_out"], true, "{answer}");
+    let tail = answer["output_tail"].as_str().unwrap_or("");
+    assert!(
+        tail.contains(&format!("home={}", disposable_home.display())),
+        "CHARIOX_HOME must point to disposable home: {tail}"
+    );
+    assert!(
+        tail.contains(&format!("tmp={}", tmp_dir.display())),
+        "TMPDIR must point to disposable tmp: {tail}"
+    );
+    assert!(
+        tail.contains(&format!(
+            "xcfg={}",
+            disposable_root.join("xdg-config").display()
+        )) && tail.contains(&format!(
+            "xcache={}",
+            disposable_root.join("xdg-cache").display()
+        )) && tail.contains(&format!(
+            "xdata={}",
+            disposable_root.join("xdg-data").display()
+        )) && tail.contains(&format!(
+            "xrun={}",
+            disposable_root.join("xdg-runtime").display()
+        )),
+        "XDG_* directories must be isolated under disposable root: {tail}"
+    );
+    assert!(
+        tail.contains("disp=:99")
+            && tail.contains("way=wayland-9")
+            && tail.contains("xauth=/tmp/row1294-xauth"),
+        "display env must pass through for unconfined browser drills: {tail}"
+    );
+    assert!(
+        tail.contains("tok=unset"),
+        "kernel secrets must remain scrubbed in unconfined disposable_home: {tail}"
+    );
+    assert!(
+        !disposable_root.exists(),
+        "disposable root {} must be cleaned up after normal exit",
+        disposable_root.display()
+    );
+}
+
+#[tokio::test]
+async fn row1294_timeout_and_disposable_home_survive_hot_reload_and_clean_up() {
+    let f = confinement_fixture(FixtureOptions::default()).await;
+    let reply = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-reload-timeout",
+                "confinement": "unconfined",
+                "timeout_ms": 2_000,
+                "disposable_home": true,
+                "argv": ["/bin/sleep", "30"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect("unconfined watched process should start");
+    let wake_id = reply["wake_id"].as_str().unwrap().to_string();
+    let reg_id = reply["registration_id"].as_str().unwrap().to_string();
+    let disposable_home = std::path::PathBuf::from(reply["disposable_home"].as_str().unwrap());
+    let disposable_root = disposable_home.parent().unwrap().to_path_buf();
+    yield_and_settle(&f.state, &f.task, f.run.id(), vec![reg_id]);
+
+    // Hand over as a hot reload does: disposable_root must NOT be deleted during handover.
+    let transfers = f.state.owned.agent_wakes.processes.hand_over();
+    assert_eq!(transfers.len(), 1, "active watched process must hand over");
+    assert!(
+        disposable_root.is_dir(),
+        "disposable root must stay intact across hot-reload handover"
+    );
+    let mut handed_over = Vec::new();
+    let mut held_resources = Vec::new();
+    for transfer in transfers {
+        for pipe in transfer.pipes {
+            std::mem::forget(pipe);
+        }
+        if let Some(resources) = transfer.resources {
+            held_resources.push(resources);
+        }
+        handed_over.push(transfer.handover);
+    }
+    f.state.owned.agent_wakes.processes.live_clear_for_test();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    f.state
+        .owned
+        .agent_wakes
+        .processes
+        .clear_stopping_for_test();
+
+    // Re-adopt and verify the preserved deadline terminates the process and cleans up.
+    f.state
+        .adopt_watched_processes(handed_over, crate::session::unix_epoch_ms())
+        .expect("adopted watched process should resume supervision");
+    let (answer, _) = wait_for_wake_answer(&f.state, &f.task, &wake_id).await;
+    f.state.owned.agent_wakes.processes.shutdown();
+    drop(held_resources);
+
+    assert_eq!(
+        answer["timed_out"], true,
+        "adopted process must still enforce its pre-reload deadline: {answer}"
+    );
+    assert!(
+        !disposable_root.exists(),
+        "disposable root {} must be removed after adopted process times out",
+        disposable_root.display()
+    );
+}
+
+#[tokio::test]
+async fn row1294_disposable_home_cleans_up_on_cancel_and_shutdown() {
+    let f = confinement_fixture(FixtureOptions::default()).await;
+    let reply = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-cancel",
+                "confinement": "unconfined",
+                "disposable_home": true,
+                "argv": ["/bin/sleep", "30"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect("unconfined process should start");
+    let wake_id = reply["wake_id"].as_str().unwrap().to_string();
+    let disposable_root = std::path::PathBuf::from(reply["disposable_home"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(disposable_root.is_dir());
+
+    let cancel = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.cancel_wake",
+            &serde_json::json!({ "wake_id": wake_id }),
+            &f.task,
+        )
+        .await
+        .expect("cancel_wake should succeed");
+    assert_eq!(cancel["process_signalled"], true, "{cancel}");
+    let wait_until = Instant::now() + Duration::from_secs(10);
+    while disposable_root.exists() && Instant::now() < wait_until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !disposable_root.exists(),
+        "disposable root must be removed after cancel_wake settles"
+    );
+
+    // Second process stopped by kernel shutdown.
+    let reply2 = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-shutdown",
+                "confinement": "unconfined",
+                "disposable_home": true,
+                "argv": ["/bin/sleep", "30"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect("second unconfined process should start");
+    let disposable_root2 = std::path::PathBuf::from(reply2["disposable_home"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(disposable_root2.is_dir());
+    f.state.owned.agent_wakes.processes.shutdown();
+    assert!(
+        !disposable_root2.exists(),
+        "disposable root must be removed on kernel shutdown"
+    );
+}
+
+#[tokio::test]
+async fn row1294_validation_and_schema_cover_timeout_and_disposable_home() {
+    let f = confinement_fixture(FixtureOptions::default()).await;
+
+    let too_long = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-too-long",
+                "confinement": "unconfined",
+                "timeout_ms": 1_800_001,
+                "argv": ["/bin/true"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect_err("unconfined timeout_ms > 30m must be refused");
+    assert!(too_long.to_string().contains("1800000"), "{too_long}");
+
+    let too_short = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-too-short",
+                "confinement": "unconfined",
+                "timeout_ms": 500,
+                "argv": ["/bin/true"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect_err("timeout_ms < 1000 must be refused");
+    assert!(too_short.to_string().contains("1000"), "{too_short}");
+
+    let confined_disposable = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-confined-disposable",
+                "disposable_home": true,
+                "argv": ["/bin/true"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect_err("disposable_home on confined run must be refused");
+    assert!(
+        confined_disposable.to_string().contains("unconfined"),
+        "{confined_disposable}"
+    );
+
+    let pid_with_timeout = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-pid-timeout",
+                "pid": std::process::id(),
+                "timeout_ms": 5_000,
+            }),
+            &f.task,
+        )
+        .await
+        .expect_err("timeout_ms with pid handover must be refused");
+    assert!(
+        pid_with_timeout.to_string().contains("argv"),
+        "{pid_with_timeout}"
+    );
+
+    let specs = crate::transport::runtime_tools::agent_event_tool_specs();
+    let process_spec = specs
+        .iter()
+        .find(|spec| spec.name == "chariox.events.process")
+        .expect("chariox.events.process spec should exist");
+    assert_eq!(
+        process_spec.input_schema["properties"]["timeout_ms"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        process_spec.input_schema["properties"]["disposable_home"]["type"],
+        "boolean"
+    );
+}
+
+#[tokio::test]
+async fn row1294_leased_worker_refuses_timeout_ms_and_disposable_home() {
+    let f = confinement_fixture(FixtureOptions::default()).await;
+    let mut leased = f
+        .state
+        .owned
+        .agent_store
+        .get_agent(&f.task.agent_id)
+        .unwrap();
+    leased.set_remote_execution(Some(crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "worker-kernel".into(),
+        worker_machine_id: "worker-machine".into(),
+        execution_lease_id: "lease-1".into(),
+        leased_agent_id: "leased-agent".into(),
+        active_worker_provider_run_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: None,
+        worker_worktree_id: None,
+    }));
+    f.state.owned.agent_store.write().restore_agent(leased);
+
+    let err = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-leased-timeout",
+                "timeout_ms": 5_000,
+                "argv": ["/bin/true"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect_err("timeout_ms on a leased worker must be refused explicitly");
+    assert!(err.to_string().contains("leased workers"), "{err}");
+
+    let err_disposable = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-leased-disposable",
+                "confinement": "unconfined",
+                "disposable_home": true,
+                "argv": ["/bin/true"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect_err("unconfined disposable_home on a leased worker must be refused");
+    assert!(
+        err_disposable.to_string().contains("leased workers"),
+        "{err_disposable}"
+    );
+}
+
+#[tokio::test]
+async fn row1294_process_exiting_before_reload_deadline_is_not_misreported_as_timed_out() {
+    let f = confinement_fixture(FixtureOptions::default()).await;
+    let reply = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "row1294-clean-exit-before-deadline",
+                "confinement": "unconfined",
+                "timeout_ms": 1_000,
+                "disposable_home": true,
+                "argv": ["/bin/sh", "-c", "sleep 0.4; exit 0"],
+            }),
+            &f.task,
+        )
+        .await
+        .expect("unconfined process should start");
+    let wake_id = reply["wake_id"].as_str().unwrap().to_string();
+    let reg_id = reply["registration_id"].as_str().unwrap().to_string();
+    let deadline_ms = reply["deadline_ms"].as_u64().unwrap();
+    let disposable_root = std::path::PathBuf::from(reply["disposable_home"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    yield_and_settle(&f.state, &f.task, f.run.id(), vec![reg_id]);
+
+    // Hand over while still running (~0.1s), then wait until after both the child's
+    // clean exit (~0.4s) and deadline_ms (1.0s) before re-adopting supervision.
+    let transfers = f.state.owned.agent_wakes.processes.hand_over();
+    assert_eq!(transfers.len(), 1, "active process must hand over");
+    let mut handed_over = Vec::new();
+    let mut held_resources = Vec::new();
+    for transfer in transfers {
+        for pipe in transfer.pipes {
+            std::mem::forget(pipe);
+        }
+        if let Some(resources) = transfer.resources {
+            held_resources.push(resources);
+        }
+        handed_over.push(transfer.handover);
+    }
+    f.state.owned.agent_wakes.processes.live_clear_for_test();
+    while crate::session::unix_epoch_ms() <= deadline_ms + 150 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f.state
+        .owned
+        .agent_wakes
+        .processes
+        .clear_stopping_for_test();
+
+    // Supervise must poll the already-exited zombie FIRST and report clean exit_code=0,
+    // not timed_out=true.
+    f.state
+        .adopt_watched_processes(handed_over, crate::session::unix_epoch_ms())
+        .expect("adopted process should resume and reap cleanly");
+    let (answer, _) = wait_for_wake_answer(&f.state, &f.task, &wake_id).await;
+    f.state.owned.agent_wakes.processes.shutdown();
+    drop(held_resources);
+
+    assert_eq!(answer["exit_code"], 0, "{answer}");
+    assert_ne!(
+        answer["timed_out"], true,
+        "process that exited cleanly before timeout enforcement must not report timed_out=true: {answer}"
+    );
+    assert!(
+        !disposable_root.exists(),
+        "disposable root must still be cleaned up after adopted clean exit"
+    );
 }
