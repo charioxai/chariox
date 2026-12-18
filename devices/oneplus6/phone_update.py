@@ -21,6 +21,34 @@ from dataclasses import dataclass, replace
 
 KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py", "kiosk_wifi.py")
 KIOSK_SQUEEKBOARD_LAYOUTS = ("us.yaml", "email/us.yaml")
+BROWSER_DESKTOP_TOOLS = (
+    ("Xvfb", "xvfb"),
+    ("openbox", "openbox"),
+    ("dbus-daemon", "dbus-daemon"),
+    ("setxkbmap", "x11-xkb-utils"),
+    ("bwrap", "bubblewrap"),
+)
+
+
+def warn_missing_browser_desktop_tools(*, which=None, stream=None):
+    """Warn clearly (read-only) if any private browser desktop tool from o#2337 is missing."""
+    if which is None:
+        search_path = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        lookup = lambda cmd: shutil.which(cmd, path=search_path)
+    else:
+        lookup = which
+    missing = [(cmd, pkg) for cmd, pkg in BROWSER_DESKTOP_TOOLS if not lookup(cmd)]
+    if not missing:
+        return missing
+    out = sys.stderr if stream is None else stream
+    cmds = ", ".join(cmd for cmd, _ in missing)
+    pkgs = " ".join(dict.fromkeys(pkg for _, pkg in missing))
+    print(
+        f"WARNING: missing private browser desktop tools ({cmds}); "
+        f"install them with: apt-get install -y --no-install-recommends {pkgs}",
+        file=out,
+    )
+    return missing
 
 
 @dataclass(frozen=True)
@@ -394,6 +422,7 @@ def main():
         installed = (home / ".local/bin/chariox-kernel").is_file()
     if not (bundle / "BUILD_INFO").is_file() or not installed:
         parser.error("use the complete phone image on an already provisioned phone")
+    warn_missing_browser_desktop_tools()
     items = release_files(owner.pw_name, home, Path("/"), kiosk=Path("/etc/chariox/lockdown").exists(), bundle=bundle)
 
     def interrupt(*_):
