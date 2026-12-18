@@ -23,6 +23,7 @@ const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
+const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
 /// a fence that sits longer than the idle-settle grace while a steer arrives directly
 /// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
@@ -103,16 +104,49 @@ impl AntigravitySteerChannel {
     pub(super) fn begin_turn(&mut self) {
         self.clear_pending();
         self.clear_stop_allowed();
+        self.clear_continuation_paused();
     }
 
     pub(super) fn clear_stop_allowed(&self) {
         let _ = fs::remove_file(self.stop_allowed_path());
     }
 
+    pub(super) fn clear_continuation_paused(&self) {
+        let _ = fs::remove_file(self.continuation_paused_path());
+    }
+
     pub(super) fn stop_allowed_age(&self) -> Option<Duration> {
         let metadata = fs::metadata(self.stop_allowed_path()).ok()?;
         let modified = metadata.modified().ok()?;
         Some(modified.elapsed().unwrap_or(Duration::ZERO))
+    }
+
+    pub(super) fn continuation_paused_age(&self) -> Option<Duration> {
+        let metadata = fs::metadata(self.continuation_paused_path()).ok()?;
+        let modified = metadata.modified().ok()?;
+        Some(modified.elapsed().unwrap_or(Duration::ZERO))
+    }
+
+    pub(super) fn oldest_pending_steer_age(&self) -> Option<Duration> {
+        let entries = fs::read_dir(self.pending_dir()).ok()?;
+        let mut oldest: Option<Duration> = None;
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.ends_with(".json") || name.starts_with('.') {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            let age = modified.elapsed().unwrap_or(Duration::ZERO);
+            oldest = Some(oldest.map_or(age, |current| current.max(age)));
+        }
+        oldest
     }
 
     pub(super) fn clear_pending(&self) {
@@ -254,6 +288,10 @@ impl AntigravitySteerChannel {
 
     fn stop_allowed_path(&self) -> PathBuf {
         self.root.join(STOP_ALLOWED_FILE_NAME)
+    }
+
+    fn continuation_paused_path(&self) -> PathBuf {
+        self.root.join(CONTINUATION_PAUSED_FILE_NAME)
     }
 }
 

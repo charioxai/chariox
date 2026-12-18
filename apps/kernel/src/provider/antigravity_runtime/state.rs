@@ -44,6 +44,11 @@ pub(super) struct AntigravityToolCallMeta {
     pub(super) input: Value,
     pub(super) started_at_ms: u64,
     pub(super) background: bool,
+    /// True once later model generation (`agent_thought_chunk` / `agent_message_chunk`) or a
+    /// non-final `Stop` (`continuation-paused`) proves control already returned to the model
+    /// while ACP never sent a terminal `tool_call_update` for this backgrounded tool.
+    #[serde(default)]
+    pub(super) superseded: bool,
 }
 
 pub struct AntigravityRuntimeState {
