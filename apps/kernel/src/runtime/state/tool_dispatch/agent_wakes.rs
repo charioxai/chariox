@@ -81,6 +81,12 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        let Ok(disposable_home) = super::super::agent_process_watch::parse_disposable_home(
+            args.get("disposable_home"),
+            confinement,
+        ) else {
+            return Ok(None);
+        };
         let store = &self.owned.durable_state_store;
         // Only a watch this task can wait on: its own, or one whose task has ended. An earlier
         // task that still waits keeps its watch (a later wait takes it over at its yield), so
@@ -107,6 +113,7 @@ impl KernelRuntimeState {
                     && super::super::agent_process_watch::ProcessConfinement::from_wake_detail(
                         &w.detail,
                     ) == confinement
+                    && w.detail["disposable_home"].as_bool().unwrap_or(false) == disposable_home
             }))
     }
 
@@ -193,12 +200,21 @@ impl KernelRuntimeState {
                 self.arm_terminal_wake(task, wake, detail).await?
             }
             "chariox.events.process" => {
-                use super::super::agent_process_watch::ProcessConfinement;
+                use super::super::agent_process_watch::{
+                    parse_disposable_home, resolve_timeout_ms, ProcessConfinement,
+                };
                 let confinement = ProcessConfinement::parse(args.get("confinement"))?;
                 if let Some(pid) = args.get("pid").filter(|pid| !pid.is_null()) {
                     if args.get("confinement").is_some_and(|v| !v.is_null()) {
                         return Err(ledger::error(
                             "confinement applies only when starting argv, not when handing over a pid",
+                        ));
+                    }
+                    if args.get("timeout_ms").is_some_and(|v| !v.is_null())
+                        || args.get("disposable_home").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(ledger::error(
+                            "timeout_ms and disposable_home apply only when starting argv, not when handing over a pid",
                         ));
                     }
                     if args.get("argv").is_some_and(|argv| !argv.is_null()) {
@@ -228,18 +244,34 @@ impl KernelRuntimeState {
                     }
                     return self.adopt_handed_over_process(task, run, pid, label(args)?);
                 }
+                let timeout_ms = resolve_timeout_ms(args.get("timeout_ms"), confinement)?;
+                let disposable_home =
+                    parse_disposable_home(args.get("disposable_home"), confinement)?;
                 // Row 470: a second watcher of the same command and label is the first one; its
                 // registration is the one to wait on, and a wait takes it over from its task.
                 if let Some(first) = self.process_already_watched(task, args)? {
-                    return Ok(
-                        serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true,"confinement":ProcessConfinement::from_wake_detail(&first.detail).as_str()}),
-                    );
+                    let mut reply = serde_json::json!({"wake_id":first.id,"registration_id":first.registration_id,"pid":first.pid,"verified_at_ms":first.verified_at_ms,"already_watching":true,"confinement":ProcessConfinement::from_wake_detail(&first.detail).as_str()});
+                    if let Some(deadline_ms) = first.detail["deadline_ms"].as_u64() {
+                        reply["deadline_ms"] = serde_json::json!(deadline_ms);
+                    }
+                    if let Some(home) = first.detail["disposable_home_path"].as_str() {
+                        reply["disposable_home"] = serde_json::json!(home);
+                    }
+                    if let Some(tmp) = first.detail["tmp_dir"].as_str() {
+                        reply["tmp_dir"] = serde_json::json!(tmp);
+                    }
+                    return Ok(reply);
                 }
                 let agent = self.owned.agent_store.get_agent(&task.agent_id)?;
                 if agent.remote_execution().is_some() {
                     if confinement == ProcessConfinement::Unconfined {
                         return Err(ledger::error(
                             "unconfined watched processes are not supported on leased workers; run on the owner's local host kernel or use default confined mode",
+                        ));
+                    }
+                    if disposable_home {
+                        return Err(ledger::error(
+                            "disposable_home is only supported on local host unconfined watched processes",
                         ));
                     }
                     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())
@@ -322,7 +354,16 @@ impl KernelRuntimeState {
                 let mut wake = new_wake(task, "process", label(args)?, now);
                 wake.command = argv.clone();
                 wake.match_text = match_text;
-                wake.detail = serde_json::json!({"cwd": args["cwd"].as_str(), "confinement": confinement.as_str()});
+                let deadline_ms = timeout_ms.map(|ms| now.saturating_add(ms));
+                let mut detail = serde_json::json!({
+                    "cwd": args["cwd"].as_str(),
+                    "confinement": confinement.as_str(),
+                    "disposable_home": disposable_home,
+                });
+                if let Some(deadline_ms) = deadline_ms {
+                    detail["deadline_ms"] = serde_json::json!(deadline_ms);
+                }
+                wake.detail = detail;
                 self.approve_agent_process(&run, &wake, &cwd, &task.prompt_id)
                     .await?;
                 let run = self.watched_process_run(run.id())?;
@@ -339,7 +380,17 @@ impl KernelRuntimeState {
                     .start_agent_process(wake, argv, cwd, &task.task_id, &task.prompt_id, &run)
                     .await?;
                 self.refresh_wake_projection(&task.room_id);
-                serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"confinement":confinement.as_str()})
+                let mut reply = serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":wake.pid,"verified_at_ms":wake.verified_at_ms,"confinement":confinement.as_str()});
+                if let Some(deadline_ms) = wake.detail["deadline_ms"].as_u64() {
+                    reply["deadline_ms"] = serde_json::json!(deadline_ms);
+                }
+                if let Some(home) = wake.detail["disposable_home_path"].as_str() {
+                    reply["disposable_home"] = serde_json::json!(home);
+                }
+                if let Some(tmp) = wake.detail["tmp_dir"].as_str() {
+                    reply["tmp_dir"] = serde_json::json!(tmp);
+                }
+                reply
             }
             "chariox.events.cancel_wake" => {
                 let id = args["wake_id"]

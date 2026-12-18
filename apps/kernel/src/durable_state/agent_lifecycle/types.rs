@@ -1243,6 +1243,13 @@ pub(crate) enum Operation {
         tail: String,
         now: u64,
     },
+    /// Watched process exceeded its configured deadline and was terminated.
+    ProcessTimedOut {
+        id: String,
+        exit_code: Option<i32>,
+        tail: String,
+        now: u64,
+    },
     /// The owner ends one wake of a waiting task (a timer, a watched process, any driver source)
     /// without a running provider turn. A process comes back `cancelling`: it settles on its exit.
     CancelOwnerWake {

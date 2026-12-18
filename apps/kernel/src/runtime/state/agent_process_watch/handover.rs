@@ -22,6 +22,12 @@ pub(super) struct Origin {
     /// Whether the watched process runs confined (Bubblewrap/Seatbelt) or unconfined.
     #[serde(default)]
     pub confinement: ProcessConfinement,
+    /// Optional Unix epoch ms deadline after which supervision terminates the session.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    /// Private disposable directory removed after the session physically settles.
+    #[serde(default)]
+    pub disposable_home_root: Option<PathBuf>,
 }
 
 /// One watched process handed to the next kernel program.
@@ -143,6 +149,9 @@ impl KernelRuntimeState {
                 .map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) })
                 .collect();
             let Some(wake) = self.supervised_wake(&handover.wake)? else {
+                if let Some(root) = handover.origin.disposable_home_root.as_deref() {
+                    super::disposable::cleanup_dir(root);
+                }
                 crate::logging::warn_with_fields(
                     "agent_process_watch.handover",
                     "a handed-over process has no armed wake; it is not supervised",
@@ -159,6 +168,9 @@ impl KernelRuntimeState {
             match (same_process, kept) {
                 (true, Ok(kept)) => self.supervise_again(&wake, handover, streams, kept),
                 _ => {
+                    if let Some(root) = handover.origin.disposable_home_root.as_deref() {
+                        super::disposable::cleanup_dir(root);
+                    }
                     let outcome = self.apply_agent_process_receipt(Operation::ProcessExited {
                         id: wake.id.clone(),
                         exit_code: None,

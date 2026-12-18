@@ -12,8 +12,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 
+mod disposable;
 mod handover;
 mod run;
+pub(in crate::runtime::state) use disposable::{parse_disposable_home, resolve_timeout_ms};
 use handover::Origin;
 pub(crate) use handover::{WatchedHandover, WatchedProcessTransfer};
 #[cfg(all(test, target_os = "linux"))]
@@ -269,6 +271,17 @@ impl WatchedProcesses {
         {
             std::thread::sleep(Duration::from_millis(100));
         }
+        if let Ok(live) = self.live.lock() {
+            for child in live.values() {
+                if let Ok(mut child) = child.lock() {
+                    if child.status.is_some() || child.lost {
+                        if let Some(root) = child.origin.disposable_home_root.take() {
+                            disposable::cleanup_dir(&root);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -390,8 +403,17 @@ fn unconfined_command(
     env: &BTreeMap<String, String>,
     removed: &[String],
     resources: &crate::runtime::process_resources::PreparedDomain,
+    disposable_home: Option<&disposable::DisposableHome>,
 ) -> std::io::Result<Command> {
     let mut environment = allowed_process_env(wake, env, removed);
+    for key in disposable::UNCONFINED_DISPLAY_ENV {
+        if removed.iter().any(|r| r == key) {
+            continue;
+        }
+        if let Some(value) = env.get(*key).cloned().or_else(|| std::env::var(key).ok()) {
+            environment.insert((*key).to_string(), value);
+        }
+    }
     for name in crate::provider::managed_provider_control_env_remove() {
         environment.remove(&name);
     }
@@ -399,6 +421,9 @@ fn unconfined_command(
         environment.remove(*name);
     }
     environment.retain(|name, _| !crate::secret::secret_like_env_name(name));
+    if let Some(home) = disposable_home {
+        home.apply_env(&mut environment);
+    }
     environment.insert(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
         wake.into(),
@@ -537,6 +562,9 @@ fn supervise(
     std::thread::spawn(move || {
         let mut alerted = false;
         let mut signalled = None;
+        let deadline_ms = owned.lock().ok().and_then(|c| c.origin.deadline_ms);
+        let mut timeout_started: Option<Instant> = None;
+        let mut timeout_kill_sent = false;
         let code = loop {
             if owned.lock().is_ok_and(|c| c.handing_over) {
                 // The pipes stay open in the copies the next program reads.
@@ -548,6 +576,17 @@ fn supervise(
                     child.handed_over = Some(output.snapshot());
                 }
                 return;
+            }
+            if let Some(limit_ms) = deadline_ms {
+                if timeout_started.is_none() && crate::session::unix_epoch_ms() >= limit_ms {
+                    timeout_started = Some(Instant::now());
+                    let _ = signal_owned_session(&owned, libc::SIGTERM);
+                } else if let Some(started) = timeout_started {
+                    if !timeout_kill_sent && started.elapsed() >= Duration::from_secs(3) {
+                        timeout_kill_sent = true;
+                        let _ = signal_owned_session(&owned, libc::SIGKILL);
+                    }
+                }
             }
             match owned.lock().map(|mut c| {
                 let confined = c.origin.confinement == ProcessConfinement::Confined;
@@ -604,11 +643,17 @@ fn supervise(
         }
         // The stopped command may have been the root itself, which the
         // controller cannot tell through its own stream.
-        let resources = owned.lock().ok();
+        let mut disposable_root = None;
+        let mut resources = owned.lock().ok();
+        if let Some(child) = resources.as_mut() {
+            disposable_root = child.origin.disposable_home_root.take();
+        }
         let domain = resources
             .as_ref()
             .and_then(|child| child.resources.as_ref());
-        if let Some(notice) = domain.and_then(|domain| domain.memory_stop_notice()) {
+        if timeout_started.is_some() {
+            output.push("watched process timed out and was terminated".to_owned());
+        } else if let Some(notice) = domain.and_then(|domain| domain.memory_stop_notice()) {
             output.push(notice.trim_end().to_owned());
         } else if let Some(kill) = domain.and_then(|domain| domain.oom_kill()) {
             output.push(kill.notice());
@@ -616,7 +661,11 @@ fn supervise(
             output.push(crate::runtime::process_resources::signal_notice(signal));
         }
         drop(resources);
+        if let Some(root) = disposable_root {
+            disposable::cleanup_dir(&root);
+        }
         let _ = sender.send(match code {
+                Some(code) if timeout_started.is_some() => Signal::TimedOut(code, output.text()),
                 Some(code) => Signal::Exited(code, output.text()),
                 None => Signal::Lost("process_lost: physical settlement could not be confirmed after bounded retries; survivors may still be running and require operator cleanup".into()),
             });
@@ -915,7 +964,7 @@ impl KernelRuntimeState {
     /// uncertain launch is reported, never retried automatically.
     pub(super) async fn start_agent_process(
         &self,
-        wake: AgentWake,
+        mut wake: AgentWake,
         argv: Vec<String>,
         cwd: PathBuf,
         task: &str,
@@ -930,6 +979,8 @@ impl KernelRuntimeState {
             ));
         }
         let confinement = ProcessConfinement::from_wake_detail(&wake.detail);
+        let deadline_ms = wake.detail["deadline_ms"].as_u64();
+        let wants_disposable = wake.detail["disposable_home"].as_bool().unwrap_or(false);
         let store = &self.owned.durable_state_store;
         if confinement == ProcessConfinement::Unconfined {
             if store.leased_process_receipt(&wake.id)?.is_some() {
@@ -951,16 +1002,49 @@ impl KernelRuntimeState {
                 &task_owner,
                 run,
             )?;
+        } else if wants_disposable {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "disposable_home requires confinement=\"unconfined\"",
+            ));
         }
-        let _admission = self.owned.begin_managed_activity_admission()?;
+        let disposable_home = if wants_disposable {
+            let home = disposable::DisposableHome::prepare(&wake.id).map_err(|error| {
+                crate::durable_state::agent_lifecycle::error(format!(
+                    "disposable home setup failed: {error}"
+                ))
+            })?;
+            wake.detail["disposable_home_path"] =
+                serde_json::Value::String(home.chariox_home.to_string_lossy().into_owned());
+            wake.detail["tmp_dir"] =
+                serde_json::Value::String(home.tmp_dir.to_string_lossy().into_owned());
+            Some(home)
+        } else {
+            None
+        };
+        let cleanup_disposable = |home: &Option<disposable::DisposableHome>| {
+            if let Some(home) = home {
+                disposable::cleanup_dir(&home.root);
+            }
+        };
+        let _admission = match self.owned.begin_managed_activity_admission() {
+            Ok(admission) => admission,
+            Err(error) => {
+                cleanup_disposable(&disposable_home);
+                return Err(error);
+            }
+        };
         if store.leased_process_receipt(&wake.id)?.is_none() {
-            store.agent_lifecycle(Operation::CreateWake {
+            if let Err(error) = store.agent_lifecycle(Operation::CreateWake {
                 task: task.into(),
                 prompt: prompt.into(),
                 wake: wake.clone(),
-            })?;
+            }) {
+                cleanup_disposable(&disposable_home);
+                return Err(error);
+            }
         }
         if let Err(error) = self.authorize_current_external_command() {
+            cleanup_disposable(&disposable_home);
             self.settle_failed_process_launch(
                 &wake,
                 "process launch authority ended before execution".into(),
@@ -971,6 +1055,7 @@ impl KernelRuntimeState {
             match isolated_launch(&wake.id, &argv, &cwd, run.pty_env(), run.pty_env_remove()) {
                 Ok(launch) => Some(launch),
                 Err(e) => {
+                    cleanup_disposable(&disposable_home);
                     self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                     return Err(crate::durable_state::agent_lifecycle::error(format!(
                         "process launch failed: {e}"
@@ -985,6 +1070,7 @@ impl KernelRuntimeState {
         ) {
             Ok(resources) => resources,
             Err(e) => {
+                cleanup_disposable(&disposable_home);
                 self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                 return Err(crate::durable_state::agent_lifecycle::error(format!(
                     "process launch failed: {e}"
@@ -1000,12 +1086,14 @@ impl KernelRuntimeState {
                 run.pty_env(),
                 run.pty_env_remove(),
                 &resources,
+                disposable_home.as_ref(),
             ),
         };
         let spawned = command.and_then(|cmd| spawn_owned_session(cmd, &resources.run()?));
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
+                cleanup_disposable(&disposable_home);
                 self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
                 return Err(crate::durable_state::agent_lifecycle::error(format!(
                     "process launch failed: {e}"
@@ -1029,6 +1117,7 @@ impl KernelRuntimeState {
                     let _ = child.kill();
                     let _ = child.bounded_wait();
                 }
+                cleanup_disposable(&disposable_home);
                 self.settle_failed_process_launch(
                     &wake,
                     "nonblocking output setup failed; launch stopped".into(),
@@ -1050,6 +1139,8 @@ impl KernelRuntimeState {
                 wake.room_id.clone()
             },
             confinement,
+            deadline_ms,
+            disposable_home_root: disposable_home.as_ref().map(|home| home.root.clone()),
         };
         let streams: Vec<OwnedFd> = [
             child.stdout.take().map(OwnedFd::from),
@@ -1069,6 +1160,7 @@ impl KernelRuntimeState {
                 let _ = child.kill();
                 let _ = child.bounded_wait();
             }
+            cleanup_disposable(&disposable_home);
             self.settle_failed_process_launch(&wake, "output setup failed; launch stopped".into());
             return Err(crate::durable_state::agent_lifecycle::error(
                 "watched process output setup failed",
@@ -1086,6 +1178,7 @@ impl KernelRuntimeState {
                     child
                 }
                 Err(_) => {
+                    cleanup_disposable(&disposable_home);
                     self.settle_failed_process_launch(
                         &wake,
                         "process ownership could not be verified; the new child was stopped".into(),
@@ -1197,6 +1290,15 @@ impl KernelRuntimeState {
                     ),
                     Signal::Exited(code, tail) => (
                         Operation::ProcessExited {
+                            id: id.clone(),
+                            exit_code: Some(code),
+                            tail,
+                            now,
+                        },
+                        true,
+                    ),
+                    Signal::TimedOut(code, tail) => (
+                        Operation::ProcessTimedOut {
                             id: id.clone(),
                             exit_code: Some(code),
                             tail,

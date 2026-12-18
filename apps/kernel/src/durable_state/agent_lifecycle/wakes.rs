@@ -1058,47 +1058,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             exit_code,
             tail,
             now,
-        } => {
-            let mut wake = load_wake(tx, &id)?;
-            if terminal(&wake) {
-                return Ok(Outcome::Wakes(vec![]));
-            }
-            if wake.state == "cancelling" && exit_code.is_some() {
-                let mut t = load(tx, &wake.task_id)?;
-                if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
-                    o.status = "cancelled".into();
-                }
-                t.revision += 1;
-                save(tx, &t)?;
-                wake.exit_code = exit_code;
-                cancel_settle(tx, &mut wake, now)?;
-                // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
-                // yield still waits on it (that task must learn its source is gone).
-                if t.state != ExecutionState::Waiting {
-                    handle_cancel_receipt(tx, &wake)?;
-                }
-                return Ok(Outcome::Wakes(vec![wake]));
-            }
-            wake.state = if exit_code.is_some() {
-                "exited"
-            } else {
-                "lost"
-            }
-            .into();
-            wake.exit_code = exit_code;
-            let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
-            let answer = serde_json::json!({"wake_id":wake.id,"kind":"process","label":wake.label,"exit_code":exit_code,"process_lost":exit_code.is_none(),"output_tail":tail,"confinement":confinement});
-            settle_source(
-                tx,
-                &mut wake,
-                format!("{id}-exit"),
-                exit_code == Some(0),
-                answer,
-                now,
-                true,
-            )?;
-            Ok(Outcome::Wakes(vec![wake]))
-        }
+        } => settle_process_exit(tx, id, exit_code, tail, now, false),
+        Operation::ProcessTimedOut {
+            id,
+            exit_code,
+            tail,
+            now,
+        } => settle_process_exit(tx, id, exit_code, tail, now, true),
         Operation::WakeOccurred {
             id,
             occurrence: occurrence_id,
@@ -1585,4 +1551,64 @@ pub(super) fn record_delivery(tx: &Transaction<'_>, e: &InboxEvent) -> Result<()
         wake.last_acknowledged_at_ms.get_or_insert(now);
     }
     save_wake(tx, &wake)
+}
+
+fn settle_process_exit(
+    tx: &Transaction<'_>,
+    id: String,
+    exit_code: Option<i32>,
+    tail: String,
+    now: u64,
+    timed_out: bool,
+) -> Result<Outcome, DaemonError> {
+    let mut wake = load_wake(tx, &id)?;
+    if terminal(&wake) {
+        return Ok(Outcome::Wakes(vec![]));
+    }
+    if wake.state == "cancelling" && exit_code.is_some() {
+        let mut t = load(tx, &wake.task_id)?;
+        if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
+            o.status = "cancelled".into();
+        }
+        t.revision += 1;
+        save(tx, &t)?;
+        wake.exit_code = exit_code;
+        cancel_settle(tx, &mut wake, now)?;
+        // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
+        // yield still waits on it (that task must learn its source is gone).
+        if t.state != ExecutionState::Waiting {
+            handle_cancel_receipt(tx, &wake)?;
+        }
+        return Ok(Outcome::Wakes(vec![wake]));
+    }
+    wake.state = if exit_code.is_some() {
+        "exited"
+    } else {
+        "lost"
+    }
+    .into();
+    wake.exit_code = exit_code;
+    let confinement = wake.detail["confinement"].as_str().unwrap_or("confined");
+    let mut answer = serde_json::json!({
+        "wake_id": wake.id,
+        "kind": "process",
+        "label": wake.label,
+        "exit_code": exit_code,
+        "process_lost": exit_code.is_none(),
+        "output_tail": tail,
+        "confinement": confinement,
+    });
+    if timed_out {
+        answer["timed_out"] = serde_json::Value::Bool(true);
+    }
+    settle_source(
+        tx,
+        &mut wake,
+        format!("{id}-exit"),
+        !timed_out && exit_code == Some(0),
+        answer,
+        now,
+        true,
+    )?;
+    Ok(Outcome::Wakes(vec![wake]))
 }
