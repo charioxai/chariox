@@ -1987,6 +1987,32 @@ test("MP-10: a click that focuses a button and renders its overlay a frame later
     assert(first.ops.some(op => op.op === "children") && JSON.stringify(first.ops).includes("Switch branches/tags"), `MP-10: with the overlay in the same packet: ${JSON.stringify(first.ops).slice(0, 300)}`);
   }));
 
+test("Row 1319: Decision G holds a focus-only click through an already-armed long poll and ships plain or synchronous clicks promptly", () => mirrored(
+  '<button id="b">main</button><button id="sync">sync</button><button id="plain">plain</button><div id="host"></div><script>b.addEventListener("click",()=>setTimeout(()=>{b.setAttribute("aria-expanded","true");host.innerHTML="<div class=overlay><h2>Armed ref picker</h2></div>"},17));sync.addEventListener("click",()=>{host.textContent="sync-done"})</script>', async ({ next, input }) => {
+    const snapshot = await next();
+    const byId = id => elements(snapshot).find(([, tag, attrs]) => tag === "button" && attrs.id === id)[0];
+    const button = byId("b"), syncBtn = byId("sync"), plainBtn = byId("plain");
+    // 1. Pre-armed long poll before the click still receives focus + 1-frame overlay in one packet.
+    const pending = next(1500);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await input(snapshot.sequence, { kind: "click", node_id: button, x: 5, y: 5 });
+    const first = await pending;
+    assert.equal(first.focused, button, "Row 1319: focus travels with pre-armed long poll");
+    assert(first.ops.some(op => op.op === "children") && JSON.stringify(first.ops).includes("Armed ref picker"), `Row 1319: overlay stays in same packet as focus: ${JSON.stringify(first.ops).slice(0, 300)}`);
+    // 2. Synchronous DOM-mutating click ships immediately without stalling.
+    const syncStart = Date.now();
+    await input(first.sequence, { kind: "click", node_id: syncBtn, x: 5, y: 5 });
+    const second = await next(1500);
+    assert(JSON.stringify(second.ops).includes("sync-done"), "Row 1319: synchronous click mutation arrives");
+    assert(Date.now() - syncStart < 500, "Row 1319: synchronous click does not stall");
+    // 3. Plain focus-only click (no DOM mutation) still delivers focus promptly after the bounded hold.
+    const plainStart = Date.now();
+    await input(second.sequence, { kind: "click", node_id: plainBtn, x: 5, y: 5 });
+    const third = await next(1500);
+    assert.equal(third.focused, plainBtn, "Row 1319: focus-only click still delivers focus");
+    assert(Date.now() - plainStart < 500, "Row 1319: focus-only click hold is bounded");
+  }));
+
 // MP-08/MP-10: focus emulation ahead of an input restores focus to the element the viewer already has. That focusin
 // must not end the armed long poll (the re-armed poll would wait behind the input's own page task); a move does.
 test("MP-08/MP-10: a focus event that leaves the reported focus unchanged keeps the long poll armed; a focus move ends it", () => mirrored(
