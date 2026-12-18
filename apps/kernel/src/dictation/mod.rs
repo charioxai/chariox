@@ -234,6 +234,10 @@ impl DictationService {
                         }
                     }
                 };
+                if offset == 0 {
+                    let (effective, _) = self.resolved_service(owner, vault.as_ref());
+                    self.prewarm_for_dictation(effective);
+                }
                 Ok(DictationResult::AudioAccepted {
                     upload_id,
                     received_bytes,
@@ -915,6 +919,34 @@ impl DictationService {
 }
 
 impl DictationService {
+    fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider) {
+        if provider == DictationProvider::Local {
+            if !self.model_ready() {
+                return;
+            }
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            let service = self.clone();
+            tokio::spawn(async move {
+                let warm_service = service.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = warm_service
+                        .engine
+                        .warm(&warm_service.spec.path(&warm_service.dir));
+                })
+                .await;
+                service.release_model_when_idle();
+            });
+            return;
+        }
+        if !self.services.claim_prewarm(provider) {
+            return;
+        }
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            service.services.prewarm_now(provider);
+        });
+    }
+
     /// Runs after every attempt that can have loaded the model, failed or not.
     fn release_model_when_idle(&self) {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1101,6 +1133,8 @@ fn audio_refusal(error: AudioError) -> DaemonError {
     }
 }
 
+#[cfg(test)]
+mod latency_tests;
 #[cfg(test)]
 mod streaming_tests;
 #[cfg(test)]

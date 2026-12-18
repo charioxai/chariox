@@ -72,6 +72,10 @@ impl WhisperEngine {
 }
 
 impl SpeechEngine for WhisperEngine {
+    fn warm(&self, model: &Path) -> Result<(), String> {
+        self.context(model).map(|_| ())
+    }
+
     fn supports_fast_partials(&self) -> bool {
         // On ARM64 Linux phones, Whisper base takes ~5 s per 30 s mel pass regardless of
         // utterance length, so live partials hold the single decode permit across Stop.
@@ -110,7 +114,10 @@ impl SpeechEngine for WhisperEngine {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        params.set_no_context(true);
+        params.set_no_timestamps(true);
         params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
         state
             .full(params, samples)
             .map_err(|error| format!("transcription failed: {error}"))?;
