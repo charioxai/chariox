@@ -142,13 +142,12 @@ impl SpeechServices {
         let Some(slot) = Self::provider_slot(provider) else {
             return false;
         };
-        let Some(url) = self.endpoint(provider) else {
-            return false;
-        };
         #[cfg(test)]
         let eligible = self.allow_insecure_prewarm;
         #[cfg(not(test))]
-        let eligible = url.starts_with("https://");
+        let eligible = self
+            .endpoint(provider)
+            .is_some_and(|url| url.starts_with("https://"));
         if !eligible {
             return false;
         }
@@ -186,7 +185,7 @@ impl SpeechServices {
         boundary: &str,
         key: &str,
         body: &[u8],
-    ) -> Result<ureq::Response, ureq::Error> {
+    ) -> Result<ureq::Response, Box<ureq::Error>> {
         let request = agent.post(url).set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
@@ -196,7 +195,7 @@ impl SpeechServices {
             DictationProvider::Elevenlabs => request.set("xi-api-key", key),
             DictationProvider::Local => unreachable!(),
         };
-        request.send_bytes(body)
+        request.send_bytes(body).map_err(Box::new)
     }
 
     pub(super) fn transcribe(
@@ -245,18 +244,19 @@ impl SpeechServices {
         let attempt = match attempt {
             // ureq 2.x never auto-retries non-empty POSTs on reset/stale pooled sockets.
             // Retry this stateless transcription once on a fresh TCP/TLS connection.
-            Err(ureq::Error::Transport(_)) if reused => {
+            Err(err) if reused && matches!(*err, ureq::Error::Transport(_)) => {
                 let fresh = self.reset_agent();
                 Self::send_transcription_post(&fresh, provider, url, &boundary, key, &body)
             }
             other => other,
         };
-        let response = match attempt {
+        let response = match attempt.map_err(|err| *err) {
             Ok(response) if response.status() == 200 => response,
             Ok(_) => return Err(failed()),
             Err(ureq::Error::Status(status, response)) => {
                 let mut bytes = Vec::new();
                 let _ = response.into_reader().take(65_536).read_to_end(&mut bytes);
+                self.note_activity(provider);
                 let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
                 let code = json
                     .pointer("/detail/status")

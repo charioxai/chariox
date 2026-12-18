@@ -630,3 +630,92 @@ fn default_remote_service_never_prewarms_in_unit_tests() {
         "default SpeechServices must not dial live https://api.elevenlabs.io under #[cfg(test)]"
     );
 }
+
+#[tokio::test]
+async fn remote_speech_records_pool_activity_after_http_error_and_retries_reset_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_thread = accepts.clone();
+    let server = std::thread::spawn(move || {
+        // Connection 1: return a drained keep-alive HTTP 500 error so ureq returns the socket to
+        // its pool, then drop the socket as soon as the second POST begins writing to it.
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_thread.fetch_add(1, Ordering::SeqCst);
+        s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = read_http_request(&mut s1).unwrap();
+        let body1 = r#"{"error":{"code":"server_error"}}"#;
+        write!(
+            s1,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body1}",
+            body1.len()
+        )
+        .unwrap();
+        s1.flush().unwrap();
+        let mut first_byte = [0u8; 1];
+        let _ = s1.read(&mut first_byte);
+        drop(s1);
+
+        // Connection 2: serves the retried stateless POST on a fresh socket.
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_thread.fetch_add(1, Ordering::SeqCst);
+        s2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = read_http_request(&mut s2).unwrap();
+        let body2 = r#"{"text":"recovered after status error"}"#;
+        write!(
+            s2,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+            body2.len()
+        )
+        .unwrap();
+        s2.flush().unwrap();
+    });
+
+    let (_dir, service, vault) = remote_test_service("status-retry", url);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+
+    use base64::Engine as _;
+    let clip = pcm_tone(1000, 4000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "status-1".into(),
+                offset: 0,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&clip),
+            },
+        )
+        .await
+        .unwrap();
+    let err = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                context: None,
+                upload_id: "status-1".into(),
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_network"),
+        "expected dictation_network error on HTTP 500, got {err:?}"
+    );
+
+    let r2 = upload_and_transcribe(&service, &vault, "status-2", &clip).await;
+    assert!(
+        matches!(r2, DictationResult::Transcript { ref text, .. } if text == "recovered after status error"),
+        "expected one-shot retry after HTTP error pooled socket reset, got {r2:?}"
+    );
+    server.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+}
