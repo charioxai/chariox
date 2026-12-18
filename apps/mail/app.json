@@ -6,7 +6,7 @@
   "icon": "ui/icon.svg",
   "publisher": {
     "id": "com.chariox",
-    "keyId": "builtin-1",
+    "keyId": "dev-387f43602267b693373898be0be5ec8bcecb6ab5c49eb534ee6b936ab520056c",
     "name": "Chariox"
   },
   "appContractVersion": 2,
