@@ -1,5 +1,6 @@
 """Exercise the release transaction with real files and an isolated service manager."""
 import hashlib
+import io
 import pathlib
 import tempfile
 import unittest
@@ -502,6 +503,57 @@ class PhoneUpdate(unittest.TestCase):
         self.manifest()
         items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
         update.verify_bundle(self.bundle, items)
+
+    def test_warns_clearly_when_browser_desktop_tools_are_missing(self):
+        buf = io.StringIO()
+        all_present = update.warn_missing_browser_desktop_tools(which=lambda name: f"/usr/bin/{name}", stream=buf)
+        self.assertEqual(all_present, [])
+        self.assertEqual(buf.getvalue(), "")
+
+        missing_set = {"Xvfb", "openbox", "dbus-daemon", "setxkbmap", "bwrap"}
+        buf_all = io.StringIO()
+        missing = update.warn_missing_browser_desktop_tools(
+            which=lambda name: None if name in missing_set else f"/usr/bin/{name}",
+            stream=buf_all,
+        )
+        self.assertEqual(
+            missing,
+            [
+                ("Xvfb", "xvfb"),
+                ("openbox", "openbox"),
+                ("dbus-daemon", "dbus-daemon"),
+                ("setxkbmap", "x11-xkb-utils"),
+                ("bwrap", "bubblewrap"),
+            ],
+        )
+        warning = buf_all.getvalue()
+        self.assertIn("WARNING:", warning)
+        for cmd in ("Xvfb", "openbox", "dbus-daemon", "setxkbmap", "bwrap"):
+            self.assertIn(cmd, warning)
+        self.assertIn(
+            "apt-get install -y --no-install-recommends xvfb openbox dbus-daemon x11-xkb-utils bubblewrap",
+            warning,
+        )
+
+    def test_main_runs_browser_desktop_preflight_warning(self):
+        fake_owner = type("Owner", (), {"pw_name": "mobian", "pw_uid": 1000, "pw_gid": 1000, "pw_dir": str(self.phone / "owner")})()
+        (self.bundle / "BUILD_INFO").write_text("oss_head=test\n")
+        lock_dir = self.phone / "owner/.local/share/chariox"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (
+            patch.object(sys, "argv", ["phone_update.py", "--user", "mobian"]),
+            patch.object(update, "__file__", str(self.bundle / "phone_update.py")),
+            patch.object(update.pwd, "getpwnam", return_value=fake_owner),
+            patch.object(update.os, "getuid", return_value=0),
+            patch.object(update, "as_owner", return_value=unittest.mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *a: None)),
+            patch.object(update, "release_files", return_value=self.items),
+            patch.object(update, "service_manager", return_value=self.system),
+            patch.object(update, "apply") as mock_apply,
+            patch.object(update, "warn_missing_browser_desktop_tools") as mock_warn,
+        ):
+            update.main()
+        mock_warn.assert_called_once_with()
+        mock_apply.assert_called_once()
 
 
 if __name__ == "__main__":
