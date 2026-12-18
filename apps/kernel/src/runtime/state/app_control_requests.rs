@@ -1047,8 +1047,36 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
         let service =
             crate::secret::RuntimeSecretService::with_vault_config(credentials, &self.vault_config)
                 .ok()?;
-        let raw = service.vault_secret_for_oauth_client(vault_key).ok()??;
-        crate::runtime::app_oauth::OAuthClientVaultConfig::parse(raw.as_str())
+        let mut parsed = service
+            .vault_secret_for_oauth_client(vault_key)
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::runtime::app_oauth::OAuthClientVaultConfig::parse(raw.as_str()));
+        let needs_client_id = parsed
+            .as_ref()
+            .is_none_or(|cfg| cfg.client_id.trim().is_empty());
+        if needs_client_id {
+            let companion_id_key = format!("{vault_key}-id");
+            if let Some(client_id) = service
+                .vault_secret_for_oauth_client(&companion_id_key)
+                .ok()
+                .flatten()
+                .and_then(|raw| {
+                    crate::runtime::app_oauth::OAuthClientVaultConfig::parse_client_id(raw.as_str())
+                })
+            {
+                match parsed.as_mut() {
+                    Some(cfg) => cfg.client_id = client_id,
+                    None => {
+                        parsed = Some(crate::runtime::app_oauth::OAuthClientVaultConfig {
+                            client_id,
+                            client_secret: None,
+                        });
+                    }
+                }
+            }
+        }
+        parsed
     }
 
     fn store_oauth_credential(
@@ -1433,5 +1461,79 @@ mod tests {
             worker_phase(&status(WorkerPhase::Stopped, 4), false),
             AppWorkerPhase::Stopped
         );
+    }
+
+    #[test]
+    fn oauth_client_config_pairs_plain_captured_secret_with_companion_vault_client_id() {
+        use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
+        use crate::runtime::app_oauth::OAuthVaultFlowStore;
+
+        crate::test_support::isolated_env_test!();
+        let temp = crate::test_support::TestTempDir::new("r1324-oauth-client-id");
+        let vault_path = temp.path().join("vault.enc");
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault_path,
+            "test-passkey-r1324",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let vault_config = UserCredentialVaultConfig {
+            backend: CredentialVaultBackend::CharioxEncrypted,
+            service: "chariox-r1324-test".to_string(),
+            path: vault_path.to_string_lossy().into_owned(),
+            ..UserCredentialVaultConfig::default()
+        };
+        let service =
+            crate::secret::RuntimeSecretService::with_vault_config(vec![], &vault_config).unwrap();
+        service
+            .set_vault_secret("oauth-client-google", "GOCSPX-row1324-plain-secret")
+            .unwrap();
+        service
+            .set_vault_secret(
+                "oauth-client-google-id",
+                "row1324-public.apps.googleusercontent.com",
+            )
+            .unwrap();
+
+        let store = KernelVaultOAuthFlowStore { vault_config };
+        let loaded = store
+            .load_client_config("oauth-client-google")
+            .expect("plain captured secret must pair with companion oauth-client-google-id");
+        assert_eq!(
+            loaded.client_id,
+            "row1324-public.apps.googleusercontent.com"
+        );
+        assert_eq!(
+            loaded.client_secret.as_deref().map(String::as_str),
+            Some("GOCSPX-row1324-plain-secret")
+        );
+
+        // Full downloaded JSON in oauth-client-google keeps its own client_id over the companion.
+        service
+            .set_vault_secret(
+                "oauth-client-google",
+                r#"{"installed":{"client_id":"json-id.apps.googleusercontent.com","client_secret":"GOCSPX-json-secret"}}"#,
+            )
+            .unwrap();
+        let from_json = store
+            .load_client_config("oauth-client-google")
+            .expect("full JSON client config must remain authoritative");
+        assert_eq!(from_json.client_id, "json-id.apps.googleusercontent.com");
+        assert_eq!(
+            from_json.client_secret.as_deref().map(String::as_str),
+            Some("GOCSPX-json-secret")
+        );
+
+        // Public-client provider with only the companion -id key (no client secret).
+        service
+            .set_vault_secret("oauth-client-microsoft-id", "ms-public-client-r1324")
+            .unwrap();
+        let public_only = store
+            .load_client_config("oauth-client-microsoft")
+            .expect("companion -id key must work for public PKCE clients without a secret");
+        assert_eq!(public_only.client_id, "ms-public-client-r1324");
+        assert!(public_only.client_secret.is_none());
+
+        let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
     }
 }
