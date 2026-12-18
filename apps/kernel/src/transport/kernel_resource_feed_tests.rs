@@ -884,7 +884,7 @@ async fn resource_feed_read_never_self_notifies_kernel_resource_changes() {
     let request = LocalDaemonRequest::GetCredentialVaultStatus(GetCredentialVaultStatusRequest);
     let mut command = KernelCommand::from_local_request_with_caller(
         "kernel-resources-self-notify-guard",
-        KernelCommandSource::LocalSocket,
+        KernelCommandSource::RelayClient,
         owner(),
         None,
         None,
@@ -920,32 +920,23 @@ async fn resource_feed_read_never_self_notifies_kernel_resource_changes() {
 #[tokio::test]
 async fn person_doc_feed_reads_sequence_without_durable_write_transaction() {
     let kernel = Kernel::new();
-    let (inbox, mut events) = kernel.start_feed().await;
+    let (inbox, mut events) = kernel.feed();
     let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], owner())
         .await
         .unwrap();
     assert!(refused.is_empty());
-    let initial = next_change(&mut events).await;
-    let KernelEvent::KernelResourceChanged {
-        body: KernelResourceChange::Snapshot { data },
-        ..
-    } = initial
-    else {
-        panic!("expected initial person_doc snapshot");
-    };
-    assert_eq!(data["sequence"], 0);
+    let (_, initial) = next_change(&mut events).await;
+    assert_eq!(initial["snapshot"]["data"]["sequence"], 0);
 
     // A real SyncPersonDoc write advances the sequence via the durable writer.
     kernel.sync_person_doc(100).await;
-    let updated = next_change(&mut events).await;
-    let KernelEvent::KernelResourceChanged {
-        body: KernelResourceChange::Snapshot { data },
-        ..
-    } = updated
-    else {
-        panic!("expected updated person_doc snapshot");
-    };
-    assert!(data["sequence"].as_u64().unwrap_or(0) >= 1);
+    let (_, updated) = next_change(&mut events).await;
+    assert!(
+        updated["snapshot"]["data"]["sequence"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
 
     // Repeated feed refreshes must read MAX(sequence) without invoking the
     // durable writer's BEGIN IMMEDIATE merge path.
