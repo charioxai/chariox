@@ -1006,14 +1006,97 @@ fn only_resource_changing_commands_signal_the_feed() {
     }
     for unrelated in [
         "credential.list",
+        "credential_list",
         "credential_vault.status",
+        "credential_vault_status",
+        "vault.item_get",
         "provider_account.list",
+        "provider_account.profile_status",
+        "machine_file.folder_sync_list",
+        "machine_file.folder_sync_status",
         "kernel_browser",
         "prompt.submit",
         "app.user_view.call",
     ] {
         assert!(!may_change_resources(unrelated), "{unrelated}");
     }
+}
+
+#[tokio::test]
+async fn resource_feed_read_never_self_notifies_kernel_resource_changes() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let request = LocalDaemonRequest::GetCredentialVaultStatus(GetCredentialVaultStatusRequest);
+    let mut command = KernelCommand::from_local_request_with_caller(
+        "kernel-resources-self-notify-guard",
+        KernelCommandSource::RelayClient,
+        owner(),
+        None,
+        None,
+        &request,
+    );
+    // Simulate a future FeedResource read whose command_type accidentally
+    // matches `CHANGING_COMMANDS` (e.g. an underscore read suffix): feed reads
+    // must never self-notify `kernel_resource_changes`.
+    command.command_type = "credential_vault.synthetic_read".into();
+    assert!(may_change_resources(&command.command_type));
+
+    kernel
+        .router
+        .dispatch_resource_feed_read(command.clone(), request.clone())
+        .await
+        .expect("resource feed read should succeed");
+    assert!(
+        !changes.has_changed().unwrap(),
+        "Feed::dispatch reads must never self-notify kernel_resource_changes"
+    );
+
+    kernel
+        .router
+        .dispatch(command, request)
+        .await
+        .expect("ordinary dispatch should succeed");
+    assert!(
+        changes.has_changed().unwrap(),
+        "ordinary changing commands must still notify kernel_resource_changes"
+    );
+}
+
+#[tokio::test]
+async fn person_doc_feed_reads_sequence_without_durable_write_transaction() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty());
+    let (_, initial) = next_change(&mut events).await;
+    assert_eq!(initial["snapshot"]["data"]["sequence"], 0);
+
+    // A real SyncPersonDoc write advances the sequence via the durable writer.
+    kernel.sync_person_doc(100).await;
+    let (_, updated) = next_change(&mut events).await;
+    assert!(
+        updated["snapshot"]["data"]["sequence"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Repeated feed refreshes must read MAX(sequence) without invoking the
+    // durable writer's BEGIN IMMEDIATE merge path.
+    let before_merges = crate::durable_state::DurableKernelStateStore::person_doc_merge_tx_count();
+    for _ in 0..5 {
+        kernel.router.kernel_resource_changes().notify();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        crate::durable_state::DurableKernelStateStore::person_doc_merge_tx_count(),
+        before_merges,
+        "FeedResource::PersonDoc refreshes must not enqueue BEGIN IMMEDIATE merge transactions"
+    );
 }
 
 #[test]

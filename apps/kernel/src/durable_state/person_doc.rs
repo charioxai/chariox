@@ -10,7 +10,12 @@
 //! when the store is first opened, and keeps each agent's last change so the
 //! agent can undo it after a restart.
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+
+#[cfg(test)]
+static MERGE_TX_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -96,6 +101,26 @@ impl std::fmt::Debug for PersonDocRequest {
 }
 
 impl DurableKernelStateStore {
+    /// Reads the newest person-document sequence without acquiring the durable
+    /// writer or deserializing entries (used by `kernel_resource_feed`'s
+    /// `person_doc` watch).
+    pub(crate) fn person_doc_sequence(&self) -> Result<u64, DaemonError> {
+        let connection = self.lock_connection("person_doc.sequence")?;
+        let sequence: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM person_doc_entries",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| state_error(error.to_string()))?;
+        Ok(u64::try_from(sequence).unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn person_doc_merge_tx_count() -> usize {
+        MERGE_TX_COUNT.load(Ordering::Relaxed)
+    }
+
     /// Merges `entries` into this copy and answers with its entries after
     /// `after`. Merging an entry already held stores nothing and takes no
     /// sequence.
@@ -160,6 +185,8 @@ pub(super) fn execute(connection: &mut Connection, request: PersonDocRequest) {
             agent_change,
             response,
         } => {
+            #[cfg(test)]
+            MERGE_TX_COUNT.fetch_add(1, Ordering::Relaxed);
             let result = (|| {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

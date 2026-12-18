@@ -36,6 +36,25 @@ impl CommandRouter {
         Ok(())
     }
 
+    /// Read-only fast path for `kernel_resource_feed`'s `person_doc` watch,
+    /// which only observes the current sequence and preview after running the
+    /// same authorization checks as `SyncPersonDoc`.
+    pub(super) fn person_doc_feed_sequence(
+        &self,
+        command: &KernelCommand,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.check_person_doc_owner(command)?;
+        let sequence = self
+            .runtime_state
+            .durable_state_store()
+            .person_doc_sequence()?;
+        Ok(LocalDaemonResponse::PersonDocSynced {
+            entries: Vec::new(),
+            sequence,
+            missing: Vec::new(),
+        })
+    }
+
     pub(super) fn sync_person_doc(
         &self,
         command: &KernelCommand,

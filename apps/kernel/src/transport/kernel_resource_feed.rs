@@ -70,7 +70,15 @@ const CHANGING_COMMANDS: [&str; 15] = [
     "project.delete",
     "machine_file.folder_sync_",
 ];
-const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
+const READ_COMMAND_SUFFIXES: [&str; 7] = [
+    ".list",
+    ".get",
+    ".status",
+    ".copy_offers",
+    "_list",
+    "_get",
+    "_status",
+];
 
 /// Whether a request of this command type may change what a feed shows.
 /// Changes no request makes reach clients on the unsignalled interval.
@@ -923,7 +931,9 @@ impl Feed {
         command.same_computer = self.same_computer;
         self.router
             .authorize_relay_collaborator_request(&command, &request)?;
-        self.router.dispatch(command, request).await
+        self.router
+            .dispatch_resource_feed_read(command, request)
+            .await
     }
 
     fn project(response: &crate::local::LocalDaemonResponse) -> Result<Value, DaemonError> {

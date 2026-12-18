@@ -443,31 +443,12 @@ mod tests {
     use chariox_app_runtime::publisher_trust::TrustDecision;
     use chariox_app_runtime::release_store::StageBudget;
 
-    struct ScratchDir(std::path::PathBuf);
-
-    impl ScratchDir {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "chariox-active-release-cache-{}-{:016x}",
-                std::process::id(),
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&root).unwrap();
-            Self(std::fs::canonicalize(root).unwrap())
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_and_uninstall()
     {
-        let scratch = ScratchDir::new();
-        let store = DurableKernelStateStore::open_owned(scratch.0.join("kernel.sqlite")).unwrap();
+        let scratch = crate::test_temp_dir::TestTempDir::new("active-release-cache");
+        let store =
+            DurableKernelStateStore::open_owned(scratch.path().join("kernel.sqlite")).unwrap();
         crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
 
         assert_eq!(store.active_release_verify_count(), 0);
