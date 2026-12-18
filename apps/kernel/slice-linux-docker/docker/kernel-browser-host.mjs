@@ -1291,7 +1291,8 @@ export class KernelBrowserHost {
       }
     }
     if (observation < this.observed) return this.tabState();
-    this.activeTarget = restored?.target_id ?? nativeActive;
+    const fallbackActive = !this.tabGroups && previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
+    this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
       this.holdWatchedBackground(previous);
@@ -2093,7 +2094,8 @@ export class KernelBrowserHost {
       catch (error) { throw /no target/i.test(error?.message) ? new UserDomainRefusal("stale_reference", "display_retired") : error; }
       this.pendingActive = null;
       // The answer names the Tab Chrome now shows: wait (bounded) until its own report agrees.
-      let confirmed = false;
+      // When the tabGroups extension is absent, Target.activateTarget already confirmed the activation.
+      let confirmed = !this.tabGroups;
       for (const end = performance.now() + (this.tabGroups ? SHOW_TAB_WAIT_MS : 0); performance.now() < end;) {
         if (confirmed = await this.nativeFront(tab).catch(() => true)) break;
         await delay(20);

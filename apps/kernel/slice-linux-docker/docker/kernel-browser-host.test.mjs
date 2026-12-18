@@ -6177,3 +6177,40 @@ test('row 1374: passive mirror leave/blur does not hijack pendingActive after fo
     host.browser.reconcile = origReconcile;
   }
 }));
+
+test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGroups extension is absent", () => using(async ({ host }) => {
+  await host.request({ op: "start" });
+  host.tabGroups = null;
+  const first = await host.request({ op: "open", url: "https://www.google.com/" });
+  const second = await host.request({ op: "open", url: "https://example.com/" });
+  const firstTab = host.tabs.get(first.tab_id);
+  const secondTab = host.tabs.get(second.tab_id);
+  host.activeTarget = firstTab.target_id;
+
+  // 1. Normal completing reconcile() path: show_tab and subsequent state/reconcile preserve second tab.
+  const shownNormal = await host.request({ op: "show_tab", tab_id: second.tab_id, generation: second.generation });
+  assert.equal(host.activeTarget, secondTab.target_id, "show_tab with normal reconcile must keep activeTarget on second tab without tabGroups");
+  assert.equal(shownNormal.active_tab_id, second.tab_id, "show_tab reply with normal reconcile must report second tab_id without tabGroups");
+
+  const afterReconcile = await host.reconcile();
+  assert.equal(host.activeTarget, secondTab.target_id, "subsequent reconcile without tabGroups must preserve activeTarget");
+  assert.equal(afterReconcile.active_tab_id, second.tab_id, "subsequent reconcile without tabGroups must preserve active_tab_id");
+
+  const afterState = await host.request({ op: "state" });
+  assert.equal(afterState.active_tab_id, second.tab_id, "subsequent state read without tabGroups must preserve active_tab_id");
+
+  // 2. Slow/timed-out reconcile() fallback path also reports newly activated tab immediately.
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = () => new Promise(() => {});
+  try {
+    const shownSlow = await host.request({ op: "show_tab", tab_id: first.tab_id, generation: first.generation });
+    assert.equal(host.activeTarget, firstTab.target_id, "show_tab with slow reconcile must update activeTarget without tabGroups");
+    assert.equal(shownSlow.active_tab_id, first.tab_id, "show_tab reply with slow reconcile must report first tab_id without tabGroups");
+  } finally {
+    host.browser.reconcile = origReconcile;
+  }
+
+  // 3. Closing the active tab without tabGroups drops the stale activeTarget instead of keeping a closed target.
+  await host.request({ op: "close", tab_id: first.tab_id, generation: first.generation });
+  assert.equal(host.activeTarget, null, "closing the active tab without tabGroups must not retain its closed target");
+}));
