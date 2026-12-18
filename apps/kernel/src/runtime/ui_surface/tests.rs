@@ -134,6 +134,17 @@ fn an_agent_can_open_an_installed_app_by_name_or_id() {
         .as_array()
         .unwrap();
     assert!(!dock_apps.iter().any(|app| app == "camera"));
+    for built_in in ["phone", "messages", "contacts", "store"] {
+        assert!(
+            dock_apps.iter().any(|app| app == built_in),
+            "app.open must declare built-in surface `{built_in}`: {dock_apps:?}"
+        );
+    }
+    assert!(
+        !open.description.contains("Phone"),
+        "app.open_installed description must not list built-in Phone: {}",
+        open.description
+    );
 }
 
 #[test]

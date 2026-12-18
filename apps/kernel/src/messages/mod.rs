@@ -101,7 +101,9 @@ impl MessagesService {
 
     pub async fn status(&self, owner_user_id: &str) -> Result<MessagesStatus, DaemonError> {
         let modem = self.backend.status().await?;
-        self.sms_capable.store(modem.sms_capable, Ordering::Relaxed);
+        if self.sms_capable.swap(modem.sms_capable, Ordering::Relaxed) != modem.sms_capable {
+            crate::transport::mcp_server::catalog_changed();
+        }
         let unread_count = self.store.sms_unread_count(owner_user_id)?;
         let rules = self.store.sms_rules(owner_user_id)?;
         Ok(MessagesStatus {
@@ -398,7 +400,9 @@ impl MessagesService {
         let rx = self.backend.subscribe_incoming().await?;
         // D-Bus accepts a match rule even when ModemManager has no SMS modem.
         let modem = self.backend.status().await?;
-        self.sms_capable.store(modem.sms_capable, Ordering::Relaxed);
+        if self.sms_capable.swap(modem.sms_capable, Ordering::Relaxed) != modem.sms_capable {
+            crate::transport::mcp_server::catalog_changed();
+        }
         Ok(rx)
     }
 
