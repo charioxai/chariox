@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 
 // Prompt defaults live only with the open dialog. The shared prompt shows its
 // bounded initial reply; answer results and the event journal never echo it.
+const BEFOREUNLOAD_DEFAULT_MESSAGE = "Leave site? Changes you made may not be saved.";
+
 export class BrowserDialogDefaults {
   constructor() {
     this.byTarget = new Map();
@@ -18,8 +20,10 @@ export class BrowserDialogDefaults {
       if (!["alert", "confirm", "prompt", "beforeunload"].includes(type)) return;
       let origin = "null";
       try { origin = new URL(url).origin; } catch { /* CDP may omit the initiating URL. */ }
+      const rawMessage = typeof text === "string" ? text.slice(0, 8192) : "";
+      const dialogMessage = type === "beforeunload" && !rawMessage.trim() ? BEFOREUNLOAD_DEFAULT_MESSAGE : rawMessage;
       this.dialogs.set(targetId, { dialog_id: randomUUID(), target_id: targetId,
-        document_id: documentId, kind: type, message: typeof text === "string" ? text.slice(0, 8192) : "", origin });
+        document_id: documentId, kind: type, message: dialogMessage, origin });
       if (message.params?.type === "prompt") {
         const text = message.params.defaultPrompt ?? "";
         const bounded = typeof text === "string" && text.length <= 2048 && Buffer.byteLength(text, "utf8") <= 2048;

@@ -244,6 +244,9 @@ pub(in crate::runtime) struct ProviderLoginProcessRecord {
     pub backend: ProviderLoginProcessBackend,
     pub operation: ProviderAuthProcessOperation,
     pub login_method: Option<String>,
+    /// True when this login started on a brand-new, never-authenticated managed profile
+    /// so duplicate-account rejection can delete it instead of leaving a broken profile.
+    pub cleanup_profile_on_duplicate: bool,
     pub opencode_console_before: Option<OpenCodeConsoleKeyFingerprints>,
     pub opencode_companion_synced: bool,
     pub setup_token: Option<ClaudeSetupTokenLogin>,
@@ -955,6 +958,7 @@ mod tests {
             backend: ProviderLoginProcessBackend::Terminal,
             operation: ProviderAuthProcessOperation::Login,
             login_method: None,
+            cleanup_profile_on_duplicate: false,
             opencode_console_before: None,
             opencode_companion_synced: false,
             setup_token: None,

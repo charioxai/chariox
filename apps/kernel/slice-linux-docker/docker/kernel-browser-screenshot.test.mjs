@@ -47,3 +47,58 @@ test('a screenshot that already has the layout size is captured once',async()=>{
  await KernelBrowserHost.prototype.screenshot.call(host,tab,null,true);
  assert.ok(calls.join()==='Page.captureScreenshot',calls.join());
 });
+
+test('Row 1097: top-level navigation cancels an orphaned Page.captureScreenshot and unblocks SampleLane and BrowserInputCapture for the next document', { timeout: 2000 }, async () => {
+ const { CdpConnection } = await import('./browser-controller-cdp.mjs');
+ const { SampleLane } = await import('./kernel-browser-sample-lane.mjs');
+ const { BrowserInputCapture } = await import('./browser-controller-input.mjs');
+ const listeners = new Map();
+ const sent = [];
+ const socket = {
+  readyState: 1,
+  addEventListener(type, fn) { const set = listeners.get(type) ?? new Set(); set.add(fn); listeners.set(type, set); },
+  send(raw) { sent.push(JSON.parse(raw)); },
+  close() { this.readyState = 3; },
+ };
+ const emit = (msg) => { for (const fn of listeners.get('message') ?? []) fn({ data: JSON.stringify(msg) }); };
+ const connection = new CdpConnection(socket, 60_000);
+ const inputCapture = new BrowserInputCapture();
+ const lane = new SampleLane();
+ // Pre-populate physical visibility so runTransient enters Page.captureScreenshot directly.
+ inputCapture.visibilityBySession.set('s', { visible: true });
+ let frame = { connection, sessionId: 's', frame: { id: 'top', loaderId: 'doc-1' } };
+ connection.subscribe((msg) => {
+  if (msg.method === 'Page.frameNavigated' && !msg.params?.frame?.parentId) {
+   frame = { connection, sessionId: 's', frame: msg.params.frame };
+  }
+ });
+ const browser = { connection, currentPageFrame: () => frame, fillTargets: new Map(), inputCapture };
+ const host = {
+  browser, generation: 1, scales: new Map([['tab', 1]]), viewport: () => ({ device_scale_factor: 1 }),
+  protection: { unknown: false, values: [], targets: [] }, compositors: new Map(),
+  sampleLane: () => lane, timing: () => {},
+ };
+ const tabDoc1 = { tab_id: 'tab', target_id: 'target', document_id: 'doc-1' };
+ const tabDoc2 = { tab_id: 'tab', target_id: 'target', document_id: 'doc-2' };
+ const clip = { x: 0, y: 0, width: 100, height: 100, scale: 1 };
+ // Start doc-1's capture (now stuck waiting on Chrome's dropped Page.captureScreenshot) and queue a second doc-1 capture behind it.
+ const firstDoc1 = KernelBrowserHost.prototype.screenshot.call(host, tabDoc1, clip, true, 'png', false, true);
+ const queuedDoc1 = KernelBrowserHost.prototype.screenshot.call(host, tabDoc1, clip, true, 'png', false, true);
+ while (!sent.some(m => m.method === 'Page.captureScreenshot')) await new Promise(r => setTimeout(r, 5));
+ assert.equal(sent.filter(m => m.method === 'Page.captureScreenshot').length, 1);
+ // Top-level navigation commits doc-2; Chrome never answers the doc-1 Page.captureScreenshot.
+ emit({ method: 'Page.frameNavigated', sessionId: 's', params: { frame: { id: 'top', loaderId: 'doc-2' } } });
+ await assert.rejects(firstDoc1, error => error.code === 'stale_document_reference');
+ await assert.rejects(queuedDoc1, error => error.code === 'stale_document_reference');
+ // Queued doc-1 capture must not have sent a redundant Page.captureScreenshot after navigation.
+ assert.equal(sent.filter(m => m.method === 'Page.captureScreenshot').length, 1);
+ // Now doc-2's exact capture proceeds immediately without waiting for doc-1's 60s timeout.
+ const doc2Shot = KernelBrowserHost.prototype.screenshot.call(host, tabDoc2, clip, true, 'png', false, true);
+ while (sent.filter(m => m.method === 'Page.captureScreenshot').length < 2) await new Promise(r => setTimeout(r, 5));
+ const doc2Req = sent.filter(m => m.method === 'Page.captureScreenshot')[1];
+ emit({ id: doc2Req.id, result: { data: pngHeader(100, 100) } });
+ const result = await doc2Shot;
+ assert.equal(result.document_id, 'doc-2');
+ assert.equal(result.width, 100);
+ await connection.close();
+});

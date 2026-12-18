@@ -25,6 +25,10 @@ pub enum VoiceCommand {
     SetVoice { voice: Option<String> },
     /// Selects a per-owner ISO 639-1 language code (`None` resets to default).
     SetLanguage { language: Option<String> },
+    /// Sets the person's live voice choice for calls and conversations (row 1053).
+    SetLiveVoice {
+        live_voice: crate::voice_capabilities::LiveVoiceSettings,
+    },
     /// Synthesizes text (stripped to spoken prose unless `raw` is true) and buffers PCM chunks.
     SpeakText {
         text: String,
@@ -67,7 +71,8 @@ pub struct VoiceRequest {
 pub struct VoiceCapabilityProvider {
     pub id: String,
     pub display_name: String,
-    pub agent_provider_id: Option<String>,
+    /// The Vault entry that holds the person's key for this service (`None` for services on this machine).
+    pub vault_key: Option<String>,
     pub capabilities: Vec<chariox_app_package::VoiceCapability>,
     pub local: bool,
     pub configured: bool,
@@ -76,12 +81,14 @@ pub struct VoiceCapabilityProvider {
 impl VoiceCapabilityProvider {
     pub fn from_descriptor(
         descriptor: &crate::voice_capabilities::VoiceProviderDescriptor,
+        owner_id: &str,
         configured: bool,
     ) -> Self {
         Self {
             id: descriptor.id.to_string(),
             display_name: descriptor.display_name.to_string(),
-            agent_provider_id: descriptor.agent_provider_id.map(str::to_string),
+            vault_key: (!descriptor.local)
+                .then(|| crate::voice_capabilities::duplex_vault_key(owner_id, descriptor.id)),
             capabilities: descriptor.capabilities.to_vec(),
             local: descriptor.local,
             configured,

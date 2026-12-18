@@ -1,4 +1,5 @@
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
+use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use zbus::Connection;
@@ -6,13 +7,21 @@ use zbus::Connection;
 /// A private `dbus-daemon` on a socket in the test's own directory, stopped on drop.
 pub(crate) struct PrivateBus {
     child: Child,
+    _dir: std::fs::File,
     pub(crate) address: String,
 }
 
 impl PrivateBus {
     pub(crate) fn start(dir: &std::path::Path, name: &str) -> Self {
         let socket = dir.join(name);
-        let address = format!("unix:path={}", socket.display());
+        // The isolated Vault environment can nest TMPDIR beyond the Unix socket
+        // path limit. Both the daemon and the client use the same short Linux path.
+        let handle = std::fs::File::open(dir).unwrap();
+        let address = format!(
+            "unix:path=/proc/{}/fd/{}/{name}",
+            std::process::id(),
+            handle.as_raw_fd()
+        );
         // The standard session config lists the host's activatable services, including its
         // address book. Only services supplied by the test should exist on this bus.
         let config = dir.join(format!("{name}.conf"));
@@ -46,7 +55,11 @@ impl PrivateBus {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        Self { child, address }
+        Self {
+            child,
+            address,
+            _dir: handle,
+        }
     }
 
     /// A machine whose system and session bus are both this bus and which has no device files.
@@ -92,4 +105,14 @@ impl Drop for PrivateBus {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[tokio::test]
+async fn wifi_bus_connects_inside_deep_vault_test_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("nested".repeat(20));
+    std::fs::create_dir(&dir).unwrap();
+    let bus = PrivateBus::start(&dir, "system");
+    let _service = bus.serve("org.freedesktop.NetworkManager").await;
+    assert!(dir.join("system").exists());
 }

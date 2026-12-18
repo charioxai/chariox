@@ -1,5 +1,7 @@
 // MP-08/MP-10/MP-11: a dense CDP screenshot temporarily enlarges the native
 // window. Admit native pixels only outside capture and compositor restoration.
+import { retireNativeStates } from './kernel-browser-native-worker.mjs';
+
 export class CapturePresentationFence {
   constructor(now = Date.now) { this.now = now; this.intervals = []; this.floor = -Infinity; this.waiters = new Set(); }
   bindOwner(owner, timing) { this.owner = owner; this.timing = timing; }
@@ -41,6 +43,9 @@ export class CapturePresentationFence {
   }
   async run(capture, restore) {
     const interval = { start: this.now(), end: Infinity }; this.intervals.push(interval);
+    // Row 532: retire active L3 direct leases and speculative auto-encode states synchronously
+    // before CDP screenshot starts so the native worker cannot publish transient X11 pixels.
+    retireNativeStates();
     try { return await capture(); }
     finally {
       try { await restore(); }
@@ -72,7 +77,9 @@ async function presentationWorld(owner, connection, sessionId) {
 export function fenceScreenshotPresentation(connection) {
   const send = connection.send.bind(connection), fence = new CapturePresentationFence();
   connection.presentationFence = fence;
-  connection.send = (method, params, sessionId, options) => method !== 'Page.captureScreenshot' ? send(method, params, sessionId, options) :
+  // A caller whose capture changes no presentation (viewport, native scale, no clip) says so: it neither opens an interval
+  // nor needs a restore proof, so a renderer too busy to prove one cannot leave the fence closed after it.
+  connection.send = (method, params, sessionId, options) => method !== 'Page.captureScreenshot' || options?.presentationUnchanged === true ? send(method, params, sessionId, options) :
     fence.run(() => send(method, params, sessionId, options), async () => {
       const at = performance.timeOrigin + performance.now();
       try {
@@ -92,7 +99,9 @@ export function fenceScreenshotPresentation(connection) {
           contextId = executionContextId;
         }
         const { result } = await send('Runtime.evaluate', { contextId, awaitPromise: true, returnByValue: true,
-          expression: 'new Promise(resolve => { setTimeout(() => resolve(false), 1000); requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))); })',
+          // Row 532: wait 5 animation frames so Viz finishes swapping the restored frame (including
+          // scrolled DPR 2 clips) to X11 before reopening native readback.
+          expression: 'new Promise(resolve => { setTimeout(() => resolve(false), 1000); let left = 5; const tick = () => --left <= 0 ? resolve(true) : requestAnimationFrame(tick); requestAnimationFrame(tick); })',
         }, sessionId);
         if (proof && !proof.current()) throw Error('MP-11: screenshot presentation owner retired');
         if (result?.value !== true) throw Error('MP-08/MP-10: screenshot presentation did not restore');

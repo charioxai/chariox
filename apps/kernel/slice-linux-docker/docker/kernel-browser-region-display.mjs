@@ -75,13 +75,15 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
    // every valid even crop (including a two-device-pixel opaque tile).
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},
    {timing:host.timing,encoder:new PortableEncoder()});
+  stream.viewFocused = command.focused !== false;
+  host.cpuGovernor?.register(stream.subscription_id, { focused: stream.viewFocused, parked: Boolean(stream.parked) });
   Object.assign(stream,{regionLease:lease,regionSource:source,regionTarget:target,regionWindow:window,regionOffset:offset,regionPlacement:placement,regionRelease:opened.releaseRender});
   const checks=regionChecks(host,stream,lease,window,opened);
   stream.regionCurrent=checks.regionCurrent;if(checks.regionInputCurrent)stream.regionInputCurrent=checks.regionInputCurrent;if(checks.regionFrameCurrent)stream.regionFrameCurrent=checks.regionFrameCurrent;
   const close=stream.close.bind(stream);let closing,offRetire;
   // Teardown closes the source and lease the stream holds now (a rebind replaced the first ones).
   stream.close=()=>closing??=(async()=>{
-   if(typeof offRetire==='function')offRetire();host.displays.delete(stream.subscription_id);stream.rebinding?.settle(false);
+   if(typeof offRetire==='function')offRetire();host.displays.delete(stream.subscription_id);host.cpuGovernor?.unregister(stream.subscription_id);stream.rebinding?.settle(false);
    try{
     const results=await Promise.allSettled([close(),stream.regionSource.close()]);
     const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);

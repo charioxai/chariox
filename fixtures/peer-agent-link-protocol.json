@@ -1,5 +1,5 @@
 {
-  "peer": 463,
+  "peer": 464,
   "requests": [
     {
       "kind": "peer_agent_message",
@@ -101,6 +101,20 @@
       }
     },
     {
+      "kind": "start_room_workflow",
+      "protocol_version": 0,
+      "request_id": "request-5",
+      "sender": {
+        "kernel_id": "kernel-a",
+        "room_id": "room-a",
+        "agent_id": "agent-a"
+      },
+      "room": "room-b",
+      "workflow_ref": "deploy",
+      "endpoint_ref": "default",
+      "prompt": "ship release"
+    },
+    {
       "kind": "deliver_peer_agent_outcome",
       "protocol_version": 0,
       "delivery_id": "delivery-1",
@@ -179,6 +193,18 @@
       "duplicate": true
     },
     {
+      "kind": "room_workflow_started",
+      "protocol_version": 0,
+      "duplicate": false,
+      "disposition": "invoked",
+      "workflow_run_id": "run-1",
+      "workflow_id": "workflow-1",
+      "workflow_alias": "deploy",
+      "endpoint_id": "endpoint-1",
+      "endpoint_alias": "default",
+      "status": "running"
+    },
+    {
       "kind": "peer_agent_outcome_ack",
       "protocol_version": 0,
       "ack": "unknown_subscription"
@@ -197,6 +223,14 @@
       "protocol_version": 0,
       "refusal": {
         "reason": "room_unavailable"
+      }
+    },
+    {
+      "kind": "peer_agent_refused",
+      "protocol_version": 0,
+      "refusal": {
+        "reason": "workflow_start_refused",
+        "message": "workflow `missing` was not found"
       }
     },
     {

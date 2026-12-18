@@ -335,10 +335,12 @@ pub(crate) async fn transfer_managed_context_package_with_resume(
             }
         }
     }
-    Err(outbound_error(
-        "timed out waiting for the target kernel to import managed context",
-        true,
-    ))
+    Err(DaemonError::ManagedContext {
+        code: "managed_context_target_stopped",
+        operation: "send managed context",
+        message: "timed out waiting for the target kernel to import managed context".to_string(),
+        retryable: true,
+    })
 }
 
 /// Arming has no effect on a target that is not connected, so it is safe to repeat until the

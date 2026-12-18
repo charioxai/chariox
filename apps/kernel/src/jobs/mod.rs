@@ -23,8 +23,19 @@ pub(crate) fn wrapper_command() -> Vec<String> {
 /// command (up to the exec argument limit) for admission history and listing display.
 pub(crate) fn wrap_command_for_wire(command: Vec<String>) -> Vec<String> {
     let mut wrapped = wrapper_command();
-    let room = crate::room_exec::MAX_COMMAND_ARGS.saturating_sub(wrapped.len());
-    wrapped.extend(command.into_iter().take(room));
+    let mut total_bytes: usize = wrapped.iter().map(String::len).sum();
+    for arg in command {
+        if wrapped.len() >= crate::room_exec::MAX_COMMAND_ARGS {
+            break;
+        }
+        if arg.len() > crate::room_exec::MAX_COMMAND_ARG_BYTES
+            || total_bytes.saturating_add(arg.len()) > crate::room_exec::MAX_COMMAND_TOTAL_BYTES
+        {
+            break;
+        }
+        total_bytes += arg.len();
+        wrapped.push(arg);
+    }
     wrapped
 }
 
@@ -44,5 +55,31 @@ pub(crate) fn unwrap_wire_command(command: &[String]) -> Option<&[String]> {
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_command_for_wire_preserves_157_args_and_bounds_total_bytes() {
+        let mut cmd = vec!["cargo".to_owned(), "test".to_owned()];
+        cmd.extend((1..=155).map(|i| format!("filter_{i:03}")));
+        assert_eq!(cmd.len(), 157);
+        let wrapped = wrap_command_for_wire(cmd.clone());
+        assert_eq!(unwrap_wire_command(&wrapped), Some(cmd.as_slice()));
+
+        // Oversized command (>256 KiB total) must still truncate safely under
+        // both MAX_COMMAND_ARGS and MAX_COMMAND_TOTAL_BYTES.
+        let mut huge = vec!["cargo".to_owned()];
+        huge.extend((0..100).map(|_| "z".repeat(4000)));
+        let wrapped_huge = wrap_command_for_wire(huge);
+        assert!(wrapped_huge.len() <= crate::room_exec::MAX_COMMAND_ARGS);
+        let total_bytes: usize = wrapped_huge.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= 256 * 1024,
+            "wrapped command exceeded 256 KiB: {total_bytes}"
+        );
     }
 }

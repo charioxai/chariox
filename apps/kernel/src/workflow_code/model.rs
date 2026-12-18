@@ -389,6 +389,8 @@ pub struct WorkflowRegistryEntryMetadata {
     #[serde(default)]
     pub created_by_agent_id: Option<String>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub source_scope: WorkflowRegistrySourceScope,
     pub source_kind: WorkflowRegistrySourceKind,
     pub source_path: String,
@@ -403,6 +405,14 @@ pub struct WorkflowRegistryEntryMetadata {
     pub summary: Option<WorkflowRegistryEntrySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters_schema: Option<Value>,
+}
+
+impl WorkflowRegistryEntryMetadata {
+    pub fn effective_version(&self) -> &str {
+        self.version
+            .as_deref()
+            .unwrap_or(self.source_sha256.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

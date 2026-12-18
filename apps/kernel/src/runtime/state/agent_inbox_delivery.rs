@@ -575,8 +575,20 @@ impl KernelRuntimeState {
             }
             self.record_agent_event_dispatch_result(&dispatch, &result)?;
             // The shared dispatch checks the target turn again at the native write: a turn that
-            // ended in between took nothing, and the row is pending again.
+            // ended in between took nothing, and the row is pending again. If the same turn is
+            // still active and explicitly refused steering (e.g. Antigravity paused on a
+            // background continuation or settling after Stop), defer the row for idle delivery
+            // instead of spinning on immediate steer retries.
             if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
+                if matches!(result, Err(DaemonError::ProviderPromptSteerRejected { .. }))
+                    && self
+                        .owned
+                        .prompt_dispatch_matches_active_prompt(&dispatch)
+                        .unwrap_or(false)
+                {
+                    self.defer_inbox_steer(room, agent, pending)?;
+                    return Ok(());
+                }
                 let error = result.err().map(|error| error.to_string());
                 self.deliver_skipped_steer_again(room, agent, pending, &dispatch, error.as_deref());
                 return Ok(());

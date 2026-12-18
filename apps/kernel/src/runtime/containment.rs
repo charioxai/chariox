@@ -610,9 +610,7 @@ mod macos {
     /// Whether `pid` is a child of this process that is not reaped yet,
     /// running or exited: then its PID names no other process. Never reaps.
     fn unreaped_child(pid: u32) -> bool {
-        let Ok(pid) = libc::id_t::try_from(pid) else {
-            return false;
-        };
+        let pid = libc::id_t::from(pid);
         loop {
             // SAFETY: siginfo_t is plain data the kernel fills; WNOWAIT leaves
             // an exited child unreaped.

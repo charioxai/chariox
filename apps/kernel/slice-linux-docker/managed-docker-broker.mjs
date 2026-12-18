@@ -68,8 +68,8 @@ const MAX_OUTPUT_BYTES = 64 * 1024
 const MAX_CREDENTIAL_BYTES = 2 * 1024 * 1024
 const MAX_CREDENTIAL_TOTAL_BYTES = 8 * 1024 * 1024
 const LINUX_O_PATH = 0x200000
-const PROVIDER_ACCOUNT_CREDENTIAL_PATH = /^\/home\/slice\/\.chariox\/daemon\/provider-accounts\/[A-Za-z0-9-]+\/(?:codex\/[A-Za-z0-9-]+\/codex\/auth\.json|opencode\/[A-Za-z0-9-]+\/data\/opencode\/auth\.json)$/
-const PROTECTED_PROVIDER_ACCOUNT_CREDENTIAL_PATH = /^\/var\/lib\/chariox\/slice-private\/provider-accounts\/[A-Za-z0-9-]+\/(?:codex\/[A-Za-z0-9-]+\/codex\/auth\.json|opencode\/[A-Za-z0-9-]+\/data\/opencode\/auth\.json)$/
+const PROVIDER_ACCOUNT_CREDENTIAL_PATH = /^\/home\/slice\/\.chariox\/daemon\/provider-accounts\/[A-Za-z0-9-]+\/(?:codex\/[A-Za-z0-9-]+\/codex\/auth\.json|opencode\/[A-Za-z0-9-]+\/data\/opencode\/auth\.json|antigravity\/[A-Za-z0-9-]+\/antigravity\/antigravity-acp\/antigravity-oauth-token)$/
+const PROTECTED_PROVIDER_ACCOUNT_CREDENTIAL_PATH = /^\/var\/lib\/chariox\/slice-private\/provider-accounts\/[A-Za-z0-9-]+\/(?:codex\/[A-Za-z0-9-]+\/codex\/auth\.json|opencode\/[A-Za-z0-9-]+\/data\/opencode\/auth\.json|antigravity\/[A-Za-z0-9-]+\/antigravity\/antigravity-acp\/antigravity-oauth-token)$/
 const SHARE_ROOT_INPUT = resolve(process.env.CHARIOX_SLICE_DOCKER_SHARE_ROOT ?? "/var/lib/chariox-slice-share")
 const SHARE_ROOT = existsSync(SHARE_ROOT_INPUT) ? realpathSync(SHARE_ROOT_INPUT) : SHARE_ROOT_INPUT
 const SOCKET_PATH = process.env.CHARIOX_SLICE_DOCKER_BROKER_SOCKET ?? "/var/lib/chariox-slice-share/.broker-private/control/control.sock"
@@ -146,6 +146,8 @@ const CREDENTIAL_ENVIRONMENT = new Set([
   "CHARIOX_SLICE_CLAUDE_JSON",
   "CHARIOX_SLICE_CLAUDE_SETTINGS",
   "CHARIOX_SLICE_CLAUDE_STATS",
+  "CHARIOX_SLICE_ANTIGRAVITY_OAUTH_TOKEN",
+  "CHARIOX_SLICE_ANTIGRAVITY_JETSKI_STATE",
   "CHARIOX_SLICE_GITHUB_TOKEN_FILE",
 ])
 const ROOM_BINDING_ENVIRONMENT = [
@@ -219,6 +221,9 @@ function fail(message) {
 // A saved archive whose bytes or metadata no longer match what was captured; quarantine moves it
 // aside, any other failure (missing, unreadable, obstructed) leaves it where it is.
 class HomeArchiveCorruption extends Error {}
+
+// A saved archive generation that was already moved aside to `<generation>.corrupt-<hex>`.
+class HomeArchiveAlreadyQuarantined extends Error {}
 
 function exactKeys(value, expected, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) fail(`${label} must be an object`)
@@ -902,9 +907,46 @@ function parseManagedHomeArchiveMetadata(text) {
   }
 }
 
+function findQuarantinedGeneration(candidate) {
+  const generationName = basename(dirname(candidate))
+  const backupDirectory = dirname(dirname(candidate))
+  let parent
+  try {
+    parent = pinnedSharedPath(backupDirectory, "managed saved home archive backup", "directory")
+  } catch {
+    return null
+  }
+  try {
+    const prefix = `${generationName}.corrupt-`
+    const match = readdirSync(parent.path)
+      .sort()
+      .find(
+        entry =>
+          entry.startsWith(prefix) &&
+          /^[0-9a-f]{16}$/.test(entry.slice(prefix.length)),
+      )
+    return match ? join(backupDirectory, match) : null
+  } finally {
+    closeSync(parent.fd)
+  }
+}
+
 async function inspectManagedHomeArchive(path) {
   const { candidate, relative } = managedHomeArchiveCoordinates(path)
-  const archive = pinnedSharedPath(candidate, "managed saved home archive", "file")
+  let archive
+  try {
+    archive = pinnedSharedPath(candidate, "managed saved home archive", "file")
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      if (findQuarantinedGeneration(candidate)) {
+        throw new HomeArchiveAlreadyQuarantined(
+          "managed saved home archive was already quarantined as corrupt",
+        )
+      }
+      fail("managed saved home archive is missing")
+    }
+    throw error
+  }
   let directory
   try {
     directory = pinnedSharedPath(dirname(candidate), "managed saved home archive generation", "directory")

@@ -128,9 +128,16 @@ impl Record {
         crate::jobs::TransferWorkspace::new(&self.workspace, self.transfer_root())
     }
 
-    pub(super) fn runs_for_lease(&self, wake: &AgentWake) -> bool {
-        // A worker executes in its backing room. The wake belongs to the home room.
-        self.room_id != wake.room_id
+    /// A job whose end is only saved, never reported to its wake, and which runs here: a worker's
+    /// job (it executes in its backing room; the wake belongs to the home room, which reads the
+    /// result through the lease) and an owner's job (no agent waits for it).
+    pub(super) fn saved_only(&self, wake: &AgentWake) -> bool {
+        self.room_id != wake.room_id || self.is_owners()
+    }
+
+    /// Started by the kernel's owner (`chariox jobs run`), not by an agent.
+    pub(super) fn is_owners(&self) -> bool {
+        self.room_id == crate::room_exec::KERNEL_SCOPE
     }
 
     /// The job asked for, holds or may still hold something on a remote machine.

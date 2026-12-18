@@ -4,10 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::agent_loop::{
-    normalize_call_pcm_for_whisper, resample_pcm16_linear, resolve_call_stt_language,
-    BufferCallAudioSink, CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn,
-    CallAudioDebugConfig, CallFuture, CallLoopEvent, CallTranscriber, LocalWhisperCallTranscriber,
-    OutboundFrameResult,
+    normalize_call_pcm, resample_pcm16_linear, BufferCallAudioSink, CallAgentConfig,
+    CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioDebugConfig, CallFuture,
+    CallLoopEvent, CallTranscriber, LocalCallTranscriber, OutboundFrameResult,
 };
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::modem::ModemCallDirection;
@@ -40,6 +39,7 @@ fn silence_frame_20ms() -> Vec<u8> {
 }
 
 struct MockTranscriber {
+    early: bool,
     responses: Mutex<VecDeque<String>>,
     received_bytes: Mutex<Vec<usize>>,
 }
@@ -47,6 +47,7 @@ struct MockTranscriber {
 impl MockTranscriber {
     fn new(responses: &[&str]) -> Self {
         Self {
+            early: false,
             responses: Mutex::new(responses.iter().map(|s| (*s).to_string()).collect()),
             received_bytes: Mutex::new(Vec::new()),
         }
@@ -58,6 +59,9 @@ impl MockTranscriber {
 }
 
 impl CallTranscriber for MockTranscriber {
+    fn early_decode(&self) -> bool {
+        self.early
+    }
     fn transcribe_16khz_pcm<'a>(&'a self, pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
         self.received_bytes
             .lock()
@@ -775,9 +779,10 @@ async fn live_call_agent_loop_piper_whisper_roundtrip_and_barge_in() {
     let dictation_dir = cache_root.join("dictation");
     let voice = VoiceSpec::default_en();
     let piper = Arc::new(PiperEngine);
-    let transcriber = Arc::new(
-        LocalWhisperCallTranscriber::from_dictation_dir(&dictation_dir).with_language("en"),
-    );
+    let transcriber = Arc::new(LocalCallTranscriber::for_phone_call(
+        crate::dictation::DictationService::new(dictation_dir.clone()),
+        "owner",
+    ));
     let responder = Arc::new(LiveCallResponder);
     let sink = Arc::new(BufferCallAudioSink::new());
 
@@ -1165,7 +1170,7 @@ async fn row1083_short_noise_burst_under_minimum_utterance_duration_is_dropped_b
 #[test]
 fn row1083_agc_lifts_quiet_speech_without_clipping_and_leaves_loud_speech_unchanged() {
     let mut quiet = vec![0.008_f32; 1600]; // ~-42 dBFS
-    let gain_db = normalize_call_pcm_for_whisper(&mut quiet);
+    let gain_db = normalize_call_pcm(&mut quiet);
     assert!(
         gain_db > 15.0 && gain_db <= 18.1,
         "expected ~+18 dB lift, got {gain_db}"
@@ -1173,59 +1178,20 @@ fn row1083_agc_lifts_quiet_speech_without_clipping_and_leaves_loud_speech_unchan
     assert!(quiet.iter().all(|s| s.abs() <= 0.90));
 
     let mut loud = vec![0.25_f32; 1600]; // -12 dBFS
-    assert_eq!(normalize_call_pcm_for_whisper(&mut loud), 0.0);
+    assert_eq!(normalize_call_pcm(&mut loud), 0.0);
 
     let mut near_silence = vec![0.0002_f32; 1600]; // -74 dBFS
-    assert_eq!(normalize_call_pcm_for_whisper(&mut near_silence), 0.0);
+    assert_eq!(normalize_call_pcm(&mut near_silence), 0.0);
 }
 
-#[test]
-fn row1083_language_resolves_from_dictation_then_voice_settings_with_auto_fallback() {
-    let dir = TestTempDir::new("row1083-lang");
-    let dictation_dir = dir.path().join("dictation");
-    let voice_dir = dir.path().join("voice");
-    std::fs::create_dir_all(&dictation_dir).unwrap();
-    std::fs::create_dir_all(&voice_dir).unwrap();
-
-    // Neither configured -> None (auto fallback).
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, Some("alice")),
-        None
-    );
-
-    // Voice language alone -> normalized primary subtag.
-    std::fs::write(
-        voice_dir.join("settings.json"),
-        r#"{"languages":{"alice":"en-US"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, Some("alice")).as_deref(),
-        Some("en")
-    );
-    // Single-owner fallback when owner_user_id is omitted.
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, None).as_deref(),
-        Some("en")
-    );
-
-    // Dictation language overrides voice language.
-    std::fs::write(
-        dictation_dir.join("settings.json"),
-        r#"{"languages":{"alice":"es"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        resolve_call_stt_language(&dictation_dir, &voice_dir, Some("alice")).as_deref(),
-        Some("es")
-    );
-}
-
-#[test]
-fn phone_uses_the_pinned_model_even_when_a_slower_model_is_present() {
+#[tokio::test]
+async fn phone_uses_the_pinned_model_even_when_a_slower_model_is_present() {
     let dir = TestTempDir::new("row1083-model");
     std::fs::write(dir.path().join("ggml-small-q5_1.bin"), b"stub").unwrap();
-    let transcriber = LocalWhisperCallTranscriber::for_phone_call(dir.path(), dir.path(), None);
+    let transcriber = LocalCallTranscriber::for_phone_call(
+        crate::dictation::DictationService::new(dir.path().into()),
+        "owner",
+    );
     assert!(transcriber.model_path().ends_with("ggml-base-q5_1.bin"));
 }
 
@@ -1291,4 +1257,105 @@ async fn row1083_call_scoped_debug_switch_writes_local_wav_only_when_enabled() {
     let wav_path = dump_dir.join("call-1083-on-u001.wav");
     let wav = std::fs::read(&wav_path).expect("debug WAV should be written when enabled");
     assert!(wav.len() > 44 && &wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE");
+}
+
+#[tokio::test]
+async fn phone_stt_overlaps_the_pause_and_discards_words_if_speech_resumes() {
+    let recognizer = Arc::new(MockTranscriber {
+        early: true,
+        ..MockTranscriber::new(&["unfinished", "complete"])
+    });
+    let responder = Arc::new(MockResponder::new(&["yes"]));
+    let mut session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "7",
+            "0",
+            "caller",
+            ModemCallDirection::Incoming,
+            PathBuf::from("/unused"),
+        ),
+        recognizer.clone(),
+        responder.clone(),
+        Arc::new(MockTtsEngine::new(22050, 500)),
+        Arc::new(BufferCallAudioSink::new()),
+    );
+    for attempt in 1..=2 {
+        for _ in 0..24 {
+            session
+                .feed_caller_frame(&speech_frame_20ms(9000), 1)
+                .await
+                .unwrap();
+        }
+        for _ in 0..12 {
+            session
+                .feed_caller_frame(&silence_frame_20ms(), 1)
+                .await
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            recognizer.received_bytes().len(),
+            attempt,
+            "start within 240 ms"
+        );
+        assert!(responder.seen_turns().is_empty());
+    }
+    for _ in 12..CALL_HANGOVER_FRAMES {
+        session
+            .feed_caller_frame(&silence_frame_20ms(), 1)
+            .await
+            .unwrap();
+    }
+    assert_eq!(recognizer.received_bytes().len(), 2);
+    let turns = responder.seen_turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].caller_transcript, "complete");
+}
+
+#[tokio::test]
+async fn phone_stt_caption_precedes_the_full_turn_without_prompting_the_agent() {
+    use super::agent_loop::VecTranscriptObserver;
+    let recognizer = Arc::new(MockTranscriber {
+        early: true,
+        ..MockTranscriber::new(&["a preview", "the whole turn"])
+    });
+    let responder = Arc::new(MockResponder::new(&["yes"]));
+    let observer = Arc::new(VecTranscriptObserver::new());
+    let mut session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "7",
+            "0",
+            "caller",
+            ModemCallDirection::Incoming,
+            PathBuf::from("/unused"),
+        ),
+        recognizer.clone(),
+        responder.clone(),
+        Arc::new(MockTtsEngine::new(22050, 500)),
+        Arc::new(BufferCallAudioSink::new()),
+    )
+    .with_transcript_observer(observer.clone());
+    for _ in 0..65 {
+        session
+            .feed_caller_frame(&speech_frame_20ms(9000), 1)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    let partial = observer.events();
+    assert_eq!(partial.len(), 1);
+    assert!(!partial[0].is_final);
+    assert_eq!(partial[0].text, "a preview");
+    assert!(responder.seen_turns().is_empty());
+    for _ in 0..CALL_HANGOVER_FRAMES {
+        session
+            .feed_caller_frame(&silence_frame_20ms(), 1)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        responder.seen_turns()[0].caller_transcript,
+        "the whole turn"
+    );
+    assert!(recognizer.received_bytes()[1] > recognizer.received_bytes()[0]);
 }

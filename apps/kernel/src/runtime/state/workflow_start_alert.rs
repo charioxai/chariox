@@ -102,6 +102,7 @@ impl KernelRuntimeState {
                 priority: PersonInboxPriority::High,
                 created_at_ms: crate::session::unix_epoch_ms(),
                 read: false,
+                seen_at_ms: None,
                 folded: 0,
             }
         };

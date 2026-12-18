@@ -838,7 +838,7 @@ impl KernelRuntimeState {
         }
     }
 
-    fn resume_idle_agent_trigger_queue(
+    pub(super) fn resume_idle_agent_trigger_queue(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -849,6 +849,15 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .state_parts(&session, agent_id);
         if active.is_some() || queued.is_empty() {
+            return Ok(());
+        }
+        if self
+            .owned
+            .agent_has_open_blocked_task(session_id, agent_id)?
+            || self
+                .owned
+                .agent_has_pending_remote_prompt_settlement(session_id, agent_id)?
+        {
             return Ok(());
         }
         if self

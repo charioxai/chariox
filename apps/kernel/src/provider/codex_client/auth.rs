@@ -457,30 +457,40 @@ fn epoch_to_ms(value: u64) -> u64 {
 
 pub(crate) fn codex_version() -> Result<String, DaemonError> {
     let executable = resolve_codex_executable()?;
-    let output = crate::provider::managed_isolated_utility_command(
-        executable.display().to_string(),
-        vec!["--version".to_string()],
-        BTreeMap::new(),
-        None,
+    crate::provider::cached_provider_version_probe(
         "codex:version",
-    )?
-    .bounded_output()
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "codex_version",
-        message: error.to_string(),
-    })?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !stdout.is_empty() {
-        return Ok(stdout);
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stderr.is_empty() {
-        return Ok(stderr);
-    }
-    Err(DaemonError::LocalTransport {
-        operation: "codex_version",
-        message: "codex returned no version text".to_string(),
-    })
+        &executable,
+        || {
+            let output = crate::provider::managed_isolated_utility_command(
+                executable.display().to_string(),
+                vec!["--version".to_string()],
+                BTreeMap::new(),
+                None,
+                "codex:version",
+            )?
+            .bounded_output()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "codex_version",
+                message: error.to_string(),
+            })?;
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                return Ok(stdout);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !stderr.is_empty() {
+                return Ok(stderr);
+            }
+            Err(DaemonError::LocalTransport {
+                operation: "codex_version",
+                message: "codex returned no version text".to_string(),
+            })
+        },
+        |message| DaemonError::LocalTransport {
+            operation: "codex_version",
+            message,
+        },
+    )
 }
 
 #[cfg(test)]

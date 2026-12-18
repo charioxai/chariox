@@ -235,7 +235,7 @@ fn queued_message(
 }
 
 /// Whether `e` is a timer wake, either directly from its payload or from its `agent_wakes` row.
-fn is_timer_event_in(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+pub(super) fn is_timer_event_in(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
     if e.is_timer_event() {
         return Ok(true);
     }

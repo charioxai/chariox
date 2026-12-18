@@ -26,6 +26,10 @@ sha2 = "0.10.8"
 thiserror = "2.0.12"
 tokio = { version = "1.44.2", features = ["io-util", "time", "sync", "macros", "net", "rt"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# mach_timebase_info: libc deprecated its Mach bindings for mach2, which wasmtime already locks.
+mach2 = "0.6.0"
+
 [dev-dependencies]
 png = "0.17.16"
 chariox-app-wit = { path = "../app-wit" }

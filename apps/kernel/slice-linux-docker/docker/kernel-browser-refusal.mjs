@@ -77,3 +77,25 @@ export class ResizeRefusal extends Error {
     if (cause !== undefined) this.cause = cause;
   }
 }
+
+const isProgramError = error =>
+  error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError || error instanceof RangeError;
+const transientTabGroupsMessages = new Set([
+  'MP-11: kernel tab-groups extension unavailable',
+  'MP-11: kernel tab-groups extension failed',
+  'MP-11: native state observer closed',
+]);
+const transientTargetGonePattern =
+  /No target with given id|No target with id|No browser window found|Target closed|Session with given id not found|No tab with id|No window with id|Tabs cannot be edited right now/i;
+
+// True when a tab-groups extension or Browser.getWindowForTarget failure comes from a
+// transient service-worker reload or closed-tab race rather than cancellation, browser disconnect, or a bug.
+export function isTransientTabGroupsError(error, { stale = false, connection = null } = {}) {
+  if (!error || error instanceof UserDomainRefusal || isProgramError(error)) return false;
+  if (error.code === 'browser_action_cancelled' || error.code === 'browser_cdp_disconnected') return false;
+  if (connection?.isOpen?.() === false) return false;
+  if (error.code === 'browser_target_not_found') return true;
+  const message = typeof error.message === 'string' ? error.message : '';
+  if (transientTabGroupsMessages.has(message) || transientTargetGonePattern.test(message)) return true;
+  return stale === true;
+}

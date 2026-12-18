@@ -49,7 +49,7 @@ import {
   BrowserHistoryError,
   navigateBrowserHistory,
 } from "./browser-controller-history.mjs";
-import { BrowserPagePermissions } from './browser-page-permissions.mjs';
+import { BLOCKED_BROWSER_PERMISSIONS, BrowserPagePermissions } from './browser-page-permissions.mjs';
 import { BrowserPageFonts } from './browser-page-fonts.mjs';
 import { BrowserDialogDefaults } from "./browser-controller-dialogs.mjs";
 import { applyBrowserBar } from "./browser-controller-bar.mjs";
@@ -145,7 +145,11 @@ export class BrowserCdpClient {
     this.targetSessionAttempts = new Map();
     this.targetsBySession = new Map();
     this.targetsByFrame = new BrowserFrameTargets();
-    this.frameSessions = new BrowserFrameSessions(this.targetsByFrame, (id) => this.targetsBySession.get(id));
+    this.frameSessions = new BrowserFrameSessions(
+      this.targetsByFrame,
+      (id) => this.targetsBySession.get(id),
+      (connection, sessionId) => this.pagePermissions?.installBlockedMediaOnly(connection, sessionId),
+    );
     this.targetsByDownload = new Map();
     this.downloads = new Map();
     this.passiveCapture = new BrowserPassiveCapture();
@@ -1571,6 +1575,7 @@ export class BrowserCdpClient {
           permission: rawRequest?.permission,
           setting: rawRequest?.setting,
           signal,
+          blockedPermissions: this.pagePermissions ? BLOCKED_BROWSER_PERMISSIONS : null,
         }),
       };
     } catch (error) {
@@ -1748,8 +1753,11 @@ export class BrowserCdpClient {
     }
     // Navigation start, not loading start: fragment and pushState navigations also start loading but keep the document.
     if (message?.method === "Page.frameStartedNavigating") {
-      const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
-      if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
+      const navType = message.params?.navigationType;
+      if (navType !== "sameDocument" && navType !== "historySameDocument") {
+        const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
+        if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
+      }
     }
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
@@ -1994,6 +2002,9 @@ export class CdpConnection {
       this.dispatchEvent(message);
       if (message.method === "Target.detachedFromTarget") this.failSession(message.params?.sessionId);
       if (message.method === "Inspector.targetCrashed") this.failSession(message.sessionId);
+      if (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
+        this.failSessionMethods(message.sessionId, "Page.captureScreenshot", "Inspected target navigated or closed");
+      }
     }
     if (!Number.isSafeInteger(message?.id)) {
       return;
@@ -2025,6 +2036,19 @@ export class CdpConnection {
       this.pending.delete(id);
       clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: Target closed`));
+    }
+  }
+
+  // Headless Chromium can drop an in-flight Page.captureScreenshot when the top-level
+  // document navigates instead of answering it; fail it at once so SampleLane and
+  // BrowserInputCapture do not sit wedged until the 5s CDP timeout across the new document.
+  failSessionMethods(sessionId, method, reason) {
+    if (typeof sessionId !== "string") return;
+    for (const [id, pending] of this.pending) {
+      if (pending.sessionId !== sessionId || pending.method !== method) continue;
+      this.pending.delete(id);
+      clearTimeout(pending.timeout);
+      pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: ${reason}`));
     }
   }
 

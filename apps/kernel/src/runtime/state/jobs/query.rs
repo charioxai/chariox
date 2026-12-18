@@ -118,7 +118,7 @@ impl KernelRuntimeState {
     }
 
     /// The saved job headers of `agent` in `room`.
-    fn own_headers(&self, room: &str, agent: &str) -> Vec<summary::Summary> {
+    pub(super) fn own_headers(&self, room: &str, agent: &str) -> Vec<summary::Summary> {
         summary::read(self, room)
             .into_iter()
             .filter(|header| header.view.agent_id == agent)
@@ -126,7 +126,7 @@ impl KernelRuntimeState {
     }
 
     /// The jobs of `headers`, oldest first, and the job of each live exec.
-    fn jobs_of(
+    pub(super) fn jobs_of(
         headers: Vec<summary::Summary>,
     ) -> (Vec<crate::local::JobView>, BTreeMap<String, String>) {
         let execs = headers

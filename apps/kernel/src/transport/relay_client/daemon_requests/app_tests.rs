@@ -281,6 +281,7 @@ async fn app_relay_replays_reauthorize_the_owner_and_read_current_installations(
                     icon: None,
                     window_mode: None,
                     links: Vec::new(),
+                    has_view: true,
                 },
                 now_ms: 1,
             },
@@ -736,6 +737,7 @@ async fn uninstall_replay() {
                     icon: None,
                     window_mode: None,
                     links: Vec::new(),
+                    has_view: true,
                 },
                 now_ms: 1,
             },
@@ -1804,6 +1806,7 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         origin_name: None,
         grant_id: "grant-that-lives-at-the-origin".into(),
         harness: "claude".into(),
+        assistant: false,
     };
     let outcome = dispatch_on_behalf_of(
         &router,
@@ -1832,4 +1835,403 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         state.closed_decision_via_for_test(&grant, "gateway-pick"),
         "external_agent"
     );
+}
+
+// Row 1177: the person's own frontend channels (here their App views) that a gateway forwards for
+// an agent are that agent's on this kernel, never the person's: refused as from an agent. Only
+// the person's own gateway grant (`owner:`) reaches them as the person. Before, an agent that
+// named another machine ran its App call there as the person, with none of the App's cards.
+#[tokio::test]
+async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
+    let root = TestRoot::new();
+    let app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    // This kernel's owner, whose views they are.
+    let owner = "alice".to_owned();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let forward = |grant_id: &str, command_id: &str| {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "codex".into(),
+            assistant: false,
+        };
+        // The paired gateway's terminal class, as a forwarded request arrives.
+        let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
+        terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+        let router = &router;
+        let command_id = command_id.to_owned();
+        async move {
+            dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                terminal,
+                LocalDaemonRequest::ListUserAppViews(crate::local::ListUserAppViewsRequest {}),
+                Some(command_id),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await
+        }
+    };
+    for agent in [
+        "reach:provider-run-1",
+        "sudo:window-1",
+        "grant-of-an-external-agent",
+    ] {
+        match forward(agent, &format!("views-{agent}")).await {
+            RelayDispatchOutcome::RelayError(error) => assert!(
+                error.code.contains("user_domain") || error.message.contains("User-domain"),
+                "{agent}: {} {}",
+                error.code,
+                error.message
+            ),
+            _ => panic!("{agent}: an agent's forwarded App-view request ran as the person"),
+        }
+    }
+    if let RelayDispatchOutcome::RelayError(error) =
+        forward(&format!("owner:{owner}"), "views-owner").await
+    {
+        panic!(
+            "the person's own forwarded request is theirs: {} {}",
+            error.code, error.message
+        );
+    }
+}
+
+// Row 1176: an App-view request the origin forwards with `assistant` (its word that the sender is
+// one of the owner's assistants, from its own record) is the remote assistant's: admitted to the
+// person's App views, its call through the gated path. The flag from anything but an agent's run
+// (`reach:`) changes nothing.
+#[tokio::test]
+async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
+    let root = TestRoot::new();
+    let app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let owner = "alice".to_owned();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let forward = |grant_id: &str, assistant: bool, request: LocalDaemonRequest| {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "codex".into(),
+            assistant,
+        };
+        let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
+        terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+        let router = &router;
+        let command_id = format!("assistant-{grant_id}-{}", rand::random::<u32>());
+        async move {
+            dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                terminal,
+                request,
+                Some(command_id),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await
+        }
+    };
+    let list = || LocalDaemonRequest::ListUserAppViews(crate::local::ListUserAppViewsRequest {});
+    match forward("reach:provider-run-1", true, list()).await {
+        RelayDispatchOutcome::Response(listed) => {
+            assert!(listed.get("UserAppViewsListed").is_some(), "{listed}")
+        }
+        RelayDispatchOutcome::RelayError(error) => panic!(
+            "the assistant reaches the person's App views: {} {}",
+            error.code, error.message
+        ),
+    }
+    if let RelayDispatchOutcome::Response(value) =
+        forward("grant-of-an-external-agent", true, list()).await
+    {
+        panic!("the flag from a non-agent grant changes nothing: {value}");
+    }
+    let call = LocalDaemonRequest::CallUserAppView(
+        serde_json::from_value(serde_json::json!({
+            "view_id": "no-such-view", "method": "read", "input": {}
+        }))
+        .unwrap(),
+    );
+    match forward("reach:provider-run-1", true, call).await {
+        RelayDispatchOutcome::Response(called) => assert_eq!(
+            called["UserAppViewCallResult"]["error"]["code"], "unknown_view",
+            "{called}"
+        ),
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("the call is answered: {} {}", error.code, error.message)
+        }
+    }
+}
+
+/// Row 1176 review: a remote assistant's App call runs in the gateway's receipt ledger, so a
+/// retried delivery of one command id is answered from its receipt (one effect) and the origin
+/// can ask what happened.
+#[tokio::test]
+async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
+    let root = TestRoot::new();
+    let app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let owner = "alice".to_owned();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let on_behalf_of = crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: "reach:provider-run-1".into(),
+        harness: "codex".into(),
+        assistant: true,
+    };
+    let forward = |command_id: &str, request: LocalDaemonRequest| {
+        let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
+        terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+        let (router, on_behalf_of, command_id) = (&router, &on_behalf_of, command_id.to_owned());
+        async move {
+            dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                terminal,
+                request,
+                Some(command_id),
+                &CommandResultCache::default(),
+                on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await
+        }
+    };
+    let call = || {
+        LocalDaemonRequest::CallUserAppView(
+            serde_json::from_value(serde_json::json!({
+                "view_id": "no-such-view", "method": "read", "input": {}
+            }))
+            .unwrap(),
+        )
+    };
+    let answer = |outcome: RelayDispatchOutcome| match outcome {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("the call is answered: {} {}", error.code, error.message)
+        }
+    };
+    let first = answer(forward("assistant-call-1", call()).await);
+    let again = answer(forward("assistant-call-1", call()).await);
+    assert_eq!(
+        first, again,
+        "a retried delivery is answered from its receipt"
+    );
+    let status = answer(
+        forward(
+            "status-1",
+            LocalDaemonRequest::GetGatewayCommandStatus(
+                crate::local::GetGatewayCommandStatusRequest {
+                    command_id: "assistant-call-1".into(),
+                },
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        status["GatewayCommandStatus"]["status"]["state"], "ran",
+        "the origin can ask what happened: {status}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_forwarded_agent_messages_send_and_set_rules_are_refused() {
+    use crate::local::{
+        MessagesAgentRef, MessagesCommand, MessagesRequest, MessagesRules, SmsAutoReplyMode,
+        SmsContactRule, SmsRule,
+    };
+
+    let root = TestRoot::new();
+    let workspace = crate::test_support::TestWorktree::new("gateway-messages-human-only");
+    let mut app = crate::test_support::bootstrap_authenticated_app(root.config()).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_owner_user_id(&owner))
+        .unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let state = router.runtime_state();
+    let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+        "mock-modem",
+    ));
+    state.set_messages_backend(Arc::clone(&backend) as _);
+
+    let send_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::Send {
+            to: "+15550000999".into(),
+            body: "Spoofed over gateway".into(),
+        },
+    });
+    let set_rules_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::SetRules {
+            rules: MessagesRules {
+                default_rule: SmsRule {
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                },
+                contact_rules: vec![SmsContactRule {
+                    peer: "+15550000999".into(),
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                }],
+                default_agent: Some(MessagesAgentRef {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                }),
+            },
+        },
+    });
+    let propose_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::ProposeAgentReply {
+            thread_id: "sms-thread-1".into(),
+            body: "Spoofed proposal".into(),
+        },
+    });
+
+    // Target half (dispatch_on_behalf_of): reach:<run>, sudo:<win>, and ExternalAgent grants
+    // must all fail closed with HumanOnly, sending 0 SMS and leaving rules untouched.
+    for grant_id in [
+        "reach:remote-run-1",
+        "sudo:remote-window-1",
+        "grant-that-lives-at-the-origin",
+    ] {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+        };
+        for (label, req) in [
+            ("send", send_req.clone()),
+            ("set_rules", set_rules_req.clone()),
+            ("propose", propose_req.clone()),
+        ] {
+            let outcome = dispatch_on_behalf_of(
+                &router,
+                &AtomicU64::new(1),
+                KernelCaller::for_relay_request(Some(caller(&owner)))
+                    .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+                req,
+                Some(format!("gw-{grant_id}-{label}")),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await;
+            match outcome {
+                RelayDispatchOutcome::RelayError(error) => {
+                    assert_eq!(
+                        error.code,
+                        crate::runtime::kernel_access::Refusal::HumanOnly.code(),
+                        "{grant_id} {label}: unexpected error {error:?}"
+                    );
+                }
+                RelayDispatchOutcome::Response(value) => {
+                    panic!("{grant_id} {label} must be refused, got response: {value}");
+                }
+            }
+        }
+    }
+
+    assert!(
+        backend.sent_messages().is_empty(),
+        "gateway-forwarded agent sends must send 0 SMS"
+    );
+    let saved_rules = state.messages_service().get_rules(&owner).unwrap();
+    assert_eq!(saved_rules.default_rule.mode, SmsAutoReplyMode::Off);
+    assert!(saved_rules.contact_rules.is_empty());
+
+    // Gateway-forwarded agent Messages reads (Status, ListThreads) succeed while writes stay refused.
+    for grant_id in ["reach:remote-run-1", "grant-that-lives-at-the-origin"] {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+        };
+        let status_outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            LocalDaemonRequest::Messages(MessagesRequest {
+                command: MessagesCommand::Status,
+            }),
+            Some(format!("gw-{grant_id}-status")),
+            &CommandResultCache::default(),
+            &on_behalf_of,
+            "paired-gateway-key",
+        )
+        .await;
+        match status_outcome {
+            RelayDispatchOutcome::Response(value) => {
+                assert_eq!(
+                    value["Messages"]["result"]["status"]["sms_capable"], true,
+                    "{grant_id} status response: {value}"
+                );
+            }
+            RelayDispatchOutcome::RelayError(error) => {
+                panic!("{grant_id} Status read must succeed, got error: {error:?}");
+            }
+        }
+
+        let list_outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            LocalDaemonRequest::Messages(MessagesRequest {
+                command: MessagesCommand::ListThreads {
+                    limit: None,
+                    before_ms: None,
+                },
+            }),
+            Some(format!("gw-{grant_id}-list")),
+            &CommandResultCache::default(),
+            &on_behalf_of,
+            "paired-gateway-key",
+        )
+        .await;
+        match list_outcome {
+            RelayDispatchOutcome::Response(value) => {
+                assert!(
+                    value["Messages"]["result"]["threads"].is_array(),
+                    "{grant_id} ListThreads response: {value}"
+                );
+            }
+            RelayDispatchOutcome::RelayError(error) => {
+                panic!("{grant_id} ListThreads read must succeed, got error: {error:?}");
+            }
+        }
+    }
+
+    // Origin half (authorize_gateway_request): ExternalAgent grant is refused, while owner: stays allowed.
+    let grant = state.insert_access_grant_for_test(session.id());
+    for req in [&send_req, &set_rules_req, &propose_req] {
+        let err = state
+            .authorize_gateway_request(&grant, req)
+            .expect_err("origin gateway must refuse ExternalAgent Messages writes");
+        assert_eq!(
+            crate::runtime::kernel_access::Refusal::of(&err),
+            crate::runtime::kernel_access::Refusal::HumanOnly
+        );
+        let owner_grant = format!(
+            "{}{owner}",
+            crate::runtime::state::reach::OWNER_GRANT_PREFIX
+        );
+        assert!(
+            state.authorize_gateway_request(&owner_grant, req).is_ok(),
+            "owner gateway grant must remain allowed"
+        );
+    }
 }

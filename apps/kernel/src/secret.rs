@@ -381,8 +381,78 @@ impl RuntimeSecretService {
                 format!("invalid url: {error}"),
             )
         })?;
-        self.ensure_host_allowed(credential, &target)?;
+        if credential
+            .metadata
+            .as_ref()
+            .and_then(|m| m.use_binding.as_ref())
+            .is_some()
+        {
+            let origin = crate::config::vault_use::vault_origin(target.as_str())?;
+            self.http_injection_for_origin(credential, &origin)?;
+        } else {
+            self.ensure_host_allowed(credential, &target)?;
+        }
         Ok((credential, target))
+    }
+
+    pub(crate) fn http_vault_target(
+        &self,
+        credential_id: &str,
+        url: &str,
+    ) -> Result<crate::config::VaultUseTarget, DaemonError> {
+        let origin = crate::config::vault_use::vault_origin(url)?;
+        if let Ok(credential) = self.credential(credential_id) {
+            if let Some(binding) = credential
+                .metadata
+                .as_ref()
+                .and_then(|m| m.use_binding.as_ref())
+            {
+                if let Some(found) = binding.all_targets().find(|t| {
+                    matches!(t, crate::config::VaultUseTarget::HttpHeader { origin: bound, .. } if bound == &origin)
+                }) {
+                    return Ok(found.clone());
+                }
+            }
+        }
+        Ok(crate::config::VaultUseTarget::Site { origin })
+    }
+
+    fn http_injection_for_origin<'a>(
+        &self,
+        credential: &'a UserCredentialConfig,
+        origin: &str,
+    ) -> Result<std::borrow::Cow<'a, UserCredentialInjectionConfig>, DaemonError> {
+        let Some(binding) = credential
+            .metadata
+            .as_ref()
+            .and_then(|m| m.use_binding.as_ref())
+        else {
+            return Ok(std::borrow::Cow::Borrowed(&credential.injection));
+        };
+        binding.validate()?;
+        if let Some(crate::config::VaultUseTarget::HttpHeader { name, value, .. }) =
+            binding.all_targets().find(|t| {
+                matches!(t, crate::config::VaultUseTarget::HttpHeader { origin: bound, .. } if bound == origin)
+            })
+        {
+            return Ok(std::borrow::Cow::Owned(
+                UserCredentialInjectionConfig::Header {
+                    name: name.clone(),
+                    value: value.clone(),
+                },
+            ));
+        }
+        if matches!(&binding.target, crate::config::VaultUseTarget::Site { origin: bound } if bound == origin)
+            && is_http_injection(&credential.injection)
+        {
+            return Ok(std::borrow::Cow::Borrowed(&credential.injection));
+        }
+        Err(secret_error(
+            "credential_policy",
+            VaultKind::refusal_for(credential, UserCredentialUse::Http).unwrap_or_else(|| {
+                "this Vault entry was created for a different use; add an http_header use with `vault uses add` via chariox.room.run_command (see chariox.commands.docs) or create a separate entry for this destination".into()
+            }),
+        ))
     }
 
     /// An owner may bind a Vault entry to an App's credentialed destination
@@ -395,7 +465,9 @@ impl RuntimeSecretService {
     ) -> Result<&UserCredentialConfig, DaemonError> {
         let (credential, _) =
             self.validate_http_request_target(credential_id, &format!("{origin}/"))?;
-        match &credential.injection {
+        let canonical = crate::config::vault_use::vault_origin(origin)?;
+        let injection = self.http_injection_for_origin(credential, &canonical)?;
+        match injection.as_ref() {
             UserCredentialInjectionConfig::Header { name, .. }
                 if name.eq_ignore_ascii_case("authorization") =>
             {
@@ -418,7 +490,9 @@ impl RuntimeSecretService {
         origin: &str,
     ) -> Result<Zeroizing<String>, DaemonError> {
         let credential = self.validate_app_account(credential_id, origin)?;
-        let UserCredentialInjectionConfig::Header { value, .. } = &credential.injection else {
+        let canonical = crate::config::vault_use::vault_origin(origin)?;
+        let injection = self.http_injection_for_origin(credential, &canonical)?;
+        let UserCredentialInjectionConfig::Header { value, .. } = injection.as_ref() else {
             unreachable!("validate_app_account checked the injection");
         };
         let secret = Zeroizing::new(self.resolve_secret(credential)?);
@@ -469,7 +543,10 @@ impl RuntimeSecretService {
                 if !allowed {
                     return Err(secret_error(
                         "app_tcp_account",
-                        format!("credential `{credential_id}` is not allowed for host `{host}`"),
+                        format!(
+                            "credential `{credential_id}` is not allowed for host `{host}` (bound to {})",
+                            credential.allowed_hosts.join(", "),
+                        ),
                     ));
                 }
             }
@@ -532,8 +609,19 @@ impl RuntimeSecretService {
         let mut headers = request.headers;
         let body = request_body(request.body_text, request.body_json)?;
         let mut target = target;
+        let injection = if credential
+            .metadata
+            .as_ref()
+            .and_then(|m| m.use_binding.as_ref())
+            .is_some()
+        {
+            let origin = crate::config::vault_use::vault_origin(target.as_str())?;
+            self.http_injection_for_origin(credential, &origin)?
+        } else {
+            std::borrow::Cow::Borrowed(&credential.injection)
+        };
 
-        match &credential.injection {
+        match injection.as_ref() {
             UserCredentialInjectionConfig::Header { name, value } => {
                 let value = value.replace("${secret}", &secret);
                 boundary.add(&value);
@@ -582,6 +670,12 @@ impl RuntimeSecretService {
                         "credential `{}` is configured for terminal input",
                         credential.id
                     ),
+                ));
+            }
+            UserCredentialInjectionConfig::Wifi => {
+                return Err(secret_error(
+                    "http_request_with_credential",
+                    "A Wi-Fi password can only join its network.".into(),
                 ));
             }
             UserCredentialInjectionConfig::Env | UserCredentialInjectionConfig::File => {
@@ -720,10 +814,11 @@ impl RuntimeSecretService {
         use crate::config::VaultUseTarget;
         target.validate()?;
         let requested = match target {
-            VaultUseTarget::CommandEnvironment { .. } | VaultUseTarget::CommandStdin { .. } => {
-                UserCredentialUse::Env
-            }
+            VaultUseTarget::CommandEnvironment { .. }
+            | VaultUseTarget::CommandStdin { .. }
+            | VaultUseTarget::MachineLogin { .. } => UserCredentialUse::Env,
             VaultUseTarget::File { .. } => UserCredentialUse::File,
+            VaultUseTarget::Wifi { .. } => UserCredentialUse::Wifi,
             _ => {
                 return Err(secret_error(
                     "credential_policy",
@@ -741,14 +836,26 @@ impl RuntimeSecretService {
             }
         })?;
         self.ensure_use_allowed(credential, requested)?;
-        if !matches!(
-            credential.injection,
-            UserCredentialInjectionConfig::Env | UserCredentialInjectionConfig::File
-        ) {
-            return Err(secret_error(
-                "credential_policy",
-                "this credential is not configured for workspace commands or files".into(),
-            ));
+        if requested == UserCredentialUse::Wifi {
+            if !matches!(credential.injection, UserCredentialInjectionConfig::Wifi)
+                || !matches!(credential.source, UserCredentialSourceConfig::Vault { .. })
+            {
+                return Err(secret_error(
+                    "credential_policy",
+                    "Choose a Wi-Fi password from the Vault.".into(),
+                ));
+            }
+        } else {
+            let injection_ok = matches!(
+                credential.injection,
+                UserCredentialInjectionConfig::Env | UserCredentialInjectionConfig::File
+            ) || binding.extra_targets.iter().any(|extra| extra == target);
+            if !injection_ok {
+                return Err(secret_error(
+                    "credential_policy",
+                    "this credential is not configured for workspace commands or files".into(),
+                ));
+            }
         }
         Ok(credential)
     }
@@ -866,6 +973,49 @@ impl RuntimeSecretService {
     ) -> Result<&UserCredentialConfig, DaemonError> {
         let credential = self.credential(credential_id)?;
         self.ensure_use_allowed(credential, UserCredentialUse::Browser)?;
+        let target = url::Url::parse(target_url).map_err(|error| {
+            secret_error(
+                "browser_secret_input",
+                format!("invalid browser target url: {error}"),
+            )
+        })?;
+        if let Some(binding) = credential
+            .metadata
+            .as_ref()
+            .and_then(|m| m.use_binding.as_ref())
+        {
+            let origin = crate::config::vault_use::vault_origin(target.as_str())?;
+            if matches!(credential.injection, UserCredentialInjectionConfig::Totp(_)) {
+                binding.require(&crate::config::VaultUseTarget::Totp { origin })?;
+            } else if binding.value_kind == crate::config::VaultValueKind::PaymentCard {
+                binding.require(&crate::config::VaultUseTarget::Site { origin })?;
+            } else {
+                let primary_browser = matches!(
+                    &binding.target,
+                    crate::config::VaultUseTarget::Site { origin: bound } if bound == &origin
+                ) && matches!(
+                    credential.injection,
+                    UserCredentialInjectionConfig::Browser
+                        | UserCredentialInjectionConfig::BackupCodes
+                );
+                let extra_browser = binding.extra_targets.iter().any(|extra| {
+                    matches!(
+                        extra,
+                        crate::config::VaultUseTarget::Site { origin: bound } if bound == &origin
+                    )
+                });
+                if !(primary_browser || extra_browser) {
+                    return Err(secret_error(
+                        "credential_policy",
+                        VaultKind::refusal_for(credential, UserCredentialUse::Browser)
+                            .unwrap_or_else(|| {
+                                "this Vault entry was created for a different use; add a site use with `vault uses add` via chariox.room.run_command (see chariox.commands.docs) or create a separate entry for this destination".into()
+                            }),
+                    ));
+                }
+            }
+            return Ok(credential);
+        }
         if !matches!(
             credential.injection,
             UserCredentialInjectionConfig::Browser
@@ -877,12 +1027,6 @@ impl RuntimeSecretService {
                 format!("credential `{credential_id}` is not configured for browser input"),
             ));
         }
-        let target = url::Url::parse(target_url).map_err(|error| {
-            secret_error(
-                "browser_secret_input",
-                format!("invalid browser target url: {error}"),
-            )
-        })?;
         self.ensure_host_allowed(credential, &target)?;
         Ok(credential)
     }
@@ -967,10 +1111,15 @@ impl RuntimeSecretService {
                     ),
                 )
             })?;
-        let bound = crate::config::VaultUseTarget::Site {
-            origin: origin.to_string(),
-        };
-        if binding.target != bound || binding.value_kind != crate::config::VaultValueKind::Secret {
+        let bound_origin_matches = binding.all_targets().any(|t| {
+            matches!(
+                t,
+                crate::config::VaultUseTarget::Site { origin: bound }
+                    | crate::config::VaultUseTarget::HttpHeader { origin: bound, .. }
+                    if bound == origin
+            )
+        });
+        if !bound_origin_matches || binding.value_kind != crate::config::VaultValueKind::Secret {
             return Err(secret_error(
                 "credential_policy",
                 format!("this sign-in takes a Vault entry bound to the site {origin}; pick or create that one"),
@@ -1042,14 +1191,84 @@ impl RuntimeSecretService {
 
     /// Reads an optional Vault-held OAuth client registration payload
     /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
+    ///
+    /// Checks the direct Vault key first. When absent, falls back to a registered
+    /// Vault-backed credential whose id or trimmed description matches `key` (for
+    /// example, an entry created via `Vault -> New secret`, which receives a
+    /// generated `owner-...` id and stores the user-given name in `description`).
+    /// Multiple matches within the winning tier are refused instead of guessing.
     pub(crate) fn vault_secret_for_oauth_client(
         &self,
         key: &str,
     ) -> Result<Option<Zeroizing<String>>, DaemonError> {
         validate_vault_key(key)?;
+        let service = self.vault_service_name()?;
+        if let Some(value) = self.vault_store.find_secret(service, key)? {
+            return Ok(Some(Zeroizing::new(value)));
+        }
+        let Some(matched_key) = self.resolve_oauth_client_vault_key(key)? else {
+            return Ok(None);
+        };
+        validate_vault_key(matched_key)?;
         self.vault_store
-            .find_secret(self.vault_service_name()?, key)
+            .find_secret(service, matched_key)
             .map(|value| value.map(Zeroizing::new))
+    }
+
+    fn resolve_oauth_client_vault_key<'a>(
+        &'a self,
+        key: &str,
+    ) -> Result<Option<&'a str>, DaemonError> {
+        let pick_unique = |matches: Vec<&'a str>| -> Result<Option<&'a str>, DaemonError> {
+            match matches.as_slice() {
+                [] => Ok(None),
+                [only] => Ok(Some(*only)),
+                _ => Err(secret_error(
+                    "oauth_client_lookup",
+                    format!(
+                        "multiple Vault entries match `{key}`; remove duplicates so one entry is unambiguous"
+                    ),
+                )),
+            }
+        };
+        let vault_entries = || {
+            self.credentials
+                .iter()
+                .filter_map(|credential| match &credential.source {
+                    UserCredentialSourceConfig::Vault { key: entry_key } if entry_key != key => {
+                        Some((credential, entry_key.as_str()))
+                    }
+                    _ => None,
+                })
+        };
+
+        let by_id: Vec<&str> = vault_entries()
+            .filter(|(credential, _)| credential.id == key)
+            .map(|(_, entry_key)| entry_key)
+            .collect();
+        if let Some(found) = pick_unique(by_id)? {
+            return Ok(Some(found));
+        }
+
+        let by_exact_description: Vec<&str> = vault_entries()
+            .filter(|(credential, _)| credential.description.as_deref().map(str::trim) == Some(key))
+            .map(|(_, entry_key)| entry_key)
+            .collect();
+        if let Some(found) = pick_unique(by_exact_description)? {
+            return Ok(Some(found));
+        }
+
+        let by_ci_description: Vec<&str> = vault_entries()
+            .filter(|(credential, _)| {
+                credential
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|desc| desc.eq_ignore_ascii_case(key))
+            })
+            .map(|(_, entry_key)| entry_key)
+            .collect();
+        pick_unique(by_ci_description)
     }
 
     /// Internal signing only. Neither the key nor a Vault handle is returned to a client.
@@ -1449,28 +1668,68 @@ impl RuntimeSecretService {
             .as_ref()
             .and_then(|m| m.use_binding.as_ref())
         {
-            if !matches!(
-                (&binding.target, requested),
-                (
-                    crate::config::VaultUseTarget::Site { .. },
-                    UserCredentialUse::Browser | UserCredentialUse::Http | UserCredentialUse::Mcp
-                ) | (
-                    crate::config::VaultUseTarget::Totp { .. }
-                        | crate::config::VaultUseTarget::AnySite,
-                    UserCredentialUse::Browser
-                ) | (
-                    crate::config::VaultUseTarget::CommandEnvironment { .. }
-                        | crate::config::VaultUseTarget::CommandStdin { .. },
-                    UserCredentialUse::Env
-                ) | (
-                    crate::config::VaultUseTarget::File { .. },
-                    UserCredentialUse::File
-                )
-            ) {
+            use crate::config::VaultUseTarget;
+            let allowed_by_binding = match requested {
+                UserCredentialUse::Browser => {
+                    (matches!(binding.target, VaultUseTarget::Site { .. })
+                        && matches!(
+                            credential.injection,
+                            UserCredentialInjectionConfig::Browser
+                                | UserCredentialInjectionConfig::BackupCodes
+                        ))
+                        || matches!(
+                            binding.target,
+                            VaultUseTarget::Totp { .. } | VaultUseTarget::AnySite
+                        )
+                        || binding
+                            .extra_targets
+                            .iter()
+                            .any(|t| matches!(t, VaultUseTarget::Site { .. }))
+                }
+                UserCredentialUse::Http => {
+                    (matches!(binding.target, VaultUseTarget::Site { .. })
+                        && is_http_injection(&credential.injection))
+                        || binding
+                            .all_targets()
+                            .any(|t| matches!(t, VaultUseTarget::HttpHeader { .. }))
+                }
+                UserCredentialUse::Mcp => matches!(binding.target, VaultUseTarget::Site { .. }),
+                UserCredentialUse::Env => binding.all_targets().any(|t| {
+                    matches!(
+                        t,
+                        VaultUseTarget::CommandEnvironment { .. }
+                            | VaultUseTarget::CommandStdin { .. }
+                            | VaultUseTarget::MachineLogin { .. }
+                    )
+                }),
+                UserCredentialUse::File => binding
+                    .all_targets()
+                    .any(|t| matches!(t, VaultUseTarget::File { .. })),
+                UserCredentialUse::Wifi => binding
+                    .all_targets()
+                    .any(|t| matches!(t, VaultUseTarget::Wifi { .. })),
+                _ => false,
+            };
+            if !allowed_by_binding {
                 return Err(secret_error(
                     "credential_policy",
                     VaultKind::refusal_for(credential, requested).unwrap_or_else(|| {
-                        "this Vault entry was created for a different use".into()
+                        let requested_label = match requested {
+                            UserCredentialUse::Browser => "browser fill",
+                            UserCredentialUse::Http => "HTTP requests",
+                            UserCredentialUse::Env => "a command environment or stdin",
+                            UserCredentialUse::File => "a workspace file",
+                            UserCredentialUse::Wifi => "joining Wi-Fi",
+                            UserCredentialUse::Mcp => "MCP requests",
+                            UserCredentialUse::Connector => "connector use",
+                            UserCredentialUse::Provider => "provider authentication",
+                            UserCredentialUse::Pty => "terminal input",
+                            UserCredentialUse::Computer => "computer use",
+                        };
+                        format!(
+                            "this Vault entry was created for a different use (bound to {}, requested {requested_label})",
+                            binding.target.summary(),
+                        )
                     }),
                 ));
             }
@@ -1510,29 +1769,35 @@ impl RuntimeSecretService {
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.created_by_kind.as_deref());
+        let requested_origin = target.origin().ascii_serialization();
         if matches!(kind, Some("vault_generate" | "agent_auth")) {
-            return if credential.allowed_hosts == [target.origin().ascii_serialization()] {
+            return if credential.allowed_hosts == [requested_origin.as_str()] {
                 Ok(())
             } else {
+                let bound = if credential.allowed_hosts.is_empty() {
+                    "none".to_string()
+                } else {
+                    credential.allowed_hosts.join(", ")
+                };
                 Err(secret_error(
                     "credential_policy",
-                    "credential is not allowed for this origin".into(),
+                    format!(
+                        "credential `{}` is not allowed for this origin (bound to {bound}, requested {requested_origin})",
+                        credential.id,
+                    ),
                 ))
             };
         }
         if kind == Some("vault_capture")
             && matches!(credential.injection, UserCredentialInjectionConfig::Browser)
         {
-            return if credential
-                .allowed_hosts
-                .contains(&target.origin().ascii_serialization())
-            {
+            return if credential.allowed_hosts.contains(&requested_origin) {
                 Ok(())
             } else {
                 Err(secret_error(
                     "credential_policy",
                     format!(
-                        "credential `{}` may only be filled on {}",
+                        "credential `{}` may only be filled on {} (requested {requested_origin})",
                         credential.id,
                         credential.allowed_hosts.join(", ")
                     ),
@@ -1567,8 +1832,9 @@ impl RuntimeSecretService {
         Err(secret_error(
             "credential_policy",
             format!(
-                "credential `{}` is not allowed for host `{host_with_port}`",
-                credential.id
+                "credential `{}` is not allowed for host `{host_with_port}` (bound to {}, requested {requested_origin})",
+                credential.id,
+                credential.allowed_hosts.join(", "),
             ),
         ))
     }
@@ -1678,6 +1944,16 @@ pub(crate) fn normalize_vault_credential_input(
     Ok((credential, value))
 }
 
+fn is_http_injection(injection: &UserCredentialInjectionConfig) -> bool {
+    matches!(
+        injection,
+        UserCredentialInjectionConfig::Header { .. }
+            | UserCredentialInjectionConfig::Query { .. }
+            | UserCredentialInjectionConfig::Basic { .. }
+            | UserCredentialInjectionConfig::Hmac { .. }
+    )
+}
+
 fn injection_kind(injection: &UserCredentialInjectionConfig) -> &'static str {
     match injection {
         UserCredentialInjectionConfig::Header { .. } => "header",
@@ -1687,6 +1963,7 @@ fn injection_kind(injection: &UserCredentialInjectionConfig) -> &'static str {
         UserCredentialInjectionConfig::Pty => "pty",
         UserCredentialInjectionConfig::Env => "env",
         UserCredentialInjectionConfig::File => "file",
+        UserCredentialInjectionConfig::Wifi => "wifi",
         UserCredentialInjectionConfig::Browser => "browser",
         UserCredentialInjectionConfig::Computer => "computer",
         UserCredentialInjectionConfig::Provider => "provider",

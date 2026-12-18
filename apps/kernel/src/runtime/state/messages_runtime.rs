@@ -1,6 +1,6 @@
 //! Runtime wiring for cellular SMS Messages (row 1039): request handling, memory-only contact
-//! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and
-//! `sms_reply_approval` (`ask_me` incoming-rule) card settlement.
+//! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and the
+//! `sms_reply_approval` send-preview card every agent text waits on (row 1336).
 use super::*;
 use crate::local::{
     ContactsCommand, DeviceCommand, DeviceResult, MessagesCommand, MessagesResult, SmsSenderKind,
@@ -12,8 +12,27 @@ use crate::messages::{IncomingSmsEvent, MessagesService};
 use std::collections::BTreeMap;
 
 pub(super) const SMS_ASK_PROMPT_PREFIX: &str = "sms-ask-";
+pub(crate) const SMS_APPROVAL_CARD_TYPE: &str = "sms_reply_approval";
+pub(crate) const SMS_APPROVAL_CARD_PREFIX: &str = "sms-reply-";
+pub(crate) const SMS_APPROVAL_OPERATION_PREFIX: &str = "sms-reply:";
 pub(crate) const SMS_APPROVAL_SEND_CHOICE_ID: &str = "send";
 pub(crate) const SMS_APPROVAL_CANCEL_CHOICE_ID: &str = "cancel";
+/// The agent inbox event that says how its send-preview card ended.
+pub(crate) const SMS_SEND_ANSWERED_EVENT: &str = "sms_send_answered";
+
+pub(crate) fn is_sms_send_preview_interaction_id(interaction_id: &str) -> bool {
+    interaction_id.starts_with(SMS_APPROVAL_CARD_PREFIX)
+}
+
+pub(crate) fn is_sms_send_preview_decision(
+    interaction: &crate::session::RuntimeInteraction,
+) -> bool {
+    is_sms_send_preview_interaction_id(interaction.id())
+        || interaction
+            .kernel_operation_id()
+            .is_some_and(|op| op.starts_with(SMS_APPROVAL_OPERATION_PREFIX))
+        || interaction.card_type() == SMS_APPROVAL_CARD_TYPE
+}
 
 impl KernelRuntimeState {
     pub(crate) fn messages_service(&self) -> Arc<MessagesService> {
@@ -139,28 +158,50 @@ impl KernelRuntimeState {
             ));
         }
 
-        if matches!(command, MessagesCommand::Send { .. }) {
-            let needs_approval = self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(session, agent.id())
-                .is_some_and(|prompt| prompt.id().starts_with(SMS_ASK_PROMPT_PREFIX));
-            if needs_approval {
-                return Err(crate::messages::refuse(
-                    "messages_approval_required",
-                    "Use chariox.messages.propose_reply so the person can approve this reply.",
-                    false,
-                ));
+        let owner = session.owner_user_id();
+        let agent_id = Some(agent.id().to_string());
+        let session_id = Some(session.id().to_string());
+        match &command {
+            MessagesCommand::Send { to, body } => {
+                // Every agent text waits for the person's Send unless they granted standing send
+                // for that contact. An Ask me prompt keeps the owner's choice at its delivery.
+                let ask_me = self
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(session, agent.id())
+                    .is_some_and(|prompt| prompt.id().starts_with(SMS_ASK_PROMPT_PREFIX));
+                let service = self.messages_service();
+                let target = service.outbound_target(owner, to)?;
+                if ask_me || !service.has_standing_send(owner, &target)? {
+                    return self
+                        .request_sms_send_preview(owner, target, body, agent_id, session_id)
+                        .await;
+                }
             }
+            MessagesCommand::ProposeAgentReply { thread_id, body } => {
+                let target = self.messages_service().outbound_target(owner, thread_id)?;
+                return self
+                    .request_sms_send_preview(owner, target, body, agent_id, session_id)
+                    .await;
+            }
+            MessagesCommand::SetRules { rules } => {
+                let service = self.messages_service();
+                let next = crate::messages::validate_rules(rules.clone())?;
+                let granted =
+                    crate::messages::new_standing_sends(&service.get_rules(owner)?, &next);
+                if !granted.is_empty() {
+                    let who = granted.join(", ");
+                    return Err(crate::messages::refuse(
+                        "messages_standing_send_person_only",
+                        format!("Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."),
+                        false,
+                    ));
+                }
+            }
+            _ => {}
         }
-        self.messages_request(
-            session.owner_user_id(),
-            command,
-            SmsSenderKind::Agent,
-            Some(agent.id().to_string()),
-            Some(session.id().to_string()),
-        )
-        .await
+        self.messages_request(owner, command, SmsSenderKind::Agent, agent_id, session_id)
+            .await
     }
 
     async fn messages_request(
@@ -250,18 +291,11 @@ impl KernelRuntimeState {
                 self.notify_messages_changed();
                 Ok(MessagesResult::Rules { rules: saved })
             }
-            MessagesCommand::ProposeAgentReply { thread_id, body } => {
-                let card_id = self
-                    .propose_sms_reply_approval(
-                        owner_user_id,
-                        &thread_id,
-                        &body,
-                        agent_id,
-                        session_id,
-                    )
-                    .await?;
-                Ok(MessagesResult::ApprovalRequested { card_id, thread_id })
-            }
+            MessagesCommand::ProposeAgentReply { .. } => Err(crate::messages::refuse(
+                "messages_agent_only",
+                "Only an agent proposes a text for the person to send; send it from Messages instead.",
+                false,
+            )),
         }
     }
 
@@ -277,6 +311,7 @@ impl KernelRuntimeState {
             .notify_incoming_sms(
                 &event.owner_user_id,
                 &thread.thread_id,
+                &event.message.message_id,
                 &sender_label,
                 &thread.last_message_preview,
             )
@@ -398,30 +433,31 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn propose_sms_reply_approval(
+    /// The person's send-preview card (`sms_reply_approval`): recipient and exact text, Send or
+    /// Cancel. Nothing is sent before Send; the agent hears how the card ended in its inbox.
+    async fn request_sms_send_preview(
         &self,
         owner_user_id: &str,
-        thread_id: &str,
+        target: crate::messages::OutboundTarget,
         body: &str,
         agent_id: Option<String>,
         session_id: Option<String>,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<MessagesResult, DaemonError> {
         let validated_body = crate::messages::validate_body(body)?;
         let service = self.messages_service();
-        let (mut thread, _) = service.get_thread(owner_user_id, thread_id, Some(1), None)?;
-        if !thread.can_reply {
-            return Err(crate::messages::refuse(
-                "messages_thread_read_only",
-                "This sender cannot receive replies.",
-                false,
-            ));
-        }
-        self.enrich_threads_with_contacts(std::slice::from_mut(&mut thread))
-            .await;
-        let recipient = thread
-            .contact_name
-            .clone()
-            .unwrap_or_else(|| thread.peer.clone());
+        let copy = |key: &str, values: &[(&str, &str)]| {
+            super::calls_runtime::card_copy(SMS_APPROVAL_CARD_TYPE, key, values)
+        };
+        let recipient = match self.contact_names().await.remove(&target.peer) {
+            Some(name) => format!("{name} ({})", target.peer),
+            None => target.peer.clone(),
+        };
+        let title_key = if target.existing_thread {
+            "title_reply"
+        } else {
+            "title_new"
+        };
+        let title = copy(title_key, &[("recipient", &recipient)]);
 
         let target_session_id = session_id
             .clone()
@@ -440,27 +476,30 @@ impl KernelRuntimeState {
             .ok_or_else(|| {
                 crate::messages::refuse(
                     "messages_no_room_for_approval",
-                    "Open or create a Room so the reply approval card can be shown.",
+                    "Open or create a Room so the send-preview card can be shown.",
                     false,
                 )
             })?;
 
-        let interaction_id = format!("sms-reply-{}", uuid::Uuid::new_v4().simple());
+        let interaction_id = format!(
+            "{SMS_APPROVAL_CARD_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        );
         let mut interaction = crate::session::RuntimeInteraction::for_kernel_operation(
             &interaction_id,
-            format!("sms-reply:{interaction_id}"),
-            format!("Send reply to {recipient}?"),
+            format!("{SMS_APPROVAL_OPERATION_PREFIX}{interaction_id}"),
+            title,
             validated_body.clone(),
             vec![
                 crate::session::RuntimeInteractionChoice::new(
                     SMS_APPROVAL_SEND_CHOICE_ID,
-                    "Send",
+                    copy("send", &[]),
                     SMS_APPROVAL_SEND_CHOICE_ID,
                     Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
                 ),
                 crate::session::RuntimeInteractionChoice::new(
                     SMS_APPROVAL_CANCEL_CHOICE_ID,
-                    "Cancel",
+                    copy("cancel", &[]),
                     SMS_APPROVAL_CANCEL_CHOICE_ID,
                     Some(crate::session::RuntimeInteractionChoiceStyle::Secondary),
                 ),
@@ -471,7 +510,7 @@ impl KernelRuntimeState {
         }
         let receiver = self
             .create_kernel_operation_interaction(
-                InteractionSurface::named("sms_reply_approval"),
+                InteractionSurface::named(SMS_APPROVAL_CARD_TYPE),
                 &target_session_id,
                 owner_user_id,
                 interaction,
@@ -479,52 +518,138 @@ impl KernelRuntimeState {
             .await?;
         let state = self.clone();
         let owner = owner_user_id.to_string();
-        let tid = thread_id.to_string();
+        let card_id = interaction_id.clone();
+        let thread_id = target.thread_id.clone();
         tokio::spawn(async move {
-            let Ok(resolution) = receiver.await else {
-                return;
+            let choice = receiver
+                .await
+                .ok()
+                .and_then(|resolution| resolution.explicit_choice().map(str::to_owned));
+            let outcome = match choice.as_deref() {
+                Some(SMS_APPROVAL_SEND_CHOICE_ID) => {
+                    let sent = state
+                        .messages_service()
+                        .send_message(
+                            &owner,
+                            &target.peer,
+                            &validated_body,
+                            SmsSenderKind::Agent,
+                            agent_id.clone(),
+                            Some(target_session_id.clone()),
+                        )
+                        .await;
+                    state.notify_messages_changed();
+                    match sent {
+                        Ok(_) => SmsSendOutcome::Sent,
+                        Err(error) => {
+                            let code =
+                                crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                            crate::logging::warn_with_fields(
+                                "daemon.messages",
+                                "approved SMS could not be sent",
+                                serde_json::json!({ "error": code }),
+                            );
+                            SmsSendOutcome::Failed(code)
+                        }
+                    }
+                }
+                Some(SMS_APPROVAL_CANCEL_CHOICE_ID) => SmsSendOutcome::Cancelled,
+                _ => SmsSendOutcome::Closed,
             };
-            if resolution.explicit_choice() == Some(SMS_APPROVAL_SEND_CHOICE_ID) {
-                if let Err(error) = state
-                    .messages_service()
-                    .send_message(
-                        &owner,
-                        &tid,
-                        &validated_body,
-                        SmsSenderKind::Agent,
-                        agent_id,
-                        Some(target_session_id),
+            if let Some(agent) = agent_id {
+                state
+                    .tell_agent_sms_send_answered(
+                        &target_session_id,
+                        &agent,
+                        &card_id,
+                        &target.thread_id,
+                        outcome,
                     )
-                    .await
-                {
+                    .await;
+            }
+        });
+        Ok(MessagesResult::ApprovalRequested {
+            card_id: interaction_id,
+            thread_id,
+        })
+    }
+
+    async fn tell_agent_sms_send_answered(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        card_id: &str,
+        thread_id: &str,
+        outcome: SmsSendOutcome,
+    ) {
+        let (status, message) = match &outcome {
+            SmsSendOutcome::Sent => (
+                "sent",
+                format!("The person tapped Send on card {card_id}: your text was sent."),
+            ),
+            SmsSendOutcome::Cancelled => (
+                "cancelled",
+                format!("The person tapped Cancel on card {card_id}: your text was not sent. Do not send it again unless they ask."),
+            ),
+            SmsSendOutcome::Closed => (
+                "closed",
+                format!("Card {card_id} closed without Send: your text was not sent."),
+            ),
+            SmsSendOutcome::Failed(code) => (
+                "failed",
+                format!("The person tapped Send on card {card_id}, but the modem refused the text ({code}). It shows as failed in the thread, where the person can retry it."),
+            ),
+        };
+        let event = crate::durable_state::agent_lifecycle::occurrence(
+            session_id,
+            agent_id,
+            &format!("sms-send:{card_id}"),
+            card_id,
+            SMS_SEND_ANSWERED_EVENT,
+            serde_json::json!({
+                "card_id": card_id,
+                "thread_id": thread_id,
+                "status": status,
+                "message": message,
+            }),
+        );
+        match self.owned.durable_state_store.agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::Occur(event),
+        ) {
+            Ok(_) => {
+                if let Err(error) = Box::pin(self.deliver_agent_inbox(session_id, agent_id)).await {
                     crate::logging::warn_with_fields(
                         "daemon.messages",
-                        "approved SMS could not be sent",
+                        "the agent could not be woken after its send-preview card ended",
                         serde_json::json!({ "error": crate::transport::kernel_protocol::map_kernel_error(&error).code }),
                     );
                 }
-                state.notify_messages_changed();
             }
-        });
-        Ok(interaction_id)
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.messages",
+                    "the agent could not be told how its send-preview card ended",
+                    serde_json::json!({ "error": crate::transport::kernel_protocol::map_kernel_error(&error).code }),
+                );
+            }
+        }
     }
 
-    async fn enrich_threads_with_contacts(&self, threads: &mut [SmsThreadSummary]) {
-        if threads.is_empty() {
-            return;
-        }
+    /// Contact names by E.164 number, held in memory only.
+    async fn contact_names(&self) -> BTreeMap<String, String> {
+        let mut by_number = BTreeMap::<String, String>::new();
         let Ok(DeviceResult::Contacts {
             contacts: crate::local::ContactsResult::List { contacts, .. },
         }) = self
             .device_request(DeviceCommand::Contacts(ContactsCommand::List {
                 query: None,
                 limit: Some(CONTACTS_LIST_LIMIT_MAX),
+                offset: None,
             }))
             .await
         else {
-            return;
+            return by_number;
         };
-        let mut by_number = BTreeMap::<String, String>::new();
         for contact in contacts {
             for phone in contact.phones {
                 if let Ok(norm) = crate::messages::normalize::normalize_e164(&phone.number) {
@@ -534,10 +659,65 @@ impl KernelRuntimeState {
                 }
             }
         }
+        by_number
+    }
+
+    async fn enrich_threads_with_contacts(&self, threads: &mut [SmsThreadSummary]) {
+        if threads.is_empty() {
+            return;
+        }
+        let by_number = self.contact_names().await;
         for thread in threads {
             if let Some(name) = by_number.get(&thread.peer) {
                 thread.contact_name = Some(name.clone());
             }
         }
+    }
+}
+
+/// How a send-preview card ended, as the agent that asked is told.
+enum SmsSendOutcome {
+    Sent,
+    Cancelled,
+    Closed,
+    Failed(String),
+}
+
+#[cfg(test)]
+mod card_copy_tests {
+    use super::*;
+
+    #[test]
+    fn sms_send_preview_card_copy_comes_from_the_registry() {
+        for key in ["title_new", "title_reply", "send", "cancel"] {
+            assert!(
+                crate::session::runtime_card_copy(SMS_APPROVAL_CARD_TYPE, key).is_some(),
+                "sms_reply_approval copy `{key}`"
+            );
+        }
+        assert_eq!(
+            super::super::calls_runtime::card_copy(
+                SMS_APPROVAL_CARD_TYPE,
+                "title_new",
+                &[("recipient", "Ada (+15550001336)")],
+            ),
+            "Send text to Ada (+15550001336)?"
+        );
+        assert_eq!(
+            super::super::calls_runtime::card_copy(
+                SMS_APPROVAL_CARD_TYPE,
+                "title_reply",
+                &[("recipient", "+15550001336")],
+            ),
+            "Send reply to +15550001336?"
+        );
+        assert_eq!(
+            super::super::calls_runtime::card_copy(SMS_APPROVAL_CARD_TYPE, "send", &[]),
+            "Send"
+        );
+        assert_eq!(
+            super::super::calls_runtime::card_copy(SMS_APPROVAL_CARD_TYPE, "cancel", &[]),
+            "Cancel"
+        );
     }
 }

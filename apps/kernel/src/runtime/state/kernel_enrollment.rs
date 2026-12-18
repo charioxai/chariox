@@ -71,9 +71,27 @@ fn cloud_call(
             .send_string(&body.to_string()),
         None => request.call(),
     };
+    let route = path_and_query.split('?').next().unwrap_or_default();
     match sent {
+        // Cloud never redirects its API, so a redirect is a gate in front of it.
+        Ok(response) if (300..400).contains(&response.status()) => {
+            let target = response
+                .header("location")
+                .and_then(|location| url::Url::parse(location).ok())
+                .and_then(|location| location.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "another page".into());
+            Err(enrollment_error(
+                "enrollment_unreachable",
+                format!(
+                    "Chariox Cloud at {} sent {route} to a sign-in page at {target} instead of answering, so this kernel cannot approve kernels there; whoever runs that Cloud must let kernels reach {route} without a browser sign-in",
+                    profile.api_url
+                ),
+            ))
+        }
         Ok(response) => {
             use std::io::Read;
+            let status = response.status();
+            let content_type = response.content_type().to_owned();
             let mut bytes = Vec::new();
             response
                 .into_reader()
@@ -87,8 +105,11 @@ fn cloud_call(
                 })?;
             serde_json::from_slice(&bytes).map_err(|_| {
                 enrollment_error(
-                    "enrollment_unavailable",
-                    "Chariox did not answer; ask again in a moment",
+                    "enrollment_unreachable",
+                    format!(
+                        "Chariox Cloud at {} answered {route} with HTTP {status} {content_type} instead of its JSON, so this kernel cannot approve kernels there; check that this address serves Chariox Cloud's {route}",
+                        profile.api_url
+                    ),
                 )
             })
         }

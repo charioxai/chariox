@@ -170,7 +170,7 @@ export function verifyReplyScript(outline, { variant, sequence, promptId = null 
 
 export function verifyDismissOutcome({ dismissed, first, second, sequence, after = null, cardAfter = null }) {
   const target = Number(sequence)
-  return dismissed?.InteractionResponded?.outcome === "answered"
+  return dismissed?.InteractionResponded?.outcome === "dismissed"
     && Boolean(first?.ok && Number(first.value?.acknowledged) === target)
     && Boolean(second?.ok && Number(second.value?.acknowledged) === target)
     && after === null
@@ -414,7 +414,7 @@ async function dismissCell() {
   }
   const card = await until(findCard, "kid card", 30000)
   k.note("card", { id: card.id, choices: card.choices?.map(c => c.id), decision: { sequence: decision.sequence, kind: decision.kind, needs_answer: decision.needs_answer } })
-  const dismissed = await k.rpc({ RespondToInteraction: { session_id: card.room, interaction_id: card.id, choice_id: "cancel" } })
+  const dismissed = await k.rpc({ RespondToInteraction: { session_id: card.room, interaction_id: card.id, choice_id: "dismiss" } })
   k.note("dismissed", dismissed)
   const first = await parent.call("chariox.events.ack", { sequence: decision.sequence, handled: true })
   const second = await parent.call("chariox.events.ack", { sequence: decision.sequence, handled: true })

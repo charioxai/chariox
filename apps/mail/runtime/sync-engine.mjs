@@ -25,6 +25,7 @@ export class MailSyncEngine {
     db,
     tcp,
     events,
+    notifications = null,
     log,
     onChange,
     onMailReceived = null,
@@ -35,6 +36,7 @@ export class MailSyncEngine {
     this.db = db;
     this.tcp = tcp;
     this.events = events;
+    this.notifications = notifications;
     this.log = log;
     this.onChange = onChange ?? (() => {});
     this.onMailReceived = onMailReceived;
@@ -45,6 +47,7 @@ export class MailSyncEngine {
     this.syncClients = new Map(); // accountId -> { client, bindingId, timer }
     this.deferredFolderPaths = new Map(); // accountId -> string[]
     this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
+    this.idleInitialBackoffMs = 2_000;
     this.pollTimer = null;
   }
 
@@ -192,6 +195,7 @@ export class MailSyncEngine {
     const startBindingId = account.vaultBindingId || '';
     const startedAtMs = Date.now();
     this.db.setAccountStatus(accountId, 'syncing', null);
+    this.onChange('sync_started', { accountId });
 
     let client = null;
     let reused = false;
@@ -377,6 +381,7 @@ export class MailSyncEngine {
         ? classified.code
         : (err?.code || 'SYNC_FAILED');
       this.db.setAccountStatus(accountId, 'error', typedCode);
+      this.onChange('sync_failed', { accountId, code: typedCode });
       this.log?.write?.(
         'warn',
         'mail sync failed',
@@ -678,10 +683,12 @@ export class MailSyncEngine {
    */
   startIdle(accountId, folderPath = 'INBOX') {
     if (this.idleWatchers.has(accountId)) return;
-    const state = { stopped: false, client: null, timer: null, backoffMs: 2_000 };
+    const initialBackoffMs = Math.max(10, Number(this.idleInitialBackoffMs) || 2_000);
+    const state = { stopped: false, client: null, timer: null, backoffMs: initialBackoffMs };
     this.idleWatchers.set(accountId, state);
 
     const runLoop = async () => {
+      let needsReconnectSync = false;
       while (!state.stopped) {
         const account = this.db.getAccount(accountId);
         if (!account) break;
@@ -692,17 +699,37 @@ export class MailSyncEngine {
             // Reconnect handled by loop catch/finally.
           });
           await client.connect();
-          state.backoffMs = 2_000;
+          state.backoffMs = initialBackoffMs;
           try {
             this.onReconnect(accountId);
-          } catch {
-            // Reconnect hook errors must not break IDLE loop.
+          } catch (err) {
+            this.log?.write?.(
+              'debug',
+              'IMAP IDLE reconnect hook failed',
+              JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+            );
+          }
+          if (needsReconnectSync && !state.stopped) {
+            needsReconnectSync = false;
+            this.syncAccount(accountId).catch((err) => {
+              this.log?.write?.(
+                'debug',
+                'IMAP IDLE reconnect catch-up sync failed',
+                JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+              );
+            });
           }
           const lock = await client.getMailboxLock(folderPath);
           try {
             const onChange = () => {
               if (!state.stopped) {
-                this.syncAccount(accountId, folderPath).catch(() => {});
+                this.syncAccount(accountId, folderPath).catch((err) => {
+                  this.log?.write?.(
+                    'debug',
+                    'IMAP IDLE incremental sync failed',
+                    JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+                  );
+                });
               }
             };
             client.on('exists', onChange);
@@ -714,7 +741,11 @@ export class MailSyncEngine {
           } finally {
             lock.release();
           }
+          if (!state.stopped) {
+            needsReconnectSync = true;
+          }
         } catch (err) {
+          needsReconnectSync = true;
           if (!state.stopped) {
             this.log?.write?.(
               'debug',
@@ -815,7 +846,35 @@ export class MailSyncEngine {
       if (typeof this.onMailReceived === 'function') {
         await this.onMailReceived(payload);
       }
-      if (!folder.notifyEnabled || !this.events) return;
+      if (!folder.notifyEnabled) return;
+      // 1b. Raise a Notification Center App card (default Center only; respects per-App rule).
+      // Keep notification formatting/raise errors isolated so existing events.publish and
+      // automation events.emit fanout still execute even for long or unusual subjects.
+      if (typeof this.notifications?.raise === 'function') {
+        try {
+          const sender = parsed.from?.name || fromAddr || 'New mail';
+          const subject = parsed.subject || '(no subject)';
+          const title = formatNotificationTitle(sender, subject);
+          await this.notifications.raise({
+            itemId: id,
+            title,
+            body: parsed.snippet || null,
+            itemData: {
+              accountId: account.id,
+              folder: folder.path,
+              messageId: id,
+              threadId,
+            },
+          });
+        } catch (notifyErr) {
+          this.log?.write?.(
+            'warn',
+            'mail notification raise failed',
+            JSON.stringify({ messageId: id, error: notifyErr?.message ?? String(notifyErr) }),
+          );
+        }
+      }
+      if (!this.events) return;
       // 2. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
       if (typeof this.events.publish === 'function') {
         await this.events.publish({
@@ -1374,4 +1433,28 @@ export class MailSyncEngine {
       }
     }
   }
+}
+
+const MAX_NOTIFICATION_TITLE_BYTES = 256;
+
+export function formatNotificationTitle(sender, subject) {
+  const clean = `${sender || 'New mail'}: ${subject || '(no subject)'}`
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = clean || 'New mail';
+  if (Buffer.byteLength(base, 'utf8') <= MAX_NOTIFICATION_TITLE_BYTES) {
+    return base;
+  }
+  const ellipsis = '…';
+  const budget = MAX_NOTIFICATION_TITLE_BYTES - Buffer.byteLength(ellipsis, 'utf8');
+  let out = '';
+  let used = 0;
+  for (const ch of base) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (used + len > budget) break;
+    out += ch;
+    used += len;
+  }
+  return `${out.trimEnd()}${ellipsis}`;
 }

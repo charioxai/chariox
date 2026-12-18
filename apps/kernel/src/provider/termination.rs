@@ -49,6 +49,29 @@ impl ProviderRunTermination {
         )
     }
 
+    /// Row 838: preserve the real memory-stop explanation (shared kernel machine
+    /// memory budget + other consumers, or owner-set cap) instead of naming the
+    /// whole machine budget as the provider's own limit.
+    pub fn memory_limit_with_notice(
+        limit_bytes: u64,
+        notice: Option<String>,
+        timestamp_ms: u64,
+    ) -> Self {
+        let detail = notice
+            .as_deref()
+            .map(str::trim)
+            .map(|text| text.strip_prefix("chariox: ").unwrap_or(text))
+            .filter(|text| !text.is_empty());
+        match detail {
+            Some(reason) => Self::ended_by_kernel(
+                ProviderRunTerminationCategory::MemoryLimit,
+                reason.to_string(),
+                timestamp_ms,
+            ),
+            None => Self::memory_limit(limit_bytes, timestamp_ms),
+        }
+    }
+
     /// The memory controller killed the provider at the limit of the kernel's
     /// agent work: the turn names it and what frees memory; sending the
     /// request again starts a fresh provider.
@@ -803,5 +826,56 @@ mod tests {
         assert!(!redacted.contains("supersecret"), "{redacted}");
         assert!(!redacted.contains("private prompt text"), "{redacted}");
         assert!(redacted.contains("[redacted]"), "{redacted}");
+    }
+
+    #[test]
+    fn row838_memory_limit_with_notice_surfaces_real_cause_and_who_set_it() {
+        let small_machine = ProviderRunTermination::memory_limit_with_notice(
+            3379 * 1024 * 1024,
+            Some(
+                "chariox: your process `opencode` was stopped: the machine ran out of memory (3 GB / 3.3 GB of the kernel's shared machine memory budget in use, 91% full, memory pressure 28%); this process held 614 MB; other processes on the machine hold 2.4 GB (kiosk 1.8 GB, chromium 512 MB).\n"
+                    .into(),
+            ),
+            1234,
+        );
+        assert_eq!(
+            small_machine.category,
+            ProviderRunTerminationCategory::MemoryLimit
+        );
+        assert!(small_machine.reason.contains("machine ran out of memory"));
+        assert!(small_machine
+            .reason
+            .contains("kernel's shared machine memory budget"));
+        assert!(small_machine.reason.contains("this process held 614 MB"));
+        assert!(small_machine.reason.contains("kiosk 1.8 GB"));
+        assert!(!small_machine.reason.starts_with("chariox: "));
+        assert!(!small_machine
+            .reason
+            .contains("provider process tree exceeded its memory limit"));
+        assert_eq!(
+            small_machine.failure.as_ref().map(|f| f.reason.as_str()),
+            Some(small_machine.reason.as_str())
+        );
+
+        let owner_cap = ProviderRunTermination::memory_limit_with_notice(
+            256 * 1024 * 1024,
+            Some(
+                "chariox: stopped this command at its owner-set memory cap of 256 MiB (260 MiB in use; set by the owner)\n"
+                    .into(),
+            ),
+            1235,
+        );
+        assert_eq!(
+            owner_cap.category,
+            ProviderRunTerminationCategory::MemoryLimit
+        );
+        assert!(owner_cap.reason.contains("owner-set memory cap of 256 MiB"));
+        assert!(owner_cap.reason.contains("set by the owner"));
+
+        let fallback = ProviderRunTermination::memory_limit_with_notice(33554432, None, 10000);
+        assert_eq!(
+            fallback,
+            ProviderRunTermination::memory_limit(33554432, 10000)
+        );
     }
 }

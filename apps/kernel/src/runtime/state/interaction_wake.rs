@@ -68,9 +68,11 @@ impl WakeDriver for InteractionWakeDriver {
                 p.belongs_to(&self.owned.session_store)
                     && p.async_task_id.as_deref() == Some(wake.task_id.as_str())
             })
-            .ok_or_else(|| ledger::error("asking task ended before the question was registered"))?;
+            .ok_or_else(|| ledger::error("the question could not be registered again"))?;
         if !self.owned.agent_interaction_is_live(&registered) {
-            return Err(ledger::error("asking task ended before question recovery"));
+            return Err(ledger::error(
+                "the asking agent or its Room is gone; question withdrawn",
+            ));
         }
         let current = self
             .owned
@@ -356,31 +358,8 @@ impl KernelRuntimeState {
                 self.schedule_wake_delivery(wake);
             }
         } else if matches!(wake.state.as_str(), "starting" | "running") {
-            let task_ended = self
-                .owned
-                .durable_state_store
-                .agent_task(&wake.task_id)?
-                .is_none_or(|task| {
-                    matches!(
-                        task.state,
-                        ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
-                    )
-                });
-            if task_ended {
-                self.owned.withdraw_stale_agent_interactions();
-                if let Some(current) = self.owned.durable_state_store.agent_wake(&wake.id)? {
-                    if matches!(current.state.as_str(), "starting" | "running") {
-                        let _ = self.owned.durable_state_store.agent_lifecycle(
-                            Operation::SettleSupersededWake {
-                                id: wake.id.clone(),
-                            },
-                        );
-                    }
-                }
-                self.owned
-                    .remove_async_question(wake, "Question closed because its wait ended")?;
-                return Ok(());
-            }
+            // Row 1216: the end of the asking task's work leaves the card open; only an answer,
+            // its expiry, its asker's withdrawal or the asker's removal closes it.
             // Also covers cards reattached after restart, and terminal sources
             // (such as cancelled timers) with no occurrence to trigger delivery.
             self.reconcile_question_condition(wake)?;
@@ -447,96 +426,6 @@ impl KernelRuntimeState {
                     "closed question card retained for scheduler reconciliation");
             }
         }
-    }
-
-    /// Closes open plain async question cards raised by `(session_id, agent_id)` in earlier turns
-    /// when the agent asks again, and optionally supersedes earlier blocked question tasks.
-    pub(super) async fn supersede_prior_agent_questions(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        current_task_id: Option<&str>,
-        current_prompt_id: Option<&str>,
-        exclude_card_id: Option<&str>,
-        supersede_blocked_tasks: bool,
-    ) -> Result<Vec<String>, DaemonError> {
-        let is_plain_async_question = |card: &RuntimeInteraction| {
-            card.asking_task_id().is_some()
-                && card.view().is_none()
-                && card.closes_with_wake().is_none()
-                && card.secret_request().is_none()
-                && card.handoff().is_none()
-                && card.app_confirmation().is_none()
-        };
-        let candidates: Vec<(String, Option<String>)> = self
-            .owned
-            .session_store
-            .get_session(session_id)?
-            .active_interactions()
-            .iter()
-            .filter(|card| {
-                exclude_card_id != Some(card.id())
-                    && card.agent_id() == Some(agent_id)
-                    && is_plain_async_question(card)
-            })
-            .map(|card| {
-                (
-                    card.id().to_owned(),
-                    card.asking_task_id().map(str::to_owned),
-                )
-            })
-            .collect();
-        let mut superseded = Vec::new();
-        for (card_id, asking_task_id) in candidates {
-            let same_turn = match current_prompt_id {
-                Some(current_prompt) => {
-                    match self.owned.durable_state_store.agent_wake_prompt(&card_id)? {
-                        Some(recorded) => recorded == current_prompt,
-                        None => {
-                            self.owned
-                                .pending_interactions
-                                .write()
-                                .get(&card_id)
-                                .and_then(|pending| pending.agent_lifetime.as_ref())
-                                .and_then(|lifetime| lifetime.prompt_id.as_deref())
-                                == Some(current_prompt)
-                        }
-                    }
-                }
-                None => current_task_id.is_some() && asking_task_id.as_deref() == current_task_id,
-            };
-            if same_turn {
-                continue;
-            }
-            if let Ok(ledger::Outcome::Wakes(wakes)) = self
-                .owned
-                .durable_state_store
-                .agent_lifecycle(Operation::SettleSupersededWake {
-                    id: card_id.clone(),
-                })
-            {
-                if let Some(wake) = wakes.first() {
-                    self.owned
-                        .remove_async_question(wake, "Replaced by the agent's newer question")?;
-                    superseded.push(card_id);
-                }
-            }
-        }
-        if !superseded.is_empty() {
-            self.refresh_wake_projection(session_id);
-        }
-        if supersede_blocked_tasks {
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::SupersedeAgentQuestions {
-                    room: session_id.into(),
-                    agent: agent_id.into(),
-                    keep_task: current_task_id.map(str::to_owned),
-                    now: crate::session::unix_epoch_ms(),
-                })?;
-            self.retract_stale_task_owner_interactions(session_id).await;
-        }
-        Ok(superseded)
     }
 }
 

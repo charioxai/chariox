@@ -359,6 +359,7 @@ pub(crate) fn text_reports_resource_limit(text: &str) -> bool {
 fn provider_normalized_text_reports_resource_limit(normalized: &str) -> bool {
     let quota_or_billing = normalized.contains("insufficient_quota")
         || normalized.contains("quota exceeded")
+        || normalized.contains("quota reached")
         || normalized.contains("exceeded your current quota")
         || normalized.contains("billing hard limit")
         || normalized.contains("billing limit")

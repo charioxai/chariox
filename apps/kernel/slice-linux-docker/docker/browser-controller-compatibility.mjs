@@ -125,10 +125,16 @@ function normalizeNavigationUrl(rawUrl) {
       "browser navigation URL must be absolute",
     );
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
+  if (url.href !== "about:blank" && url.protocol !== "http:" && url.protocol !== "https:") {
     throw new BrowserCompatibilityError(
       "browser_navigation_invalid",
-      "browser navigation URL must use HTTP or HTTPS",
+      "browser navigation URL must use HTTP, HTTPS, or about:blank",
+    );
+  }
+  if (url.username || url.password) {
+    throw new BrowserCompatibilityError(
+      "browser_navigation_invalid",
+      "browser navigation URL credentials are forbidden",
     );
   }
   return url.toString();

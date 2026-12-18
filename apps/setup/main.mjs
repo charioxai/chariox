@@ -18,7 +18,7 @@ export async function runSetup(build, argv = process.argv.slice(2)) {
     if (arg === "--install-only") { options.installOnly = true; continue }
     const actions = { "--repair": "repair", "--upgrade": "upgrade", "--uninstall": "remove" }
     if (actions[arg]) { if (options.action) throw new Error("choose one Setup action"); options.action = actions[arg]; continue }
-    const names = { "--id": "installId", "--port": "port", "--release-version": "version", "--api-url": "apiUrl", "--release-base": "releaseBase", "--user-id": "userId" }
+    const names = { "--id": "installId", "--port": "port", "--release-version": "version", "--api-url": "apiUrl", "--store-url": "storeUrl", "--release-base": "releaseBase", "--user-id": "userId" }
     if (!names[arg] || !argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("invalid Setup arguments; enrollment codes belong on stdin")
     const value = argv[++i]
     options[names[arg]] = arg === "--port" ? Number(value) : value

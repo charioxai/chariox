@@ -2,6 +2,8 @@ mod display_endpoint;
 mod lifecycle;
 #[cfg(test)]
 mod local_api_tests;
+#[cfg(test)]
+mod owner_provider_install_tests;
 mod provider_auth;
 mod worker_discovery;
 
@@ -95,6 +97,7 @@ pub(crate) async fn execute_slice_request(
                 runtime_state,
                 config_projection,
                 relay_state,
+                owner_user_id,
                 request,
                 inherit_git,
             )
@@ -151,8 +154,14 @@ pub(crate) async fn execute_slice_request(
             execute_list_slice_audit_request(runtime_state, request).await
         }
         LocalDaemonRequest::SaveSliceState(request) => {
-            execute_save_slice_state_request(runtime_state, config_projection, relay_state, request)
-                .await
+            execute_save_slice_state_request(
+                runtime_state,
+                config_projection,
+                relay_state,
+                owner_user_id,
+                request,
+            )
+            .await
         }
         LocalDaemonRequest::GetSliceStateStatus(request) => {
             execute_get_slice_state_status_request(runtime_state, request).await

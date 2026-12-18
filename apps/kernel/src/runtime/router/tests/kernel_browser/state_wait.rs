@@ -8,6 +8,7 @@ async fn wait(router: &CommandRouter, after: &str, wait_ms: u32) -> Value {
             after: after.into(),
             wait_ms,
             known_favicons: vec![],
+            owner_scope: None,
         },
     )
     .await
@@ -85,6 +86,7 @@ fn mp08_state_wait_parks_until_the_state_differs_and_never_polls_the_host() {
                     after: String::new(),
                     wait_ms: 10_001,
                     known_favicons: vec![],
+                    owner_scope: None,
                 },
             });
             assert!(router

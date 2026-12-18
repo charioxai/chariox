@@ -69,6 +69,9 @@ const BUSCTL: &str = r#"#!/bin/bash
 dir=$(dirname "$0")
 echo "$*" >> "$dir/busctl.log"
 # Note: like real callaudiod on OnePlus 6, EnableSpeaker does NOT switch the sound card profile!
+if [[ "$*" == *"EnableSpeaker b true"* && -f "$dir/daemon-reselect" ]]; then
+    echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
+fi
 cat "$dir/busctl.reply"
 "#;
 
@@ -92,8 +95,25 @@ case "${1:-} ${2:-}" in
 	echo -e "\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)"
 	echo -e "\tActive Profile: $profile"
 	;;
+"list sources")
+    echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire"
+    if [ -f "$dir/wrong-card" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+        echo -e "80\talsa_input.other.Voice_Call__Mic__source\tPipeWire"
+    elif [ ! -f "$dir/missing-source" ] || [ "$profile" = "Voice Call (Earpiece, Mic)" ]; then
+        echo -e "80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire"
+    fi
+    ;;
 "list sinks")
-	if [ -f "$dir/stuck-earpiece-sink" ]; then
+    if [ -f "$dir/revert" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+        # Late reversal after the original two immediate reads both saw Speaker.
+        if [ -f "$dir/seen" ]; then
+            echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
+        fi
+        touch "$dir/seen"
+    fi
+    if [ -f "$dir/hifi-only" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+        echo -e "79\talsa_output.platform-sound.HiFi__Speaker__sink\tPipeWire"
+	elif [ -f "$dir/stuck-earpiece-sink" ]; then
 		echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
 	elif [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
 		echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
@@ -138,6 +158,7 @@ const PATCHED_CARD: &[(&str, &str)] = &[
 
 struct Phone {
     dir: TestTempDir,
+    socket: Option<std::path::PathBuf>,
 }
 
 impl Phone {
@@ -160,7 +181,7 @@ impl Phone {
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Self { dir }
+        Self { dir, socket: None }
     }
 
     fn bin(&self, name: &str) -> String {
@@ -176,11 +197,10 @@ impl Phone {
 
     fn service(&self) -> (Arc<CallService>, Arc<MockModemBackend>) {
         let backend = Arc::new(MockModemBackend::new());
-        let bridge = Arc::new(DspCallBridge::with_binaries(
-            self.bin("amixer"),
-            self.bin("busctl"),
-            self.bin("pactl"),
-        ));
+        let mut bridge =
+            DspCallBridge::with_binaries(self.bin("amixer"), self.bin("busctl"), self.bin("pactl"));
+        bridge.voice_socket = self.socket.clone();
+        let bridge = Arc::new(bridge);
         let state = self.dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
         (
@@ -597,4 +617,406 @@ fn amixer_contents_parse_switches_enumerations_and_multi_value_controls() {
     assert_eq!(values["MultiMedia6 Mixer VOICE_RECORD_RX"], "off");
     assert_eq!(values["RX0 Digital Volume"], "101,99");
     assert_eq!(values.len(), 3);
+}
+
+#[tokio::test]
+async fn speaker_switch_writes_the_profile_after_the_daemon_reselects_earpiece() {
+    let phone = Phone::new("calls-dsp-speaker-reselect", PATCHED_CARD, "b true\n");
+    std::fs::write(phone.dir.path().join("daemon-reselect"), "").unwrap();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let on = service.set_audio_route(&id, false, true).await.unwrap();
+    assert!(on.audio.speaker);
+    assert_eq!(phone.card_profile(), "Voice Call (Mic, Speaker)");
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn speaker_switch_requires_a_real_capture_source_and_stable_profile() {
+    for fault in ["revert", "missing-source", "wrong-card", "hifi-only"] {
+        let phone = Phone::new("calls-dsp-speaker-input", PATCHED_CARD, "b true\n");
+        std::fs::write(phone.dir.path().join(fault), "").unwrap();
+        let (service, backend) = phone.service();
+        let id = answer_person(&service, &backend).await;
+        let err = service.set_audio_route(&id, false, true).await.unwrap_err();
+        assert_eq!(error_code(&err), "call_audio_route_refused");
+        assert!(!service.open_call(&id).unwrap().audio.speaker);
+        assert_eq!(phone.card_profile(), "Voice Call (Earpiece, Mic)");
+        service.hangup(&id, person()).await.unwrap();
+    }
+}
+
+/// A voice stream owner on a short socket path: it answers each reopen with the next reply
+/// (`None` = accept and never answer) and records the card profile it saw.
+struct VoiceOwner {
+    _directory: std::fs::File,
+    path: std::path::PathBuf,
+}
+
+impl VoiceOwner {
+    fn bind(phone: &Phone) -> (Self, std::os::unix::net::UnixListener) {
+        // A deeply nested test root can exceed the Unix socket path limit.
+        let directory = std::fs::File::open(phone.dir.path()).unwrap();
+        let path = std::path::PathBuf::from(format!(
+            "/proc/self/fd/{}/reopen",
+            std::os::fd::AsRawFd::as_raw_fd(&directory)
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (
+            Self {
+                _directory: directory,
+                path,
+            },
+            listener,
+        )
+    }
+
+    fn serve(
+        listener: std::os::unix::net::UnixListener,
+        profile: std::path::PathBuf,
+        replies: Vec<Option<&'static [u8]>>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::{BufRead, Write};
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut held = Vec::new();
+            for reply in replies {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let client = loop {
+                    match listener.accept() {
+                        Ok((client, _)) => break client,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "missing voice reopen");
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("voice socket: {error}"),
+                    }
+                };
+                client.set_nonblocking(false).unwrap();
+                let mut request = String::new();
+                std::io::BufReader::new(&client)
+                    .read_line(&mut request)
+                    .unwrap();
+                assert!(request.starts_with("reopen "), "request: {request:?}");
+                seen.push(std::fs::read_to_string(&profile).unwrap().trim().to_owned());
+                match reply {
+                    Some(reply) => (&client).write_all(reply).unwrap(),
+                    None => held.push(client),
+                }
+            }
+            seen
+        })
+    }
+}
+
+const SPEAKER_PROFILE: &str = "Voice Call (Mic, Speaker)";
+const EAR_PROFILE: &str = "Voice Call (Earpiece, Mic)";
+
+#[tokio::test]
+async fn speaker_switch_reopens_after_routing_and_recovers_on_earpiece() {
+    let mut phone = Phone::new("q6", PATCHED_CARD, "b true\n");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let profile = phone.dir.path().join("card.profile");
+    // Fail once in each direction. A failed move to the loudspeaker reacquires the earpiece; a
+    // failed return to the earpiece retries on the earpiece and never turns the loudspeaker on.
+    let replies: Vec<Option<&[u8]>> =
+        vec![Some(b"0"), Some(b"1"), Some(b"1"), Some(b"0"), Some(b"1")];
+    let served = VoiceOwner::serve(listener, profile, replies);
+    let _ = service.set_audio_route(&id, true, false).await.unwrap();
+    let error = service.set_audio_route(&id, true, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "calls_audio_stream_failed");
+    let audio = service.open_call(&id).unwrap().audio;
+    assert!(!audio.speaker && audio.muted);
+    assert_eq!(phone.card_profile(), EAR_PROFILE);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert!(
+        service
+            .set_audio_route(&id, true, true)
+            .await
+            .unwrap()
+            .audio
+            .speaker
+    );
+    let error = service.set_audio_route(&id, true, false).await.unwrap_err();
+    assert_eq!(error_code(&error), "calls_audio_stream_failed");
+    let audio = service.open_call(&id).unwrap().audio;
+    assert!(!audio.speaker && audio.muted);
+    assert_eq!(phone.card_profile(), EAR_PROFILE);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert_eq!(
+        served.join().unwrap(),
+        [
+            SPEAKER_PROFILE,
+            EAR_PROFILE,
+            SPEAKER_PROFILE,
+            EAR_PROFILE,
+            EAR_PROFILE
+        ]
+    );
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn unmuting_to_the_earpiece_keeps_the_microphone_cut_until_the_path_is_confirmed() {
+    let mut phone = Phone::new("q6", PATCHED_CARD, "b true\n");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let profile = phone.dir.path().join("card.profile");
+    // Muted on the loudspeaker, then unmuted to the earpiece while both reopens fail.
+    let replies: Vec<Option<&[u8]>> = vec![Some(b"1"), Some(b"0"), Some(b"0")];
+    let served = VoiceOwner::serve(listener, profile, replies);
+    assert!(
+        service
+            .set_audio_route(&id, true, true)
+            .await
+            .unwrap()
+            .audio
+            .speaker
+    );
+    let error = service
+        .set_audio_route(&id, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&error), "calls_audio_not_restored");
+    // Nothing reaches the far end: the codec stays cut and every client sees it muted on the
+    // earpiece the card really holds.
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    let audio = service.open_call(&id).unwrap().audio;
+    assert!(audio.muted && !audio.speaker);
+    assert_eq!(phone.card_profile(), EAR_PROFILE);
+    assert_eq!(
+        served.join().unwrap(),
+        [SPEAKER_PROFILE, EAR_PROFILE, EAR_PROFILE]
+    );
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_reopen_reply_is_a_refusal_and_the_microphone_stays_cut() {
+    let mut phone = Phone::new("q6", PATCHED_CARD, "b true\n");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let profile = phone.dir.path().join("card.profile");
+    // The owner takes the request to the loudspeaker but never answers; the return works.
+    let replies: Vec<Option<&[u8]>> = vec![None, Some(b"1")];
+    let served = VoiceOwner::serve(listener, profile, replies);
+    let started = std::time::Instant::now();
+    let error = service.set_audio_route(&id, false, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "calls_audio_stream_failed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    let audio = service.open_call(&id).unwrap().audio;
+    assert!(!audio.speaker && !audio.muted);
+    assert_eq!(phone.card_profile(), EAR_PROFILE);
+    assert_eq!(served.join().unwrap(), [SPEAKER_PROFILE, EAR_PROFILE]);
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn hangup_goes_through_while_a_route_change_waits_on_the_voice_stream() {
+    let mut phone = Phone::new("q6", PATCHED_CARD, "b true\n");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let profile = phone.dir.path().join("card.profile");
+    let replies: Vec<Option<&[u8]>> = vec![None, None];
+    let served = VoiceOwner::serve(listener, profile, replies);
+    let routing = {
+        let service = Arc::clone(&service);
+        let id = id.clone();
+        tokio::spawn(async move { service.set_audio_route(&id, false, true).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ended = service.hangup(&id, person()).await.unwrap();
+    assert!(matches!(ended.state, crate::local::CallState::Ended { .. }));
+    assert!(routing.await.unwrap().is_err());
+    served.join().unwrap();
+}
+
+#[test]
+fn a_full_voice_stream_queue_fails_at_once() {
+    let dir = TestTempDir::new("calls-voice-queue");
+    let directory = std::fs::File::open(dir.path()).unwrap();
+    let path = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}/reopen",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ));
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // Shrink the queue to one pending connection and fill it; nobody accepts.
+    assert_eq!(
+        unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&listener), 0) },
+        0
+    );
+    let mut pending = Vec::new();
+    let started = std::time::Instant::now();
+    let refused = loop {
+        match super::voice_stream::reopen(&path, std::time::Duration::from_millis(200)) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break true,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                pending.push(error);
+                assert!(pending.len() < 4, "the queue never filled");
+            }
+            other => panic!("unexpected reopen outcome: {other:?}"),
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            break false;
+        }
+    };
+    assert!(refused);
+    drop(listener);
+}
+
+#[test]
+fn row_1406_agent_call_speaker_switches_output_while_keeping_handset_mic_cut_and_respects_mute_on_takeover(
+) {
+    let mut phone = Phone::new("q6-agent-route", PATCHED_CARD, "b true\n");
+    std::fs::write(phone.dir.path().join("reset-mic"), "").unwrap();
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let profile = phone.dir.path().join("card.profile");
+    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1"), Some(b"1")]);
+
+    let before = phone.mixer();
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = phone.socket.clone();
+
+    bridge
+        .start_bridge("7", CallAudioUse::KernelVoice)
+        .expect("start kernel-voice bridge");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    // Switching speaker ON during an agent call switches the profile and reopens VoiceMMode1
+    // while keeping the handset mic cut at ZERO even though UCM tries to reopen it.
+    bridge
+        .set_audio_route("7", false, true)
+        .expect("enable speaker on agent call");
+    assert_eq!(phone.card_profile(), SPEAKER_PROFILE);
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "enabling speaker on an agent call must never open the handset mic"
+    );
+    assert_eq!(
+        bridge.audio_route("7"),
+        Some(crate::local::CallAudioRoute {
+            muted: false,
+            speaker: true,
+        })
+    );
+
+    // Muting and returning to earpiece keeps the handset mic cut and records muted=true.
+    bridge
+        .set_audio_route("7", true, false)
+        .expect("mute and return to earpiece on agent call");
+    assert_eq!(phone.card_profile(), EAR_PROFILE);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert_eq!(
+        bridge.audio_route("7"),
+        Some(crate::local::CallAudioRoute {
+            muted: true,
+            speaker: false,
+        })
+    );
+
+    // Taking over while muted keeps the handset mic cut until the person explicitly unmutes.
+    bridge
+        .hand_to_person("7")
+        .expect("hand muted agent call to person");
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "takeover while muted must not hot-mic the handset"
+    );
+
+    bridge
+        .set_audio_route("7", false, false)
+        .expect("person unmutes after takeover");
+    assert_eq!(phone.mixer()[MIC_MUX], before[MIC_MUX]);
+
+    bridge.stop_bridge("7").expect("stop bridge");
+    assert_eq!(served.join().unwrap(), [SPEAKER_PROFILE, EAR_PROFILE]);
+    assert_eq!(phone.mixer(), before);
+}
+
+#[test]
+fn row_1406_p2_reconciles_daemon_muted_and_handset_mic_across_kernel_voice_handback() {
+    let phone = Phone::new("q6-handback-mute", PATCHED_CARD, "b true\n");
+    let before = phone.mixer();
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = None;
+
+    // 1. Mute on phone (daemon_muted=true) -> move to KernelVoice -> unmute -> hand back to phone:
+    // hand_to_person must unmute callaudiod and reopen MIC_MUX.
+    bridge
+        .start_bridge("8", CallAudioUse::Person)
+        .expect("start person bridge");
+    bridge
+        .set_audio_route("8", true, false)
+        .expect("mute on phone");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert!(phone
+        .log("busctl.log")
+        .last()
+        .unwrap()
+        .ends_with("MuteMic b true"));
+
+    bridge
+        .hand_to_kernel_voice("8")
+        .expect("move to kernel voice");
+    bridge
+        .set_audio_route("8", false, false)
+        .expect("unmute remotely without speaker switch");
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "handset mic stays cut while in KernelVoice"
+    );
+
+    bridge
+        .hand_to_person("8")
+        .expect("hand unmuted call back to phone");
+    assert!(
+        phone
+            .log("busctl.log")
+            .last()
+            .unwrap()
+            .ends_with("MuteMic b false"),
+        "hand_to_person must reconcile callaudiod daemon_muted back to false"
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], before[MIC_MUX]);
+
+    // 2. Unmuted on phone -> move to KernelVoice -> mute remotely -> hand back to phone:
+    // hand_to_person must keep MIC_MUX cut (no hot-mic) and sync callaudiod mute.
+    bridge
+        .hand_to_kernel_voice("8")
+        .expect("move back to kernel voice");
+    bridge
+        .set_audio_route("8", true, false)
+        .expect("mute remotely without speaker switch");
+    bridge
+        .hand_to_person("8")
+        .expect("hand muted call back to phone");
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "hand_to_person must not hot-mic a remotely muted call"
+    );
+    assert!(phone
+        .log("busctl.log")
+        .last()
+        .unwrap()
+        .ends_with("MuteMic b true"));
+
+    bridge.stop_bridge("8").expect("stop bridge");
+    assert_eq!(phone.mixer(), before);
 }

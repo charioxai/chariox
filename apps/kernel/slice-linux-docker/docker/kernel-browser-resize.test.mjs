@@ -37,6 +37,49 @@ for(const [asked,applied] of [[[1700,2100],[1700,2100]],[[1620,1654],[1620,1654]
  const {host,tab,calls}=fixture();assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:asked[0],height:asked[1]}),{width:applied[0],height:applied[1]});
  assert.deepEqual(calls.find(call=>Array.isArray(call)&&call[0]==='layout'),['layout','resize',{width:applied[0],height:applied[1]}]);
 });
+// A headed Chrome routes input by the last frame it drew: a resize answers only after the shown Tab drew one at the new size.
+test('MP-08/MP-10 a headed resize of the shown Tab draws a frame at the new size before it answers',async()=>{
+ const {host,tab,calls}=fixture();host.browser.inputCapture={visibility:async()=>true};
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ const at=method=>calls.findIndex(call=>Array.isArray(call)&&call[0]===method);
+ assert.deepEqual(calls[at('Page.captureScreenshot')],['Page.captureScreenshot',{format:'jpeg',quality:1,optimizeForSpeed:true,captureBeyondViewport:false}]);
+ assert(at('Page.captureScreenshot')>at('layout')&&at('layout')>at('Browser.setWindowBounds'),'the frame is drawn after the window and the page took the new size');
+});
+test('MP-08/MP-10 a headed resize frame wait is best-effort and bounded: a frame not drawn or a failed read leaves the resize answered and named',async()=>{
+ const {host,tab}=fixture(),timings=[],send=(await host.browser.resolvePageTarget()).connection.send;
+ host.timing=name=>timings.push(name);host.browser.inputCapture={visibility:async(connection,sessionId,wake)=>{assert.equal(wake,true,'a busy renderer counts as hidden');return true;}};
+ host.browser.resolvePageTarget=async()=>({sessionId:'s',connection:{send:async(m,p,sessionId,options)=>{if(m!=='Page.captureScreenshot')return send(m,p);assert.deepEqual(options,{timeoutMs:1000,presentationUnchanged:true});throw Object.assign(Error('browser CDP method Page.captureScreenshot timed out after 1000ms'),{code:'browser_cdp_timeout'});}}});
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});assert.deepEqual(timings,['resize_frame_timeout']);assert.deepEqual(host.resizeSettled,{width:900,height:600});
+ host.browser.inputCapture={visibility:async()=>{throw Error('Execution context was destroyed');}};
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:902}),{width:902,height:600},'a navigation during the read does not fail the applied resize');
+ assert.deepEqual(timings,['resize_frame_timeout','resize_frame_failed']);assert.deepEqual(host.resizeSettled,{width:902,height:600});
+});
+// Review o#2405: on a desktop-bound browser every capture goes through the presentation fence. The frame capture changes no
+// presentation and bypasses it, so a renderer too busy for the fence's restore proof cannot leave the live view frozen.
+test('MP-08/MP-10 a headed resize leaves the presentation fence clean, also when the renderer is too busy to draw in time',async()=>{
+ const {fenceScreenshotPresentation}=await import('./browser-capture-presentation.mjs');
+ for(const busy of [false,true]){
+  const {host,tab,calls}=fixture(),timings=[];
+  const connection={send:async(m,p)=>{calls.push([m,p]);if(m==='Browser.getWindowForTarget')return {windowId:7,bounds:{width:1280,height:888,windowState:'normal'}};
+   if(m==='Page.captureScreenshot'&&busy)return new Promise(()=>{});if(m==='Runtime.evaluate')return new Promise(()=>{});return {};}};
+  fenceScreenshotPresentation(connection);host.timing=name=>timings.push(name);
+  host.browser={resolvePageTarget:async()=>({sessionId:'s',connection}),inputCapture:{visibility:async()=>true}};
+  const started=performance.now();
+  assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+  const waited=performance.now()-started;
+  assert(busy?waited>=990&&waited<1500:waited<500,`answered ${busy?'at the bound':'once drawn'}: ${Math.round(waited)} ms`);
+  assert.deepEqual(timings,busy?['resize_frame_timeout']:[]);assert.deepEqual(host.resizeSettled,{width:900,height:600});
+  assert(calls.some(call=>call[0]==='Page.captureScreenshot'),'the frame was asked for');
+  assert(!calls.some(call=>call[0]==='Runtime.evaluate'),'no restore proof runs for it');
+  const fence=connection.presentationFence;
+  assert.equal(fence.intervals.length,0,'the fence opened no interval');assert(fence.stable(Date.now()),'later native frames stay admitted');
+  assert.equal(await new Promise(resolve=>{fence.whenStable(()=>resolve(true));setTimeout(resolve,200,false);}),true,'a source waiting on the fence resumes');
+ }
+});
+test('MP-08/MP-10 a hidden Tab or a headless browser draws no frame on resize',async()=>{
+ {const {host,tab,calls}=fixture();host.browser.inputCapture={visibility:async()=>false};await resizeBrowserPage(host,tab,command);assert(!calls.some(call=>call[0]==='Page.captureScreenshot'),'hidden: nothing to draw');}
+ {const {host,tab,calls}=fixture();host.chromium.desktop={binding:()=>null};host.browser.inputCapture={visibility:async()=>true};await resizeBrowserPage(host,tab,command);assert(!calls.some(call=>call[0]==='Page.captureScreenshot'),'headless lays out synchronously');}
+});
 test('BH a headless browser (a Linux desktop object that is not bound) lays out a 2900x1900 or 3840x2400 page as asked',async()=>{
  for(const [width,height] of [[2900,1900],[3840,2400]]){const {host,tab}=fixture();host.chromium.desktop={binding:()=>null};assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width,height}),{width,height});}
 });
@@ -378,4 +421,134 @@ test('row 634: spoofed plain Error cannot impersonate ResizeRefusal through host
  assert.equal(reply.error.code,'kernel_browser_failed');
  assert(!reply.error.message.includes('private-canary'),reply.error.message);
  assert.match(reply.error.message,/MD-2: host browser operation failed/);
+});
+
+test('row 1218: headless resize recovers cleanly after OS clamps narrow or tall window bounds',async()=>{
+ const tab={tab_id:'t',target_id:'T',document_id:'doc'};
+ const bounds={width:1280,height:887,windowState:'normal'};
+ let page={width:1280,height:800};
+ const layouts=[];
+ const host={
+  generation:1,tabs:new Map([['t',tab]]),displays:new Map(),pageSize:()=>page,
+  browser:{resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p)=>{
+   if(m==='Browser.setWindowBounds'){
+    // Simulate macOS Cocoa NSWindow min width (500px) and display height clamp (945px)
+    bounds.width=Math.max(500,p.bounds.width);
+    bounds.height=Math.min(945,Math.max(200,p.bounds.height));
+   }
+   return {windowId:7,bounds:{...bounds}};
+  }}})},
+  chromium:{desktop:null},closeCompositors:async()=>{},
+  setLayout:async(_t,_o,size)=>{page={...size};layouts.push(size);},
+  stateSignal:{notify(){}},rebindWindows:async()=>{},
+ };
+ // Narrow pane (e.g. 350px) gets clamped to 500px by OS; subsequent enlarge to 1200x800 must NOT fail with geometry_unavailable.
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:350,height:600}),{width:350,height:600});
+ assert.equal(bounds.width,500);
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1200,height:800}),{width:1200,height:800});
+ assert.equal(bounds.width,1200);
+ assert.equal(bounds.height,887);
+ // Tall pane clamped by display height must also allow subsequent resizes cleanly.
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1400,height:960}),{width:1400,height:960});
+ assert.equal(bounds.height,945);
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1280,height:720}),{width:1280,height:720});
+ assert.deepEqual(layouts,[{width:350,height:600},{width:1200,height:800},{width:1400,height:960},{width:1280,height:720}]);
+});
+
+test('row 1218: resize closes region screencasts and screencastFor replaces stale-dimension screencasts',async()=>{
+ const {host,tab,calls}=fixture();
+ host.chromium.desktop={binding:()=>null};
+ host.closeRegionScreencasts=async()=>calls.push('close_region_screencasts');
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ assert(calls.includes('close_region_screencasts'),'resize must close active region screencasts alongside compositors');
+
+ // Also verify screencastFor itself never reuses a RegionScreencast with stale page dimensions even if users > 0.
+ let closedOld=0;
+ const oldSource={width:800,height:600,valid:()=>true,close:async()=>{closedOld++;}};
+ const host2=Object.create(KernelBrowserHost.prototype);
+ Object.assign(host2,{
+  generation:1,protection:{unknown:false,values:[],targets:[]},
+  layouts:new Map([['t',{width:1200,height:800,subscriptionId:'resize'}]]),
+  regionScreencasts:new Map([['t',{source:oldSource,document:'doc',scale:1,users:1,ready:Promise.resolve(oldSource)}]]),
+  regionScreencastClosing:new Map(),
+  browser:{resolvePageTarget:async()=>({connection:{subscribe:()=>()=>{},send:async()=>({})},sessionId:'s'})},
+  timing:()=>{},
+ });
+ const shared=await host2.screencastFor({tab_id:'t',target_id:'T',document_id:'doc'},1);
+ await shared.ready;
+ assert.equal(shared.source.width,1200);
+ assert.equal(shared.source.height,800);
+ assert.equal(closedOld,1,'stale-dimension RegionScreencast must be closed and replaced');
+ await shared.release();
+});
+
+// Row 1341: candidate 0 arm64 ran headed Chromium on a kernel-owned Xvfb desktop without --features native-display,
+// so CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER was unset and every resize failed with native_window_inventory_retired.
+// Chrome on headed Linux also clamps narrow phone windows to a 500 px page width (508 px outer with 4+4 GTK insets).
+test('row 1341: headed owned desktop without native-display worker resizes phone viewports cleanly across OS min-width clamps',async()=>{
+ const savedWorker=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ try{
+  const tab={tab_id:'t',target_id:'T'};
+  const bounds={left:0,top:0,width:1280,height:887,windowState:'normal'};
+  const native={target_id:'T',width:1272,height:796};
+  const layouts=[];
+  const stream={tab_id:'t',parked:false,invalidate(){}};
+  let inventoryCalls=0;
+  const host={
+   generation:1,
+   tabs:new Map([['t',tab]]),
+   displays:new Map([['s',stream]]),
+   pageSize:()=>layouts.at(-1)??{width:1280,height:800},
+   browser:{
+    nativeViewport:async()=>({...native}),
+    resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p)=>{
+     if(m==='Browser.setWindowBounds'){
+      bounds.width=Math.max(508,p.bounds.width);
+      bounds.height=p.bounds.height;
+      native.width=bounds.width-8;
+      native.height=bounds.height-91;
+     }
+     return {windowId:7,bounds:{...bounds}};
+    }}}),
+   },
+   chromium:{desktop:{binding:()=>({})},display:{owned:true}},
+   chromeWindows:{
+    resolve:async()=>{inventoryCalls++;throw Error('MP-11: native window inventory lease');},
+    current:()=>{throw Error('MP-11: native window inventory lease');},
+    retire(){},
+   },
+   nativeWindowInventoryAvailable:KernelBrowserHost.prototype.nativeWindowInventoryAvailable,
+   rebindWindows:KernelBrowserHost.prototype.rebindWindows,
+   closeCompositors:async()=>{},
+   setLayout:async(_t,_owner,size)=>{layouts.push(size);},
+   stateSignal:{notify(){}},
+  };
+  assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:390,height:704}),{width:390,height:704});
+  assert.equal(bounds.width,508,'Chromium clamps narrow headed windows to 508 px outer');
+  assert.equal(bounds.height,795,'height keeps exact 91 px window inset');
+  // Second phone resize and desktop restore must keep exact 8x91 insets despite the prior 508 px clamp.
+  assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:390,height:660}),{width:390,height:660});
+  assert.equal(bounds.height,751);
+  assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1280,height:800}),{width:1280,height:800});
+  assert.equal(bounds.width,1288);
+  assert.equal(bounds.height,891);
+  assert.deepEqual(layouts,[{width:390,height:704},{width:390,height:660},{width:1280,height:800}]);
+  assert.equal(inventoryCalls,0,'must not attempt native X11 window inventory without a native-display worker');
+ }finally{
+  if(savedWorker!==undefined)process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=savedWorker;
+ }
+});
+
+test('row 1341: headed owned desktop without native-display refuses clearly when tab viewport is unavailable',async()=>{
+ const savedWorker=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+ try{
+  const {host,tab}=fixture();
+  host.nativeWindowInventoryAvailable=KernelBrowserHost.prototype.nativeWindowInventoryAvailable;
+  host.browser.nativeViewport=async()=>null;
+  await assert.rejects(resizeBrowserPage(host,tab,{...command,width:390,height:704}),error=>error.reason==='geometry_unavailable');
+ }finally{
+  if(savedWorker!==undefined)process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=savedWorker;
+ }
 });

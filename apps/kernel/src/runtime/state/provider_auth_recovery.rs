@@ -203,6 +203,16 @@ impl KernelRuntimeState {
             let Some(agent_id) = run.agent_instance_id() else {
                 return Ok(false);
             };
+            // Row 1273: an agent on a live phone call cannot hold the caller in silence while
+            // waiting for interactive sign-in; settle the turn so the kernel hands the call over.
+            if self
+                .owned
+                .calls
+                .active_agent_call_of(run.session_id(), agent_id)
+                .is_some()
+            {
+                return Ok(false);
+            }
             let setup_token = run.adapter_key() == "claude"
                 && crate::provider::provider_account_credential_registered(
                     &owner,

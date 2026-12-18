@@ -107,7 +107,8 @@ export async function resolveDisplayTarget(host, command, native = false, wait =
  current();
  if(host.tabs.get(command.tab_id).document_id!==document_id){
   const {targetInfo}=await connection.send('Target.getTargetInfo',{targetId:target});current();
-  Object.assign(host.tabs.get(command.tab_id),{document_id,url:targetInfo.url,title:targetInfo.title});await host.save();
+  const url=targetInfo.url||frame?.frame?.url||'';
+  Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});await host.save();
  }
  current();return {...host.tabs.get(command.tab_id),document_id};
 }

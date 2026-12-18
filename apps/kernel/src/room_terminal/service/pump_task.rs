@@ -23,15 +23,23 @@ impl RoomTerminalService {
                 let pump_owner = owner.clone();
                 // Parsing and scrollback rendering can use a whole CPU turn.
                 // They must not occupy a Tokio transport/timer worker.
-                let interval = tokio::task::spawn_blocking(move || {
+                let next_wait = tokio::task::spawn_blocking(move || {
                     RoomTerminalService { inner }.pump_terminal(&pump_owner, full)
                 })
                 .await
                 .expect("terminal pump panicked");
-                let Some(interval) = interval else { break };
+                let Some((interval, pty_seq)) = next_wait else {
+                    break;
+                };
                 tokio::select! {
                     () = tokio::time::sleep(interval) => {}
                     () = owner.pump_wake.notified() => {}
+                    () = async {
+                        match pty_seq {
+                            Some(seq) => owner.pty_output_signal.wait_for_change_after(seq).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
                 }
             }
         });
@@ -49,11 +57,16 @@ impl RoomTerminalService {
         }
     }
 
-    pub(super) fn pump_terminal(&self, owner: &TerminalOwner, full: bool) -> Option<Duration> {
+    pub(super) fn pump_terminal(
+        &self,
+        owner: &TerminalOwner,
+        full: bool,
+    ) -> Option<(Duration, Option<u64>)> {
         let mut notifications = Vec::new();
         let mut wakes = Vec::new();
         let output_changed;
         let interval;
+        let pty_seq;
         let sweep_if_idle;
         {
             let mut state = owner.lock();
@@ -61,8 +74,12 @@ impl RoomTerminalService {
                 return None;
             }
             if state.handed_over {
-                return Some(PUMP_INTERVAL);
+                return Some((PUMP_INTERVAL, None));
             }
+            // Capture the PTY output sequence before draining so any bytes read
+            // concurrently or right after drain wake the pump without waiting
+            // for the timer interval.
+            pty_seq = Some(owner.pty_output_signal.sequence());
             let TerminalState {
                 pty,
                 terminal,
@@ -122,7 +139,7 @@ impl RoomTerminalService {
         for fired in notifications {
             self.inner.events.deliver(fired);
         }
-        Some(interval)
+        Some((interval, pty_seq))
     }
 
     /// Stop under this terminal's lock. A pump that already cloned its handle

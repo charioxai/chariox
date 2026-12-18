@@ -239,3 +239,76 @@ fn active_reply_rules_require_an_agent() {
     });
     assert!(validate_rules(rules).is_err());
 }
+
+#[test]
+fn new_standing_sends_blocks_opt_out_deletion_under_auto_reply_default() {
+    let agent = Some(crate::local::MessagesAgentRef {
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+    });
+    let current = MessagesRules {
+        default_rule: SmsRule {
+            mode: SmsAutoReplyMode::AutoReply,
+            instruction: String::new(),
+        },
+        contact_rules: vec![
+            SmsContactRule {
+                peer: "+15550000901".into(),
+                mode: SmsAutoReplyMode::Off,
+                instruction: String::new(),
+            },
+            SmsContactRule {
+                peer: "+15550000902".into(),
+                mode: SmsAutoReplyMode::AskMe,
+                instruction: String::new(),
+            },
+            SmsContactRule {
+                peer: "+15550000903".into(),
+                mode: SmsAutoReplyMode::AutoReply,
+                instruction: String::new(),
+            },
+        ],
+        default_agent: agent.clone(),
+    };
+
+    // Deleting an Off or AskMe opt-out while default_rule stays AutoReply grants standing send.
+    let drop_opt_outs = MessagesRules {
+        default_rule: current.default_rule.clone(),
+        contact_rules: vec![],
+        default_agent: agent.clone(),
+    };
+    assert_eq!(
+        new_standing_sends(&current, &drop_opt_outs),
+        vec!["+15550000901".to_string(), "+15550000902".to_string()]
+    );
+
+    // Keeping opt-outs (or editing their instructions / dropping an AutoReply contact) is allowed.
+    let keep_opt_outs = MessagesRules {
+        default_rule: current.default_rule.clone(),
+        contact_rules: vec![
+            SmsContactRule {
+                peer: "+15550000901".into(),
+                mode: SmsAutoReplyMode::AskMe,
+                instruction: "Ask before replying".into(),
+            },
+            SmsContactRule {
+                peer: "+15550000902".into(),
+                mode: SmsAutoReplyMode::Off,
+                instruction: String::new(),
+            },
+        ],
+        default_agent: agent.clone(),
+    };
+    assert!(new_standing_sends(&current, &keep_opt_outs).is_empty());
+
+    // Lowering default_rule below AutoReply allows removing opt-out entries too.
+    let lower_default = MessagesRules {
+        default_rule: SmsRule {
+            mode: SmsAutoReplyMode::Off,
+            instruction: String::new(),
+        },
+        contact_rules: vec![],
+        default_agent: agent,
+    };
+    assert!(new_standing_sends(&current, &lower_default).is_empty());
+}

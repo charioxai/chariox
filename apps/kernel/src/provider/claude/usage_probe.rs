@@ -28,28 +28,35 @@ pub(crate) fn probe_claude_skill_version(
     executable: &Path,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, DaemonError> {
-    let (status, bytes) = run_claude_capture(
+    crate::provider::cached_provider_version_probe(
+        "claude:skill-version",
         executable,
-        environment,
-        &["--version"],
-        None,
-        Duration::from_secs(8),
-        "Claude native skill version",
-    )?;
-    if !status.success() || bytes.len() > 512 {
-        return Err(probe_error(
-            "Claude did not report a bounded version identity".into(),
-        ));
-    }
-    let version = std::str::from_utf8(&bytes)
-        .map_err(|_| probe_error("Claude version is not UTF-8".into()))?
-        .trim();
-    if version.is_empty() || version.chars().any(char::is_control) {
-        return Err(probe_error(
-            "Claude did not report a valid version identity".into(),
-        ));
-    }
-    Ok(version.into())
+        || {
+            let (status, bytes) = run_claude_capture(
+                executable,
+                environment,
+                &["--version"],
+                None,
+                Duration::from_secs(8),
+                "Claude native skill version",
+            )?;
+            if !status.success() || bytes.len() > 512 {
+                return Err(probe_error(
+                    "Claude did not report a bounded version identity".into(),
+                ));
+            }
+            let version = std::str::from_utf8(&bytes)
+                .map_err(|_| probe_error("Claude version is not UTF-8".into()))?
+                .trim();
+            if version.is_empty() || version.chars().any(char::is_control) {
+                return Err(probe_error(
+                    "Claude did not report a valid version identity".into(),
+                ));
+            }
+            Ok(version.into())
+        },
+        probe_error,
+    )
 }
 
 /// Why Claude did not accept an account credential.
@@ -97,13 +104,13 @@ pub(super) fn verify_claude_account_credential_with_timeout(
         executable,
         environment,
         &[
-            "Reply with exactly CHARIOX_AUTH_OK.",
+            "Reply with OK.",
             "--model",
             "haiku",
             "--max-turns",
             "1",
             "--system-prompt",
-            "Reply only with the requested authentication marker.",
+            "Answer in one word.",
         ],
         timeout,
         "Claude credential check",
@@ -826,7 +833,7 @@ process.stdout.write(JSON.stringify({
             );
             if exit == 0 {
                 assert!(matches!(checked, Err(ClaudeCredentialCheckError::Inconclusive(_))),
-                    "MP-08/MP-11: a quoted 401 is not rejection, and a non-marker reply is not verification");
+                    "MP-08/MP-11: a quoted 401 is not rejection, and a reply without a successful model turn is not verification");
             }
         }
         fs::remove_dir_all(root).unwrap();
@@ -869,6 +876,43 @@ process.stdout.write(JSON.stringify({
 
     #[test]
     #[cfg(unix)]
+    fn credential_check_accepts_a_successful_model_turn_whatever_the_model_replied() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile_fixture_root();
+        let executable = root.join("claude");
+        let reply = root.join("reply.json");
+        // The official `claude -p` 2.1.212 result a rented machine got for a valid setup token
+        // (row 1211): Haiku answered the turn but declined to repeat the requested text.
+        fs::write(
+            &reply,
+            serde_json::json!({"type":"result", "subtype":"success", "is_error":false, "num_turns":1,
+                "result":"I appreciate the request, but I won't output authentication markers or tokens.",
+                "usage":{"output_tokens":387},
+                "modelUsage":{"claude-haiku-4-5-20251001":{"outputTokens":387}}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\ncat '{}'\n", reply.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let environment = BTreeMap::from([(
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join("profile").display().to_string(),
+        )]);
+        let checked = crate::provider::verify_claude_setup_token(&executable, &environment);
+        assert_eq!(
+            checked,
+            Ok(()),
+            "a model turn that succeeded proves the provider accepted the token"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn credential_check_requires_verified_single_turn_and_redacts_failures() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile_fixture_root();
@@ -879,8 +923,8 @@ process.stdout.write(JSON.stringify({
         )]);
         for valid in [true, false] {
             let result = serde_json::json!({"type":"result", "subtype":"success", "is_error":false,
-                "num_turns":1, "result": if valid { "CHARIOX_AUTH_OK" } else { "synthetic-private-provider-detail" },
-                "usage":{"output_tokens":7}});
+                "num_turns": if valid { 1 } else { 0 }, "result":"synthetic-private-provider-detail",
+                "usage":{"output_tokens": if valid { 7 } else { 0 }}});
             fs::write(
                 &executable,
                 format!("#!/bin/sh\nprintf '%s\\n' '{result}'\n"),
@@ -895,7 +939,7 @@ process.stdout.write(JSON.stringify({
             assert_eq!(checked.is_ok(), valid);
             if let Err(error) = checked {
                 let message = error.into_daemon_error().to_string();
-                assert!(message.contains("turns=1; valid_single_turn=false"));
+                assert!(message.contains("turns=0; valid_single_turn=false"));
                 assert!(!message.contains("synthetic-private-provider-detail"));
             }
         }

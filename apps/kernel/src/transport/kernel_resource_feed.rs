@@ -11,6 +11,8 @@
 mod call_audio;
 #[path = "kernel_file_feed.rs"]
 mod files;
+#[path = "kernel_voice_conversation_feed.rs"]
+mod voice_conversation;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -28,8 +30,8 @@ use crate::local::{
     DeviceArea, DeviceCommand, DeviceRequest, GetCredentialVaultStatusRequest,
     GetMachineRoomResourcesRequest, GetPaneFeedRequest, GetPersonInboxRequest,
     KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
-    ListCredentialsRequest, ListProviderAccountProfilesRequest, LocalDaemonRequest,
-    MessagesCommand, MessagesRequest, SyncPersonDocRequest,
+    ListCredentialsRequest, ListFolderSyncsRequest, ListProviderAccountProfilesRequest,
+    LocalDaemonRequest, MessagesCommand, MessagesRequest, SyncPersonDocRequest,
 };
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
@@ -48,7 +50,7 @@ const WATCH_INBOX_CAPACITY: usize = 8;
 const PERSON_INBOX_SETTLE: Duration = Duration::from_millis(100);
 
 /// Command types that change a feed resource; reads among them change nothing.
-const CHANGING_COMMANDS: [&str; 8] = [
+const CHANGING_COMMANDS: [&str; 15] = [
     "credential",
     "vault.",
     "provider_account.",
@@ -57,6 +59,14 @@ const CHANGING_COMMANDS: [&str; 8] = [
     "app.install",
     "app.update",
     "app.uninstall",
+    // A Room archived, restored or deleted, alone or with its Project.
+    "session.end",
+    "session.restore",
+    "session.delete",
+    "project.archive",
+    "project.restore",
+    "project.delete",
+    "machine_file.folder_sync_",
 ];
 const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
 
@@ -147,6 +157,7 @@ enum FeedResource {
     VaultEntries,
     ProviderAccounts,
     ProviderAccountCopies,
+    ArchivedRooms,
     AppInstallations {
         session_id: Option<String>,
     },
@@ -175,6 +186,8 @@ enum FeedResource {
     },
     /// Cellular SMS status and unread count; pushed whenever messages state changes (zero polling).
     Messages,
+    /// Generic synced folders on this machine and their live status/conflicts.
+    FolderSyncs,
 }
 
 impl FeedResource {
@@ -196,6 +209,7 @@ impl FeedResource {
             "provider_accounts" => allow_only(&[]).map(|()| Self::ProviderAccounts),
             "owner_view" => allow_only(&[]).map(|()| Self::OwnerView),
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
+            "archived_rooms" => allow_only(&[]).map(|()| Self::ArchivedRooms),
 
             "device_areas" => allow_only(&[]).map(|()| Self::DeviceAreas),
             "messages" => allow_only(&[]).map(|()| Self::Messages),
@@ -213,6 +227,7 @@ impl FeedResource {
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
             "calls" => allow_only(&[]).map(|()| Self::Calls),
+            "folder_syncs" => allow_only(&[]).map(|()| Self::FolderSyncs),
             "machine_room_resources" => {
                 allow_only(&["session_id"])?;
                 let session_id = params
@@ -274,6 +289,12 @@ struct Watched {
     lease_ends_at_ms: Option<u64>,
 }
 
+#[derive(Default)]
+struct TranscriptCursor {
+    last_seq: u64,
+    partial: Option<crate::local::CallTranscriptLine>,
+}
+
 struct Feed {
     router: Arc<CommandRouter>,
     source: KernelCommandSource,
@@ -283,7 +304,7 @@ struct Feed {
     /// The device resources among the watched ones, each followed for as long as it is watched.
     following: BTreeMap<FeedResource, PanelWatch>,
     reads: u64,
-    transcript_sequences: Option<BTreeMap<String, u64>>,
+    transcript_sequences: Option<BTreeMap<String, TranscriptCursor>>,
 }
 
 /// Waits until the follower of one of `following` says its area changed, and names it.
@@ -298,6 +319,44 @@ async fn device_changed(following: &mut BTreeMap<FeedResource, PanelWatch>) -> F
 }
 
 impl Feed {
+    fn is_locked_screen(&self) -> bool {
+        self.caller.as_ref().is_some_and(|caller| {
+            self.router
+                .is_device_screen_locked(caller, self.same_computer)
+        })
+    }
+
+    fn is_watching_lock(&self) -> bool {
+        self.watched.contains_key(&FeedResource::DeviceArea {
+            area: DeviceArea::Lock,
+        })
+    }
+
+    fn allowed_while_locked(resource: &FeedResource) -> bool {
+        matches!(
+            resource,
+            FeedResource::DeviceAreas
+                | FeedResource::DeviceArea {
+                    area: DeviceArea::Lock
+                        | DeviceArea::Power
+                        | DeviceArea::Modem
+                        | DeviceArea::Airplane
+                        | DeviceArea::Notifications
+                        | DeviceArea::Network
+                }
+                | FeedResource::Calls
+                | FeedResource::PersonInbox
+                | FeedResource::Messages
+        )
+    }
+
+    fn evict_locked_resources(&mut self) {
+        self.watched
+            .retain(|resource, _| Self::allowed_while_locked(resource));
+        self.following
+            .retain(|resource, _| Self::allowed_while_locked(resource));
+    }
+
     async fn replace(
         &mut self,
         watches: Vec<KernelResourceWatch>,
@@ -306,10 +365,7 @@ impl Feed {
     ) -> (Vec<KernelResourceRefusal>, Vec<KernelEvent>) {
         self.caller = Some(caller);
         self.same_computer = same_computer;
-        let locked_screen = self
-            .caller
-            .as_ref()
-            .is_some_and(|caller| self.router.is_device_screen_locked(caller, same_computer));
+        let locked_screen = self.is_locked_screen();
         let mut previous = std::mem::take(&mut self.watched);
         let mut followed = std::mem::take(&mut self.following);
         let mut refused = Vec::new();
@@ -333,13 +389,7 @@ impl Feed {
                     .unwrap_or_else(|| self.router.runtime_state().device_services().follow(area));
                 self.following.insert(resource.clone(), following);
             }
-            let allowed_while_locked = matches!(
-                resource,
-                FeedResource::DeviceAreas
-                    | FeedResource::DeviceArea {
-                        area: DeviceArea::Lock
-                    }
-            );
+            let allowed_while_locked = Self::allowed_while_locked(&resource);
             if !locked_screen || allowed_while_locked {
                 if let Some(kept) = previous.remove(&resource) {
                     if watch.known_revision.as_deref() == Some(kept.revision.as_str()) {
@@ -401,14 +451,23 @@ impl Feed {
     }
 
     /// The watched resources that follow the Rooms and the Inbox, which no request signals.
+    /// While the device is locked, `device_area(lock)` also follows Inbox changes so redacted
+    /// lock-screen cards arrive and clear without unlocking private feeds.
     fn session_followers(&self) -> Vec<FeedResource> {
+        let locked = self.router.runtime_state().device_services().is_locked();
         self.watched
             .keys()
             .filter(|resource| {
                 matches!(
                     resource,
                     FeedResource::PersonInbox | FeedResource::PaneFeed { .. }
-                )
+                ) || (locked
+                    && matches!(
+                        resource,
+                        FeedResource::DeviceArea {
+                            area: DeviceArea::Lock
+                        }
+                    ))
             })
             .cloned()
             .collect()
@@ -492,6 +551,12 @@ impl Feed {
                 self.read_request(LocalDaemonRequest::ListCredentials(ListCredentialsRequest))
                     .await
             }
+            FeedResource::FolderSyncs => {
+                self.read_request(LocalDaemonRequest::ListFolderSyncs(
+                    ListFolderSyncsRequest {},
+                ))
+                .await
+            }
             FeedResource::ProviderAccounts => {
                 let mut accounts = self
                     .read_request(LocalDaemonRequest::ListProviderAccountProfiles(
@@ -515,6 +580,18 @@ impl Feed {
                     .map(Value::take)
                     .unwrap_or_else(|| serde_json::json!([])))
             }
+            FeedResource::ArchivedRooms => {
+                let mut listed = self
+                    .read_request(LocalDaemonRequest::ListArchivedSessions(
+                        crate::local::ListArchivedSessionsRequest,
+                    ))
+                    .await?;
+                let rooms = listed
+                    .get_mut("sessions")
+                    .map(Value::take)
+                    .unwrap_or_else(|| serde_json::json!([]));
+                Ok(serde_json::json!({ "rooms": rooms }))
+            }
             FeedResource::AppInstallations { session_id } => {
                 self.read_app_installations(session_id.clone()).await
             }
@@ -525,8 +602,20 @@ impl Feed {
                 .await
             }
             FeedResource::PersonInbox => {
-                self.read_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
-                    .await
+                if self.is_locked_screen() {
+                    let caller = self.authorize_locked_feed_read(
+                        &LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+                    )?;
+                    let response =
+                        crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+                            &self.router.runtime_state(),
+                            &caller,
+                        )?;
+                    Self::project(&response)
+                } else {
+                    self.read_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+                        .await
+                }
             }
             FeedResource::PersonDoc => {
                 // Nothing is after the greatest sequence: a read that brings and returns no entry.
@@ -543,11 +632,16 @@ impl Feed {
                 }))
             }
             FeedResource::Calls => {
+                let locked = self.is_locked_screen();
                 let response = self
                     .dispatch(LocalDaemonRequest::Call(crate::local::CallRequest {
                         command: crate::local::CallCommand::Status,
                     }))
                     .await?;
+                if locked {
+                    self.transcript_sequences = None;
+                    return Self::project(&response);
+                }
                 let data = Self::project(&response)?;
                 if let crate::local::LocalDaemonResponse::Call {
                     result: crate::local::CallResult::Status { status },
@@ -577,15 +671,29 @@ impl Feed {
             }
             FeedResource::DeviceAreas => self.read_device(DeviceCommand::Areas).await,
             FeedResource::DeviceArea { area } => match DeviceCommand::status_of(*area) {
-                Some(status) => self.read_device(status).await,
+                Some(status) => {
+                    if *area == DeviceArea::Network && self.is_locked_screen() {
+                        let req = LocalDaemonRequest::Device(DeviceRequest {
+                            command: status.clone(),
+                        });
+                        let _ = self.authorize_locked_feed_read(&req)?;
+                        let mut result = self.router.runtime_state().device_request(status).await?;
+                        if let crate::local::DeviceResult::Wifi { wifi } = &mut result {
+                            wifi.networks.retain(|net| net.connected);
+                            for net in &mut wifi.networks {
+                                net.ssid.clear();
+                            }
+                        }
+                        Self::project(&crate::local::LocalDaemonResponse::Device { result })
+                    } else {
+                        self.read_device(status).await
+                    }
+                }
                 // The address book has no one state to show and its contacts travel in no
                 // feed: the resource is a mark that moves when a contact may have changed,
                 // and the client lists again with its own query.
                 None => {
-                    if self.caller.as_ref().is_some_and(|caller| {
-                        self.router
-                            .is_device_screen_locked(caller, self.same_computer)
-                    }) {
+                    if self.is_locked_screen() {
                         return Err(DaemonError::MachineRequest {
                             code: "device_locked".into(),
                             message: "This device is locked. Enter your PIN to unlock.".into(),
@@ -597,10 +705,30 @@ impl Feed {
                 }
             },
             FeedResource::Messages => {
-                self.read_request(LocalDaemonRequest::Messages(MessagesRequest {
-                    command: MessagesCommand::Status,
-                }))
-                .await
+                if self.is_locked_screen() {
+                    let req = LocalDaemonRequest::Messages(MessagesRequest {
+                        command: MessagesCommand::Status,
+                    });
+                    let caller = self.authorize_locked_feed_read(&req)?;
+                    let owner = crate::runtime::command::caller_user_id(&caller);
+                    let service = self.router.runtime_state().messages_service();
+                    let status = service.status(&owner).await?;
+                    let scrubbed = crate::local::MessagesStatus {
+                        sms_capable: status.sms_capable,
+                        modem_name: None,
+                        unread_count: status.unread_count,
+                        threads_revision: status.threads_revision,
+                        rules: crate::local::MessagesRules::default(),
+                    };
+                    Self::project(&crate::local::LocalDaemonResponse::Messages {
+                        result: crate::local::MessagesResult::Status { status: scrubbed },
+                    })
+                } else {
+                    self.read_request(LocalDaemonRequest::Messages(MessagesRequest {
+                        command: MessagesCommand::Status,
+                    }))
+                    .await
+                }
             }
         }
     }
@@ -658,20 +786,80 @@ impl Feed {
         let mut current = BTreeMap::new();
         for open in calls {
             let id = open.call.call_id;
-            current.insert(id.clone(), open.lines.last().map_or(0, |line| line.seq));
+            let live_partial = open.lines.iter().find(|line| !line.is_final).cloned();
+            let mut last_seq = open.lines.last().map_or(0, |line| line.seq);
             if let Some(previous) = &self.transcript_sequences {
-                let seen = previous.get(&id).copied().unwrap_or(0);
+                let cursor = previous.get(&id);
+                let seen = cursor.map_or(0, |cursor| cursor.last_seq);
+                last_seq = last_seq.max(seen);
+                let partial = cursor.and_then(|cursor| cursor.partial.as_ref());
+                let mut partial_present = false;
                 for line in open.lines {
-                    if line.seq > seen && matches!(line.speaker, Caller | Agent) {
+                    if partial.is_some_and(|old| old.seq == line.seq) {
+                        partial_present = true;
+                    }
+                    let revised = partial.is_some_and(|old| old.seq == line.seq && old != &line);
+                    if (line.seq > seen || revised) && matches!(line.speaker, Caller | Agent) {
                         events.push(KernelEvent::CallTranscript {
                             call_id: id.clone(),
                             line,
                         });
                     }
                 }
+                if let Some(old) =
+                    partial.filter(|old| !partial_present && matches!(old.speaker, Caller | Agent))
+                {
+                    events.push(KernelEvent::CallTranscript {
+                        call_id: id.clone(),
+                        line: crate::local::CallTranscriptLine {
+                            seq: old.seq,
+                            at_ms: crate::session::unix_epoch_ms(),
+                            speaker: old.speaker,
+                            text: String::new(),
+                            is_final: true,
+                        },
+                    });
+                }
             }
+            current.insert(
+                id,
+                TranscriptCursor {
+                    last_seq,
+                    partial: live_partial,
+                },
+            );
         }
         self.transcript_sequences = Some(current);
+    }
+
+    fn authorize_locked_feed_read(
+        &mut self,
+        request: &LocalDaemonRequest,
+    ) -> Result<KernelCaller, DaemonError> {
+        let caller = self
+            .caller
+            .clone()
+            .ok_or_else(|| DaemonError::MachineRequest {
+                code: "kernel_resources_unwatched".into(),
+                message: "send WatchKernelResources before reading".into(),
+            })?;
+        self.reads += 1;
+        let mut command = KernelCommand::from_local_request_with_caller(
+            format!(
+                "kernel-resources-locked-{}-{}",
+                crate::session::unix_epoch_ms(),
+                self.reads
+            ),
+            self.source.clone(),
+            caller.clone(),
+            None,
+            None,
+            request,
+        );
+        command.same_computer = self.same_computer;
+        self.router
+            .authorize_relay_collaborator_request(&command, request)?;
+        Ok(caller)
     }
 
     async fn read_request(&mut self, request: LocalDaemonRequest) -> Result<Value, DaemonError> {
@@ -783,6 +971,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut file_watch = None;
     let (call_audio_events, mut call_audio_frames) = mpsc::channel(32);
     let mut call_audio_watch: Option<call_audio::CallAudioFeed> = None;
+    let (voice_conversation_events, mut voice_conversation_frames) = mpsc::channel(64);
+    let mut voice_conversation_watch: Option<voice_conversation::VoiceConversationFeed> = None;
     let mut owner_view_guard = None;
     let mut changes = router.kernel_resource_changes().subscribe();
     changes.borrow_and_update();
@@ -793,6 +983,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut owner_view_seen = owner_view.sequence();
     let messages_changes = owner_view_runtime.messages_changes();
     let mut messages_seen = messages_changes.sequence();
+    let mut lock_changes = owner_view_runtime
+        .device_services()
+        .subscribe_lock_changes();
+    lock_changes.borrow_and_update();
     let mut inbox_seen = sessions.person_inbox_change_sequence();
     let mut person_doc_seen = sessions.person_doc_change_sequence();
     let call_runtime = sessions.runtime_state();
@@ -834,7 +1028,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             update = updates.recv() => {
                 let Some(update) = update else { return };
                 let (files, rest): (Vec<_>, Vec<_>) = update.watches.into_iter().partition(|watch| watch.resource == "file_changes");
-                let (call_audio_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
+                let (call_audio_watches, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == "call_audio");
+                let (voice_conversation_watches, resources): (Vec<_>, Vec<_>) = rest.into_iter().partition(|watch| watch.resource == crate::local::VOICE_CONVERSATION_RESOURCE);
                 file_watch = None;
                 let (mut refused, mut events) = feed
                     .replace(resources, update.caller.clone(), update.same_computer)
@@ -874,13 +1069,30 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                         .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, &watch));
                     if !keep_existing {
                         call_audio_watch = None;
-                        match call_audio::start(Arc::clone(&feed.router), update.caller, &watch, call_audio_events.clone()).await {
+                        match call_audio::start(Arc::clone(&feed.router), update.caller.clone(), &watch, call_audio_events.clone()).await {
                             Ok((running, initial)) => { call_audio_watch = Some(running); events.push(initial); },
                             Err(message) => refused.push(refusal(watch, "call_audio_watch_refused".into(), message)),
                         }
                     }
                 } else {
                     call_audio_watch = None;
+                }
+                if voice_conversation_watches.len() > 1 {
+                    voice_conversation_watch = None;
+                    refused.extend(voice_conversation_watches.into_iter().map(|watch| refusal(watch, "voice_conversation_watch_limit".into(), "watch one voice conversation per client".into())));
+                } else if let Some(watch) = voice_conversation_watches.into_iter().next() {
+                    let keep_existing = voice_conversation_watch
+                        .as_ref()
+                        .is_some_and(|existing| existing.matches(&update.caller, &watch));
+                    if !keep_existing {
+                        voice_conversation_watch = None;
+                        match voice_conversation::start(&feed.router, &update.caller, &watch, voice_conversation_events.clone()) {
+                            Ok((running, initial)) => { voice_conversation_watch = Some(running); events.push(initial); },
+                            Err(message) => refused.push(refusal(watch, "voice_conversation_watch_refused".into(), message)),
+                        }
+                    }
+                } else {
+                    voice_conversation_watch = None;
                 }
                 let _ = update.reply.send(refused);
                 events
@@ -896,6 +1108,9 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     vec![event]
                 }
             }
+            Some(event) = voice_conversation_frames.recv(), if voice_conversation_watch.is_some() => {
+                vec![event]
+            }
             Some(event) = call_audio_frames.recv(), if call_audio_watch.is_some() => {
                 if feed.caller.as_ref().is_some_and(|caller| {
                     feed.router
@@ -907,30 +1122,64 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     vec![event]
                 }
             }
-            () = sessions.wait_for_session_projection_change_after(sessions_seen), if !feed.session_followers().is_empty() => {
+            () = sessions.wait_for_session_projection_change_after(sessions_seen), if !feed.session_followers().is_empty() || (feed.is_locked_screen() && feed.is_watching_lock()) => {
                 tokio::time::sleep(PERSON_INBOX_SETTLE).await;
                 sessions_seen = sessions.session_projection_change_sequence();
-                feed.refresh_resources(feed.session_followers()).await
+                let mut to_refresh = feed.session_followers();
+                if feed.is_locked_screen() && feed.is_watching_lock() {
+                    to_refresh.push(FeedResource::DeviceArea { area: DeviceArea::Lock });
+                }
+                feed.refresh_resources(to_refresh).await
             }
-            () = sessions.wait_for_person_inbox_change_after(inbox_seen), if !feed.session_followers().is_empty() => {
+            () = sessions.wait_for_person_inbox_change_after(inbox_seen), if !feed.session_followers().is_empty() || (feed.is_locked_screen() && feed.is_watching_lock()) => {
                 inbox_seen = sessions.person_inbox_change_sequence();
-                feed.refresh_resources(feed.session_followers()).await
+                let mut to_refresh = feed.session_followers();
+                if feed.is_locked_screen() && feed.is_watching_lock() {
+                    to_refresh.push(FeedResource::DeviceArea { area: DeviceArea::Lock });
+                }
+                feed.refresh_resources(to_refresh).await
             }
             () = sessions.wait_for_person_doc_change_after(person_doc_seen), if feed.watched.contains_key(&FeedResource::PersonDoc) => {
                 person_doc_seen = sessions.person_doc_change_sequence();
                 feed.refresh_resources(vec![FeedResource::PersonDoc]).await
             }
-            () = call_runtime.calls().changes().wait_for_change_after(calls_seen), if feed.watched.contains_key(&FeedResource::Calls) => {
+            () = call_runtime.calls().changes().wait_for_change_after(calls_seen), if feed.watched.contains_key(&FeedResource::Calls) || (feed.is_locked_screen() && feed.is_watching_lock()) => {
                 calls_seen = call_runtime.calls().changes().sequence();
-                feed.refresh_resources(vec![FeedResource::Calls]).await
+                let mut to_refresh = Vec::new();
+                if feed.watched.contains_key(&FeedResource::Calls) {
+                    to_refresh.push(FeedResource::Calls);
+                }
+                if feed.is_locked_screen() && feed.is_watching_lock() {
+                    to_refresh.push(FeedResource::DeviceArea { area: DeviceArea::Lock });
+                }
+                feed.refresh_resources(to_refresh).await
             }
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();
                 feed.refresh_resources(vec![FeedResource::OwnerView]).await
             }
-            () = messages_changes.wait_for_change_after(messages_seen), if feed.watched.contains_key(&FeedResource::Messages) => {
+            () = messages_changes.wait_for_change_after(messages_seen), if feed.watched.contains_key(&FeedResource::Messages) || (feed.is_locked_screen() && feed.is_watching_lock()) => {
                 messages_seen = messages_changes.sequence();
-                feed.refresh_resources(vec![FeedResource::Messages]).await
+                let mut to_refresh = Vec::new();
+                if feed.watched.contains_key(&FeedResource::Messages) {
+                    to_refresh.push(FeedResource::Messages);
+                }
+                if feed.is_locked_screen() && feed.is_watching_lock() {
+                    to_refresh.push(FeedResource::DeviceArea { area: DeviceArea::Lock });
+                }
+                feed.refresh_resources(to_refresh).await
+            }
+            changed = lock_changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if feed.is_locked_screen() {
+                    file_watch = None;
+                    call_audio_watch = None;
+                    feed.evict_locked_resources();
+                }
+                let all: Vec<_> = feed.watched.keys().cloned().collect();
+                feed.refresh_resources(all).await
             }
             resource = device_changed(&mut feed.following), if !feed.following.is_empty() => {
                 feed.refresh_resources(vec![resource]).await

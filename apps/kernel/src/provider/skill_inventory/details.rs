@@ -38,6 +38,28 @@ pub struct NativeSkillDetails {
     pub manifest_digest: Option<String>,
 }
 impl NativeSkillInventory {
+    pub fn execution_id(&self) -> &str {
+        &self.provenance.execution_id
+    }
+
+    pub fn provider_version(&self) -> &str {
+        &self.provenance.provider_version
+    }
+
+    pub fn locator_for(&self, selection: &SkillSelection) -> Option<String> {
+        let SkillSelection::Native { entry_id, .. } = selection else {
+            return None;
+        };
+        if self.built_in_packages.contains_key(entry_id) {
+            return Some("built-in".into());
+        }
+        self.paths
+            .get(entry_id)
+            .filter(|path| path.is_absolute())
+            .and_then(|path| path.parent())
+            .map(|root| root.to_string_lossy().into_owned())
+    }
+
     pub fn details(&self, selection: &SkillSelection) -> Result<NativeSkillDetails, DaemonError> {
         let entry = self
             .entries

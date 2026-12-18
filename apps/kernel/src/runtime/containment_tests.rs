@@ -14,6 +14,29 @@ fn running(pid: u32) -> bool {
     })
 }
 
+/// Parent PID read from `/proc/<pid>/stat`, tolerating non-UTF-8 process names.
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = std::str::from_utf8(stat.get(end + 2..)?).ok()?;
+    fields.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether `pid` is `root` or still has `root` as an ancestor in `/proc`.
+fn in_tree_of(root: u32, pid: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..64 {
+        if current == root {
+            return true;
+        }
+        match parent_pid(current) {
+            Some(parent) if parent > 1 && parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// A kernel started by hand in a cgroup of its own (`systemd-run --scope -p
 /// Delegate=yes`) moves into its leaf, so its runs sit beside it and cgroup
 /// v2 lets the parent of both carry controllers.
@@ -189,13 +212,16 @@ fn kernels_started_in_one_cgroup_each_take_a_cgroup_of_their_own_inside_it() {
 fn leader_with_helper_and_job(run: &Run) -> (std::process::Child, u32, u32) {
     let mut command = std::process::Command::new("/bin/sh");
     command
-        .args(["-c", "sleep 303 & echo $!; (sleep 304 & echo $!); wait"])
+        .args([
+            "-c",
+            "sleep 303 & echo $!; (sleep 304 & echo $!); echo ready; wait",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut leader = crate::process_spawn::spawn_command(command, run).unwrap();
     let mut lines = std::io::BufReader::new(leader.stdout.take().unwrap()).lines();
-    let mut next = || {
+    let mut next_pid = || {
         lines
             .next()
             .unwrap()
@@ -204,7 +230,14 @@ fn leader_with_helper_and_job(run: &Run) -> (std::process::Child, u32, u32) {
             .parse::<u32>()
             .unwrap()
     };
-    let (helper, job) = (next(), next());
+    let (helper, job) = (next_pid(), next_pid());
+    assert_eq!(lines.next().unwrap().unwrap().trim(), "ready");
+    assert!(
+        until(std::time::Duration::from_secs(2), || {
+            !in_tree_of(leader.id(), job)
+        }),
+        "the detached job stayed in the leader's tree"
+    );
     (leader, helper, job)
 }
 
@@ -552,14 +585,14 @@ fn a_restart_chooses_and_keeps_members_whose_names_are_not_utf8() {
     command
         .args([
             "-c",
-            r#"printf 'p\377' > /proc/$$/comm; sh -c 'printf "h\377" > /proc/$$/comm; sleep 303; :' & echo $!; (sh -c 'printf "j\377" > /proc/$$/comm; sleep 304; :' & echo $!); wait"#,
+            r#"printf 'p\377' > /proc/$$/comm; sh -c 'printf "h\377" > /proc/$$/comm; sleep 303; :' & echo $!; (sh -c 'printf "j\377" > /proc/$$/comm; sleep 304; :' & echo $!); echo ready; wait"#,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
     let mut lines = std::io::BufReader::new(leader.stdout.take().unwrap()).lines();
-    let mut next = || {
+    let mut next_pid = || {
         lines
             .next()
             .unwrap()
@@ -568,7 +601,14 @@ fn a_restart_chooses_and_keeps_members_whose_names_are_not_utf8() {
             .parse::<u32>()
             .unwrap()
     };
-    let (helper, job) = (next(), next());
+    let (helper, job) = (next_pid(), next_pid());
+    assert_eq!(lines.next().unwrap().unwrap().trim(), "ready");
+    assert!(
+        until(std::time::Duration::from_secs(2), || {
+            !in_tree_of(leader.id(), job)
+        }),
+        "the detached job stayed in the leader's tree"
+    );
     let not_utf8 = |pid: u32| {
         std::fs::read(format!("/proc/{pid}/comm"))
             .is_ok_and(|name| std::str::from_utf8(&name).is_err())

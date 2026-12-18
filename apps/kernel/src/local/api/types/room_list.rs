@@ -76,6 +76,9 @@ pub struct RoomListSnapshot {
     pub provider_accounts: Vec<crate::account_profile::ProviderAccountProfile>,
     #[serde(default)]
     pub git_credentials: Vec<RoomListGitCredentialSummary>,
+    /// Row 1134: the person's assistants on this machine. Their threads' Rooms are never in `sessions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistants: Vec<AssistantView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +184,8 @@ pub struct RoomListItemActivitySummary {
     pub error: bool,
     #[serde(default, skip_serializing_if = "crate::session::is_false")]
     pub unread_idle_output: bool,
-    /// The agent has armed waits or events and will be woken by them.
+    /// No turn runs and the agent is registered for an event the kernel controls (a timer, a wake,
+    /// a subscription, the person's answer on a card) that will wake it.
     #[serde(default, skip_serializing_if = "crate::session::is_false")]
     pub waiting: bool,
 }

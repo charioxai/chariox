@@ -16,11 +16,13 @@ mod remote_machines;
 
 use blocking::block_on_relay_query;
 pub(crate) use catalog::{
-    check_copied_opencode_login, load_provider_catalog, load_provider_catalog_for,
-    logout_provider_response, observe_provider_auth_status, opencode_console_key_accepted_by_zen,
-    opencode_console_key_fingerprints, opencode_console_key_has_go_subscription,
-    opencode_provider_api_key, prepare_opencode_model_cache, provider_auth_status_response,
-    provider_command_catalogs_response, refresh_provider_account_auth_with_config,
+    check_copied_opencode_login, enroll_opencode_companion_key, load_provider_catalog,
+    load_provider_catalog_for, logout_provider_response, observe_provider_auth_status,
+    opencode_console_key_accepted_by_zen, opencode_console_key_fingerprints,
+    opencode_console_key_has_go_subscription, opencode_provider_api_key,
+    prepare_opencode_model_cache, provider_auth_status_response,
+    provider_command_catalogs_response, refresh_opencode_account_for_usage,
+    refresh_provider_account_auth_with_config, refresh_provider_account_profile_after_login,
     refresh_provider_account_profile_explicitly, refresh_provider_account_profile_with_config,
     CatalogLoad, OpenCodeCopyCheck, PROVIDER_CATALOG_CACHE_TTL,
 };

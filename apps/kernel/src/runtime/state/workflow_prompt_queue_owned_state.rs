@@ -806,6 +806,35 @@ impl KernelRuntimeOwnedState {
         ) -> Result<Option<WorkflowAdmission<T>>, DaemonError>,
         committed: Option<&mut bool>,
     ) -> Result<Option<T>, DaemonError> {
+        self.workflow_admit_prompt_transaction_with_provenance_fn(
+            session_id,
+            reason,
+            |sessions| Ok(admit(sessions)?.map(|(admitted, inv)| (admitted, inv, None))),
+            committed,
+        )
+    }
+
+    fn workflow_admit_prompt_transaction_with_provenance_fn<T>(
+        &self,
+        session_id: &str,
+        reason: &str,
+        admit: impl FnOnce(
+            &mut crate::session::SessionService,
+        ) -> Result<
+            Option<(
+                T,
+                Option<
+                    crate::durable_state::workflow_invocation_provenance::WorkflowUserInvocation,
+                >,
+                Option<(
+                    String,
+                    crate::durable_state::workflow_invocation_provenance::PeerWorkflowStartRecord,
+                )>,
+            )>,
+            DaemonError,
+        >,
+        committed: Option<&mut bool>,
+    ) -> Result<Option<T>, DaemonError> {
         let _admission = self.begin_managed_activity_admission()?;
         let activity_mutation = self.begin_managed_activity_mutation();
         let durable_state_store = self.durable_state_store.clone();
@@ -819,15 +848,16 @@ impl KernelRuntimeOwnedState {
                     return Err(error);
                 }
             };
-            let Some((admitted, invocation_creator)) = admitted else {
+            let Some((admitted, invocation_creator, peer_start)) = admitted else {
                 return Ok(None);
             };
             let durable_session = sessions.get_session(session_id)?;
             if let Err(error) = durable_state_store
-                .persist_workflow_runtime_transition_with_invocation(
+                .persist_workflow_runtime_transition_with_provenance(
                     &durable_session,
                     reason,
                     invocation_creator,
+                    peer_start,
                 )
             {
                 sessions.restore_session(session_before_admission);
@@ -922,6 +952,7 @@ impl KernelRuntimeOwnedState {
     }
 
     // Admission carries endpoint, publication and immutable caller bindings together.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn workflow_enqueue_prompt_by_agent_and_maybe_start(
         &self,
@@ -935,6 +966,45 @@ impl KernelRuntimeOwnedState {
         invoking_user: Option<&str>,
         obligation: Option<&str>,
         new_workflow_code: Option<&crate::workflow_code::WorkflowCodeCompileAndApplyResult>,
+    ) -> Result<
+        (
+            crate::app::workflow_runtime::WorkflowLaunchOutcome,
+            WorkflowPromptDispatches,
+        ),
+        DaemonError,
+    > {
+        self.workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe(
+            session_id,
+            workflow_ref,
+            endpoint_ref,
+            prompt,
+            queue_ref,
+            publication_invocation,
+            creator,
+            invoking_user,
+            obligation,
+            new_workflow_code,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve workflow_enqueue_prompt_by_agent_and_maybe_start with optional atomic peer start dedupe key"
+    )]
+    pub(super) fn workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe(
+        &self,
+        session_id: &str,
+        workflow_ref: &str,
+        endpoint_ref: &str,
+        prompt: Option<String>,
+        queue_ref: Option<&str>,
+        publication_invocation: Option<crate::session::WorkflowPublicationInvocationEnvelope>,
+        creator: Option<&str>,
+        invoking_user: Option<&str>,
+        obligation: Option<&str>,
+        new_workflow_code: Option<&crate::workflow_code::WorkflowCodeCompileAndApplyResult>,
+        peer_start_key: Option<&str>,
     ) -> Result<
         (
             crate::app::workflow_runtime::WorkflowLaunchOutcome,
@@ -1014,6 +1084,7 @@ impl KernelRuntimeOwnedState {
                     };
                     let occurrence = call
                         .map(|i| i.invocation_id.clone())
+                        .or_else(|| peer_start_key.map(|key| format!("peer:{key}")))
                         .unwrap_or_else(|| format!("manual:{:032x}", rand::random::<u128>()));
                     let mut admission =
                         crate::durable_state::workflow_gate::Admission::from_prompt(
@@ -1051,14 +1122,16 @@ impl KernelRuntimeOwnedState {
         }
         let mut committed = false;
         let mut resource_id = None;
-        let admitted = self.workflow_admit_prompt_transaction_with_invoker(
+        let workflow_id = workflow.id().to_string();
+        let endpoint_id = endpoint.id().to_string();
+        let admitted = self.workflow_admit_prompt_transaction_with_provenance_fn(
             session_id,
             "workflow_prompt_enqueued",
             |sessions| {
                 let queued = sessions.enqueue_workflow_prompt_by_agent(
                     session_id,
-                    workflow.id(),
-                    endpoint.id(),
+                    &workflow_id,
+                    &endpoint_id,
                     prompt,
                     queue_ref,
                     crate::session::WorkflowQueuedPromptSource::Manual,
@@ -1067,13 +1140,24 @@ impl KernelRuntimeOwnedState {
                     creator,
                 )?;
                 resource_id = Some(queued.id().to_string());
+                let peer_start = peer_start_key.map(|key| {
+                    (
+                        key.to_string(),
+                        crate::durable_state::workflow_invocation_provenance::PeerWorkflowStartRecord::QueuedPrompt {
+                            session_id: session_id.to_string(),
+                            workflow_id: workflow_id.clone(),
+                            endpoint_id: endpoint_id.clone(),
+                            queue_item_id: queued.id().to_string(),
+                        },
+                    )
+                });
                 let invocation = invoking_user.filter(|_| creator.is_none()).map(|user_id| {
                     crate::durable_state::workflow_invocation_provenance::WorkflowUserInvocation {
                         queue_item_id: queued.id().to_string(),
                         user_id: user_id.to_string(),
                     }
                 });
-                Ok(Some((queued, invocation)))
+                Ok(Some((queued, invocation, peer_start)))
             },
             Some(&mut committed),
         );

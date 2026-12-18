@@ -15,7 +15,7 @@ use crate::error::DaemonError;
 use crate::local::{
     KernelDirectoryEntry, KernelFileKind, KernelFileStat, ListKernelDirectoryRequest,
     LocalDaemonResponse, ReadKernelFileRequest, StatKernelFileRequest, WriteKernelFileRequest,
-    KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES,
+    KERNEL_FILE_MAX_CHUNK_BYTES,
 };
 use crate::machine_files::StateGuard;
 
@@ -214,9 +214,6 @@ pub(crate) fn stat(
             let followed = std::fs::metadata(&path).unwrap_or_else(|_| metadata.clone());
             let kind = kind_of(followed.file_type());
             let hashed = request.with_sha256 && kind == KernelFileKind::File;
-            if hashed && followed.len() > KERNEL_FILE_MAX_BYTES {
-                return Err(too_large(followed.len()));
-            }
             KernelFileStat {
                 path: path.display().to_string(),
                 exists: true,
@@ -307,13 +304,6 @@ pub(crate) fn list(
     })
 }
 
-fn too_large(size: u64) -> DaemonError {
-    fail(
-        "file_too_large",
-        format!("A file may be at most {KERNEL_FILE_MAX_BYTES} bytes; this one is {size}."),
-    )
-}
-
 pub(crate) fn read(
     request: &ReadKernelFileRequest,
     guard: &StateGuard,
@@ -335,9 +325,6 @@ pub(crate) fn read(
                 path.display()
             ),
         ));
-    }
-    if metadata.len() > KERNEL_FILE_MAX_BYTES {
-        return Err(too_large(metadata.len()));
     }
     file.seek(SeekFrom::Start(request.offset))
         .map_err(|e| io_failure(&path, &e))?;
@@ -524,9 +511,6 @@ pub(crate) fn write(
     request: &WriteKernelFileRequest,
     guard: &StateGuard,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    if request.total_size > KERNEL_FILE_MAX_BYTES {
-        return Err(too_large(request.total_size));
-    }
     let data = STANDARD
         .decode(&request.data_base64)
         .map_err(|_| fail("file_path_invalid", "data_base64 is not valid base64."))?;
@@ -619,7 +603,19 @@ pub(crate) fn write_at(
 ) -> Result<StagedWrite, DaemonError> {
     let partial = staging.to_path_buf();
     check_write_destination(path, chunk.overwrite)?;
-    let end = chunk.offset.saturating_add(chunk.data.len() as u64);
+    let end = chunk
+        .offset
+        .checked_add(chunk.data.len() as u64)
+        .ok_or_else(|| {
+            fail(
+                "file_offset_mismatch",
+                format!(
+                    "The chunk offset {} and length {} overflow the file size.",
+                    chunk.offset,
+                    chunk.data.len()
+                ),
+            )
+        })?;
     if end > chunk.total_size {
         return Err(fail(
             "file_offset_mismatch",
@@ -650,7 +646,7 @@ pub(crate) fn write_at(
         let current = std::fs::symlink_metadata(&partial).map_err(|_| staging_replaced(path))?;
         if current.dev() != metadata.dev()
             || current.ino() != metadata.ino()
-            || !upload_attempts::progress(&partial, id, &metadata)
+            || !upload_attempts::progress(&partial, id, &metadata, chunk.offset, chunk.data)
         {
             return Err(upload_changed(path));
         }
@@ -663,7 +659,14 @@ pub(crate) fn write_at(
     }
     #[cfg(test)]
     test_write_pause::at_publication(&partial, chunk.upload_id);
-    let sha256 = publish(&file, &partial, path, chunk.overwrite, chunk.sha256)?;
+    let sha256 = publish(
+        &file,
+        &partial,
+        path,
+        chunk.upload_id,
+        chunk.overwrite,
+        chunk.sha256,
+    )?;
     // Published: this upload is over. A refused publish keeps its staged bytes, so it stays known.
     upload_attempts::forget(&partial, chunk.upload_id);
     Ok(StagedWrite {
@@ -750,10 +753,18 @@ fn publish(
     file: &std::fs::File,
     partial: &Path,
     path: &Path,
+    upload_id: Option<uuid::Uuid>,
     overwrite: bool,
     expected_sha256: Option<&str>,
 ) -> Result<String, DaemonError> {
-    let sha256 = sha256_of_open(file, path)?;
+    let sha256 = match upload_id.and_then(|id| {
+        file.metadata()
+            .ok()
+            .and_then(|metadata| upload_attempts::digest(partial, id, &metadata))
+    }) {
+        Some(digest) => digest,
+        None => sha256_of_open(file, path)?,
+    };
     if let Some(expected) = expected_sha256 {
         if !expected.eq_ignore_ascii_case(&sha256) {
             let _ = std::fs::remove_file(partial);
@@ -1396,8 +1407,8 @@ mod tests {
             length: KERNEL_FILE_MAX_CHUNK_BYTES + 1,
         };
         assert_eq!(code(read(&too_big).unwrap_err()), "file_chunk_too_large");
-        let huge = chunk(&dir.join("h"), 0, b"", KERNEL_FILE_MAX_BYTES + 1, None);
-        assert_eq!(code(write(&huge).unwrap_err()), "file_too_large");
+        let overflow = chunk(&dir.join("h"), u64::MAX, b"x", u64::MAX, None);
+        assert_eq!(code(write(&overflow).unwrap_err()), "file_offset_mismatch");
         let missing = ReadKernelFileRequest {
             path: dir.join("nope").display().to_string(),
             offset: 0,
@@ -1530,7 +1541,7 @@ mod tests {
             file.write_all(b"fresh").unwrap();
             std::fs::remove_file(&partial).unwrap();
             std::os::unix::fs::symlink(&victim, &partial).unwrap();
-            let error = publish(&file, &partial, &target, overwrite, None).unwrap_err();
+            let error = publish(&file, &partial, &target, None, overwrite, None).unwrap_err();
             assert_eq!(code(error), "file_staging_untrusted");
             assert_eq!(mode(&victim), 0o600);
             assert_eq!(std::fs::read(&victim).unwrap(), b"private");
@@ -1677,5 +1688,238 @@ mod tests {
                 row("to-nothing", "symlink", None),
             ]
         );
+    }
+
+    #[test]
+    fn row357_files_larger_than_2_gib_stat_read_write_and_resume_without_cap() {
+        use std::os::unix::fs::OpenOptionsExt;
+        const THREE_GIB: u64 = 3 * 1024 * 1024 * 1024;
+        const TAIL: &[u8] = b"0123456789abcdef";
+        const PREFIX_LEN: u64 = THREE_GIB - TAIL.len() as u64;
+
+        let dir = scratch();
+
+        // 1. Fresh write announcing total_size = 3 GiB must be accepted (no 2 GiB cap).
+        let fresh_target = dir.join("fresh-3gib.bin");
+        let fresh_first = chunk(&fresh_target, 0, b"start", THREE_GIB, None);
+        assert_eq!(written(write(&fresh_first).unwrap()), (5, false, None));
+
+        // 2. Resume past 2 GiB: stage a sparse (3 GiB - 16) partial, stat its prefix sha256,
+        //    write the final 16 bytes with full-file sha256 verification, and read past 2 GiB.
+        let target = dir.join("resumed-3gib.bin");
+        let partial = partial_of(&target);
+        {
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&partial)
+                .unwrap();
+            file.set_len(PREFIX_LEN).unwrap();
+        }
+        let LocalDaemonResponse::KernelFileStat { stat: target_stat } =
+            stat(&StatKernelFileRequest {
+                path: target.display().to_string(),
+                with_sha256: false,
+            })
+            .unwrap()
+        else {
+            panic!("expected KernelFileStat");
+        };
+        assert_eq!(target_stat.partial_size, Some(PREFIX_LEN));
+        let upload_id = target_stat
+            .partial_upload_id
+            .expect("resumable partial_upload_id");
+
+        // Compute expected prefix and full hashes of (PREFIX_LEN zero bytes + TAIL).
+        let mut hasher = Sha256::new();
+        let zeros = vec![0_u8; 256 * 1024];
+        let mut remaining = PREFIX_LEN;
+        while remaining > 0 {
+            let take = remaining.min(zeros.len() as u64) as usize;
+            hasher.update(&zeros[..take]);
+            remaining -= take as u64;
+        }
+        let expected_prefix_sha = format!("{:x}", hasher.clone().finalize());
+        hasher.update(TAIL);
+        let expected_full_sha = format!("{:x}", hasher.finalize());
+
+        // Stat with_sha256 on > 2 GiB partial must succeed.
+        let LocalDaemonResponse::KernelFileStat { stat: partial_stat } =
+            stat(&StatKernelFileRequest {
+                path: partial.display().to_string(),
+                with_sha256: true,
+            })
+            .unwrap()
+        else {
+            panic!("expected KernelFileStat for partial");
+        };
+        assert_eq!(partial_stat.size, Some(PREFIX_LEN));
+        assert_eq!(
+            partial_stat.sha256.as_deref(),
+            Some(expected_prefix_sha.as_str())
+        );
+
+        // Final chunk past 2 GiB publishes and verifies whole-file SHA-256.
+        let mut final_chunk = chunk(
+            &target,
+            PREFIX_LEN,
+            TAIL,
+            THREE_GIB,
+            Some(&expected_full_sha),
+        );
+        final_chunk.upload_id = upload_id;
+        assert_eq!(
+            written(write(&final_chunk).unwrap()),
+            (THREE_GIB, true, Some(expected_full_sha))
+        );
+        assert!(!partial.exists());
+
+        // Read past 2 GiB must succeed.
+        let LocalDaemonResponse::KernelFileChunk {
+            data_base64,
+            offset,
+            size,
+            eof,
+            ..
+        } = read(&ReadKernelFileRequest {
+            path: target.display().to_string(),
+            offset: PREFIX_LEN,
+            length: TAIL.len() as u64,
+        })
+        .unwrap()
+        else {
+            panic!("expected KernelFileChunk");
+        };
+        assert_eq!(
+            (STANDARD.decode(data_base64).unwrap(), offset, size, eof),
+            (TAIL.to_vec(), PREFIX_LEN, THREE_GIB, true)
+        );
+    }
+
+    #[test]
+    fn row357_incremental_upload_digest_matches_disk_and_resumes_after_forget() {
+        let dir = scratch();
+
+        // 1. Fresh multi-chunk upload hashes incrementally and matches disk SHA-256.
+        let fresh = dir.join("fresh.bin");
+        let payload = b"first-chunk-second-chunk-final";
+        let expected = format!("{:x}", Sha256::digest(payload));
+        let first = chunk(
+            &fresh,
+            0,
+            &payload[..12],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        let id = first.upload_id;
+        assert_eq!(written(write(&first).unwrap()), (12, false, None));
+        let mut second = chunk(
+            &fresh,
+            12,
+            &payload[12..25],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        second.upload_id = id;
+        assert_eq!(written(write(&second).unwrap()), (25, false, None));
+        let mut last = chunk(
+            &fresh,
+            25,
+            &payload[25..],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        last.upload_id = id;
+        assert_eq!(
+            written(write(&last).unwrap()),
+            (payload.len() as u64, true, Some(expected.clone()))
+        );
+        assert_eq!(sha256_of(&fresh).unwrap(), expected);
+
+        // 2. Empty file hashes incrementally to SHA-256("").
+        let empty = dir.join("empty.bin");
+        let empty_sha = format!("{:x}", Sha256::digest(b""));
+        let empty_req = chunk(&empty, 0, b"", 0, Some(&empty_sha));
+        assert_eq!(
+            written(write(&empty_req).unwrap()),
+            (0, true, Some(empty_sha.clone()))
+        );
+        assert_eq!(sha256_of(&empty).unwrap(), empty_sha);
+
+        // 3. After an in-memory reset (restart), resume falls back to whole-file disk hash.
+        let resumed = dir.join("resumed.bin");
+        let part1 = chunk(
+            &resumed,
+            0,
+            &payload[..12],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        assert_eq!(written(write(&part1).unwrap()), (12, false, None));
+        upload_attempts::forget(&partial_of(&resumed), Some(part1.upload_id));
+        let LocalDaemonResponse::KernelFileStat { stat: resumed_stat } =
+            stat(&StatKernelFileRequest {
+                path: resumed.display().to_string(),
+                with_sha256: false,
+            })
+            .unwrap()
+        else {
+            panic!("expected KernelFileStat");
+        };
+        let resumed_id = resumed_stat.partial_upload_id.unwrap();
+        let mut part2 = chunk(
+            &resumed,
+            12,
+            &payload[12..],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        part2.upload_id = resumed_id;
+        assert_eq!(
+            written(write(&part2).unwrap()),
+            (payload.len() as u64, true, Some(expected.clone()))
+        );
+        assert_eq!(sha256_of(&resumed).unwrap(), expected);
+
+        // 4. Refused overwrite keeps staged bytes and incremental digest intact for retry.
+        let existing = dir.join("existing.bin");
+        std::fs::write(&existing, b"old").unwrap();
+        let mut staged_only = chunk(
+            &existing,
+            0,
+            &payload[..12],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        staged_only.overwrite = true;
+        let blocked_id = staged_only.upload_id;
+        assert_eq!(written(write(&staged_only).unwrap()), (12, false, None));
+        let mut finish_no_overwrite = chunk(
+            &existing,
+            12,
+            &payload[12..],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        finish_no_overwrite.upload_id = blocked_id;
+        assert_eq!(
+            code(write(&finish_no_overwrite).unwrap_err()),
+            "file_exists"
+        );
+        let mut finish_overwrite = chunk(
+            &existing,
+            12,
+            &payload[12..],
+            payload.len() as u64,
+            Some(&expected),
+        );
+        finish_overwrite.upload_id = blocked_id;
+        finish_overwrite.overwrite = true;
+        assert_eq!(
+            written(write(&finish_overwrite).unwrap()),
+            (payload.len() as u64, true, Some(expected.clone()))
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), payload);
     }
 }

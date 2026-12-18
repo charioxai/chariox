@@ -43,6 +43,10 @@ test("MP-11 the policy keeps the kernel's own CDP and the native browser UI usab
   assert.deepEqual(managedPolicy.ExtensionSettings, { [TAB_GROUPS_EXTENSION_ID]: { toolbar_pin: "default_unpinned" } }, "no pinned extension icon in the band");
   assert.equal(managedPolicy.WebAppInstallByUserEnabled, false);
   assert.match(managedPolicy.DefaultSearchProviderSearchURL, /^https:\/\/duckduckgo\.com\//);
+  // Row 1346 (MP-11 privacy): exposing a local Pulse/PipeWire socket for playback must never allow
+  // pages in the kernel browser to capture microphone or camera input.
+  assert.equal(managedPolicy.AudioCaptureAllowed, false);
+  assert.equal(managedPolicy.VideoCaptureAllowed, false);
 });
 
 test("MP-11 Chromium runs in a private namespace with the caller's own uid", () => {

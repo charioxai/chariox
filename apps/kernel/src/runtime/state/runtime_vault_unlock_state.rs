@@ -556,10 +556,11 @@ impl KernelRuntimeState {
             None
         };
         let resolved_project = if let Some((project_id, record)) = deferred_project {
-            let launch = crate::project_environment::project_launch_environment(
+            let launch = crate::project_environment::project_launch_environment_for_base(
                 &config,
                 &project_id,
                 &record,
+                run.working_directory().map(std::path::PathBuf::as_path),
             )?;
             let revision = crate::project_environment::project_environment_launch_revision(
                 &record,

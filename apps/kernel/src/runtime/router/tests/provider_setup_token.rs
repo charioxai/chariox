@@ -121,7 +121,7 @@ if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
 if [ "$1" = -p ]; then
   printf probe >> '{probe_marker}'
   [ '{mode}' = probe-error ] && exit 3
-  printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.00001,"usage":{{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'
+  printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.00001,"usage":{{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":7}},"result":"OK"}}'
   exit 0
 fi
 [ "$1" = setup-token ] || exit 90
@@ -454,7 +454,7 @@ fi
 if [ "$1" = -p ]; then
   echo turn >> "$(dirname "$0")/model-turns"
   if [ "$CLAUDE_CODE_OAUTH_TOKEN" = '{good}' ]; then
-    echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'; exit 0
+    echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"OK"}}'; exit 0
   fi
   if [ "$CLAUDE_CODE_OAUTH_TOKEN" = '{unavailable}' ]; then exit 3; fi
   if [ "$CLAUDE_CODE_OAUTH_TOKEN" = '{expired}' ]; then
@@ -838,14 +838,14 @@ if [ "$1" = -p ]; then
   if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     echo native >> '{root}/native-checks'
     if [ '{mode}' = stale-native ] || [ '{mode}' = valid-native ] || [ '{mode}' = expired-native-locked ] || [ '{mode}' = stale-native-relocked ]; then
-      echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'; exit 0
+      echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"OK"}}'; exit 0
     fi
   elif [ '{mode}' = valid-native ]; then
-    echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'; exit 0
+    echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"OK"}}'; exit 0
   fi
   [ '{mode}' = network ] && exit 3
   if [ '{mode}' = expired-cached ] && [ ! -f '{root}/expired' ]; then
-    echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"CHARIOX_AUTH_OK"}}'; exit 0
+    echo '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{{"output_tokens":7}},"result":"OK"}}'; exit 0
   fi
   echo '{{"type":"result","is_error":true,"api_error_status":401,"result":"API Error: 401 Invalid authentication credentials"}}'
   exit 1

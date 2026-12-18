@@ -49,6 +49,8 @@ pub struct RoomWorkflowRunSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created_before_ownership_tracking: bool,
     pub endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_source: Option<crate::session::WorkflowRegistrySource>,
     pub status: WorkflowRunStatus,
     pub can_pause: bool,
     pub can_resume: bool,
@@ -93,6 +95,7 @@ impl RoomWorkflowInventory {
                         run_id: run.id().to_string(),
                         created_before_ownership_tracking: run.created_before_ownership_tracking(),
                         endpoint_id: run.endpoint_id().to_string(),
+                        registry_source: run.registry_source().cloned(),
                         status: run.status(),
                         can_pause: !run.created_before_ownership_tracking()
                             && run.status() != WorkflowRunStatus::Paused,

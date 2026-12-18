@@ -11,18 +11,44 @@
  * - Attachment chips with size, preview, & download
  * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
  */
+import { createCharioxMenu } from './menu.mjs';
 import {
   blockedImageUrls,
   buildReaderIframeSpec,
-  colorForString,
   extractLinksFromHtml,
   formatAddress,
   formatBytes,
+  formatCount,
   formatTimestamp,
   getMonogram,
   normalizeSenderEmail,
   parseAuthResultsSummary,
 } from './utils.mjs';
+
+function resolveReaderPalette(hostThemeTokens) {
+  if (hostThemeTokens && typeof hostThemeTokens === 'object') {
+    const hasGlass = Boolean(hostThemeTokens['card-glass'] || hostThemeTokens['body-glass']);
+    const bg = hasGlass ? 'transparent' : (hostThemeTokens.panel || hostThemeTokens.paper || '');
+    const fg = hostThemeTokens.ink || '';
+    const link = hostThemeTokens['status-unread'] || hostThemeTokens.accent || '';
+    const border = hostThemeTokens.edge || hostThemeTokens.line || '';
+    if (bg || fg || link || border) return { bg, fg, link, border };
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const computed = window.getComputedStyle(document.documentElement);
+    const hasGlass = Boolean(
+      computed.getPropertyValue('--chariox-card-glass').trim()
+      || computed.getPropertyValue('--chariox-body-glass').trim(),
+    );
+    return {
+      bg: hasGlass ? 'transparent' : computed.getPropertyValue('--surface').trim(),
+      fg: computed.getPropertyValue('--text').trim(),
+      link: computed.getPropertyValue('--color-done').trim(),
+      border: (computed.getPropertyValue('--chariox-edge').trim() || computed.getPropertyValue('--line').trim()),
+    };
+  }
+  return null;
+}
 
 export function createReaderView({
   emptyEl,
@@ -44,10 +70,21 @@ export function createReaderView({
   const expandedMessageIds = new Set();
   const expandedRecipientIds = new Set();
 
-  toolbarEl?.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-reader-action]');
-    if (!btn) return;
-    const action = btn.dataset.readerAction;
+  function resolveEffectiveReaderTheme() {
+    const docTheme = document.documentElement.dataset.theme;
+    const systemLight = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: light)')?.matches);
+    return readerThemeOverride || (docTheme === 'dark' ? 'dark' : (docTheme === 'light' || systemLight ? 'light' : 'dark'));
+  }
+
+  function setMenuLabel(itemEl, label) {
+    if (!itemEl) return;
+    const labelEl = itemEl.querySelector?.('.chariox-menu-label');
+    if (labelEl) labelEl.textContent = label;
+    else itemEl.textContent = label;
+  }
+
+  function handleReaderAction(action) {
+    if (!action) return;
     if (action === 'toggle-format') {
       formatMode = formatMode === 'html' ? 'plain' : 'html';
       callbacks.onRerenderReader();
@@ -59,7 +96,8 @@ export function createReaderView({
       return;
     }
     if (action === 'toggle-reader-theme') {
-      readerThemeOverride = readerThemeOverride === 'light' ? 'dark' : 'light';
+      const effective = resolveEffectiveReaderTheme();
+      readerThemeOverride = effective === 'dark' ? 'light' : 'dark';
       callbacks.onRerenderReader();
       return;
     }
@@ -78,6 +116,21 @@ export function createReaderView({
       return;
     }
     callbacks.onReaderAction(action);
+  }
+
+  const moreTriggerEl = toolbarEl?.querySelector?.('#btn-reader-more') ?? null;
+  const moreMenuEl = toolbarEl?.querySelector?.('#reader-more-menu') ?? null;
+  const moreMenu = createCharioxMenu({
+    triggerEl: moreTriggerEl,
+    menuEl: moreMenuEl,
+    onSelect: (item) => handleReaderAction(item.dataset?.readerAction),
+  });
+
+  toolbarEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-reader-action]');
+    if (!btn || btn.closest('.chariox-menu')) return;
+    moreMenu.close();
+    handleReaderAction(btn.dataset.readerAction);
   });
 
   function showRawHeadersModal(msg) {
@@ -136,7 +189,6 @@ export function createReaderView({
 
     const avatar = document.createElement('span');
     avatar.className = 'account-avatar lg';
-    avatar.style.background = colorForString(senderEmail || msg.id);
     avatar.textContent = getMonogram(msg.from?.name || msg.from?.address);
 
     const meta = document.createElement('div');
@@ -225,7 +277,7 @@ export function createReaderView({
       imgBanner.style.margin = '12px 16px 0';
       const count = msg.blockedRemoteImages || 1;
       const text = document.createElement('span');
-      text.textContent = `${count} remote image(s) blocked to protect your privacy.`;
+      text.textContent = `${formatCount(count, 'remote image')} blocked to protect your privacy.`;
       const actions = document.createElement('div');
       actions.className = 'reader-banner-actions';
 
@@ -248,9 +300,7 @@ export function createReaderView({
 
     // Body rendering (RD-01, RD-14)
     const bodyWrap = document.createElement('div');
-    const docTheme = document.documentElement.dataset.theme;
-    const systemLight = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: light)')?.matches);
-    const resolvedTheme = readerThemeOverride || (docTheme === 'dark' ? 'dark' : (docTheme === 'light' || systemLight ? 'light' : 'dark'));
+    const resolvedTheme = resolveEffectiveReaderTheme();
     bodyWrap.className = `thread-msg-body-wrap${readerThemeOverride ? ` reader-${readerThemeOverride}` : ''}`;
 
     const hasHtml = Boolean(msg.sanitizedHtmlExcerpt && msg.sanitizedHtmlExcerpt.trim());
@@ -260,9 +310,11 @@ export function createReaderView({
         const missing = blockedImageUrls(msg.sanitizedHtmlExcerpt).filter((url) => !state.loadedImages?.has(url));
         if (missing.length) callbacks.onLoadRemoteImages?.(missing);
       }
+      const palette = !readerThemeOverride ? resolveReaderPalette(state.hostThemeTokens) : null;
       const spec = buildReaderIframeSpec(msg.sanitizedHtmlExcerpt, {
         loadedImages: remoteAllowed ? state.loadedImages : null,
         readerTheme: resolvedTheme,
+        palette,
         fixedWidth,
         zoomPercent,
       });
@@ -376,16 +428,30 @@ export function createReaderView({
       subjectEl.textContent = primary.subject || '(no subject)';
     }
 
-    // Update toolbar button labels/states
+    // Update overflow menu labels and checked states
     if (toolbarEl) {
       const fmtBtn = toolbarEl.querySelector('[data-reader-action="toggle-format"]');
-      if (fmtBtn) fmtBtn.textContent = formatMode === 'html' ? 'Plain text' : 'HTML';
+      if (fmtBtn) setMenuLabel(fmtBtn, formatMode === 'html' ? 'View as plain text' : 'View as HTML');
       const fwBtn = toolbarEl.querySelector('[data-reader-action="toggle-fixed-width"]');
-      if (fwBtn) fwBtn.setAttribute('aria-pressed', String(fixedWidth));
+      if (fwBtn) {
+        fwBtn.setAttribute('aria-checked', String(fixedWidth));
+        fwBtn.classList?.toggle('selected', fixedWidth);
+      }
+      const themeBtn = toolbarEl.querySelector('[data-reader-action="toggle-reader-theme"]');
+      if (themeBtn) {
+        const effective = resolveEffectiveReaderTheme();
+        setMenuLabel(
+          themeBtn,
+          effective === 'dark' ? 'Use light message background' : 'Use dark message background',
+        );
+      }
       const readBtn = toolbarEl.querySelector('[data-reader-action="toggle-read"]');
-      if (readBtn) readBtn.textContent = primary.unread ? 'Mark read' : 'Mark unread';
+      if (readBtn) setMenuLabel(readBtn, primary.unread ? 'Mark read' : 'Mark unread');
       const starBtn = toolbarEl.querySelector('[data-reader-action="star"]');
-      if (starBtn) starBtn.textContent = primary.starred ? '★ Starred' : '☆ Star';
+      if (starBtn) {
+        setMenuLabel(starBtn, primary.starred ? 'Remove star' : 'Star');
+        starBtn.classList?.toggle('selected', Boolean(primary.starred));
+      }
     }
 
     // Thread-level banners: RFC 8058 Unsubscribe (RD-06)
@@ -433,6 +499,7 @@ export function createReaderView({
         fixedWidth,
         readerThemeOverride,
         docTheme: document.documentElement.dataset.theme || '',
+        palette: !readerThemeOverride ? resolveReaderPalette(state.hostThemeTokens) : null,
         zoomPercent,
         expanded: [...expandedMessageIds].sort(),
         recipients: [...expandedRecipientIds].sort(),
@@ -449,6 +516,7 @@ export function createReaderView({
     render,
     showRawHeadersModal,
     resetOverrides() {
+      moreMenu.close();
       lastRenderKey = '';
       readerThemeOverride = null;
       expandedMessageIds.clear();

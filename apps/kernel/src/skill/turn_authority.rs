@@ -29,6 +29,10 @@ pub(crate) struct SkillTurnAuthority {
     /// A leased turn that reloads after a worker compaction: acknowledged with its first delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_revision: Option<u64>,
+    /// Earlier skill bodies (`skill_id -> digest`) still held in the live uncompacted
+    /// provider run when this turn started.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_skill_digests: BTreeMap<String, String>,
 }
 /// Leased turns have no home provider run; the run ID names the lease instead.
 pub(crate) const LEASED_RUN_PREFIX: &str = "leased:";
@@ -45,9 +49,9 @@ impl SkillTurnAuthority {
             };
         }
         let used = self.reserved_body_tokens.values().try_fold(tokens, |total, amount|total.checked_add(*amount))
-            .ok_or("this agent's context leaves no room for its selected skills: start a fresh agent, or select fewer or smaller skills")?;
+            .ok_or("this agent's context leaves no room for its selected skills: compact the context, start a fresh agent, or select fewer or smaller skills")?;
         if used > self.body_budget_tokens {
-            return Err("this agent's context leaves no room for its selected skills: start a fresh agent, or select fewer or smaller skills");
+            return Err("this agent's context leaves no room for its selected skills: compact the context, start a fresh agent, or select fewer or smaller skills");
         }
         self.reserved_body_tokens.insert(skill_id.into(), tokens);
         Ok(())
@@ -71,6 +75,7 @@ mod tests {
             remote_roots: Default::default(),
             native_tool_loads: Default::default(),
             compaction_revision: None,
+            held_skill_digests: Default::default(),
         };
         turn.reserve_body("first", 5).unwrap();
         turn.reserve_body("first", 5).unwrap();

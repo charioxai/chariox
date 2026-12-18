@@ -622,6 +622,7 @@ async fn the_status_offers_the_durations_and_preselects_the_policys_own() {
         };
         assert_eq!(unlock.default, preselected, "{policy:?}");
         assert_eq!(unlock.durations.first(), Some(&VaultUnlockDuration::Once));
+        // VaultUnlockOptions::for_config offers UnlockAtKernelStart after UntilKernelStops.
         assert!(unlock
             .durations
             .contains(&VaultUnlockDuration::UntilKernelStops));
@@ -1111,6 +1112,7 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
             target: crate::config::VaultUseTarget::Site {
                 origin: "https://github.com".into(),
             },
+            extra_targets: Vec::new(),
             value_kind: Default::default(),
         },
         value: VaultPassphrase::new(SENTINEL),
@@ -1271,6 +1273,7 @@ async fn owner_vault_saves_a_payment_card_and_lists_only_its_summary() {
         target: crate::config::VaultUseTarget::Site {
             origin: "https://shop.example".into(),
         },
+        extra_targets: Vec::new(),
         value_kind: crate::config::VaultValueKind::PaymentCard,
     };
     assert!(
@@ -1417,6 +1420,7 @@ async fn owner_vault_rejects_agents_other_users_and_locked_values() {
                         target: crate::config::VaultUseTarget::Site {
                             origin: "https://example.org".into()
                         },
+                        extra_targets: Vec::new(),
                         value_kind: Default::default()
                     }
                 })
@@ -1450,6 +1454,7 @@ async fn owner_vault_generates_without_returning_value_and_validates_inputs() {
                 target: crate::config::VaultUseTarget::Site {
                     origin: "https://example.org".into(),
                 },
+                extra_targets: Vec::new(),
                 value_kind: Default::default(),
             },
         }))
@@ -1481,6 +1486,7 @@ async fn owner_vault_generates_without_returning_value_and_validates_inputs() {
                     target: crate::config::VaultUseTarget::Site {
                         origin: usage.into()
                     },
+                    extra_targets: Vec::new(),
                     value_kind: Default::default()
                 },
                 value: VaultPassphrase::new(SENTINEL)
@@ -1499,6 +1505,7 @@ fn owner_vault_command_payload_and_debug_redact_values() {
             target: crate::config::VaultUseTarget::Site {
                 origin: "https://example.org".into(),
             },
+            extra_targets: Vec::new(),
             value_kind: Default::default(),
         },
         value: VaultPassphrase::new(SENTINEL),

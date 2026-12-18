@@ -1058,3 +1058,338 @@ async fn app_dev_push_is_listed_only_in_the_developer_room_and_checks_invocation
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn row_1166_uninstall_refuses_system_apps_for_clients_and_owner_agents() {
+    let fixture = Fixture::new();
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let store = app.durable_state_store();
+    crate::durable_state::app_state::fixture_catalog(&store);
+    let template = store
+        .get_app_installation("alice", "installed")
+        .unwrap()
+        .active
+        .unwrap()
+        .release;
+
+    for (index, system_app_id) in crate::runtime::builtin_apps::SYSTEM_APP_IDS
+        .iter()
+        .enumerate()
+    {
+        let mut release = template.clone();
+        release.app_id = (*system_app_id).to_owned();
+        let installation_id = format!("sys-{index}");
+        let staged = store
+            .mutate_app_installation(
+                owner,
+                crate::durable_state::apps::AppRegistryMutation::CreateAndStage {
+                    installation_id: installation_id.clone(),
+                    release,
+                    now_ms: 10 + index as u64,
+                },
+            )
+            .unwrap();
+        let crate::durable_state::apps::AppRegistryOutcome::Update(record) = staged else {
+            panic!("expected staged update");
+        };
+        store
+            .mutate_app_installation(
+                owner,
+                crate::durable_state::apps::AppRegistryMutation::Decide {
+                    token: record.token.clone(),
+                    decision: chariox_app_runtime::installation::CapabilityDecision::Approved {
+                        approval: chariox_app_runtime::installation::CapabilityApproval {
+                            decision_id: format!("dec-sys-{index}"),
+                            authority_ref: "builtin".into(),
+                        },
+                    },
+                    now_ms: 20 + index as u64,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                owner,
+                crate::durable_state::apps::AppRegistryMutation::Quiesce {
+                    token: record.token.clone(),
+                    now_ms: 30 + index as u64,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                owner,
+                crate::durable_state::apps::AppRegistryMutation::MarkPrepared {
+                    token: record.token.clone(),
+                    now_ms: 40 + index as u64,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                owner,
+                crate::durable_state::apps::AppRegistryMutation::Commit {
+                    token: record.token,
+                    now_ms: 50 + index as u64,
+                },
+            )
+            .unwrap();
+    }
+
+    let session = app
+        .sessions_mut()
+        .create_session(
+            CreateSessionRequest::new(fixture.0.to_string_lossy(), fixture.0.to_string_lossy())
+                .with_owner_user_id(owner),
+        )
+        .unwrap();
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_owner_user_id(owner)
+                .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+        )
+        .unwrap();
+    let run = launch_test_provider(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "binding-model",
+    );
+    let owner_auth = run.runtime_mcp_auth_token().unwrap().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(app.clone(), 4);
+
+    for index in 0..crate::runtime::builtin_apps::SYSTEM_APP_IDS.len() {
+        let installation_id = format!("sys-{index}");
+        let generation = store
+            .get_app_installation(owner, &installation_id)
+            .unwrap()
+            .generation;
+        let request = LocalDaemonRequest::UninstallApp(crate::local::UninstallAppRequest {
+            installation_id: installation_id.clone(),
+            expected_generation: generation.to_string(),
+            delete_data: true,
+        });
+        let mut command =
+            KernelCommand::from_local_request(format!("client-sys-{index}"), None, None, &request);
+        command.caller.user_id = Some(owner.into());
+        assert!(
+            matches!(
+                router.dispatch(command, request).await.unwrap(),
+                LocalDaemonResponse::AppRequestFailed {
+                    code: crate::local::AppRequestErrorCode::Unauthorized
+                }
+            ),
+            "client UninstallApp must refuse system app {installation_id}"
+        );
+
+        let agent_result = router
+            .dispatch_authenticated_runtime_tool_call(
+                &owner_auth,
+                "chariox_kernel_request",
+                serde_json::json!({
+                    "request": {
+                        "UninstallApp": {
+                            "installation_id": installation_id,
+                            "expected_generation": generation.to_string(),
+                            "delete_data": true
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_result.payload,
+            serde_json::json!({ "AppRequestFailed": { "code": "unauthorized" } }),
+            "agent UninstallApp must refuse system app {installation_id}"
+        );
+        assert!(
+            store
+                .get_app_installation(owner, &installation_id)
+                .unwrap()
+                .active
+                .is_some(),
+            "system app {installation_id} must remain active"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_1166_owner_agent_uninstalls_non_system_app_via_kernel_request_without_extra_card() {
+    let fixture = Fixture::new();
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let store = app.durable_state_store();
+    crate::durable_state::app_state::fixture_catalog(&store);
+    let release = store
+        .get_app_installation("alice", "installed")
+        .unwrap()
+        .active
+        .unwrap()
+        .release;
+
+    let staged = store
+        .mutate_app_installation(
+            owner,
+            crate::durable_state::apps::AppRegistryMutation::CreateAndStage {
+                installation_id: "todo-user".into(),
+                release,
+                now_ms: 100,
+            },
+        )
+        .unwrap();
+    let crate::durable_state::apps::AppRegistryOutcome::Update(record) = staged else {
+        panic!("expected staged update");
+    };
+    store
+        .mutate_app_installation(
+            owner,
+            crate::durable_state::apps::AppRegistryMutation::Decide {
+                token: record.token.clone(),
+                decision: chariox_app_runtime::installation::CapabilityDecision::Approved {
+                    approval: chariox_app_runtime::installation::CapabilityApproval {
+                        decision_id: "dec-todo".into(),
+                        authority_ref: "owner".into(),
+                    },
+                },
+                now_ms: 101,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            owner,
+            crate::durable_state::apps::AppRegistryMutation::Quiesce {
+                token: record.token.clone(),
+                now_ms: 102,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            owner,
+            crate::durable_state::apps::AppRegistryMutation::MarkPrepared {
+                token: record.token.clone(),
+                now_ms: 103,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            owner,
+            crate::durable_state::apps::AppRegistryMutation::Commit {
+                token: record.token,
+                now_ms: 104,
+            },
+        )
+        .unwrap();
+
+    let session = app
+        .sessions_mut()
+        .create_session(
+            CreateSessionRequest::new(fixture.0.to_string_lossy(), fixture.0.to_string_lossy())
+                .with_owner_user_id(owner),
+        )
+        .unwrap();
+    let owner_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_owner_user_id(owner)
+                .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+        )
+        .unwrap();
+    let owner_run = launch_test_provider(
+        &mut app,
+        session.id(),
+        owner_agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "binding-model",
+    );
+    let owner_auth = owner_run.runtime_mcp_auth_token().unwrap().to_string();
+
+    let guest_session = app
+        .sessions_mut()
+        .create_session(
+            CreateSessionRequest::new(fixture.0.to_string_lossy(), fixture.0.to_string_lossy())
+                .with_owner_user_id("bob"),
+        )
+        .unwrap();
+    let guest_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(guest_session.id(), "dev-stub")
+                .with_owner_user_id("bob")
+                .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+        )
+        .unwrap();
+    let guest_run = launch_test_provider(
+        &mut app,
+        guest_session.id(),
+        guest_agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "binding-model",
+    );
+    let guest_auth = guest_run.runtime_mcp_auth_token().unwrap().to_string();
+
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(app.clone(), 4);
+    let generation = store
+        .get_app_installation(owner, "todo-user")
+        .unwrap()
+        .generation;
+
+    // Non-owner agent is refused.
+    assert!(router
+        .dispatch_authenticated_runtime_tool_call(
+            &guest_auth,
+            "chariox_kernel_request",
+            serde_json::json!({
+                "request": {
+                    "UninstallApp": {
+                        "installation_id": "todo-user",
+                        "expected_generation": generation.to_string(),
+                        "delete_data": false
+                    }
+                }
+            }),
+        )
+        .await
+        .is_err());
+
+    // Owner agent uninstalls directly with no extra card.
+    let result = router
+        .dispatch_authenticated_runtime_tool_call(
+            &owner_auth,
+            "chariox_kernel_request",
+            serde_json::json!({
+                "request": {
+                    "UninstallApp": {
+                        "installation_id": "todo-user",
+                        "expected_generation": generation.to_string(),
+                        "delete_data": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.ok, "unexpected payload: {:?}", result.payload);
+    assert_eq!(
+        result.payload["AppInstallation"]["installation"]["installation_id"],
+        "todo-user"
+    );
+    assert!(result.payload["AppInstallation"]["installation"]["active_release"].is_null());
+    assert_eq!(
+        result.payload["AppInstallation"]["installation"]["data_kept"],
+        false
+    );
+    let after = store.get_app_installation(owner, "todo-user").unwrap();
+    assert!(after.active.is_none());
+    assert!(after.retained.is_none());
+}

@@ -56,7 +56,8 @@ pub(crate) use credential_environment::{
 };
 mod executable_resolution;
 pub(crate) use executable_resolution::{
-    provider_catalog_executables_revision, provider_executable_revision,
+    cached_provider_version_probe, provider_catalog_executables_revision,
+    provider_executable_revision, ProviderCliEnvironment,
 };
 mod external_observation;
 pub(crate) use account_handoff::encode_account_handoff;
@@ -101,7 +102,7 @@ pub(crate) use account_credential::{
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
-    ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
+    ANTIGRAVITY_APP_DATA_DIR_NAME, ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
@@ -219,12 +220,15 @@ pub(crate) use mcp_proxy::{
 pub(crate) use opencode::OPENCODE_CATALOG_START;
 pub(crate) use opencode::{
     apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
-    invalidate_opencode_account_endpoint, isolate_opencode_discovery_configuration,
-    shutdown_opencode_account_endpoints, OpenCodeDiscoveryConfigDirectory,
+    get_cached_opencode_skills, invalidate_opencode_account_endpoint,
+    isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
+    opencode_cache_profile_generation, shutdown_opencode_account_endpoints,
+    store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
 };
 pub use opencode::{opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable};
 #[cfg(test)]
 pub(crate) use opencode_client::fake_server::{FakeOpenCodeServer, PromptReply};
+pub(crate) use opencode_client::opencode_listing_is_stale;
 pub use opencode_client::{
     OpenCodeClient, OpenCodeEvent, OpenCodeEventSubscription, OpenCodeMessage,
     OpenCodeMessageCacheTokens, OpenCodeMessageInfo, OpenCodeMessageTime, OpenCodeMessageTokens,
@@ -250,10 +254,11 @@ pub use registry::{AgentEndpointAdapter, ProviderRegistry};
 pub(crate) use run_actor::{codex_accounting_runs_for_test, ProviderSubmitProbe};
 pub(crate) use run_actor::{
     run_room_commands_on_fresh_claude, setup_turn_origin, CodexApprovalHandover,
-    CodexApprovalOutcome, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
-    FinishedProviderPromptSubmitJob, NativeApprovalGoal, OutputPublicationClaim,
-    ProviderNativeInteractionBridge, ProviderNativeInteractionResolution,
-    ProviderOutputPromptIdentity, ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
+    CodexApprovalOutcome, DeliveryFailureReport, FinishedProviderOutputPollJob,
+    FinishedProviderPromptAbortJob, FinishedProviderPromptSubmitJob, LocalDeliveryFailure,
+    NativeApprovalGoal, OutputPublicationClaim, ProviderNativeInteractionBridge,
+    ProviderNativeInteractionResolution, ProviderOutputPromptIdentity,
+    ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
     ProviderRunActorCompletionSignal, ProviderRunActorMailbox, ProviderRunOperationLanes,
     ProviderRunOperationPermit,
 };

@@ -470,6 +470,33 @@ impl SessionService {
         controlled_by_metaagent_id: Option<String>,
         alias_base: Option<&str>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
+        self.apply_workflow_code_definition_with_options(
+            session_id,
+            definition,
+            node_agent_ids,
+            limits,
+            created_by_user_id,
+            controlled_by_metaagent_id,
+            alias_base,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal workflow-code apply entry point with optional alias base and catalog provenance"
+    )]
+    pub(crate) fn apply_workflow_code_definition_with_options(
+        &mut self,
+        session_id: &str,
+        definition: &WorkflowCodeDefinition,
+        node_agent_ids: &BTreeMap<String, String>,
+        limits: &WorkflowCodeLimitsConfig,
+        created_by_user_id: String,
+        controlled_by_metaagent_id: Option<String>,
+        alias_base: Option<&str>,
+        registry_source: Option<crate::session::WorkflowRegistrySource>,
+    ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         let mut effective_limits = limits.clone();
         effective_limits.max_queues = effective_limits
             .max_queues
@@ -505,6 +532,21 @@ impl SessionService {
             )?
         };
         let workflow_id = workflow.id().to_string();
+        if let Some(registry_source) = registry_source {
+            let session =
+                self.store
+                    .get_mut(session_id)
+                    .ok_or_else(|| DaemonError::SessionNotFound {
+                        session_id: session_id.to_string(),
+                    })?;
+            let workflow = session.workflow_mut(&workflow_id).ok_or_else(|| {
+                DaemonError::WorkflowNotFound {
+                    session_id: session_id.to_string(),
+                    workflow_id: workflow_id.clone(),
+                }
+            })?;
+            workflow.set_registry_source(Some(registry_source));
+        }
         let schema_refs = self.apply_workflow_code_schemas(session_id, &workflow_id, definition)?;
         let mut report = WorkflowCodeApplyReport {
             workflow_id: workflow_id.clone(),

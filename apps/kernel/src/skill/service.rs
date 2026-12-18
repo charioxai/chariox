@@ -448,7 +448,7 @@ impl SkillCatalogService {
             }
         }
         let mut loaded = Vec::new();
-        let mut total_bytes = 0u64;
+        let mut total_tokens = 0u64;
         for (id, reason) in reasons {
             // A previous confirmed Manual load remains active in that session.
             let previous_explicit = if reason == SkillLoadReason::Explicit {
@@ -504,9 +504,10 @@ impl SkillCatalogService {
                 root.display(),
                 body
             );
-            total_bytes = total_bytes.saturating_add(wrapper.len() as u64);
-            if total_bytes > remaining_body_tokens {
-                return Err(failure("this agent's context leaves no room for its selected skills: start a fresh agent, or select fewer or smaller skills"));
+            total_tokens =
+                total_tokens.saturating_add(conservative_tokens_for_bytes(wrapper.len() as u64));
+            if total_tokens > remaining_body_tokens {
+                return Err(failure("this agent's context leaves no room for its selected skills: compact the context, start a fresh agent, or select fewer or smaller skills"));
             }
             loaded.push(SkillResolvedBody {
                 skill_id: row.skill.id.clone(),
@@ -530,6 +531,34 @@ impl SkillCatalogService {
             loaded,
             native_selections,
         })
+    }
+    /// Current skill bodies (`skill_id -> digest`) already held by `live_run_id`
+    /// without an intervening compaction or digest change.
+    pub(crate) fn held_skill_digests(
+        &self,
+        catalog: &SkillCatalogSet,
+        project_id: Option<&str>,
+        agent_id: &str,
+        session_id: &str,
+        native: &[NativeSkillEntry],
+        live_run_id: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, DaemonError> {
+        let Some(live_run_id) = live_run_id else {
+            return Ok(BTreeMap::new());
+        };
+        let rows = projections(catalog, project_id, native);
+        let previous_loads = self
+            .storage
+            .active_loads(session_id, project_id, catalog.revision)?;
+        Ok(previous_loads
+            .into_iter()
+            .filter(|load| load.agent_id == agent_id && load.run_id == live_run_id)
+            .filter(|load| {
+                rows.iter()
+                    .any(|row| row.skill.id == load.skill_id && row.skill.digest == load.digest)
+            })
+            .map(|load| (load.skill_id, load.digest))
+            .collect())
     }
     fn prepare_source(
         &self,

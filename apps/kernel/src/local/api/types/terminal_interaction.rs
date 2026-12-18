@@ -46,6 +46,8 @@ pub struct RespondToInteractionRequest {
 pub enum InteractionOutcome {
     /// The choice was recorded and the waiting agent or run continues with it.
     Answered,
+    /// The card was hidden everywhere; the waiting agent keeps waiting until answered, resumed, or stopped.
+    Dismissed,
 }
 
 /// Longest optional window in which critical approvals need no passkey.

@@ -175,6 +175,7 @@ fn host_ephemeral_port_range() -> Option<RangeInclusive<u16>> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_port_range(text: &str) -> Option<RangeInclusive<u16>> {
     let mut bounds = text.split_whitespace().map(str::parse::<u16>);
     match (bounds.next(), bounds.next(), bounds.next()) {

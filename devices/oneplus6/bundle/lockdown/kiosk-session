@@ -25,23 +25,60 @@ app_url() {
 	[ "$#" -eq 1 ] && [ -f "$1" ] || { printf '%s' "$CHARIOX_KIOSK_URL"; return; }
 	machine=$(basename "$1" .json)
 	case "$CHARIOX_KIOSK_URL" in
-	*'#'*) printf '%s&machine=%s#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "${CHARIOX_KIOSK_URL#*#}" ;;
-	*) printf '%s&machine=%s' "$CHARIOX_KIOSK_URL" "$machine" ;;
+	*'#'*) printf '%s&machine=%s&local_wifi=1#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "${CHARIOX_KIOSK_URL#*#}" ;;
+	*) printf '%s&machine=%s&local_wifi=1' "$CHARIOX_KIOSK_URL" "$machine" ;;
 	esac
 }
 
-squeekboard &
+osk_data_home=
+if [ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ]; then
+	osk_data_home=/usr/local/share/chariox
+fi
+osk_pid=
+kiosk_pid=
+cleaned=0
+cleanup() {
+	[ "$cleaned" -eq 0 ] || return 0
+	cleaned=1
+	if [ -n "$kiosk_pid" ]; then
+		kill -TERM "$kiosk_pid" 2>/dev/null || true
+		wait "$kiosk_pid" 2>/dev/null || true
+		kiosk_pid=
+	fi
+	if [ -n "$osk_pid" ]; then
+		kill -TERM "$osk_pid" 2>/dev/null || true
+		wait "$osk_pid" 2>/dev/null || true
+		osk_pid=
+	fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+
+if [ -n "$osk_data_home" ]; then
+	XDG_DATA_HOME="$osk_data_home" /usr/local/libexec/chariox/kiosk-osk-gate &
+else
+	/usr/local/libexec/chariox/kiosk-osk-gate &
+fi
+osk_pid=$!
+
+a11y_flag=
+if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+	a11y_flag=--force-renderer-accessibility
+fi
 fast_exits=0
 while :; do
 	read -r started _ < /proc/uptime
-	# A maximized app window, not a fullscreen one: phoc shrinks a maximized window above the on-screen keyboard, while a
-	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
-	# site out of a window opened with Ctrl+N or Ctrl+T.
+	# A maximized app window, not a fullscreen one, with managed policy keeping every other site out of Ctrl+N/Ctrl+T.
+	# Keep Wayland text-input-v3 enabled so third-party sign-in hosts (WorkOS, Cloudflare Access, OAuth) keep squeekboard;
+	# kiosk-osk-gate stops squeekboard while Chariox's own in-app phone keyboard is active so they never stack.
 	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
-		--force-renderer-accessibility --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
+		${a11y_flag:+"$a11y_flag"} --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
-		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium"
+		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" &
+	kiosk_pid=$!
+	wait "$kiosk_pid" || true
+	kiosk_pid=
 	# Use uptime so setting the phone clock cannot change the measured run time.
 	if awk -v start="$started" '{ exit !($1 - start < 10) }' /proc/uptime; then
 		fast_exits=$((fast_exits + 1))
