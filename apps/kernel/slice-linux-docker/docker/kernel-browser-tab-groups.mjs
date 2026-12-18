@@ -293,10 +293,13 @@ function frameHasSignal(audioData) {
   try {
     const frames = audioData.numberOfFrames;
     if (!frames) return false;
+    const channelCount = Math.max(1, audioData.numberOfChannels || 1);
     const sample = new Float32Array(frames);
-    audioData.copyTo(sample, { planeIndex: 0, format: "f32-planar" });
-    for (let i = 0; i < sample.length; i++) {
-      if (Math.abs(sample[i]) > SILENCE_EPSILON) return true;
+    for (let planeIndex = 0; planeIndex < channelCount; planeIndex++) {
+      audioData.copyTo(sample, { planeIndex, format: "f32-planar" });
+      for (let i = 0; i < sample.length; i++) {
+        if (Math.abs(sample[i]) > SILENCE_EPSILON) return true;
+      }
     }
     return false;
   } catch {
@@ -326,6 +329,8 @@ port.onMessage.addListener(async msg => {
   let stream = null;
   let encoder = null;
   let reader = null;
+  let localPlaybackCtx = null;
+  let localPlaybackSource = null;
   let stopped = false;
   const finish = (notifyReason) => {
     if (stopped) return;
@@ -333,6 +338,10 @@ port.onMessage.addListener(async msg => {
     active.delete(target);
     try { reader?.cancel?.()?.catch?.(() => {}); } catch {}
     try { if (encoder && encoder.state !== "closed") encoder.close(); } catch {}
+    try { localPlaybackSource?.disconnect?.(); } catch {}
+    try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
+    localPlaybackSource = null;
+    localPlaybackCtx = null;
     try { stream?.getTracks?.().forEach(track => track.stop()); } catch {}
     if (notifyReason) {
       try { port.postMessage({ op: "ended", target, reason: notifyReason }); } catch {}
@@ -380,9 +389,25 @@ port.onMessage.addListener(async msg => {
     });
     const config = { codec: "opus", sampleRate, numberOfChannels: channels, bitrate };
     const support = await AudioEncoder.isConfigSupported(config).catch(() => null);
+    if (stopped) return;
     if (!support?.supported) {
       finish("opus_unsupported");
       return;
+    }
+    // tabCapture mutes the tab's default host output; route it back to AudioContext.destination
+    // so same-computer viewers keep hearing local_audio during simultaneous remote capture.
+    if (typeof AudioContext !== "undefined") {
+      try {
+        localPlaybackCtx = new AudioContext();
+        localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
+        localPlaybackSource.connect(localPlaybackCtx.destination);
+        localPlaybackCtx.resume?.()?.catch?.(() => {});
+      } catch {
+        try { localPlaybackSource?.disconnect?.(); } catch {}
+        try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
+        localPlaybackSource = null;
+        localPlaybackCtx = null;
+      }
     }
     encoder.configure(config);
     reader = new MediaStreamTrackProcessor({ track }).readable.getReader();

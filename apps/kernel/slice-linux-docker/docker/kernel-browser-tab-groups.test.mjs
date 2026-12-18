@@ -449,3 +449,155 @@ test('openingInput skips extension evaluate for person input unless an agent rec
   await groups.openingInput('t1', false);
   assert.equal(evals.length, 2, 'subsequent person input after clearing agent opener skips extension evaluate');
 });
+
+async function runOffscreenCaptureHarness({ audioFrames }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-offscreen-audio-'));
+  try {
+    const source = await readFile(path.join(await writeTabGroupsExtension(root), 'offscreen.js'), 'utf8');
+    const listeners = [];
+    const posted = [];
+    const audioContexts = [];
+    const encoded = [];
+    let trackStopped = 0;
+    let frameIndex = 0;
+    let releaseWait = null;
+    const stream = {
+      getAudioTracks: () => [{
+        addEventListener() {},
+        stop() { trackStopped += 1; },
+      }],
+      getTracks() { return this.getAudioTracks(); },
+    };
+    const chrome = {
+      runtime: {
+        connect: () => ({
+          onMessage: { addListener: fn => listeners.push(fn) },
+          postMessage: msg => posted.push(msg),
+        }),
+      },
+    };
+    const navigator = {
+      mediaDevices: {
+        getUserMedia: async () => stream,
+      },
+    };
+    class FakeAudioContext {
+      constructor() {
+        this.destination = { kind: 'host-speaker-destination' };
+        this.sources = [];
+        this.resumed = 0;
+        this.closed = 0;
+        audioContexts.push(this);
+      }
+      createMediaStreamSource(srcStream) {
+        const node = {
+          stream: srcStream,
+          connectedTo: [],
+          disconnected: 0,
+          connect(dest) { this.connectedTo.push(dest); },
+          disconnect() { this.disconnected += 1; },
+        };
+        this.sources.push(node);
+        return node;
+      }
+      resume() { this.resumed += 1; return Promise.resolve(); }
+      close() { this.closed += 1; return Promise.resolve(); }
+    }
+    class FakeAudioEncoder {
+      static isConfigSupported = async () => ({ supported: true });
+      constructor({ output }) {
+        this.output = output;
+        this.state = 'unconfigured';
+      }
+      configure() { this.state = 'configured'; }
+      encode(frame) {
+        encoded.push(frame);
+        this.output({
+          byteLength: 4,
+          timestamp: frame.timestamp ?? 0,
+          duration: 20_000,
+          copyTo(dest) { dest.set([1, 2, 3, 4]); },
+        });
+      }
+      close() { this.state = 'closed'; }
+    }
+    class FakeMediaStreamTrackProcessor {
+      constructor() {
+        this.readable = {
+          getReader: () => ({
+            read: async () => {
+              if (frameIndex < audioFrames.length) {
+                const raw = audioFrames[frameIndex++];
+                return {
+                  done: false,
+                  value: {
+                    numberOfFrames: raw.planes[0].length,
+                    numberOfChannels: raw.planes.length,
+                    timestamp: raw.timestamp ?? frameIndex * 20_000,
+                    copyTo(dest, { planeIndex }) { dest.set(raw.planes[planeIndex]); },
+                    close() {},
+                  },
+                };
+              }
+              await new Promise(resolve => { releaseWait = resolve; });
+              return { done: true, value: undefined };
+            },
+            cancel: async () => { releaseWait?.(); },
+          }),
+        };
+      }
+    }
+    new Function(
+      'chrome', 'navigator', 'AudioContext', 'AudioEncoder', 'MediaStreamTrackProcessor', 'btoa',
+      source,
+    )(chrome, navigator, FakeAudioContext, FakeAudioEncoder, FakeMediaStreamTrackProcessor, s => Buffer.from(s, 'binary').toString('base64'));
+    const dispatch = msg => Promise.all(listeners.map(fn => fn(msg)));
+    return { dispatch, stream, posted, audioContexts, encoded, getTrackStopped: () => trackStopped };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test('Row 1347 offscreen capture preserves host speaker playback via AudioContext destination and disposes it on stop', async () => {
+  const audible = { planes: [new Float32Array([0.2, -0.2]), new Float32Array([0.2, -0.2])] };
+  const h = await runOffscreenCaptureHarness({ audioFrames: [audible] });
+  const run = h.dispatch({ op: 'start', target: 'tab-1', streamId: 'stream-1', sampleRate: 48_000, channels: 2, bitrate: 64_000 });
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  assert.equal(h.audioContexts.length, 1, 'remote capture must loop audio back to a host AudioContext so same-machine local playback is not silenced');
+  assert.equal(h.audioContexts[0].sources.length, 1);
+  assert.equal(h.audioContexts[0].sources[0].stream, h.stream);
+  assert.deepEqual(h.audioContexts[0].sources[0].connectedTo, [h.audioContexts[0].destination]);
+  assert.equal(h.audioContexts[0].closed, 0, 'host playback AudioContext stays open while remote capture is active');
+  assert.equal(h.posted.filter(m => m.op === 'frame').length, 1, 'remote Opus frame still streams while host speaker playback is connected');
+
+  await h.dispatch({ op: 'stop', target: 'tab-1' });
+  await run;
+  assert.equal(h.audioContexts[0].sources[0].disconnected, 1, 'host playback source must disconnect when capture stops');
+  assert.equal(h.audioContexts[0].closed, 1, 'host playback AudioContext must close when capture stops');
+  assert.equal(h.getTrackStopped(), 1);
+});
+
+test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes right-channel-only audio and gates only all-channel silence)', async () => {
+  const silent = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0, 0, 0, 0])] });
+  const rightOnly = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0.3, -0.3, 0.25, -0.25])] });
+  const h = await runOffscreenCaptureHarness({
+    audioFrames: [
+      // Start directly with right-channel-only audio (left silent, right audible)
+      rightOnly(),
+      rightOnly(),
+      // Followed by 8 all-silent stereo frames: only TRAILING_SILENT_FRAMES (4) should pass
+      silent(), silent(), silent(), silent(), silent(), silent(), silent(), silent(),
+      // Another right-channel-only burst must wake encoding immediately
+      rightOnly(),
+    ],
+  });
+  const run = h.dispatch({ op: 'start', target: 'tab-2', streamId: 'stream-2', sampleRate: 48_000, channels: 2, bitrate: 64_000 });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await h.dispatch({ op: 'stop', target: 'tab-2' });
+  await run;
+
+  const frames = h.posted.filter(m => m.op === 'frame');
+  // 2 initial right-only + 4 trailing silent + 1 resumed right-only = 7 frames
+  assert.equal(frames.length, 7, `expected 2 right-only + 4 trailing silent + 1 resumed right-only = 7 frames, got ${frames.length}`);
+});

@@ -86,16 +86,19 @@ test("Row 1347: real Chrome streams live Opus frames from an audible tab, gates 
     assert.ok(page, "initial page target must exist");
     const { sessionId: pageSession } = await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
 
-    // Start a real 440 Hz tone inside the tab.
+    // Start a real right-channel-only stereo 440 Hz tone (left channel silent, right channel audible)
+    // to verify multi-channel silence detection and simultaneous host AudioContext loopback in Chrome.
     await cdp.send("Runtime.evaluate", {
       expression: `(() => {
         const ctx = new AudioContext();
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
+        const merger = ctx.createChannelMerger(2);
         gain.gain.value = 0.4;
         osc.frequency.value = 440;
         osc.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(merger, 0, 1);
+        merger.connect(ctx.destination);
         osc.start();
         window.__testStopAudio = () => { gain.gain.value = 0; osc.stop(); return ctx.close(); };
         return ctx.resume().then(() => ctx.state);
