@@ -1501,7 +1501,10 @@ impl KernelBrowserHost {
                     let result = browser
                         .lock()
                         .map_err(|_| "MD-2: browser operation lock poisoned".to_string())
-                        .and_then(|mut backend| backend.stop_within(remaining));
+                        .and_then(|mut backend| {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            backend.stop_within(remaining)
+                        });
                     let _ = tx.send(result);
                 });
             if let Err(error) = spawn {
@@ -1515,7 +1518,7 @@ impl KernelBrowserHost {
                 }
                 continue;
             }
-            match rx.recv_timeout(remaining) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     crate::logging::warn_with_fields(

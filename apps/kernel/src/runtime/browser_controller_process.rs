@@ -181,6 +181,9 @@ pub(crate) trait BrowserControllerProcessBackend {
     fn health(&mut self) -> Result<BrowserControllerProcessHealth, String>;
     fn start(&mut self) -> Result<BrowserControllerProcessHealth, String>;
     fn stop(&mut self) -> Result<(), String>;
+    fn stop_within(&mut self, _budget: Duration) -> Result<(), String> {
+        self.stop()
+    }
     fn reconcile_browser(
         &mut self,
         _viewport: &CanonicalViewport,
@@ -340,10 +343,13 @@ impl ShutdownHandle {
         };
         live.pending_responses
             .fail_all("browser controller killed during shutdown");
-        kill_owned_child(
-            &mut live.child.lock().unwrap_or_else(|error| error.into_inner()),
-            &mut live.owned_group,
-        );
+        // Signal the verified owned process group BEFORE locking `live.child`: if
+        // `terminate_child` holds `child.lock()` during `wait_timeout`, SIGKILL wakes it
+        // immediately instead of letting `force_kill()` block until `wait_timeout` expires.
+        live.owned_group.signal();
+        let mut child = live.child.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = child.kill();
+        let _ = child.bounded_wait();
         true
     }
 }
@@ -1155,7 +1161,14 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
     }
 
     fn stop(&mut self) -> Result<(), String> {
-        self.stop_within(self.timeout.min(BROWSER_SHUTDOWN_TIMEOUT))
+        BrowserControllerProcessStdioBackend::stop_within(
+            self,
+            self.timeout.min(BROWSER_SHUTDOWN_TIMEOUT),
+        )
+    }
+
+    fn stop_within(&mut self, budget: Duration) -> Result<(), String> {
+        BrowserControllerProcessStdioBackend::stop_within(self, budget)
     }
 
     fn reconcile_browser(
@@ -1954,8 +1967,11 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessOwnership<B> {
         Ok(())
     }
 
-    pub(crate) fn shutdown(&mut self) -> Result<BrowserControllerProcessSnapshot, String> {
-        let snapshot = self.supervisor.stop()?.clone();
+    pub(crate) fn shutdown_within(
+        &mut self,
+        budget: Duration,
+    ) -> Result<BrowserControllerProcessSnapshot, String> {
+        let snapshot = self.supervisor.stop_within(budget)?.clone();
         self.leased = false;
         Ok(snapshot)
     }
@@ -2450,6 +2466,7 @@ impl BrowserControllerProcessStore {
         if let Some(probe) = &self.lock_wait_probe {
             probe.notify_one();
         }
+        let deadline = Instant::now() + budget;
         let store = self.clone();
         let ownership = Arc::clone(ownership);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -2461,7 +2478,8 @@ impl BrowserControllerProcessStore {
                     let mut ownership = ownership
                         .lock()
                         .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
-                    ownership.shutdown().map(Some)
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ownership.shutdown_within(remaining).map(Some)
                 })();
                 let _ = tx.send(result);
             });
@@ -2482,7 +2500,7 @@ impl BrowserControllerProcessStore {
                 restart_count: 0,
             }));
         }
-        match rx.recv_timeout(budget) {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 crate::logging::warn_with_fields(
@@ -2588,6 +2606,21 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
             return Ok(&self.snapshot);
         }
         self.backend.stop()?;
+        self.reconciled_viewport = None;
+        self.snapshot.state = BrowserControllerProcessState::Stopped;
+        self.snapshot.process_id = None;
+        self.snapshot.diagnostic_code = None;
+        Ok(&self.snapshot)
+    }
+
+    pub(crate) fn stop_within(
+        &mut self,
+        budget: Duration,
+    ) -> Result<&BrowserControllerProcessSnapshot, String> {
+        if self.snapshot.state == BrowserControllerProcessState::Stopped {
+            return Ok(&self.snapshot);
+        }
+        self.backend.stop_within(budget)?;
         self.reconciled_viewport = None;
         self.snapshot.state = BrowserControllerProcessState::Stopped;
         self.snapshot.process_id = None;

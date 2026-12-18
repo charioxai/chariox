@@ -42,7 +42,25 @@ while IFS= read -r request; do
 done
 "#;
 
-/// Controller that hangs on `op: "state"` while an in-flight RPC holds `browser.lock()`.
+/// Controller that replies `ok: true` to `"shutdown"` and then hangs without exiting,
+/// exercising the `terminate_child` `wait_timeout` path holding `child.lock()`.
+const OK_REPLY_THEN_HANG_CONTROLLER: &str = r#"set -eu
+root=$1
+printf '%s\n' "$$" > "$root/controller.pid"
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$root/descendant.pid"
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+ *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+ *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ *'"method":"host.browser"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[]}}\n' "$id" ;;
+ *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; sleep 60 ;;
+ esac
+done
+"#;
+
+/// Controller that hangs on `op: "snapshot"` while an in-flight locked RPC holds `browser.lock()`.
 const WEDGED_INFLIGHT_CONTROLLER: &str = r#"set -eu
 root=$1
 printf '%s\n' "$$" > "$root/controller.pid"
@@ -54,7 +72,7 @@ while IFS= read -r request; do
  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
  *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
  *'"op":"start"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[]}}\n' "$id" ;;
- *'"op":"state"'*) printf 'wedged\n' > "$root/wedged"; sleep 60 ;;
+ *'"op":"snapshot"'*) printf 'wedged\n' > "$root/wedged"; sleep 60 ;;
  *'"method":"shutdown"'*) sleep 60 ;;
  esac
 done
@@ -222,7 +240,7 @@ fn row1392_wedged_inflight_rpc_holding_backend_lock_does_not_deadlock_shutdown()
             "alice",
             None,
             "host.browser",
-            json!({"op": "state"}),
+            json!({"op": "snapshot"}),
             json!({"values": [], "targets": [], "unknown": false}),
         )
     });
@@ -235,8 +253,21 @@ fn row1392_wedged_inflight_rpc_holding_backend_lock_does_not_deadlock_shutdown()
     }
     assert!(
         wedged_marker.exists(),
-        "in-flight RPC should have entered the wedged controller and hold browser.lock()"
+        "in-flight snapshot RPC should have entered the wedged controller"
     );
+    let browser_lock = host
+        .inner
+        .lock()
+        .unwrap()
+        .browsers
+        .get("alice")
+        .unwrap()
+        .clone();
+    assert!(
+        browser_lock.try_lock().is_err(),
+        "in-flight snapshot RPC must genuinely hold browser.lock() so shutdown exercises ShutdownHandle::force_kill()"
+    );
+    drop(browser_lock);
 
     let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -305,7 +336,7 @@ async fn row1392_runtime_shutdown_cleanup_completes_when_browser_host_is_wedged(
             "alice",
             None,
             "host.browser",
-            json!({"op": "state"}),
+            json!({"op": "snapshot"}),
             json!({"values": [], "targets": [], "unknown": false}),
         )
     });
@@ -317,6 +348,19 @@ async fn row1392_runtime_shutdown_cleanup_completes_when_browser_host_is_wedged(
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(wedged_marker.exists());
+    let browser_lock = browser_host
+        .inner
+        .lock()
+        .unwrap()
+        .browsers
+        .get("alice")
+        .unwrap()
+        .clone();
+    assert!(
+        browser_lock.try_lock().is_err(),
+        "in-flight snapshot RPC must genuinely hold browser.lock() during runtime.shutdown_cleanup()"
+    );
+    drop(browser_lock);
 
     let outcome = tokio::time::timeout(Duration::from_secs(7), runtime.shutdown_cleanup())
         .await
@@ -361,6 +405,26 @@ fn row1392_browser_controller_store_shutdown_is_bounded_and_kills_hung_controlle
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "store shutdown took {:?}, expected bounded < 3s",
+        started.elapsed()
+    );
+    assert!(wait_until_dead(controller_pid, Duration::from_secs(2)));
+    assert!(wait_until_dead(descendant_pid, Duration::from_secs(2)));
+}
+
+#[test]
+fn row1392_ok_shutdown_reply_that_hangs_before_exit_is_force_killed_within_budget() {
+    let (_dir, host, _cleanup, controller_pid, descendant_pid) = start_fixture_host(
+        "r1392-ok-reply-hang",
+        OK_REPLY_THEN_HANG_CONTROLLER,
+        Duration::from_secs(20),
+    );
+
+    let started = Instant::now();
+    let result = host.shutdown_with_budget(Duration::from_millis(400));
+    assert!(result.is_ok(), "bounded shutdown must succeed: {result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown after ok reply + exit hang took {:?}, expected bounded < 2s",
         started.elapsed()
     );
     assert!(wait_until_dead(controller_pid, Duration::from_secs(2)));
