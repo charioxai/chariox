@@ -16,7 +16,7 @@ contained commands `calls` (`calls history`, `calls read <id>`, `calls status`),
 `settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
 App with `chariox.list_extensions` and `chariox.request_extension`.
 
-Send one kernel request with `chariox.kernel_request`. The request is `Device`, with a `command`
+Send one kernel request with `chariox_kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:
 
 ```json
@@ -215,7 +215,7 @@ make one up.
 ## Events (battery, SIM, network, Bluetooth)
 
 A machine with these services has one notification source, "Device events". Find it with
-`chariox.notification.sources` and follow it with `chariox.notification.subscribe`; never read a
+`chariox.notification_sources` and follow it with `chariox.notification_subscribe`; never read a
 `status` again and again to wait for a change. Pick one event with the source's option `event`,
 or leave `options` out to hear all of them:
 

@@ -280,6 +280,31 @@ fn phone_settings_guide_references_only_existing_commands_and_actions() {
         !guide.body.contains("app.open_installed"),
         "guide must not name unregistered `app.open_installed` UI action"
     );
+    assert!(
+        guide.commands.contains(&"chariox_kernel_request"),
+        "phone-settings guide commands must name `chariox_kernel_request`"
+    );
+    assert!(
+        !guide.commands.contains(&"chariox.kernel_request")
+            && !guide.body.contains("chariox.kernel_request"),
+        "phone-settings guide must not use nonexistent `chariox.kernel_request`"
+    );
+    assert!(
+        guide.body.contains("chariox.notification_sources")
+            && guide.body.contains("chariox.notification_subscribe")
+            && !guide.body.contains("chariox.notification.sources")
+            && !guide.body.contains("chariox.notification.subscribe"),
+        "phone-settings guide must use underscore notification tool names"
+    );
+    let notify_spec = crate::transport::runtime_tools::notification_tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == crate::transport::runtime_tools::NOTIFY_PERSON)
+        .expect("chariox.notify_person spec");
+    let desc = notify_spec.description.to_ascii_lowercase();
+    assert!(
+        desc.contains("notification") && desc.contains("alert"),
+        "chariox.notify_person description must match `notification` and `alert`: {desc}"
+    );
 }
 
 #[tokio::test]

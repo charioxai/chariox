@@ -387,6 +387,30 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
         !instructions.contains("Apps of your own"),
         "assistant instructions must not say the assistant has no Apps of its own"
     );
+    for required in [
+        "chariox.request_popup",
+        "view.browser_region",
+        "wait:false",
+        "done_text",
+        "\"phone\"",
+        "\"messages\"",
+        "\"contacts\"",
+        "\"store\"",
+        "ToDo",
+    ] {
+        assert!(
+            instructions.contains(required),
+            "assistant instructions must include `{required}` for phone surfaces, ToDo, and browser handoff"
+        );
+    }
+    assert!(
+        !instructions.contains("call `request_popup`"),
+        "assistant instructions must use canonical `chariox.request_popup`, not stripped bare alias"
+    );
+    assert!(
+        !instructions.contains("Store, Messages, Phone"),
+        "assistant instructions must not route built-in Store/Messages/Phone through app.open_installed"
+    );
 
     let home = crate::test_support::TestWorktree::new("assistants_tool_catalog");
     let mut config = DaemonConfig::for_tests();
