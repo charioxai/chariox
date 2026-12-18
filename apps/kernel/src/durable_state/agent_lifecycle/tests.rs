@@ -678,6 +678,56 @@ fn a02_corrupt_delivery_is_quarantined_without_replay() {
         })
         .unwrap();
     assert_eq!(count, 1);
+
+    // An idle urgent message passes a quarantined `blocked` row without clearing it, while
+    // non-urgent FIFO delivery still waits on the quarantined front.
+    let mut urgent = occurrence(
+        "room",
+        "parent",
+        "sender",
+        "urgent-past-quarantine",
+        "message",
+        serde_json::json!({"message": "new urgent work"}),
+    );
+    urgent.urgent = true;
+    let Outcome::Event(urgent) = f.apply(Operation::Occur(urgent)) else {
+        panic!()
+    };
+    let candidates = f
+        .store
+        .agent_idle_urgent_candidates("room", "parent")
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sequence, urgent.sequence);
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: urgent.sequence,
+        prompt: "urgent-prompt".into(),
+        target: None,
+        run: None,
+        now: 11,
+        work: None,
+        through: urgent.sequence,
+    });
+    assert_eq!(
+        f.store
+            .agent_inbox_event(e.sequence)
+            .unwrap()
+            .unwrap()
+            .0
+            .state,
+        "blocked"
+    );
+    assert_eq!(
+        f.store
+            .agent_inbox_event(urgent.sequence)
+            .unwrap()
+            .unwrap()
+            .0
+            .state,
+        "submitting"
+    );
 }
 #[test]
 fn a02_source_occurrence_preceding_subscription_is_recovered() {

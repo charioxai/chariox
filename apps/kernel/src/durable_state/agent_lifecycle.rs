@@ -1062,17 +1062,58 @@ impl DurableKernelStateStore {
         })
         .collect()
     }
-    /// Urgent steering is separate from FIFO idle wake admission. Any unresolved
-    /// attempt still blocks subsequent delivery, regardless of priority.
+    /// Urgent steering is separate from FIFO idle wake admission. Only an in-flight
+    /// (`submitting`) or unconfirmed (`uncertain`) attempt blocks subsequent urgent delivery;
+    /// a quarantined `blocked` old delivery must not swallow new urgent work.
     pub(crate) fn agent_urgent_delivery_front(
         &self,
         room: &str,
         agent: &str,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.urgent")?;
-        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
+    }
+    /// Pending urgent rows eligible to wake an idle agent past an older held, backed-off or
+    /// quarantined delivery, in sequence order. Empty while any delivery is in flight
+    /// (`submitting`), unconfirmed (`uncertain`), or unparseable.
+    pub(crate) fn agent_idle_urgent_candidates(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.idle_urgent")?;
+        let unresolved: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain') ELSE 1 END)",
+                params![room, agent],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if unresolved {
+            return Ok(Vec::new());
+        }
+        let mut q = db
+            .prepare(&format!(
+                "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 ORDER BY sequence LIMIT {INBOX_PAGE}"
+            ))
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room, agent], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|row| {
+            let (seq, source, id, payload) = row.map_err(sql)?;
+            decode_inbox(seq, room, agent, &source, &id, &payload)
+        })
+        .collect()
     }
     /// Includes accepted old messages: their recipient can disappear after delivery.
     pub(crate) fn agent_unsettled_reply_recipients(
@@ -1962,7 +2003,8 @@ fn room_tasks(
         params![room, agent],
     )
 }
-/// An agent's tasks that hold a pending continuation.
+/// An agent's live tasks that hold a pending continuation. A Blocked task's
+/// `pending_prompt_id` is stale debris from an interrupted attempt, not a live continuation.
 fn continuing_tasks(
     tx: &Transaction<'_>,
     room: &str,
@@ -1970,7 +2012,7 @@ fn continuing_tasks(
 ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
     tasks_where(
         tx,
-        "room_id=?1 AND agent_id=?2 AND pending_prompt_id IS NOT NULL",
+        "room_id=?1 AND agent_id=?2 AND pending_prompt_id IS NOT NULL AND state IN ('working','waiting')",
         params![room, agent],
     )
 }

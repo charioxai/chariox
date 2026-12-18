@@ -371,17 +371,12 @@ impl KernelRuntimeState {
             .find(|first| first.source_id == source);
         // The sender asks for the message it queued to be urgent: the same message, with no text of its own.
         if let (true, Some(first)) = (urgent, first.as_ref()) {
-            self.answer_resent_agent_message(
-                first,
-                true,
-                target.alias().unwrap_or(target.agent_ref()),
-            )
-            .await?;
+            let delivery = self.promote_resent_agent_message_delivery(first).await?;
             return Ok(RelayPeerResponse::PeerAgentAccepted {
                 protocol_version: VERSION,
                 duplicate: true,
                 target: self.peer_agent_stamp(target),
-                delivery: Some(self.urgent_agent_message_delivery(first)?.0),
+                delivery: Some(delivery),
             });
         }
         if message.trim().is_empty() {
@@ -421,8 +416,8 @@ impl KernelRuntimeState {
             );
         }
         let delivery = if urgent {
-            self.attempt_urgent_agent_message(&event).await;
-            self.urgent_agent_message_delivery(&event)?.0
+            let attempt = self.attempt_urgent_agent_message(&event).await;
+            self.urgent_agent_message_delivery(&event, &attempt)?.0
         } else {
             self.publish_task_change(room);
             crate::transport::relay_peer_agents::AgentMessageDelivery::Queued
