@@ -113,6 +113,41 @@ class PhoneUpdate(unittest.TestCase):
         self.apply()
         self.assertFalse(self.system.actions)
 
+    def test_cellular_failsafe_updates_only_when_installed_and_rolls_back_on_failure(self):
+        network = self.bundle / "network"
+        (network / "chariox-cellular-failsafe").write_bytes(b"#!/usr/bin/python3\n# v2\n")
+        (network / "chariox-cellular-failsafe.service").write_bytes(b"[Unit]\nDescription=Failsafe v2\n")
+        (network / "install-cellular-failsafe.sh").write_bytes(b"#!/usr/bin/env bash\n")
+        self.manifest()
+        # Not installed on phone -> bundle verifies cleanly and does NOT force-enable failsafe.
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.apply()
+        program = self.helper.parent / "chariox-cellular-failsafe"
+        unit = self.unit.parent / "chariox-cellular-failsafe.service"
+        self.assertFalse(program.exists())
+        self.assertFalse(unit.exists())
+
+        # Already installed on phone -> atomically updates, rolls back on restart failure, then succeeds.
+        program.parent.mkdir(parents=True, exist_ok=True)
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        program.write_bytes(b"#!/usr/bin/python3\n# v1\n")
+        program.chmod(0o755)
+        unit.write_bytes(b"[Unit]\nDescription=Failsafe v1\n")
+        unit.chmod(0o644)
+        self.system.running.add("chariox-cellular-failsafe")
+        self.system.enabled.add("chariox-cellular-failsafe")
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.system.failure = ("chariox-cellular-failsafe", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(program.read_bytes(), b"#!/usr/bin/python3\n# v1\n")
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=Failsafe v1\n")
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"#!/usr/bin/python3\n# v2\n")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=Failsafe v2\n")
+        self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+
     def test_voice_stream_and_override_ship_and_roll_back_together(self):
         audio = self.bundle / "audio"
         (audio / "chariox-voice-stream").write_bytes(b"stream")
