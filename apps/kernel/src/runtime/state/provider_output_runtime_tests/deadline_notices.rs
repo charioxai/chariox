@@ -1094,3 +1094,46 @@ async fn row754_expired_child_with_stopped_parent_keeps_pane_status_without_list
         "{kernel_decisions}"
     );
 }
+
+#[tokio::test]
+async fn tick_agent_deadlines_paces_durable_deadline_clock_beats_to_ten_seconds() {
+    let team = team_with("deadline-clock-pace", None, true).await;
+    let now = crate::session::unix_epoch_ms();
+    set_deadline(&team, &team.parent, now + 60 * 60_000).await;
+
+    team.runtime.tick_agent_deadlines(now).await.unwrap();
+    assert_eq!(
+        team.runtime
+            .owned
+            .durable_state_store
+            .deadline_clock_last_seen_ms(),
+        Some(now),
+        "first tick with an armed deadline must record the durable clock heartbeat"
+    );
+
+    team.runtime
+        .tick_agent_deadlines(now + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        team.runtime
+            .owned
+            .durable_state_store
+            .deadline_clock_last_seen_ms(),
+        Some(now),
+        "ticks within 10 s must not rewrite and fsync agent_deadline_clock every second"
+    );
+
+    team.runtime
+        .tick_agent_deadlines(now + 10_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        team.runtime
+            .owned
+            .durable_state_store
+            .deadline_clock_last_seen_ms(),
+        Some(now + 10_000),
+        "after 10 s the durable deadline clock heartbeat must advance"
+    );
+}

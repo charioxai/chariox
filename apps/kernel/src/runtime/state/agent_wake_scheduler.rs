@@ -8,6 +8,10 @@ use crate::durable_state::agent_lifecycle::{AgentWake, Operation, Outcome, WakeE
 use std::sync::atomic::AtomicBool;
 
 const WAKE_TICK_MS: u64 = 1_000;
+/// Periodic crash-recovery orphan sweep cadence (also runs immediately on boot).
+const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// Minimum interval between `BeatDeadlineClock` durable fsyncs while a deadline is armed.
+const DEADLINE_CLOCK_BEAT_INTERVAL_MS: u64 = 10_000;
 /// A due timer fires within this bound or the sweep alerts and fires it.
 pub(crate) const WAKE_FIRE_TOLERANCE_MS: u64 = 15_000;
 /// A fired wake reaches its turn within this bound or the sweep alerts.
@@ -47,6 +51,7 @@ pub(crate) struct AgentWakeMonitor {
     pub(super) started_at_ms: u64,
     scheduler_tick_ms: AtomicU64,
     sweep_ms: AtomicU64,
+    last_deadline_clock_beat_ms: AtomicU64,
     scheduler_stall_alerted: AtomicBool,
     sweep_stall_alerted: AtomicBool,
     tick_failure_alerted: AtomicBool,
@@ -94,6 +99,7 @@ impl AgentWakeMonitor {
             started_at_ms: crate::session::unix_epoch_ms(),
             scheduler_tick_ms: AtomicU64::new(0),
             sweep_ms: AtomicU64::new(0),
+            last_deadline_clock_beat_ms: AtomicU64::new(0),
             scheduler_stall_alerted: AtomicBool::new(false),
             sweep_stall_alerted: AtomicBool::new(false),
             tick_failure_alerted: AtomicBool::new(false),
@@ -117,6 +123,24 @@ impl AgentWakeMonitor {
             .drivers
             .register(Arc::new(super::wake_driver::TimerDriver));
         monitor
+    }
+
+    /// Returns whether `tick_agent_deadlines` should commit a `BeatDeadlineClock`
+    /// heartbeat at `now`. Resets when no deadlines are armed so the first tick
+    /// after arming beats immediately, then paces beats to `DEADLINE_CLOCK_BEAT_INTERVAL_MS`
+    /// instead of fsyncing SQLite every second.
+    pub(super) fn deadline_clock_beat_due(&self, now: u64, has_armed_deadlines: bool) -> bool {
+        if !has_armed_deadlines {
+            self.last_deadline_clock_beat_ms.store(0, Ordering::Release);
+            return false;
+        }
+        let last = self.last_deadline_clock_beat_ms.load(Ordering::Acquire);
+        last == 0 || now < last || now.saturating_sub(last) >= DEADLINE_CLOCK_BEAT_INTERVAL_MS
+    }
+
+    pub(super) fn record_deadline_clock_beat(&self, now: u64) {
+        self.last_deadline_clock_beat_ms
+            .store(now, Ordering::Release);
     }
 
     /// How long the scheduler has been silent: since its last tick, or since the kernel started
@@ -222,6 +246,7 @@ impl KernelRuntimeState {
         // An orphan's cleanup can wait on a worker or on the process registry;
         // due wakes must not wait with it. One pass at a time.
         let mut orphan_sweep = tokio::task::JoinSet::new();
+        let mut last_orphan_sweep: Option<Instant> = None;
         let mut recovered = false;
         let mut worker_recovered = false;
         loop {
@@ -251,7 +276,10 @@ impl KernelRuntimeState {
             )
             .await;
             while orphan_sweep.try_join_next().is_some() {}
-            if orphan_sweep.is_empty() {
+            if orphan_sweep.is_empty()
+                && last_orphan_sweep.is_none_or(|at| at.elapsed() >= ORPHAN_SWEEP_INTERVAL)
+            {
+                last_orphan_sweep = Some(Instant::now());
                 let state = self.clone();
                 orphan_sweep.spawn(async move { state.end_orphaned_sub_agents().await });
             }
@@ -335,12 +363,8 @@ impl KernelRuntimeState {
         self.tick_interaction_wakes(now)?;
         self.resume_browser_region_cards();
         let store = &self.owned.durable_state_store;
-        for wake in store.agent_wakes(None, None)? {
-            if matches!(wake.state.as_str(), "starting" | "running" | "cancelling")
-                && store.leased_wake_binding(&wake.id)?.is_some()
-            {
-                self.ensure_leased_process_poll(&wake);
-            }
+        for wake in store.live_leased_agent_wakes()? {
+            self.ensure_leased_process_poll(&wake);
         }
         Ok(())
     }
@@ -1007,4 +1031,41 @@ enum LostWatch {
     NoneAttributed,
     /// The cleanup failed or timed out: survivors cannot be ruled out.
     Unconfirmed,
+}
+
+#[cfg(test)]
+mod idle_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn deadline_clock_beats_immediately_then_paces_to_ten_seconds() {
+        let monitor = AgentWakeMonitor::new();
+        assert!(
+            !monitor.deadline_clock_beat_due(1_000, false),
+            "no armed deadlines must not beat the durable clock"
+        );
+        assert!(
+            monitor.deadline_clock_beat_due(1_000, true),
+            "first tick with an armed deadline must beat immediately"
+        );
+        monitor.record_deadline_clock_beat(1_000);
+        assert!(
+            !monitor.deadline_clock_beat_due(2_000, true),
+            "1 s later must skip redundant SQLite fsync"
+        );
+        assert!(
+            !monitor.deadline_clock_beat_due(10_999, true),
+            "just before interval must still skip"
+        );
+        assert!(
+            monitor.deadline_clock_beat_due(11_000, true),
+            "after DEADLINE_CLOCK_BEAT_INTERVAL_MS must beat again"
+        );
+        monitor.record_deadline_clock_beat(11_000);
+        assert!(!monitor.deadline_clock_beat_due(12_000, false));
+        assert!(
+            monitor.deadline_clock_beat_due(12_500, true),
+            "re-arming after an empty tick must beat immediately"
+        );
+    }
 }

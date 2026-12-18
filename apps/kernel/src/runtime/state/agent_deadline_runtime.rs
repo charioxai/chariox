@@ -196,13 +196,18 @@ impl KernelRuntimeState {
         let _deadline_edit = self.owned.agent_deadline_edit.lock().await;
         let mut due = Vec::new();
         let deadlines = self.owned.durable_state_store.agent_deadlines()?;
-        if deadlines
+        let has_armed = deadlines
             .iter()
-            .any(|deadline| deadline.state == AgentDeadlineState::Armed)
+            .any(|deadline| deadline.state == AgentDeadlineState::Armed);
+        if self
+            .owned
+            .agent_wakes
+            .deadline_clock_beat_due(now, has_armed)
         {
             self.owned
                 .durable_state_store
                 .agent_lifecycle(Operation::BeatDeadlineClock { now })?;
+            self.owned.agent_wakes.record_deadline_clock_beat(now);
         }
         self.warn_of_deadlines(&deadlines, now);
         self.forget_deadline_work(&deadlines);
