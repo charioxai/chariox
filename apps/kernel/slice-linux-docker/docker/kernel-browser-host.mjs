@@ -1199,7 +1199,8 @@ export class KernelBrowserHost {
       }
     }
     if (observation < this.observed) return this.tabState();
-    this.activeTarget = restored?.target_id ?? nativeActive;
+    const fallbackActive = !this.tabGroups && previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
+    this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
       this.holdWatchedBackground(previous);
