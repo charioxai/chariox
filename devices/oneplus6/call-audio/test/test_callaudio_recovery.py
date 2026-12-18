@@ -316,6 +316,7 @@ class CallAudioRecoveryTest(unittest.TestCase):
             "/org/freedesktop/ModemManager1/Call/5: org.freedesktop.ModemManager1.Call.StateChanged (1, 4, 2)",
             "/org/freedesktop/ModemManager1/Call/5: org.freedesktop.DBus.Properties.PropertiesChanged "
             "('org.freedesktop.ModemManager1.Call', {'State': <4>}, @as [])",
+            "The name org.freedesktop.ModemManager1 is owned by :1.14",
         ):
             self.assertTrue(ringd.is_modem_call_event(call_line), call_line)
 
@@ -329,6 +330,79 @@ class CallAudioRecoveryTest(unittest.TestCase):
             "('org.freedesktop.ModemManager1.Modem.Location', {}, @as [])",
         ):
             self.assertFalse(ringd.is_modem_call_event(noise_line), noise_line)
+
+    def test_already_ringing_call_reconciled_on_monitor_start_and_restart(self):
+        now = [2000.0]
+        probes = []
+        stopped = []
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                probes.append((reason, desired_mode))
+                return True
+
+        class FakeRingProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+        started = []
+
+        def fake_start_ring():
+            proc = FakeRingProc()
+            started.append(proc)
+            return proc
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (True, False),
+            sync_mode=lambda: None,
+            clock=lambda: now[0],
+            log=lambda _m: None,
+        )
+
+        # Call is ALREADY ringing when ringd (or a restarted gdbus monitor) subscribes:
+        # reconcile_modem_calls must immediately start fbcli and run the incoming-call health probe.
+        ring_proc = ringd.reconcile_modem_calls(
+            ring_proc=None,
+            audio_mode=0,
+            scheduler=sched,
+            list_calls=lambda: (True, False),
+            is_gnome_calls_running=lambda: False,
+            start_ring_fn=fake_start_ring,
+            stop_ring_fn=lambda p: stopped.append(p),
+            log=lambda _m: None,
+        )
+        self.assertIsNotNone(ring_proc)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(probes, [("incoming call", 0)])
+        # While ringing, fast 0.4 s timeout stays active so ringtone stops promptly when answered/ended.
+        self.assertLessEqual(
+            ringd.compute_select_timeout(sched, ring_proc_active=True, audio_mode=0, now=now[0]),
+            0.4,
+        )
+
+        # Once the call ends, reconcile stops fbcli and steady-idle returns to 300 s / 0 forks.
+        ring_proc = ringd.reconcile_modem_calls(
+            ring_proc=ring_proc,
+            audio_mode=0,
+            scheduler=sched,
+            list_calls=lambda: (False, False),
+            is_gnome_calls_running=lambda: False,
+            start_ring_fn=fake_start_ring,
+            stop_ring_fn=lambda p: stopped.append(p),
+            log=lambda _m: None,
+        )
+        self.assertIsNone(ring_proc)
+        self.assertEqual(len(stopped), 1)
+        self.assertGreaterEqual(
+            ringd.compute_select_timeout(sched, ring_proc_active=False, audio_mode=0, now=now[0]),
+            sched.STEADY_IDLE_INTERVAL_S - 0.01,
+        )
+        self.assertFalse(ringd.should_check_modem_on_timeout(False, 0, sched, mm_monitor_active=True))
+        # If the gdbus monitor itself is down, timeout fallback safely resumes until re-subscribed.
+        self.assertTrue(ringd.should_check_modem_on_timeout(False, 0, sched, mm_monitor_active=False))
 
 
 if __name__ == "__main__":

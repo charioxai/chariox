@@ -811,9 +811,11 @@ def open_volume_keys_fd():
 
 
 def is_modem_call_event(line):
-    """Return True iff a `gdbus monitor` line for ModemManager relates to a Voice Call.
+    """Return True iff a `gdbus monitor` line for ModemManager relates to a Voice Call or monitor readiness.
 
     Ignores unrelated Modem/Bearer/Signal/Location StateChanged chatter so steady idle forks zero mmcli processes.
+    Includes `gdbus monitor`'s one-shot name-owner readiness line so any call already ringing before the D-Bus
+    match rule attached (or after ModemManager restarts) is reconciled immediately.
     """
     return (
         "/org/freedesktop/ModemManager1/Call/" in line
@@ -821,12 +823,39 @@ def is_modem_call_event(line):
         or "org.freedesktop.ModemManager1.Call" in line
         or "CallAdded" in line
         or "CallDeleted" in line
+        or "The name org.freedesktop.ModemManager1 is owned by " in line
     )
 
 
-def should_check_modem_on_timeout(ring_proc_active, audio_mode, scheduler):
-    """Only poll ModemManager on a select() timeout when a call/transition is active, never at steady idle."""
-    return bool(ring_proc_active or audio_mode == 1 or scheduler.has_pending_transition())
+def should_check_modem_on_timeout(ring_proc_active, audio_mode, scheduler, mm_monitor_active=True):
+    """Only poll ModemManager on a select() timeout when a call/transition is active or the monitor is down."""
+    return bool(ring_proc_active or audio_mode == 1 or scheduler.has_pending_transition() or not mm_monitor_active)
+
+
+def reconcile_modem_calls(
+    ring_proc,
+    audio_mode,
+    scheduler,
+    list_calls=list_modem_call_states,
+    is_gnome_calls_running=gnome_calls_running,
+    start_ring_fn=start_ring,
+    stop_ring_fn=stop_ring,
+    log=None,
+):
+    """Sync ringtone process and CallAudioHealthScheduler against current ModemManager call state."""
+    emit = log or (lambda msg: print(msg, flush=True))
+    ringing, active_call = list_calls()
+    if ringing and not active_call and audio_mode != 1:
+        if (ring_proc is None or ring_proc.poll() is not None) and not is_gnome_calls_running():
+            ring_proc = start_ring_fn()
+            emit(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})")
+    elif ring_proc is not None:
+        stop_ring_fn(ring_proc)
+        emit("chariox-ringd: ringing stopped")
+        ring_proc = None
+
+    scheduler.on_modem_state(ringing, active_call, audio_mode)
+    return ring_proc
 
 
 def compute_select_timeout(scheduler, ring_proc_active, audio_mode, pending_sync_at=None, retry_deadlines=(), now=None):
@@ -953,6 +982,9 @@ def main():
     ca_reader = NonBlockingLineReader(ca_mon.stdout) if (ca_mon is not None and ca_mon.stdout is not None) else None
     mm_retry_at = 0.0 if mm_reader is not None else time.monotonic() + 2.0
     ca_retry_at = 0.0 if ca_reader is not None else time.monotonic() + 2.0
+    # Reconcile once after startup/re-subscription so a call already ringing before gdbus monitor
+    # attached never stays silent while steady-idle select() sleeps.
+    need_modem_reconcile = True
     pa_mon = start_pactl_subscribe()
     pa_reader = NonBlockingLineReader(pa_mon.stdout) if (pa_mon is not None and pa_mon.stdout is not None) else None
     pa_retry_at = 0.0
@@ -977,6 +1009,7 @@ def main():
                 mm_mon = start_gdbus_monitor("--system", "org.freedesktop.ModemManager1")
                 if mm_mon is not None and mm_mon.stdout is not None:
                     mm_reader = NonBlockingLineReader(mm_mon.stdout)
+                    need_modem_reconcile = True
                 else:
                     mm_mon = None
                     mm_reader = None
@@ -999,6 +1032,9 @@ def main():
                     pa_retry_at = now + 5.0
 
             vol_ctrl.maybe_run_pending_sync()
+            if need_modem_reconcile:
+                need_modem_reconcile = False
+                ring_proc = reconcile_modem_calls(ring_proc, vol_ctrl.audio_mode, scheduler)
             scheduler.tick_timers(vol_ctrl.audio_mode, ring_proc is not None)
 
             retry_deadlines = (
@@ -1028,7 +1064,10 @@ def main():
 
             readable, _, _ = select.select(fds, [], [], timeout)
             check_ring = (not readable) and should_check_modem_on_timeout(
-                ring_proc is not None, vol_ctrl.audio_mode, scheduler
+                ring_proc is not None,
+                vol_ctrl.audio_mode,
+                scheduler,
+                mm_monitor_active=mm_reader is not None,
             )
             for fd in readable:
                 if fd == key_fd:
@@ -1094,17 +1133,7 @@ def main():
             vol_ctrl.maybe_run_pending_sync()
             if not check_ring:
                 continue
-            ringing, active_call = list_modem_call_states()
-            if ringing and not active_call and vol_ctrl.audio_mode != 1:
-                if (ring_proc is None or ring_proc.poll() is not None) and not gnome_calls_running():
-                    ring_proc = start_ring()
-                    print(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})", flush=True)
-            elif ring_proc is not None:
-                stop_ring(ring_proc)
-                print("chariox-ringd: ringing stopped", flush=True)
-                ring_proc = None
-
-            scheduler.on_modem_state(ringing, active_call, vol_ctrl.audio_mode)
+            ring_proc = reconcile_modem_calls(ring_proc, vol_ctrl.audio_mode, scheduler)
     finally:
         mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)
