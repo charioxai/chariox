@@ -46,8 +46,12 @@ pub(crate) struct AppViewAssets {
     /// Entry path relative to `ui/`.
     pub(crate) entry: String,
     pub(crate) assets: Vec<AppViewAsset>,
-    /// Manifest-declared read-only idempotent tool names for this release.
-    pub(crate) idempotent_tools: Vec<String>,
+    /// Tools verified as BOTH `idempotentTools` in the signed manifest AND `UiActionEffect::Read`
+    /// in signed `ui_actions`. Only these verified pure reads bypass durable receipt persistence.
+    pub(crate) read_only_idempotent_tools: Vec<String>,
+    /// Tools verified as `UiActionEffect::Read` in signed `ui_actions` (whether or not in
+    /// `idempotentTools`); any receipt written for them is marked disposable read data.
+    pub(crate) read_only_tools: Vec<String>,
 }
 
 impl DurableKernelStateStore {
@@ -116,18 +120,40 @@ impl DurableKernelStateStore {
                 bytes: bytes.to_vec(),
             });
         }
-        let idempotent_tools = verified
-            .release_manifest()
-            .wasm()
-            .map(|manifest| manifest.idempotent_tools.clone())
-            .unwrap_or_default();
+        let (read_only_idempotent_tools, read_only_tools) = classify_verified_read_tools(
+            verified.ui_actions(),
+            verified
+                .release_manifest()
+                .wasm()
+                .map(|manifest| manifest.idempotent_tools.as_slice())
+                .unwrap_or(&[]),
+        );
         Ok(AppViewAssets {
             generation: release.generation(),
             entry,
             assets,
-            idempotent_tools,
+            read_only_idempotent_tools,
+            read_only_tools,
         })
     }
+}
+
+fn classify_verified_read_tools(
+    ui_actions: Vec<chariox_app_package::v2::UiActionDeclaration>,
+    idempotent_tools: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let read_ui_actions: std::collections::HashSet<String> = ui_actions
+        .into_iter()
+        .filter(|action| action.effect == chariox_app_package::v2::UiActionEffect::Read)
+        .map(|action| action.name)
+        .collect();
+    let read_only_idempotent_tools = idempotent_tools
+        .iter()
+        .filter(|tool| read_ui_actions.contains(tool.as_str()))
+        .cloned()
+        .collect();
+    let read_only_tools = read_ui_actions.into_iter().collect();
+    (read_only_idempotent_tools, read_only_tools)
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -251,5 +277,41 @@ mod tests {
         assert!(deleted.message().contains("/app install"));
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn classify_verified_read_tools_never_marks_idempotent_writes_as_read_only() {
+        use chariox_app_package::v2::{UiActionDeclaration, UiActionEffect};
+
+        let action = |name: &str, effect: UiActionEffect| UiActionDeclaration {
+            name: name.into(),
+            description: format!("test action {name}"),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+            effect,
+            approval_reason: None,
+            confirmation_view: None,
+            standing: None,
+        };
+        let actions = vec![
+            action("camera_preview_frame", UiActionEffect::Read),
+            action("camera_read_media", UiActionEffect::Read),
+            action("create_todo", UiActionEffect::Write),
+            action("delete_todo", UiActionEffect::Write),
+        ];
+        // Manifest declares `create_todo` as idempotent, PLUS `undeclared_tool` which has no
+        // signed `ui_actions` entry. Neither may bypass receipts.
+        let idempotent = vec![
+            "camera_preview_frame".to_string(),
+            "create_todo".to_string(),
+            "undeclared_tool".to_string(),
+        ];
+
+        let (read_only_idempotent, read_only) = classify_verified_read_tools(actions, &idempotent);
+        assert_eq!(read_only_idempotent, vec!["camera_preview_frame"]);
+        assert!(read_only.iter().any(|t| t == "camera_preview_frame"));
+        assert!(read_only.iter().any(|t| t == "camera_read_media"));
+        assert!(!read_only.iter().any(|t| t == "create_todo"));
+        assert!(!read_only.iter().any(|t| t == "undeclared_tool"));
     }
 }

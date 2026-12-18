@@ -968,32 +968,53 @@ fn prune_and_compact_deletes_expired_receipts_and_unpinned_drafts_preserving_pen
 }
 
 #[test]
-fn prune_and_compact_enforces_byte_and_row_cap_while_preserving_protected_receipts() {
+fn disposable_read_overflow_never_evicts_unexpired_mutation_or_replay_receipts() {
     let store = HandoffStore::open_in_memory().unwrap();
     let t0 = 5_000_000_000u64;
     let blob = "x".repeat(4096);
 
-    // 5 ordinary Committed receipts (~20 KiB total), ordered oldest -> newest.
-    for idx in 0..5u64 {
-        let k = key(1, &format!("op-ordinary-{idx}"));
+    // 1. A normal committed mutation receipt (e.g. create_todo) whose reply was lost in transit
+    //    and a client handoff replay receipt (`handoff:*`). Neither is disposable, so both MUST
+    //    survive disposable-read overflow for the full 24h retention window (Stage 1 §4.3.2).
+    let mutation_key = key(1, "op-mutation-lost-reply");
+    assert!(matches!(
         store
-            .admit_or_dedupe_operation(&k, "camera_preview_frame", "dig", false, None, t0 + idx)
-            .unwrap();
-        store
-            .settle_operation(
-                &k,
-                OperationState::Committed {
-                    result: json!({"frame": blob}),
-                },
-                t0 + idx * 100,
-            )
-            .unwrap();
-    }
+            .admit_or_dedupe_operation(&mutation_key, "create_todo", "dig-mut", false, None, t0)
+            .unwrap(),
+        ReceiptAdmission::Admitted(_)
+    ));
+    let mutation_result = json!({"id": "todo-42", "title": "Ship fix"});
+    store
+        .settle_operation(
+            &mutation_key,
+            OperationState::Committed {
+                result: mutation_result.clone(),
+            },
+            t0 + 1,
+        )
+        .unwrap();
 
-    // Protected receipts that must survive overflow trimming.
+    let handoff_key = key(1, "handoff:client-replay-1");
+    assert!(matches!(
+        store
+            .admit_or_dedupe_operation(&handoff_key, "save", "dig-ho", false, None, t0 + 2)
+            .unwrap(),
+        ReceiptAdmission::Admitted(_)
+    ));
+    store
+        .settle_operation(
+            &handoff_key,
+            OperationState::Committed {
+                result: json!({"replayed": true}),
+            },
+            t0 + 3,
+        )
+        .unwrap();
+
+    // Also keep prepare-save, refused, and pending mutation receipts.
     let prepare_key = key(1, "op-prepare-save");
     store
-        .admit_or_dedupe_operation(&prepare_key, "save", "dig-p", true, None, t0)
+        .admit_or_dedupe_operation(&prepare_key, "save", "dig-p", true, None, t0 + 4)
         .unwrap();
     store
         .settle_operation(
@@ -1001,7 +1022,7 @@ fn prune_and_compact_enforces_byte_and_row_cap_while_preserving_protected_receip
             OperationState::Committed {
                 result: json!({"saved": true}),
             },
-            t0 + 1,
+            t0 + 5,
         )
         .unwrap();
     let refused_key = key(1, "op-not-admitted");
@@ -1012,33 +1033,86 @@ fn prune_and_compact_enforces_byte_and_row_cap_while_preserving_protected_receip
             "dig-r",
             false,
             Some(REASON_APP_UPDATE_PREPARING),
-            t0,
+            t0 + 6,
         )
         .unwrap();
     let pending_key = key(1, "op-still-pending");
     store
-        .admit_or_dedupe_operation(&pending_key, "save", "dig-w", false, None, t0)
+        .admit_or_dedupe_operation(&pending_key, "save", "dig-w", false, None, t0 + 7)
         .unwrap();
 
-    // Enforce a tight 6 KiB cap (leaving room for protected rows + at most 1 ordinary blob).
+    // 2. Now flood disposable read receipts (~24 KiB, well past the 6 KiB test cap).
+    for idx in 0..6u64 {
+        let k = key(1, &format!("op-disposable-read-{idx}"));
+        store
+            .admit_or_dedupe_operation_with_class(
+                &k,
+                "camera_read_media",
+                "dig-read",
+                false,
+                true,
+                None,
+                t0 + 100 + idx,
+                |_| Ok(()),
+            )
+            .unwrap();
+        store
+            .settle_operation(
+                &k,
+                OperationState::Committed {
+                    result: json!({"frame": blob}),
+                },
+                t0 + 100 + idx * 100,
+            )
+            .unwrap();
+    }
+
+    // 3. Enforce a tight disposable-read cap (max 2 rows, 6 KiB) and verify ONLY disposable
+    //    reads are evicted while ALL unexpired mutation + handoff replay receipts survive.
     let report = store
-        .prune_and_compact_with_limits(t0 + 1_000, 100, 6 * 1024)
+        .prune_and_compact_with_limits(t0 + 2_000, 2, 6 * 1024)
         .unwrap();
     assert!(
-        report.overflow_receipts_deleted >= 4,
-        "expected oldest ordinary committed receipts to be evicted: {report:?}"
+        report.overflow_receipts_deleted >= 5,
+        "expected oldest disposable read receipts to be evicted: {report:?}"
     );
+    assert!(store.get_operation(&mutation_key).unwrap().is_some());
+    assert!(store.get_operation(&handoff_key).unwrap().is_some());
     assert!(store.get_operation(&prepare_key).unwrap().is_some());
     assert!(store.get_operation(&refused_key).unwrap().is_some());
     assert!(store.get_operation(&pending_key).unwrap().is_some());
     assert!(store
-        .get_operation(&key(1, "op-ordinary-0"))
+        .get_operation(&key(1, "op-disposable-read-0"))
         .unwrap()
         .is_none());
     assert!(store
-        .get_operation(&key(1, "op-ordinary-4"))
+        .get_operation(&key(1, "op-disposable-read-5"))
         .unwrap()
         .is_some());
+
+    // 4. Retrying the lost-reply mutation after crossing the disposable-read budget MUST still
+    //    deduplicate and return the original committed result instead of re-executing.
+    let retry = store
+        .admit_or_dedupe_operation(
+            &mutation_key,
+            "create_todo",
+            "dig-mut",
+            false,
+            None,
+            t0 + 3_000,
+        )
+        .unwrap();
+    match retry {
+        ReceiptAdmission::Existing(receipt) => {
+            assert_eq!(
+                receipt.state,
+                OperationState::Committed {
+                    result: mutation_result
+                }
+            );
+        }
+        other => panic!("expected Existing recovering original mutation result, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1050,7 +1124,8 @@ fn reopening_bloated_legacy_db_switches_to_incremental_vacuum_and_shrinks_file_o
         .unwrap()
         .as_millis() as u64;
 
-    // Build a legacy auto_vacuum = 0 DB bloated with ~12 MiB of committed preview receipts.
+    // Build a legacy auto_vacuum = 0 DB (without the `disposable_read` column) bloated with
+    // ~12 MiB of expired committed preview receipts plus one unexpired mutation receipt.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -1077,7 +1152,8 @@ fn reopening_bloated_legacy_db_switches_to_incremental_vacuum_and_shrinks_file_o
             result: json!({"data_base64": "A".repeat(200_000)}),
         })
         .unwrap();
-        let retain_until = now_ms + RECEIPT_RETENTION_MS;
+        let expired_retain_until = now_ms.saturating_sub(1_000);
+        let fresh_retain_until = now_ms + RECEIPT_RETENTION_MS;
         let tx = conn.unchecked_transaction().unwrap();
         for idx in 0..64u64 {
             tx.execute(
@@ -1089,12 +1165,26 @@ fn reopening_bloated_legacy_db_switches_to_incremental_vacuum_and_shrinks_file_o
                 rusqlite::params![
                     format!("op:user-app-legacy:{idx}"),
                     big_state,
-                    (now_ms - 10_000 + idx) as i64,
-                    retain_until as i64,
+                    (now_ms - RECEIPT_RETENTION_MS - 10_000 + idx) as i64,
+                    expired_retain_until as i64,
                 ],
             )
             .unwrap();
         }
+        // One unexpired legacy mutation receipt must survive migration + compaction intact.
+        let fresh_mutation_state = serde_json::to_string(&OperationState::Committed {
+            result: json!({"id": "todo-survives"}),
+        })
+        .unwrap();
+        tx.execute(
+            "INSERT INTO app_view_operation_receipts (
+                 owner_id, scope_id, installation_id, generation, operation_id,
+                 method, input_digest, prepare_save, state_json,
+                 created_ms, updated_ms, retain_until_ms
+             ) VALUES ('alice', 's1', 'app-todo', 1, 'op:legacy-unexpired-mut', 'create_todo', 'dig-m', 0, ?1, ?2, ?2, ?3)",
+            rusqlite::params![fresh_mutation_state, now_ms as i64, fresh_retain_until as i64],
+        )
+        .unwrap();
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
@@ -1106,15 +1196,29 @@ fn reopening_bloated_legacy_db_switches_to_incremental_vacuum_and_shrinks_file_o
         "expected legacy DB > 12 MiB before compaction, got {size_before}"
     );
 
-    // Reopening via HandoffStore must prune excess receipts, switch to auto_vacuum = INCREMENTAL,
-    // VACUUM + checkpoint, and shrink the DB file well below the legacy size.
+    // Reopening via HandoffStore must add `disposable_read`, prune expired receipts, switch to
+    // auto_vacuum = INCREMENTAL, VACUUM + checkpoint, shrink the file on disk, and preserve the
+    // unexpired mutation receipt.
     let store = HandoffStore::open(&db_path).unwrap();
+    let survived = store
+        .get_operation(&OperationKey {
+            owner_id: "alice".to_string(),
+            scope_id: "s1".to_string(),
+            installation_id: "app-todo".to_string(),
+            generation: 1,
+            operation_id: "op:legacy-unexpired-mut".to_string(),
+        })
+        .unwrap();
+    assert!(
+        survived.is_some(),
+        "unexpired legacy mutation receipt must survive reopen compaction"
+    );
     drop(store);
 
     let size_after = std::fs::metadata(&db_path).unwrap().len();
     assert!(
-        size_after <= 9 * 1024 * 1024 && size_after < size_before,
-        "expected compacted DB <= 9 MiB and smaller than {size_before}, got {size_after}"
+        size_after <= 1024 * 1024 && size_after < size_before,
+        "expected compacted DB <= 1 MiB and smaller than {size_before}, got {size_after}"
     );
     let check_conn = rusqlite::Connection::open(&db_path).unwrap();
     let auto_vacuum: i64 = check_conn

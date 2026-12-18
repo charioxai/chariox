@@ -40,7 +40,7 @@ pub use checkpoint::{
 };
 pub use store::{
     sha256_hex, HandoffMaintenanceReport, HandoffStore, ReceiptAdmission, StoredDraft,
-    MAX_RETAINED_RECEIPT_BYTES, MAX_RETAINED_RECEIPT_ROWS, UNPINNED_DRAFT_RETENTION_MS,
+    MAX_DISPOSABLE_READ_BYTES, MAX_DISPOSABLE_READ_ROWS, UNPINNED_DRAFT_RETENTION_MS,
     UPLOAD_TTL_MS,
 };
 
@@ -748,6 +748,18 @@ impl ClientAppViewHandoffCoordinator {
         request: &MutationAdmissionRequest,
         now_ms: u64,
     ) -> Result<AdmissionDecision, HandoffError> {
+        self.admit_mutation_with_disposable_read(request, false, now_ms)
+    }
+
+    /// Dedupe-lookup-first admission that marks verified read-only (non-idempotent) calls
+    /// with `disposable_read = true` so they are bounded separately without ever evicting
+    /// unexpired mutation or handoff replay receipts.
+    pub fn admit_mutation_with_disposable_read(
+        &self,
+        request: &MutationAdmissionRequest,
+        disposable_read: bool,
+        now_ms: u64,
+    ) -> Result<AdmissionDecision, HandoffError> {
         let map = self
             .installations
             .lock()
@@ -786,11 +798,12 @@ impl ClientAppViewHandoffCoordinator {
         let expected_rev = request.expected_state_revision.as_ref();
         let draft_ref = request.draft_ref.as_ref();
 
-        match self.store.admit_or_dedupe_operation_checked(
+        match self.store.admit_or_dedupe_operation_with_class(
             &request.key,
             &request.method,
             &request.input_digest,
             request.prepare_save,
+            disposable_read && !request.prepare_save,
             refuse_reason,
             now_ms,
             |tx| {

@@ -14,13 +14,21 @@ use tokio::time::Instant;
 pub(crate) const CLIENT_LEASE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
+struct ToolReadClassification {
+    /// Verified `idempotentTools` ∩ `UiActionEffect::Read`.
+    read_only_idempotent: HashSet<String>,
+    /// Verified `UiActionEffect::Read` (even when not declared idempotent).
+    read_only: HashSet<String>,
+}
+
+#[derive(Default)]
 struct Registry {
     views: BTreeMap<String, (AppViewBinding, UserAppView)>,
     cursors: HashMap<String, u64>,
     /// View id to the instant its client lease lapses.
     leases: HashMap<String, Instant>,
-    /// Manifest-declared idempotent (read-only) tool names keyed by `(owner, installation, generation)`.
-    idempotent_tools: HashMap<(String, String, u64), Arc<HashSet<String>>>,
+    /// Signed manifest read-effect tool sets keyed by `(owner, installation, generation)`.
+    tool_reads: HashMap<(String, String, u64), Arc<ToolReadClassification>>,
     stopped: bool,
 }
 
@@ -37,7 +45,7 @@ impl Registry {
                 && b.generation == binding.generation
         });
         if !still_referenced {
-            self.idempotent_tools.remove(&(
+            self.tool_reads.remove(&(
                 binding.owner.clone(),
                 binding.installation.clone(),
                 binding.generation,
@@ -89,25 +97,33 @@ impl UserAppViews {
         Ok(view)
     }
 
-    /// Records the verified manifest's `idempotentTools` for `(owner, installation, generation)`.
-    pub(crate) fn remember_idempotent_tools(
+    /// Records verified read-only tool classifications for `(owner, installation, generation)`.
+    pub(crate) fn remember_tool_read_classification(
         &self,
         owner: &str,
         installation: &str,
         generation: u64,
-        tools: HashSet<String>,
+        read_only_idempotent: HashSet<String>,
+        read_only: HashSet<String>,
     ) {
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let key = (owner.to_owned(), installation.to_owned(), generation);
-        if tools.is_empty() {
-            registry.idempotent_tools.remove(&key);
+        if read_only_idempotent.is_empty() && read_only.is_empty() {
+            registry.tool_reads.remove(&key);
         } else {
-            registry.idempotent_tools.insert(key, Arc::new(tools));
+            registry.tool_reads.insert(
+                key,
+                Arc::new(ToolReadClassification {
+                    read_only_idempotent,
+                    read_only,
+                }),
+            );
         }
     }
 
-    /// Returns `true` when `method` is declared in the release's signed manifest `idempotentTools`.
-    pub(crate) fn is_idempotent_tool(
+    /// Returns `true` only when `method` is verified as BOTH `idempotentTools` AND
+    /// `UiActionEffect::Read` in the signed release.
+    pub(crate) fn is_verified_read_only_idempotent(
         &self,
         owner: &str,
         installation: &str,
@@ -116,9 +132,24 @@ impl UserAppViews {
     ) -> bool {
         let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         registry
-            .idempotent_tools
+            .tool_reads
             .get(&(owner.to_owned(), installation.to_owned(), generation))
-            .is_some_and(|tools| tools.contains(method))
+            .is_some_and(|class| class.read_only_idempotent.contains(method))
+    }
+
+    /// Returns `true` when `method` is verified as `UiActionEffect::Read` in the signed release.
+    pub(crate) fn is_verified_read_only(
+        &self,
+        owner: &str,
+        installation: &str,
+        generation: u64,
+        method: &str,
+    ) -> bool {
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry
+            .tool_reads
+            .get(&(owner.to_owned(), installation.to_owned(), generation))
+            .is_some_and(|class| class.read_only.contains(method))
     }
 
     /// Starts the client lease of a view the client renders itself.
@@ -221,7 +252,7 @@ impl UserAppViews {
             *registry.cursors.entry(binding.owner.clone()).or_default() += 1;
         }
         registry.leases.clear();
-        registry.idempotent_tools.clear();
+        registry.tool_reads.clear();
         drop(registry);
         self.changed.notify_waiters();
         records.into_keys().collect()
@@ -267,18 +298,36 @@ mod tests {
     #[test]
     fn idempotent_tools_are_scoped_to_owner_and_cleared_on_close() {
         let views = UserAppViews::default();
-        let tools = HashSet::from([
+        let read_idem = HashSet::from([
             "camera_preview_frame".to_owned(),
             "camera_status".to_owned(),
         ]);
-        views.remember_idempotent_tools("alice", "todo", 1, tools);
+        let read_only = HashSet::from([
+            "camera_preview_frame".to_owned(),
+            "camera_status".to_owned(),
+            "camera_info".to_owned(),
+        ]);
+        views.remember_tool_read_classification("alice", "todo", 1, read_idem, read_only);
         let view = views.open("alice", binding("alice"), "camera").unwrap();
-        assert!(views.is_idempotent_tool("alice", "todo", 1, "camera_preview_frame"));
-        assert!(!views.is_idempotent_tool("alice", "todo", 1, "camera_capture_photo"));
-        assert!(!views.is_idempotent_tool("bob", "todo", 1, "camera_preview_frame"));
-        assert!(!views.is_idempotent_tool("alice", "todo", 2, "camera_preview_frame"));
+        assert!(views.is_verified_read_only_idempotent("alice", "todo", 1, "camera_preview_frame"));
+        assert!(!views.is_verified_read_only_idempotent("alice", "todo", 1, "camera_info"));
+        assert!(views.is_verified_read_only("alice", "todo", 1, "camera_info"));
+        assert!(!views.is_verified_read_only_idempotent("alice", "todo", 1, "create_todo"));
+        assert!(!views.is_verified_read_only("alice", "todo", 1, "create_todo"));
+        assert!(!views.is_verified_read_only_idempotent("bob", "todo", 1, "camera_preview_frame"));
+        assert!(!views.is_verified_read_only_idempotent(
+            "alice",
+            "todo",
+            2,
+            "camera_preview_frame"
+        ));
         assert!(views.close("alice", &view.view_id));
-        assert!(!views.is_idempotent_tool("alice", "todo", 1, "camera_preview_frame"));
+        assert!(!views.is_verified_read_only_idempotent(
+            "alice",
+            "todo",
+            1,
+            "camera_preview_frame"
+        ));
     }
 
     #[test]

@@ -22,11 +22,12 @@ use super::{
 
 /// TTL for abandoned in-progress chunked draft uploads before automatic reclamation.
 pub const UPLOAD_TTL_MS: u64 = 60_000;
-/// Maximum retained terminal operation receipt rows before oldest ordinary `Committed`
-/// receipts are evicted.
-pub const MAX_RETAINED_RECEIPT_ROWS: usize = 2_048;
-/// Maximum retained `state_json` bytes across terminal operation receipts (8 MiB).
-pub const MAX_RETAINED_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum retained disposable read receipt rows (`disposable_read = 1`) before oldest
+/// disposable read receipts are evicted. Unexpired mutation/replay receipts (`disposable_read = 0`)
+/// are never evicted before their >= 24h `retain_until_ms` window.
+pub const MAX_DISPOSABLE_READ_ROWS: usize = 512;
+/// Maximum retained `state_json` bytes across disposable read receipts (4 MiB).
+pub const MAX_DISPOSABLE_READ_BYTES: usize = 4 * 1024 * 1024;
 /// Retention window for unpinned handoff drafts before automatic deletion (24 hours).
 pub const UNPINNED_DRAFT_RETENTION_MS: u64 = RECEIPT_RETENTION_MS;
 /// Minimum wall-clock interval between periodic maintenance sweeps (60 seconds).
@@ -122,6 +123,7 @@ impl HandoffStore {
                  method TEXT NOT NULL,
                  input_digest TEXT NOT NULL,
                  prepare_save INTEGER NOT NULL CHECK(prepare_save IN (0, 1)),
+                 disposable_read INTEGER NOT NULL DEFAULT 0 CHECK(disposable_read IN (0, 1)),
                  state_json TEXT NOT NULL,
                  created_ms INTEGER NOT NULL,
                  updated_ms INTEGER NOT NULL,
@@ -132,8 +134,6 @@ impl HandoffStore {
                  ON app_view_operation_receipts (owner_id, installation_id, generation);
              CREATE INDEX IF NOT EXISTS app_view_receipts_retain_idx
                  ON app_view_operation_receipts (retain_until_ms);
-             CREATE INDEX IF NOT EXISTS app_view_receipts_updated_idx
-                 ON app_view_operation_receipts (updated_ms);
              CREATE TABLE IF NOT EXISTS app_view_handoff_drafts (
                  ref_id TEXT PRIMARY KEY,
                  owner_id TEXT NOT NULL,
@@ -162,6 +162,14 @@ impl HandoffStore {
              );",
         )
         .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        // Upgrade existing handoff stores that predate the `disposable_read` column so
+        // pre-existing rows default safely to `disposable_read = 0` (retained for >= 24h).
+        ensure_disposable_read_column(&conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS app_view_receipts_disposable_idx
+                 ON app_view_operation_receipts (disposable_read, updated_ms);",
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
         // Any `Pending` receipt persisted by an earlier kernel process belongs to a
         // worker/request that no longer exists after crash or restart. Settle it to an
         // ambiguous manual-recovery outcome so it never permanently blocks future updates.
@@ -183,13 +191,13 @@ impl HandoffStore {
             params![recovered_json, now_ms as i64, retain_until as i64],
         )
         .map_err(|err| HandoffError::Storage(err.to_string()))?;
-        // Prune expired/overflow receipts & unpinned drafts on startup and compact legacy
-        // `auto_vacuum = 0` or heavily fragmented databases back down to their working set.
+        // Prune expired receipts/drafts and excess disposable read receipts on startup,
+        // and compact legacy `auto_vacuum = 0` or heavily fragmented databases back down.
         let _ = prune_and_compact_conn(
             &mut conn,
             now_ms,
-            MAX_RETAINED_RECEIPT_ROWS,
-            MAX_RETAINED_RECEIPT_BYTES,
+            MAX_DISPOSABLE_READ_ROWS,
+            MAX_DISPOSABLE_READ_BYTES,
             true,
             true,
         )?;
@@ -219,6 +227,40 @@ impl HandoffStore {
         method: &str,
         input_digest: &str,
         prepare_save: bool,
+        refuse_reason: Option<&str>,
+        now_ms: u64,
+        validate_unseen: F,
+    ) -> Result<ReceiptAdmission, HandoffError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), HandoffError>,
+    {
+        self.admit_or_dedupe_operation_with_class(
+            key,
+            method,
+            input_digest,
+            prepare_save,
+            false,
+            refuse_reason,
+            now_ms,
+            validate_unseen,
+        )
+    }
+
+    /// Dedupe-lookup-first admission with explicit `disposable_read` classification.
+    /// Only verified read-only receipts (`disposable_read = true`) are subject to
+    /// bounded overflow trimming; mutation and handoff replay receipts (`false`) are
+    /// always retained for the full >= 24h `retain_until_ms` window.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit SQLite transaction inputs for dedupe-lookup-first admission with read class"
+    )]
+    pub fn admit_or_dedupe_operation_with_class<F>(
+        &self,
+        key: &OperationKey,
+        method: &str,
+        input_digest: &str,
+        prepare_save: bool,
+        disposable_read: bool,
         refuse_reason: Option<&str>,
         now_ms: u64,
         validate_unseen: F,
@@ -258,12 +300,13 @@ impl HandoffStore {
         let state_json =
             serde_json::to_string(&state).map_err(|err| HandoffError::Storage(err.to_string()))?;
         let retain_until_ms = now_ms.saturating_add(RECEIPT_RETENTION_MS);
+        let disposable = disposable_read && !prepare_save && refuse_reason.is_none();
         tx.execute(
             "INSERT INTO app_view_operation_receipts (
                  owner_id, scope_id, installation_id, generation, operation_id,
-                 method, input_digest, prepare_save, state_json,
+                 method, input_digest, prepare_save, disposable_read, state_json,
                  created_ms, updated_ms, retain_until_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
             params![
                 key.owner_id,
                 key.scope_id,
@@ -273,6 +316,7 @@ impl HandoffStore {
                 method,
                 input_digest,
                 i64::from(prepare_save),
+                i64::from(disposable),
                 state_json,
                 now_ms as i64,
                 retain_until_ms as i64,
@@ -489,28 +533,36 @@ impl HandoffStore {
         Ok(deleted)
     }
 
-    /// Prunes expired receipts, expired unpinned drafts, and excess ordinary `Committed`
-    /// receipts past the configured row/byte budget, then reclaims freed pages.
+    /// Prunes expired receipts, expired unpinned drafts, and excess disposable read receipts
+    /// past the configured disposable row/byte budget, then reclaims freed pages.
+    /// Unexpired mutation and handoff replay receipts are never evicted early.
     pub fn prune_and_compact(&self, now_ms: u64) -> Result<HandoffMaintenanceReport, HandoffError> {
         self.prune_and_compact_with_limits(
             now_ms,
-            MAX_RETAINED_RECEIPT_ROWS,
-            MAX_RETAINED_RECEIPT_BYTES,
+            MAX_DISPOSABLE_READ_ROWS,
+            MAX_DISPOSABLE_READ_BYTES,
         )
     }
 
-    /// Prunes and compacts with explicit row/byte caps (also used by unit tests).
+    /// Prunes and compacts with explicit disposable-read row/byte caps (also used by unit tests).
     pub fn prune_and_compact_with_limits(
         &self,
         now_ms: u64,
-        max_rows: usize,
-        max_bytes: usize,
+        max_disposable_rows: usize,
+        max_disposable_bytes: usize,
     ) -> Result<HandoffMaintenanceReport, HandoffError> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| HandoffError::Storage("handoff store lock poisoned".into()))?;
-        let report = prune_and_compact_conn(&mut conn, now_ms, max_rows, max_bytes, true, false)?;
+        let report = prune_and_compact_conn(
+            &mut conn,
+            now_ms,
+            max_disposable_rows,
+            max_disposable_bytes,
+            true,
+            false,
+        )?;
         self.last_maintenance_ms.store(now_ms, Ordering::Relaxed);
         self.writes_since_maintenance.store(0, Ordering::Relaxed);
         Ok(report)
@@ -539,8 +591,8 @@ impl HandoffStore {
         let _ = prune_and_compact_conn(
             conn,
             now_ms,
-            MAX_RETAINED_RECEIPT_ROWS,
-            MAX_RETAINED_RECEIPT_BYTES,
+            MAX_DISPOSABLE_READ_ROWS,
+            MAX_DISPOSABLE_READ_BYTES,
             false,
             false,
         );
@@ -894,11 +946,36 @@ impl HandoffStore {
     }
 }
 
+fn ensure_disposable_read_column(conn: &Connection) -> Result<(), HandoffError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(app_view_operation_receipts)")
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+    let mut has_column = false;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+    for row in rows {
+        if row.map_err(|err| HandoffError::Storage(err.to_string()))? == "disposable_read" {
+            has_column = true;
+            break;
+        }
+    }
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE app_view_operation_receipts
+             ADD COLUMN disposable_read INTEGER NOT NULL DEFAULT 0 CHECK(disposable_read IN (0, 1))",
+            [],
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn prune_and_compact_conn(
     conn: &mut Connection,
     now_ms: u64,
-    max_rows: usize,
-    max_bytes: usize,
+    max_disposable_rows: usize,
+    max_disposable_bytes: usize,
     allow_full_vacuum: bool,
     wall_clock_only: bool,
 ) -> Result<HandoffMaintenanceReport, HandoffError> {
@@ -934,23 +1011,23 @@ fn prune_and_compact_conn(
 
     let mut overflow_receipts_deleted = 0usize;
 
-    // Cap total terminal receipt rows and payload bytes by evicting the oldest ordinary
-    // `Committed` (`prepare_save = 0`) rows first, keeping `Pending`, `prepare_save`,
-    // `NotAdmitted`, `UpdatePreempted`, and `TerminalOutcome` receipts intact for their
-    // full 24h retention window.
+    // Bound disposable read receipts (`disposable_read = 1`) separately from mutation and
+    // handoff replay receipts (`disposable_read = 0`). Unexpired mutation/replay receipts
+    // are never evicted before their >= 24h `retain_until_ms` window (Stage 1 §4.3.2).
     loop {
         let (total_rows, total_bytes): (i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(state_json AS BLOB))), 0)
                  FROM app_view_operation_receipts
-                 WHERE state_json != '{\"kind\":\"pending\"}'",
+                 WHERE disposable_read = 1
+                   AND state_json != '{\"kind\":\"pending\"}'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|err| HandoffError::Storage(err.to_string()))?;
         let mut rem_rows = total_rows.max(0) as usize;
         let mut rem_bytes = total_bytes.max(0) as usize;
-        if rem_rows <= max_rows && rem_bytes <= max_bytes {
+        if rem_rows <= max_disposable_rows && rem_bytes <= max_disposable_bytes {
             break;
         }
         let candidates: Vec<(i64, usize)> = {
@@ -958,7 +1035,8 @@ fn prune_and_compact_conn(
                 .prepare(
                     "SELECT rowid, LENGTH(CAST(state_json AS BLOB))
                      FROM app_view_operation_receipts
-                     WHERE prepare_save = 0
+                     WHERE disposable_read = 1
+                       AND prepare_save = 0
                        AND state_json LIKE '{\"kind\":\"committed\"%'
                      ORDER BY updated_ms ASC, rowid ASC
                      LIMIT ?1",
@@ -980,7 +1058,7 @@ fn prune_and_compact_conn(
         }
         let mut to_delete = Vec::new();
         for (rowid, bytes) in candidates {
-            if rem_rows <= max_rows && rem_bytes <= max_bytes {
+            if rem_rows <= max_disposable_rows && rem_bytes <= max_disposable_bytes {
                 break;
             }
             to_delete.push(rowid);
