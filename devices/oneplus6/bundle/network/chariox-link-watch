@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,11 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Protocol, Sequence
 
 POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "4"))
+WIFI_IDLE_SECS = float(os.environ.get("CHARIOX_LINK_WIFI_IDLE_SECS", "60"))
+IDLE_WAIT_SECS = float(os.environ.get("CHARIOX_LINK_IDLE_SECS", "300"))
+CALL_WAIT_SECS = float(os.environ.get("CHARIOX_LINK_CALL_WAIT_SECS", "10"))
+MONITOR_RETRY_SECS = 5.0
+NM_DBUS_DEST = "org.freedesktop.NetworkManager"
 # Failing checks in a row before the first step: ~8 s of a bad link.
 DEGRADED_POLLS = int(os.environ.get("CHARIOX_LINK_DEGRADED_POLLS", "2"))
 # Maximum seconds a step gets to take effect while polling every STEP_POLL_SECS. Returning immediately once
@@ -428,18 +434,208 @@ class Watcher:
             }
         )
 
+    def next_wait_secs(self, seen: Observation) -> float:
+        """How long to wait for the next D-Bus signal before running a safety-net poll.
+
+        Steady idle uses a long fallback interval (0 forks/s) because NetworkManager pushes
+        connectivity, device, and active-connection changes over D-Bus immediately.
+        """
+        bad = seen.wifi_hung or not seen.online
+        if not bad:
+            if self.prefer_5ghz_polls > 0:
+                return POLL_SECS
+            return WIFI_IDLE_SECS if seen.wifi_associated else IDLE_WAIT_SECS
+        if seen.call_active and seen.wifi_hung:
+            return CALL_WAIT_SECS
+        now = self.system.now()
+        if self.bad_polls >= DEGRADED_POLLS and now < self.cooldown_until:
+            return max(POLL_SECS, min(self.cooldown_until - now, IDLE_WAIT_SECS))
+        return POLL_SECS
+
+
+_LAST_HEALTH: Optional[tuple[str, str]] = None
+
 
 def write_health(state: dict) -> None:
     """Atomically replace the health file; a missing directory is not an error (tests, first boot)."""
+    global _LAST_HEALTH
+    payload = json.dumps(state, sort_keys=True)
+    if _LAST_HEALTH == (HEALTH_FILE, payload) and os.path.exists(HEALTH_FILE):
+        return
     directory = os.path.dirname(HEALTH_FILE)
     try:
         os.makedirs(directory, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as out:
-            json.dump(state, out)
+            out.write(payload)
         os.chmod(out.name, 0o644)
         os.replace(out.name, HEALTH_FILE)
+        _LAST_HEALTH = (HEALTH_FILE, payload)
     except OSError as error:
         logging.warning("link-watch: cannot write %s: %s", HEALTH_FILE, error)
+
+
+NM_LINK_EVENT_TOKENS = (
+    "StateChanged",
+    "'Connectivity':",
+    "'PrimaryConnection':",
+    "'ActiveConnections':",
+    "'WirelessEnabled':",
+    "'Ip4Connectivity':",
+    "'Ip6Connectivity':",
+    "NewConnection",
+    "ConnectionRemoved",
+    "DeviceAdded",
+    "DeviceRemoved",
+)
+
+
+def is_nm_link_event(line: str) -> bool:
+    """Return True iff a `gdbus monitor` line for NetworkManager reflects a link/connectivity change.
+
+    Ignores noisy neighbor AccessPoint signal-strength updates so steady idle wakes zero times.
+    """
+    if "/org/freedesktop/NetworkManager/AccessPoint/" in line:
+        return False
+    if "AccessPointAdded" in line or "AccessPointRemoved" in line:
+        return False
+    return any(token in line for token in NM_LINK_EVENT_TOKENS)
+
+
+class NonBlockingLineReader:
+    """Drains complete lines from a non-blocking pipe fd without buffered-I/O hideouts."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        os.set_blocking(self.fd, False)
+        self._buf = b""
+
+    def read_lines(self) -> tuple[list[str], bool]:
+        eof = False
+        while True:
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            self._buf += chunk
+        lines = []
+        while b"\n" in self._buf:
+            raw_line, self._buf = self._buf.split(b"\n", 1)
+            lines.append(raw_line.decode("utf-8", "replace"))
+        return lines, eof
+
+
+class NetworkEventMonitor:
+    """Event-driven wait on NetworkManager D-Bus signals via one persistent `gdbus monitor`."""
+
+    def __init__(
+        self,
+        spawn: Optional[Callable[[], Optional[subprocess.Popen]]] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        fd: Optional[int] = None,
+    ) -> None:
+        self._spawn = spawn or self._default_spawn
+        self._clock = clock
+        self._sleep = sleep
+        self._proc: Optional[subprocess.Popen] = None
+        self._reader: Optional[NonBlockingLineReader] = NonBlockingLineReader(fd) if fd is not None else None
+        self._owns_fd = fd is None
+        self._unavailable = False
+        self._retry_at = 0.0
+
+    @staticmethod
+    def _default_spawn() -> Optional[subprocess.Popen]:
+        return subprocess.Popen(
+            ["gdbus", "monitor", "--system", "--dest", NM_DBUS_DEST],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _ensure_started(self) -> bool:
+        if self._reader is not None:
+            return True
+        if not self._owns_fd or self._unavailable:
+            return False
+        if self._clock() < self._retry_at:
+            return False
+        try:
+            proc = self._spawn()
+        except FileNotFoundError:
+            self._unavailable = True
+            return False
+        except OSError as error:
+            logging.warning("link-watch: D-Bus monitor unavailable (%s); using timer fallback", error)
+            self._retry_at = self._clock() + MONITOR_RETRY_SECS
+            return False
+        if proc is None or proc.stdout is None:
+            self._retry_at = self._clock() + MONITOR_RETRY_SECS
+            return False
+        self._proc = proc
+        self._reader = NonBlockingLineReader(proc.stdout.fileno())
+        return True
+
+    def _reset_proc(self) -> None:
+        self._reader = None
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+    def wait(self, timeout: float) -> bool:
+        """Block up to `timeout` seconds; return True immediately on a relevant NM D-Bus event."""
+        deadline = self._clock() + max(0.0, timeout)
+        while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return False
+            if not self._ensure_started():
+                wait_s = remaining
+                if self._owns_fd and not self._unavailable and self._retry_at > self._clock():
+                    wait_s = min(remaining, max(0.05, self._retry_at - self._clock()))
+                self._sleep(wait_s)
+                if self._clock() >= deadline:
+                    return False
+                continue
+            assert self._reader is not None
+            try:
+                readable, _, _ = select.select([self._reader.fd], [], [], remaining)
+            except (OSError, ValueError):
+                self._reset_proc()
+                self._retry_at = self._clock() + MONITOR_RETRY_SECS
+                return True
+            if not readable:
+                return False
+            lines, eof = self._reader.read_lines()
+            if any(is_nm_link_event(line) for line in lines):
+                return True
+            if eof:
+                self._reset_proc()
+                self._retry_at = self._clock() + MONITOR_RETRY_SECS
+                # A monitor EOF often means NetworkManager restarted; re-check link health now.
+                return True
+
+    def close(self) -> None:
+        self._reset_proc()
 
 
 class NmSystem:
@@ -529,8 +725,7 @@ class NmSystem:
     def observe(self) -> Observation:
         devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status").stdout
         connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show").stdout
-        calls = self.call_states()
-        wifi = parse_observation("unknown", devices, None, connections, calls)
+        wifi = parse_observation("unknown", devices, None, connections)
         wifi_check = None
         wifi_scan = ""
         if wifi.wifi_device and wifi.wifi_associated:
@@ -552,6 +747,10 @@ class NmSystem:
             connectivity = "none"
         else:
             connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
+        # Query ModemManager calls only when a Wi-Fi action (repair or 5 GHz roam) could actually run;
+        # cellular-only or healthy 5 GHz idle never forks mmcli.
+        prelim = parse_observation(connectivity, devices, wifi_check, connections, (), wifi_scan)
+        calls = self.call_states() if (prelim.wifi_hung or (prelim.wifi_associated and prelim.preferred_5ghz_bssid)) else []
         return parse_observation(connectivity, devices, wifi_check, connections, calls, wifi_scan)
 
     def step(self, name: str, observation: Observation) -> tuple[bool, str]:
@@ -592,13 +791,40 @@ class NmSystem:
         return time.monotonic()
 
 
-def main(argv: Optional[list[str]] = None, make_system: Callable[[], System] = NmSystem) -> int:
+def run_loop(
+    watcher: Watcher,
+    wait: Callable[[float], bool],
+    max_iterations: Optional[int] = None,
+) -> int:
+    iterations = 0
+    while max_iterations is None or iterations < max_iterations:
+        seen = watcher.tick()
+        iterations += 1
+        if max_iterations is not None and iterations >= max_iterations:
+            break
+        wait(watcher.next_wait_secs(seen))
+    return iterations
+
+
+def main(
+    argv: Optional[list[str]] = None,
+    make_system: Callable[[], System] = NmSystem,
+    make_monitor: Callable[[], NetworkEventMonitor] = NetworkEventMonitor,
+) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     watcher = Watcher(make_system())
-    logging.info("link-watch: watching the link every %.0f s", POLL_SECS)
-    while True:
-        watcher.tick()
-        time.sleep(POLL_SECS)
+    monitor = make_monitor()
+    logging.info(
+        "link-watch: event-driven D-Bus watch (idle fallback %.0f s, wifi %.0f s, degraded %.0f s)",
+        IDLE_WAIT_SECS,
+        WIFI_IDLE_SECS,
+        POLL_SECS,
+    )
+    try:
+        run_loop(watcher, monitor.wait)
+    finally:
+        monitor.close()
+    return 0
 
 
 if __name__ == "__main__":

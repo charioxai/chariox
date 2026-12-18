@@ -773,6 +773,158 @@ esac
         self.assertEqual(seen.wifi_connectivity, "portal")
         self.assertFalse(seen.wifi_hung)
 
+    def test_steady_idle_cellular_and_5ghz_wifi_never_fork_mmcli(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        # Case 1: cellular-only steady idle (Wi-Fi radio off / unavailable)
+        self._fake_bins({
+            "nmcli": """
+case "$*" in
+  *"device status") printf 'wlan0:wifi:unavailable:\\nqrtr0:gsm:connected:Mobile data\\n' ;;
+  *"connection show") printf 'Mobile data:gsm:yes:yes\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": f'echo "mmcli $*" >> {log_file.name}; exit 0',
+        })
+        seen_cell = mod.NmSystem().observe()
+        self.assertTrue(seen_cell.online)
+        self.assertFalse(seen_cell.wifi_associated)
+        self.assertEqual(pathlib.Path(log_file.name).read_text(), "", "cellular-only observe must not fork mmcli")
+
+        # Case 2: healthy 5 GHz Wi-Fi (no roam target, not hung)
+        self._fake_bins({
+            "nmcli": """
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Home5G\\n' ;;
+  *"connection show") printf 'Home5G:wifi:yes:yes\\nMobile data:gsm:yes:no\\n' ;;
+  *"device show wlan0") printf 'full\\n192.168.1.1\\n' ;;
+  *"device wifi list"*) printf '*:Home5G:AA\\:BB\\:CC\\:DD\\:EE\\:FF:5180 MHz:72\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": f'echo "mmcli $*" >> {log_file.name}; exit 0',
+            "iw": "exit 0",
+            "ping": "exit 0",
+        })
+        seen_5g = mod.NmSystem().observe()
+        self.assertTrue(seen_5g.online)
+        self.assertFalse(seen_5g.wifi_hung)
+        self.assertEqual(pathlib.Path(log_file.name).read_text(), "", "healthy 5 GHz observe must not fork mmcli")
+
+    def test_is_nm_link_event_filters_access_point_noise(self):
+        self.assertFalse(
+            mod.is_nm_link_event(
+                "/org/freedesktop/NetworkManager/AccessPoint/42: org.freedesktop.DBus.Properties.PropertiesChanged "
+                "('org.freedesktop.NetworkManager.AccessPoint', {'Strength': <byte 64>}, @as [])"
+            )
+        )
+        self.assertFalse(
+            mod.is_nm_link_event(
+                "/org/freedesktop/NetworkManager/Devices/2: org.freedesktop.NetworkManager.Device.Wireless.AccessPointAdded "
+                "(objectpath '/org/freedesktop/NetworkManager/AccessPoint/99',)"
+            )
+        )
+        for line in (
+            "/org/freedesktop/NetworkManager: org.freedesktop.NetworkManager.StateChanged (uint32 20,)",
+            "/org/freedesktop/NetworkManager: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.NetworkManager', {'Connectivity': <uint32 2>}, @as [])",
+            "/org/freedesktop/NetworkManager/Devices/2: org.freedesktop.DBus.Properties.PropertiesChanged "
+            "('org.freedesktop.NetworkManager.Device', {'Ip4Connectivity': <uint32 2>}, @as [])",
+            "/org/freedesktop/NetworkManager/Devices/3: org.freedesktop.NetworkManager.Device.StateChanged (100, 30, 0)",
+        ):
+            self.assertTrue(mod.is_nm_link_event(line), line)
+
+    def test_event_driven_wait_zero_idle_polls_and_instant_dbus_reaction(self):
+        import threading
+        import time as _time
+
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(lambda: (os.close(r_fd), os.close(w_fd)))
+        mon = mod.NetworkEventMonitor(fd=r_fd)
+
+        # 1. Noisy AccessPoint signal updates must NOT wake wait() early.
+        os.write(
+            w_fd,
+            b"/org/freedesktop/NetworkManager/AccessPoint/7: org.freedesktop.DBus.Properties.PropertiesChanged "
+            b"('org.freedesktop.NetworkManager.AccessPoint', {'Strength': <byte 58>}, @as [])\n",
+        )
+        t0 = _time.monotonic()
+        woke = mon.wait(0.08)
+        elapsed = _time.monotonic() - t0
+        self.assertFalse(woke)
+        self.assertGreaterEqual(elapsed, 0.06)
+
+        # 2. A real NetworkManager StateChanged signal wakes wait() immediately (well before 5 s timeout).
+        def emit_signal():
+            _time.sleep(0.03)
+            os.write(
+                w_fd,
+                b"/org/freedesktop/NetworkManager: org.freedesktop.NetworkManager.StateChanged (uint32 20,)\n",
+            )
+
+        thread = threading.Thread(target=emit_signal, daemon=True)
+        thread.start()
+        t1 = _time.monotonic()
+        woke = mon.wait(5.0)
+        elapsed_sig = _time.monotonic() - t1
+        thread.join(timeout=1.0)
+        self.assertTrue(woke)
+        self.assertLess(elapsed_sig, 0.5)
+
+    def test_next_wait_secs_uses_long_idle_fallback_and_fast_degraded_polling(self):
+        cell_ok = Obs("full", "wlan0", None, False, None, "Mobile data", True, True)
+        cell_down = Obs("none", "wlan0", None, False, None, "Mobile data", True, False)
+        wifi_ok = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False, wifi_freq_mhz=5180)
+        wifi_24_roam = Obs(
+            "full", "wlan0", "Home", True, "full", "Mobile data", True, False,
+            wifi_freq_mhz=2412, wifi_signal=55, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        system = FakeSystem([cell_ok])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            self.assertEqual(watcher.next_wait_secs(watcher.tick()), mod.IDLE_WAIT_SECS)
+
+        # Healthy Wi-Fi uses WIFI_IDLE_SECS; pending 5 GHz roam confirmation uses POLL_SECS.
+        s_wifi = FakeSystem([wifi_ok, wifi_24_roam])
+        w_wifi = mod.Watcher(s_wifi)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            self.assertEqual(w_wifi.next_wait_secs(w_wifi.tick()), mod.WIFI_IDLE_SECS)
+            self.assertEqual(w_wifi.next_wait_secs(w_wifi.tick()), mod.POLL_SECS)
+
+        # Degraded first poll uses fast POLL_SECS so cellular failover still triggers immediately.
+        s_down = FakeSystem([cell_ok, cell_down, cell_down])
+        w_down = mod.Watcher(s_down)
+        waits = []
+
+        def fake_wait(secs):
+            waits.append(secs)
+            return True  # immediate D-Bus signal wakes loop without waiting for IDLE_WAIT_SECS
+
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            mod.run_loop(w_down, fake_wait, max_iterations=3)
+        self.assertEqual(waits, [mod.IDLE_WAIT_SECS, mod.POLL_SECS])
+        self.assertEqual(s_down.steps, ["mobile_up"])
+
+    def test_write_health_skips_identical_rewrites(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old_file = mod.HEALTH_FILE
+        mod.HEALTH_FILE = os.path.join(tmp.name, "link-health.json")
+        self.addCleanup(setattr, mod, "HEALTH_FILE", old_file)
+        mod.write_health({"state": "ok", "internet": "full"})
+        ino1 = os.stat(mod.HEALTH_FILE).st_ino
+        mod.write_health({"state": "ok", "internet": "full"})
+        ino2 = os.stat(mod.HEALTH_FILE).st_ino
+        self.assertEqual(ino1, ino2, "identical health snapshot must not churn temp files")
+        mod.write_health({"state": "degraded", "internet": "limited"})
+        ino3 = os.stat(mod.HEALTH_FILE).st_ino
+        self.assertNotEqual(ino2, ino3, "changed health snapshot must atomically replace file")
+
 
 if __name__ == "__main__":
     unittest.main()
