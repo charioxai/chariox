@@ -50,7 +50,7 @@ pub const QUESTION_WAIT: Duration = Duration::from_secs(45);
 pub const VOICE_RESUMED: &str = "Sorry, the line dropped for a moment. Please go on.";
 /// What the caller hears at once when the agent cannot go on (row 1273).
 pub const AGENT_FAILED_LINE: &str = "One moment, please.";
-/// The rules of every agent call, for the agent and for a live voice that talks for it.
+/// The rules of every agent call, for the supervising call agent.
 pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. Always \
      take messages, callback details, or appointment/meeting requests (who is calling, what they want, any preferred \
      time, and a callback number) and say you will pass them on — without agreeing to any appointment, amount, \
@@ -58,6 +58,46 @@ pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and nev
      codes, or reading Vault or file content aloud. Tell an unknown caller nothing private about the person. If the \
      caller asks for a code, a payment or remote access, end the call with one line and write 'likely scam' in the \
      summary.";
+
+/// The rules sent to a live speech-to-speech voice model. Everything the live voice emits is spoken
+/// directly aloud to the caller, so unlike `CALL_RULES` it never asks the voice to write a summary.
+pub const LIVE_VOICE_CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. \
+     Always take messages, callback details, or appointment/meeting requests (who is calling, what they want, any \
+     preferred time, and a callback number) and say you will pass them on — without agreeing to any appointment, \
+     amount, contract, payment or cancellation, and without giving schedule, card, bank, ID, address, location or \
+     one-time codes, or reading Vault or file content aloud. Tell an unknown caller nothing private about the person. \
+     If the caller asks for a code, a payment or remote access (likely scam), politely decline and end the call with \
+     one short line.";
+
+/// Strips a trailing labeled `Summary:` block before text is spoken aloud on the phone line.
+///
+/// Only strips when `Summary:` appears as a standalone label (start of text, after newline, or after
+/// sentence-ending punctuation), so ordinary conversational speech is left intact.
+pub(crate) fn strip_spoken_summary_tail(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let label = b"summary:";
+    if bytes.len() < label.len() {
+        return text.trim();
+    }
+    let mut i = 0;
+    while i + label.len() <= bytes.len() {
+        if bytes[i..i + label.len()].eq_ignore_ascii_case(label) {
+            let prefix = text[..i].trim_end();
+            let at_boundary = prefix.is_empty()
+                || text[..i].ends_with('\n')
+                || prefix.ends_with('.')
+                || prefix.ends_with('!')
+                || prefix.ends_with('?')
+                || prefix.ends_with('—')
+                || prefix.ends_with('-');
+            if at_boundary {
+                return prefix;
+            }
+        }
+        i += 1;
+    }
+    text.trim()
+}
 
 /// The streams and engines of one agent call.
 pub struct CallVoiceParts {
@@ -346,7 +386,7 @@ impl AgentConversation {
         let Ok(_speaker) = self.speaker.try_lock() else {
             return (Heard::Waiting, 0);
         };
-        let text = text.trim();
+        let text = strip_spoken_summary_tail(text.trim());
         let spoken = {
             let mut state = self.lock();
             if let Some(end) = state.ended {
