@@ -243,6 +243,8 @@ pub(super) async fn run_call_voice_duplex_owned(
         "cascade",
         session.sink_underrun_count(),
         0,
+        session.sink_spawn_count(),
+        u32::try_from(session.barge_in_count()).unwrap_or(u32::MAX),
     );
     summary.barge_in_count = session.barge_in_count();
     run_result?;

@@ -385,23 +385,16 @@ pub async fn run_live_voice(
                     }
                 }
                 if !outbound.is_empty() {
-                    let due = pacer.frames_due(Instant::now());
-                    for _ in 0..due {
-                        if outbound.is_empty() {
-                            break;
-                        }
-                        let frame: Vec<u8> = outbound.drain(..VAD_FRAME_BYTES.min(outbound.len())).collect();
-                        if sink.write_16khz_pcm(&frame).is_err() {
-                            break 'voice None;
-                        }
-                        pacer.record_frame_written();
-                        spoke = true;
-                        if !reply_on_line {
-                            reply_on_line = true;
-                            reply_playing = true;
-                            conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
-                            conversation.log_reply_timing();
-                        }
+                    if !write_due_playback(
+                        &mut outbound,
+                        &mut pacer,
+                        sink.as_ref(),
+                        &conversation,
+                        &mut spoke,
+                        &mut reply_on_line,
+                        &mut reply_playing,
+                    ) {
+                        break 'voice None;
                     }
                 } else if !response_active {
                     pacer.reset_burst();
@@ -428,6 +421,22 @@ pub async fn run_live_voice(
                         }
                     };
                     outbound.extend(resampler.process(&pcm));
+                    // Flush the first due frames immediately on burst start rather than waiting up
+                    // to 20 ms for the next pacer tick (row 1334).
+                    if !reply_on_line && outbound.len() >= VAD_FRAME_BYTES {
+                        if !write_due_playback(
+                            &mut outbound,
+                            &mut pacer,
+                            sink.as_ref(),
+                            &conversation,
+                            &mut spoke,
+                            &mut reply_on_line,
+                            &mut reply_playing,
+                        ) {
+                            break 'voice None;
+                        }
+                        conversation.set_speaking(true, None);
+                    }
                 }
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
@@ -468,6 +477,9 @@ pub async fn run_live_voice(
                             caller_turn_open = false;
                             response_active = true;
                             reply_on_line = false;
+                            if outbound.is_empty() {
+                                pacer.reset_burst();
+                            }
                         }
                         DuplexMark::ResponseFinished => {
                             response_active = false;
@@ -492,11 +504,16 @@ pub async fn run_live_voice(
 
     drop(uplink_tx);
     uplink_task.abort();
+    let interrupted = conversation
+        .voice_timing()
+        .map_or(0, |timing| timing.interrupted);
     pacer.log_call_summary(
         &conversation.call_id,
         "live",
         sink.underrun_count(),
         uplink_dropped_frames,
+        sink.spawn_count(),
+        interrupted,
     );
 
     let failure = failure.map(|error| live.failure(&error));
@@ -530,6 +547,40 @@ pub async fn run_live_voice(
         }
         (_, None) => LiveEnd::Ended,
     }
+}
+
+/// Writes due 20 ms frames from `outbound` to `sink`, updating `PlaybackPacer` and `TurnTimer`.
+/// Returns `false` if the sink failed so the caller terminates the voice loop cleanly.
+fn write_due_playback(
+    outbound: &mut VecDeque<u8>,
+    pacer: &mut PlaybackPacer,
+    sink: &dyn CallAudioSink,
+    conversation: &AgentConversation,
+    spoke: &mut bool,
+    reply_on_line: &mut bool,
+    reply_playing: &mut bool,
+) -> bool {
+    let due = pacer.frames_due(Instant::now());
+    for _ in 0..due {
+        if outbound.is_empty() {
+            break;
+        }
+        let frame: Vec<u8> = outbound
+            .drain(..VAD_FRAME_BYTES.min(outbound.len()))
+            .collect();
+        if sink.write_16khz_pcm(&frame).is_err() {
+            return false;
+        }
+        pacer.record_frame_written();
+        *spoke = true;
+        if !*reply_on_line {
+            *reply_on_line = true;
+            *reply_playing = true;
+            conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
+            conversation.log_reply_timing();
+        }
+    }
+    true
 }
 
 /// What a live voice error says to the person: its message, without the transport's error framing.

@@ -1162,3 +1162,83 @@ async fn row_1371_known_contact_live_call_names_contact_and_allows_appointment_r
         "live voice service must never receive raw phone numbers: {instructions}"
     );
 }
+
+/// Row 1334: when the first `PlayAudio` delta of a reply arrives, `run_live_voice` must flush
+/// immediately due frames to the sink instead of waiting up to 20 ms for the next pacer tick.
+#[tokio::test]
+async fn row_1334_first_live_audio_delta_flushes_immediately_without_waiting_for_pacer_tick() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1334-immediate-first-audio",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    // Wait for opening line playback (200 ms = 6400 B at 16 kHz) and its closing tick to finish.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "opening reply never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Stagger 5 reply turns across non-multiples of the 20 ms tick interval so a tick-aligned
+    // loop reliably waits 10..19 ms while an immediate flush writes within a few milliseconds.
+    for (idx, stagger_ms) in [7_u64, 13, 17, 11, 15].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+        let before_bytes = phone.voice.sink.pcm_bytes().len();
+        for frame in [
+            json!({"type": "input_audio_buffer.speech_started"}),
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": format!("Turn {idx} question.")
+            }),
+        ] {
+            voice.send.send(frame).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+        for frame in reply(&format!("Turn {idx} answer.")) {
+            voice.send.send(frame).unwrap();
+        }
+        let turn_deadline = Instant::now() + Duration::from_secs(5);
+        while phone.voice.sink.pcm_bytes().len() < before_bytes + 6_400
+            || conversation.is_agent_speaking()
+        {
+            assert!(Instant::now() < turn_deadline, "turn {idx} never finished");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let timing = conversation
+        .voice_timing()
+        .expect("live voice recorded per-turn timing");
+    assert_eq!(
+        timing.interrupted, 0,
+        "clean staggered turns must not record false interruptions: {timing:?}"
+    );
+    let synth_to_out = timing
+        .stages
+        .iter()
+        .find(|stage| {
+            stage.from == CallVoiceStage::SynthFirstAudio
+                && stage.to == CallVoiceStage::FirstAudioOut
+        })
+        .expect("SynthFirstAudio -> FirstAudioOut stage recorded");
+    assert!(
+        synth_to_out.count >= 5,
+        "expected >= 5 timed replies: {timing:?}"
+    );
+    assert!(
+        synth_to_out.p95_ms.unwrap_or(u64::MAX) <= 5,
+        "first audio delta must flush immediately without waiting for the 20 ms tick: {synth_to_out:?}"
+    );
+
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
