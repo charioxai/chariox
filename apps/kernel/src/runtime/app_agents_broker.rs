@@ -2,7 +2,7 @@
 //! and agent listing/prompting (`agents.list`, `agents.prompt`) (Row 1403).
 //!
 //! - `host.notify_person {title, body?, tag?}` -> `{ok: true, noticeId}`
-//! - `agents.list {}` -> `{items: [{id, kind, name, roomId, roomName, status}]}`
+//! - `agents.list {}` -> `{items: [{id, kind, name, roomId, roomName, machineName, status}]}`
 //! - `agents.prompt {targetId, kind?, roomId?, text}` -> `{ok: true, promptId}`
 //!
 //! `agents.*` requires signed manifest `capabilities.agents` (`read`/`select`/`activate`
@@ -265,6 +265,11 @@ impl AppAgentsBroker {
             })
             .collect::<Vec<_>>();
 
+        let machine_name = state
+            .machine_name()
+            .map(|name| name.trim().to_owned())
+            .unwrap_or_default();
+
         let mut items = Vec::new();
         for session in sessions {
             if let Some(assistant) = session.assistant() {
@@ -300,6 +305,7 @@ impl AppAgentsBroker {
                         "name": name,
                         "roomId": session.id(),
                         "roomName": "",
+                        "machineName": machine_name,
                         "status": status,
                     }),
                 ));
@@ -335,6 +341,7 @@ impl AppAgentsBroker {
                         "name": name,
                         "roomId": session.id(),
                         "roomName": room_name,
+                        "machineName": machine_name,
                         "status": status,
                     }),
                 ));
@@ -497,8 +504,9 @@ mod tests {
     ) {
         let dir = crate::test_support::TestTempDir::new("app-agents-broker");
         let worktree = dir.path().to_string_lossy().into_owned();
-        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests())
-            .expect("the kernel should boot");
+        let mut config = crate::DaemonConfig::for_tests();
+        config.machine_name_for_tests = Some("mobian".into());
+        let mut app = crate::DaemonApp::bootstrap(config).expect("the kernel should boot");
         let mut sessions = crate::app::KernelSessionService::new(&mut app);
         sessions
             .create_session(crate::session::CreateSessionRequest::new(
@@ -707,8 +715,9 @@ mod tests {
     ) {
         let dir = crate::test_support::TestTempDir::new("app-agents-real-assistants");
         let worktree = dir.path().to_string_lossy().into_owned();
-        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests())
-            .expect("the kernel should boot");
+        let mut config = crate::DaemonConfig::for_tests();
+        config.machine_name_for_tests = Some("mobian".into());
+        let mut app = crate::DaemonApp::bootstrap(config).expect("the kernel should boot");
 
         let dev_stub_defaults = crate::session::SessionAgentDefaults {
             provider: "dev-stub".into(),
@@ -779,17 +788,20 @@ mod tests {
         assert_eq!(items[0]["name"], "Chief of Staff");
         assert_eq!(items[0]["roomId"], chief_room.id());
         assert_eq!(items[0]["roomName"], "");
+        assert_eq!(items[0]["machineName"], "mobian");
 
         assert_eq!(items[1]["id"], planner_agent.id());
         assert_eq!(items[1]["kind"], "assistant");
         assert_eq!(items[1]["name"], "Planner");
         assert_eq!(items[1]["roomId"], planner_room.id());
         assert_eq!(items[1]["roomName"], "");
+        assert_eq!(items[1]["machineName"], "mobian");
 
         assert_eq!(items[2]["id"], regular_agent.id());
         assert_eq!(items[2]["kind"], "agent");
         assert_eq!(items[2]["roomId"], regular_room.id());
         assert_eq!(items[2]["roomName"], "mobian-6");
+        assert_eq!(items[2]["machineName"], "mobian");
 
         assert!(
             items.iter().all(|item| item["id"] != hidden_agent.id()),
