@@ -971,19 +971,15 @@ impl OwnedInbox {
             ));
         }
         let muted = self.is_origin_muted(&notice.session_id, &notice.agent_id);
-        let delivery = if !notice.read
-            && snoozed_until_ms.is_none()
-            && !muted
-            && notice.priority == PersonInboxPriority::High
-        {
-            PersonInboxDelivery::BannerAndSound
-        } else {
-            PersonInboxDelivery::CenterOnly
-        };
         let agent =
             room.and_then(|session| session.agents().iter().find(|a| a.id() == notice.agent_id));
         let room_title = room.map(session_display_title);
         if let Some(assistant) = room.and_then(|session| session.assistant()) {
+            let assistant_delivery = if !notice.read && snoozed_until_ms.is_none() && !muted {
+                PersonInboxDelivery::BannerAndSound
+            } else {
+                PersonInboxDelivery::CenterOnly
+            };
             let label = assistant_origin_label(&assistant.name);
             return Some((
                 PersonInboxCardOriginInfo {
@@ -998,10 +994,15 @@ impl OwnedInbox {
                         session_id: Some(notice.session_id.clone()),
                     }),
                 },
-                delivery,
+                assistant_delivery,
             ));
         }
         if agent.is_some_and(|a| a.is_metaagent() || a.role() == AgentRole::Meta) {
+            let assistant_delivery = if !notice.read && snoozed_until_ms.is_none() && !muted {
+                PersonInboxDelivery::BannerAndSound
+            } else {
+                PersonInboxDelivery::CenterOnly
+            };
             return Some((
                 PersonInboxCardOriginInfo {
                     kind: PersonInboxCardOriginKind::Assistant,
@@ -1017,9 +1018,18 @@ impl OwnedInbox {
                         session_id: Some(notice.session_id.clone()),
                     }),
                 },
-                delivery,
+                assistant_delivery,
             ));
         }
+        let delivery = if !notice.read
+            && snoozed_until_ms.is_none()
+            && !muted
+            && notice.priority == PersonInboxPriority::High
+        {
+            PersonInboxDelivery::BannerAndSound
+        } else {
+            PersonInboxDelivery::CenterOnly
+        };
         let label = match (agent_name, room_title.as_deref()) {
             (Some(agent_label), Some(room_label))
                 if !agent_label.is_empty() && !room_label.is_empty() =>

@@ -1254,3 +1254,142 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
         .iter()
         .any(|c| c.card_id == phone_card.card_id));
 }
+
+#[tokio::test]
+async fn assistant_normal_notices_and_reminders_deliver_as_banner_and_sound_while_room_normal_stays_center_only(
+) {
+    use crate::local::{
+        InboxCardChange, PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxOrigin,
+        SetInboxCardStateRequest, SetInboxMuteRequest,
+    };
+
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let mut session = room(DEFAULT_LOCAL_USER_ID);
+    session.set_alias(Some("Home".into()));
+    let session_id = session.id().to_owned();
+    app.sessions_mut().restore_session(session.clone());
+    let mut room_req = crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+        .with_owner_user_id(DEFAULT_LOCAL_USER_ID);
+    room_req.alias = Some("Reviewer".into());
+    let room_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(room_req)
+        .unwrap();
+    let mut assist_req = crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+        .with_owner_user_id(DEFAULT_LOCAL_USER_ID);
+    assist_req.alias = Some("Assistant".into());
+    let assistant_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(assist_req)
+        .unwrap();
+    app.agents_mut()
+        .activate_agent_meta_mode(assistant_agent.id(), None)
+        .unwrap();
+    let room_agent_id = room_agent.id().to_owned();
+    let assistant_agent_id = assistant_agent.id().to_owned();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+
+    // Non-assistant Room agent normal notice stays CenterOnly (§17.5).
+    let room_card_id = crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &room_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Build ready".into(),
+            body: None,
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+
+    // Assistant immediate notice and timer-fired reminder with default Normal priority both get BannerAndSound.
+    let drink_card_id = crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &assistant_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Drink water".into(),
+            body: None,
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+    let reminder_card_id = crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &assistant_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Timed reminder: stand up".into(),
+            body: Some("Your 1-minute timer fired.".into()),
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+
+    let cards = inbox(&router).await;
+    let find = |id: &str| {
+        cards
+            .iter()
+            .find(|c| c.card_id == id)
+            .unwrap_or_else(|| panic!("missing card {id}"))
+    };
+    assert_eq!(
+        find(&room_card_id).delivery,
+        PersonInboxDelivery::CenterOnly
+    );
+    assert_eq!(
+        find(&drink_card_id).origin.kind,
+        PersonInboxCardOriginKind::Assistant
+    );
+    assert_eq!(
+        find(&drink_card_id).delivery,
+        PersonInboxDelivery::BannerAndSound,
+        "unread unmuted Assistant Normal notice must raise a live banner"
+    );
+    assert_eq!(
+        find(&reminder_card_id).delivery,
+        PersonInboxDelivery::BannerAndSound,
+        "unread unmuted Assistant timer-fired reminder must raise a live banner"
+    );
+
+    // Marking read drops delivery to CenterOnly.
+    let read_req = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: vec![drink_card_id.clone()],
+        change: InboxCardChange::Read { read: true },
+    });
+    let read_cmd = KernelCommand::from_local_request("assist-read", None, None, &read_req);
+    router.dispatch(read_cmd, read_req).await.unwrap();
+    let after_read = inbox(&router).await;
+    assert_eq!(
+        after_read
+            .iter()
+            .find(|c| c.card_id == drink_card_id)
+            .unwrap()
+            .delivery,
+        PersonInboxDelivery::CenterOnly
+    );
+
+    // Muting the Assistant drops remaining unread notice delivery to CenterOnly.
+    let mute_req = LocalDaemonRequest::SetInboxMute(SetInboxMuteRequest {
+        origin: PersonInboxOrigin {
+            session_id,
+            agent_id: assistant_agent_id,
+        },
+        muted: true,
+    });
+    let mute_cmd = KernelCommand::from_local_request("assist-mute", None, None, &mute_req);
+    router.dispatch(mute_cmd, mute_req).await.unwrap();
+    let after_mute = inbox(&router).await;
+    assert_eq!(
+        after_mute
+            .iter()
+            .find(|c| c.card_id == reminder_card_id)
+            .unwrap()
+            .delivery,
+        PersonInboxDelivery::CenterOnly
+    );
+}
