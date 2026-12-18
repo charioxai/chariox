@@ -19,6 +19,7 @@ export async function navigateBrowserHistory({
   documentId,
   action,
   signal,
+  skipDocumentCheck = false,
   timeoutMs = DEFAULT_HISTORY_TIMEOUT_MS,
   now = Date.now,
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
@@ -30,12 +31,14 @@ export async function navigateBrowserHistory({
       "browser history action must be back, forward, or reload",
     );
   }
-  const initialFrame = await assertCurrentDocument(
-    connection,
-    sessionId,
-    targetId,
-    documentId,
-  );
+  const initialFrame = skipDocumentCheck
+    ? null
+    : await assertCurrentDocument(
+        connection,
+        sessionId,
+        targetId,
+        documentId,
+      );
   let expectedEntry = null;
 
   if (action === "reload") {
@@ -58,7 +61,15 @@ export async function navigateBrowserHistory({
 
   const startedAt = now();
   while (now() - startedAt <= timeoutMs) {
-    const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
+    assertNotCancelled(signal);
+    let frameTree;
+    try {
+      frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
+    } catch (error) {
+      if (!skipDocumentCheck || now() - startedAt > timeoutMs) throw error;
+      await sleep(HISTORY_POLL_INTERVAL_MS);
+      continue;
+    }
     const frame = frameTree?.frameTree?.frame;
     if (typeof frame?.loaderId === "string" && frame.loaderId && frame.loaderId !== documentId) {
       return {
