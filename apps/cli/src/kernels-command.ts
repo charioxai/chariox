@@ -365,8 +365,17 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
     } else if (command === "files" && verb) {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
       const timeoutSeconds = parseTimeout(flags.get("--timeout"))
+      const peerRaw = flags.get("--peer")
+      const peers = Array.isArray(peerRaw) ? peerRaw : typeof peerRaw === "string" ? [peerRaw] : []
+      const nameRaw = flags.get("--name")
+      const name = typeof nameRaw === "string" ? nameRaw : undefined
       const result = await withKernel({ socket, timeoutSeconds, kernel: kernel ?? undefined }, send =>
-        runFilesVerb(verb, positionals, { sha256: flags.has("--sha256"), overwrite: flags.has("--overwrite") }, send))
+        runFilesVerb(verb, positionals, {
+          sha256: flags.has("--sha256"),
+          overwrite: flags.has("--overwrite"),
+          ...(name !== undefined ? { name } : {}),
+          peers,
+        }, send))
       console.log(JSON.stringify(result))
     } else {
       // One --kernel is one kernel (or "all"); repeated, they are a list answered one entry per kernel.

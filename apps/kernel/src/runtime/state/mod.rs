@@ -32,6 +32,7 @@ use chariox_relay::protocol::ClientTarget;
 
 mod agent_auth;
 mod agent_result;
+pub(crate) mod service_parity_tools;
 mod workspace_live_sync;
 use workspace_live_sync::*;
 mod workspace_live_sync_workspace_context;
@@ -133,9 +134,10 @@ mod leased_agent_file_serve;
 pub(crate) mod machine_acquisition;
 mod owner_wait;
 pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
+mod folder_sync_runtime;
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
-mod machine_files_tools;
+pub(crate) mod machine_files_tools;
 mod messages_runtime;
 mod slice_home_pin;
 pub(super) use slice_home_pin::provisioned_slice_home;
@@ -288,6 +290,8 @@ pub(crate) struct KernelRuntimeState {
     spawned_worktree_bases: spawned_agent_facts::SpawnedWorktreeBases,
     /// File transfers whose destination is this kernel.
     file_transfers: Arc<crate::machine_files::TransferJobs>,
+    /// Generic synced folders maintained by this kernel across paired owner machines.
+    folder_syncs: Arc<crate::folder_sync::FolderSyncService>,
     account_copy_waits: provider_account_copy_wait::AccountCopyWaits,
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
@@ -437,6 +441,9 @@ struct KernelRuntimeOwnedState {
     uncertain_leased_tasks: UncertainLeasedTasks,
     /// Running provider runs whose working directory the sweep has seen as a git worktree.
     git_workspaces_seen: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Recently forgotten remote machine registrations kept in memory for undo-forget parity.
+    forgotten_remote_machines:
+        Arc<std::sync::Mutex<BTreeMap<String, crate::config::PersistedMachineRegistration>>>,
     room_display_leases: room_shared_display::RoomDisplayLeases,
     room_secret_observations: room_secret_observation::RoomSecretObservations,
     kernel_browser_secret_observations: room_secret_observation::RoomSecretObservations,
@@ -1373,6 +1380,7 @@ impl KernelRuntimeState {
             peer_spawns_in_flight: Default::default(),
             spawned_worktree_bases: Default::default(),
             file_transfers: Default::default(),
+            folder_syncs: Default::default(),
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,
@@ -1435,6 +1443,7 @@ impl KernelRuntimeState {
                 )),
                 outside_waits: Default::default(),
                 sudo_turns: sudo_windows.store(),
+                forgotten_remote_machines: Default::default(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
                 acquire_purposes: Default::default(),

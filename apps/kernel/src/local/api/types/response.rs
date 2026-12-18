@@ -93,6 +93,9 @@ pub enum LocalDaemonResponse {
     KernelFileWritten { path: String, received: u64, complete: bool, sha256: Option<String>, },
     FileTransfer { job: FileTransferJob, },
     FileTransfers { jobs: Vec<FileTransferJob>, },
+    FolderSync { sync: FolderSyncSummary, },
+    FolderSyncs { syncs: Vec<FolderSyncSummary>, },
+    FolderSyncRemoved { sync_id: String, },
     RoomBrowserArtifact { result: crate::transport::runtime_tools::RuntimeToolResult },
     /// Protocol 477: the safe outcome of the owner's hand-off action.
     HandoffResolved { outcome: HandoffOutcome },

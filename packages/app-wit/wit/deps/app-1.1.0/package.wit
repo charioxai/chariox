@@ -145,11 +145,44 @@ interface workspace {
   push: async func(worktree: string, account: string) -> result<json, app-error>;
 }
 
+/// An App accesses owner-granted folders on the machine (`externalFiles: ["user_folder"]`),
+/// pinned to their directory identity and revocable at any time. Never exposes host paths.
+@since(version = 1.1.0)
+interface folders {
+  use chariox:app/app-types@1.0.0.{app-error};
+
+  record entry {
+    name: string,
+    kind: string,
+    size: u64,
+  }
+  variant picked-folder {
+    pending(string),
+    granted(string),
+    declined,
+    expired,
+  }
+
+  /// Requests an owner-approved folder grant and returns at once with its state.
+  request-folder: async func(reason: string, mode: option<string>) -> result<picked-folder, app-error>;
+  /// Waits up to `wait-ms` for the person's folder choice, then reports its current state.
+  await-folder: async func(operation-id: string, wait-ms: u32) -> result<picked-folder, app-error>;
+  /// Lists direct entries inside `rel-path` (empty string for folder root) of a granted folder.
+  %list: async func(grant-id: string, rel-path: string) -> result<list<entry>, app-error>;
+  /// Reads a file (up to 512 KiB) inside a granted folder.
+  read: async func(grant-id: string, rel-path: string) -> result<list<u8>, app-error>;
+  /// Atomically writes a file (up to 512 KiB, creating parent directories) inside a read-write granted folder.
+  write: async func(grant-id: string, rel-path: string, contents: list<u8>) -> result<u64, app-error>;
+  /// Removes a file inside a read-write granted folder.
+  remove: async func(grant-id: string, rel-path: string) -> result<_, app-error>;
+}
+
 world app {
   include chariox:app/app@1.0.0;
   import event-routing;
   import schedules;
   import workspace;
+  import folders;
 }
 
 /// Install-time upper bound of the 1.1.0 world (see `admission.wit`).
@@ -158,4 +191,5 @@ world app-admission {
   import event-routing;
   import schedules;
   import workspace;
+  import folders;
 }

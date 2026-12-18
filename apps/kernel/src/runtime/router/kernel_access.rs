@@ -225,6 +225,11 @@ impl CommandRouter {
                 | LocalDaemonRequest::GetFileTransfer(_)
                 | LocalDaemonRequest::ListFileTransfers
                 | LocalDaemonRequest::CancelFileTransfer(_)
+                | LocalDaemonRequest::CreateFolderSync(_)
+                | LocalDaemonRequest::ListFolderSyncs(_)
+                | LocalDaemonRequest::GetFolderSyncStatus(_)
+                | LocalDaemonRequest::SetFolderSyncPaused(_)
+                | LocalDaemonRequest::RemoveFolderSync(_)
         ) {
             return None;
         }
@@ -402,6 +407,32 @@ impl CommandRouter {
                 return state
                     .cancel_file_transfer(r)
                     .map(|job| LocalDaemonResponse::FileTransfer { job });
+            }
+            LocalDaemonRequest::CreateFolderSync(r) => {
+                return state
+                    .create_folder_sync(r.clone())
+                    .await
+                    .map(|sync| LocalDaemonResponse::FolderSync { sync });
+            }
+            LocalDaemonRequest::ListFolderSyncs(_) => {
+                return Ok(LocalDaemonResponse::FolderSyncs {
+                    syncs: state.list_folder_syncs(),
+                });
+            }
+            LocalDaemonRequest::GetFolderSyncStatus(r) => {
+                return state
+                    .get_folder_sync_status(r)
+                    .map(|sync| LocalDaemonResponse::FolderSync { sync });
+            }
+            LocalDaemonRequest::SetFolderSyncPaused(r) => {
+                return state
+                    .set_folder_sync_paused(r)
+                    .map(|sync| LocalDaemonResponse::FolderSync { sync });
+            }
+            LocalDaemonRequest::RemoveFolderSync(r) => {
+                return state
+                    .remove_folder_sync(r)
+                    .map(|sync_id| LocalDaemonResponse::FolderSyncRemoved { sync_id });
             }
             _ => {}
         }
