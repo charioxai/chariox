@@ -27,7 +27,7 @@ pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,
     CALL_MIN_SPEECH_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES,
-    PARTIAL_WINDOW_BYTES,
+    PARTIAL_WINDOW_BYTES, REMOTE_MIN_PARTIAL_DELTA_BYTES,
 };
 use crate::error::DaemonError;
 use crate::local::{
@@ -188,7 +188,9 @@ impl DictationService {
                 })
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
-                let partial = self.transcribe_partial(owner, &upload_id).await?;
+                let partial = self
+                    .transcribe_partial_with_provider(owner, &upload_id, vault.clone(), provider)
+                    .await?;
                 Ok(DictationResult::PartialTranscript {
                     text: partial.text,
                     stable_prefix: partial.stable_prefix,
@@ -468,26 +470,47 @@ impl DictationService {
     }
 
     /// Runs a bounded streaming partial transcription on the current upload snapshot
-    /// using the local Whisper engine without consuming the upload buffer.
+    /// without consuming the upload buffer.
     pub async fn transcribe_partial(
         self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
     ) -> Result<PartialHypothesis, DaemonError> {
-        if self.selected_service() != DictationProvider::Local {
-            return Err(refuse(
-                "dictation_partial_unsupported",
-                "Streaming partial transcription is available with local Whisper.",
-                false,
-            ));
-        }
-        if !self.model_ready() {
-            return Err(refuse(
-                "dictation_model_missing",
-                "The speech model is not downloaded. Download it, then dictate again.",
-                false,
-            ));
-        }
+        self.transcribe_partial_with_provider(owner, upload_id, None, self.selected_service())
+            .await
+    }
+
+    async fn transcribe_partial_with_provider(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+    ) -> Result<PartialHypothesis, DaemonError> {
+        let remote_key = if provider == DictationProvider::Local {
+            if !self.model_ready() {
+                return Err(refuse(
+                    "dictation_model_missing",
+                    "The speech model is not downloaded. Download it, then dictate again.",
+                    false,
+                ));
+            }
+            None
+        } else {
+            let Some(key) = read_partial_provider_key(vault.as_ref(), owner, provider) else {
+                return Err(refuse(
+                    "dictation_partial_unsupported",
+                    "Live streaming partials require an unlocked Vault key or local speech model.",
+                    false,
+                ));
+            };
+            Some(key)
+        };
+        let min_delta = if provider == DictationProvider::Local {
+            MIN_PARTIAL_DELTA_BYTES
+        } else {
+            REMOTE_MIN_PARTIAL_DELTA_BYTES
+        };
         let (generation, language, cached) = {
             let mut inner = self.lock();
             let (generation, total_bytes) = inner
@@ -495,10 +518,13 @@ impl DictationService {
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language = inner.settings.languages.get(owner).cloned();
-            let cached =
-                inner
-                    .partials
-                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64);
+            let cached = inner.partials.cached_if_fresh_with_delta(
+                owner,
+                upload_id,
+                generation,
+                total_bytes as u64,
+                min_delta,
+            );
             (generation, language, cached)
         };
         if let Some(mut hypothesis) = cached {
@@ -537,11 +563,13 @@ impl DictationService {
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language = inner.settings.languages.get(owner).cloned();
-            if let Some(mut hypothesis) =
-                inner
-                    .partials
-                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64)
-            {
+            if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
+                owner,
+                upload_id,
+                generation,
+                total_bytes as u64,
+                min_delta,
+            ) {
                 if hypothesis.language.is_empty() {
                     hypothesis.language = language.unwrap_or_default();
                 }
@@ -553,30 +581,69 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             (snap_gen, snap_total as u64, window_pcm, language)
         };
-        self.model_use.fetch_add(1, Ordering::SeqCst);
-        let service = self.clone();
-        let model_language = language.clone();
-        let attempt = tokio::task::spawn_blocking(move || {
-            service
-                .engine
-                .transcribe(
-                    &service.spec.path(&service.dir),
-                    &pcm16_to_f32(&window_pcm),
-                    model_language.as_deref(),
+        let heard = if provider == DictationProvider::Local {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            let service = self.clone();
+            let model_language = language.clone();
+            let attempt = tokio::task::spawn_blocking(move || {
+                service
+                    .engine
+                    .transcribe(
+                        &service.spec.path(&service.dir),
+                        &pcm16_to_f32(&window_pcm),
+                        model_language.as_deref(),
+                    )
+                    .map_err(|message| refuse("dictation_transcription_failed", &message, true))
+            })
+            .await;
+            self.release_model_when_idle();
+            attempt.map_err(|_| {
+                refuse(
+                    "dictation_transcription_failed",
+                    "Transcription stopped unexpectedly. Try again.",
+                    true,
                 )
-                .map_err(|message| refuse("dictation_transcription_failed", &message, true))
-        })
-        .await;
-        self.release_model_when_idle();
-        let heard = attempt.map_err(|_| {
-            refuse(
-                "dictation_transcription_failed",
-                "Transcription stopped unexpectedly. Try again.",
-                true,
-            )
-        })??;
-        let cleaned = spoken_text(&heard.text);
+            })??
+        } else {
+            let service = self.clone();
+            let key = remote_key.expect("remote partial requires validated key");
+            let remote_language = language.clone();
+            let attempt = tokio::task::spawn_blocking(move || {
+                let text = service.services.transcribe_partial(
+                    provider,
+                    &key,
+                    &window_pcm,
+                    remote_language.as_deref(),
+                )?;
+                Ok::<Transcription, DaemonError>(Transcription {
+                    text,
+                    language: remote_language.unwrap_or_default(),
+                })
+            })
+            .await;
+            attempt.map_err(|_| {
+                refuse(
+                    "dictation_transcription_failed",
+                    "Transcription stopped unexpectedly. Try again.",
+                    true,
+                )
+            })??
+        };
+        let cleaned = if provider == DictationProvider::Local {
+            spoken_text(&heard.text)
+        } else {
+            heard.text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
         let mut inner = self.lock();
+        if cleaned.is_empty() {
+            let mut latest = inner.partials.latest(owner, upload_id, generation);
+            if !latest.text.is_empty() {
+                if latest.language.is_empty() {
+                    latest.language = heard.language;
+                }
+                return Ok(latest);
+            }
+        }
         if inner
             .uploads
             .meta(owner, upload_id)
@@ -659,6 +726,27 @@ fn vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
     Some(format!("dictation-{owner}-{name}"))
 }
 
+/// Reads an owner-scoped remote speech key for non-interactive live partials, falling back to
+/// the owner's shared Voice Vault key when no dedicated dictation key is stored.
+fn read_partial_provider_key(
+    vault: Option<&crate::config::UserCredentialVaultConfig>,
+    owner: &str,
+    provider: DictationProvider,
+) -> Option<zeroize::Zeroizing<String>> {
+    if let Some(key_name) = vault_key(owner, provider) {
+        if let Ok(value) = read_key(vault, &key_name) {
+            return Some(value);
+        }
+    }
+    let voice_provider = match provider {
+        DictationProvider::Openai => crate::voice::VoiceProvider::Openai,
+        DictationProvider::Elevenlabs => crate::voice::VoiceProvider::Elevenlabs,
+        DictationProvider::Local => return None,
+    };
+    let shared_key = crate::voice::vault_key(owner, voice_provider)?;
+    read_key(vault, &shared_key).ok()
+}
+
 fn read_key(
     vault: Option<&crate::config::UserCredentialVaultConfig>,
     key: &str,
@@ -725,6 +813,8 @@ fn audio_refusal(error: AudioError) -> DaemonError {
 
 #[cfg(test)]
 mod latency_tests;
+#[cfg(test)]
+mod live_dictation_tests;
 #[cfg(test)]
 mod streaming_tests;
 #[cfg(test)]

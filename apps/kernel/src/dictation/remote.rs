@@ -10,6 +10,7 @@ use crate::local::{DictationProvider, DICTATION_SAMPLE_RATE_HZ};
 const PREWARM_COOLDOWN: Duration = Duration::from_secs(45);
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POOL_TTL: Duration = Duration::from_secs(45);
+const REMOTE_PARTIAL_TIMEOUT: Duration = Duration::from_secs(12);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
 const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
 const SILENCE_RMS_THRESHOLD: f64 = 0.00316; // -50.0 dBFS
@@ -185,11 +186,15 @@ impl SpeechServices {
         boundary: &str,
         key: &str,
         body: &[u8],
+        timeout: Option<Duration>,
     ) -> Result<ureq::Response, Box<ureq::Error>> {
-        let request = agent.post(url).set(
+        let mut request = agent.post(url).set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
         );
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let request = match provider {
             DictationProvider::Openai => request.set("Authorization", &format!("Bearer {key}")),
             DictationProvider::Elevenlabs => request.set("xi-api-key", key),
@@ -204,6 +209,29 @@ impl SpeechServices {
         key: &str,
         pcm: &[u8],
         language: Option<&str>,
+    ) -> Result<String, DaemonError> {
+        self.transcribe_with_timeout(provider, key, pcm, language, None)
+    }
+
+    /// Bounded partial transcription pass using the same pooled keep-alive connection with a short
+    /// timeout so a stalled mobile packet never holds the transcription permit across Stop.
+    pub(super) fn transcribe_partial(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        language: Option<&str>,
+    ) -> Result<String, DaemonError> {
+        self.transcribe_with_timeout(provider, key, pcm, language, Some(REMOTE_PARTIAL_TIMEOUT))
+    }
+
+    fn transcribe_with_timeout(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        language: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<String, DaemonError> {
         let key = key.trim();
         if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -240,13 +268,14 @@ impl SpeechServices {
         write_wav_into(&mut body, trimmed);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let (agent, reused) = self.checkout_agent(provider);
-        let attempt = Self::send_transcription_post(&agent, provider, url, &boundary, key, &body);
+        let attempt =
+            Self::send_transcription_post(&agent, provider, url, &boundary, key, &body, timeout);
         let attempt = match attempt {
             // ureq 2.x never auto-retries non-empty POSTs on reset/stale pooled sockets.
             // Retry this stateless transcription once on a fresh TCP/TLS connection.
             Err(err) if reused && matches!(*err, ureq::Error::Transport(_)) => {
                 let fresh = self.reset_agent();
-                Self::send_transcription_post(&fresh, provider, url, &boundary, key, &body)
+                Self::send_transcription_post(&fresh, provider, url, &boundary, key, &body, timeout)
             }
             other => other,
         };
