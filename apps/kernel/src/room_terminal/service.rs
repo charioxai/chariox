@@ -58,6 +58,9 @@ const MAX_OUTPUT_PAGE_BYTES: usize = 256 * 1024;
 /// output grew, up to four frames, so a burst is one page and an echo waits one frame.
 const GATHER_FRAME: Duration = Duration::from_millis(16);
 const GATHER_LIMIT: Duration = Duration::from_millis(64);
+/// After interactive user input, flush echoed bytes immediately instead of
+/// holding them for `GATHER_FRAME`.
+const INTERACTIVE_ECHO_WINDOW: Duration = Duration::from_millis(200);
 const PUMP_INTERVAL: Duration = Duration::from_millis(100);
 /// While a person types or output flows, look at the PTY this often so an
 /// echo does not wait for a tick that only exists to notice quiet changes.
@@ -497,7 +500,12 @@ impl RoomTerminalService {
         self.pump_terminal(&owner, false);
         let admission = (submits > 0).then(|| self.inner.managed.admission());
         let mut state = owner.lock_open()?;
-        let TerminalState { pty, terminal, .. } = &mut *state;
+        let TerminalState {
+            pty,
+            terminal,
+            interactive_echo_until,
+            ..
+        } = &mut *state;
         let Some(run_id) = terminal.run_id.clone() else {
             return Err(ended_error(terminal));
         };
@@ -546,6 +554,7 @@ impl RoomTerminalService {
         }
         if *actor == TerminalActor::User {
             terminal.mark_user_interacted();
+            *interactive_echo_until = Some(Instant::now() + INTERACTIVE_ECHO_WINDOW);
         }
         terminal
             .driver
@@ -555,6 +564,9 @@ impl RoomTerminalService {
         }
         let driver = terminal.driver.observe(at_prompt);
         drop(state);
+        if *actor == TerminalActor::User {
+            owner.interactive_wake.notify_waiters();
+        }
         self.pump_soon(&owner);
         self.report_work();
         Ok(RoomTerminalInputResult {
@@ -605,6 +617,9 @@ impl RoomTerminalService {
             let changed = owner.output_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            let interactive = owner.interactive_wake.notified();
+            tokio::pin!(interactive);
+            interactive.as_mut().enable();
             let mut gather = false;
             {
                 let mut state = owner.lock_open()?;
@@ -612,13 +627,17 @@ impl RoomTerminalService {
                     pty,
                     terminal,
                     end_answered,
+                    interactive_echo_until,
                     ..
                 } = &mut *state;
                 let page = terminal.log.read(after_offset, MAX_OUTPUT_PAGE_BYTES);
-                let finished = !terminal.is_running() || Instant::now() >= deadline;
-                let writing = gathering.is_none_or(|(since, seen)| {
-                    page.bytes.len() > seen && since.elapsed() < GATHER_LIMIT
-                });
+                let now = Instant::now();
+                let interactive_echo = interactive_echo_until.is_some_and(|until| now < until);
+                let finished = !terminal.is_running() || now >= deadline;
+                let writing = !interactive_echo
+                    && gathering.is_none_or(|(since, seen)| {
+                        page.bytes.len() > seen && since.elapsed() < GATHER_LIMIT
+                    });
                 if !wait.is_zero()
                     && !page.bytes.is_empty()
                     && writing
@@ -657,8 +676,9 @@ impl RoomTerminalService {
                 }
             }
             if gather {
-                tokio::time::sleep(
+                let _ = tokio::time::timeout(
                     GATHER_FRAME.min(deadline.saturating_duration_since(Instant::now())),
+                    interactive,
                 )
                 .await;
                 continue;

@@ -67,6 +67,13 @@ pub struct ReleaseMetadata {
     pub window_mode: Option<chariox_app_package::WindowMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<chariox_app_package::UiLinkPattern>,
+    /// Whether this release declares a UI view; false for headless/background Apps.
+    #[serde(default = "default_has_view")]
+    pub has_view: bool,
+}
+
+fn default_has_view() -> bool {
+    true
 }
 
 /// Opaque reference to a kernel-recorded human or existing-policy decision.

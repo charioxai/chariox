@@ -2,11 +2,13 @@ use super::*;
 
 mod agent_lifetime;
 mod card_registry;
-pub(super) use card_registry::InteractionRequest;
+#[cfg(test)]
+pub(crate) use card_registry::kernel_access::access_popup_copy as access_popup_copy_for_tests;
 pub(crate) use card_registry::{
     antigravity_native_permission_card, antigravity_native_question_card, app_folder_request_card,
     InteractionSurface, LiveRoomInteraction,
 };
+pub(super) use card_registry::{InteractionRequest, KernelAccessAgentOrigin};
 mod kernel_wide;
 mod maintenance;
 mod registration;
@@ -231,7 +233,7 @@ impl KernelRuntimeOwnedState {
         custom_reply: Option<&str>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_inner(
             session_id,
             interaction_id,
@@ -256,7 +258,7 @@ impl KernelRuntimeOwnedState {
         passkey_verified: bool,
         connection_class: Option<crate::local::KernelConnectionClass>,
         answerer: Option<&crate::runtime::command::KernelCaller>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_authorized(
             session_id,
             interaction_id,
@@ -289,6 +291,7 @@ impl KernelRuntimeOwnedState {
             true,
             false,
         )
+        .map(|_| ())
     }
 
     #[allow(
@@ -305,7 +308,7 @@ impl KernelRuntimeOwnedState {
         passkey_verified: bool,
         take_host: bool,
         terminal_answer: bool,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_authorized(
             session_id,
             interaction_id,
@@ -334,7 +337,7 @@ impl KernelRuntimeOwnedState {
         take_host: bool,
         terminal_answer: bool,
         answerer: Option<&crate::runtime::command::KernelCaller>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_routed(
             session_id,
             interaction_id,
@@ -366,7 +369,7 @@ impl KernelRuntimeOwnedState {
         terminal_answer: bool,
         answerer: Option<&crate::runtime::command::KernelCaller>,
         agent_answer: Option<AgentInteractionAnswer<'_>>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         let as_holder = match agent_answer {
             Some(AgentInteractionAnswer::Holder(id)) => Some(id),
             _ => None,
@@ -448,13 +451,15 @@ impl KernelRuntimeOwnedState {
                     "Invalid unattached decision reply authority",
                 ));
             }
-            return self.resolve_user_domain_interaction_locked(
-                interaction_id,
-                interaction,
-                choice_id,
-                passkey_verified,
-                take_host,
-            );
+            return self
+                .resolve_user_domain_interaction_locked(
+                    interaction_id,
+                    interaction,
+                    choice_id,
+                    passkey_verified,
+                    take_host,
+                )
+                .map(|()| crate::local::InteractionOutcome::Answered);
         }
         let activity_mutation = self.begin_managed_activity_mutation();
         let mut sessions = self.session_store.write();
@@ -764,11 +769,12 @@ impl KernelRuntimeOwnedState {
                     withdrawn: true,
                 });
             }
+            drop(_mutation);
             self.session_snapshot(session_id)?;
             self.terminal_stream
                 .notify_terminal_projection_change(session_id);
             self.person_inbox_changes.record_change();
-            return Ok(());
+            return Ok(crate::local::InteractionOutcome::Dismissed);
         }
         // A Vault passphrase is checked while its card stays on screen: the waiter
         // closes the card when the Vault is open, or shows the refusal in it.
@@ -815,21 +821,29 @@ impl KernelRuntimeOwnedState {
         }
         let decision_at = (std::time::Instant::now(), crate::session::unix_epoch_ms());
         // Keep the decision and its responder available if the event commit fails.
+        let answered = crate::local::EventResolution {
+            via: if as_holder.is_some() {
+                crate::local::EventResolutionVia::ParentAgent
+            } else if terminal_answer || take_host {
+                crate::local::EventResolutionVia::Terminal
+            } else {
+                crate::local::EventResolutionVia::ExternalAgent
+            },
+            choice_id: Some(choice_id.into()),
+        };
         if session.is_some() && !holds_card {
             self.publish_outside_interaction(
                 session_id,
                 &interaction,
-                InteractionPhase::Resolved(crate::local::EventResolution {
-                    via: if as_holder.is_some() {
-                        crate::local::EventResolutionVia::ParentAgent
-                    } else if terminal_answer || take_host {
-                        crate::local::EventResolutionVia::Terminal
-                    } else {
-                        crate::local::EventResolutionVia::ExternalAgent
-                    },
-                    choice_id: Some(choice_id.into()),
-                }),
+                InteractionPhase::Resolved(answered),
             )?;
+        } else if pending.kernel_wide_interaction.is_some() && !holds_card {
+            // A kernel-wide card has no Room event; the person's cards source still hears its end.
+            self.queue_person_card(
+                session_id,
+                &interaction,
+                &InteractionPhase::Resolved(answered),
+            );
         }
         if let Some(session) = session.as_mut() {
             self.persist_session_activity(session, decision_at.1)?;
@@ -892,6 +906,9 @@ impl KernelRuntimeOwnedState {
                 withdrawn: false,
             });
         }
+        // Release the interaction mutation lock before the durable snapshot read so
+        // concurrent card answers never wait behind SQLite snapshot I/O.
+        drop(_mutation);
         if pending.kernel_wide_interaction.is_none() {
             self.session_snapshot(session_id)?;
             self.terminal_stream
@@ -908,7 +925,7 @@ impl KernelRuntimeOwnedState {
                 "pending_interaction_count_after": self.pending_interactions.write().len(),
             }),
         );
-        Ok(())
+        Ok(crate::local::InteractionOutcome::Answered)
     }
 
     pub(super) fn timeout_runtime_interaction(
@@ -1174,6 +1191,9 @@ impl KernelRuntimeOwnedState {
         }
         if let Some(interaction) = pending.kernel_wide_interaction.as_ref() {
             consume();
+            // A kernel-wide card has no Room event; the person's cards source still hears its end.
+            let resolution = settlement.resolution(interaction);
+            self.queue_person_card(session_id, interaction, &settlement.phase(&resolution));
             self.person_inbox_changes.record_change();
             if let Some(sender) = pending
                 .responder

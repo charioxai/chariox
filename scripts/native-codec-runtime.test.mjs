@@ -1,4 +1,4 @@
-// MP-08/MP-10: bundled FFmpeg/OpenH264 libraries load strictly from the release directory,
+// MP-08/MP-10: bundled FFmpeg/VAAPI/OpenH264 libraries load strictly from the release directory,
 // never from host library search paths, and the codec probe reports loaded paths and versions.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -21,13 +21,26 @@ async function compileProbe(root, dest) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+struct Codec;
 const char *cx_codec_decoder_library(void);
 const char *cx_codec_probe_report(void);
 int cx_codec_probe_status(void);
 int cx_codec_available(void);
+int cx_codec_vaapi_encoder_available(void);
+struct Codec *cx_codec_open(int width, int height, int bitrate, int row_count, int reduced);
+int cx_codec_backend(struct Codec *c);
+const char *cx_codec_diagnostic(struct Codec *c);
+void cx_codec_close(struct Codec *c);
 void *__real_dlopen(const char *, int);
 void *__wrap_dlopen(const char *name, int flags) {
-    if (name && !strchr(name, '/') && (!strncmp(name, "libavcodec.so.", 14) || !strncmp(name, "libavutil.so.", 13) || !strncmp(name, "libopenh264.so.", 15))) {
+    if (name && !strchr(name, '/') && (
+        !strncmp(name, "libavcodec.so.", 14) ||
+        !strncmp(name, "libavutil.so.", 13) ||
+        !strncmp(name, "libva.so.", 9) ||
+        !strncmp(name, "libva-drm.so.", 13) ||
+        !strncmp(name, "libdrm.so.", 10) ||
+        !strncmp(name, "libopenh264.so.", 15)
+    )) {
         fprintf(stderr, "FORBIDDEN_HOST_DLOPEN:%s\\n", name);
         return NULL;
     }
@@ -38,7 +51,18 @@ int main(void) {
     int ok = cx_codec_available();
     printf("status=%d\\n", status);
     printf("decoder=%s\\n", cx_codec_decoder_library());
+    printf("vaapi_encoder=%d\\n", cx_codec_vaapi_encoder_available());
     printf("report=%s\\n", cx_codec_probe_report());
+    if (ok && getenv("CHARIOX_PROBE_EXERCISE_OPEN")) {
+        struct Codec *c = cx_codec_open(320, 240, 800000, 1, 0);
+        if (!c) {
+            fprintf(stderr, "cx_codec_open failed\\n");
+            return 2;
+        }
+        printf("backend=%d\\n", cx_codec_backend(c));
+        printf("diagnostic=%s\\n", cx_codec_diagnostic(c));
+        cx_codec_close(c);
+    }
     return ok ? 0 : 1;
 }
 `);
@@ -60,7 +84,7 @@ int main(void) {
   assert.equal(compile.status, 0, compile.stderr);
 }
 
-test('missing bundled FFmpeg refuses host sonames and names the exact missing release file', { skip: process.platform !== 'linux' || !process.env.CHARIOX_NATIVE_DISPLAY_INCLUDE }, async () => {
+test('missing bundled FFmpeg/VAAPI refuses host sonames and names the exact missing release file', { skip: process.platform !== 'linux' || !process.env.CHARIOX_NATIVE_DISPLAY_INCLUDE }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'chariox-codec-runtime-'));
   try {
     const binary = path.join(root, 'release', 'bin', 'probe');
@@ -77,13 +101,13 @@ test('missing bundled FFmpeg refuses host sonames and names the exact missing re
     assert.match(run.stderr, /native codec unavailable/);
     assert.match(run.stderr, /missing bundled release library/);
     assert(run.stderr.includes(expectedCodecDir), `expected ${expectedCodecDir} in stderr:\n${run.stderr}`);
-    assert.match(run.stderr, /libavutil\.so\.\d+/);
+    assert.match(run.stderr, /libdrm\.so\.2/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('bundled FFmpeg loads strictly from the release layout and reports loaded paths and versions', { skip: process.platform !== 'linux' || !process.env.CHARIOX_NATIVE_DISPLAY_INCLUDE || !process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR }, async () => {
+test('bundled FFmpeg and VAAPI libraries load strictly from the release layout and expose h264_vaapi', { skip: process.platform !== 'linux' || !process.env.CHARIOX_NATIVE_DISPLAY_INCLUDE || !process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'chariox-codec-bundled-'));
   try {
     const binary = path.join(root, 'release', 'bin', 'probe');
@@ -91,41 +115,68 @@ test('bundled FFmpeg loads strictly from the release layout and reports loaded p
     const codecDir = path.join(root, 'release', 'lib', 'chariox', 'display-codecs');
     await mkdir(codecDir, { recursive: true });
     const srcCodecDir = process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR;
-    await copyFile(path.join(srcCodecDir, 'libavutil.so.59'), path.join(codecDir, 'libavutil.so.59'));
-
-    // With only libavutil present, missing libavcodec must fail naming the exact release path.
     const baseEnv = { ...process.env };
     delete baseEnv.CHARIOX_BROWSER_DISPLAY_CODEC_DIR;
     delete baseEnv.CHARIOX_BROWSER_DISPLAY_OPENH264;
     delete baseEnv.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER;
-    const missingAvcodec = spawnSync(binary, [], { encoding: 'utf8', env: baseEnv });
-    assert.equal(missingAvcodec.status, 1, missingAvcodec.stdout + missingAvcodec.stderr);
-    assert.match(missingAvcodec.stdout, /^status=2$/m, `expected incompatible probe status=2:\n${missingAvcodec.stdout}`);
-    assert.doesNotMatch(missingAvcodec.stderr, /FORBIDDEN_HOST_DLOPEN/);
-    assert(missingAvcodec.stderr.includes(path.join(codecDir, 'libavcodec.so.61')), missingAvcodec.stderr);
+    delete baseEnv.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
 
-    // With both bundled FFmpeg libs present, missing OpenH264 must never dlopen bare host soname and reports status=1 (installable, not incompatible).
-    await copyFile(path.join(srcCodecDir, 'libavcodec.so.61'), path.join(codecDir, 'libavcodec.so.61'));
+    // Adding libraries in strict dependency order: each missing bundled file must fail
+    // with status=2 naming the exact release path, never resolving host libdrm/libva/libav*.
+    const orderedLibs = [
+      'libdrm.so.2',
+      'libva.so.2',
+      'libva-drm.so.2',
+      'libavutil.so.59',
+      'libavcodec.so.61',
+    ];
+    for (let i = 0; i < orderedLibs.length; i++) {
+      const missing = orderedLibs[i];
+      const stepRun = spawnSync(binary, [], { encoding: 'utf8', env: baseEnv });
+      assert.equal(stepRun.status, 1, `${missing}: ${stepRun.stdout}${stepRun.stderr}`);
+      assert.match(stepRun.stdout, /^status=2$/m, `${missing}: expected incompatible probe status=2:\n${stepRun.stdout}`);
+      assert.doesNotMatch(stepRun.stderr, /FORBIDDEN_HOST_DLOPEN/);
+      assert(stepRun.stderr.includes(path.join(codecDir, missing)), `${missing}: ${stepRun.stderr}`);
+      await copyFile(path.join(srcCodecDir, missing), path.join(codecDir, missing));
+    }
+
+    // With all 5 bundled FFmpeg+VAAPI libs present, missing OpenH264 must never dlopen bare host soname and reports status=1 (installable, not incompatible).
     const missingOpenh264 = spawnSync(binary, [], { encoding: 'utf8', env: baseEnv });
     assert.equal(missingOpenh264.status, 1, missingOpenh264.stdout + missingOpenh264.stderr);
     assert.match(missingOpenh264.stdout, /^status=1$/m, `expected installable probe status=1:\n${missingOpenh264.stdout}`);
+    assert.match(missingOpenh264.stdout, /^vaapi_encoder=1$/m, `expected bundled h264_vaapi encoder:\n${missingOpenh264.stdout}`);
     assert.doesNotMatch(missingOpenh264.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(missingOpenh264.stderr.includes(path.join(codecDir, 'libopenh264.so.8')), missingOpenh264.stderr);
     assert(missingOpenh264.stdout.includes(`decoder=${path.join(codecDir, 'libavcodec.so.61')} (61.`), missingOpenh264.stdout);
     assert(missingOpenh264.stdout.includes(`util=${path.join(codecDir, 'libavutil.so.59')} (59.`), missingOpenh264.stdout);
+    assert(missingOpenh264.stdout.includes(`va=${path.join(codecDir, 'libva.so.2')}`), missingOpenh264.stdout);
+    assert(missingOpenh264.stdout.includes(`va_drm=${path.join(codecDir, 'libva-drm.so.2')}`), missingOpenh264.stdout);
+    assert(missingOpenh264.stdout.includes(`drm=${path.join(codecDir, 'libdrm.so.2')}`), missingOpenh264.stdout);
+    assert(missingOpenh264.stdout.includes('hw=h264_vaapi'), missingOpenh264.stdout);
 
-    // With x264 opt-in or OpenH264 provided, the probe succeeds and prints loaded library paths + versions.
+    // With x264 opt-in or OpenH264 provided, the probe succeeds, exposes h264_vaapi,
+    // and cx_codec_open either opens VAAPI hardware (backend=1) or cleanly falls back (backend=2) with diagnostics.
     const run = spawnSync(binary, [], {
       encoding: 'utf8',
-      env: process.env.CHARIOX_BROWSER_DISPLAY_OPENH264
-        ? { ...baseEnv, CHARIOX_BROWSER_DISPLAY_OPENH264: process.env.CHARIOX_BROWSER_DISPLAY_OPENH264 }
-        : { ...baseEnv, CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: 'libx264' },
+      env: {
+        ...baseEnv,
+        CHARIOX_PROBE_EXERCISE_OPEN: '1',
+        ...(process.env.CHARIOX_BROWSER_DISPLAY_OPENH264
+          ? { CHARIOX_BROWSER_DISPLAY_OPENH264: process.env.CHARIOX_BROWSER_DISPLAY_OPENH264 }
+          : { CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: 'libx264' }),
+      },
     });
     assert.equal(run.status, 0, run.stdout + run.stderr);
     assert.match(run.stdout, /^status=0$/m, `expected ready probe status=0:\n${run.stdout}`);
+    assert.match(run.stdout, /^vaapi_encoder=1$/m, run.stdout);
+    assert.match(run.stdout, /^backend=[12]$/m, `expected hardware(1) or fallback(2):\n${run.stdout}`);
     assert.doesNotMatch(run.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(run.stdout.includes(`decoder=${path.join(codecDir, 'libavcodec.so.61')} (61.`), run.stdout);
     assert(run.stdout.includes(`util=${path.join(codecDir, 'libavutil.so.59')} (59.`), run.stdout);
+    assert(run.stdout.includes(`va=${path.join(codecDir, 'libva.so.2')}`), run.stdout);
+    assert(run.stdout.includes(`va_drm=${path.join(codecDir, 'libva-drm.so.2')}`), run.stdout);
+    assert(run.stdout.includes(`drm=${path.join(codecDir, 'libdrm.so.2')}`), run.stdout);
+    assert(run.stdout.includes('hw=h264_vaapi'), run.stdout);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

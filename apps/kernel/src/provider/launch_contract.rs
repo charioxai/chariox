@@ -20,6 +20,15 @@ pub(crate) const MAX_CONTEXT_TOKENS_OVERRIDE: &str = "chariox.max_context_tokens
 /// context of a worker: the inbox tools and a short runtime note. The key is
 /// Chariox-owned: no provider is handed it as configuration.
 const SUB_AGENT_OVERRIDE: &str = "chariox.sub_agent";
+/// Row 1134: the run hosts an assistant's thread (`docs/ASSISTANTS.md`).
+const ASSISTANT_OVERRIDE: &str = "chariox.assistant";
+
+pub(crate) fn overrides_mark_assistant(overrides: &BTreeMap<String, Value>) -> bool {
+    overrides
+        .get(ASSISTANT_OVERRIDE)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 
 pub(crate) fn overrides_mark_sub_agent(overrides: &BTreeMap<String, Value>) -> bool {
     overrides
@@ -619,6 +628,10 @@ pub struct LaunchProviderRequest {
     /// every serialized request shape and uses a redacted debug projection.
     #[serde(skip)]
     pub(crate) provider_credential_env: super::ProviderCredentialEnvironment,
+    /// Non-secret Project Environment `PATH` and `CHARIOX_*_BIN` overrides for
+    /// resolving and running this Room's provider CLI without kernel-wide env mutation.
+    #[serde(skip)]
+    pub(crate) provider_cli_env: super::executable_resolution::ProviderCliEnvironment,
     #[serde(skip)]
     pub(crate) project_environment_revision: Option<String>,
     /// Host-side preparation HOME/PATH supplied by the kernel for an
@@ -854,6 +867,7 @@ impl LaunchProviderRequest {
             provider_account_owner_user_id: None,
             resolved_provider_account: None,
             provider_credential_env: super::ProviderCredentialEnvironment::default(),
+            provider_cli_env: super::executable_resolution::ProviderCliEnvironment::default(),
             project_environment_revision: None,
             preparation_environment: None,
             local_access_socket: None,
@@ -979,6 +993,11 @@ impl LaunchProviderRequest {
         }
         self.with_max_context_tokens(agent.max_context_tokens())
             .with_sub_agent(agent.is_sub_agent())
+    }
+
+    /// Row 1134: an assistant's run gets the assistant's instructions instead of a Room agent's.
+    pub(crate) fn with_assistant(self) -> Self {
+        self.with_provider_config_override(ASSISTANT_OVERRIDE, serde_json::json!(true))
     }
 
     /// Every provider's worker starts with the short worker note.

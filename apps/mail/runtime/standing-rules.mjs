@@ -383,12 +383,17 @@ export function evaluateAccountSendPermission({
   nowMs = Date.now(),
 }) {
   const accountId = account?.id || account?.accountId || '';
+  const vaultAccountLabel = account?.vaultAccountLabel || account?.vault_account_label || '';
+  const standingAccount = vaultAccountLabel || accountId;
   const vaultBindingId = account?.vaultBindingId || account?.vault_binding_id || '';
   const accountGrants = (Array.isArray(grants) ? grants : []).filter(
     (g) =>
       g &&
       g.class === STANDING_CLASS_SEND_MESSAGE &&
-      (g.account === '*' || g.account === accountId || g.accountId === accountId),
+      (g.account === '*' ||
+        g.account === accountId ||
+        g.accountId === accountId ||
+        (vaultAccountLabel && (g.account === vaultAccountLabel || g.accountId === vaultAccountLabel))),
   );
 
   let activeGrant = null;
@@ -448,8 +453,8 @@ export function evaluateAccountSendPermission({
       : null,
     reason,
     commands: {
-      grant: `/app standing grant ${MAIL_APP_ID} ${STANDING_CLASS_SEND_MESSAGE} --account ${accountId}`,
-      revoke: `/app standing revoke ${MAIL_APP_ID} ${STANDING_CLASS_SEND_MESSAGE} --account ${accountId}`,
+      grant: `/app standing grant ${MAIL_APP_ID} ${STANDING_CLASS_SEND_MESSAGE} --account ${standingAccount}`,
+      revoke: `/app standing revoke ${MAIL_APP_ID} ${STANDING_CLASS_SEND_MESSAGE} --account ${standingAccount}`,
       list: `/app standing list ${MAIL_APP_ID}`,
       sudo: '/sudo',
     },
@@ -472,7 +477,11 @@ export function mail_send_permission_status({
   const effectiveGrants = Array.isArray(grants) ? grants : (Array.isArray(standingGrants) ? standingGrants : []);
   const effectiveSudo = Boolean(sudoActive ?? inLiveSudo ?? false);
   const filtered = accountId
-    ? accounts.filter((a) => (a.id || a.accountId) === accountId)
+    ? accounts.filter(
+        (a) =>
+          (a.id || a.accountId) === accountId ||
+          (a.vaultAccountLabel || a.vault_account_label) === accountId,
+      )
     : accounts;
   const statuses = filtered.map((account) => {
     const evaluated = evaluateAccountSendPermission({

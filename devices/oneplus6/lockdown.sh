@@ -19,6 +19,8 @@ umask 022
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 files=$here/bundle/lockdown
 [[ -d $files ]] || files=$here/lockdown   # the unpacked phone image carries bundle/ at its top level
+network_files=$here/bundle/network
+[[ -d $network_files ]] || network_files=$here/network
 # Chromium's window is never narrower than about 500 logical pixels: on the 1080 px OnePlus 6 panel a scale above
 # 2.16 lays the page out wider than the screen. 2 fits (540 logical pixels).
 # --page-scale zooms the page inside that window (Chromium --force-device-scale-factor): 1.25 on the OnePlus 6 lays the
@@ -88,8 +90,9 @@ booted() { [[ -d /run/systemd/system ]]; }
 [[ $(id -u) == 0 ]] || die "run as root"
 id "$U" >/dev/null 2>&1 || die "no user $U"
 HOME_=$(getent passwd "$U" | cut -d: -f6)
-for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start cx-monogram.png chariox-vt-guard.service vt-guard \
+for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start kiosk-osk-gate kiosk_screen.py kiosk_toplevel.py kiosk_wifi.py cx-monogram.png chariox-vt-guard.service vt-guard \
          phoc.ini chromium-policy.json sign-in-hosts logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
+         kiosk_proximity.py squeekboard/us.yaml squeekboard/email/us.yaml \
          plymouth/chariox.plymouth plymouth/chariox.script; do
   [[ -f $files/$f ]] || die "missing $files/$f"
 done
@@ -105,8 +108,10 @@ APP_LINKS=("$HOME_/.config/systemd/user/default.target.wants/chariox-app.service
 # Files only lockdown writes: off removes them.
 OWNED=(/etc/systemd/system/chariox-kiosk.service /etc/systemd/system/chariox-kiosk.service.d/headless.conf
        /etc/systemd/system/chariox-vt-guard.service /etc/pam.d/chariox-kiosk
-       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/vt-guard
+       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/kiosk-osk-gate /usr/local/libexec/chariox/kiosk_screen.py /usr/local/libexec/chariox/kiosk_toplevel.py /usr/local/libexec/chariox/kiosk_wifi.py /usr/local/libexec/chariox/vt-guard
+       /usr/local/share/chariox/squeekboard/keyboards/us.yaml /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml
        /etc/chariox/cx-monogram.png /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
+       /usr/local/libexec/chariox/kiosk_proximity.py
        /etc/dconf/db/local.d/50-chariox-keyboard /etc/dconf/db/local.d/locks/50-chariox-keyboard
        /etc/systemd/logind.conf.d/chariox-lockdown.conf
        /usr/share/plymouth/themes/chariox/chariox.plymouth /usr/share/plymouth/themes/chariox/chariox.script)
@@ -174,7 +179,7 @@ apply() {
   local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli curl ca-certificates python3 python3-gi gir1.2-gtk-3.0
                   gir1.2-gtklayershell-0.1 gir1.2-atspi-2.0 at-spi2-core) missing=() p
   # The OnePlus 6 boot image is rebuilt with the tools Mobian's zz-qcom-bootimg uses.
-  on_oneplus6 && PACKAGES+=(mkbootimg qbootctl)
+  on_oneplus6 && PACKAGES+=(mkbootimg qbootctl iio-sensor-proxy)
   [[ $PROFILE == dev ]] && PACKAGES+=(openssh-server)
   for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
   if (( ${#missing[@]} )); then
@@ -195,11 +200,18 @@ apply() {
   if [[ -f /etc/systemd/system/chariox-vt-guard.service ]] && cmp -s "$files/chariox-vt-guard.service" /etc/systemd/system/chariox-vt-guard.service; then ok "chariox-vt-guard.service current"
   else put /etc/systemd/system/chariox-vt-guard.service 644 "$(cat "$files/chariox-vt-guard.service")"; unit_changed=1; fi
   put /etc/pam.d/chariox-kiosk 644 "$(cat "$files/chariox-kiosk.pam")"
+  put /usr/local/libexec/chariox/kiosk_proximity.py 644 "$(cat "$files/kiosk_proximity.py")"
+  put /usr/local/libexec/chariox/kiosk_screen.py 644 "$(cat "$files/kiosk_screen.py")"
   put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
   local logo=/etc/chariox/cx-monogram.png
   if cmp -s "$files/cx-monogram.png" "$logo" && [[ $(stat -c %a "$logo") == 644 ]]; then ok "$logo current"
   else act "write $logo" install -D -m 644 "$files/cx-monogram.png" "$logo"; fi
+  put /usr/local/libexec/chariox/kiosk_wifi.py 644 "$(cat "$files/kiosk_wifi.py")"
   put /usr/local/libexec/chariox/kiosk-start 755 "$(cat "$files/kiosk-start")"
+  put /usr/local/libexec/chariox/kiosk-osk-gate 755 "$(cat "$files/kiosk-osk-gate")"
+  put /usr/local/libexec/chariox/kiosk_toplevel.py 644 "$(cat "$files/kiosk_toplevel.py")"
+  put /usr/local/share/chariox/squeekboard/keyboards/us.yaml 644 "$(cat "$files/squeekboard/us.yaml")"
+  put /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml 644 "$(cat "$files/squeekboard/email/us.yaml")"
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
   put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$KIOSK_URL${PAGE_SCALE:+
@@ -272,7 +284,14 @@ PYTHON
   # --- 3. No consoles: no getty on any VT or the serial port, logind keeps no VT; Ctrl+Alt+Fn is not in the keymap
   # (dconf above) and any other switch goes straight back to tty1 (chariox-vt-guard) ----------------------------
   for unit in "${MASKS[@]}"; do mask "$unit"; done
-  put /etc/systemd/logind.conf.d/chariox-lockdown.conf 644 "$(cat "$files/logind-lockdown.conf")"
+  local logind_conf=/etc/systemd/logind.conf.d/chariox-lockdown.conf logind_want
+  logind_want=$(cat "$files/logind-lockdown.conf")
+  if [[ -f $logind_conf && "$(cat "$logind_conf")" == "$logind_want" && $(stat -c %a "$logind_conf") == 644 ]]; then
+    ok "$logind_conf current"
+  else
+    put "$logind_conf" 644 "$logind_want"
+    if booted; then act "reload systemd-logind" systemctl kill -s HUP systemd-logind.service; fi
+  fi
 
   # --- 4. Login and SSH ------------------------------------------------------------------------------------------
   local user
@@ -297,6 +316,9 @@ PYTHON
       if booted && systemctl is-active --quiet ssh.service; then act "reload sshd (keys only)" systemctl reload ssh.service; fi
     fi
     if booted && ! systemctl is-active --quiet ssh.service; then act "start ssh.service" systemctl start ssh.service; fi
+    if [[ -f $network_files/install-usb-fallback.sh ]]; then
+      if (( DRY )); then bash "$network_files/install-usb-fallback.sh" --dry-run; else bash "$network_files/install-usb-fallback.sh"; fi
+    fi
   fi
 
   # --- 5. Boot screen: the Chariox Plymouth theme and a quiet kernel ---------------------------------------------
@@ -422,6 +444,8 @@ undo() {
   if (( grub_changed )); then act "write the GRUB configuration (update-grub)" update-grub; fi
   act "remove $MARK and the state record $STATE" rm -rf -- "${MARK:?}" "${STATE:?}"
   for path in /etc/systemd/system/chariox-kiosk.service.d /usr/local/libexec/chariox /etc/chariox \
+              /usr/local/share/chariox/squeekboard/keyboards/email /usr/local/share/chariox/squeekboard/keyboards \
+              /usr/local/share/chariox/squeekboard /usr/local/share/chariox \
               /etc/chromium/policies/managed /etc/chromium/policies /etc/chromium /usr/share/plymouth/themes/chariox \
               /etc/dconf/db/local.d/locks /etc/dconf/db/local.d; do
     if [[ -d $path && -z $(ls -A "$path") ]]; then act "remove the empty directory $path" rmdir -- "$path"; fi

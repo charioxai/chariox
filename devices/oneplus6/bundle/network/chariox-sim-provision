@@ -8,8 +8,8 @@ insertion and reprobes the modem, but fails with:
     QMI operation failed: GW primary session index unknown
 and leaves the modem in failed (sim-missing) until ModemManager is restarted.
 
-This helper follows ModemManager over system D-Bus. At startup only, it briefly
-rechecks a missing card while the modem initializes its applications. Whenever a
+This helper follows ModemManager over system D-Bus. At startup and after a
+hot-swap it briefly rechecks a missing card while its applications initialize. Whenever a
 modem reports failed/sim-missing, it checks QMI UIM card status. If a physical
 SIM is present with no Primary GW session, it binds the USIM (or SIM) application
 to primary-gw-provisioning and nudges ModemManager (ScanDevices, then a single
@@ -18,6 +18,7 @@ bounded RestartUnit if ModemManager still stays stuck in sim-missing).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -37,7 +38,7 @@ MODEM_STATE_FAILED = -1
 WATCHED_PROPS = frozenset(("State", "StateFailedReason", "Sim", "SimSlots", "PrimarySimSlot"))
 COOLDOWN_SECS = 30.0
 RECOVERY_WAIT_SECS = 4
-STARTUP_WAIT_SECS = 30
+CARD_WAIT_SECS = 30
 
 SLOT_RE = re.compile(r"^\s*Slot\s+\[(\d+)\]:\s*$")
 CARD_STATE_RE = re.compile(r"^\s*Card state:\s*'([^']+)'")
@@ -136,13 +137,13 @@ class ProvisionCooldown:
         self._last_provision = None
         self._restarted_for = None
 
-    def can_provision(self, app: PresentApp, now: float) -> bool:
+    def remaining(self, app: PresentApp, now: float) -> float:
         if self._last_provision is None:
-            return True
+            return 0
         slot, aid, when = self._last_provision
         if (slot, aid) != (app.slot, app.aid):
-            return True
-        return (now - when) >= self.cooldown_secs
+            return 0
+        return max(0, when + self.cooldown_secs - now)
 
     def record_provision(self, app: PresentApp, now: float) -> None:
         self._last_provision = (app.slot, app.aid, now)
@@ -183,16 +184,6 @@ def read_card_status(base_args: list[str]) -> CardStatus | None:
         logging.warning("qmicli --uim-get-card-status failed (exit %d)", proc.returncode)
         return None
     return parse_card_status(proc.stdout)
-
-
-def clear_primary_gw(base_args: list[str]) -> None:
-    subprocess.run(
-        [*base_args, "--uim-change-provisioning-session=activate=no,session-type=primary-gw-provisioning"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
-        check=False,
-    )
 
 
 def activate_primary_gw(base_args: list[str], app: PresentApp) -> bool:
@@ -312,8 +303,17 @@ def main() -> None:
                     return False
                 if not missing_now:
                     return False
-                status_now = read_card_status(base_args)
-                if status_now and not status_now.primary_gw_missing and cooldown.can_restart_mm(app):
+                try:
+                    status_now = read_card_status(base_args)
+                except subprocess.TimeoutExpired:
+                    logging.warning("Timed out checking the SIM after the modem scan")
+                    retry_card()
+                    return False
+                if status_now is None or status_now.primary_gw_missing:
+                    # An accepted activation can disappear during the scan. Use
+                    # the same bounded probe and cooldown, never restart blindly.
+                    retry_card()
+                elif status_now.preferred_app() == app and cooldown.can_restart_mm(app):
                     cooldown.record_restart_mm(app)
                     restart_modem_manager()
                 return False
@@ -323,43 +323,47 @@ def main() -> None:
 
         pending_recovery["scan_id"] = GLib.timeout_add_seconds(RECOVERY_WAIT_SECS, after_provision)
 
-    # The boot setup may finish before the card is readable. Once ModemManager
-    # reports sim-missing, application readiness alone may emit no further event.
-    startup_deadline: float | None = None  # First missing event starts the window. Zero closes it.
-    startup_timer: int | None = None
+    # At boot and after a swap, the card can become readable without another
+    # modem event. A replacement modem needs its own window even if the
+    # empty tray exhausted the previous one before insertion.
+    card_deadline: float | None = None
+    card_timer: int | None = None
 
-    def finish_startup() -> None:
-        nonlocal startup_deadline, startup_timer
-        startup_deadline = 0
-        if startup_timer is not None:
-            GLib.source_remove(startup_timer)
-            startup_timer = None
+    def end_probe(*, rearm: bool) -> None:
+        nonlocal card_deadline, card_timer
+        if rearm:
+            card_deadline = None
+        if card_timer is not None:
+            GLib.source_remove(card_timer)
+            card_timer = None
 
-    def retry_startup() -> None:
-        nonlocal startup_deadline, startup_timer
-        if startup_timer is not None or startup_deadline == 0:
+    def retry_card(delay: int = RECOVERY_WAIT_SECS) -> None:
+        nonlocal card_deadline, card_timer
+        if card_timer is not None:
             return
         now = time.monotonic()
-        if startup_deadline is None:
-            startup_deadline = now + STARTUP_WAIT_SECS
-        if now + RECOVERY_WAIT_SECS > startup_deadline:
+        if card_deadline is None:
+            card_deadline = now + CARD_WAIT_SECS
+        if now + delay > card_deadline:
             return
 
         def recheck() -> bool:
-            nonlocal startup_timer
-            startup_timer = None
-            if time.monotonic() > startup_deadline:
+            nonlocal card_timer
+            card_timer = None
+            if card_deadline is None or time.monotonic() > card_deadline:
                 return False
             return check()
 
-        startup_timer = GLib.timeout_add_seconds(RECOVERY_WAIT_SECS, recheck)
+        card_timer = GLib.timeout_add_seconds(delay, recheck)
 
     def check(*_) -> bool:
         any_modem, any_missing, any_live = modem_status(manager)
         if not any_modem:
+            end_probe(rearm=True)
+            cancel_recovery()
             return False
         if any_live:
-            finish_startup()
+            end_probe(rearm=True)
             cancel_recovery()
             cooldown.clear()
             return False
@@ -367,33 +371,42 @@ def main() -> None:
             # Modem is transitioning (e.g. initializing): keep cooldown intact until it settles.
             return False
 
+        try:
+            probe()
+        except subprocess.TimeoutExpired:
+            logging.warning("SIM probe timed out while the modem was restarting")
+            retry_card()
+        return False
+
+    def probe() -> None:
         base_args = qmicli_base_args()
         if not base_args:
-            retry_startup()
-            return False
+            retry_card()
+            return
         status = read_card_status(base_args)
         if status is None:
-            retry_startup()
-            return False
+            retry_card()
+            return
         app = status.preferred_app()
         if app is None:
             # An empty tray and a card with no readable application look alike.
-            retry_startup()
+            retry_card()
             cancel_recovery()
             cooldown.clear()
-            return False
-        finish_startup()
+            return
         now = time.monotonic()
-        if not cooldown.can_provision(app, now):
-            return False
+        if remaining := cooldown.remaining(app, now):
+            # A new modem may reuse the same slot and application identifier.
+            retry_card(min(RECOVERY_WAIT_SECS, math.ceil(remaining)))
+            return
+        # A stale sim-missing notification must never drop an existing session.
+        # Let ModemManager discover a healthy binding through the same scan path.
+        if status.primary_gw_missing and not activate_primary_gw(base_args, app):
+            retry_card()
+            return
         cooldown.record_provision(app, now)
-        if not status.primary_gw_missing:
-            # ModemManager still reports sim-missing despite an active Primary GW (e.g. stale
-            # session after a slot swap): clear it first just like qcom-modem-setup does.
-            clear_primary_gw(base_args)
-        if activate_primary_gw(base_args, app):
-            schedule_recovery(base_args, app)
-        return False
+        end_probe(rearm=False)
+        schedule_recovery(base_args, app)
 
     def on_props_changed(_manager, _obj, interface, properties, invalidated) -> None:
         if interface.get_interface_name() != MODEM:

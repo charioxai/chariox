@@ -27,8 +27,8 @@ const OPENCODE_EVENT_RESUBSCRIBE_RETRY_INTERVAL: std::time::Duration =
 const OPENCODE_EVENT_DRAIN_MAX_EVENTS: usize = 256;
 const OPENCODE_EVENT_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
 const OPENCODE_EMPTY_IDLE_ASSISTANT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-const OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE: &str =
-    "OpenCode became idle without producing assistant output. Chariox closed this turn so the agent can be retried with a fresh provider session.";
+pub(crate) const OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE: &str =
+    "OpenCode stopped without sending a reply, so this request was stopped.";
 
 pub(in crate::provider) fn drain_opencode_events(
     run: &RuntimeProviderRun,
@@ -522,10 +522,7 @@ pub(in crate::provider) fn drain_opencode_events(
             Ok(status) => status,
             Err(error) if chunks.is_empty() && completions.is_empty() => return Err(error),
             Err(_) => {
-                notices.push(
-                    "OpenCode status request failed; retained streamed output and will retry."
-                        .to_string(),
-                );
+                notices.push("Could not check OpenCode status; retrying.".to_string());
                 return Ok(OpenCodeEventDrainResult {
                     chunks,
                     completions,
@@ -667,9 +664,17 @@ pub(in crate::provider) fn drain_opencode_events(
     ) {
         // The event itself remains uncorrelated. A continuously idle current
         // user with no assistant is the evidence that this accepted turn stalled.
+        crate::logging::warn_with_fields(
+            "daemon.provider.opencode",
+            "OpenCode stayed idle without creating an assistant response after a session error",
+            serde_json::json!({
+                "provider_run_id": provider_run_id,
+                "session_id": state.session_id,
+            }),
+        );
         record_terminal_failure(
             state,
-            format!("OpenCode stayed idle without creating an assistant response after a session error: {message}"),
+            message,
             &mut chunks,
             &mut completions,
             &mut notices,

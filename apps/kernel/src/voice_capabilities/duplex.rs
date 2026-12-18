@@ -22,9 +22,11 @@ use crate::outbound_dial::{connect_websocket, WebSocket};
 
 /// The single tool registered on a duplex voice front to invoke the Room's agent.
 pub const DUPLEX_AGENT_TOOL_NAME: &str = "ask_chariox_agent";
-pub const OPENAI_REALTIME_URL: &str =
-    "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview";
+pub const OPENAI_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
 pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
+/// Semantic turn-detection eagerness for OpenAI Realtime GA (`auto` = balanced semantic completion
+/// so finished turns reply quickly without cutting off mid-sentence 400-700 ms pauses).
+pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "auto";
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
 pub const MAX_GUIDANCE_CHARS: usize = 1_500;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
@@ -105,12 +107,32 @@ pub struct DuplexToolCall {
 pub enum DuplexEvent {
     ResponseStarted,
     ResponseFinished,
-    AudioDelta { pcm: Vec<u8>, sample_rate_hz: u32 },
-    TranscriptDelta { role: String, text: String },
+    AudioDelta {
+        pcm: Vec<u8>,
+        sample_rate_hz: u32,
+    },
+    /// A fragment of a transcript line still being spoken.
+    TranscriptDelta {
+        role: String,
+        text: String,
+    },
+    /// The complete transcript line, from providers that report one.
+    TranscriptFinal {
+        role: String,
+        text: String,
+    },
+    /// The caller started speaking.
     BargeIn,
+    /// The caller stopped speaking.
+    SpeechStopped,
     ToolCall(DuplexToolCall),
-    RecoverableError { code: String, message: String },
-    SessionClosed { reason: Option<String> },
+    RecoverableError {
+        code: String,
+        message: String,
+    },
+    SessionClosed {
+        reason: Option<String>,
+    },
 }
 
 /// Shareable write-only uplink for sending frames to a duplex speech endpoint.
@@ -133,7 +155,7 @@ pub trait DuplexFrontUplink: Send + Sync {
 }
 
 /// Cloneable uplink handle so callers can stream microphone audio concurrently
-/// while another task polls [`DuplexSession::step`].
+/// while another task reads the transport's downlink events.
 #[derive(Clone)]
 pub struct DuplexUplink {
     inner: Arc<dyn DuplexFrontUplink>,
@@ -188,17 +210,28 @@ pub trait AgentToolInvoker: Send + Sync {
     ) -> BoxFuture<'a, Result<String, DaemonError>>;
 }
 
+/// Per-turn timing points of a duplex conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplexMark {
+    CallerSpeechStarted,
+    CallerSpeechStopped,
+    ResponseStarted,
+    ResponseFinished,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplexAction {
     PlayAudio {
         pcm: Vec<u8>,
         sample_rate_hz: u32,
     },
+    /// One complete, non-empty transcript line; never a fragment.
     Transcript {
         role: String,
         text: String,
     },
     StopPlayback,
+    Mark(DuplexMark),
     AgentToolCompleted {
         call_id: String,
         prompt: String,
@@ -210,232 +243,6 @@ pub enum DuplexAction {
     Closed {
         reason: Option<String>,
     },
-}
-
-struct CompletedToolCall {
-    call_id: String,
-    prompt: String,
-    result: Result<String, DaemonError>,
-}
-
-/// Stateful duplex conversation bridge between one voice front and one Chariox agent.
-pub struct DuplexSession<T: DuplexFrontTransport> {
-    session_id: String,
-    agent_id: String,
-    transport: T,
-    uplink: DuplexUplink,
-    invoker: Arc<dyn AgentToolInvoker>,
-    interrupted: bool,
-    response_active: bool,
-    tool_results_tx: mpsc::UnboundedSender<CompletedToolCall>,
-    tool_results_rx: mpsc::UnboundedReceiver<CompletedToolCall>,
-    in_flight_tool_handles: Vec<tokio::task::AbortHandle>,
-}
-
-impl<T: DuplexFrontTransport> Drop for DuplexSession<T> {
-    fn drop(&mut self) {
-        self.abort_in_flight_tools();
-    }
-}
-
-impl<T: DuplexFrontTransport> DuplexSession<T> {
-    pub fn new(
-        session_id: impl Into<String>,
-        agent_id: impl Into<String>,
-        transport: T,
-        invoker: Arc<dyn AgentToolInvoker>,
-    ) -> Self {
-        let uplink = transport.uplink();
-        let (tool_results_tx, tool_results_rx) = mpsc::unbounded_channel();
-        Self {
-            session_id: session_id.into(),
-            agent_id: agent_id.into(),
-            transport,
-            uplink,
-            invoker,
-            interrupted: false,
-            response_active: false,
-            tool_results_tx,
-            tool_results_rx,
-            in_flight_tool_handles: Vec::new(),
-        }
-    }
-
-    /// Returns a cloneable uplink handle for sending user audio concurrently
-    /// with [`Self::step`].
-    pub fn uplink(&self) -> DuplexUplink {
-        self.uplink.clone()
-    }
-
-    pub fn is_interrupted(&self) -> bool {
-        self.interrupted
-    }
-
-    pub fn is_response_active(&self) -> bool {
-        self.response_active
-    }
-
-    pub async fn send_user_audio(&self, pcm: &[u8]) -> Result<(), DaemonError> {
-        self.uplink.send_user_audio(pcm).await
-    }
-
-    pub async fn send_guidance(&self, guidance: &DuplexGuidance) -> Result<(), DaemonError> {
-        let validated = guidance.validated()?;
-        self.uplink.send_guidance(&validated).await
-    }
-
-    /// Processes the next event from the duplex front or the next completed
-    /// background agent tool call. Tool calls for `ask_chariox_agent` run on a
-    /// spawned task so uplink audio, downlink barge-in, and close frames keep
-    /// flowing while the Chariox agent works.
-    pub async fn step(&mut self) -> Result<Option<DuplexAction>, DaemonError> {
-        loop {
-            tokio::select! {
-                biased;
-                Some(completed) = self.tool_results_rx.recv() => {
-                    self.in_flight_tool_handles.retain(|handle| !handle.is_finished());
-                    let reply = match completed.result {
-                        Ok(raw_reply) => truncate_tool_output(&raw_reply, MAX_TOOL_OUTPUT_CHARS),
-                        Err(err) => format_tool_error_output(&err),
-                    };
-                    self.uplink
-                        .send_tool_result(&completed.call_id, &reply)
-                        .await?;
-                    return Ok(Some(DuplexAction::AgentToolCompleted {
-                        call_id: completed.call_id,
-                        prompt: completed.prompt,
-                        reply,
-                    }));
-                }
-                next_event = self.transport.next_event() => {
-                    let Some(event) = next_event? else {
-                        self.abort_in_flight_tools();
-                        return Ok(None);
-                    };
-                    if let Some(action) = self.handle_event(event).await? {
-                        return Ok(Some(action));
-                    }
-                }
-            }
-        }
-    }
-
-    pub async fn close(&mut self) -> Result<(), DaemonError> {
-        self.abort_in_flight_tools();
-        self.uplink.close().await
-    }
-
-    fn abort_in_flight_tools(&mut self) {
-        for handle in self.in_flight_tool_handles.drain(..) {
-            handle.abort();
-        }
-    }
-
-    async fn handle_event(
-        &mut self,
-        event: DuplexEvent,
-    ) -> Result<Option<DuplexAction>, DaemonError> {
-        match event {
-            DuplexEvent::ResponseStarted => {
-                self.response_active = true;
-                self.interrupted = false;
-                Ok(None)
-            }
-            DuplexEvent::ResponseFinished => {
-                self.response_active = false;
-                self.interrupted = false;
-                Ok(None)
-            }
-            DuplexEvent::RecoverableError { code, .. } => {
-                if code == "response_cancel_not_active" {
-                    self.response_active = false;
-                    self.interrupted = false;
-                }
-                Ok(None)
-            }
-            DuplexEvent::AudioDelta {
-                pcm,
-                sample_rate_hz,
-            } => {
-                if self.interrupted {
-                    return Ok(None);
-                }
-                self.response_active = true;
-                Ok(Some(DuplexAction::PlayAudio {
-                    pcm,
-                    sample_rate_hz,
-                }))
-            }
-            DuplexEvent::TranscriptDelta { role, text } => {
-                Ok(Some(DuplexAction::Transcript { role, text }))
-            }
-            DuplexEvent::BargeIn => {
-                if self.response_active {
-                    self.interrupted = true;
-                    self.uplink.cancel_response().await?;
-                    self.response_active = false;
-                }
-                Ok(Some(DuplexAction::StopPlayback))
-            }
-            DuplexEvent::ToolCall(call) => self.dispatch_tool_call(call).await,
-            DuplexEvent::SessionClosed { reason } => {
-                self.response_active = false;
-                self.abort_in_flight_tools();
-                Ok(Some(DuplexAction::Closed { reason }))
-            }
-        }
-    }
-
-    async fn dispatch_tool_call(
-        &mut self,
-        call: DuplexToolCall,
-    ) -> Result<Option<DuplexAction>, DaemonError> {
-        if call.name != DUPLEX_AGENT_TOOL_NAME {
-            let refusal = format!(
-                "Tool '{}' is unavailable. Use '{DUPLEX_AGENT_TOOL_NAME}' to ask the Chariox agent.",
-                call.name
-            );
-            self.uplink
-                .send_tool_result(&call.call_id, &refusal)
-                .await?;
-            return Ok(Some(DuplexAction::AgentToolCompleted {
-                call_id: call.call_id,
-                prompt: String::new(),
-                reply: refusal,
-            }));
-        }
-        let prompt = match parse_agent_tool_prompt(&call.arguments_json) {
-            Ok(prompt) => prompt,
-            Err(err) => {
-                let error_reply = format_tool_error_output(&err);
-                self.uplink
-                    .send_tool_result(&call.call_id, &error_reply)
-                    .await?;
-                return Ok(Some(DuplexAction::AgentToolCompleted {
-                    call_id: call.call_id,
-                    prompt: String::new(),
-                    reply: error_reply,
-                }));
-            }
-        };
-        let invoker = Arc::clone(&self.invoker);
-        let session_id = self.session_id.clone();
-        let agent_id = self.agent_id.clone();
-        let call_id = call.call_id;
-        let tx = self.tool_results_tx.clone();
-        let handle = tokio::spawn(async move {
-            let result = invoker.invoke_agent(&session_id, &agent_id, &prompt).await;
-            let _ = tx.send(CompletedToolCall {
-                call_id,
-                prompt,
-                result,
-            });
-        });
-        self.in_flight_tool_handles
-            .retain(|existing| !existing.is_finished());
-        self.in_flight_tool_handles.push(handle.abort_handle());
-        Ok(None)
-    }
 }
 
 pub(crate) fn parse_agent_tool_prompt(arguments_json: &str) -> Result<String, DaemonError> {
@@ -461,22 +268,6 @@ pub(crate) fn parse_agent_tool_prompt(arguments_json: &str) -> Result<String, Da
     Ok(prompt.to_owned())
 }
 
-fn format_tool_error_output(err: &DaemonError) -> String {
-    let message = match err {
-        DaemonError::RelayTransport { message, .. }
-        | DaemonError::MachineRequest { message, .. }
-        | DaemonError::ExternalRequestFailed { message, .. }
-        | DaemonError::ProviderRefusal { message } => message.as_str(),
-        _ => "",
-    };
-    let concise = if message.trim().is_empty() {
-        truncate_tool_output(&err.to_string(), MAX_TOOL_OUTPUT_CHARS)
-    } else {
-        truncate_tool_output(message, MAX_TOOL_OUTPUT_CHARS)
-    };
-    json!({ "error": concise }).to_string()
-}
-
 pub(crate) fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {
@@ -495,19 +286,33 @@ pub(crate) fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
 pub struct OpenAiRealtimeCodec;
 
 impl OpenAiRealtimeCodec {
-    /// Builds the `session.update` frame that registers `ask_chariox_agent` and
+    /// Builds the GA `session.update` frame that registers `ask_chariox_agent` and
     /// configures 24 kHz PCM16 audio with server VAD barge-in and user transcription.
     pub fn session_update_frame(voice: &str, instructions: &str) -> String {
+        let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
         json!({
             "type": "session.update",
             "session": {
-                "modalities": ["audio", "text"],
-                "voice": voice,
+                "type": "realtime",
+                "output_modalities": ["audio"],
                 "instructions": instructions,
-                "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
-                "input_audio_transcription": { "model": "gpt-4o-mini-transcribe" },
-                "turn_detection": { "type": "server_vad" },
+                "audio": {
+                    "input": {
+                        "format": pcm,
+                        "noise_reduction": { "type": "near_field" },
+                        "transcription": { "model": "gpt-4o-transcribe" },
+                        "turn_detection": {
+                            "type": "semantic_vad",
+                            "eagerness": OPENAI_REALTIME_VAD_EAGERNESS,
+                            "create_response": true,
+                            "interrupt_response": true,
+                        },
+                    },
+                    "output": {
+                        "format": pcm,
+                        "voice": voice,
+                    },
+                },
                 "tools": [{
                     "type": "function",
                     "name": DUPLEX_AGENT_TOOL_NAME,
@@ -572,6 +377,7 @@ impl OpenAiRealtimeCodec {
                 json!({
                     "type": "session.update",
                     "session": {
+                        "type": "realtime",
                         "instructions": instructions,
                     }
                 })
@@ -603,8 +409,8 @@ impl OpenAiRealtimeCodec {
         let kind = value.get("type")?.as_str()?;
         match kind {
             "response.created" => Some(DuplexEvent::ResponseStarted),
-            "response.done" | "response.cancelled" => Some(DuplexEvent::ResponseFinished),
-            "response.audio.delta" => {
+            "response.done" => Some(DuplexEvent::ResponseFinished),
+            "response.output_audio.delta" => {
                 let encoded = value.get("delta")?.as_str()?;
                 let pcm = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
@@ -614,17 +420,22 @@ impl OpenAiRealtimeCodec {
                     sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
                 })
             }
-            "response.audio_transcript.delta" => Some(DuplexEvent::TranscriptDelta {
+            "response.output_audio_transcript.delta" => Some(DuplexEvent::TranscriptDelta {
                 role: "assistant".into(),
                 text: value.get("delta")?.as_str()?.to_owned(),
             }),
+            "response.output_audio_transcript.done" => Some(DuplexEvent::TranscriptFinal {
+                role: "assistant".into(),
+                text: value.get("transcript")?.as_str()?.to_owned(),
+            }),
             "conversation.item.input_audio_transcription.completed" => {
-                Some(DuplexEvent::TranscriptDelta {
+                Some(DuplexEvent::TranscriptFinal {
                     role: "user".into(),
                     text: value.get("transcript")?.as_str()?.to_owned(),
                 })
             }
             "input_audio_buffer.speech_started" => Some(DuplexEvent::BargeIn),
+            "input_audio_buffer.speech_stopped" => Some(DuplexEvent::SpeechStopped),
             "response.function_call_arguments.done" => {
                 Some(DuplexEvent::ToolCall(DuplexToolCall {
                     call_id: value.get("call_id")?.as_str()?.to_owned(),
@@ -643,7 +454,7 @@ impl OpenAiRealtimeCodec {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|msg| !msg.is_empty())
-                    .unwrap_or("The duplex speech service reported an error.");
+                    .unwrap_or("Live voice reported an error.");
                 if matches!(
                     code,
                     "response_cancel_not_active" | "conversation_already_has_active_response"
@@ -653,13 +464,37 @@ impl OpenAiRealtimeCodec {
                         message: message.to_owned(),
                     })
                 } else {
+                    let kind = error_obj
+                        .and_then(|err| err.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     Some(DuplexEvent::SessionClosed {
-                        reason: Some(message.to_owned()),
+                        reason: Some(openai_error_reason(code, kind, message)),
                     })
                 }
             }
             _ => None,
         }
+    }
+}
+
+/// What the person reads when OpenAI ends a live voice session: the account problems they can fix get a plain
+/// sentence that says how, never OpenAI's raw text (an invalid key error quotes part of the key).
+fn openai_error_reason(code: &str, kind: &str, message: &str) -> String {
+    let known = |name: &str| code == name || kind == name;
+    if known("insufficient_quota") {
+        "Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → \
+         Voice."
+            .to_owned()
+    } else if known("invalid_api_key") || known("authentication_error") {
+        "OpenAI refused the saved API key. Replace it in Settings → Voice.".to_owned()
+    } else if known("rate_limit_exceeded") {
+        "OpenAI is limiting requests from this account. Try again in a minute.".to_owned()
+    } else if known("model_not_found") {
+        "This OpenAI account cannot use the live voice model. Check its model access at platform.openai.com."
+            .to_owned()
+    } else {
+        format!("OpenAI ended the live voice: {message}")
     }
 }
 
@@ -693,7 +528,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::Text(frame),
-                "Could not send audio to the duplex speech service.",
+                "Could not send audio to live voice.",
             )
             .await
         })
@@ -707,7 +542,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::TextBatch(frames),
-                "Could not send call guidance to the duplex speech service.",
+                "Could not send call guidance to live voice.",
             )
             .await
         })
@@ -722,7 +557,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::TextBatch(frames),
-                "Could not return the Chariox agent reply to the duplex speech service.",
+                "Could not send the reply to live voice.",
             )
             .await
         })
@@ -733,7 +568,7 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::Text(frame),
-                "Could not interrupt the duplex speech service.",
+                "Could not interrupt live voice.",
             )
             .await
         })
@@ -821,7 +656,7 @@ impl OpenAiRealtimeTransport {
         let mut request = url.into_client_request().map_err(|_| {
             duplex_error(
                 "voice_duplex_connect_failed",
-                "Could not prepare the duplex speech connection.",
+                "Could not prepare the live voice connection.",
                 false,
             )
         })?;
@@ -833,9 +668,6 @@ impl OpenAiRealtimeTransport {
             )
         })?;
         request.headers_mut().insert("Authorization", auth);
-        request
-            .headers_mut()
-            .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
         let (mut ws, _) = connect_websocket(request)
             .await
             .map_err(|error| map_connect_error(&error))?;
@@ -846,7 +678,7 @@ impl OpenAiRealtimeTransport {
         .map_err(|_| {
             duplex_error(
                 "voice_network",
-                "The duplex speech session closed during setup. Try again.",
+                "Live voice closed during setup. Try again.",
                 true,
             )
         })?;
@@ -891,7 +723,7 @@ impl DuplexFrontTransport for OpenAiRealtimeTransport {
                     Some(Err(_)) => {
                         return Err(duplex_error(
                             "voice_network",
-                            "The duplex speech connection was interrupted.",
+                            "Live voice connection was interrupted.",
                             true,
                         ));
                     }
@@ -905,7 +737,7 @@ pub(crate) fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
     let parsed = url::Url::parse(url).map_err(|_| {
         duplex_error(
             "voice_duplex_connect_failed",
-            "The duplex speech endpoint URL is invalid.",
+            "The live voice address is invalid.",
             false,
         )
     })?;
@@ -914,7 +746,7 @@ pub(crate) fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
         "ws" if is_loopback_host(parsed.host()) => Ok(()),
         _ => Err(duplex_error(
             "voice_duplex_connect_failed",
-            "Duplex speech connections must use wss://.",
+            "Live voice connections must use wss://.",
             false,
         )),
     }
@@ -938,10 +770,18 @@ pub(crate) fn map_connect_error(error: &WsError) -> DaemonError {
                 false,
             );
         }
+        if response.status().as_u16() == 429 {
+            return duplex_error(
+                "voice_rate_limited",
+                "The speech service refused the call: the account is out of credit or over its rate limit. Check \
+                 the account with the provider.",
+                false,
+            );
+        }
     }
     duplex_error(
         "voice_network",
-        "The kernel could not connect to the duplex speech service. Check your connection and API key.",
+        "Could not connect to live voice. Check your connection and API key.",
         true,
     )
 }

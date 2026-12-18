@@ -1,6 +1,8 @@
 //! Compaction invalidates the thread's hidden base without admitting another turn's output.
 #[path = "compaction_tests/injection_tests.rs"]
 mod injection_tests;
+#[path = "compaction_tests/midturn_tests.rs"]
+mod midturn_tests;
 
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};

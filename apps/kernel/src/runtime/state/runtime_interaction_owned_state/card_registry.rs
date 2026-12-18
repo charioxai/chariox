@@ -9,10 +9,12 @@ use crate::session::{
     RuntimeInteractionLevel, RuntimeSession,
 };
 
+pub(crate) mod kernel_access;
 mod live_room_interaction;
 mod machine_acquisition;
 mod question;
 mod sudo_task_approval;
+pub(in crate::runtime::state) use kernel_access::KernelAccessAgentOrigin;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
 const ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS: usize = 600;

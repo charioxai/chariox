@@ -259,5 +259,20 @@
         "class": "person action or answer"
       }
     ]
+  },
+  {
+    "id": "miguel-20261216-row1225-app-notifications",
+    "approved_by": "Miguel",
+    "source": "Miguel 2026-12-16 09:00Z via Mac coordinator / TRACK.tsv row 1225 & docs/NOTIFICATION_CENTER_PLAN.md section 17.6: Phone missed calls (missed_call_notice_origin_app) and installed App notifications such as Mail (app_notification_notice_origin_app) enter the one PersonInbox with per-App delivery rules and clear when handled in the App on any machine",
+    "types": [
+      {
+        "type": "missed_call_notice_origin_app",
+        "class": "asked-for notification"
+      },
+      {
+        "type": "app_notification_notice_origin_app",
+        "class": "asked-for notification"
+      }
+    ]
   }
 ]

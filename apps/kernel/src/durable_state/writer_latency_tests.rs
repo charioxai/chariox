@@ -233,3 +233,368 @@ fn a_prompt_commit_decodes_its_queue_once() {
         "a prompt commit should decode its queue once: {allocated:?}, budget={budget}"
     );
 }
+
+#[test]
+fn row780_bounded_ack_returns_actionable_hold_and_cancels_before_execution() {
+    let scratch = scratch("bounded-ack");
+    let mut store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
+    let event = agent_lifecycle::occurrence(
+        "room",
+        "agent",
+        "src-1",
+        "occ-1",
+        "source_completed",
+        serde_json::json!({"task_id": "t1"}),
+    );
+    store
+        .agent_lifecycle(agent_lifecycle::Operation::Occur(event))
+        .unwrap();
+    let seq = store.agent_inbox("room", "agent", 0).unwrap()[0].sequence;
+
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let (release, stalled) = mpsc::channel::<()>();
+    let (entered, committing) = mpsc::channel::<()>();
+    let health = Arc::new(DurableWriterHealth::default());
+    let observed = health.clone();
+    let path = store.path.clone();
+    let worker = std::thread::spawn(move || {
+        let mut connection = Connection::open(path).unwrap();
+        let first = receiver.recv().unwrap();
+        entered.send(()).unwrap();
+        stalled.recv().unwrap();
+        if let DurableWriterRequest::Ordinary(first) = first {
+            commit_durable_write_batch(&mut connection, vec![first], &observed);
+        }
+        run_durable_writer(connection, receiver, observed);
+    });
+    store.writer = Arc::new(DurableStateWriter {
+        sender: Mutex::new(Some(sender)),
+        worker: Mutex::new(Some(worker)),
+        health,
+    });
+
+    let store_for_blocker = store.clone();
+    let blocker = std::thread::spawn(move || {
+        store_for_blocker
+            .append_event("hold-writer", None, serde_json::json!({}))
+            .unwrap();
+    });
+    committing.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let started = Instant::now();
+    let held = store.agent_lifecycle_bounded(
+        agent_lifecycle::Operation::Ack {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: seq,
+            handled: true,
+            now: 100,
+            reader: None,
+        },
+        Duration::from_millis(80),
+    );
+    let elapsed = started.elapsed();
+    let message = held.unwrap_err().to_string();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "bounded ack waited too long: {elapsed:?}"
+    );
+    assert!(
+        message.contains("acknowledgement held")
+            && message.contains("nothing was acknowledged")
+            && message.contains("writes queued"),
+        "unexpected hold message: {message}"
+    );
+
+    // Unblock the writer: the cancelled Ack must be skipped so the event stays pending.
+    release.send(()).unwrap();
+    blocker.join().unwrap();
+    store
+        .append_event("barrier-flush", None, serde_json::json!({}))
+        .unwrap();
+    let still_open = store.agent_inbox("room", "agent", 0).unwrap();
+    assert_eq!(
+        still_open[0].state, "pending",
+        "cancelled bounded ack must not mutate event after timeout"
+    );
+
+    // Retrying after the writer clears settles the event cleanly.
+    let settled = store
+        .agent_lifecycle_bounded(
+            agent_lifecycle::Operation::Ack {
+                room: "room".into(),
+                agent: "agent".into(),
+                sequence: seq,
+                handled: true,
+                now: 200,
+                reader: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    match settled {
+        agent_lifecycle::Outcome::Event(ev) => assert_eq!(ev.state, "handled"),
+        other => panic!("expected Event outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn row780_unsettled_inbox_queries_use_partial_index() {
+    let scratch = scratch("unsettled-index");
+    let store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
+    let db = store.connection.lock().unwrap();
+    let plan = |sql: &str| -> String {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows.join(" | ")
+    };
+
+    let open_plan = plan(
+        "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox \
+         WHERE room_id='r' AND agent_id='a' AND sequence>0 AND sequence<=100 \
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed')) \
+         AND json_valid(payload) \
+         ORDER BY sequence LIMIT 128",
+    );
+    assert!(
+        open_plan.contains("agent_inbox_open"),
+        "expected agent_inbox_open in open-candidates plan: {open_plan}"
+    );
+
+    let timer_candidates_plan = plan(
+        "SELECT i.sequence,i.source_id,i.occurrence_id,i.payload \
+         FROM agent_inbox_plain_acked_timers t JOIN agent_inbox i ON i.sequence=t.sequence \
+         WHERE t.room_id='r' AND t.agent_id='a' AND t.sequence>0 AND t.sequence<=100 \
+         ORDER BY t.sequence LIMIT 128",
+    );
+    assert!(
+        timer_candidates_plan.contains("PRIMARY KEY"),
+        "expected PK seek in plain-acked timer plan: {timer_candidates_plan}"
+    );
+
+    let count_through_plan = plan(
+        "SELECT COALESCE((SELECT ordinal FROM agent_inbox_ordinals \
+         WHERE room_id='r' AND agent_id='a' AND sequence<=100 ORDER BY sequence DESC LIMIT 1),0)",
+    );
+    assert!(
+        count_through_plan.contains("agent_inbox_ordinals")
+            && count_through_plan.contains("PRIMARY KEY"),
+        "expected O(log N) PK seek on agent_inbox_ordinals: {count_through_plan}"
+    );
+
+    let work_count_plan = plan(
+        "SELECT COALESCE((SELECT ordinal FROM agent_inbox_work_ordinals \
+         WHERE room_id='r' AND agent_id='a' AND work_id='w' AND sequence<=100 ORDER BY sequence DESC LIMIT 1),0)",
+    );
+    assert!(
+        work_count_plan.contains("agent_inbox_work_ordinals")
+            && work_count_plan.contains("PRIMARY KEY"),
+        "expected O(log N) PK seek on agent_inbox_work_ordinals: {work_count_plan}"
+    );
+
+    let age_delivered_plan = plan(
+        "SELECT sequence FROM agent_inbox WHERE room_id='r' AND agent_id='a' \
+         AND json_valid(payload) AND json_extract(payload,'$.kind')='message' \
+         AND json_extract(payload,'$.state') IN ('accepted','acknowledged') \
+         ORDER BY sequence DESC LIMIT -1 OFFSET 256",
+    );
+    assert!(
+        age_delivered_plan.contains("agent_inbox_delivered_messages"),
+        "expected agent_inbox_delivered_messages in age_delivered_events plan: {age_delivered_plan}"
+    );
+
+    let unread_outcome_plan = plan(
+        "SELECT EXISTS(SELECT 1 FROM agent_inbox i \
+         WHERE i.room_id='r' AND i.agent_id='a' \
+         AND (NOT json_valid(i.payload) OR json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed')) \
+         AND json_valid(i.payload) \
+         AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event'))",
+    );
+    assert!(
+        unread_outcome_plan.contains("agent_inbox_unsettled"),
+        "expected agent_inbox_unsettled in unread_outcome plan: {unread_outcome_plan}"
+    );
+
+    let close_plan = plan(
+        "SELECT sequence FROM agent_inbox WHERE room_id='r' AND agent_id='a' \
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed')) \
+         AND json_valid(payload) \
+         AND json_extract(payload,'$.kind') IN ('deadline_reached','wait_recheck') \
+         AND json_extract(payload,'$.state')='pending'",
+    );
+    assert!(
+        close_plan.contains("agent_inbox_open"),
+        "expected agent_inbox_open in settled_waits::close plan: {close_plan}"
+    );
+
+    let pending_recipients_plan = plan(
+        "SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' \
+         AND (NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed')) \
+         AND json_valid(payload) AND json_extract(payload,'$.state')='pending'",
+    );
+    assert!(
+        pending_recipients_plan.contains("agent_inbox_open"),
+        "expected agent_inbox_open in pending_recipients plan: {pending_recipients_plan}"
+    );
+
+    let reply_recipients_plan = plan(
+        "SELECT DISTINCT i.room_id,i.agent_id FROM agent_inbox i \
+         WHERE i.room_id>'' AND json_valid(i.payload) AND json_extract(i.payload,'$.reply_requested')=1",
+    );
+    assert!(
+        reply_recipients_plan.contains("agent_inbox_reply_requested"),
+        "expected agent_inbox_reply_requested in reply_recipients plan: {reply_recipients_plan}"
+    );
+}
+
+#[test]
+fn row780_scoped_timer_candidates_and_late_work_association_ordinals() {
+    use super::agent_lifecycle::{InboxEvent, Operation, Outcome};
+
+    let scratch = scratch("scoped-timer-and-work-ordinals");
+    let store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
+
+    // 1) Plain-acked timer correlated to work `w1` must still appear in scoped
+    //    `agent_work_inbox_ack_candidates(..., Some("w1"))` and stay hidden from `Some("w2")`.
+    let Outcome::Event(timer) = store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "wake-t1".into(),
+            occurrence_id: "occ-t1".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"kind": "timer", "wake_id": "wake-t1", "task_id": "w1"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected timer event");
+    };
+    store
+        .agent_lifecycle(Operation::Ack {
+            room: "r".into(),
+            agent: "a".into(),
+            sequence: timer.sequence,
+            handled: false,
+            now: 1_000,
+            reader: None,
+        })
+        .unwrap();
+    let w1_candidates = store
+        .agent_work_inbox_ack_candidates("r", "a", 0, timer.sequence, Some("w1"))
+        .unwrap();
+    assert_eq!(
+        w1_candidates.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![timer.sequence],
+        "scoped plain-acked timer must remain visible to its own work"
+    );
+    let w2_candidates = store
+        .agent_work_inbox_ack_candidates("r", "a", 0, timer.sequence, Some("w2"))
+        .unwrap();
+    assert!(
+        w2_candidates.is_empty(),
+        "scoped plain-acked timer must not leak to another work"
+    );
+
+    // 2) An older event gaining a late work association after a newer event already belongs to
+    //    that work must preserve monotonic prefix ranks in `agent_inbox_work_ordinals`.
+    let Outcome::Event(older) = store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "src-shared".into(),
+            occurrence_id: "occ-shared".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"task_id": "w1"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected older event");
+    };
+    let Outcome::Event(newer) = store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "src-newer".into(),
+            occurrence_id: "occ-newer".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"task_id": "w2"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected newer event");
+    };
+    // Coalesce `w2` onto the older source/occurrence (merging `task_ids` on `older.sequence`).
+    store
+        .agent_lifecycle(Operation::Occur(InboxEvent {
+            sequence: 0,
+            room_id: "r".into(),
+            agent_id: "a".into(),
+            source_id: "src-shared".into(),
+            occurrence_id: "occ-shared".into(),
+            kind: "source_completed".into(),
+            state: "pending".into(),
+            urgent: false,
+            reply_requested: false,
+            payload: serde_json::json!({"task_id": "w2"}),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        }))
+        .unwrap();
+
+    assert_eq!(
+        store
+            .agent_work_inbox_count_through("r", "a", older.sequence, Some("w2"))
+            .unwrap(),
+        1,
+        "count through older sequence must be 1 after late work association"
+    );
+    assert_eq!(
+        store
+            .agent_work_inbox_count_through("r", "a", newer.sequence, Some("w2"))
+            .unwrap(),
+        2,
+        "count through newer sequence must be 2 after older sequence joined w2"
+    );
+}

@@ -12,7 +12,8 @@ impl KernelRuntimeState {
         let id = match &op {
             Operation::ProcessStarted { id, .. }
             | Operation::ProcessMatched { id, .. }
-            | Operation::ProcessExited { id, .. } => id,
+            | Operation::ProcessExited { id, .. }
+            | Operation::ProcessTimedOut { id, .. } => id,
             _ => return self.owned.durable_state_store.agent_lifecycle(op),
         };
         let store = &self.owned.durable_state_store;
@@ -41,6 +42,9 @@ impl KernelRuntimeState {
                 receipt.wake.matched_at_ms = Some(now);
             }
             Operation::ProcessExited {
+                exit_code, tail, ..
+            }
+            | Operation::ProcessTimedOut {
                 exit_code, tail, ..
             } => {
                 receipt.wake.state = if exit_code.is_none() {

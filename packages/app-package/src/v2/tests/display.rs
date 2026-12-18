@@ -281,6 +281,47 @@ fn verify_alone_refuses_a_signed_package_whose_icon_is_unsafe() {
     assert!(verify(&sign_without_pack_checks(&fixture), &policy()).is_err());
 }
 
+#[test]
+fn headless_v2_package_omits_ui_and_rejects_ui_actions() {
+    let mut fixture = base();
+    fixture.manifest.ui = None;
+    fixture.manifest.ui_actions = None;
+    fixture.manifest.required_features = fixture.manifest.derive_features();
+    fixture.manifest.display_name = Some("GitHub Events".into());
+    fixture.files.remove("ui/index.html");
+    fixture.files.remove("schemas/ui-actions.json");
+    let bytes = packed(&fixture, &[]);
+    let verified = verify(&bytes, &policy()).expect("headless package verifies");
+    assert!(verified.manifest().ui.is_none());
+    assert_eq!(
+        verified.manifest().display_name.as_deref(),
+        Some("GitHub Events")
+    );
+    assert!(crate::VerifiedApp::manifest(&verified).ui.is_none());
+
+    // Headless packages cannot declare uiActions without a view.
+    fixture.manifest.ui_actions = Some("schemas/ui-actions.json".into());
+    fixture.manifest.required_features = fixture.manifest.derive_features();
+    fixture.files.insert(
+        "schemas/ui-actions.json".into(),
+        br#"{"schema":"chariox.ui-actions.v1","actions":[]}"#.to_vec(),
+    );
+    let error = pack(
+        &fixture.manifest,
+        &fixture.files,
+        &key(),
+        &[],
+        &Limits::default(),
+    )
+    .expect_err("uiActions without ui must fail");
+    assert_eq!(error.code, ErrorCode::InvalidManifest);
+    assert!(
+        error.message.contains("uiActions requires a ui entry"),
+        "{}",
+        error.message
+    );
+}
+
 /// `png(8, 8)` with another size in its header, as an attacker would write it.
 fn png_claiming(width: u32, height: u32) -> Vec<u8> {
     edited_png(|chunks| {

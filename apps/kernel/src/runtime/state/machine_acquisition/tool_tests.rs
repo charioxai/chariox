@@ -44,8 +44,11 @@ pub(super) struct Service {
     pub(super) answers: Arc<std::sync::Mutex<std::collections::VecDeque<Answer>>>,
     pub(super) capability_failures: Arc<std::sync::Mutex<CapabilityFailures>>,
     ready_target: Arc<std::sync::Mutex<Option<ControlPlaneMachineTarget>>>,
+    get_state: Arc<std::sync::Mutex<String>>,
     /// Allocations the owner made without this kernel's agents, as the service lists them.
     pub(super) owner_rentals: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    /// Optional billed_cost attached to `get`, `release`, and `list` responses when set by a test.
+    pub(super) billed_cost: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
 }
 
 /// How the stand-in service answers the next capability calls, in order; it answers at once when
@@ -81,8 +84,12 @@ pub(super) async fn service(
     let next_capability_failure = capability_failures.clone();
     let ready_target = Arc::new(std::sync::Mutex::new(None::<ControlPlaneMachineTarget>));
     let target = ready_target.clone();
+    let get_state = Arc::new(std::sync::Mutex::new("ready".to_owned()));
+    let current_state = get_state.clone();
     let owner_rentals = Arc::new(std::sync::Mutex::new(Vec::new()));
     let listed_rentals = owner_rentals.clone();
+    let billed_cost = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let current_billed_cost = billed_cost.clone();
     let release_answer = Arc::new(std::sync::Mutex::new(ReleaseAnswer::Delete));
     let on_release = release_answer.clone();
     let mut deleting = std::collections::BTreeSet::<String>::new();
@@ -291,13 +298,18 @@ pub(super) async fn service(
                 // The kernel reconciles the machines it recorded against the service's whole list.
                 "list" => {
                     let mut machines = listed_rentals.lock().unwrap().clone();
+                    let cost = current_billed_cost.lock().unwrap().clone();
                     machines.extend(accepted.iter().filter(|(_, (_, _, id))| !released.contains(id)).map(
                         |(req_id, (class, region, id))| {
-                            serde_json::json!({
+                            let mut row = serde_json::json!({
                                 "allocation_ref":id,"request_id":req_id,"name":id,"state":"ready","revision":1,
                                 "since":"2026-11-19T00:00:00Z","kernel_id":null,"machine_id":null,
                                 "available_actions":["stop","release"],
-                                "class_id":class,"region":region,"created_at":"2026-11-22T00:00:00Z"})
+                                "class_id":class,"region":region,"created_at":"2026-11-22T00:00:00Z"});
+                            if let Some(ref billed) = cost {
+                                row["billed_cost"] = billed.clone();
+                            }
+                            row
                         },
                     ));
                     (
@@ -326,12 +338,12 @@ pub(super) async fn service(
                         }
                     }
                     let (state, revision, actions, target) = if released.contains(allocation_ref) {
-                        ("deleted", 2, vec![], None)
+                        ("deleted".to_owned(), 2, vec![], None)
                     } else if deleting.contains(allocation_ref) {
-                        ("deleting", 2, vec![], None)
+                        ("deleting".to_owned(), 2, vec![], None)
                     } else {
                         (
-                            "ready",
+                            current_state.lock().unwrap().clone(),
                             1,
                             // Untouched by an ignored release: ready with nothing to do.
                             if *on_release.lock().unwrap() == ReleaseAnswer::Ignore {
@@ -342,12 +354,13 @@ pub(super) async fn service(
                             target.lock().unwrap().clone(),
                         )
                     };
-                    (
-                        "200 OK",
-                        serde_json::json!({"kind":"machine","revision":revision,"available_actions":actions,
-                            "allocation_ref":allocation_ref,"request_id":req_id,"state":state,"kernel_target":target,
-                            "access_state":"pending","access_reason":null}),
-                    )
+                    let mut body = serde_json::json!({"kind":"machine","revision":revision,"available_actions":actions,
+                        "allocation_ref":allocation_ref,"request_id":req_id,"state":state,"kernel_target":target,
+                        "access_state":"pending","access_reason":null});
+                    if let Some(billed) = current_billed_cost.lock().unwrap().clone() {
+                        body["billed_cost"] = billed;
+                    }
+                    ("200 OK", body)
                 }
                 other => panic!("unexpected control-plane action {other}"),
             };
@@ -362,7 +375,9 @@ pub(super) async fn service(
         answers,
         capability_failures,
         ready_target,
+        get_state,
         owner_rentals,
+        billed_cost,
     }
 }
 
@@ -387,6 +402,7 @@ async fn respond(mut socket: tokio::net::TcpStream, status: &str, response: serd
 pub(super) struct Relay {
     pub(super) url: String,
     pub(super) connected: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    pub(super) build_toolchain_version: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub(super) async fn relay() -> Relay {
@@ -402,10 +418,13 @@ pub(super) async fn relay() -> Relay {
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let connected = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
     let kernels = connected.clone();
+    let build_toolchain_version = Arc::new(std::sync::Mutex::new(None::<String>));
+    let toolchain_versions = build_toolchain_version.clone();
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let kernels = kernels.clone();
+            let toolchain_versions = toolchain_versions.clone();
             tokio::spawn(async move {
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let Some(Ok(Message::Text(connect))) = socket.next().await else {
@@ -445,13 +464,30 @@ pub(super) async fn relay() -> Relay {
                     };
                     let still_connected = kernels.lock().unwrap().contains_key(&kernel_id);
                     let response = if still_connected {
-                        let client = relay_crypto::decrypt_payload_for_private_key(
+                        let decrypted = relay_crypto::decrypt_payload_for_private_key(
                             &private_key,
                             &encrypted_request,
                         )
-                        .unwrap()
-                        .sender_public_key;
-                        let answer = serde_json::json!({"answered_by": kernel_id}).to_string();
+                        .unwrap();
+                        let client = decrypted.sender_public_key;
+                        let is_health =
+                            serde_json::from_slice::<serde_json::Value>(&decrypted.plaintext)
+                                .ok()
+                                .and_then(|value| value.get("request").cloned())
+                                .is_some_and(|req| req.get("GetDaemonHealth").is_some());
+                        let answer = if is_health {
+                            let version = toolchain_versions.lock().unwrap().clone();
+                            serde_json::json!({
+                                "DaemonHealth": {
+                                    "projection": {
+                                        "build_toolchain_version": version,
+                                    }
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({"answered_by": kernel_id}).to_string()
+                        };
                         RelayEnvelope::ClientResponse {
                             request_id,
                             encrypted_response: Some(
@@ -482,7 +518,11 @@ pub(super) async fn relay() -> Relay {
             });
         }
     });
-    Relay { url, connected }
+    Relay {
+        url,
+        connected,
+        build_toolchain_version,
+    }
 }
 
 /// Cloud hands out `relay` as the kernel's relay.
@@ -803,6 +843,71 @@ async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
         .unwrap();
     assert_eq!(status.payload["state"], "reconnecting");
     assert_eq!(status.payload["access_reason"], "kernel_offline");
+}
+
+/// Row 1169: a rented build machine whose kernel is already online and answering
+/// transitions `chariox.machines.status` to `ready` with `access_state: "available"`
+/// and reports its installed build toolchain version, even while the service still
+/// reports `bootstrapping`. Before the kernel answers, it stays `bootstrapping` / `pending`.
+#[tokio::test]
+async fn bootstrapping_rental_becomes_ready_with_toolchain_once_kernel_answers() {
+    let service = service(vec![option("agent-vm-s", "auto", true)], &[]).await;
+    *service.get_state.lock().unwrap() = "bootstrapping".into();
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let relay = relay().await;
+    use_relay(&state, &relay);
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"row1169-rental","class_id":"agent-vm-s"}),
+        )
+        .await
+        .unwrap();
+    let args =
+        serde_json::json!({"allocation_ref":acquired.payload["allocation"]["allocation_ref"]});
+    let (kernel, private_key) = machine_kernel("row1169-kernel");
+    *service.ready_target.lock().unwrap() = Some(machine_target(&kernel));
+
+    // Before the rented kernel connects on the relay, status stays bootstrapping / pending.
+    let pending = state
+        .machine_tool(&token, "chariox.machines.status", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.payload["state"], "bootstrapping",
+        "{}",
+        pending.payload
+    );
+    assert_eq!(pending.payload["access_state"], "pending");
+    assert!(pending.payload.get("build_toolchain").is_none());
+
+    // Once the rented kernel is online and answers GetDaemonHealth with its toolchain,
+    // status immediately reports ready + available + installed build_toolchain.
+    *relay.build_toolchain_version.lock().unwrap() =
+        Some("rust:stable-x86_64-unknown-linux-gnu".into());
+    relay
+        .connected
+        .lock()
+        .unwrap()
+        .insert(kernel.kernel_id.clone(), private_key);
+    state
+        .owned
+        .notification_inventory_projection
+        .update(Default::default(), vec![kernel.clone()]);
+    let ready = state
+        .machine_tool(&token, "chariox.machines.status", args)
+        .await
+        .unwrap();
+    assert_eq!(ready.payload["state"], "ready", "{}", ready.payload);
+    assert_eq!(ready.payload["access_state"], "available");
+    assert_eq!(
+        ready.payload["build_toolchain"],
+        serde_json::json!({
+            "state": "installed",
+            "version": "rust:stable-x86_64-unknown-linux-gnu"
+        })
+    );
 }
 
 // Row 981: an agent searches the catalog for the machine its work needs.
@@ -2046,4 +2151,207 @@ async fn an_acquire_without_a_request_id_waits_names_its_id_and_the_retry_uses_t
         .list_owner_interactions(&owner)
         .iter()
         .all(|card| !card.interaction_id.starts_with("machine-acquisition-")));
+}
+
+#[tokio::test]
+async fn repeated_machine_tool_acquire_without_request_id_reuses_open_card_and_request_id() {
+    let service = service(vec![option("small", "north", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = None;
+    state.owned.config_projection.update(config);
+    let session = state
+        .owned
+        .session_store
+        .list_sessions()
+        .into_iter()
+        .next()
+        .unwrap();
+    let (room, owner) = (session.id().to_owned(), session.owner_user_id().to_owned());
+
+    let first = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({ "class_id": "small" }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(first["status"], "waiting_for_owner", "{first}");
+    let first_request_id = first["request_id"]
+        .as_str()
+        .expect("first request_id")
+        .to_owned();
+    assert!(first_request_id.starts_with("machine-"), "{first}");
+
+    let card = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .expect("first tool acquire opens one card")
+        .interaction_id;
+
+    // Repeated tool acquire without request_id reuses the open card and reports the same request_id.
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({ "class_id": "small" }),
+        ),
+    )
+    .await
+    .expect("repeated tool acquire without request_id returns waiting_for_owner")
+    .unwrap()
+    .payload;
+    assert_eq!(second["status"], "waiting_for_owner", "{second}");
+    let shared_request_id = second["request_id"]
+        .as_str()
+        .expect("shared request_id")
+        .to_owned();
+    assert_eq!(shared_request_id, first_request_id, "{second}");
+    assert!(
+        second["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(&card)),
+        "expected card id {card} in {second}"
+    );
+    let open_cards: Vec<_> = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .filter(|c| c.interaction_id.starts_with("machine-acquisition-"))
+        .map(|c| c.interaction_id)
+        .collect();
+    assert_eq!(open_cards, vec![card.clone()]);
+
+    state
+        .resolve_terminal_runtime_interaction(&room, &card, "approve", None, Some(&owner))
+        .await
+        .unwrap();
+    // The approval is recorded in the background; retrying with the shared request_id acquires once.
+    let mut acquired = None;
+    for _ in 0..100 {
+        match state
+            .machine_tool(
+                &token,
+                "chariox.machines.acquire",
+                serde_json::json!({ "request_id": shared_request_id }),
+            )
+            .await
+        {
+            Ok(result) if result.payload["status"] != "waiting_for_owner" => {
+                acquired = Some(result.payload);
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let acquired = acquired.expect("retry with shared request_id acquires");
+    assert_eq!(
+        acquired["allocation"]["allocation_ref"], "allocation-1",
+        "{acquired}"
+    );
+    // Retrying again with the shared_request_id replays the exact same service request_id.
+    let replayed = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({ "request_id": shared_request_id }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        replayed["allocation"]["allocation_ref"], "allocation-1",
+        "{replayed}"
+    );
+    let acquires = service.acquires.lock().unwrap();
+    assert_eq!(acquires.len(), 2, "{acquires:?}");
+    assert_eq!(
+        acquires[0]["request_id"], acquires[1]["request_id"],
+        "retry with the shared request_id must replay the same service request_id"
+    );
+    assert!(state
+        .list_owner_interactions(&owner)
+        .iter()
+        .all(|c| !c.interaction_id.starts_with("machine-acquisition-")));
+}
+
+#[tokio::test]
+async fn status_and_release_preserve_billed_cost_for_running_and_released_allocations() {
+    let service = service(two_in_stock(), &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "billed-1", "class_id": "small", "region": "north"}),
+        )
+        .await
+        .unwrap();
+    let allocation_ref = acquired.payload["allocation"]["allocation_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let running_cost = serde_json::json!({
+        "amount_micros": 120_000,
+        "currency": "EUR",
+        "measurement": "provider",
+        "final": false,
+    });
+    *service.billed_cost.lock().unwrap() = Some(running_cost.clone());
+
+    let running_status = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"allocation_ref": allocation_ref}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(running_status["state"], "reconnecting");
+    assert_eq!(running_status["billed_cost"], running_cost);
+
+    let listed = state
+        .machine_tool(&token, "chariox.machines.status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(listed["machines"][0]["state"], "ready");
+    assert_eq!(listed["machines"][0]["billed_cost"], running_cost);
+
+    let final_cost = serde_json::json!({
+        "amount_micros": 345_000,
+        "currency": "EUR",
+        "measurement": "provider",
+        "final": true,
+    });
+    *service.billed_cost.lock().unwrap() = Some(final_cost.clone());
+
+    let released = state
+        .machine_tool(
+            &token,
+            "chariox.machines.release",
+            serde_json::json!({"allocation_ref": allocation_ref}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(released["state"], "deleted");
+    assert_eq!(released["billed_cost"], final_cost);
+
+    let released_status = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"allocation_ref": allocation_ref}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(released_status["state"], "deleted");
+    assert_eq!(released_status["billed_cost"], final_cost);
 }

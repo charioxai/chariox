@@ -30,6 +30,8 @@ pub struct WorkflowRun {
     workflow_id: String,
     #[serde(default)]
     workflow_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_source: Option<super::workflow_definition::WorkflowRegistrySource>,
     endpoint_id: String,
     entry_node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +115,7 @@ impl WorkflowRun {
             created_by_agent_id: None,
             workflow_id: workflow_id.into(),
             workflow_revision: 0,
+            registry_source: None,
             endpoint_id: endpoint_id.into(),
             entry_node_id: entry_node_id.into(),
             runtime_instance_id: None,
@@ -166,6 +169,17 @@ impl WorkflowRun {
 
     pub fn workflow_revision(&self) -> u64 {
         self.workflow_revision
+    }
+
+    pub fn registry_source(&self) -> Option<&super::workflow_definition::WorkflowRegistrySource> {
+        self.registry_source.as_ref()
+    }
+
+    pub(crate) fn set_registry_source(
+        &mut self,
+        registry_source: Option<super::workflow_definition::WorkflowRegistrySource>,
+    ) {
+        self.registry_source = registry_source;
     }
 
     pub fn endpoint_id(&self) -> &str {

@@ -3,13 +3,12 @@
 //! Defaults: an inbound call rings for the person (only blocked numbers are declined), nothing is
 //! auto-answered, and outbound calls an agent asks for need the person's confirmation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::voice_capabilities::{voice_provider_descriptor, VoiceCapability, VOICE_PROVIDERS};
 
 pub const POLICY_FILE_NAME: &str = "policy.json";
 pub const DEFAULT_MAX_CALL_DURATION_SECS: u32 = 600;
@@ -213,23 +212,10 @@ pub struct CallPolicy {
     /// requests are refused ("Choose a call agent in Phone settings"); the person's own calls work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_agent: Option<CallAgentChoice>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallVoiceEngineMode {
-    /// Use full-duplex voice when a matching configured duplex provider is available,
-    /// falling back to local cascade (STT -> agent -> TTS) otherwise.
-    #[default]
-    Auto,
-    /// Require full-duplex realtime voice; fail with an actionable reason if unavailable.
-    Duplex,
-    /// Always use the cascade loop (STT -> agent -> TTS).
-    Cascade,
-}
-
-fn default_true() -> bool {
-    true
+    /// Per-agent person-editable prompt additions keyed by `agent_id` (row 1281).
+    /// When present for a bound agent, composed after the read-only Chariox default prompt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_prompt_additions: BTreeMap<String, String>,
 }
 
 /// Designated call agent configured in Phone settings for one phone kernel.
@@ -240,21 +226,19 @@ pub struct CallAgentChoice {
     pub model: String,
     #[serde(default)]
     pub account_id: Option<String>,
-    #[serde(default)]
-    pub voice_engine: CallVoiceEngineMode,
-    /// Optional explicit duplex voice provider id (e.g. `openai` or `gemini`).
-    /// When `None`, derived from `provider` through the kernel's `VOICE_PROVIDERS` table.
+    /// Person-editable additions composed after the read-only Chariox default call-agent prompt (row 1281).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duplex_provider: Option<String>,
-    /// Optional voice preset name for the duplex model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice: Option<String>,
-    /// Restrict full-duplex voice to a provider matching `CallAgentChoice::provider`.
-    #[serde(default = "default_true")]
-    pub require_matching_agent_provider: bool,
+    pub system_prompt_additions: Option<String>,
 }
 
 impl CallAgentChoice {
+    /// Whether two choices select the same provider, model, and provider account (ignoring prompt additions).
+    pub fn same_runtime_target(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.model == other.model
+            && self.account_id == other.account_id
+    }
+
     pub fn validate_and_normalize(&self) -> Result<Self, String> {
         let provider = self.provider.trim().to_owned();
         let model = self.model.trim().to_owned();
@@ -267,55 +251,17 @@ impl CallAgentChoice {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
-        let duplex_provider = self
-            .duplex_provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_ascii_lowercase());
-        if let Some(ref duplex_id) = duplex_provider {
-            let Some(descriptor) = voice_provider_descriptor(duplex_id) else {
-                return Err(format!(
-                    "call_agent.duplex_provider `{duplex_id}` is not a registered voice provider"
-                ));
-            };
-            if !descriptor.supports(VoiceCapability::Duplex) {
-                return Err(format!(
-                    "call_agent.duplex_provider `{duplex_id}` does not support full-duplex voice"
-                ));
-            }
-        }
-        let voice = self
-            .voice
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
+        let system_prompt_additions =
+            super::system_prompt::validate_and_normalize_prompt_additions(
+                self.system_prompt_additions.as_deref(),
+            )?;
         Ok(Self {
             provider,
             model,
             account_id,
-            voice_engine: self.voice_engine,
-            duplex_provider,
-            voice,
-            require_matching_agent_provider: self.require_matching_agent_provider,
+            system_prompt_additions,
         })
     }
-}
-
-/// Resolved voice engine selected for an agent-handled phone call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum ResolvedCallVoiceEngine {
-    Duplex {
-        provider_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        voice: Option<String>,
-    },
-    Cascade {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fallback_reason: Option<String>,
-    },
 }
 
 /// The phone's own record of the agent it set up for the call agent; never on the wire.
@@ -338,6 +284,7 @@ impl Default for CallPolicy {
             quiet_hours: None,
             default_country_code: None,
             call_agent: None,
+            agent_prompt_additions: BTreeMap::new(),
         }
     }
 }
@@ -378,6 +325,22 @@ impl CallPolicy {
             .map(normalize_country_code)
             .transpose()?;
 
+        let mut agent_prompt_additions = BTreeMap::new();
+        for (raw_agent_id, raw_additions) in &self.agent_prompt_additions {
+            let agent_id = raw_agent_id.trim();
+            if agent_id.is_empty() || agent_id.chars().any(char::is_control) {
+                return Err(
+                    "agent_prompt_additions keys must be non-empty agent ids without control characters"
+                        .to_string(),
+                );
+            }
+            if let Some(normalized) =
+                super::system_prompt::validate_and_normalize_prompt_additions(Some(raw_additions))?
+            {
+                agent_prompt_additions.insert(agent_id.to_owned(), normalized);
+            }
+        }
+
         Ok(Self {
             inbound_mode: self.inbound_mode,
             allowed_numbers: normalize_number_list(&self.allowed_numbers, "allowed_numbers")?,
@@ -395,102 +358,23 @@ impl CallPolicy {
                 .as_ref()
                 .map(CallAgentChoice::validate_and_normalize)
                 .transpose()?,
+            agent_prompt_additions,
         })
     }
 
-    /// Resolves whether the designated call agent should run with full-duplex live voice
-    /// or fall back to cascade, enforcing the matching-agent-provider policy when enabled.
-    pub fn resolve_call_voice_engine(
-        &self,
-        configured_duplex_providers: &[&str],
-    ) -> Result<ResolvedCallVoiceEngine, DaemonError> {
-        let Some(agent) = self.call_agent.as_ref() else {
-            return Err(super::refuse(
-                "calls_no_call_agent",
-                "Choose a call agent in Phone settings before answering or placing an agent call.",
-                false,
-            ));
-        };
-        let agent = agent
-            .validate_and_normalize()
-            .map_err(|reason| super::refuse("calls_policy_invalid", reason, false))?;
-
-        if agent.voice_engine == CallVoiceEngineMode::Cascade {
-            return Ok(ResolvedCallVoiceEngine::Cascade {
-                fallback_reason: None,
-            });
-        }
-
-        let matched_by_agent = VOICE_PROVIDERS.iter().find(|descriptor| {
-            descriptor.supports(VoiceCapability::Duplex)
-                && descriptor.agent_provider_id == Some(agent.provider.as_str())
-        });
-
-        let candidate = match agent.duplex_provider.as_deref() {
-            Some(explicit_id) => {
-                let descriptor = voice_provider_descriptor(explicit_id).ok_or_else(|| {
-                    super::refuse(
-                        "voice_duplex_provider_unsupported",
-                        format!("Voice provider `{explicit_id}` is not registered."),
-                        false,
-                    )
-                })?;
-                if agent.require_matching_agent_provider
-                    && descriptor.agent_provider_id != Some(agent.provider.as_str())
-                {
-                    let reason = format!(
-                        "Full-duplex voice provider `{explicit_id}` requires a matching call agent type (current call agent is `{}`).",
-                        agent.provider
-                    );
-                    return match agent.voice_engine {
-                        CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                            fallback_reason: Some(reason),
-                        }),
-                        CallVoiceEngineMode::Duplex => {
-                            Err(super::refuse("calls_duplex_agent_mismatch", reason, false))
-                        }
-                        CallVoiceEngineMode::Cascade => unreachable!(),
-                    };
-                }
-                Some(descriptor)
-            }
-            None => matched_by_agent,
-        };
-
-        let Some(descriptor) = candidate else {
-            let reason = format!(
-                "Call agent provider `{}` has no matching full-duplex voice provider configured.",
-                agent.provider
-            );
-            return match agent.voice_engine {
-                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: Some(reason),
-                }),
-                CallVoiceEngineMode::Duplex => {
-                    Err(super::refuse("calls_duplex_agent_mismatch", reason, false))
-                }
-                CallVoiceEngineMode::Cascade => unreachable!(),
-            };
-        };
-
-        if !configured_duplex_providers.contains(&descriptor.id) {
-            let reason = format!(
-                "Add a {} voice API key in Settings -> Voice to enable full-duplex calls.",
-                descriptor.display_name
-            );
-            return match agent.voice_engine {
-                CallVoiceEngineMode::Auto => Ok(ResolvedCallVoiceEngine::Cascade {
-                    fallback_reason: Some(reason),
-                }),
-                CallVoiceEngineMode::Duplex => Err(super::refuse("voice_no_key", reason, false)),
-                CallVoiceEngineMode::Cascade => unreachable!(),
-            };
-        }
-
-        Ok(ResolvedCallVoiceEngine::Duplex {
-            provider_id: descriptor.id.to_owned(),
-            voice: agent.voice,
-        })
+    /// Resolves person-editable prompt additions for `agent_id`: explicit per-agent entry first,
+    /// falling back to the configured `call_agent.system_prompt_additions`.
+    pub fn prompt_additions_for_agent(&self, agent_id: &str) -> Option<&str> {
+        self.agent_prompt_additions
+            .get(agent_id)
+            .map(String::as_str)
+            .or_else(|| {
+                self.call_agent
+                    .as_ref()
+                    .and_then(|choice| choice.system_prompt_additions.as_deref())
+            })
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
     }
 
     pub fn evaluate_inbound(&self, raw_number: &str, minute_of_day: u16) -> InboundDecision {
@@ -599,7 +483,7 @@ pub fn load_policy(dir: &Path) -> Result<CallPolicy, DaemonError> {
             ));
         }
     };
-    let parsed: CallPolicy = serde_json::from_slice(&bytes).map_err(|error| {
+    let invalid = |error: serde_json::Error| {
         super::refuse(
             "calls_policy_invalid",
             format!(
@@ -608,7 +492,10 @@ pub fn load_policy(dir: &Path) -> Result<CallPolicy, DaemonError> {
             ),
             false,
         )
-    })?;
+    };
+    let mut stored: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    drop_retired_call_agent_fields(&mut stored);
+    let parsed: CallPolicy = serde_json::from_value(stored).map_err(invalid)?;
     parsed.validate_and_normalize().map_err(|error| {
         super::refuse(
             "calls_policy_invalid",
@@ -616,6 +503,26 @@ pub fn load_policy(dir: &Path) -> Result<CallPolicy, DaemonError> {
             false,
         )
     })
+}
+
+/// One-time read of a phone policy saved by Landing 20, whose call agent still carried its own voice fields (the live
+/// voice is now the person's setting). Owner exception to the no-legacy rule so the OnePlus keeps its call rules
+/// (row 1053): exactly these four fields are dropped, anything else unknown still fails; the next save writes the
+/// policy without them. Delete with Landing 22.
+fn drop_retired_call_agent_fields(stored: &mut serde_json::Value) {
+    if let Some(agent) = stored
+        .get_mut("call_agent")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for retired in [
+            "voice_engine",
+            "duplex_provider",
+            "voice",
+            "require_matching_agent_provider",
+        ] {
+            agent.remove(retired);
+        }
+    }
 }
 
 pub fn save_policy(dir: &Path, policy: &CallPolicy) -> Result<CallPolicy, DaemonError> {

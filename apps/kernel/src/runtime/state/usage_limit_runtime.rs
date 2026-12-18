@@ -175,6 +175,12 @@ impl KernelRuntimeState {
             || agent.remote_execution().is_some()
             || agent.archived()
             || is_run_step(prompt)
+            // Row 1273: a phone-call turn never arms an automatic continuation that could redial later.
+            || self
+                .owned
+                .calls
+                .agent_call_of(agent.session_id(), agent.id())
+                .is_some()
         {
             return None;
         }

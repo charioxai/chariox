@@ -24,6 +24,7 @@ const BUILDER_DOCKERFILE = "apps/kernel/slice-linux-docker/docker/Dockerfile"
 // Sorted: compared index by index with the sorted export listing.
 const ARTIFACTS = [
   "COPYING.LGPLv2.1",
+  "COPYING.VAAPI-MIT",
   "FFMPEG-NOTICE.txt",
   "chariox",
   "chariox-app-node-worker",
@@ -34,12 +35,19 @@ const ARTIFACTS = [
   "chariox-relay",
   "libavcodec.so.61",
   "libavutil.so.59",
+  "libdrm.so.2",
+  "libva-drm.so.2",
+  "libva.so.2",
 ]
 const LIBRARY_ARTIFACTS = new Set([
   "COPYING.LGPLv2.1",
+  "COPYING.VAAPI-MIT",
   "FFMPEG-NOTICE.txt",
   "libavcodec.so.61",
   "libavutil.so.59",
+  "libdrm.so.2",
+  "libva-drm.so.2",
+  "libva.so.2",
 ])
 const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "builtin-apps-dir", "output", "builder"]
 const BUILDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
@@ -898,7 +906,11 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "chariox", sha256: await sha256File(join(pending, "chariox")) },
         { name: "libavcodec.so.61", sha256: await sha256File(join(pending, "libavcodec.so.61")) },
         { name: "libavutil.so.59", sha256: await sha256File(join(pending, "libavutil.so.59")) },
+        { name: "libva.so.2", sha256: await sha256File(join(pending, "libva.so.2")) },
+        { name: "libva-drm.so.2", sha256: await sha256File(join(pending, "libva-drm.so.2")) },
+        { name: "libdrm.so.2", sha256: await sha256File(join(pending, "libdrm.so.2")) },
         { name: "COPYING.LGPLv2.1", sha256: await sha256File(join(pending, "COPYING.LGPLv2.1")) },
+        { name: "COPYING.VAAPI-MIT", sha256: await sha256File(join(pending, "COPYING.VAAPI-MIT")) },
         { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
         { name: "chariox-builtin-apps", sha256: builtinAppsDigest },
       ],

@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { LocalIpcClient, type LocalIpcClientOptions } from "@chariox/kernel-client/ipc"
@@ -32,6 +32,51 @@ function discoveredKernel(configRoot: string, endpoint: string | undefined): Run
   throw new CommandFailure("kernel_ambiguous", `Several Chariox kernels are running here; pick one and run this command again with it:\n${choices.join("\n")}`)
 }
 
+const MAX_ACCESS_JOB_FILE_BYTES = 4096
+
+function readAccessJobFile(path: string): string {
+  let fd: number
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT") {
+      throw new CommandFailure(
+        "kernel_access_ended",
+        `The covered scheduled job file at ${path} is missing (the grant ended or was revoked). Run \`chariox access cover --job <name>\` from an approved agent.`,
+      )
+    }
+    throw new CommandFailure(
+      "kernel_access_not_covered",
+      `Could not open CHARIOX_ACCESS_JOB_FILE (${path}): ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  try {
+    const stat = fstatSync(fd)
+    const uid = process.getuid?.()
+    if (
+      !stat.isFile()
+      || stat.size > MAX_ACCESS_JOB_FILE_BYTES
+      || (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o077) !== 0))
+    ) {
+      throw new CommandFailure(
+        "kernel_access_not_covered",
+        `CHARIOX_ACCESS_JOB_FILE (${path}) must be an owned, mode-0600 regular file created by \`chariox access cover --job\`.`,
+      )
+    }
+    const token = readFileSync(fd, "utf8").trim()
+    if (!token) {
+      throw new CommandFailure(
+        "kernel_access_not_covered",
+        `CHARIOX_ACCESS_JOB_FILE (${path}) is empty. Run \`chariox access cover --job <name>\` from an approved agent.`,
+      )
+    }
+    return token
+  } finally {
+    closeSync(fd)
+  }
+}
+
 export function kernelUnixClient(socket?: string, route: Pick<LocalIpcClientOptions, "kernel" | "commandId" | "onSubscriptionEnded"> = {}): LocalIpcClient {
   const configRoot = kernelSocketConfigRoot()
   let socketPath = socket ?? process.env.CHARIOX_DAEMON_SOCKET
@@ -45,7 +90,11 @@ export function kernelUnixClient(socket?: string, route: Pick<LocalIpcClientOpti
       try {
         const registry = JSON.parse(readFileSync(join(configRoot, "kernels", "registry.json"), "utf8")) as { kernels?: Record<string, { kernel_id: string }> }
         // The retained endpoint identity also names sockets for scoped slice workers.
-        kernelId = registry.kernels?.[endpoint ?? "127.0.0.1:43118"]?.kernel_id || kernelId
+        const entries = registry.kernels ?? {}
+        const retained = endpoint
+          ? entries[endpoint]?.kernel_id
+          : entries["127.0.0.1:43118"]?.kernel_id ?? (Object.keys(entries).length === 1 ? Object.values(entries)[0]?.kernel_id : undefined)
+        kernelId = retained || kernelId
       } catch { /* nothing retained for this selection: look for a running kernel */ }
     }
     if (!kernelId) ({ kernelId, home: kernelHome } = discoveredKernel(configRoot, endpoint))
@@ -53,5 +102,12 @@ export function kernelUnixClient(socket?: string, route: Pick<LocalIpcClientOpti
     socketPath = defaultKernelUnixSocketPath(kernelId, kernelHome)
   }
   if (!socketPath.startsWith("/")) throw new Error("--socket requires an absolute path")
-  return new LocalIpcClient(`ws+unix://${socketPath}`, { ...route, controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 24 * 60 * 60 * 1000 })
+  const jobFile = process.env.CHARIOX_ACCESS_JOB_FILE?.trim()
+  const accessJobToken = jobFile ? readAccessJobFile(jobFile) : undefined
+  return new LocalIpcClient(`ws+unix://${socketPath}`, {
+    ...route,
+    ...(accessJobToken ? { accessJobToken } : {}),
+    controlRequestRetryDeadlineMs: 0,
+    controlResponseStallMs: 24 * 60 * 60 * 1000,
+  })
 }

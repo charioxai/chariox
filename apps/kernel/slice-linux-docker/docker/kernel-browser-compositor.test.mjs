@@ -110,3 +110,64 @@ test('MD-DISPLAY a screencast frame identical to the last one starts no protecte
  f.emit('Page.screencastFrame',{data:encodePng(8,8,Buffer.alloc(8*8*4,0)),sessionId:9});await new Promise(r=>setTimeout(r,0));
  assert.equal(captures,2);await f.source.close();
 });
+
+test('row 1218: unprotectedRaw CompositorSource streams JPEG screencast without PNG attestation, protect capture, or PyAV hasher, while preserving every fence',async()=>{
+ const handlers=new Set(),calls=[];
+ let wallNow=10_000;
+ const jpeg8x8=(tag)=>Buffer.from([255,216,255,192,0,11,8,0,8,0,8,3,1,17,0,2,17,1,3,17,1,255,218,tag,255,217]).toString('base64');
+ const tab={target_id:'target',tab_id:'tab',document_id:'doc'},policy={values:[],targets:[],unknown:false};
+ let current=policy,captures=0,hasherUsed=false;
+ const emit=(method,params={},sessionId='session')=>{for(const h of handlers)h({method,params,sessionId});};
+ const connection={
+  subscribe:h=>{handlers.add(h);return()=>handlers.delete(h);},
+  send:async(method,params)=>{
+   calls.push({method,params});
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'frame',loaderId:'doc'}}};
+   return {};
+  }
+ };
+ const source=new CompositorSource({
+  connection,sessionId:'session',tab,scale:1,policy,width:8,height:8,format:'jpeg',
+  unprotectedRaw:true,hasher:null,
+  nowWall:()=>wallNow,
+  screenshot:async()=>{captures++;return {data_base64:encodePng(8,8,Buffer.alloc(8*8*4,255))};},
+  protect:async()=>{captures++;return {data_base64:encodePng(8,8,Buffer.alloc(8*8*4,255))};},
+  allowed:p=>p===current&&!p.unknown&&!p.values.length&&!p.targets.length,
+ });
+ try{
+  await source.start();
+  assert.equal(captures,0,'unprotectedRaw must never call PNG attestation or per-frame protect capture');
+  assert.equal(hasherUsed,false);
+  const startCall=calls.find(c=>c.method==='Page.startScreencast');
+  assert.equal(startCall?.params?.format,'jpeg','unprotectedRaw starts directly in JPEG screencast');
+  // Pre-fence frame (timestamp < fenceAt) must be dropped.
+  emit('Page.screencastFrame',{data:jpeg8x8(1),sessionId:1,metadata:{timestamp:9.5}});
+  assert.equal(source.sample(),null,'pre-fence frame must be rejected');
+  // Post-fence moving frames emit synchronously without async PyAV hasher.
+  const f1=jpeg8x8(2),f2=jpeg8x8(3);
+  emit('Page.screencastFrame',{data:f1,sessionId:2,metadata:{timestamp:10.02}});
+  const s1=source.sample();
+  assert.equal(s1?.serial,1);assert.equal(s1?.data_base64,f1);
+  // Bit-identical frame keeps serial steady so NativeRefiner can settle.
+  emit('Page.screencastFrame',{data:f1,sessionId:3,metadata:{timestamp:10.04}});
+  assert.equal(source.sample(1),null,'identical JPEG frame must not advance serial');
+  // Next changed frame advances serial immediately.
+  emit('Page.screencastFrame',{data:f2,sessionId:4,metadata:{timestamp:10.06}});
+  const s2=source.sample(1);
+  assert.equal(s2?.serial,2);assert.equal(s2?.data_base64,f2);assert.notEqual(s2?.signature,s1?.signature);
+  // Protection change fences synchronously and rejects pre-fence frames.
+  wallNow=20_000;
+  emit('DOM.documentUpdated',{});
+  assert.equal(source.sample(),null);assert.equal(source.regionRevision,1);
+  emit('Page.screencastFrame',{data:jpeg8x8(4),sessionId:5,metadata:{timestamp:19.9}});
+  assert.equal(source.sample(),null,'frame captured before protection fence must be dropped');
+  emit('Page.screencastFrame',{data:jpeg8x8(5),sessionId:6,metadata:{timestamp:20.02}});
+  assert.equal(source.sample(2)?.serial,3);
+  // Policy replacement (e.g. Vault fill) immediately denies sample().
+  current={values:['vault-secret'],targets:[{}],unknown:false};
+  assert.equal(source.sample(),null,'Vault policy must immediately deny raw frames');
+ }finally{
+  await source.close();
+  assert.equal(handlers.size,0);
+ }
+});

@@ -70,7 +70,7 @@ impl OpenCodeClient {
 
 /// A skill-only root holds a skill OpenCode does not list, or a listed skill file is
 /// gone or holds another body than the one OpenCode retained.
-fn opencode_listing_is_stale(
+pub(crate) fn opencode_listing_is_stale(
     listed: &[NativeSkillCandidate],
     on_disk: &[NativeSkillCandidate],
 ) -> bool {

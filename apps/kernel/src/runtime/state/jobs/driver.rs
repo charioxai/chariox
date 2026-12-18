@@ -245,7 +245,7 @@ impl JobDriver {
         live.lock()
             .expect("job live")
             .insert(wake.id.clone(), cancel);
-        if !pending.record.runs_for_lease(&wake) {
+        if !pending.record.saved_only(&wake) {
             if let Err(error) = self.state.wake_sink(KIND).verified(&wake.id) {
                 live.lock().expect("job live").remove(&wake.id);
                 return Err(error);
@@ -302,7 +302,11 @@ impl KernelRuntimeState {
             let _ = driver.router.set(Arc::downgrade(router));
             // Claim the inherited jobs before the transport can start a new reload.
             // The wake scheduler may still be starting when the kernel accepts that reload.
-            for id in crate::hot_reload::job_wakes() {
+            // An owner job has no wake: its own recovery below claims it.
+            for id in crate::hot_reload::job_wakes()
+                .into_iter()
+                .filter(|id| !super::owner::is_handle(id))
+            {
                 match self.job_wake_for_recovery(&id) {
                     Ok(Some(wake))
                         if wake.kind == KIND
@@ -319,6 +323,7 @@ impl KernelRuntimeState {
                     Err(error) => tracing::warn!(%error, "could not load the inherited job's wake"),
                 }
             }
+            self.recover_owner_jobs(driver);
             crate::hot_reload::discard_unclaimed_jobs();
             self.recover_placed_jobs(driver);
         }
@@ -333,7 +338,7 @@ impl KernelRuntimeState {
         record.state = "finished".into();
         record.result = Some(result.clone());
 
-        if record.runs_for_lease(wake) {
+        if record.saved_only(wake) {
             while let Err(error) = save_record(self, record) {
                 tracing::warn!(%error, "placed job result retained for durable save");
                 tokio::time::sleep(Duration::from_secs(1)).await;

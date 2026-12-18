@@ -359,6 +359,7 @@ async fn unregistered_kernel_notices_and_copied_account_advisories_do_not_appear
             priority: crate::local::PersonInboxPriority::High,
             created_at_ms: crate::session::unix_epoch_ms(),
             read: false,
+            seen_at_ms: None,
             folded: 0,
         })
         .unwrap();
@@ -376,6 +377,7 @@ async fn unregistered_kernel_notices_and_copied_account_advisories_do_not_appear
             priority: crate::local::PersonInboxPriority::Normal,
             created_at_ms: crate::session::unix_epoch_ms(),
             read: false,
+            seen_at_ms: None,
             folded: 0,
         })
         .unwrap();
@@ -419,6 +421,7 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
         region: None,
         created_at: None,
         hard_stop_at: None,
+        billed_cost: None,
     };
     router
         .runtime_state
@@ -812,6 +815,7 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
         region: None,
         created_at: None,
         hard_stop_at: None,
+        billed_cost: None,
     };
     router
         .runtime_state
@@ -904,6 +908,7 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
             priority: crate::local::PersonInboxPriority::High,
             created_at_ms: crate::session::unix_epoch_ms(),
             read: false,
+            seen_at_ms: None,
             folded: 0,
         })
         .unwrap();
@@ -939,5 +944,453 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
     assert!(
         inbox(&router).await.is_empty(),
         "reconciling the same unchanged auth error must not resurrect a dismissed sign-in notice"
+    );
+}
+
+#[tokio::test]
+async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_clearance() {
+    use crate::local::{
+        AppNotificationRule, CallAudioRoute, CallAudit, CallCommand, CallDirection, CallEndReason,
+        CallHandler, CallRequest, CallResult, CallSnapshot, CallState, CallVoiceMode,
+        InboxCardChange, PersonInboxCardBody, PersonInboxCardOriginKind, PersonInboxDelivery,
+        SetAppNotificationRuleRequest, SetInboxCardStateRequest, BUILTIN_MAIL_APP_ID,
+        BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID,
+    };
+
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let mut session = room(DEFAULT_LOCAL_USER_ID);
+    session.set_alias(Some("Release Room".into()));
+    let session_id = session.id().to_owned();
+    app.sessions_mut().restore_session(session.clone());
+    let mut room_req = crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+        .with_owner_user_id(DEFAULT_LOCAL_USER_ID);
+    room_req.alias = Some("Reviewer".into());
+    let room_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(room_req)
+        .unwrap();
+    let mut assist_req = crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+        .with_owner_user_id(DEFAULT_LOCAL_USER_ID);
+    assist_req.alias = Some("Assistant".into());
+    let assistant_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(assist_req)
+        .unwrap();
+    app.agents_mut()
+        .activate_agent_meta_mode(assistant_agent.id(), None)
+        .unwrap();
+    let room_agent_id = room_agent.id().to_owned();
+    let assistant_agent_id = assistant_agent.id().to_owned();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+
+    // 1. Room agent notice (normal -> center_only)
+    crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &room_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Build ready".into(),
+            body: Some("All checks passed".into()),
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+
+    // 2. Assistant notice (high -> banner_and_sound)
+    crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &assistant_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Flight check-in open".into(),
+            body: None,
+            link: None,
+            priority: crate::local::PersonInboxPriority::High,
+        },
+    )
+    .unwrap();
+
+    // 3. Missed phone call (App Phone, default banner_and_sound)
+    let missed = CallSnapshot {
+        call_id: "call-missed-1".into(),
+        direction: CallDirection::Incoming,
+        number: Some("+491705550199".into()),
+        contact_name: Some("Anna".into()),
+        state: CallState::Ended {
+            reason: CallEndReason::Missed,
+        },
+        handler: CallHandler::None,
+        audio: CallAudioRoute::default(),
+        audio_owner: None,
+        started_at_ms: 1_700_000_000_000,
+        answered_at_ms: None,
+        ended_at_ms: Some(1_700_000_020_000),
+        audit: CallAudit {
+            handler_chosen_by: None,
+            ended_by: None,
+            instruction: None,
+            voice_mode: CallVoiceMode::None,
+            voice_services: Vec::new(),
+            disclosure_played: false,
+            tools_used: Vec::new(),
+            summary: None,
+            audio_kept: false,
+            guidance: Vec::new(),
+            voice_fallback: None,
+            voice_timing: None,
+            system_prompt_version: None,
+        },
+        agent_unavailable: None,
+    };
+    router.runtime_state.publish_calls(vec![missed]).await;
+
+    // 4. Incoming SMS (App Messages, default banner_and_sound)
+    router
+        .runtime_state
+        .durable_state_store()
+        .record_sms_message(crate::durable_state::StoredSmsRecord {
+            message_id: "sms-msg-1".into(),
+            thread_id: "thread-1".into(),
+            owner_user_id: DEFAULT_LOCAL_USER_ID.into(),
+            peer: "+491705550188".into(),
+            can_reply: true,
+            direction: crate::local::SmsDirection::Inbound,
+            state: crate::local::SmsDeliveryState::Received,
+            body: "On my way".into(),
+            timestamp_ms: 1_700_000_000_100,
+            read_at_ms: None,
+            sent_by: crate::local::SmsSenderKind::Peer,
+            agent_id: None,
+            session_id: None,
+            modem_sms_path: None,
+            error_code: None,
+            error_message: None,
+        })
+        .unwrap();
+    router
+        .runtime_state
+        .notify_incoming_sms(
+            DEFAULT_LOCAL_USER_ID,
+            "thread-1",
+            "sms-msg-1",
+            "Sam",
+            "On my way",
+        )
+        .await
+        .unwrap();
+
+    // 5. Mail notification (App Mail, default center_only)
+    router
+        .runtime_state
+        .raise_app_notification(
+            DEFAULT_LOCAL_USER_ID,
+            BUILTIN_MAIL_APP_ID,
+            "Mail",
+            "mail-msg-42",
+            "Alice: Contract signed",
+            Some("Attached is the PDF.".into()),
+            Some(serde_json::json!({"messageId": "mail-msg-42", "threadId": "thr-42"})),
+        )
+        .await
+        .unwrap();
+
+    let req = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
+    let cmd = KernelCommand::from_local_request("inbox-check", None, None, &req);
+    let LocalDaemonResponse::PersonInbox {
+        cards, app_rules, ..
+    } = router.dispatch(cmd, req).await.unwrap()
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert_eq!(cards.len(), 5);
+    assert!(
+        app_rules
+            .iter()
+            .any(|r| r.app_id == BUILTIN_PHONE_APP_ID
+                && r.rule == AppNotificationRule::BannerAndSound)
+    );
+    assert!(app_rules
+        .iter()
+        .any(|r| r.app_id == BUILTIN_MESSAGES_APP_ID
+            && r.rule == AppNotificationRule::BannerAndSound));
+
+    let find = |needle: &str| {
+        cards
+            .iter()
+            .find(|c| match &c.body {
+                PersonInboxCardBody::Notice(n) => n.title.contains(needle),
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("missing card containing {needle}"))
+    };
+    let room_card = find("Build ready");
+    assert_eq!(room_card.origin.kind, PersonInboxCardOriginKind::RoomAgent);
+    assert_eq!(room_card.origin.label, "Reviewer · Release Room");
+    assert_eq!(room_card.delivery, PersonInboxDelivery::CenterOnly);
+
+    let assist_card = find("Flight check-in open");
+    assert_eq!(
+        assist_card.origin.kind,
+        PersonInboxCardOriginKind::Assistant
+    );
+    assert_eq!(assist_card.origin.label, "Assistant");
+    assert_eq!(assist_card.delivery, PersonInboxDelivery::BannerAndSound);
+
+    let phone_card = find("Missed call from Anna");
+    assert_eq!(phone_card.origin.kind, PersonInboxCardOriginKind::App);
+    assert_eq!(
+        phone_card.origin.app_id.as_deref(),
+        Some(BUILTIN_PHONE_APP_ID)
+    );
+    assert_eq!(phone_card.delivery, PersonInboxDelivery::BannerAndSound);
+
+    let sms_card = find("Message from Sam");
+    assert_eq!(sms_card.origin.kind, PersonInboxCardOriginKind::App);
+    assert_eq!(
+        sms_card.origin.app_id.as_deref(),
+        Some(BUILTIN_MESSAGES_APP_ID)
+    );
+    assert_eq!(sms_card.delivery, PersonInboxDelivery::BannerAndSound);
+
+    let mail_card = find("Alice: Contract signed");
+    assert_eq!(mail_card.origin.kind, PersonInboxCardOriginKind::App);
+    assert_eq!(
+        mail_card.origin.app_id.as_deref(),
+        Some(BUILTIN_MAIL_APP_ID)
+    );
+    assert_eq!(mail_card.delivery, PersonInboxDelivery::CenterOnly);
+
+    // Mark the room notice seen via SetInboxCardState::Seen
+    let seen_req = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: vec![room_card.card_id.clone()],
+        change: InboxCardChange::Seen {},
+    });
+    let seen_cmd = KernelCommand::from_local_request("inbox-seen", None, None, &seen_req);
+    let LocalDaemonResponse::PersonInbox {
+        cards: after_seen, ..
+    } = router.dispatch(seen_cmd, seen_req).await.unwrap()
+    else {
+        panic!("expected PersonInbox");
+    };
+    let seen_room = after_seen
+        .iter()
+        .find(|c| c.card_id == room_card.card_id)
+        .unwrap();
+    match &seen_room.body {
+        PersonInboxCardBody::Notice(n) => assert!(n.seen_at_ms.is_some()),
+        _ => panic!("expected Notice"),
+    }
+
+    // Set Mail rule to BannerAndSound -> Mail delivery upgrades to BannerAndSound
+    let rule_req = LocalDaemonRequest::SetAppNotificationRule(SetAppNotificationRuleRequest {
+        app_id: BUILTIN_MAIL_APP_ID.into(),
+        rule: AppNotificationRule::BannerAndSound,
+    });
+    let rule_cmd = KernelCommand::from_local_request("rule-mail", None, None, &rule_req);
+    let LocalDaemonResponse::PersonInbox {
+        cards: after_mail_rule,
+        app_rules: updated_rules,
+        ..
+    } = router.dispatch(rule_cmd, rule_req).await.unwrap()
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert!(updated_rules
+        .iter()
+        .any(|r| r.app_id == BUILTIN_MAIL_APP_ID && r.rule == AppNotificationRule::BannerAndSound));
+    let updated_mail = after_mail_rule
+        .iter()
+        .find(|c| c.card_id == mail_card.card_id)
+        .unwrap();
+    assert_eq!(updated_mail.delivery, PersonInboxDelivery::BannerAndSound);
+
+    // Clearing Mail notification removes it from Inbox
+    assert_eq!(
+        router
+            .runtime_state
+            .clear_app_notifications(
+                DEFAULT_LOCAL_USER_ID,
+                BUILTIN_MAIL_APP_ID,
+                &["mail-msg-42".into()],
+            )
+            .unwrap(),
+        1
+    );
+    assert!(!inbox(&router)
+        .await
+        .iter()
+        .any(|c| c.card_id == mail_card.card_id));
+
+    // Phone status reports missed_count = 1; CallCommand::MarkMissedSeen drops it to 0 and clears Inbox card.
+    let terminal_caller = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    let status_req = LocalDaemonRequest::Call(CallRequest {
+        command: CallCommand::Status,
+    });
+    let mut status_cmd = KernelCommand::from_local_request("call-status", None, None, &status_req);
+    status_cmd.caller = terminal_caller.clone();
+    let LocalDaemonResponse::Call {
+        result: CallResult::Status { status },
+    } = router.dispatch(status_cmd, status_req).await.unwrap()
+    else {
+        panic!("expected CallResult::Status");
+    };
+    assert_eq!(status.missed_count, 1);
+
+    let mark_req = LocalDaemonRequest::Call(CallRequest {
+        command: CallCommand::MarkMissedSeen,
+    });
+    let mut mark_cmd = KernelCommand::from_local_request("call-seen", None, None, &mark_req);
+    mark_cmd.caller = terminal_caller;
+    let LocalDaemonResponse::Call {
+        result: CallResult::Status { status },
+    } = router.dispatch(mark_cmd, mark_req).await.unwrap()
+    else {
+        panic!("expected CallResult::Status");
+    };
+    assert_eq!(status.missed_count, 0);
+    assert!(!inbox(&router)
+        .await
+        .iter()
+        .any(|c| c.card_id == phone_card.card_id));
+}
+
+#[tokio::test]
+async fn assistant_normal_notices_and_reminders_deliver_as_banner_and_sound_while_room_normal_stays_center_only(
+) {
+    use crate::local::{
+        InboxCardChange, PersonInboxCardOriginKind, PersonInboxDelivery, PersonInboxOrigin,
+        SetInboxCardStateRequest, SetInboxMuteRequest,
+    };
+
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let mut session = room(DEFAULT_LOCAL_USER_ID);
+    session.set_alias(Some("Home".into()));
+    let session_id = session.id().to_owned();
+    app.sessions_mut().restore_session(session.clone());
+    let mut room_req = crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+        .with_owner_user_id(DEFAULT_LOCAL_USER_ID);
+    room_req.alias = Some("Reviewer".into());
+    let room_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(room_req)
+        .unwrap();
+    let mut assist_req = crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+        .with_owner_user_id(DEFAULT_LOCAL_USER_ID);
+    assist_req.alias = Some("Assistant".into());
+    let assistant_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(assist_req)
+        .unwrap();
+    app.agents_mut()
+        .activate_agent_meta_mode(assistant_agent.id(), None)
+        .unwrap();
+    let room_agent_id = room_agent.id().to_owned();
+    let assistant_agent_id = assistant_agent.id().to_owned();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+
+    // Non-assistant Room agent normal notice stays CenterOnly (§17.5).
+    let room_card_id = crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &room_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Build ready".into(),
+            body: None,
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+
+    // Assistant immediate notice and timer-fired reminder with default Normal priority both get BannerAndSound.
+    let drink_card_id = crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &assistant_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Drink water".into(),
+            body: None,
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+    let reminder_card_id = crate::runtime::person_inbox::notify_person(
+        &router.runtime_state,
+        &session,
+        &assistant_agent_id,
+        DEFAULT_LOCAL_USER_ID,
+        crate::runtime::person_inbox::PersonNotice {
+            title: "Timed reminder: stand up".into(),
+            body: Some("Your 1-minute timer fired.".into()),
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+        },
+    )
+    .unwrap();
+
+    let cards = inbox(&router).await;
+    let find = |id: &str| {
+        cards
+            .iter()
+            .find(|c| c.card_id == id)
+            .unwrap_or_else(|| panic!("missing card {id}"))
+    };
+    assert_eq!(
+        find(&room_card_id).delivery,
+        PersonInboxDelivery::CenterOnly
+    );
+    assert_eq!(
+        find(&drink_card_id).origin.kind,
+        PersonInboxCardOriginKind::Assistant
+    );
+    assert_eq!(
+        find(&drink_card_id).delivery,
+        PersonInboxDelivery::BannerAndSound,
+        "unread unmuted Assistant Normal notice must raise a live banner"
+    );
+    assert_eq!(
+        find(&reminder_card_id).delivery,
+        PersonInboxDelivery::BannerAndSound,
+        "unread unmuted Assistant timer-fired reminder must raise a live banner"
+    );
+
+    // Marking read drops delivery to CenterOnly.
+    let read_req = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: vec![drink_card_id.clone()],
+        change: InboxCardChange::Read { read: true },
+    });
+    let read_cmd = KernelCommand::from_local_request("assist-read", None, None, &read_req);
+    router.dispatch(read_cmd, read_req).await.unwrap();
+    let after_read = inbox(&router).await;
+    assert_eq!(
+        after_read
+            .iter()
+            .find(|c| c.card_id == drink_card_id)
+            .unwrap()
+            .delivery,
+        PersonInboxDelivery::CenterOnly
+    );
+
+    // Muting the Assistant drops remaining unread notice delivery to CenterOnly.
+    let mute_req = LocalDaemonRequest::SetInboxMute(SetInboxMuteRequest {
+        origin: PersonInboxOrigin {
+            session_id,
+            agent_id: assistant_agent_id,
+        },
+        muted: true,
+    });
+    let mute_cmd = KernelCommand::from_local_request("assist-mute", None, None, &mute_req);
+    router.dispatch(mute_cmd, mute_req).await.unwrap();
+    let after_mute = inbox(&router).await;
+    assert_eq!(
+        after_mute
+            .iter()
+            .find(|c| c.card_id == reminder_card_id)
+            .unwrap()
+            .delivery,
+        PersonInboxDelivery::CenterOnly
     );
 }

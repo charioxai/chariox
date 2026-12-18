@@ -553,6 +553,14 @@ impl SkillDispatchService {
         let run_id = leased_run_id(leased_agent_id);
         let compaction_revision =
             self.pending_leased_compaction(session_id, agent_id, leased_agent_id)?;
+        let held_skill_digests = service.held_skill_digests(
+            &catalog,
+            Some(project_id),
+            agent_id,
+            session_id,
+            native,
+            live_run_id.as_deref(),
+        )?;
         let mut authority = SkillTurnAuthority {
             catalog_revision: catalog.revision,
             project_id: project_id.into(),
@@ -564,13 +572,17 @@ impl SkillDispatchService {
                 .filter(|body| body.reason == SkillLoadReason::Explicit)
                 .map(|body| body.skill_id.clone())
                 .collect(),
-            body_budget_tokens: remaining.saturating_sub(context.metadata.len() as u64),
+            body_budget_tokens:
+                remaining.saturating_sub(crate::skill::resolver::conservative_tokens_for_bytes(
+                    context.metadata.len() as u64,
+                )),
             reserved_body_tokens: BTreeMap::new(),
             pending_loads: vec![],
             prompt_delivery_skill_ids: Default::default(),
             remote_roots: Default::default(),
             native_tool_loads: Default::default(),
             compaction_revision,
+            held_skill_digests,
         };
         // The worker reports a completed OpenCode `skill` tool by name; the home maps it.
         // Other harnesses never report one, so the map is inert for them.
@@ -590,7 +602,10 @@ impl SkillDispatchService {
                     body.name, body.digest, body.root, body.body
                 );
                 authority
-                    .reserve_body(&body.skill_id, wrapper.len() as u64)
+                    .reserve_body(
+                        &body.skill_id,
+                        crate::skill::resolver::conservative_tokens_for_bytes(wrapper.len() as u64),
+                    )
                     .map_err(failure)?;
             }
             authority.pending_loads.push(SkillLoadRecord {
@@ -933,6 +948,7 @@ impl SkillPromptBridge for SkillDispatchService {
                     prompt.durable_recovery_operation_id().unwrap_or("initial")
                 )
             });
+        let live_run_id = self.live_context_run_id(session_id, agent_id, run)?;
         let mut context = service.pinned_turn_from_snapshot(
             &catalog,
             Some(session.project_id()),
@@ -953,7 +969,15 @@ impl SkillPromptBridge for SkillDispatchService {
                 remaining
             },
             &generation,
-            self.live_context_run_id(session_id, agent_id, run)?,
+            live_run_id,
+        )?;
+        let held_skill_digests = service.held_skill_digests(
+            &catalog,
+            Some(session.project_id()),
+            agent_id,
+            session_id,
+            native,
+            live_run_id,
         )?;
         let same_acknowledged_context = prompt.skill_turn_authority().is_some_and(|authority| {
             authority.provider_run_id == run.id() && authority.context_generation == generation
@@ -1065,9 +1089,9 @@ impl SkillPromptBridge for SkillDispatchService {
                     room.saturating_sub(context.metadata.len()) as u64
                 }
             } else {
-                remaining
-                    .saturating_sub(context.metadata.len() as u64)
-                    .saturating_sub(extra_visible)
+                remaining.saturating_sub(crate::skill::resolver::conservative_tokens_for_bytes(
+                    (context.metadata.len() as u64).saturating_add(extra_visible),
+                ))
             },
             reserved_body_tokens: BTreeMap::new(),
             pending_loads: vec![],
@@ -1075,6 +1099,7 @@ impl SkillPromptBridge for SkillDispatchService {
             remote_roots: Default::default(),
             native_tool_loads: Default::default(),
             compaction_revision: None,
+            held_skill_digests,
         };
         if let Some(previous) = prompt
             .skill_turn_authority()
@@ -1088,6 +1113,7 @@ impl SkillPromptBridge for SkillDispatchService {
             authority.reserved_body_tokens = previous.reserved_body_tokens.clone();
             authority.pending_loads = previous.pending_loads.clone();
             authority.prompt_delivery_skill_ids = previous.prompt_delivery_skill_ids.clone();
+            authority.held_skill_digests = previous.held_skill_digests.clone();
         }
         if crate::provider::provider_descriptor_for_launch_id(run.provider())
             .is_some_and(|descriptor| descriptor.capabilities.confirms_native_skill_by_tool_call)
@@ -1112,7 +1138,10 @@ impl SkillPromptBridge for SkillDispatchService {
                     body.name, body.digest, body.root, body.body
                 );
                 authority
-                    .reserve_body(&body.skill_id, wrapper.len() as u64)
+                    .reserve_body(
+                        &body.skill_id,
+                        crate::skill::resolver::conservative_tokens_for_bytes(wrapper.len() as u64),
+                    )
                     .map_err(failure)?;
             }
             if !authority

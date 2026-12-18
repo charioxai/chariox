@@ -852,3 +852,51 @@ workflow.endpoint(n)
         serde_json::json!(["answer"])
     );
 }
+
+#[test]
+fn row253_cpu_cap_kill_reports_plain_user_reason_and_agent_cap_limit() {
+    #[cfg(target_os = "linux")]
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
+    let limits = WorkflowCodeLimitsConfig {
+        script_timeout_ms: 2_000,
+        ..Default::default()
+    };
+    // Rapid allocations keep V8 concurrent GC threads busy alongside the main
+    // thread (~1.7x CPU/wall), hitting the 2s RLIMIT_CPU cap before the 2s wall deadline.
+    let cpu_burner = r#"
+let keep = [];
+for (let i = 0; i < 1e9; i++) {
+  keep.push({ a: new Array(128).fill(i), b: String(i).repeat(16) });
+  if (keep.length > 8000) keep = keep.slice(4000);
+}
+"#;
+    let error = compile_workflow_code_javascript("ignored", cpu_burner, &limits)
+        .expect_err("CPU-burning script must fail");
+    assert_eq!(
+        error.to_string(),
+        "the workflow script used up its CPU time",
+        "person-facing reason must be plain, not raw exit 137: {error}"
+    );
+    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+    assert_eq!(mapped.code, "workflow_code_cpu_limit_exceeded");
+    assert_eq!(mapped.message, "the workflow script used up its CPU time");
+    let agent_error = crate::error::runtime_tool::message(&error);
+    assert!(
+        agent_error.contains("the workflow script used up its CPU time")
+            && agent_error.contains("RLIMIT_CPU")
+            && agent_error.contains("2s"),
+        "agent tool error must name the plain reason, CPU cap, and limit: {agent_error}"
+    );
+
+    // Other compile failures must stay unchanged.
+    let other_error =
+        compile_workflow_code_javascript("ignored", r#"throw new Error("boom syntax")"#, &limits)
+            .expect_err("script error must still fail");
+    assert!(
+        other_error.to_string().contains("boom syntax"),
+        "other failures must be unchanged: {other_error}"
+    );
+    assert!(!other_error.to_string().contains("used up its CPU time"));
+}

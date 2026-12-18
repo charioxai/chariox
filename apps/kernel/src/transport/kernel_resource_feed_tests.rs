@@ -25,6 +25,13 @@ impl Kernel {
     /// A kernel whose app `prepare` changed before its router was made; it is handed the
     /// kernel's scratch directory.
     fn with(prepare: impl FnOnce(&mut crate::DaemonApp, &std::path::Path)) -> Self {
+        Self::with_config(|_| crate::DaemonConfig::for_tests(), prepare)
+    }
+
+    fn with_config(
+        make_config: impl FnOnce(&std::path::Path) -> crate::DaemonConfig,
+        prepare: impl FnOnce(&mut crate::DaemonApp, &std::path::Path),
+    ) -> Self {
         let environment = crate::env_lock::lock();
         let root = std::env::temp_dir().join(format!(
             "chariox-resource-feed-{}-{}",
@@ -34,7 +41,8 @@ impl Kernel {
         std::fs::create_dir_all(&root).unwrap();
         let previous_home = std::env::var_os("CHARIOX_HOME");
         std::env::set_var("CHARIOX_HOME", root.join("home"));
-        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let config = make_config(&root);
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
         prepare(&mut app, &root);
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),
@@ -527,10 +535,14 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
         .answer_by_agent(
             &call_id,
             AgentBinding {
+                owner_id: "owner-1".into(),
+                live_voice: Default::default(),
                 session_id: "room".into(),
                 agent_id: "agent".into(),
                 instruction: "Take a message".into(),
                 opening: None,
+                context: Default::default(),
+                system_prompt_additions: None,
             },
             CallActor::Person {
                 client: "web".into(),
@@ -560,6 +572,53 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
 
     // A snapshot change between utterances must neither replay the greeting nor renumber speech.
     conversation.note("Waiting for a message");
+    conversation.caller_partial("This is");
+    let draft = next_line(&mut events).await;
+    assert_eq!(draft["line"]["seq"], 3);
+    assert_eq!(draft["line"]["final"], false);
+    assert_eq!(draft["line"]["text"], "This is");
+    assert!(
+        conversation.lines_after(2).is_empty(),
+        "a partial must not reach history or the agent"
+    );
+    conversation.caller_partial("This is Anna");
+    let update = next_line(&mut events).await;
+    assert_eq!(update["line"]["seq"], 3);
+    assert_eq!(update["line"]["text"], "This is Anna");
+    conversation.note("Still listening");
+    // A reconnect must not advance past the pending caller line to the later note.
+    let read = |after_seq| {
+        let request = LocalDaemonRequest::Call(crate::local::CallRequest {
+            command: crate::local::CallCommand::Read {
+                call_id: call_id.clone(),
+                after_seq,
+            },
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            format!("read-transcript-{after_seq}"),
+            KernelCommandSource::RelayClient,
+            owner(),
+            None,
+            None,
+            &request,
+        );
+        let router = kernel.router.clone();
+        async move {
+            let crate::local::LocalDaemonResponse::Call {
+                result:
+                    crate::local::CallResult::Call {
+                        lines, next_seq, ..
+                    },
+            } = router.dispatch(command, request).await.unwrap()
+            else {
+                panic!("expected the transcript");
+            };
+            (lines, next_seq)
+        }
+    };
+    let (page, cursor) = read(0).await;
+    assert_eq!(cursor, 2, "a read skipped past the provisional caption");
+    assert_eq!(page.len(), 2);
     calls
         .test_voice()
         .caller_says("This is Anna. Please call me back about Friday.");
@@ -567,9 +626,107 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
     assert_eq!(reply["call_id"], call_id);
     assert_eq!(reply["line"]["speaker"], "caller");
     assert_eq!(reply["line"]["seq"], 3);
+    assert_eq!(reply["line"]["final"], true);
+    assert_eq!(
+        reply["line"]["text"],
+        "This is Anna. Please call me back about Friday."
+    );
     assert_eq!(reply["line"], json!(calls.lines(&call_id, 2)[0]));
+    let (page, cursor) = read(cursor).await;
+    assert_eq!(cursor, 4);
+    assert_eq!(page.len(), 2);
+    assert_eq!(reply["line"], json!(page[0]));
+    assert_eq!(page[1].text, "Still listening");
     calls
         .agent_hang_up(&call_id, None, "A message from Anna")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn calls_feed_clears_tentative_caller_caption_on_empty_transcript() {
+    use crate::calls::{watcher::ModemSignal, AgentBinding};
+    use crate::local::CallActor;
+
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    runtime.reconcile_calls(ModemSignal::Modems).await;
+    let calls = runtime.calls();
+    let (modem, _) = calls.test_parts();
+    modem.simulate_incoming_call("0", "+491701234568").unwrap();
+    runtime.reconcile_calls(ModemSignal::Calls).await;
+    let call_id = calls.open_calls()[0].call_id.clone();
+    let (inbox, mut events) = kernel.feed();
+    assert!(
+        submit_watch_set(&inbox, vec![watch("calls", None)], owner())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    next_change(&mut events).await;
+
+    let (answered, conversation) = calls
+        .answer_by_agent(
+            &call_id,
+            AgentBinding {
+                owner_id: "owner".into(),
+                live_voice: Default::default(),
+                session_id: "room".into(),
+                agent_id: "agent".into(),
+                instruction: "Take a message".into(),
+                opening: None,
+                context: Default::default(),
+                system_prompt_additions: None,
+            },
+            CallActor::Person {
+                client: "web".into(),
+            },
+        )
+        .await
+        .unwrap();
+    runtime.publish_calls(vec![answered]).await;
+
+    async fn next_line(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> Value {
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                let event = serde_json::to_value(events.recv().await.unwrap()).unwrap();
+                if event["event"] == "call_transcript" {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("expected a live call_transcript event")
+    }
+
+    let greeting = next_line(&mut events).await;
+    assert_eq!(greeting["line"]["seq"], 1);
+
+    conversation.caller_partial("Uh");
+    let draft = next_line(&mut events).await;
+    assert_eq!(draft["line"]["seq"], 2);
+    assert_eq!(draft["line"]["final"], false);
+    assert_eq!(draft["line"]["text"], "Uh");
+
+    // EmptyTranscript clears the tentative caption; the feed must notify connected clients.
+    conversation.clear_partial();
+    let cleared = next_line(&mut events).await;
+    assert_eq!(cleared["call_id"], call_id);
+    assert_eq!(cleared["line"]["speaker"], "caller");
+    assert_eq!(cleared["line"]["seq"], 2);
+    assert_eq!(cleared["line"]["final"], true);
+    assert_eq!(cleared["line"]["text"], "");
+
+    // Next real caller utterance advances cleanly to seq 3 without replaying earlier lines.
+    calls.test_voice().caller_says("Hello there");
+    let next = next_line(&mut events).await;
+    assert_eq!(next["line"]["speaker"], "caller");
+    assert_eq!(next["line"]["seq"], 3);
+    assert_eq!(next["line"]["final"], true);
+    assert_eq!(next["line"]["text"], "Hello there");
+
+    calls
+        .agent_hang_up(&call_id, None, "Caller greeted")
         .await
         .unwrap();
 }
@@ -716,6 +873,135 @@ fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     assert_eq!(lease_end(&json!({ "credentials": [] })), None);
 }
 
+#[tokio::test]
+async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
+    let kernel = Kernel::new();
+    let mut feed = Feed {
+        router: Arc::clone(&kernel.router),
+        source: KernelCommandSource::RelayClient,
+        caller: None,
+        same_computer: false,
+        watched: BTreeMap::new(),
+        following: BTreeMap::new(),
+        reads: 0,
+        transcript_sequences: None,
+    };
+    let now_ms = 1_797_588_000_000_u64;
+    let expired_ms = now_ms - 5_000;
+    let now_instant = Instant::now();
+    feed.watched.insert(
+        FeedResource::VaultStatus,
+        Watched {
+            resource: "vault_status".into(),
+            params: json!({}),
+            revision: "rev-vault".into(),
+            lease_ends_at_ms: Some(expired_ms),
+            lease_refreshed_at_ms: None,
+        },
+    );
+    feed.watched.insert(
+        FeedResource::AppInstallations { session_id: None },
+        Watched {
+            resource: "app_installations".into(),
+            params: json!({}),
+            revision: "rev-apps".into(),
+            lease_ends_at_ms: None,
+            lease_refreshed_at_ms: None,
+        },
+    );
+
+    // Before expiry is handled, next_lease_end arms once.
+    assert!(feed.next_lease_end_at(now_ms, now_instant).is_some());
+
+    // Expiry selects ONLY the expired resource, never unrelated AppInstallations.
+    let expired = feed.take_expired_lease_resources(now_ms);
+    assert_eq!(expired, vec![FeedResource::VaultStatus]);
+
+    // If the refreshed payload still reports the same expired lease timestamp,
+    // the feed must NOT re-arm a 50 ms busy-loop.
+    assert_eq!(feed.next_lease_end_at(now_ms, now_instant), None);
+    assert!(feed.take_expired_lease_resources(now_ms).is_empty());
+
+    // A genuinely new future lease timestamp resets the guard and arms cleanly.
+    let future_ms = now_ms + 30_000;
+    let watched = feed.watched.get_mut(&FeedResource::VaultStatus).unwrap();
+    if watched.lease_ends_at_ms != Some(future_ms) {
+        watched.lease_ends_at_ms = Some(future_ms);
+        watched.lease_refreshed_at_ms = None;
+    }
+    let next = feed.next_lease_end_at(now_ms, now_instant).unwrap();
+    assert_eq!(
+        next,
+        now_instant + Duration::from_millis(30_000) + LEASE_END_GRACE
+    );
+}
+
+#[tokio::test]
+async fn app_installations_feed_refresh_verifies_release_archive_once() {
+    let kernel = Kernel::with(|app, _| {
+        crate::durable_state::app_state::fixture_staged_inbox_installation(
+            &app.durable_state_store(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        );
+    });
+    let store = kernel.router.runtime_state().durable_state_store().clone();
+    let (inbox, mut events) = kernel.feed();
+    let caller = owner();
+    let refused = submit_watch_set(
+        &inbox,
+        vec![watch("app_installations", None)],
+        caller.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"]["installations"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "owner must see the installed App in app_installations"
+    );
+    assert_eq!(store.active_release_verify_count(), 1);
+
+    // Trigger repeated feed refreshes + direct ListAppInstallations calls:
+    // the signed .cxapp archive must not be re-read or re-verified.
+    for i in 0..5 {
+        kernel.router.kernel_resource_changes().notify();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let list = LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
+            session_id: None,
+            after: None,
+            limit: Some(50),
+        });
+        let resp = kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    format!("list-apps-{i}"),
+                    KernelCommandSource::RelayClient,
+                    caller.clone(),
+                    None,
+                    None,
+                    &list,
+                ),
+                list,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            resp,
+            crate::local::LocalDaemonResponse::AppInstallationsListed { .. }
+        ));
+    }
+    assert_eq!(
+        store.active_release_verify_count(),
+        1,
+        "repeated feed refreshes and ListAppInstallations calls must reuse the verified cache"
+    );
+}
+
 #[test]
 fn only_resource_changing_commands_signal_the_feed() {
     for changing in [
@@ -730,14 +1016,97 @@ fn only_resource_changing_commands_signal_the_feed() {
     }
     for unrelated in [
         "credential.list",
+        "credential_list",
         "credential_vault.status",
+        "credential_vault_status",
+        "vault.item_get",
         "provider_account.list",
+        "provider_account.profile_status",
+        "machine_file.folder_sync_list",
+        "machine_file.folder_sync_status",
         "kernel_browser",
         "prompt.submit",
         "app.user_view.call",
     ] {
         assert!(!may_change_resources(unrelated), "{unrelated}");
     }
+}
+
+#[tokio::test]
+async fn resource_feed_read_never_self_notifies_kernel_resource_changes() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let request = LocalDaemonRequest::GetCredentialVaultStatus(GetCredentialVaultStatusRequest);
+    let mut command = KernelCommand::from_local_request_with_caller(
+        "kernel-resources-self-notify-guard",
+        KernelCommandSource::RelayClient,
+        owner(),
+        None,
+        None,
+        &request,
+    );
+    // Simulate a future FeedResource read whose command_type accidentally
+    // matches `CHANGING_COMMANDS` (e.g. an underscore read suffix): feed reads
+    // must never self-notify `kernel_resource_changes`.
+    command.command_type = "credential_vault.synthetic_read".into();
+    assert!(may_change_resources(&command.command_type));
+
+    kernel
+        .router
+        .dispatch_resource_feed_read(command.clone(), request.clone())
+        .await
+        .expect("resource feed read should succeed");
+    assert!(
+        !changes.has_changed().unwrap(),
+        "Feed::dispatch reads must never self-notify kernel_resource_changes"
+    );
+
+    kernel
+        .router
+        .dispatch(command, request)
+        .await
+        .expect("ordinary dispatch should succeed");
+    assert!(
+        changes.has_changed().unwrap(),
+        "ordinary changing commands must still notify kernel_resource_changes"
+    );
+}
+
+#[tokio::test]
+async fn person_doc_feed_reads_sequence_without_durable_write_transaction() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty());
+    let (_, initial) = next_change(&mut events).await;
+    assert_eq!(initial["snapshot"]["data"]["sequence"], 0);
+
+    // A real SyncPersonDoc write advances the sequence via the durable writer.
+    kernel.sync_person_doc(100).await;
+    let (_, updated) = next_change(&mut events).await;
+    assert!(
+        updated["snapshot"]["data"]["sequence"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Repeated feed refreshes must read MAX(sequence) without invoking the
+    // durable writer's BEGIN IMMEDIATE merge path.
+    let before_merges = crate::durable_state::DurableKernelStateStore::person_doc_merge_tx_count();
+    for _ in 0..5 {
+        kernel.router.kernel_resource_changes().notify();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        crate::durable_state::DurableKernelStateStore::person_doc_merge_tx_count(),
+        before_merges,
+        "FeedResource::PersonDoc refreshes must not enqueue BEGIN IMMEDIATE merge transactions"
+    );
 }
 
 #[test]
@@ -1332,7 +1701,7 @@ mod device {
         let (inbox, mut events) = kernel.feed();
         let unknown = KernelResourceWatch {
             resource: "device_area".into(),
-            params: json!({ "area": "camera" }),
+            params: json!({ "area": "toaster" }),
             known_revision: None,
         };
         let refused = submit_watch_set(
@@ -1372,7 +1741,7 @@ mod device {
             codes,
             [
                 ("power", "device_bus_unavailable"),
-                ("camera", "invalid_params")
+                ("toaster", "invalid_params")
             ],
             "a refused watch carries the request's own code, never an empty snapshot"
         );
@@ -1531,5 +1900,1310 @@ mod device {
         .await
         .unwrap();
         assert!(after_refused.is_empty(), "{after_refused:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_feed_scrubs_inbox_and_messages_and_pushes_notification_counts_only() {
+        let kernel = Kernel::new();
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_owned();
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal-r1156")
+            .await;
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone-r1156".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(owner.clone()),
+                public_key_thumbprint: Some("phone-r1156-feed".into()),
+            }));
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint("phone-r1156-feed");
+
+        // Configure PIN and lock.
+        for req in [
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("2580"),
+                }),
+            }),
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+            }),
+        ] {
+            kernel
+                .router
+                .dispatch(
+                    KernelCommand::from_local_request_with_caller(
+                        "setup-lock",
+                        KernelCommandSource::LocalCli,
+                        terminal.clone(),
+                        None,
+                        None,
+                        &req,
+                    ),
+                    req,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Add a private inbox notice with secret content.
+        kernel
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .replace_person_notice(crate::durable_state::StoredNotice {
+                card_id: "feed-secret-card".into(),
+                owner_user_id: owner.clone(),
+                session_id: String::new(),
+                agent_id: "device:battery".into(),
+                title: "PRIVATE_LOCK_SECRET_TITLE".into(),
+                body: Some("PRIVATE_LOCK_SECRET_BODY".into()),
+                link: None,
+                priority: crate::local::PersonInboxPriority::High,
+                created_at_ms: crate::session::unix_epoch_ms(),
+                read: false,
+                seen_at_ms: None,
+                folded: 0,
+            })
+            .unwrap();
+
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![
+                area("lock", None),
+                watch("person_inbox", None),
+                watch("calls", None),
+                watch("messages", None),
+                watch("vault_entries", None),
+            ],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        let refused_names: Vec<_> = refused
+            .iter()
+            .map(|r| (r.resource.as_str(), r.code.as_str()))
+            .collect();
+        assert_eq!(refused_names, [("vault_entries", "device_locked")]);
+
+        // Collect initial snapshots for lock, person_inbox, calls, messages: none may contain
+        // private notice title or body!
+        let mut saw_lock = false;
+        let mut saw_inbox = false;
+        for _ in 0..4 {
+            let (_revision, body) = next_change(&mut phone_events).await;
+            let raw = serde_json::to_string(&body).unwrap();
+            assert!(
+                !raw.contains("PRIVATE_LOCK_SECRET_TITLE")
+                    && !raw.contains("PRIVATE_LOCK_SECRET_BODY"),
+                "locked feed leaked private notice: {raw}"
+            );
+            let data = &body["snapshot"]["data"];
+            if data["result"]["op"] == "lock" {
+                saw_lock = true;
+                assert_eq!(data["result"]["lock"]["locked"], true);
+                assert!(data["result"]["lock"]["notifications"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()));
+            } else if data.get("cards").is_some() {
+                saw_inbox = true;
+                assert_eq!(data["cards"], serde_json::json!([]));
+            }
+        }
+        assert!(saw_lock && saw_inbox);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_device_area_lock_projects_redacted_sms_and_high_notices_and_respects_dnd() {
+        let kernel = Kernel::new();
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint("phone-lock-notif-thumbprint");
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("phone-lock-notif-thumbprint".into()),
+            }));
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+
+        let dispatch_local = |id: &str, request: LocalDaemonRequest, caller: KernelCaller| {
+            let router = Arc::clone(&kernel.router);
+            let cmd = KernelCommand::from_local_request_with_caller(
+                id,
+                KernelCommandSource::LocalCli,
+                caller,
+                None,
+                None,
+                &request,
+            );
+            async move { router.dispatch(cmd, request).await }
+        };
+
+        dispatch_local(
+            "set-pin",
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("2580"),
+                }),
+            }),
+            terminal.clone(),
+        )
+        .await
+        .unwrap();
+        dispatch_local(
+            "lock-now",
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+            }),
+            terminal.clone(),
+        )
+        .await
+        .unwrap();
+
+        // The locked device screen follows device_area(lock); its scrubbed Inbox and Messages watches
+        // are row 1156's (`locked_feed_scrubs_inbox_and_messages_and_pushes_notification_counts_only`).
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None)],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, initial_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            initial_body["snapshot"]["data"]["result"]["lock"]["locked"],
+            true
+        );
+        assert_eq!(
+            initial_body["snapshot"]["data"]["result"]["lock"]["do_not_disturb"],
+            false
+        );
+        assert!(
+            initial_body["snapshot"]["data"]["result"]["lock"]["cards"].is_null(),
+            "empty cards list is omitted"
+        );
+
+        // Incoming private SMS arrives: device_area(lock) pushes redacted generic notice with opaque card_id and zero sender/body leak.
+        // An incoming text is stored before its notice is raised.
+        kernel
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .record_sms_message(crate::durable_state::StoredSmsRecord {
+                message_id: "sms-msg-1".into(),
+                thread_id: "thread-1".into(),
+                owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                peer: "Mom".into(),
+                can_reply: true,
+                direction: crate::local::SmsDirection::Inbound,
+                state: crate::local::SmsDeliveryState::Received,
+                body: "Secret gate code 9988".into(),
+                timestamp_ms: crate::session::unix_epoch_ms(),
+                read_at_ms: None,
+                sent_by: crate::local::SmsSenderKind::Peer,
+                agent_id: None,
+                session_id: None,
+                modem_sms_path: None,
+                error_code: None,
+                error_message: None,
+            })
+            .unwrap();
+        kernel
+            .router
+            .runtime_state()
+            .notify_incoming_sms(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "thread-1",
+                "sms-msg-1",
+                "Mom",
+                "Secret gate code 9988",
+            )
+            .await
+            .unwrap();
+        let (_, sms_body) = next_change(&mut phone_events).await;
+        let sms_json = sms_body.to_string();
+        assert!(
+            !sms_json.contains("Mom")
+                && !sms_json.contains("9988")
+                && !sms_json.contains("thread-1")
+                && !sms_json.contains(crate::session::DEFAULT_LOCAL_USER_ID),
+            "locked screen feed must never leak private SMS sender, body, owner, or thread id: {sms_json}"
+        );
+        let cards = sms_body["snapshot"]["data"]["result"]["lock"]["cards"]
+            .as_array()
+            .expect("cards array present");
+        assert_eq!(cards.len(), 1);
+        let card_id = cards[0]["card_id"].as_str().expect("opaque card_id");
+        assert_eq!(card_id.len(), 32);
+        assert_eq!(cards[0]["kind"], "message");
+        assert_eq!(cards[0]["title"], "New message");
+        assert_eq!(cards[0]["body"], "Unlock to view");
+
+        // Remote DND suppresses cards on device_area(lock) immediately.
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-thumbprint".into()),
+            }));
+        let dnd_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Notifications(
+                crate::local::NotificationsCommand::SetDoNotDisturb { enabled: true },
+            ),
+        });
+        let dnd_cmd = KernelCommand::from_local_request_with_caller(
+            "dnd-on",
+            KernelCommandSource::RelayClient,
+            remote_owner.clone(),
+            None,
+            None,
+            &dnd_req,
+        );
+        kernel.router.dispatch(dnd_cmd, dnd_req).await.unwrap();
+        let (_, dnd_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            dnd_body["snapshot"]["data"]["result"]["lock"]["do_not_disturb"],
+            true
+        );
+        assert!(
+            dnd_body["snapshot"]["data"]["result"]["lock"]["cards"].is_null(),
+            "DND hides lock-screen cards"
+        );
+
+        // Turning DND off restores visibility; remote read clearance removes the SMS card.
+        let dnd_off_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Notifications(
+                crate::local::NotificationsCommand::SetDoNotDisturb { enabled: false },
+            ),
+        });
+        let dnd_off_cmd = KernelCommand::from_local_request_with_caller(
+            "dnd-off",
+            KernelCommandSource::RelayClient,
+            remote_owner,
+            None,
+            None,
+            &dnd_off_req,
+        );
+        kernel
+            .router
+            .dispatch(dnd_off_cmd, dnd_off_req)
+            .await
+            .unwrap();
+        let (_, restored_body) = next_change(&mut phone_events).await;
+        assert_eq!(
+            restored_body["snapshot"]["data"]["result"]["lock"]["cards"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Another client reads the thread: no unread text is left, so the notice clears.
+        kernel
+            .router
+            .runtime_state()
+            .durable_state_store()
+            .mark_sms_thread_read(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "thread-1",
+                None,
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
+        kernel
+            .router
+            .runtime_state()
+            .clear_thread_sms_notice(crate::session::DEFAULT_LOCAL_USER_ID, "thread-1")
+            .unwrap();
+        let (_, cleared_body) = next_change(&mut phone_events).await;
+        assert!(
+            cleared_body["snapshot"]["data"]["result"]["lock"]["cards"].is_null(),
+            "remote read clearance removes SMS card from device_area(lock)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_device_screen_gets_redacted_sms_until_another_client_reads_it() {
+        let kernel = Kernel::new();
+        let phone_thumbprint = "phone-browser-thumbprint-sms-lock-test";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-browser-thumbprint".into()),
+            }));
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+
+        let set_pin = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "set-pin-sms",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &set_pin,
+                ),
+                set_pin,
+            )
+            .await
+            .unwrap();
+        let lock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "lock-sms",
+                    KernelCommandSource::LocalCli,
+                    terminal,
+                    None,
+                    None,
+                    &lock_req,
+                ),
+                lock_req,
+            )
+            .await
+            .unwrap();
+
+        // The locked device screen follows device_area(lock) (its scrubbed Inbox and Messages
+        // watches are row 1156's).
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None)],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, body) = next_change(&mut phone_events).await;
+        assert_eq!(body["snapshot"]["data"]["result"]["lock"]["locked"], true);
+
+        let state = kernel.router.runtime_state();
+        let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+            "private-modem",
+        ));
+        state.set_messages_backend(backend.clone());
+        let peer = "PrivateSender";
+        let item = backend.push_incoming(peer, "private text", 1_700_000_010_000);
+        let incoming = state
+            .messages_service()
+            .ingest_modem_sms(&state.kernel_owner_user_id(), item)
+            .await
+            .unwrap()
+            .unwrap();
+        let thread_id = incoming.thread.thread_id.clone();
+        state.handle_incoming_sms_event(incoming).await;
+
+        // Only the generic indicator may change. The normal Messages feed stays refused.
+        let (_, notice) = next_change(&mut phone_events).await;
+        let cards = notice["snapshot"]["data"]["result"]["lock"]["cards"]
+            .as_array()
+            .expect("lock cards");
+        assert_eq!(cards.len(), 1);
+        let id = cards[0]["card_id"].as_str().expect("opaque card id");
+        assert!(
+            !id.is_empty()
+                && !id.contains(&thread_id)
+                && !id.contains(&state.kernel_owner_user_id())
+        );
+        let created = cards[0]["created_at_ms"]
+            .as_u64()
+            .expect("notification time");
+        let mut expected = body.clone();
+        expected["snapshot"]["data"]["result"]["lock"]["cards"] = json!([{
+            "card_id": id,
+            "kind": "message",
+            "title": "New message",
+            "body": "Unlock to view",
+            "created_at_ms": created,
+        }]);
+        // Row 1156's counts come with it: a count, a kind and a time, never words.
+        let counts = notice["snapshot"]["data"]["result"]["lock"]["notifications"].clone();
+        assert!(counts
+            .as_array()
+            .is_some_and(
+                |counts| counts
+                    .iter()
+                    .all(|count| count.as_object().is_some_and(|fields| fields
+                        .keys()
+                        .all(|key| ["kind", "count", "latest_at_ms"].contains(&key.as_str()))))
+            ));
+        expected["snapshot"]["data"]["result"]["lock"]["notifications"] = counts;
+        assert_eq!(notice, expected);
+        assert!(!notice.to_string().contains(peer));
+        assert!(!notice.to_string().contains("private text"));
+
+        let (reconnected, mut resumed) = kernel.feed();
+        assert!(submit_watch_set(
+            &reconnected,
+            vec![area("lock", None)],
+            device_screen.clone()
+        )
+        .await
+        .unwrap()
+        .is_empty());
+        assert_eq!(next_change(&mut resumed).await.1, expected);
+
+        let read = LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::MarkRead {
+                thread_id,
+                up_to_seq: None,
+            },
+        });
+        let mut command = KernelCommand::from_local_request_with_caller(
+            "read-on-desktop",
+            KernelCommandSource::RelayClient,
+            remote_owner,
+            None,
+            None,
+            &read,
+        );
+        command.same_computer = false;
+        kernel.router.dispatch(command, read).await.unwrap();
+        assert_eq!(next_change(&mut phone_events).await.1, body);
+        assert_eq!(next_change(&mut resumed).await.1, body);
+    }
+
+    #[tokio::test]
+    async fn row_1347_browser_audio_streams_remote_opus_skips_same_computer_and_detaches_on_disconnect(
+    ) {
+        use base64::Engine as _;
+
+        let kernel = Kernel::new();
+        let runtime = kernel.router.runtime_state();
+        let fixture_dir = crate::test_support::TestTempDir::new("browser-audio-feed");
+        runtime.install_kernel_browser_fixture(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            fixture_dir.path(),
+        );
+
+        let audio_watch = KernelResourceWatch {
+            resource: "browser_audio".to_string(),
+            params: json!({ "tab_id": "host-tab-fixture", "generation": 1 }),
+            known_revision: None,
+        };
+
+        // 1. Collaborator cannot watch browser_audio.
+        let (collab_inbox, _collab_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &collab_inbox,
+            vec![audio_watch.clone()],
+            collaborator(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            refused.len(),
+            1,
+            "collaborator must be refused browser_audio"
+        );
+        assert_eq!(refused[0].code, "browser_audio_watch_refused");
+
+        // 2. Same-computer owner gets local_audio and never starts host tabCapture (preserves row 1346 local audio).
+        let (local_inbox, mut local_events) = kernel.feed();
+        let refused =
+            submit_watch_set_with_locality(&local_inbox, vec![audio_watch.clone()], owner(), true)
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, local_body) = next_change(&mut local_events).await;
+        assert_eq!(local_body["snapshot"]["data"]["kind"], "local_audio");
+        assert_eq!(local_body["snapshot"]["data"]["tab_id"], "host-tab-fixture");
+        assert!(
+            !fixture_dir.path().join("audio-subscribes").exists(),
+            "same_computer viewer must not subscribe to host tabCapture"
+        );
+        drop(local_inbox);
+
+        // 3. Remote owner gets ready metadata, then live Opus frames pushed from the browser host.
+        let (remote_inbox, mut remote_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &remote_inbox,
+            vec![audio_watch.clone()],
+            owner(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+
+        let (_, ready_body) = next_change(&mut remote_events).await;
+        assert_eq!(ready_body["snapshot"]["data"]["kind"], "ready");
+        assert_eq!(ready_body["snapshot"]["data"]["codec"], "opus");
+        assert_eq!(ready_body["snapshot"]["data"]["sample_rate_hz"], 48_000);
+        assert_eq!(ready_body["snapshot"]["data"]["channels"], 2);
+
+        let opus_bytes = b"OpusTestPacket1347";
+        let opus_b64 = base64::engine::general_purpose::STANDARD.encode(opus_bytes);
+        std::fs::write(fixture_dir.path().join("audio-frame.b64"), &opus_b64).unwrap();
+        let (_, frame_body) = next_change(&mut remote_events).await;
+        assert_eq!(frame_body["snapshot"]["data"]["kind"], "frame");
+        assert_eq!(frame_body["snapshot"]["data"]["codec"], "opus");
+        assert_eq!(frame_body["snapshot"]["data"]["sample_rate_hz"], 48_000);
+        assert_eq!(frame_body["snapshot"]["data"]["data_base64"], opus_b64);
+
+        // 4. Retaining browser_audio in a replacement watch set keeps the same subscription without re-subscribing.
+        let refused = submit_watch_set_with_locality(
+            &remote_inbox,
+            vec![audio_watch.clone(), watch("vault_status", None)],
+            owner(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let subscribes =
+            std::fs::read_to_string(fixture_dir.path().join("audio-subscribes")).unwrap();
+        assert_eq!(
+            subscribes.lines().count(),
+            1,
+            "retaining browser_audio across watch-set replacement must not re-subscribe"
+        );
+
+        // 5. Removing browser_audio immediately unsubscribes on the browser host.
+        let refused = submit_watch_set_with_locality(&remote_inbox, vec![], owner(), false)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !fixture_dir.path().join("audio-unsubscribes").exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "removing browser_audio watch must call audio_unsubscribe on host"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(remote_inbox);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_screen_evicts_active_voice_conversation_watch_and_refuses_resubscribe() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stand_in_addr = stand_in.local_addr().unwrap();
+        let (push_tx, mut push_rx) = mpsc::unbounded_channel::<Value>();
+        stand_in.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(stand_in).unwrap();
+        let stand_in_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            loop {
+                tokio::select! {
+                    frame = ws.next() => {
+                        if frame.is_none() {
+                            break;
+                        }
+                    }
+                    outgoing = push_rx.recv() => {
+                        let Some(payload) = outgoing else { break };
+                        if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let workspace = crate::test_support::TestWorktree::new("feed-lock-voice");
+        let mut session_id = String::new();
+        let mut agent_id = String::new();
+        let mut vault_path = String::new();
+        let kernel = Kernel::with_config(
+            |root| {
+                let path = root.join("vault.json");
+                crate::secret::create_chariox_encrypted_vault_for_test(
+                    &path,
+                    "synthetic-passphrase",
+                )
+                .unwrap();
+                vault_path = path.display().to_string();
+                crate::secret::unlock_chariox_encrypted_vault(
+                    &path,
+                    "synthetic-passphrase",
+                    crate::secret::VaultUnlockLease::KernelShutdown,
+                )
+                .unwrap();
+                std::env::set_var(
+                    "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+                    format!("ws://{stand_in_addr}/v1/realtime"),
+                );
+                let mut config = crate::DaemonConfig::for_tests();
+                config.user_config.credential_vault = crate::config::UserCredentialVaultConfig {
+                    backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
+                    service: "feed-lock-voice".into(),
+                    path: vault_path.clone(),
+                    ..Default::default()
+                };
+                config
+            },
+            |app, _| {
+                std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
+                let (session, agent) = crate::app::KernelSessionService::new(app)
+                    .create_session(workspace.session_request())
+                    .unwrap();
+                session_id = session.id().to_owned();
+                agent_id = agent.id().to_owned();
+            },
+        );
+        let vault = kernel.router.runtime_state().credential_vault_config();
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
+            .unwrap()
+            .set_vault_secret(
+                &crate::voice_capabilities::duplex_vault_key(
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    "openai",
+                ),
+                "synthetic-live-voice-key",
+            )
+            .unwrap();
+
+        let phone_thumbprint = "phone-voice-lock-thumbprint";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let remote_owner =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-laptop".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some("laptop-voice-thumbprint".into()),
+            }));
+        let terminal = kernel
+            .router
+            .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+            .await;
+
+        let set_pin = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "set-pin-voice",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &set_pin,
+                ),
+                set_pin,
+            )
+            .await
+            .unwrap();
+
+        // Start a live conversation from the remote owner so it remains active when the phone
+        // screen locks, proving the phone screen's own watch is evicted independently while the
+        // remote owner keeps streaming.
+        let start_req =
+            LocalDaemonRequest::VoiceConversation(crate::local::VoiceConversationRequest {
+                command: crate::local::VoiceConversationCommand::Start {
+                    target: crate::local::VoiceConversationTarget {
+                        session_id: session_id.clone(),
+                        agent_id: agent_id.clone(),
+                    },
+                },
+            });
+        let mut start_cmd = KernelCommand::from_local_request_with_caller(
+            "start-remote-voice",
+            KernelCommandSource::RelayClient,
+            remote_owner.clone(),
+            None,
+            None,
+            &start_req,
+        );
+        start_cmd.same_computer = false;
+        let crate::local::LocalDaemonResponse::VoiceConversation {
+            result: crate::local::VoiceConversationResult::Conversation { conversation },
+        } = kernel.router.dispatch(start_cmd, start_req).await.unwrap()
+        else {
+            panic!("expected started voice conversation");
+        };
+
+        let voice_watch = KernelResourceWatch {
+            resource: crate::local::VOICE_CONVERSATION_RESOURCE.into(),
+            params: json!({ "conversation_id": conversation.conversation_id }),
+            known_revision: None,
+        };
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let (laptop_inbox, mut laptop_events) = kernel.feed();
+        let phone_refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None), voice_watch.clone()],
+            device_screen.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(phone_refused.is_empty(), "{phone_refused:?}");
+        let laptop_refused = submit_watch_set(
+            &laptop_inbox,
+            vec![voice_watch.clone()],
+            remote_owner.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(laptop_refused.is_empty(), "{laptop_refused:?}");
+
+        // Drain initial snapshots: lock + voice Ready on phone, voice Ready on laptop.
+        let mut phone_ready = false;
+        for _ in 0..2 {
+            let (_, body) = next_change(&mut phone_events).await;
+            if body["snapshot"]["data"]["kind"] == "ready" {
+                phone_ready = true;
+            }
+        }
+        assert!(phone_ready);
+        let (_, laptop_initial) = next_change(&mut laptop_events).await;
+        assert_eq!(laptop_initial["snapshot"]["data"]["kind"], "ready");
+
+        // Before lock: both phone and laptop receive downlink audio + caption frames.
+        push_tx
+            .send(json!({ "type": "response.output_audio.delta", "delta": "AQIDBA==" }))
+            .unwrap();
+        push_tx
+            .send(json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "Before lock caption."
+            }))
+            .unwrap();
+        async fn wait_voice_caption(
+            events: &mut mpsc::UnboundedReceiver<KernelEvent>,
+            expected: &str,
+        ) {
+            let mut saw_audio = false;
+            let mut saw_caption = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !(saw_audio && saw_caption) {
+                    let event = events.recv().await.expect("feed open");
+                    if let KernelEvent::KernelResourceChanged { resource, body, .. } = event {
+                        if resource != crate::local::VOICE_CONVERSATION_RESOURCE {
+                            continue;
+                        }
+                        let raw = serde_json::to_value(&body).unwrap();
+                        let kind = raw["snapshot"]["data"]["kind"].as_str();
+                        if kind == Some("audio") {
+                            saw_audio = true;
+                        } else if kind == Some("caption")
+                            && raw["snapshot"]["data"]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(expected))
+                        {
+                            saw_caption = true;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected audio and caption `{expected}`"));
+        }
+        wait_voice_caption(&mut phone_events, "Before lock caption.").await;
+        wait_voice_caption(&mut laptop_events, "Before lock caption.").await;
+
+        // Engage the device screen lock mid-conversation.
+        let lock_req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        });
+        kernel
+            .router
+            .dispatch(
+                KernelCommand::from_local_request_with_caller(
+                    "lock-mid-voice",
+                    KernelCommandSource::LocalCli,
+                    terminal,
+                    None,
+                    None,
+                    &lock_req,
+                ),
+                lock_req,
+            )
+            .await
+            .unwrap();
+        // Wait for the lock snapshot on the phone feed so lock_changes has definitely fired.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = phone_events.recv().await.expect("phone feed open");
+                if let KernelEvent::KernelResourceChanged { resource, body, .. } = event {
+                    let raw = serde_json::to_value(&body).unwrap();
+                    if resource == "device_area"
+                        && raw["snapshot"]["data"]["result"]["lock"]["locked"] == true
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("phone feed should push locked snapshot");
+
+        // After lock: emit more downlink audio and a secret caption.
+        push_tx
+            .send(json!({ "type": "response.output_audio.delta", "delta": "BQYHCA==" }))
+            .unwrap();
+        push_tx
+            .send(json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "SECRET_AFTER_LOCK"
+            }))
+            .unwrap();
+
+        // Remote owner laptop still receives both the downlink audio and updated caption.
+        wait_voice_caption(&mut laptop_events, "SECRET_AFTER_LOCK").await;
+
+        // Locked phone screen MUST NOT receive any voice_conversation frames after lock.
+        let leaked = tokio::time::timeout(Duration::from_millis(250), async {
+            while let Some(event) = phone_events.recv().await {
+                if let KernelEvent::KernelResourceChanged { resource, body, .. } = event {
+                    if resource == crate::local::VOICE_CONVERSATION_RESOURCE {
+                        return Some(serde_json::to_value(&body).unwrap());
+                    }
+                }
+            }
+            None
+        })
+        .await;
+        assert!(
+            !matches!(leaked, Ok(Some(_))),
+            "locked device screen leaked voice_conversation frame after lock: {leaked:?}"
+        );
+
+        // Attempting to re-subscribe to voice_conversation while locked must be refused.
+        let resub_refused = submit_watch_set(
+            &phone_inbox,
+            vec![area("lock", None), voice_watch],
+            device_screen,
+        )
+        .await
+        .unwrap();
+        let codes: Vec<_> = resub_refused
+            .iter()
+            .map(|r| (r.resource.as_str(), r.code.as_str()))
+            .collect();
+        assert_eq!(
+            codes,
+            [(crate::local::VOICE_CONVERSATION_RESOURCE, "device_locked")]
+        );
+
+        let end_req =
+            LocalDaemonRequest::VoiceConversation(crate::local::VoiceConversationRequest {
+                command: crate::local::VoiceConversationCommand::End {
+                    conversation_id: conversation.conversation_id,
+                },
+            });
+        let mut end_cmd = KernelCommand::from_local_request_with_caller(
+            "end-remote-voice",
+            KernelCommandSource::RelayClient,
+            remote_owner,
+            None,
+            None,
+            &end_req,
+        );
+        end_cmd.same_computer = false;
+        let _ = kernel.router.dispatch(end_cmd, end_req).await;
+        stand_in_task.abort();
+        let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
+    }
+}
+
+#[tokio::test]
+async fn folder_syncs_watch_is_accepted_and_pushes_snapshot_on_change() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+
+    let refused = submit_watch_set(&inbox, vec![watch("folder_syncs", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let (rev1, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"]["syncs"], json!([]));
+
+    // Holding the current revision is answered unchanged on reconnect.
+    let (inbox2, mut events2) = kernel.feed();
+    let refused2 = submit_watch_set(&inbox2, vec![watch("folder_syncs", Some(&rev1))], owner())
+        .await
+        .unwrap();
+    assert!(refused2.is_empty(), "{refused2:?}");
+    let (rev2, body2) = next_change(&mut events2).await;
+    assert_eq!(rev2, rev1);
+    assert_eq!(body2, json!({ "unchanged": {} }));
+
+    drop(inbox);
+    drop(events);
+    drop(inbox2);
+    drop(events2);
+}
+
+#[tokio::test]
+async fn watching_folder_syncs_never_self_notifies_kernel_resource_changes() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("folder_syncs", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let (_rev, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"]["syncs"], json!([]));
+    assert!(
+        !changes.has_changed().unwrap(),
+        "watching folder_syncs must never self-notify kernel_resource_changes"
+    );
+
+    drop(inbox);
+    drop(events);
+    kernel
+        .router
+        .runtime_state()
+        .shutdown_cleanup()
+        .await
+        .unwrap();
+}
+
+fn command_type_for_request(request: &LocalDaemonRequest) -> String {
+    KernelCommand::from_local_request_with_caller(
+        "feed-contract-audit",
+        KernelCommandSource::LocalCli,
+        owner(),
+        None,
+        None,
+        request,
+    )
+    .command_type
+}
+
+fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequest> {
+    // Exhaustive match (no wildcard) so every new FeedResource variant must be
+    // covered by the self-notification contract test.
+    match resource {
+        FeedResource::VaultStatus => Some(LocalDaemonRequest::GetCredentialVaultStatus(
+            GetCredentialVaultStatusRequest,
+        )),
+        FeedResource::VaultEntries => {
+            Some(LocalDaemonRequest::ListCredentials(ListCredentialsRequest))
+        }
+        FeedResource::ProviderAccounts | FeedResource::ProviderAccountCopies => {
+            Some(LocalDaemonRequest::ListProviderAccountProfiles(
+                ListProviderAccountProfilesRequest { provider: None },
+            ))
+        }
+        FeedResource::ArchivedRooms => Some(LocalDaemonRequest::ListArchivedSessions(
+            crate::local::ListArchivedSessionsRequest,
+        )),
+        FeedResource::AppInstallations { session_id } => Some(
+            LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
+                session_id: session_id.clone(),
+                after: None,
+                limit: Some(APP_INSTALLATION_PAGE),
+            }),
+        ),
+        FeedResource::OwnerView => Some(LocalDaemonRequest::OwnerView(
+            crate::local::OwnerViewRequest::Status {},
+        )),
+        FeedResource::PersonInbox => {
+            Some(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        }
+        FeedResource::PersonDoc => Some(LocalDaemonRequest::SyncPersonDoc(SyncPersonDocRequest {
+            after: u64::MAX,
+            entries: Vec::new(),
+        })),
+        FeedResource::MachineRoomResources { session_id } => Some(
+            LocalDaemonRequest::GetMachineRoomResources(GetMachineRoomResourcesRequest {
+                session_id: session_id.clone(),
+            }),
+        ),
+        FeedResource::Calls => Some(LocalDaemonRequest::Call(crate::local::CallRequest {
+            command: crate::local::CallCommand::Status,
+        })),
+        FeedResource::PaneFeed {
+            session_id,
+            agent_id,
+        } => Some(LocalDaemonRequest::GetPaneFeed(GetPaneFeedRequest {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+        })),
+        FeedResource::DeviceAreas => Some(LocalDaemonRequest::Device(DeviceRequest {
+            command: DeviceCommand::Areas,
+        })),
+        FeedResource::DeviceArea { area } => DeviceCommand::status_of(*area)
+            .map(|command| LocalDaemonRequest::Device(DeviceRequest { command })),
+        FeedResource::Messages => Some(LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::Status,
+        })),
+        FeedResource::FolderSyncs => Some(LocalDaemonRequest::ListFolderSyncs(
+            ListFolderSyncsRequest {},
+        )),
+    }
+}
+
+fn extract_local_request_metadata_pairs(source: &str) -> Vec<(String, String)> {
+    const PREFIX: &str = "LocalDaemonRequest::";
+    let mut pairs = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = source[cursor..].find(PREFIX) {
+        let start = cursor + rel + PREFIX.len();
+        let variant_end = source[start..]
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .map_or(source.len(), |offset| start + offset);
+        let variant = &source[start..variant_end];
+        let Some(arrow_rel) = source[variant_end..].find("=>") else {
+            break;
+        };
+        let arm_start = variant_end + arrow_rel + 2;
+        let arm_end = source[arm_start..]
+            .find(PREFIX)
+            .map_or(source.len(), |offset| arm_start + offset);
+        let arm = &source[arm_start..arm_end];
+        if !arm.contains("unreachable!") {
+            let trimmed = arm.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                if let Some(end) = rest.find('"') {
+                    pairs.push((variant.to_string(), rest[..end].to_string()));
+                }
+            } else {
+                let mut scan = arm;
+                while let Some(pos) = scan.find("LocalRequestMetadata::new(\"") {
+                    let after = &scan[pos + "LocalRequestMetadata::new(\"".len()..];
+                    if let Some(end) = after.find('"') {
+                        pairs.push((variant.to_string(), after[..end].to_string()));
+                        scan = &after[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        cursor = variant_end;
+    }
+    pairs
+}
+
+#[test]
+fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
+    // 1. Every FeedResource variant (and every DeviceArea) resolves to a read
+    // command with `may_change_resources == false`.
+    let mut resources = vec![
+        FeedResource::VaultStatus,
+        FeedResource::VaultEntries,
+        FeedResource::ProviderAccounts,
+        FeedResource::ProviderAccountCopies,
+        FeedResource::ArchivedRooms,
+        FeedResource::AppInstallations { session_id: None },
+        FeedResource::OwnerView,
+        FeedResource::PersonInbox,
+        FeedResource::PersonDoc,
+        FeedResource::MachineRoomResources {
+            session_id: "session-audit".into(),
+        },
+        FeedResource::Calls,
+        FeedResource::PaneFeed {
+            session_id: "session-audit".into(),
+            agent_id: "agent-audit".into(),
+        },
+        FeedResource::DeviceAreas,
+        FeedResource::Messages,
+        FeedResource::FolderSyncs,
+    ];
+    for area in DeviceArea::ALL {
+        resources.push(FeedResource::DeviceArea { area });
+    }
+    for resource in &resources {
+        if let Some(request) = feed_resource_read_request(resource) {
+            let command_type = command_type_for_request(&request);
+            assert!(
+                !may_change_resources(&command_type),
+                "FeedResource::{resource:?} dispatches `{command_type}`, which must not match may_change_resources()"
+            );
+        }
+    }
+
+    // 2. Folder-sync read vs mutating commands match the dot-separated contract.
+    for read_req in [
+        LocalDaemonRequest::ListFolderSyncs(ListFolderSyncsRequest {}),
+        LocalDaemonRequest::GetFolderSyncStatus(crate::local::GetFolderSyncStatusRequest {
+            sync_id: "sync-1".into(),
+        }),
+    ] {
+        let command_type = command_type_for_request(&read_req);
+        assert!(
+            !may_change_resources(&command_type),
+            "folder-sync read `{command_type}` must not match may_change_resources()"
+        );
+    }
+    for write_req in [
+        LocalDaemonRequest::CreateFolderSync(crate::local::CreateFolderSyncRequest {
+            name: None,
+            path: "/tmp/sync".into(),
+            machines: Vec::new(),
+            ignore_patterns: Vec::new(),
+        }),
+        LocalDaemonRequest::SetFolderSyncPaused(crate::local::SetFolderSyncPausedRequest {
+            sync_id: "sync-1".into(),
+            paused: true,
+        }),
+        LocalDaemonRequest::RemoveFolderSync(crate::local::RemoveFolderSyncRequest {
+            sync_id: "sync-1".into(),
+        }),
+    ] {
+        let command_type = command_type_for_request(&write_req);
+        assert!(
+            may_change_resources(&command_type),
+            "folder-sync mutation `{command_type}` must signal kernel_resource_changes"
+        );
+    }
+
+    // 3. Exhaustive audit of every LocalDaemonRequest mapping in local_request_metadata.rs:
+    // no read-verb variant and no read-suffixed command name may match may_change_resources().
+    const METADATA_SOURCE: &str = include_str!("../runtime/command/local_request_metadata.rs");
+    let pairs = extract_local_request_metadata_pairs(METADATA_SOURCE);
+    assert!(
+        pairs.len() >= 200,
+        "expected >=200 LocalDaemonRequest metadata mappings, found {}",
+        pairs.len()
+    );
+
+    const READ_VARIANT_PREFIXES: [&str; 15] = [
+        "Get", "List", "Read", "Query", "Search", "Inspect", "Peek", "Browse", "Preview", "Stat",
+        "Show", "Check", "Validate", "Observe", "Suggest",
+    ];
+    const READ_LIKE_SUFFIXES: [&str; 36] = [
+        ".list",
+        "_list",
+        ".get",
+        "_get",
+        ".status",
+        "_status",
+        ".read",
+        "_read",
+        ".query",
+        "_query",
+        ".check",
+        "_check",
+        ".probe",
+        "_probe",
+        ".inspect",
+        "_inspect",
+        ".peek",
+        "_peek",
+        ".overview",
+        "_overview",
+        ".preview",
+        "_preview",
+        ".browse",
+        "_browse",
+        ".search",
+        "_search",
+        ".stat",
+        "_stat",
+        ".show",
+        "_show",
+        ".audit",
+        "_audit",
+        ".trace",
+        "_trace",
+        ".copy_offers",
+        ".list_archived",
+    ];
+
+    for (variant, command_type) in &pairs {
+        if READ_VARIANT_PREFIXES
+            .iter()
+            .any(|prefix| variant.starts_with(prefix))
+        {
+            assert!(
+                !may_change_resources(command_type),
+                "read LocalDaemonRequest::{variant} maps to `{command_type}`, which triggers may_change_resources()"
+            );
+        }
+        if READ_LIKE_SUFFIXES
+            .iter()
+            .any(|suffix| command_type.ends_with(suffix))
+        {
+            assert!(
+                !may_change_resources(command_type),
+                "read-like command `{command_type}` (LocalDaemonRequest::{variant}) triggers may_change_resources()"
+            );
+        }
     }
 }

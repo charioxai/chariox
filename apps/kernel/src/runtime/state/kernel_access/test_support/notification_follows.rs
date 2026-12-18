@@ -26,6 +26,7 @@ async fn followed_sources_survive_a_restart_with_a_grant_that_outlives_it() {
     let doomed_holder = process::inspect(child.id()).unwrap().0;
     let summary = |id: &str, term, holder: &ProcessIdentity| KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: id.into(),
         owner_user_id: "local".into(),
         holder_pid: holder.pid,

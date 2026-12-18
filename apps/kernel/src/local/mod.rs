@@ -11,6 +11,14 @@ pub use api::{
     MAX_AGENT_PEEK_ENTRIES, MAX_AGENT_PEEK_PAGE_CHARS,
 };
 pub use api::{
+    AppNotificationRule, AppNotificationRuleEntry, GetPersonInboxRequest, InboxCardChange,
+    PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginInfo, PersonInboxCardOriginKind,
+    PersonInboxDelivery, PersonInboxItemTarget, PersonInboxNotice, PersonInboxNoticeAction,
+    PersonInboxNoticeOrigin, PersonInboxOrigin, PersonInboxPriority, SetAppNotificationRuleRequest,
+    SetInboxCardStateRequest, SetInboxMuteRequest, BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID,
+    BUILTIN_PHONE_APP_ID,
+};
+pub use api::{
     ApplyComponentUpdateRequest, ComponentId, ComponentUpdateEntry, ComponentUpdateStatus,
     InstallMethod, ListComponentUpdatesRequest, SkipComponentUpdateRequest,
 };
@@ -26,11 +34,6 @@ pub use api::{CreatedResource, CreatedResourceState, ResourceRevokeMethod};
 pub use api::{
     GetPaneFeedRequest, PaneCard, PaneCardChoice, PaneCardReply, PaneFeed, PaneIdentity,
     PaneNotice, PaneSettings, PaneState, PaneStripe, ReportPaneSettingsRequest,
-};
-pub use api::{
-    GetPersonInboxRequest, InboxCardChange, PersonInboxCard, PersonInboxCardBody,
-    PersonInboxNotice, PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxOrigin,
-    PersonInboxPriority, SetInboxCardStateRequest, SetInboxMuteRequest,
 };
 pub use api::{
     GetRemoteJobPolicyRequest, JobCommand, JobMachineOffer, JobMachineRate, JobMachineTarget,
@@ -67,6 +70,7 @@ pub use api::{
 mod client;
 mod harness;
 pub(crate) mod ipc;
+pub use ipc::LocalIpcListener;
 pub(crate) mod provider_requests;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -90,9 +94,10 @@ pub use api::{
     AppendNativeProviderOutputBatchItem, AppendNativeProviderOutputBatchRequest,
     AppendNativeProviderOutputRequest, ApplyWorkflowCodeArtifactRequest, ApplyWorkflowCodeRequest,
     ApplyWorkflowDesignOpRequest, ApprovalPasskey, ApproveRemoteMachineRequest,
-    ArchiveProjectRequest, ArmDeploymentCredentialEnrollmentRequest, AttachSessionViewRequest,
-    AttachToSessionRequest, AttachWorkspaceLinkRequest, BatchOperationFailure,
-    BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
+    ArchiveProjectRequest, ArchivedSessionSummary, ArmDeploymentCredentialEnrollmentRequest,
+    AssistantActivity, AssistantChoices, AssistantThread, AssistantView, AssistantsRequest,
+    AssistantsResult, AttachSessionViewRequest, AttachToSessionRequest, AttachWorkspaceLinkRequest,
+    BatchOperationFailure, BindWorkflowCodeSourceRequest, BindWorkflowEndpointRequest,
     BindWorkflowPublicationDeploymentRequest, BrowseEventGeneratorCategoryRequest,
     BrowseEventGeneratorEventsRequest, CancelActivePromptRequest, CancelAgentTaskRequest,
     CancelAgentWaitRequest, CancelAgentWakeRequest, CancelProviderLoginRequest,
@@ -164,8 +169,8 @@ pub use api::{
     KernelFileWatchParams, KernelResourceRefusal, KernelResourceWatch,
     KernelRuntimeIdentityObservationAcknowledgement, KernelRuntimeProcessIdentity,
     LaunchProviderRunRequest, LaunchProviderRunsRequest, ListAgentsRequest,
-    ListConnectorAdaptersRequest, ListConnectorsRequest, ListCredentialsRequest,
-    ListEnvironmentsRequest, ListEventConnectionDependenciesRequest,
+    ListArchivedSessionsRequest, ListConnectorAdaptersRequest, ListConnectorsRequest,
+    ListCredentialsRequest, ListEnvironmentsRequest, ListEventConnectionDependenciesRequest,
     ListEventConnectionEventsRequest, ListEventConnectionResourcesRequest,
     ListEventConnectionsRequest, ListEventGeneratorResourcesRequest,
     ListExternalProviderSessionsRequest, ListFinishedRoomWorkRequest,
@@ -225,10 +230,10 @@ pub use api::{
     ResendTriggerDeliveryRequest, ResetAllPromptSettingsRequest, ResetPromptSettingRequest,
     ResizeTerminalRequest, ResolveEnvironmentProposalRequest, ResolveKernelClientConnectionRequest,
     ResolveSessionRequest, ResolveWorkflowRequest, RespondToHandoffRequest,
-    RespondToInteractionRequest, RestoreProjectRequest, RestoreSliceBackupRequest,
-    ResumeMetaagentTaskRequest, ResumeWorkflowRunRequest, RetryRoomEnvironmentRequest,
-    RetryRoomSetupRequest, RevokeAgentExtensionRequest, RevokePairedClientRequest,
-    RevokeSessionInviteRequest, RoomEnvironmentAccessibilityNode,
+    RespondToInteractionRequest, RestoreProjectRequest, RestoreSessionRequest,
+    RestoreSliceBackupRequest, ResumeMetaagentTaskRequest, ResumeWorkflowRunRequest,
+    RetryRoomEnvironmentRequest, RetryRoomSetupRequest, RevokeAgentExtensionRequest,
+    RevokePairedClientRequest, RevokeSessionInviteRequest, RoomEnvironmentAccessibilityNode,
     RoomEnvironmentBrowserHistoryAction, RoomEnvironmentBrowserTabAction,
     RoomEnvironmentClipboardText, RoomEnvironmentContentRect, RoomEnvironmentHumanAction,
     RoomEnvironmentHumanBrowserAction, RoomEnvironmentKeyboardInput, RoomEnvironmentPointerButton,
@@ -339,14 +344,18 @@ pub use api::{
 };
 pub use api::{
     AirplaneCommand, AirplaneState, BatteryState, BatteryWarning, BluetoothCommand,
-    BluetoothDevice, BluetoothDeviceKind, BluetoothState, Contact, ContactEmail, ContactEmailLabel,
-    ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand, ContactsResult, DeviceArea,
-    DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult,
-    DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand, MobileRegistration,
-    MobileState, NotificationsCommand, NotificationsState, PowerCommand, PowerState, SimPin,
-    SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
-    WifiPassword, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, CONTACTS_LIST_LIMIT,
-    CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
+    BluetoothDevice, BluetoothDeviceKind, BluetoothState, CameraActivity, CameraAgentPolicy,
+    CameraCaptureMode, CameraCommand, CameraDevice, CameraFacing, CameraFlashMode, CameraMediaItem,
+    CameraMediaKind, CameraPolicy, CameraPreviewFrame, CameraResolution, CameraResult,
+    CameraSettings, CameraState, Contact, ContactEmail, ContactEmailLabel, ContactImportAction,
+    ContactImportPreviewItem, ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand,
+    ContactsResult, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest,
+    DeviceResult, DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand,
+    MobileRegistration, MobileState, NotChargingReason, NotificationsCommand, NotificationsState,
+    PowerCommand, PowerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState,
+    SoundTarget, WifiCommand, WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
+    CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
+    WIFI_PASSWORD_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,
@@ -369,31 +378,37 @@ pub use api::{
 };
 pub use api::{
     CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit,
-    CallCard, CallCommand, CallDirection, CallEndReason, CallHandler, CallHandlerChoice,
-    CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus, CallSnapshot,
-    CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, OpenCall,
-    CALL_HISTORY_MAX_LIMIT,
+    CallCard, CallCommand, CallDefaultSystemPrompt, CallDirection, CallEndReason, CallHandler,
+    CallHandlerChoice, CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus,
+    CallSnapshot, CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode,
+    CallVoiceStage, CallVoiceStageTiming, CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
-    CoverKernelAccessProcessRequest, CoveredProcess, DurableKernelAccessIdentity,
-    ExtendKernelSudoRequest, FileTransferConflict, FileTransferEndpoint, FileTransferJob,
-    FileTransferRef, FileTransferState, ForgetGatewayKernelRequest, GatewayAttachmentRef,
-    GatewayCommandResult, GatewayCommandStatus, GatewayFanOutEntry, GatewayFanOutFailure,
-    GatewayFanOutOutcome, GatewayKernel, GatewayKernelStatus, GatewayKernelUpdate,
-    GatewayKernelVia, GetGatewayCommandStatusRequest, GetKernelAccessStatusRequest,
+    CoverKernelAccessJobRequest, CoverKernelAccessProcessRequest, CoveredJob, CoveredJobSummary,
+    CoveredProcess, CreateFolderSyncRequest, DurableKernelAccessIdentity, ExtendKernelSudoRequest,
+    FileTransferConflict, FileTransferEndpoint, FileTransferJob, FileTransferRef,
+    FileTransferState, FolderSyncMachineTarget, FolderSyncPeerSummary, FolderSyncState,
+    FolderSyncSummary, ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayCommandResult,
+    GatewayCommandStatus, GatewayFanOutEntry, GatewayFanOutFailure, GatewayFanOutOutcome,
+    GatewayKernel, GatewayKernelStatus, GatewayKernelUpdate, GatewayKernelVia,
+    GetFolderSyncStatusRequest, GetGatewayCommandStatusRequest, GetKernelAccessStatusRequest,
     GetVaultSecretStatusRequest, HeartbeatAttachmentsRequest, JoinKernelLinkRequest,
-    KernelAccessGrant, KernelAccessHolderState, KernelAccessStatus, KernelAccessStatusReason,
-    KernelDirectoryEntry, KernelFileFailure, KernelFileKind, KernelFileStat, KernelSet,
-    KernelSudoTurn, KernelTarget, ListGatewayKernelsRequest, ListKernelAccessGrantsRequest,
-    ListKernelDirectoryRequest, ListOwnerInteractionsRequest, OnBehalfOf, OwnerInteraction,
-    OwnerInteractionChoice, ReadKernelFileRequest, RenewKernelSudoRequesterRequest,
+    KernelAccessCoveredKernel, KernelAccessGrant, KernelAccessHolderState, KernelAccessStatus,
+    KernelAccessStatusReason, KernelDirectoryEntry, KernelFileFailure, KernelFileKind,
+    KernelFileStat, KernelSet, KernelSudoTurn, KernelTarget, ListFolderSyncsRequest,
+    ListGatewayKernelsRequest, ListKernelAccessGrantsRequest, ListKernelDirectoryRequest,
+    ListOwnerInteractionsRequest, OnBehalfOf, OwnerInteraction, OwnerInteractionChoice,
+    ReadKernelFileRequest, RemoveFolderSyncRequest, RenewKernelSudoRequesterRequest,
     RequestKernelAccessRequest, RequestKernelSudoRequest, RequestVaultSecretRequest,
     RestartKernelRequest, RestoreKernelTrashRequest, RevokeKernelAccessGrantRequest,
-    StartFileTransferRequest, StatKernelFileRequest, TrashKernelFilesRequest, TrashedKernelFile,
-    VaultPaymentApproval, VaultPaymentClaim, VaultSecretStatus, WriteKernelFileRequest,
-    KERNEL_FILE_MAX_BYTES, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
+    SetFolderSyncPausedRequest, StartFileTransferRequest, StatKernelFileRequest,
+    TrashKernelFilesRequest, TrashedKernelFile, VaultPaymentApproval, VaultPaymentClaim,
+    VaultSecretStatus, WriteKernelFileRequest, KERNEL_FILE_MAX_CHUNK_BYTES, NOT_APPLICABLE_CODE,
 };
-pub use api::{DevicePin, LockCommand, LockState};
+pub use api::{
+    DevicePin, LockCommand, LockNotificationKind, LockNotificationSummary, LockScreenCard,
+    LockScreenCardKind, LockState,
+};
 pub use api::{
     DictationCommand, DictationContext, DictationKeyState, DictationModelState, DictationProvider,
     DictationRequest, DictationResult, DictationStatus, VoiceCapabilityProvider, VoiceCommand,
@@ -413,8 +428,8 @@ pub use api::{
 };
 pub use api::{
     KernelBrowserCommand, KernelBrowserDisplayTarget, KernelBrowserInput,
-    KernelBrowserMirrorAction, KernelBrowserRequest, KernelComputerCommand, KernelComputerInput,
-    KernelComputerKeyState, KernelDesktopTarget,
+    KernelBrowserMirrorAction, KernelBrowserOwnerScope, KernelBrowserRequest,
+    KernelComputerCommand, KernelComputerInput, KernelComputerKeyState, KernelDesktopTarget,
 };
 pub use api::{
     MessagesAgentRef, MessagesCommand, MessagesRequest, MessagesResult, MessagesRules,
@@ -426,6 +441,13 @@ pub use api::{
 pub use api::{
     NoteAnchor, NoteBox, NoteCommand, NoteResult, NoteSelection, NoteTextQuote, NoteWindow,
     NotesRequest,
+};
+pub use api::{
+    VoiceCaptionSpeaker, VoiceConversationCommand, VoiceConversationEngine,
+    VoiceConversationFeedEvent, VoiceConversationRequest, VoiceConversationResult,
+    VoiceConversationState, VoiceConversationTarget, VoiceConversationView,
+    VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
+    VOICE_CONVERSATION_RESOURCE,
 };
 pub use api::{
     WatcherCoalesce, WatcherDryRun, WatcherEvent, WatcherEventDeclaration, WatcherHealth,
@@ -451,6 +473,11 @@ pub use api::{
 };
 
 pub use api::{
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
+    StoreResponse,
+};
+
+pub use api::{
     ControlPlaneMachineTarget, ControlPlaneRequest, ControlPlaneResponse, MachineAcquisitionChoice,
     MachineAcquisitionEstimate, MachineAcquisitionOffer, MachineAcquisitionPeriod,
     MachineAcquisitionRequest, MachineAcquisitionResult, MachineAcquisitionTerms,
@@ -459,7 +486,7 @@ pub use api::{
 
 pub use api::{
     AccountKernel, AccountKernelStatus, AccountKernelsRequest, ControlPlaneMachineRow,
-    ControlPlaneSavedStateRow, MachineEventReason,
+    ControlPlaneSavedStateRow, MachineBilledCost, MachineEventReason,
 };
 
 pub use api::{

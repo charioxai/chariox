@@ -48,6 +48,27 @@ struct Switches {
     bluetooth: bool,
 }
 
+impl Switches {
+    fn restored_externally(self, current: Self) -> bool {
+        // Re-enabling cellular WWAN (e.g. via nmcli radio wwan on or cellular failsafe)
+        // or restoring every radio saved before airplane mode ends airplane mode.
+        // Turning Wi-Fi or Bluetooth on alone keeps airplane mode active for in-flight use.
+        current.mobile
+            || (self != Self::default()
+                && (!self.wifi || current.wifi)
+                && (!self.mobile || current.mobile)
+                && (!self.bluetooth || current.bluetooth))
+    }
+
+    fn merge(self, current: Self) -> Self {
+        Self {
+            wifi: self.wifi || current.wifi,
+            mobile: self.mobile || current.mobile,
+            bluetooth: self.bluetooth || current.bluetooth,
+        }
+    }
+}
+
 fn refused(error: zbus::Error) -> DaemonError {
     log_warn(
         "NetworkManager refused a radio switch",
@@ -116,6 +137,10 @@ impl DeviceServices {
         };
         let mut saved: Option<Switches> = self.setting(SAVED).await?;
         let mut current = owners.read().await?;
+        if saved.is_some_and(|prior| prior.restored_externally(current)) {
+            saved = None;
+            self.save_setting(SAVED, &saved).await?;
+        }
         if let AirplaneCommand::SetEnabled { enabled } = command {
             let previous = saved;
             if enabled && saved.is_none() {
@@ -127,7 +152,7 @@ impl DeviceServices {
             let target = if enabled {
                 Switches::default()
             } else {
-                saved.unwrap_or(current)
+                saved.map_or(current, |prior| prior.merge(current))
             };
             if let Err(error) = owners.apply(current, target).await {
                 let restored = async {

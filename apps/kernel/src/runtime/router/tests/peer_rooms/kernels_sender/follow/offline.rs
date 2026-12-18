@@ -854,6 +854,15 @@ fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
             request_id: "fence-spawn".into(),
             sender: sender.clone(),
         },
+        RelayPeerRequest::StartRoomWorkflow {
+            protocol_version: v,
+            request_id: "fence-workflow-start".into(),
+            sender: sender.clone(),
+            room: b.room.clone(),
+            workflow_ref: "missing-workflow".into(),
+            endpoint_ref: "default".into(),
+            prompt: Some("allow".into()),
+        },
         RelayPeerRequest::DeliverPeerAgentOutcome {
             protocol_version: v,
             delivery_id: "fence-event".into(),

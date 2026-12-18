@@ -305,7 +305,7 @@ impl KernelRuntimeState {
         let presentation = SudoRequestPresentation {
             requester_name: requester_name.clone(),
             agent_name: agent.alias().unwrap_or(agent.agent_ref()).into(),
-            session_name: session.alias().unwrap_or("Unnamed session").into(),
+            session_name: session.alias().unwrap_or("Unnamed Room").into(),
             task_summary,
             task: format!(
                 "{prompt}{}",
@@ -318,16 +318,19 @@ impl KernelRuntimeState {
             "{task_description}{}",
             super::approval_attachments::approval_text(&request.attachments),
         );
+        let config_snapshot = self.owned.config_projection.snapshot();
+        let machine_name = config_snapshot.machine_name();
         let super::super::runtime_interaction_owned_state::InteractionRequest(surface, interaction) =
             super::super::runtime_interaction_owned_state::InteractionRequest::sudo_task_approval(
                 &entry.entry_id,
                 entry.requester.as_ref().map(|_| requester_name.as_str()),
+                machine_name.as_deref(),
                 (
                     &presentation.agent_name,
                     &presentation.session_name,
                     &request_text,
                 ),
-                self.owned.config_projection.snapshot().room_agent_tools,
+                config_snapshot.room_agent_tools,
                 seconds,
             );
         let mut interaction = interaction.with_sudo_request(presentation);

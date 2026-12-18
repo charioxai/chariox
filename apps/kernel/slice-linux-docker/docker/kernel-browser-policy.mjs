@@ -3,7 +3,7 @@
 // a system-wide policy directory (a person's own Chrome must not inherit them).
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { TAB_GROUPS_EXTENSION_ID } from "./kernel-browser-tab-groups.mjs";
+import { TAB_AUDIO_OFFSCREEN_PATH, TAB_GROUPS_EXTENSION_ID } from "./kernel-browser-tab-groups.mjs";
 
 // The native tab strip/omnibox is shown to the person (BROWSER-UX-14). Miguel
 // 2026-10-15: Chrome's own settings and internal pages, DevTools, downloads and
@@ -38,6 +38,11 @@ export const managedPolicy = Object.freeze({
   TaskManagerEndProcessEnabled: false,
   DefaultBrowserSettingEnabled: false,
   CommandLineFlagSecurityWarningsEnabled: false,
+  // Row 1346 (MP-11 privacy): the kernel browser may play audio to the owner's local
+  // PulseAudio/PipeWire socket, which also exposes capture streams. Refuse all microphone and
+  // camera capture at Chromium's policy layer in addition to CDP and page-shim denials.
+  AudioCaptureAllowed: false,
+  VideoCaptureAllowed: false,
   // Ctrl+T and the home button open the same home page as the web client's New tab.
   NewTabPageLocation: "https://www.google.com/",
   HomepageLocation: "https://www.google.com/",
@@ -109,6 +114,8 @@ export async function admitComputerMutation(host, command) {
     let destinations = 0;
     for (const target of targetInfos) {
       if (['browser', 'tab', 'service_worker', 'shared_worker', 'worker'].includes(target.type)) continue;
+      // Row 1347: the kernel's own pinned offscreen document streams tab audio; it has no visible UI or page input surface.
+      if (target.type === 'background_page' && target.url === `chrome-extension://${TAB_GROUPS_EXTENSION_ID}${TAB_AUDIO_OFFSCREEN_PATH}`) continue;
       destinations++;
       // Empty/unparseable URLs occur while a target is being created. Do not input
       // through that transition. Worker targets include our tab-groups extension.

@@ -1,15 +1,17 @@
 import { LocalIpcError, type LocalIpcClient as KernelClient } from "@chariox/kernel-client/ipc"
 import type { KernelTarget } from "@chariox/kernel-client/kernel-transport-requests"
-import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
+import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, helpOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { FILES_VERBS, runFilesVerb, type SendRequest } from "./kernel-files.js"
+import { FILE_CHUNK_BYTES } from "./kernel-file-window.js"
 import { runTerminalVerb, TERMINAL_ATTACH_USAGE, TERMINAL_VERBS, waitMsOf, type TerminalFlags, type TerminalVerb } from "./terminal-verbs.js"
 
 import { runExec } from "./exec-command.js"
 import { EXEC_REQUEST_MARGIN_SECONDS, LATE_STDIN_NOTICE, lateStdin, ownStdin, readExecInput, runKernelExec, stdinIsRegularFile } from "./kernel-exec.js"
 import { runExecPlace } from "./exec-place-command.js"
+import { JOBS_VERBS, runJobsVerb, type JobsOptions } from "./jobs-command.js"
 
 import { EVENT_VERBS, eventTimeoutSeconds, runEventsVerb } from "./events-command.js"
 import { runEventsMcp, type KernelRoutes } from "./events-mcp.js"
@@ -18,6 +20,7 @@ import { failureOf, lostInFlight, lostConnectionFailure } from "./kernel-command
 export { failureOf, lostConnectionFailure } from "./kernel-command-failure.js"
 
 const DEFAULT_TIMEOUT_SECONDS = 30
+const FILE_HASH_TIMEOUT_SECONDS = 300
 const PROBE_TIMEOUT_SECONDS = 5
 const CONNECT_OPERATION = "connect kernel websocket"
 
@@ -92,11 +95,16 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
 // may not do. An explicit `--socket` still selects that grant socket.
 function kernelClientFor(
   socket: string | undefined,
-  route: { kernel?: KernelTarget | undefined; commandId?: string | undefined; onSubscriptionEnded?: (error: unknown) => void } = {},
+  route: {
+    kernel?: KernelTarget | undefined
+    commandId?: string | undefined
+    controlResponseStallMs?: number | undefined
+    onSubscriptionEnded?: (error: unknown) => void
+  } = {},
 ): KernelClient {
   if (socket === undefined && agentCredentialInEnvironment()) {
     return new LocalIpcClient(defaultKernelEndpoint(), {
-      ...localAgentClientOptions(route.commandId),
+      ...localAgentClientOptions(route.commandId, route.controlResponseStallMs),
       kernel: route.kernel,
       onSubscriptionEnded: route.onSubscriptionEnded,
     })
@@ -104,15 +112,35 @@ function kernelClientFor(
   return kernelUnixClient(socket, route)
 }
 
+export function filesRequestTimeoutSeconds(body: Record<string, unknown>, explicitTimeoutSeconds: number | undefined): number {
+  if (explicitTimeoutSeconds !== undefined) return explicitTimeoutSeconds
+  const stat = body.StatKernelFile as { with_sha256?: unknown } | undefined
+  if (stat && stat.with_sha256 === true) return FILE_HASH_TIMEOUT_SECONDS
+  const write = body.WriteKernelFile as { offset?: unknown; total_size?: unknown } | undefined
+  if (write && typeof write.offset === "number" && typeof write.total_size === "number" && write.offset + FILE_CHUNK_BYTES >= write.total_size) {
+    return FILE_HASH_TIMEOUT_SECONDS
+  }
+  return DEFAULT_TIMEOUT_SECONDS
+}
+
 // Every request of `use` shares one connection and its own timeout; a transfer is many requests.
 export async function withKernel<T>(
-  options: { socket: string | undefined; kernel?: KernelTarget | undefined; commandId?: string | undefined; timeoutSeconds: number },
+  options: {
+    socket: string | undefined
+    kernel?: KernelTarget | undefined
+    commandId?: string | undefined
+    timeoutSeconds: number
+    requestTimeoutSeconds?: (body: Record<string, unknown>) => number
+    maxTimeoutSeconds?: number
+  },
   use: (send: SendRequest) => Promise<T>,
 ): Promise<T> {
+  const timeoutFor = (body: Record<string, unknown>) => options.requestTimeoutSeconds?.(body) ?? options.timeoutSeconds
+  const stallMs = Math.max(30_000, Math.ceil((options.maxTimeoutSeconds ?? options.timeoutSeconds) * 1000))
   if (options.kernel !== undefined) await requireKernelGateway(options.socket, options.timeoutSeconds)
-  const client = kernelClientFor(options.socket, { kernel: options.kernel, commandId: options.commandId })
+  const client = kernelClientFor(options.socket, { kernel: options.kernel, commandId: options.commandId, controlResponseStallMs: stallMs })
   try {
-    return await use(body => sendWithin(client.send<unknown>(body), options.timeoutSeconds).catch(async error => {
+    return await use(body => sendWithin(client.send<unknown>(body), timeoutFor(body)).catch(async error => {
       // Normalize transport loss before a streaming command attaches its resume
       // cursors; an outer catch would lose those details or the IPC error type.
       if (!lostInFlight(error)) throw error
@@ -134,8 +162,8 @@ function agentCredentialInEnvironment(): boolean {
   return agentProcess
 }
 
-export function localAgentClientOptions(commandId: string | undefined) {
-  return { controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 30000, commandId }
+export function localAgentClientOptions(commandId: string | undefined, controlResponseStallMs = 30000) {
+  return { controlRequestRetryDeadlineMs: 0, controlResponseStallMs, commandId }
 }
 
 /** An owner uses the ordinary local endpoint. An external agent can name its grant socket. */
@@ -228,7 +256,7 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
   const terminalVerb = command === "terminal" ? TERMINAL_VERBS.find(name => name === rest[0]) : undefined
   // A bare `chariox terminal` is the attach to the kernel's own terminal (terminal-command.ts); only --help prints the usage.
   const terminalFamily = command === "terminal" && rest[0] === "--help"
-  if (command !== "whats-new" && command !== "guide" && command !== "kernels" && command !== "request" && command !== "watch" && command !== "files" && command !== "events" && command !== "exec" && !terminalVerb && !terminalFamily) return false
+  if (command !== "whats-new" && command !== "guide" && command !== "kernels" && command !== "request" && command !== "watch" && command !== "files" && command !== "events" && command !== "exec" && command !== "jobs" && !terminalVerb && !terminalFamily) return false
   if (terminalFamily) {
     console.log(`${TERMINAL_ATTACH_USAGE}\n${familyUsageOf("terminal", TERMINAL_VERBS)}`)
     return true
@@ -238,9 +266,9 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
   const KERNELS_VERBS = ["list", "unlink", "undo-unlink", "restart"] as const
   const kernelsVerb = command === "kernels" ? KERNELS_VERBS.find(name => name === rest[0]) : undefined
   if (wantsHelp(rest)) {
-    const family = command === "events" ? EVENT_VERBS : command === "files" ? FILES_VERBS : undefined
+    const family = command === "events" ? EVENT_VERBS : command === "files" ? FILES_VERBS : command === "jobs" ? JOBS_VERBS : undefined
     const verb = family?.find(name => name === rest[0])
-    console.log(family && !verb ? familyUsageOf(command, family) : usageOf(kernelsVerb ? `kernels ${kernelsVerb}` : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
+    console.log(family && !verb ? familyUsageOf(command, family) : helpOf(kernelsVerb ? `kernels ${kernelsVerb}` : family ? `${command} ${verb}` : terminalVerb ? `terminal ${terminalVerb}` : execPlace ? "exec place" : command))
     return true
   }
   let kernel: string | null = null
@@ -256,6 +284,25 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
         return true
       }
       process.exitCode = await withKernel({ socket, timeoutSeconds: eventTimeoutSeconds(verb, flags) + DEFAULT_TIMEOUT_SECONDS }, send => runEventsVerb(verb, flags, positionals, send, value => console.log(JSON.stringify(value))))
+      return true
+    }
+    if (command === "jobs") {
+      const verb = JOBS_VERBS.find(name => name === rest[0])
+      if (!verb) throw new CommandFailure("usage", familyUsageOf("jobs", JOBS_VERBS))
+      // What follows `--` of `jobs run` is the program to run, not options.
+      const split = verb === "run" ? rest.indexOf("--") : -1
+      const program = split < 0 ? [] : rest.slice(split + 1)
+      const { flags, positionals } = parseArguments(`jobs ${verb}`, (split < 0 ? rest : rest.slice(0, split)).slice(1))
+      kernel = (flags.get("--kernel") as string | undefined) ?? null
+      const options: JobsOptions | undefined = verb === "run"
+        ? positionals.length === 0 && program.length > 0
+          ? { verb, command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds: flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined }
+          : undefined
+        : verb === "list" ? positionals.length === 0 ? { verb } : undefined
+        : positionals.length === 1 ? { verb, jobId: positionals[0]! } : undefined
+      if (!options) throw new CommandFailure("usage", `${usageOf(`jobs ${verb}`)}${verb === "run" ? " -- argv..." : ""}`)
+      const answer = await withKernel({ socket: flags.get("--socket") as string | undefined, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }, send => runJobsVerb(options, send))
+      console.log(JSON.stringify(answer))
       return true
     }
     // `files` is a command family: the verb is part of the table name.
@@ -277,6 +324,18 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       console.log(JSON.stringify(placed))
     } else if (command === "exec") {
       const inRoom = flags.has("--session") || flags.has("--workspace")
+      if (flags.has("--detach")) {
+        if (positionals.length || program.length === 0 || inRoom || flags.has("--host-agent") || flags.has("--stdin") || flags.has("--stdin-file")) {
+          throw new CommandFailure("usage", "Usage: chariox exec --detach [--kernel NAME] [--directory PATH] [--timeout SECONDS] -- argv...   (your job on the kernel: no Room, no stdin)")
+        }
+        kernel = (flags.get("--kernel") as string | undefined) ?? null
+        const options: JobsOptions = { verb: "run", command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds: flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined }
+        const answer = await withKernel({ socket, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }, send => runJobsVerb(options, send))
+        console.log(JSON.stringify(answer))
+        const id = (answer.job as { job_id: string }).job_id
+        process.stderr.write(`chariox: started job ${id}; it runs on after this call. Read it with chariox jobs show ${id}${kernel ? ` --kernel ${kernel}` : ""}\n`)
+        return true
+      }
       if (positionals.length || program.length === 0 || (flags.has("--session") && flags.has("--workspace")) || (flags.has("--host-agent") && !flags.has("--session")) || (inRoom && flags.has("--directory"))) {
         throw new CommandFailure("usage", "Usage: chariox exec [--kernel NAME] [--directory PATH] -- argv...   (a command on the kernel, no Room)\n       chariox exec [--kernel NAME] (--session ROOM | --workspace PATH) [--host-agent AGENT] -- argv...")
       }
@@ -364,9 +423,28 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       }
     } else if (command === "files" && verb) {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
-      const timeoutSeconds = parseTimeout(flags.get("--timeout"))
-      const result = await withKernel({ socket, timeoutSeconds, kernel: kernel ?? undefined }, send =>
-        runFilesVerb(verb, positionals, { sha256: flags.has("--sha256"), overwrite: flags.has("--overwrite") }, send))
+      const explicitTimeout = flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined
+      const timeoutSeconds = explicitTimeout ?? DEFAULT_TIMEOUT_SECONDS
+      const maxTimeoutSeconds = explicitTimeout ?? FILE_HASH_TIMEOUT_SECONDS
+      const peerRaw = flags.get("--peer")
+      const peers = Array.isArray(peerRaw) ? peerRaw : typeof peerRaw === "string" ? [peerRaw] : []
+      const nameRaw = flags.get("--name")
+      const name = typeof nameRaw === "string" ? nameRaw : undefined
+      const result = await withKernel(
+        {
+          socket,
+          timeoutSeconds,
+          maxTimeoutSeconds,
+          requestTimeoutSeconds: body => filesRequestTimeoutSeconds(body, explicitTimeout),
+          kernel: kernel ?? undefined,
+        },
+        send => runFilesVerb(verb, positionals, {
+          sha256: flags.has("--sha256"),
+          overwrite: flags.has("--overwrite"),
+          ...(name !== undefined ? { name } : {}),
+          peers,
+        }, send),
+      )
       console.log(JSON.stringify(result))
     } else {
       // One --kernel is one kernel (or "all"); repeated, they are a list answered one entry per kernel.

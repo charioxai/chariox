@@ -6,6 +6,7 @@ use crate::error::DaemonError;
 
 const WORKFLOW_SCRATCH_INSTANCE_PREFIX: &str = "workflow-scratch-instance-";
 const WORKFLOW_GIT_INSTANCE_PREFIX: &str = "workflow-instance-";
+const ASSISTANT_ID_PREFIX: &str = "assistant-";
 
 const CHARIOX_STATE_DIRECTORY_NAMES: &[&str] = &[
     ".chariox",
@@ -105,6 +106,10 @@ pub(crate) fn preflight_working_directory(
     // live-sync roots. Derive this one narrow authorization from the configured
     // Chariox state namespace so every launch boundary shares the same rule.
     if let Some(root) = kernel_owned_workflow_runtime_instance_root(&canonical_path, operation)? {
+        reexposed_roots.push(root);
+    }
+    // So are the folders the kernel makes for its assistants (`runtime/state/assistants.rs`).
+    if let Some(root) = kernel_owned_assistant_folder(&canonical_path, operation)? {
         reexposed_roots.push(root);
     }
     if reexposed_roots.iter().any(|root| {
@@ -377,6 +382,46 @@ fn lexically_normalized_absolute_path(
 
 fn canonical_path_is_within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
+}
+
+/// `<Chariox home>/assistants/<assistant id>`, an assistant's own folder and working directory. An installed kernel's
+/// home is `~/.chariox`, which is protected whole; only each assistant's own folder (`assistant-<32 lowercase hex>`)
+/// is authorized, nothing else under `assistants/`.
+fn is_assistant_id(name: &str) -> bool {
+    name.strip_prefix(ASSISTANT_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn kernel_owned_assistant_folder(
+    canonical_path: &Path,
+    operation: &'static str,
+) -> Result<Option<PathBuf>, DaemonError> {
+    let home = match std::env::var_os("CHARIOX_HOME") {
+        Some(raw) if raw.is_empty() => return Ok(None),
+        Some(raw) => PathBuf::from(raw),
+        None => match std::env::var_os("HOME") {
+            Some(raw) if !raw.is_empty() => PathBuf::from(raw).join(".chariox"),
+            _ => return Ok(None),
+        },
+    };
+    if !home.is_absolute() {
+        return Ok(None);
+    }
+    let assistants = canonical_or_lexical_path(&home.join("assistants"), operation)?;
+    let Ok(relative) = canonical_path.strip_prefix(&assistants) else {
+        return Ok(None);
+    };
+    let Some(std::path::Component::Normal(name)) = relative.components().next() else {
+        return Ok(None);
+    };
+    if !name.to_str().is_some_and(is_assistant_id) {
+        return Ok(None);
+    }
+    Ok(Some(assistants.join(name)))
 }
 
 fn kernel_owned_workflow_runtime_instance_root(
@@ -1415,6 +1460,61 @@ mod tests {
 
         restore_env("CHARIOX_HOME", previous_home);
         std::fs::remove_dir_all(root).expect("workflow auth fixture should be removable");
+    }
+
+    /// An installed kernel's home is `~/.chariox`, protected whole; an assistant works in its own folder there.
+    #[test]
+    fn a_dot_chariox_home_authorizes_only_each_assistants_own_folder() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root = plain_temp_directory("assistant-folder-home");
+        let home = root.join(".chariox");
+        let assistants = home.join("assistants");
+        let assistant = assistants.join(format!("assistant-{:032x}", 7_u128));
+        let nested = assistant.join("notes");
+        let not_an_assistant = assistants.join("shared");
+        let empty_suffix = assistants.join("assistant-");
+        let bogus_prefix = assistants.join("assistant-not-an-id");
+        let uppercase_hex = assistants.join(format!("assistant-{:032X}", 0xab_u128));
+        let state = home.join("state");
+        for directory in [
+            &nested,
+            &not_an_assistant,
+            &empty_suffix,
+            &bogus_prefix,
+            &uppercase_hex,
+            &state,
+        ] {
+            std::fs::create_dir_all(directory).expect("fixture directory should exist");
+        }
+        let previous_home = std::env::var_os("CHARIOX_HOME");
+        std::env::set_var("CHARIOX_HOME", &home);
+
+        preflight_working_directory(&assistant, "assistant.cwd", false, &[])
+            .expect("an assistant's own folder in a ~/.chariox home is its working directory");
+        preflight_working_directory(&nested, "assistant.nested.cwd", false, &[])
+            .expect("a folder inside the assistant's own folder is usable");
+        for protected in [
+            &assistants,
+            &not_an_assistant,
+            &empty_suffix,
+            &bogus_prefix,
+            &uppercase_hex,
+            &state,
+            &home,
+        ] {
+            let error = preflight_working_directory(protected, "assistant.other.cwd", false, &[])
+                .expect_err("the rest of the Chariox home stays protected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("protected Chariox service state"),
+                "{error}"
+            );
+        }
+
+        restore_env("CHARIOX_HOME", previous_home);
+        std::fs::remove_dir_all(root).expect("assistant folder fixture should be removable");
     }
 
     #[test]

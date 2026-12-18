@@ -72,7 +72,7 @@ impl AppLifecycleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|(_, entry)| entry.control.finished() && entry.control.pending_manual_stop())
-            .take(LIVE_LIMIT)
+            .take(16)
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect();
         #[cfg(test)]

@@ -41,16 +41,42 @@ pub(super) fn channel(has_body: bool) -> (UploadPort, UploadBody) {
         },
     )
 }
-/// A kernel-supplied body (an approved effect's exact parameters), queued whole
-/// before the transport starts; the App's port is already ended.
+/// A kernel-supplied body (an approved effect's exact parameters or a verified
+/// buffered GraphQL upload), queued in `CHUNK_BYTES`-bounded frames before the
+/// transport starts; the App's port is already ended.
 pub(super) fn fixed(bytes: Bytes) -> (UploadPort, UploadBody) {
-    let (mut port, mut body) = channel(true);
-    body.exact = Some(bytes.len() as u64);
-    let queued = port.sender.try_send(Upload::Data(bytes)).is_ok()
-        && port.sender.try_send(Upload::End).is_ok();
-    debug_assert!(queued, "a new channel holds two messages");
-    port.ended = true;
-    (port, body)
+    let exact = bytes.len() as u64;
+    let chunk_count = if bytes.is_empty() {
+        0
+    } else {
+        bytes.len().div_ceil(CHUNK_BYTES)
+    };
+    let (sender, receiver) = mpsc::channel(chunk_count.saturating_add(1).max(2));
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let end = (offset + CHUNK_BYTES).min(bytes.len());
+        let queued = sender
+            .try_send(Upload::Data(bytes.slice(offset..end)))
+            .is_ok();
+        debug_assert!(queued, "a fixed channel holds every bounded chunk");
+        offset = end;
+    }
+    let queued = sender.try_send(Upload::End).is_ok();
+    debug_assert!(queued, "a fixed channel holds its end marker");
+    (
+        UploadPort {
+            sender,
+            sent: exact,
+            ended: true,
+            poisoned: false,
+        },
+        UploadBody {
+            receiver,
+            received: 0,
+            ended: false,
+            exact: Some(exact),
+        },
+    )
 }
 impl UploadPort {
     /// The caller must retain exclusive mutable access through this await;
@@ -139,5 +165,29 @@ impl Body for UploadBody {
             hint.set_exact(exact.saturating_sub(self.received));
         }
         hint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn fixed_body_splits_large_uploads_into_bounded_chunks_preserving_exact_bytes() {
+        let payload: Vec<u8> = (0..(100 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let (_port, mut body) = fixed(Bytes::from(payload.clone()));
+        assert_eq!(body.size_hint().exact(), Some(payload.len() as u64));
+        let mut collected = Vec::new();
+        let mut frames = 0usize;
+        while let Some(frame) = body.frame().await {
+            let data = frame.expect("bounded frame").into_data().unwrap();
+            assert!(!data.is_empty() && data.len() <= CHUNK_BYTES);
+            collected.extend_from_slice(&data);
+            frames += 1;
+        }
+        assert!(frames >= 2);
+        assert_eq!(collected, payload);
+        assert_eq!(body.size_hint().exact(), Some(0));
     }
 }

@@ -608,7 +608,7 @@ pub(crate) async fn execute(
                 machine_request_id.as_deref(),
                 None,
             );
-            if machine_state == "awaiting_context"
+            if crate::runtime::agent_machine_install::is_pre_ready_install_state(machine_state)
                 || (machine_state == "ready"
                     && state.pending_agent_install_ticket(allocation_ref).is_some())
             {
@@ -668,7 +668,10 @@ pub(crate) async fn execute(
         if !matches!(machine_state.as_str(), "deleting" | "deleted" | "failed") {
             *access_reason = None;
         }
-        if let Some(target) = kernel_target.as_ref().filter(|_| machine_state == "ready") {
+        let can_probe_target = machine_state == "ready"
+            || (purpose.as_deref() != Some("offload_job")
+                && matches!(machine_state.as_str(), "bootstrapping" | "awaiting_context"));
+        if let Some(target) = kernel_target.as_ref().filter(|_| can_probe_target) {
             let grant = grant
                 .or_else(|| command.reach_caller_id())
                 .or_else(|| {
@@ -716,8 +719,15 @@ pub(crate) async fn execute(
                     .await
             };
             match attached {
-                Ok(()) => *access_state = "available".into(),
-                Err(error) => *access_reason = Some(error.code().to_string()),
+                Ok(()) => {
+                    *access_state = "available".into();
+                    *machine_state = "ready".into();
+                    *access_reason = None;
+                }
+                Err(error) if machine_state == "ready" => {
+                    *access_reason = Some(error.code().to_string());
+                }
+                Err(_) => {}
             }
         }
         // The service tracks compute lifecycle. A ready response also requires verified access

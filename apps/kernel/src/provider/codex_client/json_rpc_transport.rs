@@ -232,7 +232,7 @@ impl CodexClient {
                                 .as_ref()
                                 .map(|frame| frame.reason.as_str())
                                 .filter(|reason| !reason.trim().is_empty())
-                                .unwrap_or("Codex closed its stream before the turn completed.");
+                                .unwrap_or("Codex stopped responding before finishing the reply.");
                             return Ok(Some(CodexNotification::StreamClosed {
                                 reason: reason.to_string(),
                             }));

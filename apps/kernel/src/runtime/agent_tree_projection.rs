@@ -1169,7 +1169,7 @@ mod tests {
         let outcome = TurnOutcome::new(
             TurnOutcomeKind::UsageLimit,
             false,
-            "codex account `Owner Secret Name`: usage allowance and credits are exhausted",
+            "codex account `Owner Secret Name`: usage allowance is exhausted",
         );
         let mut tree = project_agent_tree(
             &session,
