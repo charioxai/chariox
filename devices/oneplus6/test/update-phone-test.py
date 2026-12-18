@@ -1,0 +1,441 @@
+"""Exercise the release transaction with real files and an isolated service manager."""
+import hashlib
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import patch
+import sys
+
+PHONE = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PHONE))
+import phone_update as update
+
+
+class Services:
+    def __init__(self):
+        self.running = {"chariox-kernel", "chariox-kiosk"}
+        self.enabled = self.running.copy()
+        self.actions = []
+        self.failure = None
+
+    def __call__(self, unit, action):
+        if action == "is-active":
+            return unit in self.running
+        if action == "is-enabled":
+            return unit in self.enabled
+        self.actions.append((unit, action))
+        if self.failure == (unit, action):
+            self.failure = None
+            raise RuntimeError("unit failed")
+        if action == "restart":
+            self.running.add(unit)
+        if action == "stop":
+            self.running.discard(unit)
+        if action == "enable":
+            self.enabled.add(unit)
+        if action == "disable":
+            self.enabled.discard(unit)
+
+
+class PhoneUpdate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.bundle = self.root / "image"
+        self.phone = self.root / "phone"
+        self.system = Services()
+        for module in (PHONE / "bundle/lockdown").glob("kiosk_*.py"):
+            dest = self.bundle / "lockdown" / module.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(module.read_bytes())
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        for item in self.items:
+            src = self.bundle / item.source
+            src.parent.mkdir(parents=True, exist_ok=True)
+            template = PHONE / "bundle" / item.source
+            src.write_bytes(template.read_bytes() if template.is_file() else item.source.encode())
+        self.manifest()
+        self.program = self.phone / "owner/.local/bin/chariox-kernel"
+        self.program.parent.mkdir(parents=True)
+        self.program.write_bytes(b"old")
+        self.program.chmod(0o751)
+        self.helper = self.phone / "usr/local/libexec/chariox/chariox-sim-provision"
+        self.unit = self.phone / "etc/systemd/system/chariox-sim-provision.service"
+
+    def manifest(self):
+        lines = []
+        for f in self.bundle.rglob("*"):
+            if f.is_file() and f.name != "SHA256SUMS":
+                lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(self.bundle)}\n")
+        (self.bundle / "SHA256SUMS").write_text("".join(lines))
+
+    def apply(self):
+        update.apply(self.bundle, self.items, self.system, owner=None)
+
+    def test_link_watch_and_service_ship_and_roll_back_together(self):
+        network = self.bundle / "network"
+        (network / "chariox-link-watch").write_bytes(b"#!/usr/bin/python3\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing application files.*chariox-link-watch.service"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+        (network / "chariox-link-watch.service").write_bytes(b"[Unit]\nDescription=Link watch\n")
+        for extra in (
+            "install-link-watch.sh",
+            "install-mobile-data.sh",
+            "install-resolver-fallback.sh",
+            "chariox-resolver-fallback.conf",
+            "nm-wifi-5ghz.sh",
+            "nm-wifi-5ghz.conf",
+            "install-usb-fallback.sh",
+        ):
+            (network / extra).write_bytes(extra.encode())
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        program = self.helper.parent / "chariox-link-watch"
+        unit = self.unit.parent / "chariox-link-watch.service"
+        self.system.failure = ("chariox-link-watch", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertFalse(program.exists())
+        self.assertFalse(unit.exists())
+        self.assertNotIn("chariox-link-watch", self.system.enabled)
+        self.assertNotIn("chariox-link-watch", self.system.running)
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"#!/usr/bin/python3\n")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=Link watch\n")
+        self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+        self.assertIn("chariox-link-watch", self.system.running & self.system.enabled)
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_voice_stream_and_override_ship_and_roll_back_together(self):
+        audio = self.bundle / "audio"
+        (audio / "chariox-voice-stream").write_bytes(b"stream")
+        self.manifest()
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.assertFalse(self.system.actions)
+        (audio / "chariox-voice-stream.conf").write_bytes(b"Group=@KIOSK_USER@")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        program = self.helper.parent / "chariox-voice-stream"
+        override = self.unit.parent / "q6voiced.service.d/chariox.conf"
+        self.system.running.add("q6voiced")
+        self.system.enabled.add("q6voiced")
+        self.system.failure = ("q6voiced", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertFalse(program.exists())
+        self.assertFalse(override.exists())
+        self.assertIn("q6voiced", self.system.running)
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"stream")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(override.read_bytes(), b"Group=mobian")
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_wifi_module_is_part_of_the_kiosk_transaction(self):
+        module = self.bundle / "lockdown/kiosk_wifi.py"
+        installed = self.helper.parent / "kiosk_wifi.py"
+        module.write_bytes(b"first")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.apply()
+        self.assertEqual(installed.read_bytes(), b"first")
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+        module.write_bytes(b"next")
+        self.manifest()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(installed.read_bytes(), b"first")
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(installed.read_bytes(), b"next")
+        self.assertEqual(self.system.actions, [(None, "daemon-reload"), ("chariox-kiosk", "restart")])
+        self.system.actions.clear()
+        module.unlink()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_imported_kiosk_modules_install_and_roll_back_together(self):
+        lockdown = self.bundle / "lockdown"
+        (lockdown / "kiosk-start").write_text("from kiosk_proximity import Proximity\nimport kiosk_wifi\n")
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py"):
+            (lockdown / name).write_bytes(b"first")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.apply()
+        for name in ("kiosk_wifi.py", "kiosk_proximity.py"):
+            installed = self.helper.parent / name
+            self.assertEqual(installed.read_bytes(), b"first")
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+        installed = self.helper.parent / "kiosk_proximity.py"
+        (lockdown / "kiosk_proximity.py").write_bytes(b"next")
+        self.manifest()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(installed.read_bytes(), b"first")
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(installed.read_bytes(), b"next")
+        self.assertEqual(self.system.actions, [(None, "daemon-reload"), ("chariox-kiosk", "restart")])
+
+    def test_missing_kiosk_import_stops_before_staging(self):
+        lockdown = self.bundle / "lockdown"
+        for statement, name in (("from kiosk_proximity import Proximity", "kiosk_proximity.py"),
+                                ("import kiosk_wifi as wifi", "kiosk_wifi.py")):
+            with self.subTest(statement=statement):
+                (lockdown / "kiosk-start").write_text(statement)
+                (lockdown / name).unlink(missing_ok=True)
+                self.manifest()
+                self.items = update.release_files("mobian", self.phone / "owner", self.phone,
+                                                  kiosk=True, bundle=self.bundle)
+                with self.assertRaisesRegex(ValueError, name):
+                    self.apply()
+                self.assertEqual(self.program.read_bytes(), b"old")
+                self.assertFalse(self.system.actions)
+
+    def test_present_import_omitted_from_update_set_is_rejected(self):
+        (self.bundle / "lockdown/kiosk-start").write_text("from kiosk_wifi import WifiPanel")
+        (self.bundle / "lockdown/kiosk_wifi.py").touch()
+        self.manifest()
+        self.items = [item for item in self.items if item.source != "lockdown/kiosk_wifi.py"]
+        with self.assertRaisesRegex(ValueError, "kiosk_wifi.py"):
+            self.apply()
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(self.system.actions)
+
+    def test_unclassified_helper_in_a_new_directory_is_rejected(self):
+        (self.bundle / "new").mkdir()
+        (self.bundle / "new/helper").touch()
+        self.manifest()
+        with self.assertRaisesRegex(ValueError, "Unmapped"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_systemd_missing_unit_can_be_installed(self):
+        owner = update.pwd.getpwuid(update.os.getuid())
+        def run(args, **kw):
+            if "show" in args and "LoadState" in args:
+                return update.subprocess.CompletedProcess(args, 0, "not-found\n")
+            return update.subprocess.CompletedProcess(args, 1, "")
+        with patch.object(update.subprocess, "run", run):
+            self.assertFalse(update.service_manager(owner)("chariox-sim-provision", "is-enabled"))
+
+    def test_rejects_link_in_existing_installation(self):
+        before = self.phone / "untouched"
+        self.program.rename(before)
+        self.program.symlink_to(before)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            self.apply()
+        self.assertEqual(before.read_bytes(), b"old")
+        self.assertFalse(self.helper.exists())
+        self.assertFalse(self.system.actions)
+
+    def test_final_checksum_failure_restores_everything(self):
+        def corrupt(unit, action):
+            if (unit, action) == ("chariox-kernel", "restart") and self.helper.exists():
+                self.helper.write_bytes(b"damaged")
+            return self.system(unit, action)
+        with self.assertRaisesRegex(RuntimeError, "Installed file verification"):
+            update.apply(self.bundle, self.items, corrupt, owner=None)
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(self.helper.exists())
+        self.assertFalse(self.unit.exists())
+        self.assertEqual(self.system.enabled, {"chariox-kernel", "chariox-kiosk"})
+
+    def test_failure_during_replacement_rolls_back(self):
+        replace = update.os.replace
+        def fail(src, dest):
+            if dest == self.program:
+                raise OSError("no space")
+            replace(src, dest)
+        with patch.object(update.os, "replace", fail):
+            with self.assertRaisesRegex(OSError, "no space"):
+                self.apply()
+        self.assertFalse(self.helper.exists())
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(list(self.phone.rglob(".phone-update-*")))
+
+    def test_shell_profile_installs_new_app_with_current_address(self):
+        entry = self.phone / "usr/share/applications/chariox.desktop"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("Exec=old --app=https://example.test/terminal?ui=os\n")
+        for name in ("chariox.desktop", "chariox-app.service"):
+            dest = self.bundle / "app" / name
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_bytes((PHONE / "bundle/app" / name).read_bytes())
+        (self.bundle / "lockdown/kiosk_wifi.py").touch()
+        (self.bundle / "lockdown/kiosk_proximity.py").touch()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=False, bundle=self.bundle)
+        self.manifest()
+        self.apply()
+        command = next(line[5:] for line in entry.read_text().splitlines() if line.startswith("Exec="))
+        self.assertIn("/usr/bin/chromium", command)
+        self.assertIn("--app=https://example.test/terminal?ui=os", command)
+        self.assertIn("ExecStart=" + command, (self.phone / "owner/.config/systemd/user/chariox-app.service").read_text())
+        self.assertFalse((self.unit.parent / "chariox-kiosk.service").exists())
+        self.assertFalse((self.helper.parent / "kiosk_wifi.py").exists())
+        self.assertFalse((self.helper.parent / "kiosk_proximity.py").exists())
+
+    def test_existing_phone_missing_helper_is_repaired_and_idempotent(self):
+        self.apply()
+        self.assertEqual(self.program.read_bytes(), b"bin/chariox-kernel")
+        self.assertIn(b"primary-gw-provisioning", self.helper.read_bytes())
+        self.assertIn(str(self.helper.relative_to(self.phone)), self.unit.read_text())
+        self.assertIn("chariox-sim-provision", self.system.running & self.system.enabled)
+        self.assertIn("User=mobian", (self.unit.parent / "chariox-kiosk.service").read_text())
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [])
+
+    def test_incomplete_or_corrupt_release_cannot_start(self):
+        helper = self.bundle / "network/chariox-sim-provision"
+        helper.write_text("changed after packaging")
+        with self.assertRaises(ValueError):
+            self.apply()
+        helper.unlink()
+        self.manifest()
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertFalse(self.system.actions)
+
+    def test_new_service_cannot_be_silently_omitted(self):
+        (self.bundle / "network/chariox-future.service").touch()
+        self.manifest()
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_late_failure_restores_old_modes_files_and_units(self):
+        self.system.failure = ("chariox-kernel", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(self.system.running, {"chariox-kernel", "chariox-kiosk"})
+        self.assertEqual(self.system.enabled, self.system.running)
+        self.assertEqual([p for p in self.phone.rglob("*") if p.is_file()], [self.program])
+        self.assertEqual(self.program.read_bytes(), b"old")
+        self.assertEqual(self.program.stat().st_mode & 0o777, 0o751)
+
+    def test_udev_rule_reloads_before_restarts_and_rolls_back(self):
+        rule_src = self.bundle / "udev/70-chariox-volume-keys.rules"
+        rule_dest = self.phone / "etc/udev/rules.d/70-chariox-volume-keys.rules"
+        initial_rule = rule_src.read_bytes()
+        self.apply()
+        self.assertEqual(rule_dest.read_bytes(), initial_rule)
+        self.assertEqual(rule_dest.stat().st_mode & 0o777, 0o644)
+        reload_idx = self.system.actions.index((None, "udev-reload"))
+        first_restart_idx = next(i for i, (_, act) in enumerate(self.system.actions) if act == "restart")
+        self.assertLess(reload_idx, first_restart_idx)
+
+        updated_rule = initial_rule + b'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey", TAG+="uaccess"\n'
+        rule_src.write_bytes(updated_rule)
+        self.manifest()
+        self.system.actions.clear()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(rule_dest.read_bytes(), initial_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "udev-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+                (None, "daemon-reload"),
+                (None, "udev-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+            ],
+        )
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(rule_dest.read_bytes(), updated_rule)
+        self.assertEqual(rule_dest.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "udev-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+                ("chariox-kernel", "restart"),
+            ],
+        )
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [])
+
+    def test_udev_reload_runs_udevadm_commands(self):
+        owner = update.pwd.getpwuid(update.os.getuid())
+        seen = []
+
+        def run(args, **kw):
+            seen.append((args, kw.get("check")))
+            return update.subprocess.CompletedProcess(args, 0, "")
+
+        with patch.object(update.subprocess, "run", run):
+            update.service_manager(owner)(None, "udev-reload")
+        self.assertEqual(
+            seen,
+            [
+                (["udevadm", "control", "--reload-rules"], True),
+                (["udevadm", "trigger", "--subsystem-match=input"], True),
+                (["udevadm", "settle", "--timeout=10"], True),
+            ],
+        )
+
+    def test_kiosk_screen_toplevel_and_squeekboard_layouts_install_and_roll_back(self):
+        lockdown = self.bundle / "lockdown"
+        (lockdown / "kiosk-start").write_text("import kiosk_screen\nimport kiosk_toplevel\n")
+        for name in ("kiosk_screen.py", "kiosk_toplevel.py"):
+            (lockdown / name).write_bytes(b"first")
+        squeek = lockdown / "squeekboard"
+        (squeek / "email").mkdir(parents=True)
+        (squeek / "us.yaml").write_bytes(b"base: v1\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing application files.*squeekboard/email/us.yaml"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+        (squeek / "email/us.yaml").write_bytes(b"email: v1\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.apply()
+        kb_dir = self.phone / "usr/local/share/chariox/squeekboard/keyboards"
+        self.assertEqual((self.helper.parent / "kiosk_screen.py").read_bytes(), b"first")
+        self.assertEqual((self.helper.parent / "kiosk_toplevel.py").read_bytes(), b"first")
+        self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v1\n")
+        self.assertEqual((kb_dir / "email/us.yaml").read_bytes(), b"email: v1\n")
+
+        (squeek / "us.yaml").write_bytes(b"base: v2\n")
+        self.manifest()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v1\n")
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v2\n")
+        self.assertEqual(self.system.actions, [(None, "daemon-reload"), ("chariox-kiosk", "restart")])
+
+
+if __name__ == "__main__":
+    unittest.main()
