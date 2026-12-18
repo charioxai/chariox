@@ -4,8 +4,10 @@
 use super::signals::{Place, Watched};
 use super::{log_warn, properties, timed_out};
 use crate::error::DaemonError;
-use crate::local::{BatteryState, BatteryWarning, PowerCommand, PowerState};
+use crate::local::{BatteryState, BatteryWarning, NotChargingReason, PowerCommand, PowerState};
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
 use zbus::Connection;
 
@@ -39,6 +41,165 @@ fn warning(level: u32) -> BatteryWarning {
     }
 }
 
+/// Decidegrees C (45.0 C) above which Linux JEITA drivers commonly pause charging.
+const THERMAL_HIGH_DECIC: i64 = 450;
+/// Decidegrees C (0.0 C) at or below which lithium cells pause charging.
+const THERMAL_LOW_DECIC: i64 = 0;
+/// Microamps (500 mA) at or below which a USB port is a standard slow source (SDP).
+const WEAK_USB_LIMIT_UA: i64 = 500_000;
+
+fn read_sysfs_string(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+fn read_sysfs_i64(path: &Path) -> Option<i64> {
+    read_sysfs_string(path)?
+        .split_whitespace()
+        .next()?
+        .parse::<i64>()
+        .ok()
+}
+
+fn is_battery_supply(name: &str, supply_type: Option<&str>) -> bool {
+    if supply_type.is_some_and(|kind| kind.eq_ignore_ascii_case("battery")) {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    low.contains("bq27411") || low.contains("bat")
+}
+
+fn is_external_supply(name: &str, supply_type: Option<&str>) -> bool {
+    if supply_type.is_some_and(|kind| {
+        matches!(
+            kind.to_ascii_uppercase().as_str(),
+            "USB" | "USB_DCP" | "USB_CDP" | "USB_PD" | "MAINS"
+        )
+    }) {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    low.contains("usb") || low.contains("pmi8998") || low.contains("smbchg")
+}
+
+fn is_thermal_health(health: &str) -> bool {
+    matches!(
+        health.trim().to_ascii_lowercase().as_str(),
+        "overheat" | "warm" | "cold" | "cool" | "hot"
+    )
+}
+
+/// Explain why a plugged-in battery is not actively charging from Linux `power_supply` sysfs
+/// (falling back to UPower's temperature reading when sysfs is absent).
+pub(super) fn classify_not_charging_reason(
+    sys_power_supply: &Path,
+    state: BatteryState,
+    battery_percent: u8,
+    on_external_power: bool,
+    upower_temp_c: Option<f64>,
+) -> Option<NotChargingReason> {
+    if !on_external_power || !matches!(state, BatteryState::NotCharging | BatteryState::Discharging)
+    {
+        return None;
+    }
+
+    let mut paused = false;
+    let mut thermal = false;
+    let mut charge_limit = false;
+    let mut weak_usb = false;
+
+    if let Ok(entries) = fs::read_dir(sys_power_supply) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let supply_type = read_sysfs_string(&path.join("type"));
+
+            if is_battery_supply(&name, supply_type.as_deref()) {
+                if read_sysfs_i64(&path.join("input_suspend")) == Some(1)
+                    || read_sysfs_i64(&path.join("charging_enabled")) == Some(0)
+                    || read_sysfs_string(&path.join("charge_behaviour")).is_some_and(|beh| {
+                        beh.contains("[inhibit-charge]") || beh.contains("[force-discharge]")
+                    })
+                {
+                    paused = true;
+                }
+                if read_sysfs_string(&path.join("health"))
+                    .is_some_and(|health| is_thermal_health(&health))
+                    || read_sysfs_i64(&path.join("temp"))
+                        .is_some_and(|t| t >= THERMAL_HIGH_DECIC || t <= THERMAL_LOW_DECIC)
+                {
+                    thermal = true;
+                }
+                if read_sysfs_i64(&path.join("charge_control_end_threshold")).is_some_and(|thr| {
+                    (1..=99).contains(&thr) && i64::from(battery_percent) >= thr.saturating_sub(1)
+                }) {
+                    charge_limit = true;
+                } else if let (Some(limit), Some(max_limit)) = (
+                    read_sysfs_i64(&path.join("charge_control_limit")),
+                    read_sysfs_i64(&path.join("charge_control_limit_max")),
+                ) {
+                    if limit > 0 && max_limit > 0 && limit >= max_limit {
+                        charge_limit = true;
+                    }
+                }
+            }
+
+            if is_external_supply(&name, supply_type.as_deref()) {
+                let online = read_sysfs_i64(&path.join("online")).unwrap_or(1) != 0;
+                if online {
+                    if read_sysfs_i64(&path.join("input_suspend")) == Some(1)
+                        || read_sysfs_i64(&path.join("charging_enabled")) == Some(0)
+                    {
+                        paused = true;
+                    }
+                    if read_sysfs_string(&path.join("health"))
+                        .is_some_and(|health| is_thermal_health(&health))
+                    {
+                        thermal = true;
+                    }
+                    if read_sysfs_i64(&path.join("input_current_limit"))
+                        .or_else(|| read_sysfs_i64(&path.join("current_max")))
+                        .is_some_and(|limit| (1..=WEAK_USB_LIMIT_UA).contains(&limit))
+                        || read_sysfs_string(&path.join("usb_type"))
+                            .is_some_and(|usb_type| usb_type.contains("[SDP]"))
+                    {
+                        weak_usb = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // UPower reports 0.0 when no temperature sensor is exposed; treat >= 45.0 C or < 0.0 C as thermal.
+    if !thermal
+        && upower_temp_c.is_some_and(|temp| temp.is_finite() && (temp >= 45.0 || temp < 0.0))
+    {
+        thermal = true;
+    }
+
+    if paused {
+        return Some(NotChargingReason::Paused);
+    }
+    if thermal {
+        return Some(NotChargingReason::Thermal);
+    }
+    if charge_limit {
+        return Some(NotChargingReason::ChargeLimit);
+    }
+    if state == BatteryState::Discharging {
+        return Some(NotChargingReason::WeakCharger);
+    }
+    if battery_percent >= 98 {
+        return Some(NotChargingReason::Full);
+    }
+    if weak_usb {
+        return Some(NotChargingReason::WeakCharger);
+    }
+    None
+}
+
 /// The display device says each change of the battery's state and warning level.
 pub(super) const WATCHED: Watched = Watched {
     service: super::POWER,
@@ -57,7 +218,13 @@ pub(super) const PANEL: &[Watched] = &[
         objects: Place::At(DISPLAY_DEVICE),
         properties: &[(
             DEVICE,
-            &["IsPresent", "Percentage", "State", "WarningLevel"],
+            &[
+                "IsPresent",
+                "Percentage",
+                "State",
+                "WarningLevel",
+                "Temperature",
+            ],
         )],
         levels: &[],
         signals: &[],
@@ -83,7 +250,7 @@ pub(super) struct Battery {
 
 /// The battery now; `None` on a machine without one and while UPower does not answer.
 pub(super) async fn battery(bus: &Connection) -> Option<Battery> {
-    let power = Power::new(bus).status().await.ok()?;
+    let power = Power::new(bus, Path::new("")).status().await.ok()?;
     Some(Battery {
         low: power.warning != BatteryWarning::None,
         full: power.state == BatteryState::Full,
@@ -93,11 +260,15 @@ pub(super) async fn battery(bus: &Connection) -> Option<Battery> {
 
 pub(super) struct Power<'a> {
     bus: &'a Connection,
+    power_supply_dir: &'a Path,
 }
 
 impl<'a> Power<'a> {
-    pub(super) fn new(bus: &'a Connection) -> Self {
-        Self { bus }
+    pub(super) fn new(bus: &'a Connection, power_supply_dir: &'a Path) -> Self {
+        Self {
+            bus,
+            power_supply_dir,
+        }
     }
 
     pub(super) async fn run(&self, command: PowerCommand) -> Result<PowerState, DaemonError> {
@@ -136,19 +307,33 @@ impl<'a> Power<'a> {
             .get("Percentage")
             .and_then(|value| value.downcast_ref::<f64>().ok())
             .unwrap_or(0.0);
+        let temperature = battery
+            .get("Temperature")
+            .and_then(|value| value.downcast_ref::<f64>().ok());
         let on_battery = self
             .read(UPOWER, SERVICE)
             .await?
             .get("OnBattery")
             .and_then(|value| value.downcast_ref::<bool>().ok())
             .unwrap_or(false);
+        let battery_percent = percent.round().clamp(0.0, 100.0) as u8;
+        let battery_state = state(number("State"));
+        let on_external_power = !on_battery;
+        let not_charging_reason = classify_not_charging_reason(
+            self.power_supply_dir,
+            battery_state,
+            battery_percent,
+            on_external_power,
+            temperature,
+        );
         Ok(PowerState {
-            battery_percent: percent.round().clamp(0.0, 100.0) as u8,
-            state: state(number("State")),
+            battery_percent,
+            state: battery_state,
             seconds_to_empty: seconds("TimeToEmpty"),
             seconds_to_full: seconds("TimeToFull"),
-            on_external_power: !on_battery,
+            on_external_power,
             warning: warning(number("WarningLevel")),
+            not_charging_reason,
         })
     }
 

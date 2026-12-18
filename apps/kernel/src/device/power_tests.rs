@@ -2,7 +2,7 @@
 //! paths, interfaces, property names and numbers.
 use super::test_bus::PrivateBus;
 use super::*;
-use crate::local::{BatteryState, BatteryWarning, PowerCommand, PowerState};
+use crate::local::{BatteryState, BatteryWarning, NotChargingReason, PowerCommand, PowerState};
 use crate::test_support::TestTempDir;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -15,6 +15,7 @@ const KIND_UPS: u32 = 3;
 const CHARGING: u32 = 1;
 const DISCHARGING: u32 = 2;
 const FULLY_CHARGED: u32 = 4;
+const PENDING_CHARGE: u32 = 5;
 // UpDeviceLevel.
 const LEVEL_NONE: u32 = 1;
 const LEVEL_LOW: u32 = 3;
@@ -30,6 +31,7 @@ struct World {
     time_to_full: i64,
     warning_level: u32,
     on_battery: bool,
+    temperature: f64,
     hangs: bool,
 }
 
@@ -45,6 +47,7 @@ impl Default for World {
             time_to_full: 0,
             warning_level: LEVEL_NONE,
             on_battery: false,
+            temperature: 0.0,
             hangs: false,
         }
     }
@@ -94,6 +97,10 @@ impl DisplayDevice {
     #[zbus(property)]
     fn warning_level(&self) -> u32 {
         self.0.get().warning_level
+    }
+    #[zbus(property)]
+    fn temperature(&self) -> f64 {
+        self.0.get().temperature
     }
 }
 
@@ -188,6 +195,7 @@ async fn status_reports_a_full_battery_on_the_charger() {
             seconds_to_full: None,
             on_external_power: true,
             warning: BatteryWarning::None,
+            not_charging_reason: None,
         }
     );
 }
@@ -215,6 +223,7 @@ async fn a_discharging_battery_tells_how_long_it_lasts() {
             seconds_to_full: None,
             on_external_power: false,
             warning: BatteryWarning::Low,
+            not_charging_reason: None,
         }
     );
 }
@@ -240,6 +249,7 @@ async fn a_charging_battery_tells_how_long_until_it_is_full() {
             seconds_to_full: Some(2700),
             on_external_power: true,
             warning: BatteryWarning::None,
+            not_charging_reason: None,
         }
     );
 }
@@ -381,4 +391,227 @@ async fn a_machine_without_upower_says_so() {
         "{:?}",
         log.records()
     );
+}
+
+#[test]
+fn row_1399_classify_not_charging_reason_covers_every_sysfs_cause() {
+    let write = |root: &std::path::Path, supply: &str, files: &[(&str, &str)]| {
+        let dir = root.join(supply);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+    };
+
+    // 1. Paused via input_suspend
+    let t1 = TestTempDir::new("power-paused");
+    write(
+        t1.path(),
+        "bq27411-0",
+        &[("type", "Battery\n"), ("input_suspend", "1\n")],
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t1.path(),
+            BatteryState::NotCharging,
+            86,
+            true,
+            None
+        ),
+        Some(NotChargingReason::Paused)
+    );
+
+    // 2. Thermal via JEITA health / high battery temp
+    let t2 = TestTempDir::new("power-thermal");
+    write(
+        t2.path(),
+        "bq27411-0",
+        &[
+            ("type", "Battery\n"),
+            ("health", "Warm\n"),
+            ("temp", "465\n"),
+        ],
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t2.path(),
+            BatteryState::NotCharging,
+            86,
+            true,
+            None
+        ),
+        Some(NotChargingReason::Thermal)
+    );
+
+    // 3. Charge limit reached via charge_control_end_threshold
+    let t3 = TestTempDir::new("power-limit");
+    write(
+        t3.path(),
+        "battery",
+        &[
+            ("type", "Battery\n"),
+            ("charge_control_end_threshold", "80\n"),
+        ],
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t3.path(),
+            BatteryState::NotCharging,
+            80,
+            true,
+            None
+        ),
+        Some(NotChargingReason::ChargeLimit)
+    );
+
+    // 4. Weak USB source (mainline pmi8998-charger uses current_max=500000 + usb_type=[SDP])
+    let t4 = TestTempDir::new("power-weak");
+    write(
+        t4.path(),
+        "pmi8998-charger",
+        &[
+            ("type", "USB\n"),
+            ("online", "1\n"),
+            ("health", "Good\n"),
+            ("usb_type", "Unknown [SDP] DCP CDP\n"),
+            ("current_max", "500000\n"),
+        ],
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t4.path(),
+            BatteryState::NotCharging,
+            86,
+            true,
+            None
+        ),
+        Some(NotChargingReason::WeakCharger)
+    );
+
+    // 4b. Charger-node thermal health (mainline pmi8998-charger exposes health, bq27411-0 does not)
+    let t4b = TestTempDir::new("power-charger-thermal");
+    write(
+        t4b.path(),
+        "bq27411-0",
+        &[("type", "Battery\n"), ("temp", "440\n")],
+    );
+    write(
+        t4b.path(),
+        "pmi8998-charger",
+        &[("type", "USB\n"), ("online", "1\n"), ("health", "Warm\n")],
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t4b.path(),
+            BatteryState::NotCharging,
+            86,
+            true,
+            None
+        ),
+        Some(NotChargingReason::Thermal)
+    );
+
+    // 5. Full at >= 98% on external power (even when a charger reports 500 mA SDP limit, e.g. PMI8998 USB 5/1 mode)
+    let t5 = TestTempDir::new("power-full");
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t5.path(),
+            BatteryState::NotCharging,
+            99,
+            true,
+            None
+        ),
+        Some(NotChargingReason::Full)
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t4.path(),
+            BatteryState::NotCharging,
+            99,
+            true,
+            None
+        ),
+        Some(NotChargingReason::Full)
+    );
+
+    // 6. Plugged in while discharging classifies as WeakCharger (even at 99%)
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t5.path(),
+            BatteryState::Discharging,
+            86,
+            true,
+            None
+        ),
+        Some(NotChargingReason::WeakCharger)
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t5.path(),
+            BatteryState::Discharging,
+            99,
+            true,
+            None
+        ),
+        Some(NotChargingReason::WeakCharger)
+    );
+
+    // 7. Charging or unplugged never reports a not_charging_reason
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t2.path(),
+            BatteryState::Charging,
+            86,
+            true,
+            Some(48.0)
+        ),
+        None
+    );
+    assert_eq!(
+        super::power::classify_not_charging_reason(
+            t2.path(),
+            BatteryState::Discharging,
+            86,
+            false,
+            Some(48.0)
+        ),
+        None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_1399_upower_warm_not_charging_reports_thermal_reason() {
+    let phone = machine(World {
+        state: PENDING_CHARGE,
+        percentage: 86.0,
+        on_battery: false,
+        temperature: 47.2,
+        ..World::default()
+    })
+    .await;
+
+    let power = phone.status().await.unwrap();
+    assert_eq!(power.state, BatteryState::NotCharging);
+    assert_eq!(power.not_charging_reason, Some(NotChargingReason::Thermal));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_1399_status_reads_configured_power_supply_dir() {
+    let phone = machine(World {
+        state: PENDING_CHARGE,
+        percentage: 86.0,
+        on_battery: false,
+        temperature: 40.5,
+        ..World::default()
+    })
+    .await;
+    let charger = phone._temp.path().join("no-power-supply/pmi8998-charger");
+    std::fs::create_dir_all(&charger).unwrap();
+    std::fs::write(charger.join("type"), "USB\n").unwrap();
+    std::fs::write(charger.join("online"), "1\n").unwrap();
+    std::fs::write(charger.join("health"), "Warm\n").unwrap();
+
+    let power = phone.status().await.unwrap();
+    assert_eq!(power.state, BatteryState::NotCharging);
+    assert_eq!(power.not_charging_reason, Some(NotChargingReason::Thermal));
 }
