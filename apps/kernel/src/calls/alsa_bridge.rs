@@ -17,9 +17,18 @@ use super::bridge::BridgeHandle;
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 
-/// Default ALSA playback buffer duration (100 ms): holds the 60 ms pre-fill lead with
+/// Default ALSA capture/playback period duration (20 ms = 640 B at 16 kHz mono s16le), matching
+/// `VAD_FRAME_BYTES` and `PLAYBACK_FRAME_DURATION` so `arecord` does not batch default 125 ms
+/// periods before delivering caller speech end or barge-in onset (within q6asm-dai >= 480 B).
+pub const DEFAULT_ALSA_PERIOD_US: u32 = 20_000;
+/// Default ALSA capture ring buffer duration (80 ms = 4 periods) for zero capture overruns.
+pub const DEFAULT_ALSA_CAPTURE_BUFFER_US: u32 = 80_000;
+/// Default ALSA playback buffer duration (100 ms = 5 periods): holds the 60 ms pre-fill lead with
 /// headroom while barge-in still halts uplink speech well under 150 ms via `stop_playback`.
 pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 100_000;
+/// Default ALSA playback start delay (40 ms = 2 periods): strictly positive so `aplay` begins
+/// hardware DMA inside the 60 ms `PlaybackPacer` pre-fill instead of holding the full 100 ms buffer.
+pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 40_000;
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +37,11 @@ pub struct AlsaCallConfig {
     pub playback_device: String,
     pub sample_rate_hz: u32,
     pub channels: u16,
+    pub capture_period_us: u32,
+    pub capture_buffer_us: u32,
+    pub playback_period_us: u32,
     pub playback_buffer_us: u32,
+    pub playback_start_delay_us: u32,
     pub arecord_binary: String,
     pub aplay_binary: String,
 }
@@ -105,7 +118,11 @@ impl CallAudioCapture for SliceCallAudioCapture {
 pub struct AlsaCallBridge {
     arecord_binary: String,
     aplay_binary: String,
+    capture_period_us: u32,
+    capture_buffer_us: u32,
+    playback_period_us: u32,
     playback_buffer_us: u32,
+    playback_start_delay_us: u32,
 }
 
 impl Default for AlsaCallBridge {
@@ -123,7 +140,11 @@ impl AlsaCallBridge {
         Self {
             arecord_binary: arecord.into(),
             aplay_binary: aplay.into(),
+            capture_period_us: DEFAULT_ALSA_PERIOD_US,
+            capture_buffer_us: DEFAULT_ALSA_CAPTURE_BUFFER_US,
+            playback_period_us: DEFAULT_ALSA_PERIOD_US,
             playback_buffer_us: DEFAULT_ALSA_PLAYBACK_BUFFER_US,
+            playback_start_delay_us: DEFAULT_ALSA_PLAYBACK_START_DELAY_US,
         }
     }
 
@@ -133,7 +154,11 @@ impl AlsaCallBridge {
             playback_device: handle.playback_target.clone(),
             sample_rate_hz: handle.sample_rate_hz,
             channels: handle.channels,
+            capture_period_us: self.capture_period_us,
+            capture_buffer_us: self.capture_buffer_us,
+            playback_period_us: self.playback_period_us,
             playback_buffer_us: self.playback_buffer_us,
+            playback_start_delay_us: self.playback_start_delay_us,
             arecord_binary: self.arecord_binary.clone(),
             aplay_binary: self.aplay_binary.clone(),
         };
@@ -172,6 +197,8 @@ impl AlsaCallCapture {
             .arg(config.sample_rate_hz.to_string())
             .arg("-c")
             .arg(config.channels.to_string())
+            .arg(format!("--period-time={}", config.capture_period_us))
+            .arg(format!("--buffer-time={}", config.capture_buffer_us))
             .arg("-q")
             .arg("-")
             .stdin(Stdio::null())
@@ -255,6 +282,7 @@ pub struct AlsaCallAudioSink {
     config: AlsaCallConfig,
     playback: Mutex<Option<ActivePlayback>>,
     underruns: Arc<AtomicU64>,
+    spawns: AtomicU64,
 }
 
 impl AlsaCallAudioSink {
@@ -263,6 +291,7 @@ impl AlsaCallAudioSink {
             config,
             playback: Mutex::new(None),
             underruns: Arc::new(AtomicU64::new(0)),
+            spawns: AtomicU64::new(0),
         }
     }
 
@@ -285,7 +314,12 @@ impl AlsaCallAudioSink {
             .arg(self.config.sample_rate_hz.to_string())
             .arg("-c")
             .arg(self.config.channels.to_string())
+            .arg(format!("--period-time={}", self.config.playback_period_us))
             .arg(format!("--buffer-time={}", self.config.playback_buffer_us))
+            .arg(format!(
+                "--start-delay={}",
+                self.config.playback_start_delay_us
+            ))
             .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -340,6 +374,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         let mut guard = self.lock();
         if guard.is_none() {
             *guard = Some(self.spawn_aplay()?);
+            self.spawns.fetch_add(1, Ordering::Relaxed);
         }
         let write_result = if let Some(active) = guard.as_mut() {
             active.stdin.write_all(pcm_16khz_s16le)
@@ -377,6 +412,10 @@ impl CallAudioSink for AlsaCallAudioSink {
 
     fn underrun_count(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
+    }
+
+    fn spawn_count(&self) -> u64 {
+        self.spawns.load(Ordering::Relaxed)
     }
 }
 

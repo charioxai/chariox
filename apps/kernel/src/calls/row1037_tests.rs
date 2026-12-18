@@ -402,6 +402,95 @@ fn alsa_call_streams_open_on_the_pcms_of_the_dsp_bridge_handle_and_stop_cleanly(
     assert!(!log.contains("amixer"), "the streams never touch the mixer");
 }
 
+/// Row 1334: `arecord` and `aplay` must request low-latency 20 ms ALSA periods (plus an 80 ms
+/// capture ring and 40 ms playback start delay within the 60 ms pacer pre-fill) so hardware
+/// buffering does not add ~125 ms capture batching or 100 ms start-threshold hold.
+#[test]
+fn row_1334_alsa_capture_and_playback_pass_low_latency_period_and_start_delay() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("row1334-alsa-low-latency");
+    let log_path = dir.path().join("alsa.log");
+    let arecord = dir.path().join("fake-arecord.sh");
+    std::fs::write(
+        &arecord,
+        format!(
+            "#!/bin/sh\necho \"arecord $*\" >> \"{}\"\nhead -c 640 /dev/zero\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\necho \"aplay $*\" >> \"{}\"\ncat >/dev/null\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "1334".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+
+    let mut capture = streams.open_capture(&handle).expect("open capture");
+    let mut frame = vec![0u8; VAD_FRAME_BYTES];
+    assert_eq!(
+        capture.read_16khz_frame(&mut frame).unwrap(),
+        VAD_FRAME_BYTES
+    );
+    capture.stop_capture().unwrap();
+
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("aplay -D hw:0,3 ") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    sink.stop_playback().unwrap();
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let arecord_line = log
+        .lines()
+        .find(|line| line.starts_with("arecord "))
+        .expect("arecord command logged");
+    assert!(
+        arecord_line.contains("--period-time=20000")
+            && arecord_line.contains("--buffer-time=80000"),
+        "arecord must configure 20 ms period / 80 ms buffer: {arecord_line}"
+    );
+
+    let aplay_line = log
+        .lines()
+        .find(|line| line.starts_with("aplay "))
+        .expect("aplay command logged");
+    assert!(
+        aplay_line.contains("--period-time=20000")
+            && aplay_line.contains("--buffer-time=100000")
+            && aplay_line.contains("--start-delay=40000"),
+        "aplay must configure 20 ms period / 100 ms buffer / 40 ms start delay: {aplay_line}"
+    );
+    assert_eq!(sink.spawn_count(), 1);
+}
+
 #[ignore = "uses real Piper, Whisper, and OnePlus 6 12-11 cellular call WAVs"]
 #[tokio::test]
 async fn live_row1037_real_oneplus6_call_audio_streaming_and_echo_gate() {

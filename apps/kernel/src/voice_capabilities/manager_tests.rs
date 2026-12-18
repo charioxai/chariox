@@ -563,7 +563,7 @@ async fn manager_loopback_websocket_e2e_tool_bridge_spoken_stripping_barge_in_an
         // The retired beta interface is selected by this header; GA requests must not send it.
         assert_eq!(captured_beta.lock().unwrap().as_deref(), None);
 
-        // 1. GA session.update registers ask_chariox_agent + server_vad.
+        // 1. GA session.update registers ask_chariox_agent + semantic_vad.
         let session_update = next_ws_json(&mut ws).await;
         assert_eq!(session_update["type"], "session.update");
         assert_eq!(session_update["session"]["type"], "realtime");
@@ -573,7 +573,7 @@ async fn manager_loopback_websocket_e2e_tool_bridge_spoken_stripping_barge_in_an
         );
         assert_eq!(
             session_update["session"]["audio"]["input"]["turn_detection"]["type"],
-            "server_vad"
+            "semantic_vad"
         );
 
         // 2. Client sends user PCM16 audio chunk.

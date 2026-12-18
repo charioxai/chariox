@@ -128,6 +128,8 @@ impl PlaybackPacer {
         mode: &str,
         sink_underruns: u64,
         uplink_dropped_frames: u64,
+        aplay_spawns: u64,
+        interrupted: u32,
     ) {
         crate::logging::info_with_fields(
             "calls.audio",
@@ -141,6 +143,8 @@ impl PlaybackPacer {
                 "late_ticks": self.stats.late_ticks,
                 "max_tick_lag_ms": self.stats.max_tick_lag_ms,
                 "uplink_dropped_frames": uplink_dropped_frames,
+                "aplay_spawns": aplay_spawns,
+                "interrupted": interrupted,
             }),
         );
     }

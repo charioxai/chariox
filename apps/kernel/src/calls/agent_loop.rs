@@ -150,6 +150,10 @@ pub trait CallAudioSink: Send + Sync {
     fn underrun_count(&self) -> u64 {
         0
     }
+    /// Number of playback process spawns during the call (for `calls.audio`).
+    fn spawn_count(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1175,6 +1179,10 @@ impl CallAgentSession {
 
     pub(crate) fn sink_underrun_count(&self) -> u64 {
         self.sink.underrun_count()
+    }
+
+    pub(crate) fn sink_spawn_count(&self) -> u64 {
+        self.sink.spawn_count()
     }
 
     pub(crate) fn has_outbound_pcm(&self) -> bool {
