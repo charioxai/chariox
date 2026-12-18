@@ -511,3 +511,122 @@ fn trim_remote_pcm_handles_boundaries_quiet_speech_and_existing_fixtures() {
     let silence = pcm_tone(1000, 50);
     assert!(remote::trim_remote_pcm(&silence).is_none());
 }
+
+#[tokio::test]
+async fn remote_speech_retries_once_on_fresh_connection_after_reset_pooled_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_thread = accepts.clone();
+    let server = std::thread::spawn(move || {
+        // Connection 1: respond with keep-alive, then immediately close/drop the idle socket so
+        // the next POST hits a closed/reset pooled socket in ureq's ConnectionPool.
+        let (mut s1, _) = listener.accept().unwrap();
+        accepts_thread.fetch_add(1, Ordering::SeqCst);
+        s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = read_http_request(&mut s1).unwrap();
+        let body1 = r#"{"text":"first ok"}"#;
+        write!(
+            s1,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body1}",
+            body1.len()
+        )
+        .unwrap();
+        s1.flush().unwrap();
+        // Keep s1 open until the second POST pulls it from ureq's pool and begins writing,
+        // then abruptly drop s1 mid-request so send_bytes deterministically hits Transport error.
+        let mut first_byte = [0u8; 1];
+        let _ = s1.read(&mut first_byte);
+        drop(s1);
+
+        // Connection 2: serves the retried stateless POST on a fresh socket.
+        let (mut s2, _) = listener.accept().unwrap();
+        accepts_thread.fetch_add(1, Ordering::SeqCst);
+        s2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = read_http_request(&mut s2).unwrap();
+        let body2 = r#"{"text":"recovered on fresh socket"}"#;
+        write!(
+            s2,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+            body2.len()
+        )
+        .unwrap();
+        s2.flush().unwrap();
+    });
+
+    let (_dir, service, vault) = remote_test_service("reset-retry", url);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+
+    let clip = pcm_tone(1000, 4000);
+    let r1 = upload_and_transcribe(&service, &vault, "reset-1", &clip).await;
+    assert!(matches!(r1, DictationResult::Transcript { ref text, .. } if text == "first ok"));
+    // Let the server FIN/RST reach the kernel TCP stack before the second POST.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let r2 = upload_and_transcribe(&service, &vault, "reset-2", &clip).await;
+    assert!(
+        matches!(r2, DictationResult::Transcript { ref text, .. } if text == "recovered on fresh socket"),
+        "expected transparent one-shot retry on fresh socket, got {r2:?}"
+    );
+    server.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn remote_speech_discards_stale_pooled_socket_past_idle_ttl() {
+    let (url, accepts, server) = keep_alive_server(2, r#"{"text":"fresh after ttl"}"#);
+    let (_dir, mut service, vault) = remote_test_service("idle-ttl", url.clone());
+    Arc::get_mut(&mut service).unwrap().services =
+        remote::SpeechServices::for_test_with_idle_ttl(url, Duration::from_millis(30));
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+
+    let clip = pcm_tone(1000, 4000);
+    let r1 = upload_and_transcribe(&service, &vault, "ttl-1", &clip).await;
+    assert!(
+        matches!(r1, DictationResult::Transcript { ref text, .. } if text == "fresh after ttl")
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Wait past the explicit idle TTL: checkout_agent must discard the stale pool and open a fresh socket.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r2 = upload_and_transcribe(&service, &vault, "ttl-2", &clip).await;
+    assert!(
+        matches!(r2, DictationResult::Transcript { ref text, .. } if text == "fresh after ttl")
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "stale pooled socket past idle TTL must be discarded and replaced with a fresh connection"
+    );
+}
+
+#[test]
+fn default_remote_service_never_prewarms_in_unit_tests() {
+    let services = remote::SpeechServices::default();
+    assert!(
+        !services.claim_prewarm(DictationProvider::Openai),
+        "default SpeechServices must not dial live https://api.openai.com under #[cfg(test)]"
+    );
+    assert!(
+        !services.claim_prewarm(DictationProvider::Elevenlabs),
+        "default SpeechServices must not dial live https://api.elevenlabs.io under #[cfg(test)]"
+    );
+}

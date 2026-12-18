@@ -602,7 +602,6 @@ impl DictationService {
 }
 
 impl DictationService {
-    /// Runs after every attempt that can have loaded the model, failed or not.
     fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider) {
         if provider == DictationProvider::Local {
             if !self.model_ready() {
@@ -631,6 +630,7 @@ impl DictationService {
         });
     }
 
+    /// Runs after every attempt that can have loaded the model, failed or not.
     fn release_model_when_idle(&self) {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.engine.clone();

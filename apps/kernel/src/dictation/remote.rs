@@ -9,6 +9,7 @@ use crate::local::{DictationProvider, DICTATION_SAMPLE_RATE_HZ};
 
 const PREWARM_COOLDOWN: Duration = Duration::from_secs(45);
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_POOL_TTL: Duration = Duration::from_secs(45);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
 const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
 const SILENCE_RMS_THRESHOLD: f64 = 0.00316; // -50.0 dBFS
@@ -16,11 +17,33 @@ const SILENCE_PEAK_THRESHOLD: u16 = 160; // -46.2 dBFS
 const ACTIVE_RMS_THRESHOLD: f64 = 0.005; // -46.0 dBFS
 const ACTIVE_PEAK_THRESHOLD: u16 = 256; // -42.1 dBFS
 
+struct PoolState {
+    agent: ureq::Agent,
+    last_activity: [Option<Instant>; 2],
+    last_prewarm: [Option<Instant>; 2],
+}
+
+impl PoolState {
+    fn new() -> Self {
+        Self {
+            agent: build_agent(),
+            last_activity: [None, None],
+            last_prewarm: [None, None],
+        }
+    }
+
+    fn reset(&mut self) -> ureq::Agent {
+        self.agent = build_agent();
+        self.last_activity = [None, None];
+        self.agent.clone()
+    }
+}
+
 pub(super) struct SpeechServices {
     openai: String,
     elevenlabs: String,
-    agent: ureq::Agent,
-    last_activity: Mutex<[Option<Instant>; 2]>,
+    pool: Mutex<PoolState>,
+    idle_pool_ttl: Duration,
     #[cfg(test)]
     allow_insecure_prewarm: bool,
 }
@@ -28,8 +51,9 @@ pub(super) struct SpeechServices {
 fn build_agent() -> ureq::Agent {
     crate::outbound_dial::agent_builder()
         .timeout(Duration::from_secs(100))
-        .max_idle_connections(4)
-        .max_idle_connections_per_host(2)
+        .max_idle_connections(2)
+        // DictationService serializes transcriptions with a 1-permit semaphore.
+        .max_idle_connections_per_host(1)
         // Never forward an API key to a redirect destination.
         .redirects(0)
         .build()
@@ -49,8 +73,8 @@ impl Default for SpeechServices {
         Self {
             openai: "https://api.openai.com/v1/audio/transcriptions".into(),
             elevenlabs: "https://api.elevenlabs.io/v1/speech-to-text".into(),
-            agent: build_agent(),
-            last_activity: Mutex::new([None, None]),
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl: IDLE_POOL_TTL,
             #[cfg(test)]
             allow_insecure_prewarm: false,
         }
@@ -76,16 +100,44 @@ impl SpeechServices {
 
     fn note_activity(&self, provider: DictationProvider) {
         if let Some(slot) = Self::provider_slot(provider) {
-            let mut guard = self
-                .last_activity
+            let mut pool = self
+                .pool
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard[slot] = Some(Instant::now());
+            let now = Instant::now();
+            pool.last_activity[slot] = Some(now);
+            pool.last_prewarm[slot] = Some(now);
         }
     }
 
-    /// Atomically claims a pre-warm slot if the endpoint is remote HTTPS (or test-enabled)
-    /// and has been idle longer than `PREWARM_COOLDOWN`.
+    /// Returns a pooled agent and whether a live keep-alive socket may be reused for `provider`.
+    /// Stale pools older than `idle_pool_ttl` are discarded and rebuilt so we never dial into a
+    /// mobile NAT-expired or server-closed idle socket.
+    fn checkout_agent(&self, provider: DictationProvider) -> (ureq::Agent, bool) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(slot) = Self::provider_slot(provider) else {
+            return (pool.agent.clone(), false);
+        };
+        match pool.last_activity[slot] {
+            Some(at) if at.elapsed() >= self.idle_pool_ttl => (pool.reset(), false),
+            Some(_) => (pool.agent.clone(), true),
+            None => (pool.agent.clone(), false),
+        }
+    }
+
+    fn reset_agent(&self) -> ureq::Agent {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.reset()
+    }
+
+    /// Atomically claims a pre-warm slot if the endpoint is remote HTTPS (or explicitly opted-in
+    /// under tests) and has been idle longer than `PREWARM_COOLDOWN`.
     pub(super) fn claim_prewarm(&self, provider: DictationProvider) -> bool {
         let Some(slot) = Self::provider_slot(provider) else {
             return false;
@@ -94,20 +146,20 @@ impl SpeechServices {
             return false;
         };
         #[cfg(test)]
-        let eligible = url.starts_with("https://") || self.allow_insecure_prewarm;
+        let eligible = self.allow_insecure_prewarm;
         #[cfg(not(test))]
         let eligible = url.starts_with("https://");
         if !eligible {
             return false;
         }
-        let mut guard = self
-            .last_activity
+        let mut pool = self
+            .pool
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard[slot].is_some_and(|at| at.elapsed() < PREWARM_COOLDOWN) {
+        if pool.last_prewarm[slot].is_some_and(|at| at.elapsed() < PREWARM_COOLDOWN) {
             return false;
         }
-        guard[slot] = Some(Instant::now());
+        pool.last_prewarm[slot] = Some(Instant::now());
         true
     }
 
@@ -116,7 +168,8 @@ impl SpeechServices {
         let Some(url) = self.endpoint(provider) else {
             return;
         };
-        match self.agent.head(url).timeout(PREWARM_TIMEOUT).call() {
+        let (agent, _) = self.checkout_agent(provider);
+        match agent.head(url).timeout(PREWARM_TIMEOUT).call() {
             Ok(response) | Err(ureq::Error::Status(_, response)) => {
                 // Draining the empty/short HEAD response returns the socket to ureq's keep-alive pool.
                 let _ = std::io::copy(&mut response.into_reader().take(4096), &mut std::io::sink());
@@ -124,6 +177,26 @@ impl SpeechServices {
             }
             Err(ureq::Error::Transport(_)) => {}
         }
+    }
+
+    fn send_transcription_post(
+        agent: &ureq::Agent,
+        provider: DictationProvider,
+        url: &str,
+        boundary: &str,
+        key: &str,
+        body: &[u8],
+    ) -> Result<ureq::Response, ureq::Error> {
+        let request = agent.post(url).set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        );
+        let request = match provider {
+            DictationProvider::Openai => request.set("Authorization", &format!("Bearer {key}")),
+            DictationProvider::Elevenlabs => request.set("xi-api-key", key),
+            DictationProvider::Local => unreachable!(),
+        };
+        request.send_bytes(body)
     }
 
     pub(super) fn transcribe(
@@ -167,16 +240,18 @@ impl SpeechServices {
         body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
         write_wav_into(&mut body, trimmed);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let request = self.agent.post(url).set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        );
-        let request = match provider {
-            DictationProvider::Openai => request.set("Authorization", &format!("Bearer {key}")),
-            DictationProvider::Elevenlabs => request.set("xi-api-key", key),
-            DictationProvider::Local => unreachable!(),
+        let (agent, reused) = self.checkout_agent(provider);
+        let attempt = Self::send_transcription_post(&agent, provider, url, &boundary, key, &body);
+        let attempt = match attempt {
+            // ureq 2.x never auto-retries non-empty POSTs on reset/stale pooled sockets.
+            // Retry this stateless transcription once on a fresh TCP/TLS connection.
+            Err(ureq::Error::Transport(_)) if reused => {
+                let fresh = self.reset_agent();
+                Self::send_transcription_post(&fresh, provider, url, &boundary, key, &body)
+            }
+            other => other,
         };
-        let response = match request.send_bytes(&body) {
+        let response = match attempt {
             Ok(response) if response.status() == 200 => response,
             Ok(_) => return Err(failed()),
             Err(ureq::Error::Status(status, response)) => {
@@ -230,8 +305,8 @@ impl SpeechServices {
         Self {
             openai: url.clone(),
             elevenlabs: url,
-            agent: build_agent(),
-            last_activity: Mutex::new([None, None]),
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl: IDLE_POOL_TTL,
             allow_insecure_prewarm: false,
         }
     }
@@ -241,9 +316,20 @@ impl SpeechServices {
         Self {
             openai: url.clone(),
             elevenlabs: url,
-            agent: build_agent(),
-            last_activity: Mutex::new([None, None]),
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl: IDLE_POOL_TTL,
             allow_insecure_prewarm: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_with_idle_ttl(url: String, idle_pool_ttl: Duration) -> Self {
+        Self {
+            openai: url.clone(),
+            elevenlabs: url,
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl,
+            allow_insecure_prewarm: false,
         }
     }
 }
