@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What `run_command_bounded` says when it had to stop the tool.
@@ -159,6 +159,14 @@ impl LinuxCameraBackend {
         if let Some(nodes) = self.fresh_nodes() {
             return Ok(nodes);
         }
+        // Never disturb PipeWire with a `pw-dump` subprocess while an active `libcamerasrc`
+        // viewfinder stream is delivering frames; a capture failure stops the stream and calls
+        // `expire_node_list()` so the next request re-queries PipeWire cleanly.
+        if self.viewfinder.is_running() {
+            if let Some(nodes) = self.cached_pipewire_nodes() {
+                return Ok(nodes);
+            }
+        }
         let has_flash = self.has_writable_flash_led();
         match self.discover_pipewire_nodes(has_flash) {
             Some(nodes) if !nodes.is_empty() => {
@@ -204,6 +212,14 @@ impl LinuxCameraBackend {
         let last = self.last_pipewire_nodes.lock().ok()?;
         let (at, nodes) = last.as_ref()?;
         (at.elapsed() < NODE_LIST_TTL).then(|| nodes.clone())
+    }
+
+    /// The last cached PipeWire node list without age check, used only while an active
+    /// `libcamerasrc` viewfinder stream is running so live streaming never stalls on `pw-dump`.
+    fn cached_pipewire_nodes(&self) -> Option<Vec<LinuxCameraNode>> {
+        let last = self.last_pipewire_nodes.lock().ok()?;
+        let (_, nodes) = last.as_ref()?;
+        (!nodes.is_empty()).then(|| nodes.clone())
     }
 
     /// The last list, for a `pw-dump` that failed: young enough, and PipeWire still running.
@@ -259,6 +275,60 @@ impl LinuxCameraBackend {
         })
     }
 
+    fn viewfinder_key(
+        libcamera_name: &str,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+    ) -> String {
+        format!(
+            "{libcamera_name}|{}x{}|{zoom_tenths}",
+            resolution.width, resolution.height
+        )
+    }
+
+    fn build_stream_preview_cmd(
+        &self,
+        node: &LinuxCameraNode,
+        libcamera_name: &str,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+    ) -> Command {
+        let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
+        let mut args = vec![
+            "libcamerasrc".to_owned(),
+            format!("camera-name={libcamera_name}"),
+        ];
+        args.extend(colour.source_properties().iter().cloned());
+        args.extend([
+            "!".into(),
+            "identity".into(),
+            format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
+            "!".into(),
+            "queue".into(),
+            "max-size-buffers=2".into(),
+            "leaky=downstream".into(),
+        ]);
+        args.extend(build_transform_args(
+            node.device.rotation_degrees,
+            resolution,
+            zoom_tenths,
+            &colour,
+        ));
+        args.extend([
+            "!".into(),
+            "jpegenc".into(),
+            "quality=72".into(),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=false".into(),
+        ]);
+        let mut cmd = self.command("gst-launch-1.0");
+        colour.apply_to_command(&mut cmd);
+        cmd.arg("-q").arg("-e").args(&args);
+        cmd
+    }
+
     /// A viewfinder picture from the session's `libcamerasrc` pipeline, streaming JPEGs over stdout (`fdsink fd=1`)
     /// with zero disk I/O. Started when none runs for this camera, size, and zoom.
     fn stream_preview(
@@ -268,54 +338,19 @@ impl LinuxCameraBackend {
         resolution: CameraResolution,
         zoom_tenths: u16,
     ) -> Result<CaptureOutput, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
-        let key = format!(
-            "{libcamera_name}|{}x{}|{zoom_tenths}",
-            resolution.width, resolution.height
-        );
-        let build_cmd = || {
-            let mut args = vec![
-                "libcamerasrc".to_owned(),
-                format!("camera-name={libcamera_name}"),
-            ];
-            args.extend(colour.source_properties().iter().cloned());
-            args.extend([
-                "!".into(),
-                "identity".into(),
-                format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
-                "!".into(),
-                "queue".into(),
-                "max-size-buffers=2".into(),
-                "leaky=downstream".into(),
-            ]);
-            args.extend(build_transform_args(
-                node.device.rotation_degrees,
-                resolution,
-                zoom_tenths,
-                &colour,
-            ));
-            args.extend([
-                "!".into(),
-                "jpegenc".into(),
-                "quality=72".into(),
-                "!".into(),
-                "fdsink".into(),
-                "fd=1".into(),
-                "sync=false".into(),
-            ]);
-            let mut cmd = self.command("gst-launch-1.0");
-            colour.apply_to_command(&mut cmd);
-            cmd.arg("-q").arg("-e").args(&args);
-            cmd
-        };
+        let key = Self::viewfinder_key(libcamera_name, resolution, zoom_tenths);
+        let build_cmd =
+            || self.build_stream_preview_cmd(node, libcamera_name, resolution, zoom_tenths);
         match self
             .viewfinder
             .latest_picture(&key, build_cmd, self.preview_timeout)
         {
             Ok(bytes) => {
                 self.mark_delivered(&node.device.id);
+                let size_bytes = bytes.len() as u64;
                 Ok(CaptureOutput {
                     bytes,
+                    size_bytes,
                     mime_type: "image/jpeg".into(),
                     width: resolution.width,
                     height: resolution.height,
@@ -377,7 +412,7 @@ impl LinuxCameraBackend {
         zoom_tenths: u16,
         output_path: &Path,
         timeout: Duration,
-    ) -> Result<Vec<u8>, DaemonError> {
+    ) -> Result<u64, DaemonError> {
         let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
         let mut args = build_source_args(node, 4, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
@@ -389,7 +424,7 @@ impl LinuxCameraBackend {
         args.extend([
             "!".into(),
             "jpegenc".into(),
-            "quality=90".into(),
+            "quality=85".into(),
             "!".into(),
             "multifilesink".into(),
             format!("location={}", output_path.display()),
@@ -415,10 +450,11 @@ impl LinuxCameraBackend {
             self.expire_node_list();
             return Err(capture_failure("photo", node, detail.trim(), false));
         }
-        let bytes = std::fs::read(output_path)
-            .map_err(|error| capture_failure("photo", node, &error.to_string(), false))?;
+        let size_bytes = std::fs::metadata(output_path)
+            .map_err(|error| capture_failure("photo", node, &error.to_string(), false))?
+            .len();
         self.mark_delivered(&node.device.id);
-        Ok(bytes)
+        Ok(size_bytes)
     }
 
     fn run_gstreamer_video(
@@ -428,7 +464,7 @@ impl LinuxCameraBackend {
         zoom_tenths: u16,
         duration_seconds: u8,
         output_path: &Path,
-    ) -> Result<Vec<u8>, DaemonError> {
+    ) -> Result<u64, DaemonError> {
         let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
         let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
         let mut args = build_source_args(node, frames, self.libcamerasrc_installed(), &colour)?;
@@ -471,16 +507,37 @@ impl LinuxCameraBackend {
             self.expire_node_list();
             return Err(capture_failure("video", node, detail.trim(), false));
         }
-        let bytes = std::fs::read(output_path)
-            .map_err(|error| capture_failure("video", node, &error.to_string(), false))?;
+        let size_bytes = std::fs::metadata(output_path)
+            .map_err(|error| capture_failure("video", node, &error.to_string(), false))?
+            .len();
         self.mark_delivered(&node.device.id);
-        Ok(bytes)
+        Ok(size_bytes)
     }
 }
 
 impl CameraBackend for LinuxCameraBackend {
     fn service_name(&self) -> &'static str {
         "PipeWire / libcamera"
+    }
+
+    fn cached_cameras(&self) -> Option<Vec<CameraDevice>> {
+        let nodes = self.fresh_nodes().or_else(|| {
+            self.viewfinder
+                .is_running()
+                .then(|| self.cached_pipewire_nodes())
+                .flatten()
+        })?;
+        let stalled = self
+            .stalled
+            .lock()
+            .map(|stalled| stalled.clone())
+            .unwrap_or_default();
+        Some(
+            drop_stalled(nodes, &stalled, Instant::now())
+                .into_iter()
+                .map(|node| node.device)
+                .collect(),
+        )
     }
 
     fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError> {
@@ -499,6 +556,55 @@ impl CameraBackend for LinuxCameraBackend {
 
     fn stop_preview(&self) {
         self.viewfinder.stop();
+    }
+
+    fn warm_preview(&self, camera: &CameraDevice, resolution: CameraResolution, zoom_tenths: u16) {
+        let Ok(node) = self.resolve_node(&camera.id) else {
+            return;
+        };
+        if !self.libcamerasrc_installed() {
+            return;
+        }
+        let Some(name) = node.libcamera_name.as_deref() else {
+            return;
+        };
+        let preview_res =
+            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
+        let key = Self::viewfinder_key(name, preview_res, zoom_tenths);
+        self.viewfinder.warm(&key, || {
+            self.build_stream_preview_cmd(&node, name, preview_res, zoom_tenths)
+        });
+    }
+
+    fn try_ready_preview_frame(
+        &self,
+        camera: &CameraDevice,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        _flash: CameraFlashMode,
+    ) -> Option<CaptureOutput> {
+        if self.libcamerasrc.get() != Some(&true) {
+            return None;
+        }
+        let nodes = self
+            .fresh_nodes()
+            .or_else(|| self.cached_pipewire_nodes())?;
+        let node = nodes.into_iter().find(|n| n.device.id == camera.id)?;
+        let name = node.libcamera_name.as_deref()?;
+        let preview_res =
+            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
+        let key = Self::viewfinder_key(name, preview_res, zoom_tenths);
+        let bytes = self.viewfinder.try_take_ready(&key)?;
+        self.mark_delivered(&node.device.id);
+        let size_bytes = bytes.len() as u64;
+        Some(CaptureOutput {
+            bytes,
+            size_bytes,
+            mime_type: "image/jpeg".into(),
+            width: preview_res.width,
+            height: preview_res.height,
+            duration_ms: None,
+        })
     }
 
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError> {
@@ -541,10 +647,16 @@ impl CameraBackend for LinuxCameraBackend {
         ));
         let res =
             self.run_gstreamer_photo(&node, preview_res, zoom_tenths, &tmp, self.preview_timeout);
+        let bytes_res = res.and_then(|_| {
+            std::fs::read(&tmp)
+                .map_err(|error| capture_failure("preview", &node, &error.to_string(), false))
+        });
         let _ = std::fs::remove_file(&tmp);
-        let bytes = res?;
+        let bytes = Arc::new(bytes_res?);
+        let size_bytes = bytes.len() as u64;
         Ok(CaptureOutput {
             bytes,
+            size_bytes,
             mime_type: "image/jpeg".into(),
             width: preview_res.width,
             height: preview_res.height,
@@ -579,9 +691,10 @@ impl CameraBackend for LinuxCameraBackend {
         if pulse_flash && flash != CameraFlashMode::Torch {
             let _ = self.set_torch(false);
         }
-        let bytes = result?;
+        let size_bytes = result?;
         Ok(CaptureOutput {
-            bytes,
+            bytes: Arc::new(Vec::new()),
+            size_bytes,
             mime_type: "image/jpeg".into(),
             width: out_res.width,
             height: out_res.height,
@@ -611,9 +724,10 @@ impl CameraBackend for LinuxCameraBackend {
         if torch && flash != CameraFlashMode::Torch {
             let _ = self.set_torch(false);
         }
-        let bytes = result?;
+        let size_bytes = result?;
         Ok(CaptureOutput {
-            bytes,
+            bytes: Arc::new(Vec::new()),
+            size_bytes,
             mime_type: "video/mp4".into(),
             width: out_res.width,
             height: out_res.height,
@@ -1041,12 +1155,18 @@ pub(crate) fn stop_gracefully(child: &mut std::process::Child) {
             if pid > 1 {
                 // SAFETY: `try_wait()` just confirmed this child has not exited or been reaped yet.
                 unsafe { libc::kill(pid, libc::SIGINT) };
-                let until = Instant::now() + STOP_GRACE;
+                let started = Instant::now();
+                let until = started + STOP_GRACE;
                 while Instant::now() < until {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let poll = if started.elapsed() < Duration::from_millis(200) {
+                        Duration::from_millis(5)
+                    } else {
+                        Duration::from_millis(25)
+                    };
+                    std::thread::sleep(poll);
                 }
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     return;
@@ -1090,7 +1210,8 @@ pub(crate) fn run_command_bounded(
         buf
     });
 
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -1099,7 +1220,12 @@ pub(crate) fn run_command_bounded(
                     stop_gracefully(&mut child);
                     break Err(TIMED_OUT.to_string());
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let poll = if started.elapsed() < Duration::from_millis(200) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(25)
+                };
+                std::thread::sleep(poll);
             }
             Err(error) => {
                 let _ = child.kill();

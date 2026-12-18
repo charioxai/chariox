@@ -74,6 +74,103 @@ impl ViewfinderStream {
         }
     }
 
+    /// True when a viewfinder pipeline is currently running and has not exited.
+    pub(crate) fn is_running(&self) -> bool {
+        self.slot.lock().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|s| !s.exited.load(Ordering::Acquire))
+        })
+    }
+
+    /// Non-blocking fast path: if a session for `key` is already running and has a settled frame newer than the
+    /// last delivered frame, return it immediately with zero blocking thread dispatch or buffer copy.
+    pub(crate) fn try_take_ready(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        let mut slot = self.slot.lock().ok()?;
+        let session = slot
+            .as_mut()
+            .filter(|s| s.key == key && !s.exited.load(Ordering::Acquire))?;
+        touch_asked(&session.last_asked);
+        let (lock, _) = &*session.frames;
+        let guard = lock.lock().ok()?;
+        if guard.settled_seq > session.last_delivered_seq {
+            if let Some(bytes) = guard.bytes.as_ref().map(Arc::clone) {
+                let seq = guard.settled_seq;
+                drop(guard);
+                session.last_delivered_seq = seq;
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// Start the viewfinder pipeline for `key` in the background without waiting for `LIBCAMERA_SETTLE_FRAMES`,
+    /// so sensor startup and auto-exposure settle overlap with UI/RPC work after Camera open or shutter capture.
+    pub(crate) fn warm(&self, key: &str, build_command: impl FnOnce() -> Command) {
+        let Ok(mut slot) = self.slot.lock() else {
+            return;
+        };
+        let _ = self.ensure_session_locked(&mut slot, key, build_command);
+    }
+
+    fn ensure_session_locked(
+        &self,
+        slot: &mut Option<Session>,
+        key: &str,
+        build_command: impl FnOnce() -> Command,
+    ) -> Result<(), StreamFailure> {
+        let running = slot
+            .as_ref()
+            .is_some_and(|s| s.key == key && !s.exited.load(Ordering::Acquire));
+        if !running {
+            if let Some(old) = slot.take() {
+                old.shut_down();
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut cmd = build_command();
+            cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+            configure_pdeathsig(&mut cmd);
+            let frames: SharedFrameBuffer =
+                Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
+            let last_asked = Arc::new(Mutex::new(Instant::now()));
+            let exited = Arc::new(AtomicBool::new(false));
+            let (stop_tx, stop_rx) = mpsc::sync_channel(1);
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let owner = spawn_session_owner(
+                cmd,
+                Arc::clone(&frames),
+                Arc::clone(&last_asked),
+                Arc::clone(&exited),
+                self.idle,
+                stop_rx,
+                ready_tx,
+            )?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = owner.join();
+                    return Err(StreamFailure::Failed(error.to_string()));
+                }
+                Err(_) => {
+                    let _ = owner.join();
+                    return Err(StreamFailure::Failed(
+                        "viewfinder owner thread exited before spawn".into(),
+                    ));
+                }
+            }
+            *slot = Some(Session {
+                id,
+                key: key.to_owned(),
+                frames,
+                last_asked,
+                exited,
+                last_delivered_seq: 0,
+                stop_tx,
+                owner: Some(owner),
+            });
+        }
+        Ok(())
+    }
+
     /// The newest settled JPEG frame newer than the last one delivered by this session, starting a session
     /// (`build_command` returns the `gst-launch-1.0` command writing JPEGs to stdout) when none runs for `key`.
     pub(crate) fn latest_picture(
@@ -81,62 +178,13 @@ impl ViewfinderStream {
         key: &str,
         build_command: impl FnOnce() -> Command,
         timeout: Duration,
-    ) -> Result<Vec<u8>, StreamFailure> {
+    ) -> Result<Arc<Vec<u8>>, StreamFailure> {
         let (session_id, frames, last_asked, prev_seq) = {
             let mut slot = self
                 .slot
                 .lock()
                 .map_err(|_| StreamFailure::Failed("viewfinder lock poisoned".into()))?;
-            let running = slot
-                .as_ref()
-                .is_some_and(|s| s.key == key && !s.exited.load(Ordering::Acquire));
-            if !running {
-                if let Some(old) = slot.take() {
-                    old.shut_down();
-                }
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let mut cmd = build_command();
-                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-                configure_pdeathsig(&mut cmd);
-                let frames: SharedFrameBuffer =
-                    Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
-                let last_asked = Arc::new(Mutex::new(Instant::now()));
-                let exited = Arc::new(AtomicBool::new(false));
-                let (stop_tx, stop_rx) = mpsc::sync_channel(1);
-                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-                let owner = spawn_session_owner(
-                    cmd,
-                    Arc::clone(&frames),
-                    Arc::clone(&last_asked),
-                    Arc::clone(&exited),
-                    self.idle,
-                    stop_rx,
-                    ready_tx,
-                )?;
-                match ready_rx.recv() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        let _ = owner.join();
-                        return Err(StreamFailure::Failed(error.to_string()));
-                    }
-                    Err(_) => {
-                        let _ = owner.join();
-                        return Err(StreamFailure::Failed(
-                            "viewfinder owner thread exited before spawn".into(),
-                        ));
-                    }
-                }
-                *slot = Some(Session {
-                    id,
-                    key: key.to_owned(),
-                    frames,
-                    last_asked,
-                    exited,
-                    last_delivered_seq: 0,
-                    stop_tx,
-                    owner: Some(owner),
-                });
-            }
+            self.ensure_session_locked(&mut slot, key, build_command)?;
             let session = slot.as_mut().expect("the session was just started");
             touch_asked(&session.last_asked);
             (
@@ -163,7 +211,7 @@ impl ViewfinderStream {
                             session.last_delivered_seq = seq;
                         }
                     }
-                    return Ok(bytes.as_ref().clone());
+                    return Ok(bytes);
                 }
             }
             if guard.closed {

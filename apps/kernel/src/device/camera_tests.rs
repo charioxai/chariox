@@ -1873,7 +1873,7 @@ async fn read_media_preview_transcodes_oversized_jpeg_under_512kib_limit_and_cac
 
     let args = std::fs::read_to_string(&args_log).unwrap();
     assert!(
-        args.contains("fdsrc fd=0 ! jpegparse ! jpegdec ! videoconvert ! videoscale ! video/x-raw,width=202,height=360 ! jpegenc quality=75 ! fdsink fd=1"),
+        args.contains("fdsrc fd=0 ! jpegparse ! jpegdec ! videoconvert n-threads=2 ! videoscale method=1 n-threads=2 ! video/x-raw,width=202,height=360 ! jpegenc quality=75 ! fdsink fd=1"),
         "{args}"
     );
 
@@ -1938,4 +1938,315 @@ async fn read_media_preview_fast_paths_small_images_and_confines_paths() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Camera folder"), "{err}");
+}
+
+#[test]
+fn viewfinder_fast_path_skips_pw_dump_while_streaming_and_delivers_ready_frame() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-vf-fast-path");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = temp.path().join("pw-dump.json");
+    std::fs::write(&dump, oneplus6_pipewire_dump().to_string()).unwrap();
+    let pw_runs = temp.path().join("pw-runs.log");
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool(
+        "pw-dump",
+        &format!(
+            "echo run >> '{}'\n/bin/cat '{}'",
+            pw_runs.display(),
+            dump.display()
+        ),
+    );
+    write_tool("gst-inspect-1.0", "exit 0");
+    write_tool(
+        "gst-launch-1.0",
+        "PATH=\"$PATH:/usr/bin:/bin\"\ntrap 'exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+    );
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(bin.into_os_string()),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_secs(10));
+
+    let back = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Back Camera (imx376)")
+        .unwrap();
+    let res = CameraResolution {
+        width: 1280,
+        height: 720,
+    };
+
+    // Start the persistent stream and receive the first settled frame.
+    let first = backend
+        .preview_frame(&back, res, 10, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!((first.width, first.height), (360, 640));
+
+    // Age node list past NODE_LIST_TTL (30 s): while streaming, cached_cameras() and discover_cameras()
+    // must NOT re-run pw-dump and disturb PipeWire.
+    backend.age_node_list(Duration::from_secs(45));
+    assert!(backend.cached_cameras().is_some());
+    assert_eq!(backend.discover_cameras().unwrap().len(), 2);
+    let pw_count = std::fs::read_to_string(&pw_runs).unwrap().lines().count();
+    assert_eq!(
+        pw_count, 1,
+        "live viewfinder stream must not invoke pw-dump after TTL expiry (ran {pw_count} times)"
+    );
+
+    // Wait briefly for the reader thread to buffer the next JPEG, then verify zero-blocking fast path.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut ready = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(frame) = backend.try_ready_preview_frame(&back, res, 10, CameraFlashMode::Off) {
+            ready = Some(frame);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = ready.expect("try_ready_preview_frame must deliver buffered settled frame");
+    assert_eq!((ready.width, ready.height), (360, 640));
+    assert!(ready.bytes.starts_with(b"\xff\xd8") && ready.bytes.ends_with(b"\xff\xd9"));
+
+    backend.stop_preview();
+}
+
+#[tokio::test]
+async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85() {
+    use super::camera::CameraController;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::panel::Panels;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let temp = TestTempDir::new("camera-prewarm-and-q85");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+    let log = temp.path().join("events.log");
+    let photo_args = temp.path().join("photo-args.txt");
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nPARGS='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  echo \"$@\" > \"$PARGS\"\n  echo photo >> \"$LOG\"\n  printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$loc\"\n  exit 0\nfi\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            log.display(),
+            photo_args.display()
+        ),
+    );
+
+    let backend = Arc::new(
+        LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(tools),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(Vec::new())
+        .with_viewfinder_idle(Duration::from_secs(10)),
+    );
+    let controller = Arc::new(CameraController::with_backend(
+        backend,
+        temp.path().join("camera.json"),
+        temp.path().join("Pictures/Camera"),
+    ));
+    let panels = Panels::new();
+
+    let count_event = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == what)
+            .count()
+    };
+
+    // StartViewfinder pre-warms the stream immediately before the first PreviewFrame arrives.
+    controller
+        .run(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while count_event("start") < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        count_event("start"),
+        1,
+        "StartViewfinder must pre-warm stream"
+    );
+
+    // CapturePhoto stops the stream, captures at quality=85, and immediately re-warms the stream.
+    let CameraResult::Captured { item, .. } = controller
+        .run(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: None,
+                resolution: None,
+                flash: None,
+                timer_seconds: Some(0),
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Captured");
+    };
+    assert!(item.size_bytes > 0);
+    let args = std::fs::read_to_string(&photo_args).unwrap();
+    assert!(
+        args.contains("jpegenc quality=85"),
+        "photo capture should encode at quality=85 for fast lightbox path: {args}"
+    );
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    while count_event("start") < 2 && std::time::Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        count_event("start"),
+        2,
+        "CapturePhoto while viewfinder_open must immediately pre-warm replacement stream"
+    );
+    assert_eq!(count_event("closed"), 1);
+
+    controller
+        .run(CameraCommand::StopViewfinder {}, "ui", &panels)
+        .await
+        .unwrap();
+    assert_eq!(count_event("closed"), 2);
+}
+
+#[tokio::test]
+async fn disk_thumb_cache_survives_service_restart_and_evicts_on_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-disk-thumb-cache");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let runs = temp.path().join("gst-runs.log");
+    let args_log = temp.path().join("gst-args.txt");
+    let gst = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\necho run >> '{}'\necho \"$@\" > '{}'\n/bin/cat >/dev/null\nprintf '\\377\\330\\377\\376\\000\\007thumb\\377\\331'\n",
+            runs.display(),
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let save_dir = temp.path().join("Pictures").join("Camera");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let mut big_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    big_jpg.extend_from_slice(&1280u16.to_be_bytes());
+    big_jpg.extend_from_slice(&720u16.to_be_bytes());
+    big_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02]);
+    big_jpg.resize(460_000 - 2, 0x42);
+    big_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    let photo_path = save_dir.join("IMG_restart_thumb.jpg");
+    std::fs::write(&photo_path, &big_jpg).unwrap();
+
+    let make_services = || {
+        let mut env = DeviceEnvironment::without_buses(temp.path());
+        env.tool_path = Some(bin.clone().into_os_string());
+        DeviceServices::with_mock_camera(env, save_dir.clone())
+    };
+
+    // Instance 1: cold miss runs gst-launch-1.0 once with fast bilinear scaling and persists to .thumbs/.
+    {
+        let svc1 = make_services();
+        let CameraResult::Media { data_base64, .. } = svc1
+            .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Media");
+        };
+        assert!(!data_base64.is_empty());
+        let args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            args.contains("videoscale method=1 n-threads=2"),
+            "thumbnail transcode should use fast multithreaded bilinear scaling: {args}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+    let thumb_dir = save_dir.join(".thumbs");
+    assert_eq!(
+        std::fs::read_dir(&thumb_dir).unwrap().count(),
+        1,
+        "persisted thumbnail file must exist in .thumbs/"
+    );
+
+    // Instance 2 (simulating kernel restart with empty RAM cache): hits .thumbs/ with ZERO gst-launch-1.0 runs!
+    let svc2 = make_services();
+    let CameraResult::Media { data_base64, .. } = svc2
+        .read_camera_media_preview(&photo_path.display().to_string(), Some(360))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Media");
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&data_base64)
+        .unwrap();
+    assert!(decoded.starts_with(b"\xff\xd8") && decoded.ends_with(b"\xff\xd9"));
+    assert_eq!(
+        std::fs::read_to_string(&runs).unwrap().lines().count(),
+        1,
+        "restarted service must hit persistent .thumbs/ cache without spawning gst-launch-1.0"
+    );
+
+    // Gallery scan must never expose .thumbs/ contents.
+    let CameraResult::Gallery { items, .. } = svc2
+        .handle_camera_for_actor(CameraCommand::Gallery { limit: None }, "ui")
+        .await
+        .unwrap()
+    else {
+        panic!("expected Gallery");
+    };
+    assert_eq!(items.len(), 1);
+
+    // DeleteMedia must evict the persisted thumbnail from .thumbs/.
+    svc2.handle_camera_for_actor(
+        CameraCommand::DeleteMedia {
+            path: photo_path.display().to_string(),
+        },
+        "ui",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_dir(&thumb_dir).unwrap().count(),
+        0,
+        "DeleteMedia must remove matching .thumbs/ entries"
+    );
 }
