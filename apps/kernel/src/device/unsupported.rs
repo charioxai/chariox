@@ -113,6 +113,8 @@ impl DeviceServices {
 
     pub(crate) fn stop_camera_preview(&self) {}
 
+    pub(crate) fn warm_camera_discovery(&self) {}
+
     pub(crate) async fn handle_camera_for_actor(
         &self,
         _command: crate::local::CameraCommand,

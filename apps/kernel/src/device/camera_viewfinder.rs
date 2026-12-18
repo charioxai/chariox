@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// Upper bound on a single viewfinder JPEG frame (2 MiB) so malformed stdout cannot grow memory unboundedly.
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum age of an already-settled viewfinder frame eligible for immediate Zero-Shutter-Lag capture.
+const ZSL_FRESHNESS_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct FrameSlot {
@@ -21,6 +23,8 @@ struct FrameSlot {
     total_frames: u64,
     /// Monotonic sequence number of the latest settled JPEG (`>= 1` once settled).
     settled_seq: u64,
+    /// Timestamp when the current `settled_seq` frame arrived.
+    settled_at: Option<Instant>,
     /// Latest settled JPEG bytes.
     bytes: Option<Arc<Vec<u8>>>,
     /// True once stdout reaches EOF or the session shuts down.
@@ -36,6 +40,7 @@ struct Session {
     last_asked: Arc<Mutex<Instant>>,
     exited: Arc<AtomicBool>,
     last_delivered_seq: u64,
+    last_zsl_seq: u64,
     stop_tx: mpsc::SyncSender<()>,
     owner: Option<JoinHandle<()>>,
 }
@@ -164,6 +169,7 @@ impl ViewfinderStream {
                 last_asked,
                 exited,
                 last_delivered_seq: 0,
+                last_zsl_seq: 0,
                 stop_tx,
                 owner: Some(owner),
             });
@@ -233,6 +239,89 @@ impl ViewfinderStream {
             let (next_guard, _) = condvar
                 .wait_timeout(guard, wait)
                 .map_err(|_| StreamFailure::Failed("viewfinder frame lock poisoned".into()))?;
+            guard = next_guard;
+        }
+    }
+
+    /// Zero-Shutter-Lag photo grab from an already-running viewfinder session matching `key`.
+    /// Returns `None` when no live session matches `key` so the caller can fall back to a dedicated capture pipeline.
+    /// When a fresh settled frame (`< ZSL_FRESHNESS_WINDOW`) newer than the previous ZSL capture is already present,
+    /// it returns immediately without stopping or restarting the pipeline; otherwise it waits for the next settled frame.
+    pub(crate) fn capture_zsl(
+        &self,
+        key: &str,
+        timeout: Duration,
+    ) -> Option<Result<Arc<Vec<u8>>, StreamFailure>> {
+        let (session_id, frames, last_asked, prev_zsl_seq) = {
+            let slot = self.slot.lock().ok()?;
+            let session = slot
+                .as_ref()
+                .filter(|s| s.key == key && !s.exited.load(Ordering::Acquire))?;
+            touch_asked(&session.last_asked);
+            (
+                session.id,
+                Arc::clone(&session.frames),
+                Arc::clone(&session.last_asked),
+                session.last_zsl_seq,
+            )
+        };
+
+        let deadline = Instant::now() + timeout;
+        let (lock, condvar) = &*frames;
+        let mut guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Some(Err(StreamFailure::Failed(
+                    "viewfinder frame lock poisoned".into(),
+                )));
+            }
+        };
+        // If a cached settled frame is older than `ZSL_FRESHNESS_WINDOW`, wait for a newer frame so shutter
+        // never saves a stale image from before the user aimed the camera.
+        let stale_floor = if guard.settled_seq > 0
+            && guard
+                .settled_at
+                .is_none_or(|at| at.elapsed() >= ZSL_FRESHNESS_WINDOW)
+        {
+            guard.settled_seq
+        } else {
+            0
+        };
+        let min_seq = prev_zsl_seq.max(stale_floor);
+
+        loop {
+            touch_asked(&last_asked);
+            if guard.settled_seq > min_seq {
+                if let Some(bytes) = guard.bytes.as_ref().map(Arc::clone) {
+                    let seq = guard.settled_seq;
+                    drop(guard);
+                    if let Ok(mut slot) = self.slot.lock() {
+                        if let Some(session) = slot.as_mut().filter(|s| s.id == session_id) {
+                            session.last_zsl_seq = seq;
+                        }
+                    }
+                    return Some(Ok(bytes));
+                }
+            }
+            if guard.closed {
+                drop(guard);
+                self.stop_session(session_id);
+                return Some(Err(StreamFailure::Failed(
+                    "the viewfinder pipeline ended before a ZSL frame arrived".into(),
+                )));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(guard);
+                self.stop_session(session_id);
+                return Some(Err(StreamFailure::Stalled));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            let Ok((next_guard, _)) = condvar.wait_timeout(guard, wait) else {
+                return Some(Err(StreamFailure::Failed(
+                    "viewfinder frame lock poisoned".into(),
+                )));
+            };
             guard = next_guard;
         }
     }
@@ -386,6 +475,7 @@ fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
                         guard.total_frames = guard.total_frames.saturating_add(1);
                         if guard.total_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES) {
                             guard.settled_seq = guard.settled_seq.saturating_add(1);
+                            guard.settled_at = Some(Instant::now());
                             guard.bytes = Some(Arc::new(jpeg));
                             condvar.notify_all();
                         }

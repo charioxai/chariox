@@ -667,6 +667,11 @@ impl DaemonApp {
         self.providers.run_operation_lanes()
     }
 
+    /// Spawn one-shot non-critical device cache warm-ups at daemon startup (e.g. camera discovery).
+    pub fn warm_device_caches(&self) {
+        self.device.warm_camera_discovery();
+    }
+
     pub fn config(&self) -> &DaemonConfig {
         &self.config
     }

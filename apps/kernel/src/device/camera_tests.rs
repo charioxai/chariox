@@ -679,7 +679,7 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
     assert_eq!(working.discover_cameras().unwrap().len(), 2);
 
     // An old list does not answer for a failed `pw-dump`: a restarted PipeWire has new node serials.
-    working.age_node_list(Duration::from_secs(121));
+    working.age_node_list(Duration::from_secs(601));
     busy(working.discover_cameras());
 
     // Without a list that worked and with PipeWire running, the person hears the service is busy: the raw v4l2
@@ -871,9 +871,9 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
                 "{args}"
             );
             // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and the
-            // first pictures are black: the stream ends after 12 pictures with `identity eos-after`.
+            // first pictures are black: the stream ends after 8 pictures with `identity eos-after`.
             assert!(!args.contains("num-buffers"), "{args}");
-            assert!(args.contains("identity eos-after=12"), "{args}");
+            assert!(args.contains("identity eos-after=8"), "{args}");
         }
     }
 }
@@ -1024,7 +1024,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
         std::str::from_utf8(payload).unwrap().parse().unwrap()
     };
 
-    // Two pictures asked for in a row start one pipeline, and only settled pictures (12 and later) are given.
+    // Two pictures asked for in a row start one pipeline, and only settled pictures (8 and later) are given.
     let first = backend
         .preview_frame(&camera, res, 10, CameraFlashMode::Off)
         .unwrap();
@@ -1032,7 +1032,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
         .preview_frame(&camera, res, 10, CameraFlashMode::Off)
         .unwrap();
     assert!(
-        number(&first.bytes) >= 11,
+        number(&first.bytes) >= 7,
         "a picture before auto exposure settled was shown"
     );
     assert!(number(&second.bytes) >= number(&first.bytes));
@@ -1046,7 +1046,8 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
     std::thread::sleep(Duration::from_millis(2000));
     assert_eq!(count("closed"), 1, "an idle viewfinder kept the camera");
 
-    // Asked again: a new session. A photo then takes the camera: the viewfinder is closed first.
+    // Asked again: a new session. Matching 640x480 Flash::Off photo uses ZSL without closing viewfinder;
+    // a larger non-ZSL resolution (1920x1080) takes the camera and closes the viewfinder first.
     backend
         .preview_frame(&camera, res, 10, CameraFlashMode::Off)
         .unwrap();
@@ -1057,13 +1058,31 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
             res,
             10,
             CameraFlashMode::Off,
+            &temp.path().join("photo-zsl.jpg"),
+        )
+        .unwrap();
+    assert_eq!(count("closed"), 1, "ZSL photo must not close viewfinder");
+    assert_eq!(
+        count("photo"),
+        0,
+        "ZSL photo must not spawn a second pipeline"
+    );
+    backend
+        .capture_photo(
+            &camera,
+            CameraResolution {
+                width: 1920,
+                height: 1080,
+            },
+            10,
+            CameraFlashMode::Off,
             &temp.path().join("photo.jpg"),
         )
         .unwrap();
     assert_eq!(
         count("closed"),
         2,
-        "the photo ran while the viewfinder held the camera"
+        "the dedicated photo ran while the viewfinder held the camera"
     );
     assert_eq!(count("photo"), 1);
 
@@ -1118,7 +1137,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .find(|camera| camera.name == "Front Camera (imx371)")
         .unwrap();
 
-    // Default 1280x720 on a 270-deg CCW portrait sensor -> 360x640 preview, 720x1280 photo; crop+lanczos before flip.
+    // Default 1280x720 on a 270-deg CCW portrait sensor -> 720x1280 ZSL preview & photo; crop+lanczos before flip.
     // `api.libcamera.rotation` is CCW correction degrees: 270° CCW -> clockwise, 90° CCW -> counterclockwise.
     let preview = backend
         .preview_frame(
@@ -1131,13 +1150,13 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
             CameraFlashMode::Off,
         )
         .unwrap();
-    assert_eq!((preview.width, preview.height), (360, 640));
+    assert_eq!((preview.width, preview.height), (720, 1280));
     let preview_args = std::fs::read_to_string(&args_file).unwrap();
     let crop_pos = preview_args
         .find("aspectratiocrop aspect-ratio=16/9")
         .expect(&preview_args);
     let scale_pos = preview_args
-        .find("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360")
+        .find("videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720")
         .expect(&preview_args);
     let flip_pos = preview_args
         .find("videoflip method=clockwise")
@@ -1205,12 +1224,12 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
     };
     write_tool("gst-inspect-1.0", "exit 0");
     let log = temp.path().join("stall.log");
-    // Emits exactly 12 valid JPEG frames (`LIBCAMERA_SETTLE_FRAMES`) to stdout so `settled_seq` reaches 1
+    // Emits exactly 8 valid JPEG frames (`LIBCAMERA_SETTLE_FRAMES`) to stdout so `settled_seq` reaches 1
     // once and never advances again, then hangs alive until interrupted.
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile [ \"$i\" -lt 12 ]; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile [ \"$i\" -lt 8 ]; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\ndone\nwhile :; do sleep 0.05; done",
             log.display()
         ),
     );
@@ -1316,10 +1335,15 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
     backend
         .preview_frame(back, res, 10, CameraFlashMode::Off)
         .unwrap();
+    // Dedicated non-ZSL capture (1920x1080 > 640x480 viewfinder) must finish tearing down the
+    // viewfinder pipeline before the photo capture process runs.
     backend
         .capture_photo(
             back,
-            res,
+            CameraResolution {
+                width: 1920,
+                height: 1080,
+            },
             10,
             CameraFlashMode::Off,
             &temp.path().join("photo.jpg"),
@@ -1468,9 +1492,9 @@ fn expire_node_list_does_not_rejuvenate_stale_cache_past_fallback_deadline() {
     std::fs::write(&pw_dump, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&pw_dump, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Age the cache past NODE_LIST_FALLBACK (120 s), then call expire_node_list():
-    // it must NOT move the timestamp forward back to 30 s.
-    backend.age_node_list(Duration::from_secs(130));
+    // Age the cache past NODE_LIST_FALLBACK (600 s), then call expire_node_list():
+    // it must NOT move the timestamp forward back to 300 s.
+    backend.age_node_list(Duration::from_secs(610));
     backend.expire_node_list();
     let err = backend.discover_cameras().unwrap_err();
     assert!(
@@ -1773,7 +1797,7 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         )
         .unwrap();
     backend.stop_preview();
-    assert_eq!((out.width, out.height), (360, 640));
+    assert_eq!((out.width, out.height), (720, 1280));
     assert!(out.bytes.starts_with(b"\xff\xd8") && out.bytes.ends_with(b"\xff\xd9"));
 
     let args = std::fs::read_to_string(&args_file).unwrap();
@@ -1783,11 +1807,11 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
     );
     assert!(args.contains("videoconvert n-threads=4"), "{args}");
     assert!(
-        args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360 ! videoflip method=clockwise"),
+        args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=clockwise"),
         "{args}"
     );
     assert!(
-        args.contains("jpegenc quality=72 ! fdsink fd=1 sync=false"),
+        args.contains("jpegenc quality=78 ! fdsink fd=1 sync=false"),
         "{args}"
     );
     assert!(
@@ -1808,7 +1832,7 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         )
         .unwrap();
     backend.stop_preview();
-    assert_eq!((front_out.width, front_out.height), (360, 640));
+    assert_eq!((front_out.width, front_out.height), (720, 1280));
     let front_args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
         front_args.contains("videoflip method=counterclockwise"),
@@ -1995,11 +2019,11 @@ fn viewfinder_fast_path_skips_pw_dump_while_streaming_and_delivers_ready_frame()
     let first = backend
         .preview_frame(&back, res, 10, CameraFlashMode::Off)
         .unwrap();
-    assert_eq!((first.width, first.height), (360, 640));
+    assert_eq!((first.width, first.height), (720, 1280));
 
-    // Age node list past NODE_LIST_TTL (30 s): while streaming, cached_cameras() and discover_cameras()
+    // Age node list past NODE_LIST_TTL (300 s): while streaming, cached_cameras() and discover_cameras()
     // must NOT re-run pw-dump and disturb PipeWire.
-    backend.age_node_list(Duration::from_secs(45));
+    backend.age_node_list(Duration::from_secs(360));
     assert!(backend.cached_cameras().is_some());
     assert_eq!(backend.discover_cameras().unwrap().len(), 2);
     let pw_count = std::fs::read_to_string(&pw_runs).unwrap().lines().count();
@@ -2019,7 +2043,7 @@ fn viewfinder_fast_path_skips_pw_dump_while_streaming_and_delivers_ready_frame()
         std::thread::sleep(Duration::from_millis(10));
     }
     let ready = ready.expect("try_ready_preview_frame must deliver buffered settled frame");
-    assert_eq!((ready.width, ready.height), (360, 640));
+    assert_eq!((ready.width, ready.height), (720, 1280));
     assert!(ready.bytes.starts_with(b"\xff\xd8") && ready.bytes.ends_with(b"\xff\xd9"));
 
     backend.stop_preview();
@@ -2101,8 +2125,9 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
         "StartViewfinder must pre-warm stream"
     );
 
-    // CapturePhoto stops the stream, captures at quality=85, and immediately re-warms the stream.
-    let CameraResult::Captured { item, .. } = controller
+    // 1. Default 720p Flash::Off CapturePhoto uses the Zero-Shutter-Lag fast path directly from
+    //    the running viewfinder stream: ZERO viewfinder teardown, ZERO second gst-launch-1.0 spawn!
+    let CameraResult::Captured { item: zsl_one, .. } = controller
         .run(
             CameraCommand::CapturePhoto {
                 camera_id: None,
@@ -2120,11 +2145,80 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
     else {
         panic!("expected Captured");
     };
+    assert_eq!((zsl_one.width, zsl_one.height), (720, 1280));
+    let zsl_one_bytes = std::fs::read(&zsl_one.path).unwrap();
+    assert!(
+        zsl_one_bytes.starts_with(b"\xff\xd8") && zsl_one_bytes.ends_with(b"\xff\xd9"),
+        "ZSL photo must be a valid JPEG"
+    );
+    assert_eq!(
+        count_event("photo"),
+        0,
+        "720p Flash::Off capture must use ZSL without spawning a second gst-launch-1.0"
+    );
+    assert_eq!(
+        count_event("closed"),
+        0,
+        "ZSL capture must keep the live viewfinder stream running without teardown"
+    );
+    assert_eq!(count_event("start"), 1);
+
+    // Rapid-fire second ZSL capture must wait for a distinct newer frame (never duplicate the same frame).
+    let CameraResult::Captured { item: zsl_two, .. } = controller
+        .run(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: None,
+                resolution: None,
+                flash: None,
+                timer_seconds: Some(0),
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Captured");
+    };
+    let zsl_two_bytes = std::fs::read(&zsl_two.path).unwrap();
+    assert_ne!(
+        zsl_one_bytes, zsl_two_bytes,
+        "rapid-fire ZSL captures must return distinct live frames"
+    );
+    assert_eq!(count_event("photo"), 0);
+    assert_eq!(count_event("closed"), 0);
+
+    // 2. High-res (1080p > 720p viewfinder) capture falls back to dedicated quality=85 pipeline
+    //    with eos-after=8 (LIBCAMERA_SETTLE_FRAMES), then immediately pre-warms replacement stream.
+    let CameraResult::Captured { item, .. } = controller
+        .run(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: None,
+                resolution: Some(CameraResolution {
+                    width: 1920,
+                    height: 1080,
+                }),
+                flash: None,
+                timer_seconds: Some(0),
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Captured");
+    };
     assert!(item.size_bytes > 0);
+    assert_eq!((item.width, item.height), (1080, 1920));
     let args = std::fs::read_to_string(&photo_args).unwrap();
     assert!(
-        args.contains("jpegenc quality=85"),
-        "photo capture should encode at quality=85 for fast lightbox path: {args}"
+        args.contains("jpegenc quality=85") && args.contains("eos-after=8"),
+        "dedicated photo capture should encode at quality=85 with 8 settle frames: {args}"
     );
     let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
     while count_event("start") < 2 && std::time::Instant::now() < deadline2 {
@@ -2133,7 +2227,7 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
     assert_eq!(
         count_event("start"),
         2,
-        "CapturePhoto while viewfinder_open must immediately pre-warm replacement stream"
+        "dedicated CapturePhoto while viewfinder_open must immediately pre-warm replacement stream"
     );
     assert_eq!(count_event("closed"), 1);
 
@@ -2142,6 +2236,89 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
         .await
         .unwrap();
     assert_eq!(count_event("closed"), 2);
+}
+
+#[test]
+fn warm_discovery_and_five_minute_node_list_ttl_avoid_cold_open_pw_dump() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-warm-discovery-5m-ttl");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let pw_runs = temp.path().join("pw-runs.log");
+    let inspect_runs = temp.path().join("inspect-runs.log");
+    let orig_pw = std::fs::read_to_string(bin.join("pw-dump")).unwrap();
+    std::fs::write(
+        bin.join("pw-dump"),
+        format!(
+            "#!/bin/sh\necho run >> '{}'\n{}",
+            pw_runs.display(),
+            orig_pw.trim_start_matches("#!/bin/sh\n")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("pw-dump"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        bin.join("gst-inspect-1.0"),
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nexit 0\n",
+            inspect_runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("gst-inspect-1.0"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+
+    // Boot warm-up populates both gst-inspect-1.0 and pw-dump once.
+    backend.warm_discovery();
+    assert_eq!(
+        std::fs::read_to_string(&pw_runs).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inspect_runs)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Cold Camera open 4 minutes later (< 5 min TTL) hits cache with ZERO pw-dump / gst-inspect calls.
+    backend.age_node_list(Duration::from_secs(240));
+    assert_eq!(backend.discover_cameras().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&pw_runs).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inspect_runs)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Past 5 min TTL (when idle), discover_cameras refreshes pw-dump cleanly.
+    backend.age_node_list(Duration::from_secs(305));
+    assert_eq!(backend.discover_cameras().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&pw_runs).unwrap().lines().count(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -2249,5 +2426,118 @@ async fn disk_thumb_cache_survives_service_restart_and_evicts_on_delete() {
         std::fs::read_dir(&thumb_dir).unwrap().count(),
         0,
         "DeleteMedia must remove matching .thumbs/ entries"
+    );
+}
+
+#[test]
+fn non_libcamerasrc_oversized_preview_is_bounded_under_app_call_limit() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_media::MAX_APP_MEDIA_RAW_BYTES;
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-non-libcamera-bounded-preview");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+
+    // Stub gst-inspect-1.0 to fail so preview_frame takes the PipeWire/V4L2 run_gstreamer_photo branch.
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Prepare an oversized >420 KiB JPEG (base64 >560 KiB, breaching 512 KiB app_catalog::MAX_CALL_BYTES)
+    // and a compact 360x640 JPEG for the bound_jpeg_bytes transcode path.
+    let mut big_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    big_jpg.extend_from_slice(&1280u16.to_be_bytes()); // height
+    big_jpg.extend_from_slice(&720u16.to_be_bytes()); // width
+    big_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA]);
+    big_jpg.resize(420 * 1024, 0x55);
+    big_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    let big_path = temp.path().join("oversized.jpg");
+    std::fs::write(&big_path, &big_jpg).unwrap();
+
+    let mut small_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    small_jpg.extend_from_slice(&640u16.to_be_bytes()); // height
+    small_jpg.extend_from_slice(&360u16.to_be_bytes()); // width
+    small_jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x11, 0x22, 0xFF, 0xD9]);
+    let small_path = temp.path().join("bounded.jpg");
+    std::fs::write(&small_path, &small_jpg).unwrap();
+
+    let transcode_log = temp.path().join("transcode-args.txt");
+    let gst = std::path::PathBuf::from(&tools).join("gst-launch-1.0");
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\n\
+             PATH=\"$PATH:/usr/bin:/bin\"\n\
+             loc=''\n\
+             for a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac; done\n\
+             if [ -n \"$loc\" ]; then\n\
+               cp '{}' \"$loc\"\n\
+               exit 0\n\
+             fi\n\
+             echo \"$@\" >> '{}'\n\
+             cat '{}'\n",
+            big_path.display(),
+            transcode_log.display(),
+            small_path.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+    let back = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+
+    let preview = backend
+        .preview_frame(
+            &back,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+
+    assert!(
+        preview.bytes.len() <= MAX_APP_MEDIA_RAW_BYTES,
+        "non-libcamerasrc preview must be bounded under MAX_APP_MEDIA_RAW_BYTES, got {} bytes",
+        preview.bytes.len()
+    );
+    assert_eq!(preview.size_bytes, preview.bytes.len() as u64);
+    assert_eq!((preview.width, preview.height), (360, 640));
+
+    let encoded_payload = serde_json::json!({
+        "mime_type": preview.mime_type,
+        "width": preview.width,
+        "height": preview.height,
+        "size_bytes": preview.size_bytes,
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(preview.bytes.as_ref()),
+    })
+    .to_string();
+    assert!(
+        encoded_payload.len() < 512 * 1024,
+        "App preview JSON payload must stay under 512 KiB MAX_CALL_BYTES, got {} bytes",
+        encoded_payload.len()
+    );
+    let log = std::fs::read_to_string(&transcode_log).unwrap();
+    assert!(
+        log.contains("jpegdec") && log.contains("width=360,height=640"),
+        "expected bound_jpeg_bytes transcode on oversized non-libcamerasrc preview: {log}"
     );
 }

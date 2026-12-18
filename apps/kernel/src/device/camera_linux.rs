@@ -31,18 +31,20 @@ const STALL_PRONE_LIBCAMERA_SENSORS: [(&str, &str); 1] =
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Pictures a `libcamerasrc` stream has to pass before ending (`identity eos-after` stops on the Nth buffer,
 /// keeping N - 1). Auto exposure starts from dark on every start; measured on the OnePlus 6 front sensor (12-17):
-/// 4 pictures were pure black, 8 matched 40 (mean within 0.5 %), so 12 keeps a safe margin.
-pub(crate) const LIBCAMERA_SETTLE_FRAMES: u32 = 12;
+/// 4 pictures were pure black, and frame 8 matched frame 40 within 0.5 %, so 8 settles exposure ~133 ms faster
+/// than 12 while keeping stable exposure.
+pub(crate) const LIBCAMERA_SETTLE_FRAMES: u32 = 8;
 /// How long a viewfinder pipeline runs without anybody asking for a picture.
 const VIEWFINDER_IDLE: Duration = Duration::from_secs(5);
 /// A viewfinder pipeline ends itself after this many pictures (about 4-5 minutes at 30 fps), so one that outlives
 /// the kernel cannot hold the camera for good; the next request starts a new one.
 const VIEWFINDER_MAX_PICTURES: u32 = 8000;
-/// How long the camera list is reused. Every `pw-dump` start makes libcamera configure the camera streams, so asking
-/// for the list on every viewfinder picture kept the cameras busy and raced the stream that was running.
-const NODE_LIST_TTL: Duration = Duration::from_secs(30);
+/// How long the camera list is reused (5 min). Built-in phone sensors do not hot-plug, and every `pw-dump` start
+/// makes libcamera configure streams and adds 300-600 ms to cold Camera open; capture failures call
+/// `expire_node_list()` to force an immediate refresh.
+const NODE_LIST_TTL: Duration = Duration::from_secs(300);
 /// How long the last list may still answer when `pw-dump` fails; a PipeWire that restarted has new node serials.
-const NODE_LIST_FALLBACK: Duration = Duration::from_secs(120);
+const NODE_LIST_FALLBACK: Duration = Duration::from_secs(600);
 /// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
 const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
@@ -317,7 +319,7 @@ impl LinuxCameraBackend {
         args.extend([
             "!".into(),
             "jpegenc".into(),
-            "quality=72".into(),
+            "quality=78".into(),
             "!".into(),
             "fdsink".into(),
             "fd=1".into(),
@@ -331,6 +333,30 @@ impl LinuxCameraBackend {
 
     /// A viewfinder picture from the session's `libcamerasrc` pipeline, streaming JPEGs over stdout (`fdsink fd=1`)
     /// with zero disk I/O. Started when none runs for this camera, size, and zoom.
+    fn bound_preview_bytes(
+        &self,
+        bytes: Arc<Vec<u8>>,
+        resolution: CameraResolution,
+    ) -> (Arc<Vec<u8>>, CameraResolution) {
+        if bytes.len() <= super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
+            return (bytes, resolution);
+        }
+        match super::camera_media::bound_jpeg_bytes(
+            bytes.as_ref(),
+            resolution.width,
+            resolution.height,
+            self.tool_path.as_deref(),
+        ) {
+            Some(bounded) => {
+                let bounded_res = super::camera_media::jpeg_dimensions(&bounded)
+                    .map(|(width, height)| CameraResolution { width, height })
+                    .unwrap_or(resolution);
+                (Arc::new(bounded), bounded_res)
+            }
+            None => (bytes, resolution),
+        }
+    }
+
     fn stream_preview(
         &self,
         node: &LinuxCameraNode,
@@ -347,13 +373,14 @@ impl LinuxCameraBackend {
         {
             Ok(bytes) => {
                 self.mark_delivered(&node.device.id);
+                let (bytes, out_res) = self.bound_preview_bytes(bytes, resolution);
                 let size_bytes = bytes.len() as u64;
                 Ok(CaptureOutput {
                     bytes,
                     size_bytes,
                     mime_type: "image/jpeg".into(),
-                    width: resolution.width,
-                    height: resolution.height,
+                    width: out_res.width,
+                    height: out_res.height,
                     duration_ms: None,
                 })
             }
@@ -540,6 +567,11 @@ impl CameraBackend for LinuxCameraBackend {
         )
     }
 
+    fn warm_discovery(&self) {
+        let _ = self.libcamerasrc_installed();
+        let _ = self.discover_nodes();
+    }
+
     fn discover_cameras(&self) -> Result<Vec<CameraDevice>, DaemonError> {
         let stalled = self
             .stalled
@@ -595,6 +627,9 @@ impl CameraBackend for LinuxCameraBackend {
             oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
         let key = Self::viewfinder_key(name, preview_res, zoom_tenths);
         let bytes = self.viewfinder.try_take_ready(&key)?;
+        if bytes.len() > super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
+            return None;
+        }
         self.mark_delivered(&node.device.id);
         let size_bytes = bytes.len() as u64;
         Some(CaptureOutput {
@@ -652,14 +687,14 @@ impl CameraBackend for LinuxCameraBackend {
                 .map_err(|error| capture_failure("preview", &node, &error.to_string(), false))
         });
         let _ = std::fs::remove_file(&tmp);
-        let bytes = Arc::new(bytes_res?);
+        let (bytes, out_res) = self.bound_preview_bytes(Arc::new(bytes_res?), preview_res);
         let size_bytes = bytes.len() as u64;
         Ok(CaptureOutput {
             bytes,
             size_bytes,
             mime_type: "image/jpeg".into(),
-            width: preview_res.width,
-            height: preview_res.height,
+            width: out_res.width,
+            height: out_res.height,
             duration_ms: None,
         })
     }
@@ -674,6 +709,28 @@ impl CameraBackend for LinuxCameraBackend {
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
         let out_res = oriented_resolution(node.device.rotation_degrees, resolution);
+        // Zero-Shutter-Lag fast path: when flash is off and the live `libcamerasrc` viewfinder is
+        // already streaming this exact `(camera, out_res, zoom)`, save its already-exposed JPEG
+        // without tearing down or restarting the sensor pipeline (~100 ms vs ~1.05 s).
+        if flash == CameraFlashMode::Off && self.libcamerasrc_installed() {
+            if let Some(name) = node.libcamera_name.as_deref() {
+                let key = Self::viewfinder_key(name, out_res, zoom_tenths);
+                if let Some(Ok(bytes)) = self.viewfinder.capture_zsl(&key, self.capture_timeout) {
+                    write_photo_atomic(output_path, bytes.as_ref()).map_err(|error| {
+                        capture_failure("photo", &node, &error.to_string(), false)
+                    })?;
+                    self.mark_delivered(&node.device.id);
+                    return Ok(CaptureOutput {
+                        bytes: Arc::new(Vec::new()),
+                        size_bytes: bytes.len() as u64,
+                        mime_type: "image/jpeg".into(),
+                        width: out_res.width,
+                        height: out_res.height,
+                        duration_ms: None,
+                    });
+                }
+            }
+        }
         // The camera has one owner at a time: the viewfinder lets go of it for the photo.
         self.viewfinder.stop();
         let pulse_flash =
@@ -955,24 +1012,42 @@ fn build_source_args(
     })
 }
 
-/// Aspect-preserving preview size within 640x480 with even dimensions, so a 16:9 selection previews as 640x360
-/// instead of cropping to 4:3.
+/// Aspect-preserving preview size within 1280x720 with even dimensions, so 480p and default 720p
+/// selections stream at native photo resolution (enabling Zero-Shutter-Lag capture without tearing
+/// down the viewfinder) while 1080p caps preview at 1280x720.
 fn preview_resolution(resolution: CameraResolution) -> CameraResolution {
     let width = resolution.width.max(1);
     let height = resolution.height.max(1);
-    if width <= 640 && height <= 480 {
+    if width <= 1280 && height <= 720 {
         return CameraResolution {
             width: width.max(320),
             height: height.max(240),
         };
     }
-    let scale = (640.0 / f64::from(width)).min(480.0 / f64::from(height));
+    let scale = (1280.0 / f64::from(width)).min(720.0 / f64::from(height));
     let scaled_w = (((f64::from(width) * scale).round() as u32) & !1).max(2);
     let scaled_h = (((f64::from(height) * scale).round() as u32) & !1).max(2);
     CameraResolution {
         width: scaled_w,
         height: scaled_h,
     }
+}
+
+fn write_photo_atomic(output_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(parent) = output_path.parent() else {
+        return std::fs::write(output_path, bytes);
+    };
+    let name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("photo.jpg");
+    let tmp = parent.join(format!(".tmp-{}-{name}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, output_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Swap width and height for a sensor mounted at 90 or 270 degrees so the output stays portrait after `videoflip`
