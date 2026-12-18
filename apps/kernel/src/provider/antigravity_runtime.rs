@@ -3718,4 +3718,502 @@ for line in sys.stdin:
             "handed-over steer dir must be cleaned up when adopted runtime drops"
         );
     }
+
+    #[test]
+    fn row1389_glass_backgrounded_run_command_with_nonfinal_stop_and_urgent_steer_settles_and_resumes(
+    ) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1389-glass");
+        let script = dir.path().join("mock-acp-r1389-glass.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r1389-glass-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "GLASS_FREEZE" in text:
+            # Emulates glass task-3180: run_command backgrounds in_progress, model emits final text,
+            # then trailing non-terminal tool_call_update + config_option_update arrive while hung.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_cat_3180", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "cat", "WaitMsBeforeAsync": 5000}}}})
+            time.sleep(0.05)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PUBLISHED_C1624_YIELDING"}}}})
+            time.sleep(0.05)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_cat_3180", "status": "in_progress", "content": [{"type": "text", "text": "still running"}]}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "config_option_update", "configOptions": [{"id": "mode", "currentValue": "default"}]}}})
+            time.sleep(30)
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GLASS_RESUMED_OK"}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r1389-glass",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r1389-glass", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn1 = PromptEnvelope::new("GLASS_FREEZE", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        let mut activity = crate::app::ActivePromptState::default();
+        let mut saw_output = false;
+        let mut tool_chunk_count = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_output && tool_chunk_count >= 3) {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderTool {
+                    tool_chunk_count += 1;
+                    activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+                } else if chunk.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&chunk.bytes).contains("PUBLISHED_C1624_YIELDING")
+                {
+                    saw_output = true;
+                }
+            }
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_output, "must observe final assistant text");
+        assert!(
+            binding.state.active_tool_ids.is_empty(),
+            "superseded backgrounded run_command must clear active_tool_ids: {:?}",
+            binding.state.active_tool_ids
+        );
+        assert_eq!(
+            activity.running_tool(),
+            None,
+            "reconciled superseded run_command must clear ActivePromptState.running_tool"
+        );
+
+        // Trailing non-terminal tool_call_update on superseded tool must NOT mark provider_activity
+        // or reset turn_watchdog.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let mut trailing_batch = crate::provider::ProviderPromptSignalBatch::default();
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-r1389-glass-sess-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_cat_3180",
+                        "status": "in_progress",
+                        "content": [{"type": "text", "text": "still waiting on stdin"}]
+                    }
+                }
+            }),
+            None,
+            &mut trailing_batch,
+        )
+        .unwrap();
+        assert!(
+            !trailing_batch.provider_activity,
+            "non-terminal tool_call_update on already-superseded tool must not mark provider_activity"
+        );
+
+        // Invoke real Stop hook with fullyIdle=false, continuationActive=true (antigravity paused
+        // on background task-3180). Must write continuation-paused and NOT stop-allowed.
+        let mut hook_child = Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steer hook");
+        hook_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+            )
+            .unwrap();
+        let out = hook_child.wait_with_output().expect("hook output");
+        assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+        assert!(
+            !hook_root.join("stop-allowed").exists(),
+            "non-final Stop must not write stop-allowed"
+        );
+        assert!(
+            hook_root.join("continuation-paused").exists(),
+            "non-final Stop must write continuation-paused marker"
+        );
+
+        // Reset watchdog to fresh silence (20 s < 120 s) and attempt an urgent steer while paused.
+        // Because Antigravity is paused on a background continuation (no hooks will fire), steering
+        // must be explicitly rejected with ProviderPromptSteerRejected (never silently marked
+        // delivered) and record the waiting steer so the stalled continuation settles after 15 s.
+        binding
+            .state
+            .turn_watchdog
+            .record_runtime_message(Instant::now());
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(20));
+        let mut urgent =
+            PromptEnvelope::new("URGENT_STEER_388711", "", Vec::new(), Default::default());
+        urgent.steering = true;
+        let steer_err = submit_antigravity_prompt(&run, &mut binding.state, &urgent)
+            .expect_err("steer while continuation-paused must be rejected, not silently accepted");
+        assert!(
+            matches!(
+                steer_err,
+                crate::error::DaemonError::ProviderPromptSteerRejected { .. }
+            ),
+            "expected ProviderPromptSteerRejected, got {steer_err:?}"
+        );
+        assert!(
+            binding.state.steer_rejected_while_paused_at.is_some(),
+            "rejected steer while paused must arm the paused-continuation watchdog"
+        );
+
+        // Backdate continuation-paused and steer_rejected_while_paused_at past 15 s.
+        let backdate = |path: &std::path::Path, seconds_ago: u64| {
+            let status = Command::new("python3")
+                .arg("-c")
+                .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-float(sys.argv[2]); os.utime(p, (t, t))")
+                .arg(path)
+                .arg(seconds_ago.to_string())
+                .status()
+                .expect("backdate mtime");
+            assert!(status.success());
+        };
+        backdate(&hook_root.join("continuation-paused"), 20);
+        binding.state.steer_rejected_while_paused_at =
+            Some(Instant::now() - Duration::from_secs(20));
+
+        let settled =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain paused steer");
+        assert!(
+            settled.prompt_completed,
+            "paused continuation with waiting urgent steer must settle definitively"
+        );
+        let failure_msg = settled
+            .terminal_failure
+            .as_deref()
+            .expect("stalled continuation must report terminal failure");
+        assert!(
+            failure_msg.contains("steering message"),
+            "failure diagnostic must mention the waiting steering message: {failure_msg}"
+        );
+        assert!(
+            settled.turn_outcome.is_some(),
+            "stalled continuation must carry definitive TurnOutcome"
+        );
+        assert_eq!(
+            settled
+                .resolved_resume_state
+                .as_ref()
+                .and_then(ProviderResumeState::antigravity_session_id),
+            Some("ag-r1389-glass-sess-1")
+        );
+
+        // Next turn resumes preserved session cleanly on a fresh child.
+        let turn2 = PromptEnvelope::new("RESUME_AFTER_GLASS", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn 2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut resumed = String::new();
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain t2");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    resumed.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            if batch.prompt_completed {
+                assert!(batch.terminal_failure.is_none());
+                done = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            done && resumed.contains("GLASS_RESUMED_OK"),
+            "got {resumed:?}"
+        );
+    }
+
+    #[test]
+    fn row1389_uiplane_zero_text_backgrounded_run_command_with_nonfinal_stop_settles_on_watchdog() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1389-uiplane");
+        let script = dir.path().join("mock-acp-r1389-uiplane.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r1389-uiplane-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "UIPLANE_ZERO_TEXT" in text:
+            # Emulates run_command backgrounding with zero subsequent model text before Stop(fullyIdle=false).
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_node_1516", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "node --test", "WaitMsBeforeAsync": 10000}}}})
+            time.sleep(30)
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "UIPLANE_RESUMED_OK"}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r1389-uiplane",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r1389-uiplane", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn1 = PromptEnvelope::new("UIPLANE_ZERO_TEXT", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        let mut activity = crate::app::ActivePromptState::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && binding.state.active_tool_ids.is_empty() {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderTool {
+                    activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+                }
+            }
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(binding.state.active_tool_ids.contains("call_node_1516"));
+
+        // Non-final Stop fires without any preceding agent_message_chunk.
+        let mut hook_child = Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steer hook");
+        hook_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+            )
+            .unwrap();
+        let out = hook_child.wait_with_output().expect("hook output");
+        assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+
+        // Drain while still inside 120 s watchdog: continuation-paused must reconcile active_tool_ids.
+        let mid = drain_antigravity_events(&run, &mut binding.state, None).expect("drain mid");
+        for chunk in &mid.chunks {
+            if chunk.kind == TerminalOutputKind::ProviderTool {
+                activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+            }
+        }
+        assert!(!mid.prompt_completed);
+        assert!(
+            binding.state.active_tool_ids.is_empty(),
+            "continuation-paused must reconcile open tools even without model text"
+        );
+        assert_eq!(activity.running_tool(), None);
+
+        // Past 120 s silence: turn must settle definitively.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let settled =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain stall");
+        assert!(
+            settled.prompt_completed,
+            "silent zero-text continuation must settle on watchdog"
+        );
+        assert!(settled.terminal_failure.is_some());
+        assert!(settled.turn_outcome.is_some());
+    }
+
+    #[test]
+    fn row1389_silent_foreground_native_tool_without_stop_hits_active_tool_ceiling() {
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1389-fg-tool");
+        let script = dir.path().join("mock-acp-r1389-fg.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r1389-fg-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "HANG_FG_TOOL" in text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_fg_hang", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "sleep 9999"}}}})
+            time.sleep(30)
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FG_RESUMED_OK"}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn1 = PromptEnvelope::new("HANG_FG_TOOL", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && binding.state.active_tool_ids.is_empty() {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(binding.state.active_tool_ids.contains("call_fg_hang"));
+
+        // At 125 s (< 600 s active-tool ceiling), a normal foreground tool stays running.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        let still_running =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain 125s");
+        assert!(
+            !still_running.prompt_completed,
+            "active foreground tool must not be killed at 125 s"
+        );
+
+        // Past the 600 s silent active-tool ceiling, the turn must settle definitively.
+        binding
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(480));
+        let settled = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 605s");
+        assert!(
+            settled.prompt_completed,
+            "silent hung native tool past active-tool ceiling must settle definitively"
+        );
+        assert!(settled.terminal_failure.is_some());
+        assert!(settled.turn_outcome.is_some());
+        assert_eq!(
+            settled
+                .resolved_resume_state
+                .as_ref()
+                .and_then(ProviderResumeState::antigravity_session_id),
+            Some("ag-r1389-fg-sess-1")
+        );
+    }
 }

@@ -244,8 +244,6 @@ impl KernelRuntimeState {
             let Some(completion) = completion else {
                 return Ok(false);
             };
-            self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
-                .await;
             expected_active_prompt = Some(active_prompt);
             expected_completion = Some(completion);
         } else if self
@@ -314,25 +312,15 @@ impl KernelRuntimeState {
             };
             expected_completion = Some(completion);
         }
-        if !attempt_recorded {
-            self.record_failed_provider_attempt(&failed_attempt).await?;
-        }
-        if failure.is_error() {
-            let _ = self.inject_metaagent_turn_failure_event(
-                session_id,
-                &agent_id,
-                &active_prompt,
-                Some(provider_run_id),
-                &safe_message,
-            );
-        }
-        // Provider EOF/error cannot promote a partial answer to done. Task
-        // bookkeeping is best-effort: the prompt failure path below always runs.
+        // Settle the durable task synchronously right after `fail_turn_of_provider_run`
+        // cleared `active_prompt`, before any `.await` (such as run retirement) can yield
+        // to a concurrent `deliver_agent_inbox` that would otherwise observe an idle agent
+        // with a still-`Working` task and orphan the task into a duplicate turn.
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
             owned.settle_stopped_agent_task(session_id, &agent_id, &active_prompt, provider_run_id)
         } else if owned.config_projection.snapshot().room_agent_tools {
-            let settle = || -> Result<_, DaemonError> {
+            let settle = || -> Result<Option<(crate::durable_state::agent_lifecycle::AgentTaskExecution, bool)>, DaemonError> {
                 let prepared = crate::app::KernelPreparedPromptSubmission {
                     session_id: session_id.into(),
                     prompt: active_prompt.clone(),
@@ -346,6 +334,33 @@ impl KernelRuntimeState {
                     .ok_or_else(|| {
                         crate::durable_state::agent_lifecycle::error("failed turn has no task")
                     })?;
+                // Row 1389: if a non-workflow turn already had a valid open `chariox.events.yield`
+                // accepted before the provider stalled/failed to close the turn, commit that wait
+                // cleanly into `ExecutionState::Waiting` rather than marking the task `Blocked`
+                // and swallowing pending wakes. Workflow turns are excluded because
+                // `fail_turn_of_provider_run` already failed the workflow step/run.
+                if active_prompt.workflow_run_id().is_none()
+                    && owned.task_has_open_accepted_yield(&task)
+                {
+                    let crate::durable_state::agent_lifecycle::Outcome::Settled {
+                        task: settled,
+                        correction,
+                    } = owned.durable_state_store.agent_lifecycle(
+                        crate::durable_state::agent_lifecycle::Operation::Settle {
+                            room: session_id.into(),
+                            agent: agent_id.clone(),
+                            prompt: active_prompt.id().into(),
+                            run: provider_run_id.into(),
+                            has_answer: false,
+                            cancelled: false,
+                            now: crate::session::unix_epoch_ms(),
+                        },
+                    )?
+                    else {
+                        unreachable!("Settle always returns Outcome::Settled");
+                    };
+                    return Ok(Some((settled, correction)));
+                }
                 crate::durable_state::agent_lifecycle::end_failed_turn(
                     &owned.durable_state_store,
                     &task,
@@ -355,10 +370,11 @@ impl KernelRuntimeState {
                     .durable_state_store
                     .agent_tasks(Some(session_id), Some(&agent_id))?
                     .into_iter()
-                    .find(|t| t.task_id == task.task_id))
+                    .find(|t| t.task_id == task.task_id)
+                    .map(|t| (t, false)))
             };
             match settle() {
-                Ok(current) => current.map(|t| (t, false)),
+                Ok(current) => current,
                 Err(error) => {
                     tracing::warn!(error=%crate::secret_redaction::redact_secrets(&error.to_string()), "MP-08/MP-09/MP-10/MP-11 A02: failed turn task disposition retained");
                     None
@@ -367,10 +383,32 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let settled_to_waiting = task_settlement.as_ref().is_some_and(|(task, _)| {
+            task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+        });
+        if settled_to_waiting {
+            owned.agent_store.clear_local_prompt_error(&agent_id)?;
+            owned
+                .agent_store
+                .set_agent_state(&agent_id, crate::agent::AgentState::Idle)?;
+            let _ = owned.session_snapshot(session_id);
+        }
+        if !attempt_recorded {
+            self.record_failed_provider_attempt(&failed_attempt).await?;
+        }
+        if failure.is_error() && !settled_to_waiting {
+            let _ = self.inject_metaagent_turn_failure_event(
+                session_id,
+                &agent_id,
+                &active_prompt,
+                Some(provider_run_id),
+                &safe_message,
+            );
+        }
         // The turn's removal carried its workflow step's failure.
         let workflow_failed = active_prompt.workflow_run_id().is_some();
         let completion = expected_completion;
-        if expected_prompt_id.is_none() {
+        if !settled_to_waiting {
             self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
                 .await;
         }
@@ -381,8 +419,8 @@ impl KernelRuntimeState {
         ))
         .await?;
         // Recorded before any queued prompt or substitute is started, so the
-        // agent's next turn carries the note.
-        if failure.is_error() {
+        // agent's next turn carries the note (skip when an accepted yield settled cleanly).
+        if failure.is_error() && !settled_to_waiting {
             owned.record_failed_request(
                 session_id,
                 provider_run_id,
@@ -475,6 +513,16 @@ impl KernelRuntimeState {
                     "workflow_queued_prompt_usage_exhausted_drain",
                 )?;
                 self.spawn_workflow_prompt_dispatches(dispatches);
+            }
+        }
+        if !queued_prompt_pending && settled_to_waiting {
+            if let Err(error) = Box::pin(self.deliver_agent_inbox(session_id, &agent_id)).await {
+                tracing::warn!(
+                    error = %crate::secret_redaction::redact_secrets(&error.to_string()),
+                    session_id,
+                    agent_id,
+                    "post-yield settled turn inbox wake delivery deferred to sweep"
+                );
             }
         }
         if workflow_failed {
@@ -942,6 +990,86 @@ impl KernelRuntimeOwnedState {
         self.room_secret_observations
             .scrub_runtime_result(room, diagnostic)
             .unwrap_or_else(|_| "[redacted]".into())
+    }
+
+    /// Whether `task` already has a valid `chariox.events.yield` whose wait is still open
+    /// (at least one waited registration is still live or an awaited outcome is still unread/unhandled),
+    /// so settling a stalled/failed provider turn should commit `ExecutionState::Waiting` and
+    /// preserve pending wakes rather than marking the task `Blocked` or rerunning on a substitute.
+    pub(super) fn task_has_open_accepted_yield(
+        &self,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    ) -> bool {
+        if task.state != crate::durable_state::agent_lifecycle::ExecutionState::Working
+            || task.pending_prompt_id.is_some()
+        {
+            return false;
+        }
+        let Some(wait) = task.wait.as_ref() else {
+            return false;
+        };
+        if wait.registration_ids.is_empty()
+            || !wait
+                .deadline_ms
+                .is_none_or(|deadline| deadline > wait.started_at_ms)
+        {
+            return false;
+        }
+        let Ok(regs) = self.durable_state_store.agent_registrations(&task.task_id) else {
+            return false;
+        };
+        if !wait
+            .registration_ids
+            .iter()
+            .all(|id| regs.iter().any(|r| &r.id == id))
+        {
+            return false;
+        }
+        if regs
+            .iter()
+            .any(|r| r.live && wait.registration_ids.contains(&r.id))
+        {
+            return true;
+        }
+        let Ok(inbox) =
+            self.durable_state_store
+                .agent_work_inbox(&task.room_id, &task.agent_id, 0, None)
+        else {
+            return false;
+        };
+        inbox.iter().any(|event| {
+            matches!(
+                event.kind.as_str(),
+                "source_completed" | "source_lost" | "child_finished" | "peer_event"
+            ) && !matches!(event.state.as_str(), "handled" | "expired" | "failed")
+                && (event.payload["task_id"].as_str() == Some(task.task_id.as_str())
+                    || event.payload["task_ids"].as_array().is_some_and(|ids| {
+                        ids.iter()
+                            .any(|id| id.as_str() == Some(task.task_id.as_str()))
+                    })
+                    || regs.iter().any(|r| {
+                        wait.registration_ids.contains(&r.id)
+                            && (r.source_id == event.source_id
+                                || event.payload["child_task_id"].as_str()
+                                    == Some(r.source_id.as_str()))
+                    }))
+        })
+    }
+
+    pub(super) fn turn_has_open_accepted_yield(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> bool {
+        if !self.config_projection.snapshot().room_agent_tools {
+            return false;
+        }
+        self.durable_state_store
+            .agent_turn_task(session_id, agent_id, prompt_id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| self.task_has_open_accepted_yield(&task))
     }
 }
 

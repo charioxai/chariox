@@ -1109,6 +1109,100 @@ async fn row818_antigravity_ephemeral_background_launch_survives_its_batch_until
     );
 }
 
+/// Row 1389: when an Antigravity `run_command` backgrounds in `status: "in_progress"` and is
+/// reconciled (on subsequent model output or `continuation-paused` Stop), `ActivePromptState`
+/// clears its active tool so `AgentLiveness.stalled` and the kernel provider-stall decision card
+/// fire if the turn then sits silent past `STALLED_AFTER_MS`.
+#[tokio::test]
+async fn row1389_reconciled_antigravity_background_command_allows_provider_stall_card() {
+    let team = team_with("row1389-bg-stall-card", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let started_at_ms = crate::session::unix_epoch_ms();
+
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("antigravity-tool:call_cat_3180".into()),
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "id": "call_cat_3180",
+                        "tool": "run_command",
+                        "status": "in_progress",
+                        "title": "cat",
+                        "input": {"CommandLine": "cat", "WaitMsBeforeAsync": 5000},
+                        "output": null,
+                        "started_at_ms": started_at_ms,
+                    }))
+                    .unwrap(),
+                }],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let reconciled_at_ms = started_at_ms + 3_000;
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                        merge_key: Some("antigravity-tool:call_cat_3180".into()),
+                        bytes: serde_json::to_vec(&serde_json::json!({
+                            "id": "call_cat_3180",
+                            "tool": "run_command",
+                            "status": "completed",
+                            "background": true,
+                            "title": "cat",
+                            "input": {"CommandLine": "cat", "WaitMsBeforeAsync": 5000},
+                            "output": null,
+                            "started_at_ms": started_at_ms,
+                            "finished_at_ms": reconciled_at_ms,
+                        }))
+                        .unwrap(),
+                    },
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: None,
+                        bytes: b"PUBLISHED_C1624_YIELDING".to_vec(),
+                    },
+                ],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let stalled_at = crate::session::unix_epoch_ms() + 11 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(stalled_at)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    let activity = team
+        .runtime
+        .agent_activity_for_session_at(&room, None, stalled_at);
+    assert!(
+        activity[&team.child].liveness.stalled,
+        "turn silent after reconciled backgrounded run_command must flag stalled"
+    );
+    assert_eq!(
+        stall_cards(&room, &team.child).len(),
+        1,
+        "provider-stall decision card must be raised"
+    );
+}
+
 /// Row 818 Seam 1c: an open ProviderTool chunk observed even when prompt_activity has no entry yet
 /// (e.g. after a hot reload or native bridge race) must still record the running tool and prevent a stall.
 #[tokio::test]
@@ -1290,6 +1384,190 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         crate::runtime::kernel_access::Refusal::of(&err),
         crate::runtime::kernel_access::Refusal::HumanOnly
     );
+}
+
+/// Row 1389: a cold-restarted `Running` prompt whose pre-boot `updated_at_ms` is older than
+/// `STALLED_AFTER_MS` and whose live provider run was cleared on restart (`provider_run == None`)
+/// must NOT fire a false "Agent stalled" card right after boot while restart recovery is launching
+/// its continuation, and `begin_active_prompt_recovery` must refresh `updated_at_ms`. If the turn
+/// still has no live run past `STALLED_AFTER_MS` *after* boot/recovery, a real stall card fires.
+#[tokio::test]
+async fn row1389_cold_restarted_running_prompt_without_live_provider_run_does_not_false_stall() {
+    let worktree = crate::test_support::TestWorktree::new("row1389-cold-restart-no-false-stall");
+    let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap");
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session");
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_alias("recovered-lane"),
+        )
+        .expect("agent");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let app = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+    let runtime =
+        crate::runtime::state::provider_launch_owned_state::owned_runtime_state(&app).await;
+    let boot_ms = runtime.owned.agent_wakes.started_at_ms;
+    let pre_boot_ms = boot_ms.saturating_sub(38 * 60 * 1000);
+
+    let prompt = crate::session::PromptQueueItem::new(
+        "prompt-cold-restarted",
+        "attachment-old",
+        &agent_id,
+        "continue active work",
+        crate::session::PromptStatus::Running,
+    );
+    let session_before = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .expect("session");
+    runtime
+        .owned
+        .prompt_state_owner
+        .activate_prompt(&session_before, prompt)
+        .expect("activate prompt");
+    let mut snap = runtime.owned.session_snapshot(&session_id).expect("snap");
+    let mut raw_session = serde_json::to_value(&snap).expect("serialize session");
+    raw_session["prompt_states"][&agent_id]["active_prompt"]["created_at_ms"] =
+        serde_json::json!(pre_boot_ms);
+    raw_session["prompt_states"][&agent_id]["active_prompt"]["updated_at_ms"] =
+        serde_json::json!(pre_boot_ms);
+    snap = serde_json::from_value(raw_session).expect("deserialize pre-boot session");
+    let _ = snap.reconcile_after_kernel_restart();
+    runtime
+        .owned
+        .prompt_state_owner
+        .restore_session_state(&snap);
+    runtime.owned.session_store.restore_session(snap);
+
+    // 5 seconds after boot (before restart recovery finishes launching the fresh provider run):
+    let right_after_boot = boot_ms + 5_000;
+    runtime
+        .sweep_agent_lifecycle_at_for_test(right_after_boot)
+        .await
+        .unwrap();
+    let room = runtime.owned.session_snapshot(&session_id).unwrap();
+    assert!(
+        stall_cards(&room, &agent_id).is_empty(),
+        "cold-restarted Running prompt with pre-boot updated_at_ms must not false-fire Agent stalled right after boot"
+    );
+    let activity = runtime.agent_activity_for_session_at(&room, None, right_after_boot);
+    assert!(
+        !activity[&agent_id].liveness.stalled,
+        "liveness.stalled must be false while recovering right after cold boot"
+    );
+    let status_activity = runtime.agent_activity_status_for_session(&room);
+    assert!(
+        !status_activity[&agent_id].liveness.stalled,
+        "agent_activity_status_for_session must floor pre-boot provider waits when provider_run is None"
+    );
+    let snapshot_projection = {
+        let mut app_guard = app.lock().await;
+        crate::runtime::projection::SessionSnapshotProjection::from_daemon_app_for_user(
+            &mut app_guard,
+            &session_id,
+            0,
+            None,
+        )
+        .expect("session snapshot projection should build")
+    };
+    assert!(
+        !snapshot_projection.agent_activity[&agent_id]
+            .liveness
+            .stalled,
+        "SessionSnapshotProjection::from_daemon_app_for_user must floor pre-boot provider waits when provider_run is None"
+    );
+
+    // Starting durable prompt recovery must also refresh updated_at_ms so recovery gets a fresh
+    // STALLED_AFTER_MS window even if Vault unlock delays recovery past boot + 10 min.
+    let recovered = runtime
+        .owned
+        .begin_active_prompt_recovery(&session_id, &agent_id, "prompt-cold-restarted")
+        .expect("begin recovery");
+    assert!(
+        recovered.updated_at_ms() >= boot_ms,
+        "begin_active_prompt_recovery must refresh updated_at_ms (got {}, boot {boot_ms})",
+        recovered.updated_at_ms()
+    );
+
+    // If recovery itself truly hangs without launching a provider run for > STALLED_AFTER_MS after
+    // recovery started, the real stall card still fires.
+    let genuinely_stalled_at = recovered.updated_at_ms() + 11 * 60 * 1000;
+    runtime
+        .sweep_agent_lifecycle_at_for_test(genuinely_stalled_at)
+        .await
+        .unwrap();
+    let room = runtime.owned.session_snapshot(&session_id).unwrap();
+    assert_eq!(
+        stall_cards(&room, &agent_id).len(),
+        1,
+        "real post-boot silence past STALLED_AFTER_MS must still raise Agent stalled"
+    );
+}
+
+/// Row 1389: an Antigravity turn that emits real model progress after a reconciled backgrounded
+/// `run_command` must NOT false-fire "Agent stalled" when swept 30 s after fresh progress.
+#[tokio::test]
+async fn row1389_active_antigravity_progress_after_reconciled_background_command_does_not_false_stall(
+) {
+    let team = team_with("row1389-active-progress-no-stall", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let started_at_ms = crate::session::unix_epoch_ms();
+
+    // Background command followed by model progress (reconciling the backgrounded tool).
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                        merge_key: Some("antigravity-tool:call_bg_push".into()),
+                        bytes: serde_json::to_vec(&serde_json::json!({
+                            "id": "call_bg_push",
+                            "tool": "run_command",
+                            "status": "completed",
+                            "background": true,
+                            "title": "git push",
+                            "started_at_ms": started_at_ms,
+                            "finished_at_ms": started_at_ms + 2_000,
+                        }))
+                        .unwrap(),
+                    },
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: None,
+                        bytes: b"Pushed commit; continuing verification.".to_vec(),
+                    },
+                ],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Sweep shortly after fresh progress — must NOT fire "Agent stalled".
+    let active_now = crate::session::unix_epoch_ms() + 30_000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(active_now)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "active turn emitting progress after reconciled background tool must not false-fire Agent stalled"
+    );
+    let activity = team
+        .runtime
+        .agent_activity_for_session_at(&room, None, active_now);
+    assert!(!activity[&team.child].liveness.stalled);
 }
 
 fn stall_cards<'a>(

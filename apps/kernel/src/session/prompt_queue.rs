@@ -1242,7 +1242,9 @@ impl PromptQueueItem {
             .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()));
         if metadata.recovery_phase == Some(DurablePromptDeliveryPhase::Accepted) {
             if let Some(operation_id) = metadata.recovery_operation_id.as_ref() {
-                return operation_id.clone();
+                let operation_id = operation_id.clone();
+                self.updated_at_ms = crate::session::unix_epoch_ms();
+                return operation_id;
             }
         }
         metadata.recovery_generation = metadata.recovery_generation.saturating_add(1).max(1);
@@ -1252,6 +1254,7 @@ impl PromptQueueItem {
         );
         metadata.recovery_operation_id = Some(operation_id.clone());
         metadata.recovery_phase = Some(DurablePromptDeliveryPhase::Accepted);
+        self.updated_at_ms = crate::session::unix_epoch_ms();
         operation_id
     }
 
@@ -1267,6 +1270,7 @@ impl PromptQueueItem {
             return false;
         }
         metadata.recovery_phase = Some(phase);
+        self.updated_at_ms = crate::session::unix_epoch_ms();
         true
     }
 
