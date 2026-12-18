@@ -59,7 +59,7 @@ def release_files(user, home, root, *, kiosk, bundle):
         for name in ("chariox-kiosk", "chariox-vt-guard"):
             files.append(File(f"lockdown/{name}.service", units / f"{name}.service", name,
                               substitutions=((b"@KIOSK_USER@", user.encode()),) if name == "chariox-kiosk" else ()))
-        for name in ("kiosk-start", "kiosk-session", "vt-guard"):
+        for name in ("kiosk-start", "kiosk-session", "kiosk-osk-gate", "vt-guard"):
             service = "chariox-vt-guard" if name == "vt-guard" else "chariox-kiosk"
             files.append(File("lockdown/" + name, lib / name, service, 0o755))
         for name in KIOSK_MODULES:
@@ -128,7 +128,7 @@ def verify_bundle(bundle, items):
     # Reject future runtime payloads until the update knows where to install them.
     known = required | {"app/chariox-app.service", "lockdown/chariox-kiosk.service",
                         "lockdown/chariox-vt-guard.service", "lockdown/kiosk-start",
-                        "lockdown/kiosk-session", "lockdown/vt-guard"}
+                        "lockdown/kiosk-session", "lockdown/kiosk-osk-gate", "lockdown/vt-guard"}
     image_only = {
         "lockdown/chariox-kiosk-headless.conf", "lockdown/chariox-kiosk.pam", "lockdown/chromium-policy.json",
         "lockdown/dconf-keyboard", "lockdown/dconf-keyboard.locks", "lockdown/logind-lockdown.conf",

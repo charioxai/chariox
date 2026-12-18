@@ -34,46 +34,43 @@ osk_data_home=
 if [ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ]; then
 	osk_data_home=/usr/local/share/chariox
 fi
-(
-	child=
-	trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true; exit 0' TERM INT
-	while :; do
-		if [ -n "$osk_data_home" ]; then
-			XDG_DATA_HOME="$osk_data_home" squeekboard &
-		else
-			squeekboard &
-		fi
-		child=$!
-		wait "$child" || true
-		child=
-		sleep 1
-	done
-) &
-osk_loop_pid=$!
+osk_pid=
 kiosk_pid=
 cleaned=0
 cleanup() {
-	[ "$cleaned" -eq 1 ] && return 0
+	[ "$cleaned" -eq 0 ] || return 0
 	cleaned=1
-	[ -n "$kiosk_pid" ] && kill -TERM "$kiosk_pid" 2>/dev/null || true
-	kill -TERM "$osk_loop_pid" 2>/dev/null || true
-	[ -n "$kiosk_pid" ] && wait "$kiosk_pid" 2>/dev/null || true
-	wait "$osk_loop_pid" 2>/dev/null || true
+	if [ -n "$kiosk_pid" ]; then
+		kill -TERM "$kiosk_pid" 2>/dev/null || true
+		wait "$kiosk_pid" 2>/dev/null || true
+		kiosk_pid=
+	fi
+	if [ -n "$osk_pid" ]; then
+		kill -TERM "$osk_pid" 2>/dev/null || true
+		wait "$osk_pid" 2>/dev/null || true
+		osk_pid=
+	fi
 }
-trap 'cleanup; exit 0' TERM INT
 trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+
+if [ -n "$osk_data_home" ]; then
+	XDG_DATA_HOME="$osk_data_home" /usr/local/libexec/chariox/kiosk-osk-gate &
+else
+	/usr/local/libexec/chariox/kiosk-osk-gate &
+fi
+osk_pid=$!
 
 a11y_flag=
 if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
 	a11y_flag=--force-renderer-accessibility
 fi
-
 fast_exits=0
 while :; do
 	read -r started _ < /proc/uptime
-	# A maximized app window, not a fullscreen one: phoc shrinks a maximized window above the on-screen keyboard, while a
-	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
-	# site out of a window opened with Ctrl+N or Ctrl+T.
+	# A maximized app window, not a fullscreen one, with managed policy keeping every other site out of Ctrl+N/Ctrl+T.
+	# Keep Wayland text-input-v3 enabled so third-party sign-in hosts (WorkOS, Cloudflare Access, OAuth) keep squeekboard;
+	# kiosk-osk-gate stops squeekboard while Chariox's own in-app phone keyboard is active so they never stack.
 	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
 		${a11y_flag:+"$a11y_flag"} --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
