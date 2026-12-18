@@ -285,3 +285,67 @@ fn macos_libproc_detects_tiny_private_memory_growth_after_continue() {
     assert_released(&observed);
     assert_sample_and_reap_times(&checks, "macOS real 8MiB growth/baseline+2MiB limit");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_worker_without_periodic_domain_checks_does_not_busy_poll() {
+    struct QuietDomain(Box<dyn ResourceDomain>);
+    impl ResourceDomain for QuietDomain {
+        fn verify_before_continue(&mut self, pid: libc::pid_t) -> Result<(), WorkerError> {
+            self.0.verify_before_continue(pid)
+        }
+        fn needs_periodic_check(&self) -> bool {
+            false
+        }
+        fn terminate(&mut self, pid: libc::pid_t) {
+            self.0.terminate(pid);
+        }
+        fn reap_domain_blocking(&mut self) {
+            self.0.reap_domain_blocking();
+        }
+    }
+
+    fn monitor_voluntary_switches() -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|name| name.trim() == "chariox-app-wor")
+            })
+            .filter_map(|task| {
+                let status = std::fs::read_to_string(task.path().join("status")).ok()?;
+                status.lines().find_map(|line| {
+                    line.strip_prefix("voluntary_ctxt_switches:")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            })
+            .sum()
+    }
+
+    let fixture = Fixture::compile();
+    let (mut prepared, observed, _) = fixture.prepare("hang", false, false);
+    prepared.domain = Box::new(QuietDomain(prepared.domain));
+    let worker = WorkerProcess::spawn_blocking(prepared, WorkerLimits::default()).unwrap();
+    // Let startup handshake settle.
+    thread::sleep(Duration::from_millis(100));
+    let before = monitor_voluntary_switches();
+    thread::sleep(Duration::from_millis(800));
+    let after = monitor_voluntary_switches();
+    let shutdown_start = Instant::now();
+    let result = worker.shutdown_blocking().unwrap();
+    let shutdown_elapsed = shutdown_start.elapsed();
+    assert_eq!(result.failure, Some(WorkerError::Cancelled));
+    assert_released(&observed);
+    assert!(
+        shutdown_elapsed < Duration::from_secs(1),
+        "event-driven monitor must still wake immediately on cancel ({shutdown_elapsed:?})"
+    );
+    let switches = after.saturating_sub(before);
+    assert!(
+        switches <= 4,
+        "idle Linux monitor without periodic domain checks should not busy-poll at 40 Hz (observed {switches} voluntary context switches in 800 ms)"
+    );
+}
