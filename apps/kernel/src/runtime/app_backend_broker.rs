@@ -157,6 +157,18 @@ fn build(
             package.manifest().capabilities.schedules.clone(),
             routing_host.clone(),
         ),
+        agents: super::app_agents_broker::AppAgentsBroker::new(
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            package.manifest().app_id.to_owned(),
+            package
+                .release_manifest()
+                .wasm()
+                .and_then(|manifest| manifest.display_name.clone())
+                .unwrap_or_else(|| package.manifest().app_id.to_owned()),
+            package.manifest().capabilities.agents.clone(),
+            routing_host.clone(),
+        ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(
             store.clone(),
             owner.clone(),
@@ -282,6 +294,7 @@ struct BackendBroker {
     connections: super::app_connection_broker::AppConnectionBroker,
     routing: super::app_event_routing_broker::AppEventRoutingBroker,
     schedules: super::app_schedules_broker::AppSchedulesBroker,
+    agents: super::app_agents_broker::AppAgentsBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     device_camera: super::app_device_camera_broker::AppDeviceCameraBroker,
     publish_store: DurableKernelStateStore,
@@ -394,6 +407,9 @@ impl Broker for BackendBroker {
                     delegate.harnesses.dispatch(request).await
                 }
                 "host.clipboard_write" | "host.open_link" => delegate.host.dispatch(request).await,
+                "host.notify_person" | "agents.list" | "agents.prompt" => {
+                    delegate.agents.dispatch(request).await
+                }
                 "log.write" => delegate.logs.dispatch(request).await,
                 "validation.request" | "validation.status" => {
                     delegate.validation.dispatch(request).await
