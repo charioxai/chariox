@@ -57,18 +57,37 @@ fn one_terminal_user_cannot_touch_the_recording_or_language_of_another() {
         "alice's recording was not modified by bob"
     );
 
+    let DictationResult::Status { status: bob_before } =
+        dictation(&harness, "bob", DictationCommand::Status)
+    else {
+        panic!("bob's initial status")
+    };
     dictation(
         &harness,
         "alice",
-        DictationCommand::SetLanguage {
-            language: Some("es".to_string()),
+        DictationCommand::SetLanguages {
+            languages: vec!["es".to_string(), "fr".to_string()],
+            auto_detect: true,
         },
     );
     let DictationResult::Status { status } = dictation(&harness, "bob", DictationCommand::Status)
     else {
         panic!("bob's status")
     };
-    assert_eq!(status.language, None, "alice's language is not bob's");
+    assert!(!status.languages_chosen, "alice's languages are not bob's");
+    assert_eq!(
+        status.languages, bob_before.languages,
+        "bob keeps his own effective language list after alice updates hers"
+    );
+    assert_ne!(
+        status.languages,
+        vec!["es".to_string(), "fr".to_string()],
+        "alice's language list must not leak to bob"
+    );
+    assert!(
+        !status.auto_detect,
+        "alice's auto_detect setting must not leak to bob"
+    );
 }
 
 #[test]

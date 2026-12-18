@@ -37,6 +37,11 @@ pub(crate) fn download_model(
                 .to_string(),
         );
     }
+    if spec.id == super::parakeet::ID {
+        super::parakeet::install(&partial, &spec.path(dir))?;
+        return fs::remove_file(partial)
+            .map_err(|e| format!("Cannot remove Parakeet archive: {e}"));
+    }
     fs::rename(&partial, spec.path(dir))
         .map_err(|error| format!("cannot install the model: {error}"))
 }
