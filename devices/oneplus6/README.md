@@ -33,6 +33,28 @@ restart is due. On a phone whose kernel build differs from the one the modules w
 installs none of them, says which kernel they need and to rebuild them, and goes on: the phone keeps its stock
 sound and its calls work, without an agent on them.
 
+## Update an existing phone
+
+Use the complete phone image built above for the target release. Check its archive hash against
+the trusted release record before unpacking it in a root-owned directory. The internal checksums
+detect damaged files, but do not authenticate the release. With the phone idle, the owner's
+graphical session running and exclusive access to the phone, run from that directory:
+
+```sh
+sudo ./provision-phone.sh --update --user mobian
+```
+
+This updates the application as a unit. Copying individual binaries can leave required services
+such as SIM recovery missing. The updater checks the image inventory, stages binaries, workers,
+codecs, launchers, helpers and service units for the installed profile, then activates changes.
+It enables missing services and checks installed contents, modes, owners and service state.
+A detected failure restores previous files and service states. If restoration fails, keep the
+reported backup directories for repair. Do not disconnect power during an update.
+
+Enrollment, profile, browser policy and device configuration stay in place. Provisioning is still
+required for changes to OS packages, security policy, drivers or boot assets. To check the
+transaction without a phone, run `python3 -B test/update-phone-test.py` from this source directory.
+
 ## Lockdown
 
 `provision-phone.sh --lockdown product|dev|off` (`lockdown.sh`) turns the phone into a Chariox device. It needs the
