@@ -3,9 +3,9 @@ use super::super::api::ProviderCatalogExecutionLocation;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::provider::{
-    claude_provider_catalog_with_environment, default_provider_command_catalogs,
-    resolve_claude_executable, resolve_opencode_executable, CodexClient, OpenCodeClient,
-    OpenCodeProviderCatalog, OpenCodeProviderInfo, ProviderAuthStatus,
+    claude_provider_catalog_cached, default_provider_command_catalogs, resolve_claude_executable,
+    resolve_opencode_executable, CodexClient, OpenCodeClient, OpenCodeProviderCatalog,
+    OpenCodeProviderInfo, ProviderAuthStatus,
 };
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use chariox_relay::protocol::RelayMachinePresence;
@@ -26,7 +26,10 @@ mod opencode_model_cache;
 use crate::runtime::bounded_process::capture as probe_capture;
 pub(crate) use opencode_model_cache::prepare_opencode_model_cache;
 
-pub(crate) const PROVIDER_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5);
+// Merged provider catalog stays fresh for 5 minutes; explicit login/logout,
+// profile changes, and binary upgrades invalidate it immediately, avoiding
+// repeated background catalog refresh loops every few seconds on idle devices.
+pub(crate) const PROVIDER_CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 
 pub(crate) fn provider_command_catalogs_response() -> Result<LocalDaemonResponse, DaemonError> {
     Ok(LocalDaemonResponse::ProviderCommandCatalogs {
@@ -87,7 +90,13 @@ pub(crate) fn load_provider_catalog_for(
     let claude_catalog = if let Some(profile) = selected_profiles.get("claude") {
         let environment =
             registry.resolve_environment(&profile.owner_user_id, "claude", &profile.profile_id)?;
-        claude_provider_catalog_with_environment(&environment)
+        let cache_root = config.private_runtime_state_root();
+        claude_provider_catalog_cached(
+            &cache_root,
+            &profile.owner_user_id,
+            &profile.profile_id,
+            &environment,
+        )
     } else {
         crate::provider::claude_provider_catalog()
     };
@@ -572,6 +581,12 @@ fn refresh_provider_account_profile_observation(
             (status, usage)
         }
         Some("claude") => {
+            if reload_codex_endpoint {
+                crate::provider::invalidate_claude_account_catalog(
+                    owner_user_id,
+                    &profile.profile_id,
+                );
+            }
             let status = claude_profile_auth_status(
                 registry,
                 owner_user_id,
