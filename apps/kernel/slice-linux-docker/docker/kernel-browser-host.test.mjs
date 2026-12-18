@@ -5912,3 +5912,23 @@ test("row 665: whole-page display_subscribe on a background tab falls back to CD
     else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
   }
 }));
+
+test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGroups extension is absent", () => using(async ({ host }) => {
+  await host.request({ op: "start" });
+  host.tabGroups = null;
+  const first = await host.request({ op: "open", url: "https://www.google.com/" });
+  const second = await host.request({ op: "open", url: "https://example.com/" });
+  const firstTab = host.tabs.get(first.tab_id);
+  const secondTab = host.tabs.get(second.tab_id);
+  host.activeTarget = firstTab.target_id;
+
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = () => new Promise(() => {});
+  try {
+    const shown = await host.request({ op: "show_tab", tab_id: second.tab_id, generation: second.generation });
+    assert.equal(host.activeTarget, secondTab.target_id, "show_tab must update activeTarget after Target.activateTarget even without tabGroups");
+    assert.equal(shown.active_tab_id, second.tab_id, "show_tab reply must report the newly activated tab_id even without tabGroups");
+  } finally {
+    host.browser.reconcile = origReconcile;
+  }
+}));
