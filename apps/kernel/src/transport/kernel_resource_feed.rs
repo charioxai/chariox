@@ -57,7 +57,7 @@ const CHANGING_COMMANDS: [&str; 9] = [
     "app.install",
     "app.update",
     "app.uninstall",
-    "machine_file.folder_sync_",
+    "machine_file.folder_sync.",
 ];
 const READ_COMMAND_SUFFIXES: [&str; 4] = [".list", ".get", ".status", ".copy_offers"];
 
