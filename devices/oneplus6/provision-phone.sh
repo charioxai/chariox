@@ -129,7 +129,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          network/nm-connectivity.sh network/nm-connectivity.conf \
          network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
          network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
-         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf network/install-usb-fallback.sh camera/camera-access.sh; do
+         network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf network/install-usb-fallback.sh camera/camera-access.sh \
+         power/install-touch-boost.sh power/chariox-touch-boost power/chariox-touch-boost.service; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -359,6 +360,9 @@ if (( DRY )); then bash "$here/network/install-resolver-fallback.sh" --dry-run; 
 
 # --- 3k. Keep Wi-Fi power save off for WCN3990 stability without locking out 2.4 GHz (row 1309).
 if (( DRY )); then bash "$here/network/nm-wifi-5ghz.sh" --dry-run; else bash "$here/network/nm-wifi-5ghz.sh"; fi
+
+# --- 3l. Event-driven touchscreen CPU DVFS boost (zero idle wakeups, restores floor after tap).
+if (( DRY )); then bash "$here/power/install-touch-boost.sh" --dry-run; else bash "$here/power/install-touch-boost.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
