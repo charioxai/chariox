@@ -1492,6 +1492,7 @@ fn restart_antigravity_child(
     state.active_tool_ids.clear();
     state.turn_emitted_assistant_output = false;
     state.cancel_requested_at = None;
+    state.steer_rejected_while_paused_at = None;
     state.stdout_closed = false;
     state.tool_calls.clear();
     state.exit_reported = false;

@@ -325,6 +325,14 @@ impl KernelRuntimeState {
                         .map(|run| run.id().to_owned())
                 });
             let Some(run_id) = run_id else {
+                // On a cold restart, durable `Running` prompts are restored without a live
+                // provider run (`cleared_active_provider_run: true`), losing the pre-restart
+                // in-memory `last_output_at_ms`. Until restart recovery launches a provider run,
+                // pre-boot `PromptQueueItem::updated_at_ms` cannot prove provider silence in this
+                // kernel life; floor the provider wait clock at kernel boot.
+                entry
+                    .liveness
+                    .floor_provider_wait(self.owned.agent_wakes.started_at_ms, now_ms);
                 continue;
             };
             let turn_started_at_ms = entry

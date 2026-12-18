@@ -544,3 +544,213 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         .collect();
     assert_eq!(ended, vec![serde_json::json!(task.task_id)]);
 }
+
+/// Row 1389 helper: a `dev-stub` child whose agent profile stays `"dev-stub"` so retiring its
+/// hung provider run during failure settlement allows `deliver_agent_inbox` to cold-relaunch a
+/// fresh `dev-stub` run when the yielded wake fires (matching real production relaunch).
+async fn dev_stub_child_fixture(name: &str) -> Fixture {
+    let worktree = crate::test_support::TestWorktree::new(name);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-watch-open",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_alias("child".to_owned())
+                .with_parent_agent_id(parent.id())
+                .with_spawn_key(format!("spawn-{name}")),
+        )
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(child.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            attachment.id(),
+            Some(child.id()),
+            "wait for the test source",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("the child starts its prompt");
+    };
+    let parent_run = app
+        .providers()
+        .get_run_for_agent(session.id(), parent.id())
+        .expect("the admitted turn has a run");
+    spawn_inert_pty_for_run(&mut app, run.id());
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let driver = Arc::new(TestDriver {
+        sink: runtime.wake_sink(KIND),
+        armed: Default::default(),
+        fail_arm: AtomicBool::new(false),
+        cancel_pending: AtomicBool::new(false),
+        lost: AtomicBool::new(false),
+        lost_ids: Default::default(),
+        stall: Default::default(),
+    });
+    runtime.register_wake_driver(Arc::downgrade(&driver) as std::sync::Weak<dyn WakeDriver>);
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(session.id(), parent.id(), Some(parent_run.id()))
+        .unwrap();
+    Fixture {
+        runtime,
+        driver,
+        room: session.id().into(),
+        agent: child.id().into(),
+        parent: Some(parent.id().into()),
+        run: run.id().into(),
+        prompt_id: prompt.id().into(),
+        _pty: InertPtyCleanup {
+            app: app.clone(),
+            provider_run_id: run.id().into(),
+        },
+        app,
+        _worktree: worktree,
+    }
+}
+
+/// Row 1389 (farmfix regression): when a turn has already called `chariox.events.yield`
+/// (`task.wait.is_some()`, waiting to commit at turn end) and the provider stalls/fails before
+/// closing the turn (e.g., Antigravity 120 s silence watchdog), settling the failed turn must
+/// commit `ExecutionState::Waiting` (not `Blocked` / `AgentState::Error`) so the yielded wake
+/// still delivers automatically when the awaited source finishes.
+#[tokio::test]
+async fn row1389_stalled_turn_after_accepted_yield_commits_waiting_and_delivers_pending_wake() {
+    let f = dev_stub_child_fixture("row1389-yield-watchdog-wake").await;
+    let task = f.begin(&f.prompt_id);
+    let wake = f.arm(&task, "wake-farmfix-build").unwrap();
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![wake.registration_id.clone()],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "waiting on build".into(),
+            now,
+        })
+        .unwrap();
+    assert_eq!(f.task(&task.task_id).state, ExecutionState::Working);
+
+    f.runtime
+        .fail_owned_provider_prompt(
+            &f.room,
+            &f.run,
+            "Antigravity stopped emitting runtime events for 120 s without completing the active turn; the turn was settled so queued messages can continue. Send the request again.",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let settled = f.task(&task.task_id);
+    assert_eq!(
+        settled.state,
+        ExecutionState::Waiting,
+        "a yielded turn settled by the stall watchdog must commit Waiting, not Blocked: {settled:?}"
+    );
+    let agent = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+    assert_ne!(
+        agent.state(),
+        crate::agent::AgentState::Error,
+        "a yielded turn settled cleanly to Waiting must not leave the agent in Error"
+    );
+
+    // When the yielded build finishes later, the wake must cold-relaunch and start the next turn.
+    let woken = f.wake_ends(&wake.id, &task).await;
+    assert_eq!(woken.state, ExecutionState::Working);
+    assert_ne!(woken.prompt_id, task.prompt_id);
+    let relaunched = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.agent)
+        .expect("wake delivery cold-relaunched a fresh provider run");
+    assert_ne!(relaunched.id(), f.run);
+    let _ = f.app.lock().await.end_agent_provider_run(&f.room, &f.agent);
+}
+
+/// Row 1389 (farmfix regression — wake finishes BEFORE watchdog fires): if the awaited source
+/// completes while the provider is still hung after `chariox.events.yield`, settling the stalled
+/// turn must commit `Waiting` and immediately deliver the already-pending inbox wake.
+#[tokio::test]
+async fn row1389_stalled_turn_after_accepted_yield_delivers_already_pending_wake() {
+    let f = dev_stub_child_fixture("row1389-yield-pending-wake").await;
+    let task = f.begin(&f.prompt_id);
+    let wake = f.arm(&task, "wake-farmfix-early-exit").unwrap();
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![wake.registration_id.clone()],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "waiting on build".into(),
+            now,
+        })
+        .unwrap();
+
+    // The watched process finishes while Antigravity is still hung before end_turn.
+    f.runtime
+        .wake_sink(KIND)
+        .occurred(f.occurrence(&wake.id, "early-exit", Some(WakeEnd::Succeeded)))
+        .unwrap();
+
+    f.runtime
+        .fail_owned_provider_prompt(
+            &f.room,
+            &f.run,
+            "Antigravity stopped emitting runtime events for 120 s without completing the active turn; the turn was settled so queued messages can continue. Send the request again.",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let woken = f.next_turn_of(&task).await;
+    assert_eq!(woken.state, ExecutionState::Working);
+    assert_ne!(woken.prompt_id, task.prompt_id);
+    let tasks = f
+        .store()
+        .agent_tasks(Some(&f.room), Some(&f.agent))
+        .unwrap();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "early-exit wake must resume the yielded task instead of spawning a duplicate: {tasks:?}"
+    );
+    let relaunched = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.agent)
+        .expect("wake delivery cold-relaunched a fresh provider run");
+    assert_ne!(relaunched.id(), f.run);
+    let _ = f.app.lock().await.end_agent_provider_run(&f.room, &f.agent);
+}

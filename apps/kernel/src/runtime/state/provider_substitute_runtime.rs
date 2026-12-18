@@ -37,6 +37,12 @@ impl KernelRuntimeState {
             return Ok(SubstituteRerun::NotApplicable);
         }
         let session_id = failed_run.session_id();
+        if self
+            .owned
+            .turn_has_open_accepted_yield(session_id, attempt.agent_id, active_prompt.id())
+        {
+            return Ok(SubstituteRerun::NotApplicable);
+        }
         let mut failed_label = provider_profile_label(failed_run.provider(), failed_run.model());
         let mut reason = crate::agent::failed_request_reason(Some(attempt.failure));
         let mut tried = failed_run
