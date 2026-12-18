@@ -3,7 +3,7 @@
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
 use super::camera::{CameraBackend, CaptureOutput};
 use super::camera_colour::SensorColourProfile;
-use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
+use super::camera_viewfinder::{StreamFailure, StreamMode, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use serde_json::Value;
@@ -277,22 +277,11 @@ impl LinuxCameraBackend {
         })
     }
 
-    fn viewfinder_key(
-        libcamera_name: &str,
-        resolution: CameraResolution,
-        zoom_tenths: u16,
-    ) -> String {
-        format!(
-            "{libcamera_name}|{}x{}|{zoom_tenths}",
-            resolution.width, resolution.height
-        )
-    }
-
     fn build_stream_preview_cmd(
         &self,
         node: &LinuxCameraNode,
         libcamera_name: &str,
-        resolution: CameraResolution,
+        plan: ViewfinderPlan,
         zoom_tenths: u16,
     ) -> Command {
         let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
@@ -310,21 +299,89 @@ impl LinuxCameraBackend {
             "max-size-buffers=2".into(),
             "leaky=downstream".into(),
         ]);
-        args.extend(build_transform_args(
-            node.device.rotation_degrees,
-            resolution,
-            zoom_tenths,
-            &colour,
-        ));
-        args.extend([
-            "!".into(),
-            "jpegenc".into(),
-            "quality=78".into(),
-            "!".into(),
-            "fdsink".into(),
-            "fd=1".into(),
-            "sync=false".into(),
-        ]);
+        if let Some(zsl_res) = plan.zsl_res.filter(|&zsl| zsl != plan.preview_res) {
+            // Dual-branch `tee` + `funnel` inside one `gst-launch-1.0` process:
+            // - Shared upstream runs the single Lanczos downscale (`method=3`) to photo resolution
+            //   to eliminate libcamera 0.4.0's 2-pixel Bayer moire checker pattern once.
+            // - Branch A (live viewfinder) scales down to `640x480`-capped portrait (`360x640`,
+            //   ~25-40 KB at quality=72) for >=15-25 fps streaming with zero per-frame transcodes.
+            // - Branch B (ZSL photo) rate-limits to 3 fps (`videorate drop-only=true max-rate=3`)
+            //   and encodes full `720x1280` at quality=82 so `capture_photo()` grabs a fresh photo
+            //   in ~100 ms with zero pipeline teardown and without backpressuring Branch A.
+            let preview_scale = oriented_resolution(node.device.rotation_degrees, plan.preview_res);
+            let flip = videoflip_args(node.device.rotation_degrees);
+            args.extend(build_base_transform_args(
+                node.device.rotation_degrees,
+                zsl_res,
+                zoom_tenths,
+                &colour,
+            ));
+            args.extend([
+                "!".into(),
+                "tee".into(),
+                "name=t".into(),
+                "t.".into(),
+                "!".into(),
+                "queue".into(),
+                "max-size-buffers=2".into(),
+                "leaky=downstream".into(),
+                "!".into(),
+                "videoscale".into(),
+                "method=1".into(),
+                "n-threads=2".into(),
+                "!".into(),
+                format!(
+                    "video/x-raw,width={},height={}",
+                    preview_scale.width, preview_scale.height
+                ),
+            ]);
+            args.extend(flip.iter().cloned());
+            args.extend([
+                "!".into(),
+                "jpegenc".into(),
+                "quality=72".into(),
+                "!".into(),
+                "funnel".into(),
+                "name=f".into(),
+                "!".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+                "sync=false".into(),
+                "t.".into(),
+                "!".into(),
+                "queue".into(),
+                "max-size-buffers=1".into(),
+                "leaky=downstream".into(),
+                "!".into(),
+                "videorate".into(),
+                "drop-only=true".into(),
+                "max-rate=3".into(),
+            ]);
+            args.extend(flip);
+            args.extend([
+                "!".into(),
+                "jpegenc".into(),
+                "quality=82".into(),
+                "!".into(),
+                "f.".into(),
+            ]);
+        } else {
+            args.extend(build_transform_args(
+                node.device.rotation_degrees,
+                plan.preview_res,
+                zoom_tenths,
+                &colour,
+            ));
+            args.extend([
+                "!".into(),
+                "jpegenc".into(),
+                "quality=72".into(),
+                "!".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+                "sync=false".into(),
+            ]);
+        }
         let mut cmd = self.command("gst-launch-1.0");
         colour.apply_to_command(&mut cmd);
         cmd.arg("-q").arg("-e").args(&args);
@@ -361,19 +418,19 @@ impl LinuxCameraBackend {
         &self,
         node: &LinuxCameraNode,
         libcamera_name: &str,
-        resolution: CameraResolution,
+        plan: ViewfinderPlan,
         zoom_tenths: u16,
     ) -> Result<CaptureOutput, DaemonError> {
-        let key = Self::viewfinder_key(libcamera_name, resolution, zoom_tenths);
-        let build_cmd =
-            || self.build_stream_preview_cmd(node, libcamera_name, resolution, zoom_tenths);
+        let key = plan.key(libcamera_name, zoom_tenths);
+        let mode = plan.stream_mode();
+        let build_cmd = || self.build_stream_preview_cmd(node, libcamera_name, plan, zoom_tenths);
         match self
             .viewfinder
-            .latest_picture(&key, build_cmd, self.preview_timeout)
+            .latest_picture(&key, mode, build_cmd, self.preview_timeout)
         {
             Ok(bytes) => {
                 self.mark_delivered(&node.device.id);
-                let (bytes, out_res) = self.bound_preview_bytes(bytes, resolution);
+                let (bytes, out_res) = self.bound_preview_bytes(bytes, plan.preview_res);
                 let size_bytes = bytes.len() as u64;
                 Ok(CaptureOutput {
                     bytes,
@@ -600,11 +657,10 @@ impl CameraBackend for LinuxCameraBackend {
         let Some(name) = node.libcamera_name.as_deref() else {
             return;
         };
-        let preview_res =
-            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
-        let key = Self::viewfinder_key(name, preview_res, zoom_tenths);
-        self.viewfinder.warm(&key, || {
-            self.build_stream_preview_cmd(&node, name, preview_res, zoom_tenths)
+        let plan = ViewfinderPlan::for_node(&node, resolution);
+        let key = plan.key(name, zoom_tenths);
+        self.viewfinder.warm(&key, plan.stream_mode(), || {
+            self.build_stream_preview_cmd(&node, name, plan, zoom_tenths)
         });
     }
 
@@ -623,9 +679,8 @@ impl CameraBackend for LinuxCameraBackend {
             .or_else(|| self.cached_pipewire_nodes())?;
         let node = nodes.into_iter().find(|n| n.device.id == camera.id)?;
         let name = node.libcamera_name.as_deref()?;
-        let preview_res =
-            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
-        let key = Self::viewfinder_key(name, preview_res, zoom_tenths);
+        let plan = ViewfinderPlan::for_node(&node, resolution);
+        let key = plan.key(name, zoom_tenths);
         let bytes = self.viewfinder.try_take_ready(&key)?;
         if bytes.len() > super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
             return None;
@@ -636,8 +691,8 @@ impl CameraBackend for LinuxCameraBackend {
             bytes,
             size_bytes,
             mime_type: "image/jpeg".into(),
-            width: preview_res.width,
-            height: preview_res.height,
+            width: plan.preview_res.width,
+            height: plan.preview_res.height,
             duration_ms: None,
         })
     }
@@ -665,16 +720,16 @@ impl CameraBackend for LinuxCameraBackend {
         _flash: CameraFlashMode,
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
-        let preview_res =
-            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
+        let plan = ViewfinderPlan::for_node(&node, resolution);
         if let (true, Some(name)) = (
             self.libcamerasrc_installed(),
             node.libcamera_name.as_deref(),
         ) {
-            return self.stream_preview(&node, name, preview_res, zoom_tenths);
+            return self.stream_preview(&node, name, plan, zoom_tenths);
         }
         // Switching from a libcamerasrc camera to a PipeWire/V4L2 camera must release the previous stream first.
         self.viewfinder.stop();
+        let preview_res = plan.preview_res;
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
             std::process::id(),
@@ -710,24 +765,28 @@ impl CameraBackend for LinuxCameraBackend {
         let node = self.resolve_node(&camera.id)?;
         let out_res = oriented_resolution(node.device.rotation_degrees, resolution);
         // Zero-Shutter-Lag fast path: when flash is off and the live `libcamerasrc` viewfinder is
-        // already streaming this exact `(camera, out_res, zoom)`, save its already-exposed JPEG
-        // without tearing down or restarting the sensor pipeline (~100 ms vs ~1.05 s).
+        // already streaming a matching ZSL branch for `(camera, out_res, zoom)`, save its already-exposed
+        // full-resolution JPEG without tearing down or restarting the sensor pipeline (~100 ms vs ~1.05 s).
         if flash == CameraFlashMode::Off && self.libcamerasrc_installed() {
             if let Some(name) = node.libcamera_name.as_deref() {
-                let key = Self::viewfinder_key(name, out_res, zoom_tenths);
-                if let Some(Ok(bytes)) = self.viewfinder.capture_zsl(&key, self.capture_timeout) {
-                    write_photo_atomic(output_path, bytes.as_ref()).map_err(|error| {
-                        capture_failure("photo", &node, &error.to_string(), false)
-                    })?;
-                    self.mark_delivered(&node.device.id);
-                    return Ok(CaptureOutput {
-                        bytes: Arc::new(Vec::new()),
-                        size_bytes: bytes.len() as u64,
-                        mime_type: "image/jpeg".into(),
-                        width: out_res.width,
-                        height: out_res.height,
-                        duration_ms: None,
-                    });
+                let plan = ViewfinderPlan::for_node(&node, resolution);
+                if plan.zsl_res == Some(out_res) {
+                    let key = plan.key(name, zoom_tenths);
+                    let zsl_timeout = self.capture_timeout.min(Duration::from_secs(3));
+                    if let Some(Ok(bytes)) = self.viewfinder.capture_zsl(&key, zsl_timeout) {
+                        write_photo_atomic(output_path, bytes.as_ref()).map_err(|error| {
+                            capture_failure("photo", &node, &error.to_string(), false)
+                        })?;
+                        self.mark_delivered(&node.device.id);
+                        return Ok(CaptureOutput {
+                            bytes: Arc::new(Vec::new()),
+                            size_bytes: bytes.len() as u64,
+                            mime_type: "image/jpeg".into(),
+                            width: out_res.width,
+                            height: out_res.height,
+                            duration_ms: None,
+                        });
+                    }
                 }
             }
         }
@@ -1012,25 +1071,78 @@ fn build_source_args(
     })
 }
 
-/// Aspect-preserving preview size within 1280x720 with even dimensions, so 480p and default 720p
-/// selections stream at native photo resolution (enabling Zero-Shutter-Lag capture without tearing
-/// down the viewfinder) while 1080p caps preview at 1280x720.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewfinderPlan {
+    preview_res: CameraResolution,
+    zsl_res: Option<CameraResolution>,
+}
+
+impl ViewfinderPlan {
+    fn for_node(node: &LinuxCameraNode, requested: CameraResolution) -> Self {
+        let rot = node.device.rotation_degrees;
+        let preview_res = oriented_resolution(rot, preview_resolution(requested));
+        let zsl_res = zsl_resolution(requested).map(|res| oriented_resolution(rot, res));
+        Self {
+            preview_res,
+            zsl_res,
+        }
+    }
+
+    fn stream_mode(&self) -> StreamMode {
+        match self.zsl_res {
+            Some(zsl) if zsl != self.preview_res => StreamMode::Dual {
+                preview_dims: (self.preview_res.width, self.preview_res.height),
+                zsl_dims: (zsl.width, zsl.height),
+            },
+            _ => StreamMode::Single,
+        }
+    }
+
+    fn key(&self, libcamera_name: &str, zoom_tenths: u16) -> String {
+        match self.zsl_res {
+            Some(zsl) => format!(
+                "{libcamera_name}|{}x{}|{}x{}|{zoom_tenths}",
+                self.preview_res.width, self.preview_res.height, zsl.width, zsl.height
+            ),
+            None => format!(
+                "{libcamera_name}|{}x{}|none|{zoom_tenths}",
+                self.preview_res.width, self.preview_res.height
+            ),
+        }
+    }
+}
+
+/// Aspect-preserving live preview size within 640x480 with even dimensions, so a 16:9 selection previews
+/// as 640x360 (`360x640` portrait, ~25-40 KB at quality=72) for >=15-25 fps streaming with zero per-frame
+/// transcode stalls, while `zsl_resolution` supplies the paired 720p ZSL photo branch.
 fn preview_resolution(resolution: CameraResolution) -> CameraResolution {
     let width = resolution.width.max(1);
     let height = resolution.height.max(1);
-    if width <= 1280 && height <= 720 {
+    if width <= 640 && height <= 480 {
         return CameraResolution {
             width: width.max(320),
             height: height.max(240),
         };
     }
-    let scale = (1280.0 / f64::from(width)).min(720.0 / f64::from(height));
+    let scale = (640.0 / f64::from(width)).min(480.0 / f64::from(height));
     let scaled_w = (((f64::from(width) * scale).round() as u32) & !1).max(2);
     let scaled_h = (((f64::from(height) * scale).round() as u32) & !1).max(2);
     CameraResolution {
         width: scaled_w,
         height: scaled_h,
     }
+}
+
+/// Photo resolutions eligible for Zero-Shutter-Lag capture from the live viewfinder (`<= 1280x720`).
+/// Higher selections (e.g. `1080p`) keep a compact `640x480`-capped viewfinder and fall back to the
+/// dedicated `quality=85` photo pipeline on shutter.
+fn zsl_resolution(resolution: CameraResolution) -> Option<CameraResolution> {
+    let width = resolution.width.max(1);
+    let height = resolution.height.max(1);
+    (width <= 1280 && height <= 720).then_some(CameraResolution {
+        width: width.max(320),
+        height: height.max(240),
+    })
 }
 
 fn write_photo_atomic(output_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1072,7 +1184,23 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
-fn build_transform_args(
+fn videoflip_args(rotation_degrees: u16) -> Vec<String> {
+    // `api.libcamera.rotation` (V4L2_CID_CAMERA_SENSOR_ROTATION) is the counter-clockwise
+    // correction in degrees needed to bring captured images upright: 90° CCW -> counterclockwise,
+    // 270° CCW (= 90° CW) -> clockwise.
+    match rotation_degrees % 360 {
+        90 => vec![
+            "!".into(),
+            "videoflip".into(),
+            "method=counterclockwise".into(),
+        ],
+        180 => vec!["!".into(), "videoflip".into(), "method=rotate-180".into()],
+        270 => vec!["!".into(), "videoflip".into(), "method=clockwise".into()],
+        _ => Vec::new(),
+    }
+}
+
+fn build_base_transform_args(
     rotation_degrees: u16,
     output_resolution: CameraResolution,
     zoom_tenths: u16,
@@ -1128,17 +1256,18 @@ fn build_transform_args(
         ]);
     }
     args.extend(colour.transform_elements());
-    // `api.libcamera.rotation` (V4L2_CID_CAMERA_SENSOR_ROTATION) is the counter-clockwise
-    // correction in degrees needed to bring captured images upright: 90° CCW -> counterclockwise,
-    // 270° CCW (= 90° CW) -> clockwise.
-    if let Some(method) = match rotation_degrees % 360 {
-        90 => Some("counterclockwise"),
-        180 => Some("rotate-180"),
-        270 => Some("clockwise"),
-        _ => None,
-    } {
-        args.extend(["!".into(), "videoflip".into(), format!("method={method}")]);
-    }
+    args
+}
+
+fn build_transform_args(
+    rotation_degrees: u16,
+    output_resolution: CameraResolution,
+    zoom_tenths: u16,
+    colour: &SensorColourProfile,
+) -> Vec<String> {
+    let mut args =
+        build_base_transform_args(rotation_degrees, output_resolution, zoom_tenths, colour);
+    args.extend(videoflip_args(rotation_degrees));
     args
 }
 
