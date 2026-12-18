@@ -1037,9 +1037,9 @@ impl KernelRuntimeOwnedState {
         {
             return true;
         }
-        let Ok(inbox) = self
-            .durable_state_store
-            .agent_inbox(&task.room_id, &task.agent_id, 0)
+        let Ok(inbox) =
+            self.durable_state_store
+                .agent_work_inbox(&task.room_id, &task.agent_id, 0, None)
         else {
             return false;
         };
