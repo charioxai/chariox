@@ -1659,6 +1659,7 @@ export class KernelBrowserHost {
   isTabActiveOrProtected(tab, now = Date.now()) {
     if (!tab) return true;
     if (this.isTabWatched(tab.tab_id)) return true;
+    if ([...this.displays.values()].some(stream => !stream.parked && stream.source_kind === 'desktop')) return true;
     if (this.agentBusy.has(tab.tab_id)) return true;
     if (this.backgroundHolds.has(tab.target_id)) return true;
     if ([...this.cardAnchors.values()].some(anchor => anchor.tab_id === tab.tab_id)) return true;
@@ -1714,24 +1715,20 @@ export class KernelBrowserHost {
         continue;
       }
       if (now - unwatchedSince < this.unwatchedMediaPauseMs || this.mediaPausedTargets.has(tab.target_id)) continue;
-      this.mediaPausedTargets.add(tab.target_id);
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
-        if (this.running || this.isTabActiveOrProtected(tab)) {
-          this.mediaPausedTargets.delete(tab.target_id);
-          continue;
-        }
+        if (this.running || this.isTabActiveOrProtected(tab)) continue;
         const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_MEDIA_EXPRESSION, returnByValue: true }, sessionId);
         const pausedCount = Number(evalResult?.result?.value ?? 0);
         if (pausedCount > 0 && !this.running && !this.isTabActiveOrProtected(tab)) {
           await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
           const entry = { connection, sessionId, targetId: tab.target_id };
+          this.mediaPausedTargets.add(tab.target_id);
           this.frozenTargets.set(tab.target_id, entry);
           if (tab.target_id === this.activeTarget) this.frozen = entry;
         }
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
-        this.mediaPausedTargets.delete(tab.target_id);
       }
     }
   }

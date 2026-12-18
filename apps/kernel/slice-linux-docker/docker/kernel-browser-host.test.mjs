@@ -6000,3 +6000,44 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
   assert.equal(host.frozenTargets.has(cardTarget), true, "released non-agent tab freezes after grace");
   assert.equal(host.frozenTargets.has(agentTarget), false, "active agent tab stays unfrozen");
 }, { shownIdleMs: 50, unwatchedMediaPauseMs: 40, backgroundIdleMs: 30_000 }));
+
+test("Computer desktop viewer protects visible browser video and delayed autoplay is caught on later pass", () => using(async ({ host, sent, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/delayed" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  let mediaPlaying = true;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      const paused = mediaPlaying ? 1 : 0;
+      mediaPlaying = false;
+      return { result: { value: paused } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // 1. Live Computer desktop stream (source_kind: 'desktop', tab_id is surface_id, not browser tab_id) protects the browser tab.
+  host.displays.set("desktop-1", { subscription_id: "desktop-1", source_kind: "desktop", tab_id: "desktop-surface-1", parked: false });
+  await host.pauseUnwatchedMedia();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.freezeIdleShown();
+  assert.equal(mediaPlaying, true, "live Computer desktop viewer must protect visible browser video");
+  assert.equal(host.frozenTargets.has(targetId), false, "live Computer desktop viewer must not freeze browser tab");
+
+  // 2. Desktop viewer detaches while video has NOT started yet (first check returns 0), then delayed autoplay starts later.
+  host.displays.delete("desktop-1");
+  mediaPlaying = false;
+  host.noteTabUnwatched(tabId);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.frozenTargets.has(targetId), false, "non-playing tab is not media-frozen when first check returns 0");
+  assert.equal(host.mediaPausedTargets.has(targetId), false, "tab with 0 paused media stays eligible for later autoplay checks");
+
+  mediaPlaying = true;
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, false, "delayed autoplay started after initial check is paused on later pass");
+  assert.equal(host.frozenTargets.has(targetId), true, "delayed autoplay tab freezes once paused");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
