@@ -184,8 +184,18 @@ impl DictationService {
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
         let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
-        self.handle_with_resolution(owner, command, vault, provider, auto_selected)
+        self.handle_with_resolution(owner, command, vault, provider, auto_selected, false)
             .await
+    }
+
+    pub(crate) fn discard_device_screen_uploads(&self) -> usize {
+        let mut inner = self.lock();
+        let removed = inner.uploads.discard_device_screen();
+        let count = removed.len();
+        for (owner, upload_id) in removed {
+            inner.partials.clear(&owner, &upload_id);
+        }
+        count
     }
 
     pub(crate) async fn handle_with_resolution(
@@ -195,6 +205,7 @@ impl DictationService {
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
         auto_selected: bool,
+        from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
         let result = match command {
             DictationCommand::Status => Ok(DictationResult::Status {
@@ -219,7 +230,13 @@ impl DictationService {
             } => {
                 let received_bytes = {
                     let mut inner = self.lock();
-                    match inner.uploads.append(owner, &upload_id, offset, &pcm_base64) {
+                    match inner.uploads.append_with_origin(
+                        owner,
+                        &upload_id,
+                        offset,
+                        &pcm_base64,
+                        from_device_screen,
+                    ) {
                         Ok(received) => {
                             if offset == 0 {
                                 inner.partials.clear(owner, &upload_id);

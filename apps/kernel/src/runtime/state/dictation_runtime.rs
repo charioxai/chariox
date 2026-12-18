@@ -8,6 +8,7 @@ impl KernelRuntimeState {
         command_context: &crate::runtime::command::KernelCommand,
         owner: &str,
         command: DictationCommand,
+        from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
         let needs_resolution = matches!(
             command,
@@ -71,7 +72,14 @@ impl KernelRuntimeState {
             .credential_vault;
         self.owned
             .dictation
-            .handle_with_resolution(owner, command, Some(config), provider, auto_selected)
+            .handle_with_resolution(
+                owner,
+                command,
+                Some(config),
+                provider,
+                auto_selected,
+                from_device_screen,
+            )
             .await
     }
 }
@@ -130,7 +138,7 @@ mod tests {
                 // Past the Room check the request may wait for the Vault; that wait is admission.
                 tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    state.dictation_request(&caller, user, command.clone()),
+                    state.dictation_request(&caller, user, command.clone(), false),
                 )
                 .await
                 .is_ok_and(|reply| {
@@ -201,7 +209,7 @@ mod tests {
             &request,
         );
         let reply = harness.block_on_test_task(async {
-            let pending = state.dictation_request(&caller, "alice", command);
+            let pending = state.dictation_request(&caller, "alice", command, false);
             tokio::pin!(pending);
             let interaction = tokio::select! {
                 result = &mut pending => panic!("must wait for Vault: {result:?}"),
@@ -274,7 +282,7 @@ mod tests {
             &request,
         );
         let DictationResult::Status { status: alice } = harness
-            .block_on_test_task(state.dictation_request(&caller, "alice", command.clone()))
+            .block_on_test_task(state.dictation_request(&caller, "alice", command.clone(), false))
             .unwrap()
         else {
             panic!("alice status")
@@ -283,7 +291,7 @@ mod tests {
         assert!(alice.configured);
         assert_eq!(alice.key_state, crate::local::DictationKeyState::Saved);
         let DictationResult::Status { status: bob } = harness
-            .block_on_test_task(state.dictation_request(&caller, "bob", command))
+            .block_on_test_task(state.dictation_request(&caller, "bob", command, false))
             .unwrap()
         else {
             panic!("bob status")

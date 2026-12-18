@@ -495,3 +495,149 @@ fn reading_aloud_follows_the_agents_reply_as_it_is_written() {
     });
     assert_eq!(caption, "The deploy moved to Thursday.");
 }
+
+#[test]
+fn locking_device_screen_ends_device_screen_voice_conversation_and_read_aloud_but_keeps_remote_owners(
+) {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-lock-cancel");
+    let harness = unlocked_vault_harness(&temp);
+    let (session_id, agent_id) = owners_room(&harness);
+
+    let phone_thumbprint = "phone-screen-voice-cancel-thumbprint";
+    harness
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let mut phone_caller = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_caller.public_key_thumbprint = Some(phone_thumbprint.into());
+
+    harness
+        .dispatch(LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            }),
+        }))
+        .unwrap();
+
+    // 1. Device-screen Talk (StepByStep) ends immediately when the device locks.
+    let LocalDaemonResponse::VoiceConversation {
+        result: VoiceConversationResult::Conversation { conversation: talk },
+    } = harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::VoiceConversation(VoiceConversationRequest {
+                command: start(&session_id, &agent_id),
+            }),
+            phone_caller.clone(),
+        )
+        .unwrap()
+    else {
+        panic!("expected device-screen talk");
+    };
+    let _talk_watch = watched(&harness, &talk.conversation_id);
+    harness
+        .dispatch(LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        }))
+        .unwrap();
+    assert!(
+        harness
+            .runtime_state()
+            .voice_conversations()
+            .list(crate::session::DEFAULT_LOCAL_USER_ID)
+            .is_empty(),
+        "device-screen voice conversation must end immediately on lock"
+    );
+
+    // Unlock and verify ReadAloud started from the device screen also ends on out-of-band lock
+    // (shell/power/auto-lock via lock_changes, not only LockCommand::Lock).
+    harness
+        .dispatch(LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock {
+                pin: crate::local::DevicePin::new("2580"),
+            }),
+        }))
+        .unwrap();
+    let LocalDaemonResponse::VoiceConversation {
+        result: VoiceConversationResult::Conversation {
+            conversation: reading,
+        },
+    } = harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::VoiceConversation(VoiceConversationRequest {
+                command: VoiceConversationCommand::ReadAloud {
+                    target: VoiceConversationTarget {
+                        session_id: session_id.clone(),
+                        agent_id: agent_id.clone(),
+                    },
+                },
+            }),
+            phone_caller,
+        )
+        .unwrap()
+    else {
+        panic!("expected device-screen read-aloud");
+    };
+    let _read_watch = watched(&harness, &reading.conversation_id);
+    harness
+        .runtime_state()
+        .device_services()
+        .set_shell_lock_for_test(true);
+    wait_until(
+        "device-screen read-aloud ends immediately on out-of-band lock",
+        || {
+            harness
+                .runtime_state()
+                .voice_conversations()
+                .list(crate::session::DEFAULT_LOCAL_USER_ID)
+                .is_empty()
+                .then_some(())
+        },
+    );
+    harness
+        .runtime_state()
+        .device_services()
+        .set_shell_lock_for_test(false);
+
+    // 2. A conversation started from a remote machine (laptop) is NOT ended when the phone locks.
+    let LocalDaemonResponse::VoiceConversation {
+        result:
+            VoiceConversationResult::Conversation {
+                conversation: remote_talk,
+            },
+    } = harness
+        .dispatch_from_another_machine(LocalDaemonRequest::VoiceConversation(
+            VoiceConversationRequest {
+                command: start(&session_id, &agent_id),
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected remote talk");
+    };
+    let _remote_watch = watched(&harness, &remote_talk.conversation_id);
+    harness
+        .dispatch(LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Lock),
+        }))
+        .unwrap();
+    let open = harness
+        .runtime_state()
+        .voice_conversations()
+        .list(crate::session::DEFAULT_LOCAL_USER_ID);
+    assert_eq!(
+        open.iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![remote_talk.conversation_id.as_str()],
+        "remote owner's voice conversation must survive phone screen lock"
+    );
+    let _ = harness.dispatch_from_another_machine(LocalDaemonRequest::VoiceConversation(
+        VoiceConversationRequest {
+            command: VoiceConversationCommand::End {
+                conversation_id: remote_talk.conversation_id,
+            },
+        },
+    ));
+}
