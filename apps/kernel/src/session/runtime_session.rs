@@ -822,7 +822,8 @@ impl RuntimeSession {
         previous != state.latest_output_sequence
     }
 
-    /// The agent has armed work to be woken by: a task in a wait, or a timer or watched source it keeps.
+    /// The agent has armed work to be woken by: a task in a wait, a timer or watched source it
+    /// keeps, or an active decision card awaiting the person.
     pub fn agent_is_waiting(&self, agent_id: &str) -> bool {
         self.agent_work.iter().any(|task| {
             task.agent_id == agent_id
@@ -831,6 +832,10 @@ impl RuntimeSession {
         }) || self.agent_wakes.iter().any(|wake| {
             wake.agent_id == agent_id
                 && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+        }) || self.active_interactions.iter().any(|interaction| {
+            interaction.is_card()
+                && (interaction.agent_id() == Some(agent_id)
+                    || interaction.related_agent_id() == Some(agent_id))
         })
     }
 

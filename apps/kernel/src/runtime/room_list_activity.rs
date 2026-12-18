@@ -399,6 +399,8 @@ mod tests {
         let summary =
             room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
         assert_eq!(summary.pending_interaction_count, 0);
+        assert_eq!(summary.waiting_agent_count, 0);
+        assert!(!session.agent_is_waiting("agent-1"));
     }
     #[test]
     fn agent_activity_ignores_legacy_working_processing_state() {
