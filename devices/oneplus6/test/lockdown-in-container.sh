@@ -176,13 +176,23 @@ check "OnePlus 6 notch without page scale: top_inset=40, before the fragment" "[
 # machine=: the kiosk asks the phone's own Chariox installation at every start.
 sed -n '/^app_url() {/,/^}/p' /src/bundle/lockdown/kiosk-session > /tmp/app-url.sh
 mkdir -p /tmp/kh/.chariox/kernels/active
-app_url_for() { HOME=/tmp/kh CHARIOX_KIOSK_URL=$1 sh -c '. /tmp/app-url.sh; app_url'; }
+app_url_for() {
+  if [ "$#" -ge 2 ]; then
+    HOME=/tmp/kh CHARIOX_KIOSK_URL="$1" CHARIOX_KIOSK_AT_SPI="$2" sh -c '. /tmp/app-url.sh; app_url'
+  else
+    HOME=/tmp/kh CHARIOX_KIOSK_URL="$1" sh -c 'unset CHARIOX_KIOSK_AT_SPI; . /tmp/app-url.sh; app_url'
+  fi
+}
 check "no installation yet: the URL as configured" "[ \"\$(app_url_for 'https://a.test/?kiosk=1#x')\" = 'https://a.test/?kiosk=1#x' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-0123abcd.json
-check "the phone's machine id joins the URL before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd&local_wifi=1#x' ]"
-check "machine id without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd&local_wifi=1' ]"
+check "the phone's machine id joins the URL before the fragment (default AT-SPI off omits local_wifi)" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x')\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd#x' ]"
+check "machine id without a fragment (default AT-SPI off omits local_wifi)" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "explicit CHARIOX_KIOSK_AT_SPI=0 omits local_wifi" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 0)\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd' ]"
+check "CHARIOX_KIOSK_AT_SPI=1 adds local_wifi=1 before the fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1&top_inset=32#x' 1)\" = 'https://a.test/?kiosk=1&top_inset=32&machine=kernel-0123abcd&local_wifi=1#x' ]"
+check "CHARIOX_KIOSK_AT_SPI=1 adds local_wifi=1 without a fragment" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 1)\" = 'https://a.test/?kiosk=1&machine=kernel-0123abcd&local_wifi=1' ]"
 touch /tmp/kh/.chariox/kernels/active/kernel-4567ef01.json
 check "two installations: no machine id guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1' ]"
+check "two installations with CHARIOX_KIOSK_AT_SPI=1: no machine id or local_wifi guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 1)\" = 'https://a.test/?kiosk=1' ]"
 check "kiosk_toplevel.py installed" "[ -f /usr/local/libexec/chariox/kiosk_toplevel.py ]"
 check "kiosk_toplevel unit tests pass" "python3 -m unittest /src/test/kiosk-toplevel-test.py >/dev/null 2>&1"
 check "wide-spacebar squeekboard layouts installed" "[ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ] && [ -f /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml ] && grep -q 'spaceline:' /usr/local/share/chariox/squeekboard/keyboards/us.yaml"

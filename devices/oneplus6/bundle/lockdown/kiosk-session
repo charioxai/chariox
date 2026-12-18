@@ -20,13 +20,20 @@ restart_phoc() {
 
 # The app learns which machine it runs on (machine=, the phone's own Chariox), so its status bar and call screen read
 # this phone. Asked at every start: the id belongs to the Chariox installation, not to the lock-down.
+# Only advertise local_wifi=1 when AT-SPI is enabled (CHARIOX_KIOSK_AT_SPI=1): kiosk-start registers watch_wifi only in
+# that mode; without AT-SPI, advertising local_wifi=1 makes Settings -> Wi-Fi wait for a listener that never runs
+# instead of opening the built-in web Wi-Fi panel.
 app_url() {
 	set -- "$HOME"/.chariox/kernels/active/kernel-*.json
 	[ "$#" -eq 1 ] && [ -f "$1" ] || { printf '%s' "$CHARIOX_KIOSK_URL"; return; }
 	machine=$(basename "$1" .json)
+	local_wifi=
+	if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+		local_wifi='&local_wifi=1'
+	fi
 	case "$CHARIOX_KIOSK_URL" in
-	*'#'*) printf '%s&machine=%s&local_wifi=1#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "${CHARIOX_KIOSK_URL#*#}" ;;
-	*) printf '%s&machine=%s&local_wifi=1' "$CHARIOX_KIOSK_URL" "$machine" ;;
+	*'#'*) printf '%s&machine=%s%s#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "$local_wifi" "${CHARIOX_KIOSK_URL#*#}" ;;
+	*) printf '%s&machine=%s%s' "$CHARIOX_KIOSK_URL" "$machine" "$local_wifi" ;;
 	esac
 }
 
