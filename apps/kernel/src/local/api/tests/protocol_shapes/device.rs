@@ -340,3 +340,40 @@ fn device_camera_1041_round_trip() {
         );
     }
 }
+
+#[test]
+fn power_state_not_charging_reason_roundtrip() {
+    for reason in ["thermal", "charge_limit", "paused", "weak_charger", "full"] {
+        let value = serde_json::json!({
+            "Device": {
+                "result": {
+                    "op": "power",
+                    "power": {
+                        "battery_percent": 86,
+                        "state": "not_charging",
+                        "on_external_power": true,
+                        "warning": "none",
+                        "not_charging_reason": reason
+                    }
+                }
+            }
+        });
+        let response: LocalDaemonResponse = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), value, "{reason}");
+    }
+    let invalid = serde_json::json!({
+        "Device": {
+            "result": {
+                "op": "power",
+                "power": {
+                    "battery_percent": 86,
+                    "state": "not_charging",
+                    "on_external_power": true,
+                    "warning": "none",
+                    "not_charging_reason": "unknown_reason"
+                }
+            }
+        }
+    });
+    assert!(serde_json::from_value::<LocalDaemonResponse>(invalid).is_err());
+}

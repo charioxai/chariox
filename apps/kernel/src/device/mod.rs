@@ -92,6 +92,8 @@ pub struct DeviceEnvironment {
     pub session_bus: BusAddress,
     /// `/sys/class/backlight` on Linux.
     pub backlight_dir: PathBuf,
+    /// `/sys/class/power_supply` on Linux.
+    pub power_supply_dir: PathBuf,
     /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
     pub runtime_dir: Option<PathBuf>,
     /// The `PATH` the desktop's own tools are found on: PipeWire's `pw-dump` and `wpctl`.
@@ -159,6 +161,7 @@ impl DeviceEnvironment {
             system_bus: BusAddress::Default,
             session_bus: BusAddress::Default,
             backlight_dir: PathBuf::from("/sys/class/backlight"),
+            power_supply_dir: PathBuf::from("/sys/class/power_supply"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             tool_path: std::env::var_os("PATH"),
             rfkill: PathBuf::from("/dev/rfkill"),
@@ -179,6 +182,7 @@ impl DeviceEnvironment {
             system_bus: absent("no-system-bus"),
             session_bus: absent("no-session-bus"),
             backlight_dir: dir.join("no-backlight"),
+            power_supply_dir: dir.join("no-power-supply"),
             runtime_dir: None,
             tool_path: None,
             rfkill: dir.join("no-rfkill"),
@@ -524,7 +528,9 @@ impl DeviceServices {
             }
             DeviceCommand::Power(command) => {
                 let system = self.system(waits.call).await?;
-                let power = power::Power::new(&system).run(command).await?;
+                let power = power::Power::new(&system, &self.environment.power_supply_dir)
+                    .run(command)
+                    .await?;
                 Ok(DeviceResult::Power { power })
             }
             DeviceCommand::Contacts(command) => {

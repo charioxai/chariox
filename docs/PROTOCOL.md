@@ -6002,10 +6002,11 @@ request comes from the device's locked screen.
 device with `id`, `name`, `default`, `volume_percent` and `muted`, the default one first; volume
 and mute go to the default device of the `target`. `display` (the kernel backlight, read from its
 files and set through logind on the foreground session of the kernel's user): `status` and
-`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower,
-read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
-on_external_power, warning }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
-or `unknown` and `warning` is `none`, `low`, `critical` or `shutdown_imminent`. `contacts`
+`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower and Linux `/sys/class/power_supply`, read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
+on_external_power, warning, not_charging_reason? }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
+or `unknown`, `warning` is `none`, `low`, `critical` or `shutdown_imminent`, and `not_charging_reason`
+(omitted while charging, unplugged, or when no cause is identified) is `thermal`, `charge_limit`,
+`paused`, `weak_charger` or `full`. `contacts`
 (evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
 read): `list { query?, limit?, offset? }` (`limit` 1 to 2000, 50 when absent; `offset` 0 when absent) answers
 `{ kind: "list", contacts, total, next_offset? }`, the contacts as `{ id, name, phones, emails, organization?, favorite, is_me, photo_data_url? }` sorted by name,
