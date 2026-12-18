@@ -16,6 +16,23 @@ use std::{
 pub(super) const RESOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a cancelled running worker may take to finish exiting on its own.
 const EXIT_GRACE: Duration = Duration::from_millis(250);
+/// Fallback poll timeout when neither periodic checks nor a Linux pidfd apply.
+const IDLE_FALLBACK_POLL_MS: libc::c_int = 1_000;
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    if pid <= 1 {
+        return None;
+    }
+    // SAFETY: `pidfd_open(pid, 0)` returns a close-on-exec fd (Linux >= 5.3) or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly created descriptor owned exclusively by this caller.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
 
 /// Owns both waitpid authority and reservations, including while unwinding.
 pub(super) struct Child {
@@ -23,6 +40,8 @@ pub(super) struct Child {
     prepared: Arc<Mutex<PreparedWorker>>,
     reaped: bool,
     lost_wait_authority: bool,
+    #[cfg(target_os = "linux")]
+    exit_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(target_os = "macos")]
     resources: Option<super::worker_platform::MacResourceMonitor>,
 }
@@ -33,9 +52,32 @@ impl Child {
             prepared,
             reaped: false,
             lost_wait_authority: false,
+            #[cfg(target_os = "linux")]
+            exit_fd: open_pidfd(pid),
             #[cfg(target_os = "macos")]
             resources: None,
         }
+    }
+    fn exit_fd(&self) -> Option<libc::c_int> {
+        #[cfg(target_os = "linux")]
+        {
+            self.exit_fd.as_ref().map(AsRawFd::as_raw_fd)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+    fn needs_periodic_check(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.resources.is_some() {
+            return true;
+        }
+        self.prepared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .domain
+            .needs_periodic_check()
     }
     fn verify_resources(&mut self) -> Result<(), WorkerError> {
         self.prepared
@@ -305,7 +347,8 @@ pub(super) fn run(
                 break Some(WorkerError::Io);
             }
         }
-        if running && Instant::now() >= next_resource_check {
+        let periodic_check = running && child.needs_periodic_check();
+        if periodic_check && Instant::now() >= next_resource_check {
             if let Err(error) = child.check_resources(Instant::now()) {
                 break child.resource_failure(error, true);
             }
@@ -381,6 +424,12 @@ pub(super) fn run(
         } else {
             libc::POLLIN
         };
+        let periodic_check = running && child.needs_periodic_check();
+        let exit_fd = if running {
+            child.exit_fd().unwrap_or(-1)
+        } else {
+            -1
+        };
         let mut poll = [
             libc::pollfd {
                 fd: wake.as_raw_fd(),
@@ -410,8 +459,26 @@ pub(super) fn run(
                 events: control_events,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: exit_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        let result = unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, 25) };
+        let timeout_ms: libc::c_int = if !running {
+            25
+        } else if periodic_check {
+            next_resource_check
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, RESOURCE_CHECK_INTERVAL.as_millis()) as libc::c_int
+        } else if exit_fd >= 0 {
+            -1
+        } else {
+            IDLE_FALLBACK_POLL_MS
+        };
+        let result =
+            unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, timeout_ms) };
         if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             break Some(WorkerError::Io);
         }

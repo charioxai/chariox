@@ -22,6 +22,7 @@ impl Control {
             retiring: AtomicBool::new(false),
             done: Mutex::new(false),
             wake: Condvar::new(),
+            notify: Arc::new(tokio::sync::Notify::new()),
             drain: Mutex::new(None),
             notification: Mutex::new(None),
             idle: AtomicBool::new(false),
@@ -43,6 +44,7 @@ impl Control {
         self.idle.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         self.wake.notify_all();
+        self.notify.notify_one();
         Ok(())
     }
     pub(super) fn cancel(&self, manual: bool) {
@@ -64,6 +66,7 @@ impl Control {
             self.begin_drain(drain);
         }
         self.wake.notify_all();
+        self.notify.notify_one();
     }
     /// A local update replaces this owner's generation. Like an idle stop it
     /// is not a user stop; calls its worker refuses or loses say the App is
@@ -151,6 +154,13 @@ impl Control {
                 .send(Err(LifecycleError::NotificationNotDispatched));
         }
         self.wake.notify_all();
+        self.notify.notify_one();
+    }
+    pub(super) fn has_pending_notification(&self) -> bool {
+        self.notification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
     pub(super) fn wait(&self, duration: Duration) {
         let done = self

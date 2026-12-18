@@ -2405,6 +2405,16 @@ async function boot() {
   });
 }
 
+process.on('uncaughtException', (err) => {
+  process.stderr.write(`chariox-node-host: uncaughtException: ${err?.stack ?? err}\n`);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  process.stderr.write(`chariox-node-host: unhandledRejection: ${reason?.stack ?? reason}\n`);
+  process.exit(1);
+});
+
 boot().catch((err) => {
   process.stderr.write(`chariox-node-host: startup failed: ${err?.stack ?? err}\n`);
   process.exit(1);
