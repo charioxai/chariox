@@ -537,6 +537,7 @@ fn stop_end_items(
     }
     for wake in yielded.wakes.iter().filter(|wake| {
         wake.agent_id == agent_id
+            && !is_person_card_wake(wake)
             && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
     }) {
         let kind = match wake.kind.as_str() {
@@ -585,8 +586,21 @@ pub(crate) fn annotate_cards(
             format!("your answer on {title}")
         };
         let since_ms = interaction.requested_at_ms();
+        let card_id = interaction.id();
+        let replaced_wake_since = activity
+            .liveness
+            .waiting_events
+            .iter()
+            .find(|event| event.kind == AgentWaitKind::Card && event.id == card_id)
+            .map(|event| event.since_ms);
+        if replaced_wake_since.is_some() {
+            activity
+                .liveness
+                .waiting_events
+                .retain(|event| !(event.kind == AgentWaitKind::Card && event.id == card_id));
+        }
         activity.liveness.waiting_events.push(AgentWaitEvent {
-            id: interaction.id().to_owned(),
+            id: card_id.to_owned(),
             kind: AgentWaitKind::Card,
             label,
             since_ms,
@@ -599,8 +613,15 @@ pub(crate) fn annotate_cards(
             .liveness
             .waiting_events
             .sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
+        let is_oldest_event = activity
+            .liveness
+            .waiting_events
+            .first()
+            .is_some_and(|first| first.kind == AgentWaitKind::Card && first.id == card_id);
+        let upgrading_oldest_card_wake = replaced_wake_since.is_some() && is_oldest_event;
         if activity.liveness.waiting_on.as_ref().is_none_or(|on| {
             matches!(on.kind, AgentWaitKind::Provider | AgentWaitKind::Tool)
+                || (upgrading_oldest_card_wake && on.kind == AgentWaitKind::Card)
                 || since_ms < on.since_ms
         }) {
             activity.liveness.waiting_on = Some(AgentWaitingOn {
@@ -692,56 +713,113 @@ fn detached_wakes<'a>(
     })
 }
 
+fn is_person_card_wake(wake: &AgentWake) -> bool {
+    matches!(wake.kind.as_str(), "owner_wait" | "interaction")
+}
+
+fn wake_interaction_id(wake: &AgentWake) -> Option<&str> {
+    match wake.kind.as_str() {
+        "owner_wait" => wake.detail["interaction_id"]
+            .as_str()
+            .filter(|id| !id.is_empty()),
+        "interaction" => (!wake.id.is_empty()).then_some(wake.id.as_str()),
+        _ => None,
+    }
+}
+
+fn wake_card_title(wake: &AgentWake) -> String {
+    let trimmed = wake.label.trim();
+    let raw = trimmed
+        .strip_suffix(": waiting for the person")
+        .unwrap_or(trimmed)
+        .trim();
+    if raw.is_empty() {
+        "a decision".to_owned()
+    } else {
+        format!("'{raw}'")
+    }
+}
+
 fn wake_wait_kind(wake: &AgentWake) -> (AgentWaitKind, &'static str) {
     match wake.kind.as_str() {
         "process" | "adopted_process" => (AgentWaitKind::BackgroundCommand, "command"),
         "terminal" => (AgentWaitKind::BackgroundCommand, "terminal"),
         "timer" if wake.detail["declared"] == true => (AgentWaitKind::Declared, "wait"),
         "timer" => (AgentWaitKind::Timer, "timer"),
+        "owner_wait" | "interaction" => (AgentWaitKind::Card, "card"),
         _ => (AgentWaitKind::Source, "event"),
+    }
+}
+
+fn wake_waiting_on(wake: &AgentWake) -> AgentWaitingOn {
+    if is_person_card_wake(wake) {
+        return AgentWaitingOn {
+            kind: AgentWaitKind::Card,
+            detail: wake_card_title(wake),
+            resource: None,
+            since_ms: wake.created_at_ms,
+            due_at_ms: None,
+        };
+    }
+    AgentWaitingOn {
+        kind: wake_wait_kind(wake).0,
+        detail: if wake.command.is_empty() {
+            wake.label.clone()
+        } else {
+            wake.command.join(" ")
+        },
+        resource: None,
+        since_ms: wake.created_at_ms,
+        due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
+    }
+}
+
+fn wake_wait_event(wake: &AgentWake, task_id: String, wait_started_at_ms: u64) -> AgentWaitEvent {
+    if is_person_card_wake(wake) {
+        return AgentWaitEvent {
+            id: wake_interaction_id(wake)
+                .unwrap_or(wake.id.as_str())
+                .to_owned(),
+            kind: AgentWaitKind::Card,
+            label: format!("your answer on {}", wake_card_title(wake)),
+            since_ms: wake.created_at_ms,
+            due_at_ms: None,
+            task_id,
+            wait_started_at_ms,
+            cancel_wake_id: None,
+        };
+    }
+    let (kind, noun) = wake_wait_kind(wake);
+    let text = if wake.label.is_empty() {
+        wake.command.join(" ")
+    } else {
+        wake.label.clone()
+    };
+    AgentWaitEvent {
+        id: wake.id.clone(),
+        kind,
+        label: if text.is_empty() {
+            noun.to_owned()
+        } else {
+            format!("{noun} {text}")
+        },
+        since_ms: wake.created_at_ms,
+        due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
+        task_id,
+        wait_started_at_ms,
+        cancel_wake_id: Some(wake.id.clone()),
     }
 }
 
 fn detached_wait(agent_id: &str, yielded: &YieldedSources) -> Option<AgentWaitingOn> {
     detached_wakes(agent_id, yielded)
-        .map(|wake| AgentWaitingOn {
-            kind: wake_wait_kind(wake).0,
-            detail: if wake.command.is_empty() {
-                wake.label.clone()
-            } else {
-                wake.command.join(" ")
-            },
-            resource: None,
-            since_ms: wake.created_at_ms,
-            due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
-        })
+        .map(wake_waiting_on)
         .min_by_key(|wait| wait.since_ms)
 }
 
 fn detached_events(agent_id: &str, yielded: &YieldedSources) -> Vec<AgentWaitEvent> {
     detached_wakes(agent_id, yielded)
-        .map(|wake| {
-            let (kind, noun) = wake_wait_kind(wake);
-            let text = if wake.label.is_empty() {
-                wake.command.join(" ")
-            } else {
-                wake.label.clone()
-            };
-            AgentWaitEvent {
-                id: wake.id.clone(),
-                kind,
-                label: if text.is_empty() {
-                    noun.to_owned()
-                } else {
-                    format!("{noun} {text}")
-                },
-                since_ms: wake.created_at_ms,
-                due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
-                task_id: wake.task_id.clone(),
-                wait_started_at_ms: wake.created_at_ms,
-                cancel_wake_id: Some(wake.id.clone()),
-            }
-        })
+        .map(|wake| wake_wait_event(wake, wake.task_id.clone(), wake.created_at_ms))
         .collect()
 }
 
@@ -928,17 +1006,7 @@ fn yielded_wait(agent_id: &str, yielded: &YieldedSources) -> Option<AgentWaiting
         })
         .filter(|wake| matches!(wake.state.as_str(), "scheduled" | "starting" | "running"))
         .collect::<Vec<_>>();
-    let wake_waits = live_wakes.iter().map(|wake| AgentWaitingOn {
-        kind: wake_wait_kind(wake).0,
-        detail: if wake.command.is_empty() {
-            wake.label.clone()
-        } else {
-            wake.command.join(" ")
-        },
-        resource: None,
-        since_ms: wake.created_at_ms,
-        due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
-    });
+    let wake_waits = live_wakes.iter().map(|wake| wake_waiting_on(wake));
     let source_waits = waiting_tasks.iter().flat_map(|task| {
         let wait = task.wait.as_ref();
         let live_wakes = &live_wakes;
@@ -997,26 +1065,11 @@ fn yielded_events(
             .filter(|wake| matches!(wake.state.as_str(), "scheduled" | "starting" | "running"))
             .collect::<Vec<_>>();
         for wake in &live_wakes {
-            let (kind, noun) = wake_wait_kind(wake);
-            let text = if wake.label.is_empty() {
-                wake.command.join(" ")
-            } else {
-                wake.label.clone()
-            };
-            events.push(AgentWaitEvent {
-                id: wake.id.clone(),
-                kind,
-                label: if text.is_empty() {
-                    noun.to_owned()
-                } else {
-                    format!("{noun} {text}")
-                },
-                since_ms: wake.created_at_ms,
-                due_at_ms: wake.next_due_ms.filter(|_| wake.kind == "timer"),
-                task_id: task.task_id.clone(),
+            events.push(wake_wait_event(
+                wake,
+                task.task_id.clone(),
                 wait_started_at_ms,
-                cancel_wake_id: Some(wake.id.clone()),
-            });
+            ));
         }
         for registration in registrations.iter().filter(|registration| {
             registration.live
@@ -2272,5 +2325,208 @@ mod tests {
             "wait_line must not combine Tool prefix with Card label: {:?}",
             liveness.wait_line()
         );
+    }
+
+    /// Row 1382 (live phone bug 2): an `owner_wait` wake backing an active confirmation card must
+    /// project as `AgentWaitKind::Card` keyed by the card id, deduplicate with `annotate_cards`
+    /// into a single card wait without any `"event ..."` prefix or `stop_ends` entry, and preserve
+    /// unrelated wakes (such as a timer) alongside it.
+    #[test]
+    fn owner_wait_wake_for_active_card_deduplicates_into_single_card_wait() {
+        use crate::session::{
+            ProjectId, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel, RuntimeSession,
+        };
+
+        let mut session = RuntimeSession::new(
+            "s-owner-wait",
+            ProjectId::test(),
+            None,
+            "ws",
+            "wt",
+            "machine",
+            "daemon",
+        );
+        let card = RuntimeInteraction::new(
+            "app-confirm-mail-1",
+            "a",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Warning,
+            Some("Send email to alice@example.com?".into()),
+            "To: alice@example.com",
+            vec![RuntimeInteractionChoice::new(
+                "confirm", "Send", "confirm", None,
+            )],
+            None,
+            Some(300),
+            Some("cancel".into()),
+        );
+        let card_ms = card.requested_at_ms();
+        session.add_interaction_fixture(card);
+
+        let mut owner_wake = wake(
+            "a",
+            "t1",
+            "owner_wait",
+            "starting",
+            card_ms.saturating_sub(2),
+        );
+        owner_wake.id = "wake-card-1".into();
+        owner_wake.label = "Send email to alice@example.com?: waiting for the person".into();
+        owner_wake.detail = serde_json::json!({ "interaction_id": "app-confirm-mail-1" });
+
+        // Detached case (turn still running or finished, task not yielded).
+        let sources = YieldedSources {
+            tasks: Vec::new(),
+            wakes: vec![owner_wake.clone()],
+            registrations: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        annotate_cards(&mut activity, &session, &std::collections::HashSet::new());
+
+        let liveness = &activity["a"].liveness;
+        assert_eq!(
+            liveness.waiting_events.len(),
+            1,
+            "{:?}",
+            liveness.waiting_events
+        );
+        assert_eq!(liveness.waiting_events[0].id, "app-confirm-mail-1");
+        assert_eq!(liveness.waiting_events[0].kind, AgentWaitKind::Card);
+        assert_eq!(
+            liveness.waiting_events[0].label,
+            "your answer on 'Send email to alice@example.com?'"
+        );
+        assert_eq!(liveness.waiting_events[0].cancel_wake_id, None);
+        assert!(
+            !liveness.waiting_events[0].label.starts_with("event "),
+            "must never leak 'event ...' prefix: {}",
+            liveness.waiting_events[0].label
+        );
+        let on = liveness.waiting_on.as_ref().expect("waiting_on present");
+        assert_eq!(on.kind, AgentWaitKind::Card);
+        assert_eq!(on.detail, "'Send email to alice@example.com?'");
+        assert!(
+            liveness.stop_ends.is_empty(),
+            "person-card owner_wait outlives Stop and must not appear in stop_ends: {:?}",
+            liveness.stop_ends
+        );
+
+        // Unrelated timer wake alongside the open card is still preserved in both waiting_events and stop_ends.
+        let mut timer_wake = wake("a", "t2", "timer", "scheduled", card_ms + 50);
+        timer_wake.id = "wake-timer-1".into();
+        timer_wake.label = "check review".into();
+        timer_wake.next_due_ms = Some(card_ms + 60_000);
+        let mixed = YieldedSources {
+            tasks: Vec::new(),
+            wakes: vec![owner_wake, timer_wake],
+            registrations: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut with_timer = BTreeMap::from([("a".to_string(), idle_activity())]);
+        annotate_waits(&mut with_timer, &[], &mixed, &SourceLabels::default());
+        annotate_cards(&mut with_timer, &session, &std::collections::HashSet::new());
+        let events = &with_timer["a"].liveness.waiting_events;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events
+            .iter()
+            .any(|e| e.kind == AgentWaitKind::Card && e.id == "app-confirm-mail-1"));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == AgentWaitKind::Timer && e.label == "timer check review"));
+        assert_eq!(with_timer["a"].liveness.stop_ends.len(), 1);
+        assert_eq!(with_timer["a"].liveness.stop_ends[0].label, "check review");
+    }
+
+    /// Row 1382 review P2: when two active cards coexist (an older card without a wake and a
+    /// newer card that replaces its own `owner_wait` wake), `waiting_on` must preserve the older
+    /// card and stay consistent with `waiting_events[0]`.
+    #[test]
+    fn annotate_cards_keeps_older_card_in_waiting_on_when_newer_card_replaces_wake() {
+        use crate::session::{
+            ProjectId, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel, RuntimeSession,
+        };
+
+        let mut session = RuntimeSession::new(
+            "s-two-cards",
+            ProjectId::test(),
+            None,
+            "ws",
+            "wt",
+            "machine",
+            "daemon",
+        );
+        let older = RuntimeInteraction::new(
+            "app-confirm-1-older",
+            "a",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Warning,
+            Some("Older decision".into()),
+            "First",
+            vec![RuntimeInteractionChoice::new("ok", "OK", "ok", None)],
+            None,
+            Some(300),
+            Some("cancel".into()),
+        )
+        .with_asking_task_id("t1".to_owned());
+        let older_ms = older.requested_at_ms();
+        let mut newer = RuntimeInteraction::new(
+            "app-confirm-2-newer",
+            "a",
+            RuntimeInteractionKind::Choice,
+            RuntimeInteractionLevel::Warning,
+            Some("Send email to bob@example.com?".into()),
+            "Second",
+            vec![RuntimeInteractionChoice::new(
+                "confirm", "Send", "confirm", None,
+            )],
+            None,
+            Some(300),
+            Some("cancel".into()),
+        )
+        .with_asking_task_id("t2".to_owned());
+        // Ensure `newer` is strictly newer than `older`.
+        let mut newer_json = serde_json::to_value(&newer).unwrap();
+        newer_json["requested_at_ms"] = serde_json::json!(older_ms + 500);
+        newer = serde_json::from_value(newer_json).unwrap();
+        assert_eq!(newer.requested_at_ms(), older_ms + 500);
+
+        session.add_interaction_fixture(older);
+        session.add_interaction_fixture(newer);
+
+        let mut newer_wake = wake("a", "t2", "owner_wait", "starting", older_ms + 498);
+        newer_wake.id = "wake-card-2".into();
+        newer_wake.label = "Send email to bob@example.com?: waiting for the person".into();
+        newer_wake.detail = serde_json::json!({ "interaction_id": "app-confirm-2-newer" });
+
+        let sources = YieldedSources {
+            tasks: Vec::new(),
+            wakes: vec![newer_wake],
+            registrations: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        annotate_cards(&mut activity, &session, &std::collections::HashSet::new());
+
+        let liveness = &activity["a"].liveness;
+        assert_eq!(
+            liveness.waiting_events.len(),
+            2,
+            "{:?}",
+            liveness.waiting_events
+        );
+        assert_eq!(liveness.waiting_events[0].id, "app-confirm-1-older");
+        assert_eq!(liveness.waiting_events[1].id, "app-confirm-2-newer");
+        let on = liveness.waiting_on.as_ref().expect("waiting_on present");
+        assert_eq!(on.kind, AgentWaitKind::Card);
+        assert_eq!(
+            on.detail, "'Older decision'",
+            "newer card replacing its wake must not overwrite the older active card in waiting_on"
+        );
+        assert_eq!(on.since_ms, older_ms);
     }
 }
