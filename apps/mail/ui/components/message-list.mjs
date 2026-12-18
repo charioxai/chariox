@@ -11,6 +11,31 @@ import {
   parseSearchQuery,
 } from './utils.mjs';
 
+export const LOCAL_DRAFT_UNSUPPORTED_BULK_ACTIONS = new Set([
+  'read',
+  'unread',
+  'star',
+  'archive',
+  'move',
+  'label',
+  'delete_permanent',
+]);
+
+export function partitionSelectionByDraft(messages = [], selectedIds = []) {
+  const byId = new Map((messages ?? []).map((m) => [m.id, m]));
+  const draftIds = [];
+  const messageIds = [];
+  for (const id of selectedIds ?? []) {
+    const item = byId.get(id);
+    if (item?.isLocalDraft && item.draftId) {
+      draftIds.push(item.draftId);
+    } else {
+      messageIds.push(id);
+    }
+  }
+  return { draftIds, messageIds };
+}
+
 export function groupMessagesByThread(messages = [], threaded = true) {
   if (!threaded) {
     return messages.map((m) => ({
@@ -187,7 +212,7 @@ export function createMessageListView({
 
   bulkToolbarEl?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-bulk-action]');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     callbacks.onBulkAction(btn.dataset.bulkAction);
   });
 
@@ -224,6 +249,18 @@ export function createMessageListView({
       if (bulkCountEl) bulkCountEl.textContent = `${selectedCount} selected`;
       if (bulkSelectAllEl) {
         bulkSelectAllEl.checked = items.length > 0 && selectedCount >= items.length;
+      }
+      const { draftIds, messageIds } = partitionSelectionByDraft(state.messages, state.selectedIds);
+      const onlyLocalDraftsSelected = draftIds.length > 0 && messageIds.length === 0;
+      for (const btn of bulkToolbarEl.querySelectorAll('button[data-bulk-action]')) {
+        const action = btn.dataset.bulkAction;
+        const unsupported = onlyLocalDraftsSelected && LOCAL_DRAFT_UNSUPPORTED_BULK_ACTIONS.has(action);
+        btn.disabled = unsupported;
+        if (unsupported) {
+          btn.setAttribute('aria-disabled', 'true');
+        } else {
+          btn.setAttribute('aria-disabled', 'false');
+        }
       }
     }
 
@@ -336,17 +373,19 @@ export function createMessageListView({
           att.style.fontSize = '11px';
           indicators.append(att);
         }
-        const star = document.createElement('button');
-        star.type = 'button';
-        star.className = `star-btn${m.starred ? ' starred' : ''}`;
-        star.textContent = m.starred ? '★' : '☆';
-        star.title = m.starred ? 'Unstar' : 'Star';
-        star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
-        star.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          callbacks.onToggleStar(m.id, !m.starred);
-        });
-        indicators.append(star);
+        if (!m.isLocalDraft) {
+          const star = document.createElement('button');
+          star.type = 'button';
+          star.className = `star-btn${m.starred ? ' starred' : ''}`;
+          star.textContent = m.starred ? '★' : '☆';
+          star.title = m.starred ? 'Unstar' : 'Star';
+          star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
+          star.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            callbacks.onToggleStar(m.id, !m.starred);
+          });
+          indicators.append(star);
+        }
 
         subjLine.append(subj, indicators);
 

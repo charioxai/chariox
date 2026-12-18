@@ -6,7 +6,12 @@
  */
 import { createComposerController } from './components/composer.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
-import { createMessageListView, groupMessagesByThread, sortMessageItems } from './components/message-list.mjs';
+import {
+  createMessageListView,
+  groupMessagesByThread,
+  partitionSelectionByDraft,
+  sortMessageItems,
+} from './components/message-list.mjs';
 import { createRailView } from './components/rail.mjs';
 import { createImageLoader } from './components/image-loader.mjs';
 import { createReaderView } from './components/reader.mjs';
@@ -269,7 +274,9 @@ function closeActionModal() {
   el('action-modal')?.classList.add('hidden');
 }
 
-function promptMoveMessages(messageIds) {
+function promptMoveMessages(rawIds) {
+  const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
+  if (messageIds.length === 0) return;
   const wrap = document.createElement('label');
   wrap.className = 'field';
   wrap.innerHTML = '<span>Destination folder</span>';
@@ -295,7 +302,9 @@ function promptMoveMessages(messageIds) {
   });
 }
 
-function promptLabelMessages(messageIds) {
+function promptLabelMessages(rawIds) {
+  const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
+  if (messageIds.length === 0) return;
   const wrap = document.createElement('div');
   wrap.style.display = 'flex';
   wrap.style.flexDirection = 'column';
@@ -332,7 +341,9 @@ function promptLabelMessages(messageIds) {
   });
 }
 
-function promptPermanentDelete(messageIds) {
+function promptPermanentDelete(rawIds) {
+  const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
+  if (messageIds.length === 0) return;
   const p = document.createElement('p');
   p.style.margin = '0';
   p.textContent = `Permanently expunge ${messageIds.length} message(s)? This cannot be undone.`;
@@ -840,7 +851,9 @@ async function updatePreferences(patch) {
   }
 }
 
-async function runFlag(messageIds, flagPatch) {
+async function runFlag(rawIds, flagPatch) {
+  const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
+  if (messageIds.length === 0) return;
   const res = await callBackend('mail_flag', { messageIds, ...flagPatch });
   applyFlagPatchToSelection(state, messageIds, flagPatch);
   reader.render(state);
@@ -848,7 +861,9 @@ async function runFlag(messageIds, flagPatch) {
   await refreshAll();
 }
 
-async function runArchive(messageIds) {
+async function runArchive(rawIds) {
+  const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
+  if (messageIds.length === 0) return;
   const res = await callBackend('mail_archive', { messageIds });
   state.selectedIds.clear();
   if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
@@ -858,16 +873,40 @@ async function runArchive(messageIds) {
   await refreshAll();
 }
 
-async function runDelete(messageIds) {
-  if (state.preferences.confirmDelete && !window.confirm(`Move ${messageIds.length} message(s) to Trash?`)) {
-    return;
+async function runDelete(rawIds) {
+  const { draftIds, messageIds } = partitionSelectionByDraft(state.messages, rawIds);
+  if (draftIds.length === 0 && messageIds.length === 0) return;
+  if (state.preferences.confirmDelete) {
+    const promptText =
+      draftIds.length > 0 && messageIds.length > 0
+        ? `Discard ${draftIds.length} draft(s) and move ${messageIds.length} message(s) to Trash?`
+        : draftIds.length > 0
+          ? `Discard ${draftIds.length} draft(s)?`
+          : `Move ${messageIds.length} message(s) to Trash?`;
+    if (!window.confirm(promptText)) return;
   }
-  const res = await callBackend('mail_delete', { messageIds });
+  let discarded = 0;
+  for (const draftId of draftIds) {
+    const res = await callBackend('mail_undo', { undoToken: `draft:${draftId}` });
+    if (res?.undone) discarded += 1;
+  }
+  let moveRes = null;
+  if (messageIds.length > 0) {
+    moveRes = await callBackend('mail_delete', { messageIds });
+  }
   state.selectedIds.clear();
   if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
     advanceAfterRemoval(state.selectedMessage.id);
   }
-  showToast(`Moved ${res?.moved ?? messageIds.length} message(s) to Trash`, { undoToken: res?.undoToken });
+  if (discarded > 0 && messageIds.length > 0) {
+    showToast(`Discarded ${discarded} draft(s) and moved ${moveRes?.moved ?? messageIds.length} message(s) to Trash`, {
+      undoToken: moveRes?.undoToken ?? null,
+    });
+  } else if (discarded > 0) {
+    showToast(`Discarded ${discarded} draft(s)`);
+  } else if (messageIds.length > 0) {
+    showToast(`Moved ${moveRes?.moved ?? messageIds.length} message(s) to Trash`, { undoToken: moveRes?.undoToken });
+  }
   await refreshAll();
 }
 
@@ -892,9 +931,23 @@ function advanceAfterRemoval(removedId) {
   }
 }
 
+async function openDraftById(draftId) {
+  if (!draftId) return;
+  try {
+    const hydrated = await callBackend('mail_draft_get', { draftId });
+    composer.open(state, { restoreDraft: hydrated });
+  } catch (err) {
+    showToast(err?.message || 'Draft is no longer available');
+  }
+}
+
 async function openConversation(msg) {
   imageLoader.reset();
   if (!msg) return;
+  if (msg.isLocalDraft && msg.draftId) {
+    await openDraftById(msg.draftId);
+    return;
+  }
   setStatus('Opening…');
   try {
     const isThread = state.uiPrefs.threadedView !== false && Boolean(msg.threadId);
@@ -1275,7 +1328,7 @@ const triageDrawer = createTriageDrawerView({
   callBackend,
   onToast: (msg, opts) => showToast(msg, opts),
   onOpenDraft: async (draftId) => {
-    composer.open(state, { restoreDraft: { draftId } });
+    await openDraftById(draftId);
   },
 });
 el('btn-triage-drawer')?.addEventListener('click', () => {

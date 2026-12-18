@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sanitizeSenderDisplayName } from './sender-name.mjs';
 
 const SCHEMA_VERSION = 1;
 
@@ -225,6 +226,31 @@ export class MailDatabase {
     if (current < SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     }
+    this.#sanitizeLegacySenderNames();
+  }
+
+  /**
+   * Idempotent startup cleanup (Row 1383): strips stale ISPDB/provider labels
+   * (e.g. "Gmail / Google Workspace") and bare email echoes from pre-existing
+   * accounts and identities rows so upgraded devices never display or send them.
+   */
+  #sanitizeLegacySenderNames() {
+    const accRows = this.db.prepare('SELECT id, email, display_name FROM accounts').all();
+    const updAcc = this.db.prepare('UPDATE accounts SET display_name = ? WHERE id = ?');
+    for (const row of accRows) {
+      const clean = sanitizeSenderDisplayName(row.display_name, row.email);
+      if (clean !== (row.display_name ?? '')) {
+        updAcc.run(clean, row.id);
+      }
+    }
+    const idRows = this.db.prepare('SELECT id, email, name FROM identities').all();
+    const updIdent = this.db.prepare('UPDATE identities SET name = ? WHERE id = ?');
+    for (const row of idRows) {
+      const clean = sanitizeSenderDisplayName(row.name, row.email);
+      if (clean !== (row.name ?? '')) {
+        updIdent.run(clean, row.id);
+      }
+    }
   }
 
   close() {
@@ -268,10 +294,11 @@ export class MailDatabase {
     const unread = this.db
       .prepare('SELECT COALESCE(SUM(unread_count), 0) AS c FROM folders WHERE account_id = ? AND special_use = ?')
       .get(row.id, 'inbox')?.c ?? 0;
+    const cleanDisplayName = sanitizeSenderDisplayName(row.display_name, row.email);
     return {
       id: row.id,
       email: row.email,
-      displayName: row.display_name || row.email,
+      displayName: cleanDisplayName || row.email,
       color: row.color,
       avatar: JSON.parse(row.avatar_json || '{}'),
       imap: JSON.parse(row.imap_config_json),
@@ -337,7 +364,7 @@ export class MailDatabase {
         .run(
           account.id,
           account.email,
-          account.displayName ?? account.email,
+          sanitizeSenderDisplayName(account.displayName, account.email),
           account.color ?? '#2563eb',
           JSON.stringify(account.imap),
           JSON.stringify(account.smtp),
@@ -349,8 +376,9 @@ export class MailDatabase {
           null,
           now,
         );
+      const safeName = sanitizeSenderDisplayName(account.displayName, account.email);
       const existingId = this.db
-        .prepare('SELECT id FROM identities WHERE account_id = ? AND is_default = 1')
+        .prepare('SELECT id, name FROM identities WHERE account_id = ? AND is_default = 1')
         .get(account.id);
       if (!existingId) {
         this.db
@@ -358,7 +386,11 @@ export class MailDatabase {
             `INSERT INTO identities (id, account_id, name, email, is_default)
              VALUES (?, ?, ?, ?, 1)`,
           )
-          .run(`id-${account.id}-default`, account.id, account.displayName ?? '', account.email);
+          .run(`id-${account.id}-default`, account.id, safeName, account.email);
+      } else if (!sanitizeSenderDisplayName(existingId.name, account.email) && existingId.name !== safeName) {
+        this.db
+          .prepare('UPDATE identities SET name = ? WHERE id = ?')
+          .run(safeName, existingId.id);
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -384,16 +416,17 @@ export class MailDatabase {
   }
 
   getDefaultIdentity(accountId) {
-    return (
+    const row =
       this.db
         .prepare('SELECT * FROM identities WHERE account_id = ? ORDER BY is_default DESC, id ASC LIMIT 1')
-        .get(accountId) ?? null
-    );
+        .get(accountId) ?? null;
+    return row ? { ...row, name: sanitizeSenderDisplayName(row.name, row.email) } : null;
   }
 
   getIdentity(identityId) {
     if (!identityId) return null;
-    return this.db.prepare('SELECT * FROM identities WHERE id = ?').get(identityId) ?? null;
+    const row = this.db.prepare('SELECT * FROM identities WHERE id = ?').get(identityId) ?? null;
+    return row ? { ...row, name: sanitizeSenderDisplayName(row.name, row.email) } : null;
   }
 
   listIdentities(accountId = null) {
@@ -407,7 +440,7 @@ export class MailDatabase {
     return rows.map((r) => ({
       id: r.id,
       accountId: r.account_id,
-      name: r.name || '',
+      name: sanitizeSenderDisplayName(r.name, r.email),
       email: r.email,
       replyTo: r.reply_to || '',
       signatureText: r.signature_text || '',
@@ -431,7 +464,12 @@ export class MailDatabase {
     if (!acc) return [];
     const list = Array.isArray(identities) && identities.length > 0
       ? identities
-      : [{ id: `id-${accountId}-default`, name: acc.displayName || acc.email, email: acc.email, isDefault: true }];
+      : [{
+          id: `id-${accountId}-default`,
+          name: sanitizeSenderDisplayName(acc.displayName, acc.email),
+          email: acc.email,
+          isDefault: true,
+        }];
     let hasDefault = list.some((it) => Boolean(it.isDefault));
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -444,11 +482,12 @@ export class MailDatabase {
       list.forEach((it, idx) => {
         const isDef = it.isDefault || (!hasDefault && idx === 0);
         if (isDef) hasDefault = true;
+        const email = String(it.email || acc.email);
         ins.run(
           String(it.id || `id-${accountId}-${idx}`),
           accountId,
-          String(it.name ?? ''),
-          String(it.email || acc.email),
+          sanitizeSenderDisplayName(it.name, email),
+          email,
           it.replyTo ? String(it.replyTo) : null,
           String(it.signatureText ?? ''),
           String(it.signatureHtml ?? ''),
@@ -564,6 +603,13 @@ export class MailDatabase {
     const rows = accountId
       ? this.db.prepare('SELECT * FROM folders WHERE account_id = ? ORDER BY in_top_group DESC, path ASC').all(accountId)
       : this.db.prepare('SELECT * FROM folders ORDER BY account_id ASC, in_top_group DESC, path ASC').all();
+    const draftCounts = new Map();
+    const draftCountRows = accountId
+      ? this.db.prepare('SELECT account_id, COUNT(*) AS c FROM drafts WHERE account_id = ? GROUP BY account_id').all(accountId)
+      : this.db.prepare('SELECT account_id, COUNT(*) AS c FROM drafts GROUP BY account_id').all();
+    for (const r of draftCountRows) {
+      draftCounts.set(r.account_id, Number(r.c));
+    }
     return rows.map((r) => ({
       id: r.id,
       accountId: r.account_id,
@@ -577,7 +623,7 @@ export class MailDatabase {
       pushEnabled: Boolean(r.push_enabled),
       notifyEnabled: Boolean(r.notify_enabled),
       unreadCount: Number(r.unread_count),
-      totalCount: Number(r.total_count),
+      totalCount: Number(r.total_count) + (r.special_use === 'drafts' ? (draftCounts.get(r.account_id) ?? 0) : 0),
     }));
   }
 
@@ -1059,6 +1105,83 @@ export class MailDatabase {
       messageDigest: r.message_digest,
       updatedAtMs: Number(r.updated_at_ms),
     };
+  }
+
+  listDrafts(filters = {}) {
+    const where = [];
+    const params = [];
+    if (filters.accountId) {
+      where.push('account_id = ?');
+      params.push(filters.accountId);
+    }
+    if (filters.sinceMs != null && Number.isFinite(Number(filters.sinceMs))) {
+      where.push('updated_at_ms >= ?');
+      params.push(Number(filters.sinceMs));
+    }
+    if (filters.beforeMs != null && Number.isFinite(Number(filters.beforeMs))) {
+      where.push('updated_at_ms <= ?');
+      params.push(Number(filters.beforeMs));
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(1, Number(filters.limit ?? 150)), 500);
+    const q = String(filters.query ?? '').trim().toLowerCase();
+    const toFilter = String(filters.to ?? '').trim().toLowerCase();
+    const fromFilter = String(filters.from ?? '').trim().toLowerCase();
+    const hasJsFilter = Boolean(filters.hasAttachment || toFilter || fromFilter || q);
+    const rows = hasJsFilter
+      ? this.db
+          .prepare(`SELECT * FROM drafts ${whereSql} ORDER BY updated_at_ms DESC`)
+          .iterate(...params)
+      : this.db
+          .prepare(`SELECT * FROM drafts ${whereSql} ORDER BY updated_at_ms DESC LIMIT ?`)
+          .all(...params, limit);
+    const results = [];
+    for (const r of rows) {
+      if (results.length >= limit) break;
+      let envelope = {};
+      try {
+        envelope = JSON.parse(r.envelope_json || '{}');
+      } catch {
+        envelope = {};
+      }
+      let parts = [];
+      try {
+        parts = JSON.parse(r.parts_json || '[]');
+      } catch {
+        parts = [];
+      }
+      if (filters.hasAttachment && parts.length === 0) continue;
+      if (toFilter && !(envelope.to ?? []).some((a) => String(a).toLowerCase().includes(toFilter))) continue;
+      if (fromFilter && !String(envelope.from ?? '').toLowerCase().includes(fromFilter)) continue;
+      if (q) {
+        const hay = `${envelope.subject ?? ''} ${r.text_body ?? ''} ${(envelope.to ?? []).join(' ')} ${envelope.from ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      const hasCompleteRemote =
+        Boolean(r.remote_draft_binding_id) &&
+        Boolean(r.remote_mailbox) &&
+        r.remote_uid != null &&
+        r.remote_uid_validity != null;
+      results.push({
+        id: r.id,
+        accountId: r.account_id,
+        identityId: r.identity_id,
+        version: Number(r.version),
+        remoteDraftBindingId: hasCompleteRemote ? r.remote_draft_binding_id : null,
+        remoteMailbox: hasCompleteRemote ? r.remote_mailbox : null,
+        remoteUid: hasCompleteRemote ? Number(r.remote_uid) : null,
+        remoteUidValidity: hasCompleteRemote ? Number(r.remote_uid_validity) : null,
+        envelope,
+        hideUserAgent: Boolean(r.hide_user_agent),
+        hideTimezone: Boolean(r.hide_timezone),
+        textBody: r.text_body ?? '',
+        htmlBody: r.html_body ?? null,
+        parts,
+        messageDigest: r.message_digest,
+        updatedAtMs: Number(r.updated_at_ms),
+      });
+    }
+    return results;
   }
 
   deleteDraft(draftId) {

@@ -5,6 +5,7 @@ import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
+import { parseSanitizedFromAddress, sanitizeSenderDisplayName } from './sender-name.mjs';
 
 /**
  * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
@@ -235,10 +236,11 @@ export class MailActions {
     if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
+    const senderName = sanitizeSenderDisplayName(input.displayName, input.email);
     const account = this.db.upsertAccount({
       id: input.id,
       email: input.email,
-      displayName: input.displayName || input.email,
+      displayName: senderName,
       color: input.color || '#2563eb',
       authKind: input.authKind || 'app_password',
       vaultAccountLabel: input.vaultAccountLabel,
@@ -272,9 +274,61 @@ export class MailActions {
     return { results: await this.sync.syncAllAccounts() };
   }
 
+  #isDraftsFolderQuery(input = {}) {
+    const folder = String(input.folder ?? '').trim();
+    if (!folder) return false;
+    if (folder.toLowerCase() === 'drafts') return true;
+    const folders = this.db.listFolders(input.accountId ?? null);
+    return folders.some(
+      (f) => f.specialUse === 'drafts' && (f.path === folder || f.path.toLowerCase() === folder.toLowerCase()),
+    );
+  }
+
   mailSearch(input = {}) {
-    const messages = this.db.searchMessages(input);
-    return { messages: messages.map(summarizeMessage) };
+    const messages = this.db.searchMessages(input).map(summarizeMessage);
+    if (!input.unreadOnly && !input.starredOnly && this.#isDraftsFolderQuery(input)) {
+      const drafts = this.db.listDrafts(input);
+      if (drafts.length > 0) {
+        const accountsById = new Map(this.db.listAccounts().map((a) => [a.id, a]));
+        const folders = this.db.listFolders(input.accountId ?? null);
+        const draftFolderPathByAccount = new Map();
+        for (const f of folders) {
+          if (f.specialUse === 'drafts' && !draftFolderPathByAccount.has(f.accountId)) {
+            draftFolderPathByAccount.set(f.accountId, f.path);
+          }
+        }
+        const draftSummaries = drafts.map((d) => {
+          const acc = accountsById.get(d.accountId);
+          const env = d.envelope ?? {};
+          const folderPath = draftFolderPathByAccount.get(d.accountId) || String(input.folder || 'Drafts');
+          return {
+            id: d.id,
+            draftId: d.id,
+            draftVersion: d.version,
+            isLocalDraft: true,
+            occurrenceId: `local-draft:${d.id}`,
+            threadId: `local-draft:${d.id}`,
+            accountId: d.accountId,
+            folder: folderPath,
+            subject: env.subject || '(no subject)',
+            from: parseSanitizedFromAddress(env.from, acc?.email || ''),
+            to: (env.to ?? []).map((addr) => ({ name: '', address: String(addr) })),
+            dateMs: d.updatedAtMs,
+            snippet: String(d.textBody || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+            unread: false,
+            starred: false,
+            labels: ['Draft'],
+            hasAttachments: Array.isArray(d.parts) && d.parts.length > 0,
+          };
+        });
+        const limit = Math.min(Math.max(1, Number(input.limit ?? 150)), 500);
+        const merged = [...draftSummaries, ...messages]
+          .sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0))
+          .slice(0, limit);
+        return { messages: merged };
+      }
+    }
+    return { messages };
   }
 
   mailRead(input = {}) {
@@ -581,7 +635,8 @@ export class MailActions {
         : this.db.getDefaultIdentity(account.id);
     const identityId = identity?.id || input.identityId || `id-${account.id}-default`;
     const fromEmail = identity?.email || account.email;
-    const from = identity?.name ? `${identity.name} <${fromEmail}>` : fromEmail;
+    const safeSenderName = sanitizeSenderDisplayName(identity?.name, fromEmail);
+    const from = safeSenderName ? `${safeSenderName} <${fromEmail}>` : fromEmail;
     const prefs = this.db.getPreferences();
 
     let inReplyTo = input.inReplyTo ?? undefined;
@@ -692,6 +747,55 @@ export class MailActions {
         messageDigest,
       },
     };
+  }
+
+  mailDraftGet({ draftId } = {}) {
+    const id = String(draftId ?? '').trim();
+    if (!id) {
+      const err = new Error('draftId is required');
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+    const draft = this.db.getDraft(id);
+    if (!draft) {
+      const err = new Error(`Draft not found: ${id}`);
+      err.code = 'DRAFT_NOT_FOUND';
+      throw err;
+    }
+    const env = draft.envelope ?? {};
+    const stagedParts = (draft.parts ?? []).map((p) => ({
+      stagedPartId: p.stagedPartId || p.id,
+      filename: p.filename,
+      contentType: p.contentType,
+      disposition: p.disposition,
+      ...(p.contentId ? { contentId: p.contentId } : {}),
+      ...(p.sizeBytes != null ? { sizeBytes: p.sizeBytes } : {}),
+    }));
+    const response = {
+      draftId: draft.id,
+      draftVersion: draft.version,
+      accountId: draft.accountId,
+      identityId: draft.identityId,
+      to: Array.isArray(env.to) ? env.to : [],
+      cc: Array.isArray(env.cc) ? env.cc : [],
+      bcc: Array.isArray(env.bcc) ? env.bcc : [],
+      subject: env.subject ?? '',
+      replyTo: env.replyTo ?? '',
+      inReplyTo: env.inReplyTo ?? null,
+      references: Array.isArray(env.references) ? env.references : [],
+      textBody: draft.textBody ?? '',
+      htmlBody: draft.htmlBody ?? null,
+      isHtmlMode: Boolean(draft.htmlBody),
+      stagedParts,
+      updatedAtMs: draft.updatedAtMs,
+    };
+    const MAX_SERIALIZED_DRAFT_RESPONSE_BYTES = 192 * 1024;
+    if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MAX_SERIALIZED_DRAFT_RESPONSE_BYTES) {
+      const err = new Error('Serialized draft response exceeds 192 KiB App view result budget');
+      err.code = 'SNAPSHOT_TOO_LARGE';
+      throw err;
+    }
+    return response;
   }
 
   async mailSend(input) {
@@ -1023,7 +1127,25 @@ export class MailActions {
   }
 
   mailDelete({ messageIds }) {
-    return this.mailMove({ messageIds, targetFolder: 'trash' });
+    const realMessageIds = [];
+    const draftIds = [];
+    for (const id of messageIds ?? []) {
+      if (this.db.getMessageById(id)) {
+        realMessageIds.push(id);
+      } else if (this.db.getDraft(id)) {
+        draftIds.push(id);
+      }
+    }
+    let discardedDrafts = 0;
+    for (const draftId of draftIds) {
+      const undone = this.mailUndo({ undoToken: `draft:${draftId}` });
+      if (undone?.undone) discardedDrafts += 1;
+    }
+    if (realMessageIds.length === 0) {
+      return { moved: 0, discardedDrafts, undoToken: null };
+    }
+    const movedRes = this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' });
+    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts } : movedRes;
   }
 
   mailDeletePermanent({ messageIds }) {
