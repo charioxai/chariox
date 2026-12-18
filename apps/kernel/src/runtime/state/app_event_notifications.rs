@@ -181,7 +181,7 @@ impl KernelRuntimeOwnedState {
         route: &InboxRoute,
         catalogs: &mut std::collections::BTreeMap<
             String,
-            chariox_app_runtime::app_inbox::IncomingCatalog,
+            std::sync::Arc<chariox_app_runtime::app_inbox::IncomingCatalog>,
         >,
     ) -> Result<Vec<NotificationSourceOption>, DaemonError> {
         let invalid = |error: String| {

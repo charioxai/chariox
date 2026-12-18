@@ -133,6 +133,7 @@ pub struct DurableKernelStateStore {
     agent_release_delivery: Option<Arc<crate::agent_release_notes::Delivery>>,
     workflow_instruction_root: Option<Arc<Path>>,
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
+    active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -745,6 +746,7 @@ impl DurableKernelStateStore {
             agent_release_delivery: None,
             workflow_instruction_root: None,
             deleted_agents: Default::default(),
+            active_release_cache: Default::default(),
         })
     }
 
