@@ -269,6 +269,79 @@ class LinkWatchTest(unittest.TestCase):
         total = mod.DEGRADED_POLLS * mod.POLL_SECS + sum(mod.STEP_WAIT.values()) + commands
         self.assertLessEqual(total, 65.0)
 
+    def test_reconnect_recovery_completes_under_30_seconds(self):
+        # Real-world path: 2 bad polls, reconnect runs and Wi-Fi comes up after 6 s of connecting/DHCP.
+        connecting = Obs("none", "wlan0", "Home", False, None, "Mobile data", True, False, wifi_connecting=True)
+        good_5g = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False, wifi_freq_mhz=5180, wifi_signal=72)
+        system = FakeSystem([HUNG, HUNG] + [connecting] * 6 + [good_5g] * 5)
+        start = system.clock
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        elapsed = system.clock - start
+        self.assertEqual(system.steps, ["mobile_up", "reconnect"])
+        self.assertLess(elapsed, 30.0)
+        self.assertEqual(watcher.failed_ladders, 0)
+        self.assertEqual(self.health()["state"], "ok")
+        self.assertEqual(self.health()["wifi_band"], "5GHz")
+        self.assertEqual(self.health()["wifi_freq_mhz"], 5180)
+        self.assertEqual(self.health()["wifi_signal"], 72)
+        self.assertIn("internet reachable again", "\n".join(logs.output))
+
+    def test_adaptive_wait_rides_out_11s_dhcp_after_radio_without_false_cooldown(self):
+        # Today's OnePlus 6 log showed 11 s from radio-on to DHCP CONNECTED_GLOBAL.
+        disconnected = Obs("none", "wlan0", None, False, None, "Mobile data", False, False)
+        connecting = Obs("none", "wlan0", "Home", False, None, "Mobile data", False, False, wifi_connecting=True)
+        # Reconnect stays hung for 5 observations (escalates early at STEP_SETTLE_SECS=4s), then radio takes 11 s.
+        script = (
+            [HUNG, HUNG]  # 2 degraded polls trigger ladder
+            + [HUNG] * 5  # reconnect immediately settled + still hung -> early escalation at 4 s
+            + [disconnected] * 7 + [connecting] * 4 + [GOOD] * 3  # 11 s radio-on + DHCP -> succeeds!
+        )
+        system = FakeSystem(script)
+        start = system.clock
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.poll()
+            watcher.tick()
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
+        self.assertLess(system.clock - start, 30.0)
+        self.assertEqual(watcher.failed_ladders, 0, "11 s DHCP must finish without tripping a failed ladder")
+        self.assertEqual(self.health()["state"], "ok")
+
+    def test_prefers_5ghz_when_healthy_with_cooldown_and_call_guard(self):
+        on_24_with_5g = Obs(
+            "full", "wlan0", "Koti_B77D", True, "full", "Mobile data", True, False,
+            wifi_freq_mhz=2412, wifi_signal=55, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        on_call = Obs(
+            "full", "wlan0", "Koti_B77D", True, "full", "Mobile data", True, False,
+            call_active=True, wifi_freq_mhz=2412, wifi_signal=55, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        # During a call: never roam.
+        call_sys = FakeSystem([on_call] * 6)
+        self.run_ticks(call_sys, 6)
+        self.assertEqual(call_sys.steps, [])
+
+        # Healthy without call: roams after ROAM_5GHZ_STABLE_POLLS, then respects cooldown.
+        system = FakeSystem([on_24_with_5g] * 10)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(5):
+                watcher.tick()
+                system.poll()
+            self.assertEqual(system.steps, ["prefer_5ghz"])
+            self.assertEqual(self.health()["wifi_band"], "2.4GHz")
+            system.clock += mod.ROAM_5GHZ_COOLDOWN_SECS
+            for _ in range(mod.ROAM_5GHZ_STABLE_POLLS):
+                watcher.tick()
+                system.poll()
+        self.assertEqual(system.steps, ["prefer_5ghz", "prefer_5ghz"])
+
 
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
@@ -462,6 +535,147 @@ class ParseTest(unittest.TestCase):
         seen = mod.parse_observation("none", "wlan0:wifi:disconnected:\n", None, "")
         self.assertFalse(seen.wifi_associated)
         self.assertFalse(seen.wifi_hung)
+        self.assertFalse(seen.wifi_connecting)
+
+    def test_connecting_state_is_parsed_from_nmcli_device_status(self):
+        seen = mod.parse_observation("none", "wlan0:wifi:connecting (getting IP configuration):Koti_B77D\n", None, "")
+        self.assertFalse(seen.wifi_associated)
+        self.assertTrue(seen.wifi_connecting)
+
+    def test_parse_wifi_scan_prefers_strongest_5ghz_same_ssid_and_keeps_24ghz_fallback(self):
+        scan = "\n".join([
+            r"*:Koti\:B77D:54\:83\:3A\:D8\:B7\:7D:2412 MHz:50",
+            r" :OtherNet:AA\:BB\:CC\:DD\:EE\:01:5180 MHz:95",
+            r" :Koti\:B77D:54\:83\:3A\:D8\:B7\:7E:5180 MHz:58",
+            r" :Koti\:B77D:54\:83\:3A\:D8\:B7\:7F:5500 MHz:68",
+        ])
+        freq, sig, preferred = mod.parse_wifi_scan(scan)
+        self.assertEqual((freq, sig, preferred), (2412, 50, "54:83:3A:D8:B7:7F"))
+
+        # Already on 5 GHz -> no roam suggested.
+        on_5g = r"*:Koti_B77D:54\:83\:3A\:D8\:B7\:7F:5500 MHz:68"
+        self.assertEqual(mod.parse_wifi_scan(on_5g), (5500, 68, None))
+
+        # 2.4 GHz-only network (no 5 GHz BSSID) -> stays on 2.4 GHz cleanly.
+        only_24 = r"*:Cafe24:11\:22\:33\:44\:55\:66:2437 MHz:72"
+        self.assertEqual(mod.parse_wifi_scan(only_24), (2437, 72, None))
+
+        # Very weak 5 GHz (< MIN_5GHZ_SIGNAL or huge drop vs strong 2.4 GHz) -> stays on 2.4 GHz.
+        weak_5g = "\n".join([
+            r"*:Home:11\:22\:33\:44\:55\:66:2437 MHz:88",
+            r" :Home:11\:22\:33\:44\:55\:77:5180 MHz:40",
+            r" :Home:11\:22\:33\:44\:55\:88:5200 MHz:55",
+        ])
+        self.assertEqual(mod.parse_wifi_scan(weak_5g), (2437, 88, None))
+
+    def _fake_bins(self, scripts: dict[str, str]) -> pathlib.Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = pathlib.Path(tmp.name)
+        for name, body in scripts.items():
+            path = bin_dir / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        saved = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", saved)
+        os.environ["PATH"] = f"{bin_dir}:{saved}"
+        return bin_dir
+
+    def test_fast_gateway_probe_catches_blackhole_with_usb0_and_never_touches_usb0(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"device status") printf 'usb0:ethernet:connected:Wired\\nwlan0:wifi:connected:Koti_B77D\\n' ;;
+  *"connection show") printf 'Koti_B77D:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'full\\n192.168.1.1\\n' ;;
+  *"device wifi list"*) printf '*:Koti_B77D:54\\:83\\:3A\\:D8\\:B7\\:7D:2412 MHz:48\\n :Koti_B77D:54\\:83\\:3A\\:D8\\:B7\\:7E:5180 MHz:64\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+  *) exit 0 ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": f'echo "iw $*" >> {log_file.name}; exit 0',
+            "ping": f'echo "ping $*" >> {log_file.name}; exit 1',
+            "curl": f'echo "curl $*" >> {log_file.name}; exit 28',
+        })
+        seen = mod.NmSystem().observe()
+        self.assertTrue(seen.online, "usb0 keeps global connectivity full")
+        self.assertEqual(seen.wifi_connectivity, "none", "fast probe overrides stale NM full on wlan0")
+        self.assertTrue(seen.wifi_hung)
+        self.assertEqual(seen.preferred_5ghz_bssid, "54:83:3A:D8:B7:7E")
+        calls = pathlib.Path(log_file.name).read_text()
+        self.assertIn("ping -I wlan0 -c 1 -W 1 192.168.1.1", calls)
+        self.assertIn("curl --interface wlan0", calls)
+        self.assertNotIn("usb0", calls)
+
+    def test_icmp_blocked_working_wifi_does_not_false_trigger(self):
+        self._fake_bins({
+            "nmcli": """
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Hotel\\n' ;;
+  *"connection show") printf 'Hotel:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'full\\n10.0.0.1\\n' ;;
+  *"device wifi list"*) printf '*:Hotel:AA\\:BB\\:CC\\:DD\\:EE\\:FF:5180 MHz:70\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": "exit 0",
+            "ping": "exit 1",
+            "curl": "printf 'NetworkManager is online\\n'",
+        })
+        seen = mod.NmSystem().observe()
+        self.assertTrue(seen.online)
+        self.assertEqual(seen.wifi_connectivity, "full")
+        self.assertFalse(seen.wifi_hung)
+
+    def test_wifi_only_blackhole_skips_redundant_nm_connectivity_check(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        self._fake_bins({
+            "nmcli": f"""
+echo "nmcli $*" >> {log_file.name}
+case "$*" in
+  *"device status") printf 'wlan0:wifi:connected:Koti_B77D\\n' ;;
+  *"connection show") printf 'Koti_B77D:wifi:yes:yes\\n' ;;
+  *"device show wlan0") printf 'full\\n192.168.1.1\\n' ;;
+  *"device wifi list"*) printf '*:Koti_B77D:54\\:83\\:3A\\:D8\\:B7\\:7D:2412 MHz:35\\n' ;;
+  *"connectivity check") printf 'full\\n' ;;
+esac
+""",
+            "mmcli": "echo 'error: no modems were found' >&2; exit 1",
+            "iw": "exit 0",
+            "ping": "exit 1",
+            "curl": "exit 28",
+        })
+        seen = mod.NmSystem().observe()
+        self.assertFalse(seen.online)
+        self.assertTrue(seen.wifi_hung)
+        self.assertNotIn("connectivity check", pathlib.Path(log_file.name).read_text())
+
+    def test_prefer_5ghz_step_uses_wpa_cli_roam_and_detects_fail_stdout(self):
+        log_file = tempfile.NamedTemporaryFile(delete=False)
+        log_file.close()
+        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
+        obs = Obs(
+            "full", "wlan0", "Koti_B77D", True, "full",
+            wifi_freq_mhz=2412, wifi_signal=50, preferred_5ghz_bssid="54:83:3A:D8:B7:7E",
+        )
+        self._fake_bins({"wpa_cli": f'echo "$*" >> {log_file.name}; echo OK'})
+        ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "")
+        self.assertIn("-i wlan0 roam 54:83:3A:D8:B7:7E", pathlib.Path(log_file.name).read_text())
+
+        self._fake_bins({"wpa_cli": "echo FAIL; exit 0"})
+        ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
+        self.assertFalse(ok)
+        self.assertEqual(detail, "FAIL")
 
 
 if __name__ == "__main__":

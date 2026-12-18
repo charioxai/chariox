@@ -10,18 +10,23 @@ service polls NetworkManager's own check of the internet and repairs the link in
   * reconnect   leave and rejoin the Wi-Fi network;
   * radio       switch the Wi-Fi radio off and on;
   * driver      unload and load the Wi-Fi driver (clears a wedged firmware).
+  * prefer_5ghz while healthy on 2.4 GHz, nudge wpa_supplicant to roam to a strong 5 GHz BSSID of the same SSID
+                without pinning saved profiles (so 2.4 GHz fallback always stays available).
 
-A step is tried only while Wi-Fi is associated and its own check still fails, and the whole ladder fits in about
-a minute. After a failed ladder the service waits before it starts another, and that wait doubles with each
-failure (a dead access point must not cause endless repairs); the driver is reloaded at most once in half an hour.
-While a call is in progress no Wi-Fi step is taken, only mobile data is started. The state is also written to
-/run/chariox/link-health.json for the phone's own screens.
+A direct Wi-Fi gateway/connectivity probe catches associated-but-no-traffic hangs in seconds without waiting for
+NetworkManager's background check timer or letting usb0 hide a dead wlan0. Each repair step polls adaptively every
+second so a normal reconnect finishes in < 30 s and a still-hung step escalates early. After a failed ladder the
+service waits before it starts another, and that wait doubles with each failure (a dead access point must not cause
+endless repairs); the driver is reloaded at most once in half an hour. While a call is in progress no Wi-Fi step or
+roam is taken, only mobile data is started. The state is written to /run/chariox/link-health.json for the phone's
+own screens.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,20 +34,32 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol, Sequence
 
-POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "5"))
-# Failing checks in a row before the first step: about 10 s of a bad link.
+POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "4"))
+# Failing checks in a row before the first step: ~8 s of a bad link.
 DEGRADED_POLLS = int(os.environ.get("CHARIOX_LINK_DEGRADED_POLLS", "2"))
-# Seconds a step gets to take effect before the next one. With the time the commands take and the 10 s of
-# failing checks before the first step, the whole ladder is about a minute.
-STEP_WAIT = {"reconnect": 8.0, "radio": 8.0, "driver": 12.0}
+# Maximum seconds a step gets to take effect while polling every STEP_POLL_SECS. Returning immediately once
+# healthy (and escalating after STEP_SETTLE_SECS when Wi-Fi settles back into a hung state) keeps real recovery
+# under 30 s while giving DHCP enough headroom to finish without tripping a failed-ladder cooldown.
+STEP_WAIT = {"reconnect": 9.0, "radio": 11.0, "driver": 12.0}
+STEP_POLL_SECS = 1.0
+STEP_SETTLE_SECS = 4.0
+RECOVERY_COOLDOWN_SECS = 30.0
 COOLDOWN_SECS = 120.0
 MAX_COOLDOWN_SECS = 900.0
 DRIVER_RELOAD_GAP_SECS = 1800.0
 MOBILE_RETRY_SECS = 60.0
+ROAM_5GHZ_COOLDOWN_SECS = 300.0
+ROAM_5GHZ_STABLE_POLLS = 2
+MIN_5GHZ_SIGNAL = 45
+MAX_5GHZ_SIGNAL_DROP = 25
+CONNECTIVITY_URI = os.environ.get("CHARIOX_LINK_PROBE_URI", "http://network-test.debian.org/nm")
+CONNECTIVITY_RESPONSE = "NetworkManager is online"
+PROBE_TIMEOUT_SECS = 5
 LADDER = ("reconnect", "radio", "driver")
 WIFI_DRIVER_MODULES = ("ath10k_snoc", "ath10k_core")
 HEALTH_FILE = os.environ.get("CHARIOX_LINK_HEALTH_FILE", "/run/chariox/link-health.json")
 COMMAND_TIMEOUT_SECS = 30
+BSSID_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
 
 
 @dataclass(frozen=True)
@@ -58,6 +75,10 @@ class Observation:
     mobile_data_on: bool = False  # the profile autoconnects: the person's data switch
     mobile_active: bool = False
     call_active: bool = False  # a call is ringing, dialing, active or held
+    wifi_connecting: bool = False  # NetworkManager is associating / running DHCP on Wi-Fi
+    wifi_freq_mhz: Optional[int] = None
+    wifi_signal: Optional[int] = None
+    preferred_5ghz_bssid: Optional[str] = None
 
     @property
     def online(self) -> bool:
@@ -68,6 +89,16 @@ class Observation:
         """Associated, yet its own check of the internet fails: the hang this service exists for."""
         check = self.wifi_connectivity or self.connectivity
         return self.wifi_associated and check in ("limited", "none")
+
+    @property
+    def wifi_band(self) -> Optional[str]:
+        if self.wifi_freq_mhz is None:
+            return None
+        if self.wifi_freq_mhz >= 5000:
+            return "5GHz"
+        if self.wifi_freq_mhz >= 2000:
+            return "2.4GHz"
+        return None
 
 
 class System(Protocol):
@@ -143,20 +174,61 @@ def parse_call_state(detail: str) -> str:
         return "unknown"
 
 
+def parse_wifi_scan(wifi_list: str) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    """Parse `nmcli -t -f IN-USE,SSID,BSSID,FREQ,SIGNAL device wifi list --rescan no`.
+
+    Returns (active_freq_mhz, active_signal, preferred_5ghz_bssid). Suggests a 5 GHz BSSID only when currently on
+    2.4 GHz and a healthy 5 GHz AP of the exact same SSID is visible; never suggests pinning when 5 GHz is absent.
+    """
+    rows: list[tuple[bool, str, str, int, int]] = []
+    for line in wifi_list.splitlines():
+        fields = split_terse(line)
+        if len(fields) < 5:
+            continue
+        in_use = fields[0].strip() == "*"
+        ssid = fields[1]
+        bssid = fields[2].strip()
+        freq_match = re.match(r"^\s*(\d+)", fields[3])
+        sig_match = re.match(r"^\s*(\d+)", fields[4])
+        if not freq_match or not sig_match or not BSSID_RE.fullmatch(bssid):
+            continue
+        rows.append((in_use, ssid, bssid, int(freq_match.group(1)), int(sig_match.group(1))))
+    active = next((row for row in rows if row[0]), None)
+    if active is None:
+        return None, None, None
+    _, active_ssid, active_bssid, active_freq, active_signal = active
+    if active_freq >= 5000 or not active_ssid:
+        return active_freq, active_signal, None
+    min_signal = max(MIN_5GHZ_SIGNAL, active_signal - MAX_5GHZ_SIGNAL_DROP)
+    candidates = [
+        (signal, freq, bssid)
+        for in_use, ssid, bssid, freq, signal in rows
+        if not in_use
+        and ssid == active_ssid
+        and bssid.upper() != active_bssid.upper()
+        and freq >= 5000
+        and signal >= min_signal
+    ]
+    preferred = max(candidates)[2] if candidates else None
+    return active_freq, active_signal, preferred
+
+
 def parse_observation(
     connectivity: str,
     devices: str,
     wifi_connectivity: Optional[str],
     connections: str,
     call_states: Sequence[str] = (),
+    wifi_scan: str = "",
 ) -> Observation:
     wifi_device = wifi_connection = None
-    associated = False
+    associated = connecting = False
     for line in devices.splitlines():
         fields = split_terse(line)
         if len(fields) >= 4 and fields[1] == "wifi":
             wifi_device = fields[0]
             associated = fields[2] == "connected"
+            connecting = fields[2].startswith("connecting")
             wifi_connection = fields[3] or None
             break
     mobile_profile, data_on, active = None, False, False
@@ -167,6 +239,7 @@ def parse_observation(
             data_on = fields[2] == "yes"
             active = fields[3] == "yes"
             break
+    freq_mhz, signal, preferred_5ghz = parse_wifi_scan(wifi_scan) if associated and wifi_scan else (None, None, None)
     return Observation(
         connectivity=parse_connectivity(connectivity),
         wifi_device=wifi_device,
@@ -177,6 +250,10 @@ def parse_observation(
         mobile_data_on=data_on,
         mobile_active=active,
         call_active=any(state in ACTIVE_CALL_STATES or state == UNREADABLE_CALL for state in call_states),
+        wifi_connecting=connecting,
+        wifi_freq_mhz=freq_mhz,
+        wifi_signal=signal,
+        preferred_5ghz_bssid=preferred_5ghz,
     )
 
 
@@ -192,6 +269,8 @@ class Watcher:
         self.call_noted = False
         self.mobile_noted = False
         self.last_mobile_up: Optional[float] = None
+        self.roam_cooldown_until = 0.0
+        self.prefer_5ghz_polls = 0
 
     def tick(self) -> Observation:
         seen = self.system.observe()
@@ -204,8 +283,10 @@ class Watcher:
                 )
             self.bad_polls, self.degraded_since, self.offline = 0, None, False
             self.failed_ladders, self.call_noted, self.mobile_noted = 0, False, False
+            self._maybe_prefer_5ghz(seen)
             self._health("ok", seen)
             return seen
+        self.prefer_5ghz_polls = 0
         if self.degraded_since is None:
             self.degraded_since = self.system.now()
         self.bad_polls += 1
@@ -213,6 +294,36 @@ class Watcher:
             self._recover(seen)
         else:
             self._health("offline" if self.offline else "degraded", seen)
+        return seen
+
+    def _maybe_prefer_5ghz(self, seen: Observation) -> None:
+        if (
+            seen.wifi_associated
+            and seen.preferred_5ghz_bssid
+            and not seen.call_active
+            and self.system.now() >= self.roam_cooldown_until
+        ):
+            self.prefer_5ghz_polls += 1
+            if self.prefer_5ghz_polls >= ROAM_5GHZ_STABLE_POLLS:
+                self.prefer_5ghz_polls = 0
+                self.roam_cooldown_until = self.system.now() + ROAM_5GHZ_COOLDOWN_SECS
+                self._run("prefer_5ghz", seen)
+        else:
+            self.prefer_5ghz_polls = 0
+
+    def _wait_for_step(self, name: str, max_wait: float) -> Observation:
+        """Poll every second up to max_wait; return immediately on recovery or early if settled and still hung."""
+        waited = 0.0
+        seen = self.system.observe()
+        while waited < max_wait:
+            if seen.online and not seen.wifi_hung:
+                return seen
+            if waited >= STEP_SETTLE_SECS and seen.wifi_associated and seen.wifi_hung and not seen.wifi_connecting:
+                return seen
+            pause = min(STEP_POLL_SECS, max_wait - waited)
+            self.system.sleep(pause)
+            waited += pause
+            seen = self.system.observe()
         return seen
 
     def _recover(self, seen: Observation) -> None:
@@ -241,23 +352,28 @@ class Watcher:
             if name == "driver":
                 self.last_driver_reload = self.system.now()
             self._run(name, seen)
-            self.system.sleep(STEP_WAIT[name])
-            seen = self.system.observe()
+            seen = self._wait_for_step(name, STEP_WAIT[name])
             if seen.online and not seen.wifi_hung:
                 break
         healthy = seen.online and not seen.wifi_hung
         if healthy:
-            logging.info("link-watch: internet reachable again")
-        elif seen.online:
+            elapsed = self.system.now() - self.degraded_since if self.degraded_since is not None else 0.0
+            logging.info("link-watch: internet reachable again (recovered after %.0f s)", elapsed)
+            self.bad_polls, self.degraded_since, self.offline = 0, None, False
+            self.failed_ladders, self.call_noted, self.mobile_noted = 0, False, False
+            self.cooldown_until = self.system.now() + RECOVERY_COOLDOWN_SECS
+            self._health("ok", seen)
+            return
+        if seen.online:
             logging.warning("link-watch: Wi-Fi still passes no traffic; mobile data carries it, repair paused")
         else:
             logging.warning("link-watch: still offline after the ladder; trying again later")
         # A ladder that leaves Wi-Fi hung failed even when mobile data keeps the phone online: the next one waits longer.
         self.offline = not seen.online
-        self.failed_ladders = 0 if healthy else self.failed_ladders + 1
+        self.failed_ladders += 1
         cooldown = min(COOLDOWN_SECS * 2 ** max(self.failed_ladders - 1, 0), MAX_COOLDOWN_SECS)
         self.cooldown_until = self.system.now() + cooldown
-        self._health("offline" if self.offline else "ok" if healthy else "degraded", seen)
+        self._health("offline" if self.offline else "degraded", seen)
 
     def _start_mobile(self, seen: Observation) -> None:
         if seen.online:
@@ -298,6 +414,9 @@ class Watcher:
                 "internet": seen.connectivity,
                 "wifi": seen.wifi_connectivity if seen.wifi_associated else "not associated",
                 "mobile": self._mobile_word(seen),
+                "wifi_band": seen.wifi_band,
+                "wifi_freq_mhz": seen.wifi_freq_mhz,
+                "wifi_signal": seen.wifi_signal,
             }
         )
 
@@ -322,11 +441,12 @@ class NmSystem:
         self.clock: Callable[[], float] = time.monotonic
         self.list_failing_since: Optional[float] = None
         self.grace_noted = False
+        self._powersave_disabled_devices: set[str] = set()
 
-    def _run(self, *argv: str, check: bool = False) -> subprocess.CompletedProcess:
+    def _run(self, *argv: str, check: bool = False, timeout: int = COMMAND_TIMEOUT_SECS) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
-                argv, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECS, check=check
+                argv, capture_output=True, text=True, timeout=timeout, check=check
             )
         except FileNotFoundError as error:
             return subprocess.CompletedProcess(argv, 127, "", str(error))
@@ -368,16 +488,63 @@ class NmSystem:
                 states.append(UNREADABLE_CALL)
         return states
 
+    def _ensure_power_save_off(self, device: str) -> None:
+        if device in self._powersave_disabled_devices:
+            return
+        self._powersave_disabled_devices.add(device)
+        self._run("iw", "dev", device, "set", "power_save", "off", timeout=PROBE_TIMEOUT_SECS)
+
+    def _probe_wifi_fast(self, device: str, nm_wifi_check: Optional[str], gateway: str) -> Optional[str]:
+        """Catch an associated-but-black-holed Wi-Fi in <= 3 s without false-triggering on ICMP-blocked APs."""
+        if not gateway or gateway == "--":
+            return nm_wifi_check
+        ping = self._run("ping", "-I", device, "-c", "1", "-W", "1", gateway, timeout=PROBE_TIMEOUT_SECS)
+        if ping.returncode == 0 or ping.returncode == 127:
+            return nm_wifi_check
+        http = self._run(
+            "curl", "--interface", device, "--max-time", "2", "-fsS", CONNECTIVITY_URI, timeout=PROBE_TIMEOUT_SECS
+        )
+        if http.returncode == 0 and CONNECTIVITY_RESPONSE in http.stdout:
+            return "full"
+        if http.returncode != 127:
+            return "none"
+        return nm_wifi_check
+
+    @staticmethod
+    def _has_other_connected_link(devices: str) -> bool:
+        for line in devices.splitlines():
+            fields = split_terse(line)
+            if len(fields) >= 3 and fields[1] not in ("wifi", "loopback", "wifi-p2p") and fields[2] == "connected":
+                return True
+        return False
+
     def observe(self) -> Observation:
-        connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
         devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status").stdout
         connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show").stdout
         calls = self.call_states()
-        wifi = parse_observation(connectivity, devices, None, connections, calls)
+        wifi = parse_observation("unknown", devices, None, connections, calls)
         wifi_check = None
+        wifi_scan = ""
         if wifi.wifi_device and wifi.wifi_associated:
-            wifi_check = self._run("nmcli", "-t", "-g", "GENERAL.IP4-CONNECTIVITY", "device", "show", wifi.wifi_device).stdout
-        return parse_observation(connectivity, devices, wifi_check, connections, calls)
+            self._ensure_power_save_off(wifi.wifi_device)
+            details = self._run(
+                "nmcli", "-t", "-g", "GENERAL.IP4-CONNECTIVITY,IP4.GATEWAY", "device", "show", wifi.wifi_device
+            ).stdout.splitlines()
+            nm_wifi_check = details[0].strip() if len(details) >= 1 and details[0].strip() else None
+            gateway = details[1].strip() if len(details) >= 2 else ""
+            wifi_check = self._probe_wifi_fast(wifi.wifi_device, nm_wifi_check, gateway)
+            wifi_scan = self._run(
+                "nmcli", "-t", "-f", "IN-USE,SSID,BSSID,FREQ,SIGNAL", "device", "wifi", "list",
+                "--rescan", "no", "ifname", wifi.wifi_device,
+                timeout=PROBE_TIMEOUT_SECS,
+            ).stdout
+        other_link = wifi.mobile_active or self._has_other_connected_link(devices)
+        if wifi_check == "none" and not other_link:
+            # Wi-Fi is the only active link and already failed both gateway ping and direct HTTP probe.
+            connectivity = "none"
+        else:
+            connectivity = self._run("nmcli", "networking", "connectivity", "check").stdout
+        return parse_observation(connectivity, devices, wifi_check, connections, calls, wifi_scan)
 
     def step(self, name: str, observation: Observation) -> tuple[bool, str]:
         device, connection = observation.wifi_device, observation.wifi_connection
@@ -386,12 +553,12 @@ class NmSystem:
             done = self._run("nmcli", "--wait", "0", "connection", "up", "id", observation.mobile_profile or "")
         elif name == "reconnect" and device:
             self._run("nmcli", "device", "disconnect", device)
-            done = self._run("nmcli", "--wait", "5", "connection", "up", "id", connection) if connection else self._run(
-                "nmcli", "--wait", "5", "device", "connect", device
+            done = self._run("nmcli", "--wait", "6", "connection", "up", "id", connection) if connection else self._run(
+                "nmcli", "--wait", "6", "device", "connect", device
             )
         elif name == "radio":
             self._run("nmcli", "radio", "wifi", "off")
-            time.sleep(2)
+            time.sleep(1)
             done = self._run("nmcli", "radio", "wifi", "on")
         elif name == "driver":
             self._run("nmcli", "radio", "wifi", "off")
@@ -399,6 +566,13 @@ class NmSystem:
             time.sleep(1)
             loaded = self._run("modprobe", WIFI_DRIVER_MODULES[0])
             done = self._run("nmcli", "radio", "wifi", "on") if loaded.returncode == 0 else loaded
+        elif name == "prefer_5ghz" and device and observation.preferred_5ghz_bssid:
+            done = self._run(
+                "wpa_cli", "-i", device, "roam", observation.preferred_5ghz_bssid, timeout=PROBE_TIMEOUT_SECS
+            )
+            ok = done.returncode == 0 and any(line.strip() == "OK" for line in done.stdout.splitlines())
+            detail = "" if ok else (done.stderr.strip() or done.stdout.strip() or "roam failed").splitlines()[-1]
+            return ok, detail
         else:
             return False, "no such step"
         return done.returncode == 0, done.stderr.strip().splitlines()[-1] if done.returncode and done.stderr.strip() else ""
