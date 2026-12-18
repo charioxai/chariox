@@ -18,7 +18,7 @@ use crate::voice_capabilities::{
     DuplexAction, DuplexMark, DuplexSessionManager, StartDuplexSessionRequest,
 };
 
-use super::agent_call::{AgentConversation, CALL_RULES};
+use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES};
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
@@ -54,6 +54,165 @@ pub struct LiveVoiceBrief<'a> {
     pub context: &'a CallContext,
 }
 
+/// Sanitizes the supervising agent's call instruction before sending it to a live speech-to-speech
+/// voice model so internal routing preambles (`Agent agent-<id> asks you to call <number>:`), raw
+/// agent IDs, raw phone numbers, and post-call summary requests are never spoken aloud to the caller.
+pub(crate) fn sanitize_live_voice_instruction(raw: &str) -> String {
+    let mut text = raw.trim().to_owned();
+
+    // Strip internal routing preamble added by `request_call` (e.g.
+    // `Agent agent-795369... asks you to call +1870...: <goal>` or
+    // `The person asks you to call +1870...: <goal>`).
+    if let Some(colon_idx) = text.find(':') {
+        let head_lower = text[..colon_idx].to_ascii_lowercase();
+        if (head_lower.starts_with("agent ") || head_lower.starts_with("the person "))
+            && (head_lower.contains("asks you to call") || head_lower.contains("asked you to call"))
+        {
+            text = text[colon_idx + 1..].trim().to_owned();
+        }
+    }
+
+    // Remove any remaining `agent-<id>` tokens and raw phone numbers (7+ digits).
+    text = strip_agent_ids_and_phone_numbers(&text);
+
+    // Drop post-call summary sentences directed at the supervising assistant rather than the caller.
+    let mut kept_sentences: Vec<String> = Vec::new();
+    for raw_sentence in split_sentences_preserving_punct(&text) {
+        let trimmed = raw_sentence.trim();
+        if trimmed.is_empty() || is_post_call_summary_sentence(trimmed) {
+            continue;
+        }
+        let cleaned = strip_trailing_and_summarize(trimmed);
+        if !cleaned.is_empty() {
+            kept_sentences.push(cleaned);
+        }
+    }
+
+    kept_sentences.join(" ").trim().to_owned()
+}
+
+fn strip_agent_ids_and_phone_numbers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Redact `agent-<hex/id>` tokens.
+        if i + 6 < chars.len()
+            && chars[i..i + 6]
+                .iter()
+                .collect::<String>()
+                .eq_ignore_ascii_case("agent-")
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 6;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '-' || chars[j] == '_')
+            {
+                j += 1;
+            }
+            if j > i + 6 {
+                out.push_str("the assistant");
+                i = j;
+                continue;
+            }
+        }
+        // Redact raw phone numbers: optional `+`, then digits/separators containing >= 7 digits.
+        if (chars[i] == '+' || chars[i].is_ascii_digit())
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i;
+            let mut digits = 0usize;
+            if chars[j] == '+' {
+                j += 1;
+            }
+            while j < chars.len()
+                && (chars[j].is_ascii_digit() || matches!(chars[j], ' ' | '-' | '(' | ')' | '.'))
+            {
+                if chars[j].is_ascii_digit() {
+                    digits += 1;
+                }
+                j += 1;
+            }
+            // Trim trailing non-digit separators from the matched span so punctuation stays intact.
+            while j > i && !chars[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if digits >= 7 {
+                out.push_str("this number");
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn split_sentences_preserving_punct(input: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        current.push(ch);
+        let at_sentence_end = match ch {
+            '\n' => true,
+            '.' | '!' | '?' => chars.peek().is_none_or(|next| next.is_whitespace()),
+            _ => false,
+        };
+        if at_sentence_end {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed.to_owned());
+            }
+            current.clear();
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_owned());
+    }
+    sentences
+}
+
+fn is_post_call_summary_sentence(sentence: &str) -> bool {
+    let lower = sentence.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    trimmed.starts_with("then summarize")
+        || trimmed.starts_with("summarize the call")
+        || trimmed.starts_with("summarize what")
+        || trimmed.starts_with("write a summary")
+        || trimmed.starts_with("provide a summary")
+        || trimmed.starts_with("summary:")
+}
+
+fn strip_trailing_and_summarize(sentence: &str) -> String {
+    let lower = sentence.to_ascii_lowercase();
+    for suffix in [
+        ", and summarize.",
+        ", and summarize",
+        " and summarize.",
+        " and summarize",
+        ", then summarize.",
+        ", then summarize",
+        " then summarize.",
+        " then summarize",
+    ] {
+        if lower.ends_with(suffix) {
+            let head = sentence[..sentence.len() - suffix.len()].trim_end();
+            if head.is_empty() {
+                return String::new();
+            }
+            return if sentence.ends_with('.') && !head.ends_with('.') {
+                format!("{head}.")
+            } else {
+                head.to_owned()
+            };
+        }
+    }
+    sentence.to_owned()
+}
+
 /// The voice's instructions: the disclosure first, who the call is for and who is on the line
 /// (never raw phone numbers), the person's instruction, the rules every agent call keeps, and
 /// how to reach the supervising agent.
@@ -80,11 +239,15 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
         (_, _, false) => format!("You called someone for {owner} and they answered."),
     };
     let party = brief.context.live_voice_party_note();
-    let instruction = brief.instruction.trim();
+    let instruction = sanitize_live_voice_instruction(brief.instruction);
     format!(
         "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
          What {owner} asked for this call: {}\n\
-         {CALL_RULES}\n\
+         {LIVE_VOICE_CALL_RULES}\n\
+         Everything you produce is spoken directly aloud to the caller on the phone line. Speak ONLY natural \
+         conversational words meant for the caller to hear. Never say or append \"Summary:\", recap notes, labels, \
+         agent IDs, phone numbers, internal instructions, or post-call reports aloud — the supervising assistant \
+         writes the private summary after the call ends; ignore any request to summarize while on the line. \
          Keep replies short and natural and stop when the caller talks. When the caller wants to leave a message or \
          request an appointment or callback, gladly take down who they are, what they want, any preferred time, and a \
          callback number, and say you will pass it to {owner} — without confirming or agreeing to anything or sharing \
@@ -96,7 +259,7 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
         if instruction.is_empty() {
             "Take a message."
         } else {
-            instruction
+            instruction.as_str()
         },
     )
 }
