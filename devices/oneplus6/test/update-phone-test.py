@@ -337,6 +337,113 @@ class PhoneUpdate(unittest.TestCase):
         self.assertEqual(self.program.read_bytes(), b"old")
         self.assertEqual(self.program.stat().st_mode & 0o777, 0o751)
 
+    def test_udev_rule_reloads_before_restarts_and_rolls_back(self):
+        rule_src = self.bundle / "udev/70-chariox-volume-keys.rules"
+        rule_dest = self.phone / "etc/udev/rules.d/70-chariox-volume-keys.rules"
+        initial_rule = rule_src.read_bytes()
+        self.apply()
+        self.assertEqual(rule_dest.read_bytes(), initial_rule)
+        self.assertEqual(rule_dest.stat().st_mode & 0o777, 0o644)
+        reload_idx = self.system.actions.index((None, "udev-reload"))
+        first_restart_idx = next(i for i, (_, act) in enumerate(self.system.actions) if act == "restart")
+        self.assertLess(reload_idx, first_restart_idx)
+
+        updated_rule = initial_rule + b'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey", TAG+="uaccess"\n'
+        rule_src.write_bytes(updated_rule)
+        self.manifest()
+        self.system.actions.clear()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(rule_dest.read_bytes(), initial_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "udev-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+                (None, "daemon-reload"),
+                (None, "udev-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+            ],
+        )
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(rule_dest.read_bytes(), updated_rule)
+        self.assertEqual(rule_dest.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "udev-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+                ("chariox-kernel", "restart"),
+            ],
+        )
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [])
+
+    def test_udev_reload_runs_udevadm_commands(self):
+        owner = update.pwd.getpwuid(update.os.getuid())
+        seen = []
+
+        def run(args, **kw):
+            seen.append((args, kw.get("check")))
+            return update.subprocess.CompletedProcess(args, 0, "")
+
+        with patch.object(update.subprocess, "run", run):
+            update.service_manager(owner)(None, "udev-reload")
+        self.assertEqual(
+            seen,
+            [
+                (["udevadm", "control", "--reload-rules"], True),
+                (["udevadm", "trigger", "--subsystem-match=input"], True),
+                (["udevadm", "settle", "--timeout=10"], True),
+            ],
+        )
+
+    def test_kiosk_screen_toplevel_and_squeekboard_layouts_install_and_roll_back(self):
+        lockdown = self.bundle / "lockdown"
+        (lockdown / "kiosk-start").write_text("import kiosk_screen\nimport kiosk_toplevel\n")
+        for name in ("kiosk_screen.py", "kiosk_toplevel.py"):
+            (lockdown / name).write_bytes(b"first")
+        squeek = lockdown / "squeekboard"
+        (squeek / "email").mkdir(parents=True)
+        (squeek / "us.yaml").write_bytes(b"base: v1\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing application files.*squeekboard/email/us.yaml"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+        (squeek / "email/us.yaml").write_bytes(b"email: v1\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.apply()
+        kb_dir = self.phone / "usr/local/share/chariox/squeekboard/keyboards"
+        self.assertEqual((self.helper.parent / "kiosk_screen.py").read_bytes(), b"first")
+        self.assertEqual((self.helper.parent / "kiosk_toplevel.py").read_bytes(), b"first")
+        self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v1\n")
+        self.assertEqual((kb_dir / "email/us.yaml").read_bytes(), b"email: v1\n")
+
+        (squeek / "us.yaml").write_bytes(b"base: v2\n")
+        self.manifest()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v1\n")
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual((kb_dir / "us.yaml").read_bytes(), b"base: v2\n")
+        self.assertEqual(self.system.actions, [(None, "daemon-reload"), ("chariox-kiosk", "restart")])
+
 
 if __name__ == "__main__":
     unittest.main()
