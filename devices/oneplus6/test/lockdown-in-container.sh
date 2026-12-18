@@ -89,6 +89,7 @@ for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGe
 PYTHON"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
 check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
+check "Chromium omits Wayland IME flags so squeekboard never stacks under the in-app keyboard" "! grep -Eq '^[[:space:]]*[^#]*(--enable-wayland-ime|--wayland-text-input-version)' /usr/local/libexec/chariox/kiosk-session"
 check "no page scale unless asked" "! grep -q CHARIOX_KIOSK_PAGE_SCALE /etc/chariox/kiosk.env"
 check "default search and suggestions disabled" "python3 -c 'import json; p=json.load(open(\"/etc/chromium/policies/managed/chariox.json\")); assert p[\"DefaultSearchProviderEnabled\"] is False and p[\"SearchSuggestEnabled\"] is False'"
 check "five fast Chromium exits restart only the ancestor phoc" "unshare -m bash /src/test/kiosk-crash-in-container.sh 0"

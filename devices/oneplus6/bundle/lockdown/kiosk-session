@@ -34,11 +34,12 @@ squeekboard &
 fast_exits=0
 while :; do
 	read -r started _ < /proc/uptime
-	# A maximized app window, not a fullscreen one: phoc shrinks a maximized window above the on-screen keyboard, while a
-	# fullscreen one stays under it (the prompt disappeared behind the keyboard). The managed policy keeps every other
-	# site out of a window opened with Ctrl+N or Ctrl+T.
+	# A maximized app window, not a fullscreen one, with managed policy keeping every other site out of Ctrl+N/Ctrl+T.
+	# Omit --enable-wayland-ime / --wayland-text-input-version=3 so Chromium never activates squeekboard over the
+	# in-app phone keyboard (Ozone Wayland zwp_text_input_v3 ignores inputmode="none"). squeekboard stays running
+	# for the pre-boot GTK Wi-Fi dialog (kiosk-start/kiosk_wifi.py), and hardware keyboards keep working via wl_keyboard.
 	/usr/local/libexec/chariox/kiosk-start /usr/bin/chromium --app="$(app_url)" --start-maximized ${CHARIOX_KIOSK_PAGE_SCALE:+"--force-device-scale-factor=$CHARIOX_KIOSK_PAGE_SCALE"} \
-		--force-renderer-accessibility --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
+		--force-renderer-accessibility --ozone-platform=wayland --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
 		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium"
