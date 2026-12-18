@@ -405,8 +405,12 @@ impl KernelRuntimeState {
         if self
             .owned
             .durable_state_store
-            .agent_delivery_front(&event.room_id, &event.agent_id)?
-            .is_some_and(|front| matches!(front.state.as_str(), "submitting" | "uncertain"))
+            .agent_work_inbox(&event.room_id, &event.agent_id, 0, None)?
+            .iter()
+            .any(|row| {
+                row.sequence < event.sequence
+                    && matches!(row.state.as_str(), "submitting" | "uncertain")
+            })
         {
             return Ok(format!(
                 "Message was not delivered: an earlier delivery to {name} is still unconfirmed."
@@ -471,6 +475,22 @@ impl KernelRuntimeState {
         Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
     }
 
+    /// Promotes a previously queued peer message on urgent resend and returns the actual
+    /// delivery outcome instead of assuming an in-flight handoff.
+    pub(super) async fn promote_resent_agent_message_delivery(
+        &self,
+        first: &InboxEvent,
+    ) -> Result<crate::transport::relay_peer_agents::AgentMessageDelivery, DaemonError> {
+        let mut attempt = UrgentDeliveryAttempt::InFlight;
+        if !first.urgent {
+            let promotion = self.promote_queued_message(first).await?;
+            if let Promotion::Promoted(promoted_attempt) = promotion {
+                attempt = promoted_attempt;
+            }
+        }
+        Ok(self.urgent_agent_message_delivery(first, &attempt)?.0)
+    }
+
     /// `chariox.promote_agent_message`: only the sender promotes its own message.
     pub(crate) async fn promote_agent_message(
         &self,
@@ -493,6 +513,21 @@ impl KernelRuntimeState {
         let target = self.owned.agent_store.get_agent(&event.agent_id)?;
         self.authorize_peer_control(sender, &target, super::peer_rooms::PeerControl::Steer)?;
         let promotion = self.promote_queued_message(&event).await?;
+        if let Promotion::Promoted(ref attempt) = promotion {
+            let (delivery, _) = self.urgent_agent_message_delivery(&event, attempt)?;
+            if delivery == crate::transport::relay_peer_agents::AgentMessageDelivery::Undelivered {
+                let note = self.urgent_not_delivered_note(&event, attempt)?;
+                return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                    ok: true,
+                    payload: serde_json::json!({
+                        "status": "undelivered",
+                        "message_id": sequence.to_string(),
+                        "sequence": sequence,
+                        "note": note,
+                    }),
+                });
+            }
+        }
         Ok(promotion_result(sequence, &promotion))
     }
 
