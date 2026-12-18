@@ -158,6 +158,11 @@ impl KernelRuntimeState {
     pub(crate) fn list_assistants(&self) -> Vec<AssistantView> {
         self.assistant_rooms()
             .iter()
+            .filter(|room| {
+                room.agents()
+                    .first()
+                    .is_some_and(|agent| !agent.hidden() && !agent.archived())
+            })
             .filter_map(|room| self.assistant_view(room))
             .collect()
     }
