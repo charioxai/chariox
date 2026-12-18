@@ -757,3 +757,314 @@ fn receipt_explicit_promotions_report_failed_and_blocked_deliveries() {
         }
     });
 }
+
+#[test]
+fn urgent_message_wakes_idle_agent_past_quarantined_blocked_delivery() {
+    use crate::durable_state::agent_lifecycle::{occurrence, ExecutionState, Operation, Outcome};
+    run_peer_test("urgent-past-quarantined-blocked", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let idle = spawn_idle(&rooms).await;
+        let blocked_seq = {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let Outcome::Event(old) = store
+                .agent_lifecycle(Operation::Occur(occurrence(
+                    &rooms.peer_room,
+                    idle.id(),
+                    "peer",
+                    "corrupt-old-delivery",
+                    "peer_event",
+                    serde_json::json!({}),
+                )))
+                .unwrap()
+            else {
+                panic!("event")
+            };
+            rusqlite::Connection::open(store.path())
+                .unwrap()
+                .execute(
+                    "UPDATE agent_inbox SET payload='broken' WHERE sequence=?1",
+                    [i64::try_from(old.sequence).unwrap()],
+                )
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Sweep {
+                    now: crate::session::unix_epoch_ms(),
+                    vault_wait_recipients: Vec::new(),
+                    busy_recipients: Vec::new(),
+                    held_work: Vec::new(),
+                })
+                .unwrap();
+            old.sequence
+        };
+
+        let sent = send_to(
+            &rooms,
+            "idle",
+            serde_json::json!({"urgent": true, "message": "wake up for new work"}),
+        )
+        .await;
+        assert_eq!(
+            sent["status"], "started",
+            "urgent message must wake idle agent past a quarantined blocked delivery: {sent}"
+        );
+        assert!(sent["prompt_id"].as_str().is_some(), "{sent}");
+        assert!(
+            rooms.turn_running(&rooms.peer_room, idle.id()).await,
+            "idle agent must be running the urgent message's turn"
+        );
+        assert_eq!(
+            rooms.inline_message_row(blocked_seq).await.0.state,
+            "blocked",
+            "the older quarantined delivery stays blocked for owner reconciliation"
+        );
+        let blocked_task = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_task(&format!("delivery-{blocked_seq}"))
+            .unwrap()
+            .expect("the older blocked task remains recorded");
+        assert_eq!(blocked_task.state, ExecutionState::Blocked);
+    });
+}
+
+#[test]
+fn urgent_message_wakes_idle_agent_past_blocked_task_with_stale_pending_prompt() {
+    use crate::durable_state::agent_lifecycle::{occurrence, ExecutionState, Operation};
+    run_peer_test("urgent-past-blocked-stale-pending", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let idle = spawn_idle(&rooms).await;
+        let now = crate::session::unix_epoch_ms();
+        {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: rooms.peer_room.clone(),
+                    agent: idle.id().into(),
+                    prompt: "old-blocked-task".into(),
+                    run: Some("old-run".into()),
+                    now,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::BlockInterrupted {
+                    task: "old-blocked-task".into(),
+                    prompt: "old-blocked-task".into(),
+                    reason: "Interrupted before it finished.".into(),
+                })
+                .unwrap();
+            // Simulate a blocked task whose interrupted wake left a stale pending_prompt_id.
+            rusqlite::Connection::open(store.path())
+                .unwrap()
+                .execute(
+                    "UPDATE agent_tasks SET payload=json_set(payload,'$.pending_prompt_id','stale-wake') WHERE task_id='old-blocked-task'",
+                    [],
+                )
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Occur(occurrence(
+                    &rooms.peer_room,
+                    idle.id(),
+                    "peer",
+                    "after-turn-wake-on-blocked",
+                    "source_completed",
+                    serde_json::json!({"task_id": "old-blocked-task", "after_turn": true}),
+                )))
+                .unwrap();
+        }
+
+        let sent = send_to(
+            &rooms,
+            "idle",
+            serde_json::json!({"urgent": true, "message": "new urgent assignment"}),
+        )
+        .await;
+        assert_eq!(
+            sent["status"], "started",
+            "urgent message must wake idle agent past blocked task with stale pending_prompt_id: {sent}"
+        );
+        assert!(rooms.turn_running(&rooms.peer_room, idle.id()).await);
+        let old = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_task("old-blocked-task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.state, ExecutionState::Cancelled);
+        assert!(old.pending_prompt_id.is_none());
+        assert!(
+            old.reason.starts_with("Superseded by a later turn"),
+            "an interrupted blocked task with no open work is cleanly superseded: {}",
+            old.reason
+        );
+    });
+}
+
+#[test]
+fn urgent_message_wakes_idle_agent_past_settled_blocked_prompt_in_same_call() {
+    use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
+    run_peer_test("urgent-past-settled-blocked-prompt", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let idle = spawn_idle(&rooms).await;
+        let now = crate::session::unix_epoch_ms();
+        {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let mut old_event = occurrence(
+                &rooms.peer_room,
+                idle.id(),
+                rooms.sender.id(),
+                "pre-restart-message",
+                "message",
+                serde_json::json!({"message": "earlier work", "sender_room_id": rooms.home}),
+            );
+            old_event.urgent = true;
+            let Outcome::Event(old) = store.agent_lifecycle(Operation::Occur(old_event)).unwrap()
+            else {
+                panic!("event")
+            };
+            let old_prompt = old.transport_prompt_id(false);
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: rooms.peer_room.clone(),
+                    agent: idle.id().into(),
+                    prompt: old_prompt.clone(),
+                    run: Some("old-run".into()),
+                    now,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::BlockInterrupted {
+                    task: old_prompt.clone(),
+                    prompt: old_prompt,
+                    reason: "interrupted by restart".into(),
+                })
+                .unwrap();
+        }
+
+        let sent = send_to(
+            &rooms,
+            "idle",
+            serde_json::json!({"urgent": true, "message": "wake after restart"}),
+        )
+        .await;
+        assert_eq!(
+            sent["status"], "started",
+            "reconciling an older settled blocked row must advance to the new urgent message: {sent}"
+        );
+        assert!(rooms.turn_running(&rooms.peer_room, idle.id()).await);
+    });
+}
+
+#[test]
+fn urgent_message_reports_not_delivered_when_idle_agent_cannot_wake() {
+    use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
+    run_peer_test("urgent-reports-not-delivered", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        // Case 1: Owner-stopped idle agent refuses automatic wakes — sender must see undelivered + "not delivered".
+        let stopped = {
+            let mut app = rooms.app.lock().await;
+            let agent = spawn_with_level(
+                &mut app,
+                &rooms.peer_room,
+                "stopped",
+                AgentPermissionLevel::Yolo,
+            );
+            running_turn(&mut app, &rooms.peer_room, agent.id());
+            agent
+        };
+        rooms.owner_stop(&rooms.peer_room, stopped.id()).await;
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, stopped.id(), true)
+            .await
+            .expect("the stopped turn settles");
+        let stopped_sent = send_to(
+            &rooms,
+            "stopped",
+            serde_json::json!({"urgent": true, "message": "are you there?"}),
+        )
+        .await;
+        assert_eq!(
+            stopped_sent["status"], "undelivered",
+            "urgent send to an owner-stopped agent must report undelivered: {stopped_sent}"
+        );
+        assert_eq!(stopped_sent["held"], true, "{stopped_sent}");
+        assert!(
+            stopped_sent["note"]
+                .as_str()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("not delivered")
+                    && n.contains("stopped by its owner")),
+            "sender note must clearly say not delivered and why: {stopped_sent}"
+        );
+        assert!(!rooms.turn_running(&rooms.peer_room, stopped.id()).await);
+
+        // Case 2: Earlier unresolved `uncertain` delivery blocks the inbox — sender must see undelivered + "not delivered".
+        let idle = spawn_idle(&rooms).await;
+        {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let now = crate::session::unix_epoch_ms();
+            let Outcome::Event(prior) = store
+                .agent_lifecycle(Operation::Occur(occurrence(
+                    &rooms.peer_room,
+                    idle.id(),
+                    "peer",
+                    "uncertain-prior",
+                    "peer_event",
+                    serde_json::json!({}),
+                )))
+                .unwrap()
+            else {
+                panic!("event")
+            };
+            store
+                .agent_lifecycle(Operation::Attempt {
+                    room: rooms.peer_room.clone(),
+                    agent: idle.id().into(),
+                    sequence: prior.sequence,
+                    prompt: "prior-prompt".into(),
+                    target: None,
+                    run: Some("prior-run".into()),
+                    now,
+                    work: None,
+                    through: prior.sequence,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Receipt {
+                    room: rooms.peer_room.clone(),
+                    agent: idle.id().into(),
+                    sequence: prior.sequence,
+                    state: "uncertain".into(),
+                    now,
+                })
+                .unwrap();
+        }
+        let blocked_sent = send_to(
+            &rooms,
+            "idle",
+            serde_json::json!({"urgent": true, "message": "cannot pass uncertain"}),
+        )
+        .await;
+        assert_eq!(
+            blocked_sent["status"], "undelivered",
+            "urgent send blocked by an unconfirmed delivery must report undelivered: {blocked_sent}"
+        );
+        assert!(
+            blocked_sent["note"]
+                .as_str()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("not delivered")),
+            "sender note must clearly say not delivered: {blocked_sent}"
+        );
+        assert!(!rooms.turn_running(&rooms.peer_room, idle.id()).await);
+    });
+}

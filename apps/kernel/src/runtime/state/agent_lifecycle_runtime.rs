@@ -841,9 +841,23 @@ impl KernelRuntimeState {
         );
         if waiting_for_usage {
             self.publish_task_change(target_room);
+            let name = target.alias().unwrap_or(target.agent_ref());
+            let (status, note) = if event.urgent {
+                (
+                    "undelivered",
+                    format!(
+                        "Message was not delivered: {name} is waiting for usage; this message stays pending for its next turn."
+                    ),
+                )
+            } else {
+                (
+                    "queued",
+                    "Waiting for usage; this message is queued for the agent's next turn.".into(),
+                )
+            };
             return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                 ok: true,
-                payload: serde_json::json!({"status":"queued","message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":event.urgent,"reply_requested":event.reply_requested,"held":true,"note":"Waiting for usage; this message is queued for the agent's next turn."}),
+                payload: serde_json::json!({"status":status,"message_id":event.sequence.to_string(),"sequence":event.sequence,"urgent":event.urgent,"reply_requested":event.reply_requested,"held":true,"note":note}),
             });
         }
         // Only an urgent message acts on its recipient's turn; any other waits for the next one.
@@ -878,17 +892,22 @@ impl KernelRuntimeState {
             }
             return Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload });
         }
-        self.attempt_urgent_agent_message(&event).await;
-        let mut payload = self.urgent_agent_message_receipt(&event)?;
+        let attempt = self.attempt_urgent_agent_message(&event).await;
+        let mut payload = self.urgent_agent_message_receipt(&event, &attempt)?;
         if let Some(note) =
             self.held_for_stopped_agent_note(target_room, target.id(), event.sequence)?
         {
             payload["held"] = true.into();
-            payload["note"] = note.into();
+            if payload["status"] != "undelivered" {
+                payload["note"] = note.into();
+            }
         }
         Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
     }
-    pub(super) async fn attempt_urgent_agent_message(&self, event: &ledger::InboxEvent) {
+    pub(super) async fn attempt_urgent_agent_message(
+        &self,
+        event: &ledger::InboxEvent,
+    ) -> super::agent_queued_messages::UrgentDeliveryAttempt {
         // A held receiver lane already tells us delivery cannot be confirmed yet.
         let lane_held = self
             .owned
@@ -901,8 +920,18 @@ impl KernelRuntimeState {
             event.agent_id.clone(),
             event.sequence,
         );
-        if !lane_held {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(750), delivery).await;
+        if lane_held {
+            return super::agent_queued_messages::UrgentDeliveryAttempt::InFlight;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(750), delivery).await {
+            Ok(Ok(Ok(()))) => super::agent_queued_messages::UrgentDeliveryAttempt::Finished,
+            Ok(Ok(Err(error))) => {
+                super::agent_queued_messages::UrgentDeliveryAttempt::Failed(error)
+            }
+            Ok(Err(_)) => super::agent_queued_messages::UrgentDeliveryAttempt::Failed(
+                "delivery task ended before reporting a result".into(),
+            ),
+            Err(_) => super::agent_queued_messages::UrgentDeliveryAttempt::InFlight,
         }
     }
 
@@ -913,10 +942,12 @@ impl KernelRuntimeState {
         room: String,
         agent: String,
         sequence: u64,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
         let state = self.as_kernel();
         tokio::spawn(async move {
             if let Err(error) = Box::pin(state.deliver_agent_inbox(&room, &agent)).await {
+                let redacted =
+                    crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
                 state.owned.record_notice_for_agent(
                     &room,
                     None,
@@ -925,12 +956,11 @@ impl KernelRuntimeState {
                         .owned
                         .attachment_store
                         .list_session_attachment_ids(&room),
-                    format!(
-                        "Event {sequence} is durable and pending: {}",
-                        crate::secret_redaction::redact_secrets(&error.to_string())
-                    ),
+                    format!("Event {sequence} is durable and pending: {redacted}"),
                 );
+                return Err(redacted);
             }
+            Ok(())
         })
     }
     /// A message or steer to an agent on another kernel lands there as a stamped inbox message.
@@ -973,7 +1003,13 @@ impl KernelRuntimeState {
                 let delivery = delivery.ok_or_else(|| {
                     ledger::error("The receiving kernel did not report a message disposition.")
                 })?;
-                serde_json::json!({"status":delivery,"duplicate":duplicate,"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":true,"reply_requested":args.reply_requested})
+                let mut payload = serde_json::json!({"status":delivery,"duplicate":duplicate,"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":true,"reply_requested":args.reply_requested});
+                if delivery
+                    == crate::transport::relay_peer_agents::AgentMessageDelivery::Undelivered
+                {
+                    payload["note"] = "Message was not delivered to the remote agent.".into();
+                }
+                payload
             } else {
                 serde_json::json!({"status":if duplicate {"duplicate"} else {"queued"},"message_id":format!("peer:{}:{}:{}:{request_id}", target.kernel_id, target.room_id, target.agent_id),"kernel":target.kernel_id,"room":target.room_id,"agent":target.agent_id,"urgent":false,"reply_requested":args.reply_requested,"note":super::agent_queued_messages::queued_note(&args.agent)})
             },

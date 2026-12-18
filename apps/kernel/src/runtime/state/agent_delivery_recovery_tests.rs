@@ -805,6 +805,50 @@ async fn a_queued_message_behind_a_held_wake_starts_nothing() {
     assert!(!f.child_is_running());
 }
 
+/// An urgent message that was already attempted once (e.g. deferred or transiently rejected)
+/// still passes a blocked task's held wake once the agent is idle, instead of getting stranded
+/// behind `attempted_at_ms IS NULL`.
+#[tokio::test]
+async fn a_deferred_urgent_message_still_passes_a_held_wake_for_an_idle_agent() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let (task, held) = f.blocked_task_with_held_wake();
+    let message = f.message("urgent-deferred-to-blocked", true, false);
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Defer {
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            sequence: message.sequence,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        f.state_of(message.sequence),
+        "acknowledged",
+        "a deferred urgent message must still wake an idle agent past a blocked task's held wake"
+    );
+    assert!(f.child_is_running());
+    assert_eq!(f.state_of(held), "pending");
+    let blocked = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&task)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        blocked.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+    );
+}
+
 /// An urgent message steers the child's running turn, and that turn ends while the steer waits
 /// for its provider lane: the steer is skipped at the native write. The message goes back to
 /// pending and is delivered again at once, as a turn of its own, instead of waiting unseen.

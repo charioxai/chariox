@@ -381,7 +381,13 @@ impl KernelRuntimeState {
                 protocol_version: VERSION,
                 duplicate: true,
                 target: self.peer_agent_stamp(target),
-                delivery: Some(self.urgent_agent_message_delivery(first)?.0),
+                delivery: Some(
+                    self.urgent_agent_message_delivery(
+                        first,
+                        &super::agent_queued_messages::UrgentDeliveryAttempt::InFlight,
+                    )?
+                    .0,
+                ),
             });
         }
         if message.trim().is_empty() {
@@ -421,8 +427,8 @@ impl KernelRuntimeState {
             );
         }
         let delivery = if urgent {
-            self.attempt_urgent_agent_message(&event).await;
-            self.urgent_agent_message_delivery(&event)?.0
+            let attempt = self.attempt_urgent_agent_message(&event).await;
+            self.urgent_agent_message_delivery(&event, &attempt)?.0
         } else {
             self.publish_task_change(room);
             crate::transport::relay_peer_agents::AgentMessageDelivery::Queued

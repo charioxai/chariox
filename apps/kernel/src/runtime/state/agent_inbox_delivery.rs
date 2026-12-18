@@ -13,6 +13,26 @@ fn names_task(event: &ledger::InboxEvent, task: &str) -> bool {
             .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(task)))
 }
 
+/// Whether `event` is a non-message wake whose live task already holds an active continuation
+/// (`Working` or `Waiting` with a pending or queued prompt). A `Blocked` task's stale
+/// `pending_prompt_id` from an interrupted attempt is not an active continuation.
+fn task_has_active_continuation(
+    event: &ledger::InboxEvent,
+    tasks: &[ledger::AgentTaskExecution],
+    session: &crate::session::RuntimeSession,
+    agent: &str,
+) -> bool {
+    event.kind != "message"
+        && tasks.iter().any(|t| {
+            matches!(t.state, ExecutionState::Working | ExecutionState::Waiting)
+                && names_task(event, &t.task_id)
+                && (t.pending_prompt_id.is_some()
+                    || session
+                        .queued_prompts_for_agent(agent)
+                        .is_some_and(|q| q.iter().any(|p| p.id() == t.prompt_id)))
+        })
+}
+
 enum WakeDisposition {
     Retire,
     Hold,
@@ -182,9 +202,11 @@ impl KernelRuntimeState {
         if self.is_shutting_down() {
             return Ok(());
         }
-        if self.owned.agent_store.get_agent(agent)?.archived() {
+        let target = self.owned.agent_store.get_agent(agent)?;
+        if target.archived() {
             return Ok(());
         }
+        let leased = target.remote_execution().is_some();
         // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
         // with nothing armed, so it starts that turn.
         self.owned.release_queued_for_stranded(room, agent)?;
@@ -251,6 +273,70 @@ impl KernelRuntimeState {
                     })?;
                 continue;
             }
+            // If this inbox event's deterministic transport prompt already settled into a
+            // non-working task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done),
+            // reconcile it and continue so a later urgent message still wakes this idle agent.
+            if active.is_none() && !leased && event.state == "pending" {
+                let prompt_id = event.transport_prompt_id(false);
+                if let Some(settled) = tasks.iter().find(|task| {
+                    task.prompt_id == prompt_id
+                        && matches!(
+                            task.state,
+                            ExecutionState::Done
+                                | ExecutionState::Blocked
+                                | ExecutionState::Cancelled
+                        )
+                }) {
+                    if settled.state == ExecutionState::Done {
+                        self.reconcile_settled_inbox_event(
+                            room,
+                            agent,
+                            &event,
+                            &prompt_id,
+                            "accepted",
+                            work.clone(),
+                        )
+                        .await?;
+                    } else if event.kind == "message" {
+                        self.reconcile_settled_inbox_event(
+                            room,
+                            agent,
+                            &event,
+                            &prompt_id,
+                            "failed",
+                            work.clone(),
+                        )
+                        .await?;
+                    } else {
+                        // Non-message wakes must not be marked `"failed"` when their prompt settled as
+                        // Blocked/Cancelled: `"expired"` retires the automatic wake while preserving
+                        // `task_settle_steps` and `Operation::Ack` obligation settlement on Resume.
+                        self.owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::Expire {
+                                room: room.into(),
+                                agent: agent.into(),
+                                sequence: event.sequence,
+                            })?;
+                        self.schedule_agent_lifecycle_sweep();
+                    }
+                    continue;
+                }
+            }
+            if active.is_none() && event.state == "blocked" {
+                match self.urgent_past_held_front(
+                    room,
+                    agent,
+                    &event,
+                    &tasks,
+                    &session,
+                    work.as_deref(),
+                    "blocked_delivery",
+                )? {
+                    Some(urgent) => break urgent,
+                    None => return Ok(()),
+                }
+            }
             if event.state == "pending" && event.kind != "message" {
                 match wake_disposition(&event, &tasks) {
                     WakeDisposition::Retire => {
@@ -263,12 +349,14 @@ impl KernelRuntimeState {
                             })?;
                         continue;
                     }
-                    WakeDisposition::Hold => match self.urgent_past_held_wake(
+                    WakeDisposition::Hold => match self.urgent_past_held_front(
                         room,
                         agent,
                         &event,
                         &tasks,
+                        &session,
                         work.as_deref(),
+                        "held_wake",
                     )? {
                         Some(urgent) => break urgent,
                         None => return Ok(()),
@@ -276,32 +364,70 @@ impl KernelRuntimeState {
                     WakeDisposition::Deliver => {}
                 }
             }
+            if active.is_none() && event.state == "pending" {
+                // A start that failed is tried again at the time its failure named, not at every
+                // sweep; a fresh urgent message behind it still gets a try.
+                if self
+                    .owned
+                    .durable_state_store
+                    .agent_start_failure(event.sequence)?
+                    .is_some_and(|failure| failure.retry_at_ms > crate::session::unix_epoch_ms())
+                {
+                    match self.urgent_past_held_front(
+                        room,
+                        agent,
+                        &event,
+                        &tasks,
+                        &session,
+                        work.as_deref(),
+                        "start_failure_backoff",
+                    )? {
+                        Some(urgent) => break urgent,
+                        None => return Ok(()),
+                    }
+                }
+                if task_has_active_continuation(&event, &tasks, &session, agent) {
+                    match self.urgent_past_held_front(
+                        room,
+                        agent,
+                        &event,
+                        &tasks,
+                        &session,
+                        work.as_deref(),
+                        "continuing_task",
+                    )? {
+                        Some(urgent) => break urgent,
+                        None => return Ok(()),
+                    }
+                }
+                if let child_finish_window::Window::Open { left, first } =
+                    self.sibling_window(room, agent, &event)
+                {
+                    if first {
+                        self.deliver_when_window_ends(room, agent, left);
+                    }
+                    match self.urgent_past_held_front(
+                        room,
+                        agent,
+                        &event,
+                        &tasks,
+                        &session,
+                        work.as_deref(),
+                        "sibling_window",
+                    )? {
+                        Some(urgent) => break urgent,
+                        None => return Ok(()),
+                    }
+                }
+            }
             break event;
         };
         if event.state != "pending" {
             return Ok(());
         }
-        // A start that failed is tried again at the time its failure named, not at every sweep.
-        if active.is_none()
-            && self
-                .owned
-                .durable_state_store
-                .agent_start_failure(event.sequence)?
-                .is_some_and(|failure| failure.retry_at_ms > crate::session::unix_epoch_ms())
-        {
-            return Ok(());
-        }
         // Usage recovery owns the next turn. Preserve notes until it claims the stop or an
         // accepted prompt clears it, rather than trying the exhausted account for every note.
-        if active.is_none()
-            && event.kind == "message"
-            && self
-                .owned
-                .agent_store
-                .get_agent(agent)?
-                .usage_limit_wait()
-                .is_some()
-        {
+        if active.is_none() && event.kind == "message" && target.usage_limit_wait().is_some() {
             return Ok(());
         }
         // An explicitly stopped agent stays stopped: messages, urgent ones too,
@@ -312,72 +438,8 @@ impl KernelRuntimeState {
         {
             return self.hold_message_for_stopped_agent(room, agent, &event);
         }
-        if active.is_none()
-            && event.kind != "message"
-            && tasks.iter().any(|t| {
-                (event.payload["task_id"].as_str() == Some(t.task_id.as_str())
-                    || event.payload["task_ids"].as_array().is_some_and(|ids| {
-                        ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
-                    }))
-                    && (t.pending_prompt_id.is_some()
-                        || session
-                            .queued_prompts_for_agent(agent)
-                            .is_some_and(|q| q.iter().any(|p| p.id() == t.prompt_id)))
-            })
-        {
-            return Ok(());
-        }
         if active.is_some() && (!event.urgent || event.attempted_at_ms.is_some()) {
             return Ok(());
-        }
-        if let child_finish_window::Window::Open { left, first } =
-            self.sibling_window(room, agent, &event)
-        {
-            if first {
-                self.deliver_when_window_ends(room, agent, left);
-            }
-            return Ok(());
-        }
-        let target = self.owned.agent_store.get_agent(agent)?;
-        let leased = target.remote_execution().is_some();
-        // If this inbox event's deterministic transport prompt already settled into a non-working
-        // task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done), retrying it under the
-        // same prompt_id would fail task admission on every sweep and append spurious cancelled
-        // settlements. Reconcile the inbox row directly instead.
-        if active.is_none() && !leased {
-            let prompt_id = event.transport_prompt_id(false);
-            if let Some(settled) = tasks.iter().find(|task| {
-                task.prompt_id == prompt_id
-                    && matches!(
-                        task.state,
-                        ExecutionState::Done | ExecutionState::Blocked | ExecutionState::Cancelled
-                    )
-            }) {
-                if settled.state == ExecutionState::Done {
-                    self.reconcile_settled_inbox_event(
-                        room, agent, &event, &prompt_id, "accepted", work,
-                    )
-                    .await?;
-                } else if event.kind == "message" {
-                    self.reconcile_settled_inbox_event(
-                        room, agent, &event, &prompt_id, "failed", work,
-                    )
-                    .await?;
-                } else {
-                    // Non-message wakes must not be marked `"failed"` when their prompt settled as
-                    // Blocked/Cancelled: `"expired"` retires the automatic wake while preserving
-                    // `task_settle_steps` and `Operation::Ack` obligation settlement on Resume.
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::Expire {
-                            room: room.into(),
-                            agent: agent.into(),
-                            sequence: event.sequence,
-                        })?;
-                    self.schedule_agent_lifecycle_sweep();
-                }
-                return Ok(());
-            }
         }
         // Take the provider lane before choosing the batch. Other arrivals while
         // the turn holds the lane remain pending until the same delivery opportunity.
@@ -875,15 +937,7 @@ impl KernelRuntimeState {
                     WakeDisposition::Hold => break,
                     WakeDisposition::Deliver => {}
                 }
-                if !steer
-                    && tasks.iter().any(|t| {
-                        names_task(&next, &t.task_id)
-                            && (t.pending_prompt_id.is_some()
-                                || session
-                                    .queued_prompts_for_agent(agent)
-                                    .is_some_and(|q| q.iter().any(|p| p.id() == t.prompt_id)))
-                    })
-                {
+                if !steer && task_has_active_continuation(&next, tasks, session, agent) {
                     break;
                 }
             }
@@ -921,40 +975,74 @@ impl KernelRuntimeState {
             )
         }))
     }
-    /// The urgent row that starts a turn while the front is a wake held for its blocked task's
-    /// Resume: the held wake keeps its answer for the owner, and an urgent message, or an urgent
-    /// wake of other work, does not wait for that answer. A sudo-bound window keeps its fence.
-    fn urgent_past_held_wake(
+    /// The urgent row that starts a turn while the front is held back (a quarantined `blocked`
+    /// delivery, a wake held for a blocked task's Resume, a live continuation, start-failure
+    /// backoff, or an open sibling window). A sudo-bound window keeps its fence.
+    #[allow(clippy::too_many_arguments)]
+    fn urgent_past_held_front(
         &self,
         room: &str,
         agent: &str,
         held: &ledger::InboxEvent,
         tasks: &[ledger::AgentTaskExecution],
+        session: &crate::session::RuntimeSession,
         work: Option<&str>,
+        reason: &'static str,
     ) -> Result<Option<ledger::InboxEvent>, DaemonError> {
         if work.is_some() {
             return Ok(None);
         }
-        let Some(urgent) = self
+        let now = crate::session::unix_epoch_ms();
+        let candidates = self
             .owned
             .durable_state_store
-            .agent_urgent_delivery_front(room, agent)?
-            .filter(|urgent| {
-                urgent.state == "pending"
-                    && (urgent.kind == "message"
-                        || matches!(wake_disposition(urgent, tasks), WakeDisposition::Deliver))
-            })
-        else {
+            .agent_idle_urgent_candidates(room, agent)?;
+        let mut selected = None;
+        for candidate in candidates {
+            if candidate.sequence == held.sequence {
+                continue;
+            }
+            if candidate.kind != "message"
+                && !matches!(
+                    wake_disposition(&candidate, tasks),
+                    WakeDisposition::Deliver
+                )
+            {
+                continue;
+            }
+            if task_has_active_continuation(&candidate, tasks, session, agent) {
+                continue;
+            }
+            if self
+                .owned
+                .durable_state_store
+                .agent_start_failure(candidate.sequence)?
+                .is_some_and(|failure| failure.retry_at_ms > now)
+            {
+                continue;
+            }
+            if matches!(
+                self.sibling_window(room, agent, &candidate),
+                child_finish_window::Window::Open { .. }
+            ) {
+                continue;
+            }
+            selected = Some(candidate);
+            break;
+        }
+        let Some(urgent) = selected else {
             return Ok(None);
         };
         crate::logging::info_with_fields(
             "runtime.agent_inbox",
-            "urgent inbox event passes a wake held for its blocked task's Resume",
+            "urgent inbox event passes a held or blocked front row",
             serde_json::json!({
                 "session_id": room,
                 "agent_id": agent,
+                "reason": reason,
                 "sequence": urgent.sequence,
                 "held_sequence": held.sequence,
+                "held_state": held.state,
                 "held_task_ids": tasks
                     .iter()
                     .filter(|t| t.state == ExecutionState::Blocked && names_task(held, &t.task_id))

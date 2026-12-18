@@ -175,9 +175,17 @@ impl KernelRuntimeState {
     }
 }
 
+/// Outcome of an immediate urgent delivery attempt, used to tell an in-flight delivery apart
+/// from one that already finished without waking or steering its recipient.
+pub(super) enum UrgentDeliveryAttempt {
+    InFlight,
+    Finished,
+    Failed(String),
+}
+
 /// What promoting a message found.
 enum Promotion {
-    Promoted,
+    Promoted(UrgentDeliveryAttempt),
     /// Urgent already: it is on its way or was delivered as a steer.
     Urgent,
     /// Read, or started a turn: nothing is left to change.
@@ -208,7 +216,7 @@ fn promotion_result(
     promotion: &Promotion,
 ) -> crate::transport::runtime_tools::RuntimeToolResult {
     let (status, note) = match promotion {
-        Promotion::Promoted => (
+        Promotion::Promoted(_) => (
             "promoted",
             "the message is urgent now: it steers the receiver's running turn or starts a turn",
         ),
@@ -273,14 +281,21 @@ impl KernelRuntimeState {
             }
             return Err(error);
         }
-        Box::pin(self.deliver_agent_inbox(&event.room_id, &event.agent_id)).await?;
+        let attempt =
+            match Box::pin(self.deliver_agent_inbox(&event.room_id, &event.agent_id)).await {
+                Ok(()) => UrgentDeliveryAttempt::Finished,
+                Err(error) => UrgentDeliveryAttempt::Failed(
+                    crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                ),
+            };
         self.publish_task_change(&event.room_id);
-        Ok(Promotion::Promoted)
+        Ok(Promotion::Promoted(attempt))
     }
 
     pub(super) fn urgent_agent_message_delivery(
         &self,
         submitted: &InboxEvent,
+        attempt: &UrgentDeliveryAttempt,
     ) -> Result<
         (
             crate::transport::relay_peer_agents::AgentMessageDelivery,
@@ -313,16 +328,102 @@ impl KernelRuntimeState {
             }
             "pending" if read => (AlreadyDelivered, None),
             "failed" | "expired" => (Undelivered, None),
+            "pending" if !matches!(attempt, UrgentDeliveryAttempt::InFlight) => (Undelivered, None),
             _ => (Queued, None),
         })
+    }
+
+    fn urgent_not_delivered_note(
+        &self,
+        event: &InboxEvent,
+        attempt: &UrgentDeliveryAttempt,
+    ) -> Result<String, DaemonError> {
+        if let UrgentDeliveryAttempt::Failed(error) = attempt {
+            return Ok(format!("Message was not delivered: {error}"));
+        }
+        if let Some(note) =
+            self.held_for_stopped_agent_note(&event.room_id, &event.agent_id, event.sequence)?
+        {
+            return Ok(format!("Message was not delivered: {note}"));
+        }
+        if let Some(failure) = self
+            .owned
+            .durable_state_store
+            .agent_start_failure(event.sequence)?
+        {
+            let error = crate::secret_redaction::redact_secrets(&failure.error);
+            return Ok(format!("Message was not delivered: {error}"));
+        }
+        let name = self.agent_notice_name(&event.agent_id);
+        if let Ok(target) = self.owned.agent_store.get_agent(&event.agent_id) {
+            if target.archived() {
+                return Ok(format!(
+                    "Message was not delivered: {name} is archived. Unarchive it before sending work."
+                ));
+            }
+            if target.usage_limit_wait().is_some() {
+                return Ok(format!(
+                    "Message was not delivered: {name} is waiting for its usage limit to reset."
+                ));
+            }
+        }
+        if self
+            .owned
+            .sudo_work_task(&event.room_id, &event.agent_id)
+            .is_some()
+        {
+            return Ok(format!(
+                "Message was not delivered: {name} is running sudo-bound work; this message stays pending until that window ends."
+            ));
+        }
+        if let Ok(session) = self.owned.session_store.get_session(&event.room_id) {
+            if let Some(active) = self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &event.agent_id)
+            {
+                if active.prompt_origin() == crate::session::PromptOrigin::CompletionCheck {
+                    return Ok(format!(
+                        "Message was not delivered: {name} is running a completion check; this message stays pending for its next turn."
+                    ));
+                }
+                return Ok(format!(
+                    "Message was not delivered: {name}'s running turn could not accept a steer; this message stays pending for its next turn."
+                ));
+            }
+            if self
+                .owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &event.agent_id)
+                .is_some()
+            {
+                return Ok(format!(
+                    "Message was not delivered: {name} already has a queued prompt ahead of it."
+                ));
+            }
+        }
+        if self
+            .owned
+            .durable_state_store
+            .agent_delivery_front(&event.room_id, &event.agent_id)?
+            .is_some_and(|front| matches!(front.state.as_str(), "submitting" | "uncertain"))
+        {
+            return Ok(format!(
+                "Message was not delivered: an earlier delivery to {name} is still unconfirmed."
+            ));
+        }
+        Ok(format!(
+            "Message was not delivered: {name} did not start a turn for this urgent message."
+        ))
     }
 
     pub(super) fn urgent_agent_message_receipt(
         &self,
         event: &InboxEvent,
+        attempt: &UrgentDeliveryAttempt,
     ) -> Result<serde_json::Value, DaemonError> {
         use crate::transport::relay_peer_agents::AgentMessageDelivery;
-        let (delivery, prompt_id) = self.urgent_agent_message_delivery(event)?;
+        let (delivery, prompt_id) = self.urgent_agent_message_delivery(event, attempt)?;
         let mut receipt = serde_json::json!({
             "status": delivery,
             "message_id": event.sequence.to_string(),
@@ -337,6 +438,8 @@ impl KernelRuntimeState {
         } else if delivery == AgentMessageDelivery::AlreadyDelivered {
             receipt["note"] =
                 "The recipient already read this message; nothing is left to deliver.".into();
+        } else if delivery == AgentMessageDelivery::Undelivered {
+            receipt["note"] = self.urgent_not_delivered_note(event, attempt)?.into();
         }
         Ok(receipt)
     }
@@ -349,15 +452,19 @@ impl KernelRuntimeState {
         urgent: bool,
         target_name: &str,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        let mut attempt = UrgentDeliveryAttempt::InFlight;
         if urgent && !first.urgent {
             let promotion = self.promote_queued_message(first).await?;
             // Cancelled by the person before its recipient read it: nothing was sent.
             if matches!(promotion, Promotion::Withdrawn) {
                 return Ok(promotion_result(first.sequence, &promotion));
             }
+            if let Promotion::Promoted(promoted_attempt) = promotion {
+                attempt = promoted_attempt;
+            }
         }
         let payload = if first.urgent || urgent {
-            self.urgent_agent_message_receipt(first)?
+            self.urgent_agent_message_receipt(first, &attempt)?
         } else {
             serde_json::json!({"status":"queued","message_id":first.sequence.to_string(),"sequence":first.sequence,"urgent":false,"reply_requested":first.reply_requested,"note":queued_note(target_name)})
         };
