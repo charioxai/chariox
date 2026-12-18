@@ -1554,6 +1554,24 @@ impl OAuthClientVaultConfig {
             client_secret: Some(Zeroizing::new(trimmed.to_owned())),
         })
     }
+
+    /// Parses a companion Vault entry (`oauth-client-<provider_id>-id`) holding a
+    /// public OAuth client ID paired with a plain captured client secret.
+    pub fn parse_client_id(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            return Self::parse(trimmed)
+                .map(|cfg| cfg.client_id)
+                .filter(|id| !id.is_empty());
+        }
+        if trimmed.contains(['\r', '\n']) {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Vault persistence bridge used by `AppOAuthFlowRegistry` when completing an
@@ -1676,13 +1694,35 @@ impl AppOAuthFlowRegistry {
         }
 
         let vault_client = vault.load_client_config(&provider.vault_client_config_key);
+        let has_vault_secret = vault_client
+            .as_ref()
+            .and_then(|c| c.client_secret.as_ref())
+            .is_some_and(|s| !s.trim().is_empty());
         let client_id = match vault_client
             .as_ref()
             .map(|c| c.client_id.trim())
             .filter(|id| !id.is_empty())
         {
             Some(id) => id.to_owned(),
-            None => provider.resolve_client_id(None)?,
+            None => provider.resolve_client_id(None).map_err(|err| {
+                if has_vault_secret && err.code == OAuthErrorCode::ClientNotConfigured {
+                    OAuthError::new(
+                        OAuthErrorCode::ClientNotConfigured,
+                        Some(&provider.provider_id),
+                        format!(
+                            "OAuth client secret for `{}` is in Vault (`{}`), but its public client ID is missing (set `{}` in kernel env, store `{}-id` in Vault, or store the provider's downloaded client JSON in `{}`)",
+                            provider.provider_id,
+                            provider.vault_client_config_key,
+                            provider.client_id_env,
+                            provider.vault_client_config_key,
+                            provider.vault_client_config_key,
+                        ),
+                        false,
+                    )
+                } else {
+                    err
+                }
+            })?,
         };
         let client_secret = vault_client
             .and_then(|c| c.client_secret)
@@ -2550,6 +2590,103 @@ mod tests {
                 "expected None for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn oauth_client_vault_config_parse_client_id_accepts_plain_and_json() {
+        assert_eq!(
+            OAuthClientVaultConfig::parse_client_id("  12345.apps.googleusercontent.com \n")
+                .as_deref(),
+            Some("12345.apps.googleusercontent.com")
+        );
+        assert_eq!(
+            OAuthClientVaultConfig::parse_client_id(
+                r#"{"installed":{"client_id":"json-cid.apps.googleusercontent.com"}}"#
+            )
+            .as_deref(),
+            Some("json-cid.apps.googleusercontent.com")
+        );
+        for bad in ["", " \n ", "{bad", r#"{"client_secret":"only"}"#, "a\nb"] {
+            assert!(
+                OAuthClientVaultConfig::parse_client_id(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_client_plain_captured_secret_without_client_id_explains_env_and_companion_id() {
+        struct PlainSecretOnlyStore;
+        impl OAuthVaultFlowStore for PlainSecretOnlyStore {
+            fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig> {
+                (vault_key == "oauth-client-google")
+                    .then(|| OAuthClientVaultConfig::parse("GOCSPX-top-secret-row1324").unwrap())
+            }
+
+            fn store_oauth_credential(
+                &self,
+                _credential_id: &str,
+                _allowed_hosts: &[String],
+                _username: Option<&str>,
+                _credential: &StoredOAuthCredential,
+            ) -> Result<(), OAuthError> {
+                Ok(())
+            }
+        }
+
+        struct RestoreEnv(&'static str, Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.1.as_deref() {
+                    Some(val) => std::env::set_var(self.0, val),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            ENV_OAUTH_GOOGLE_CLIENT_ID,
+            std::env::var(ENV_OAUTH_GOOGLE_CLIENT_ID).ok(),
+        );
+        std::env::remove_var(ENV_OAUTH_GOOGLE_CLIENT_ID);
+
+        let registry = AppOAuthFlowRegistry::default();
+        let err = registry
+            .start_flow(
+                StartOAuthFlowParams {
+                    owner: "owner-1".into(),
+                    installation_id: "inst-mail".into(),
+                    provider_id: "google".into(),
+                    vault_credential_id: "mail-google-test".into(),
+                    scopes: vec!["https://mail.google.com/".into()],
+                    allowed_hosts: vec!["imap.gmail.com".into()],
+                    login_hint: None,
+                    callback_timeout: Some(Duration::from_secs(30)),
+                },
+                Arc::new(PlainSecretOnlyStore),
+            )
+            .await
+            .expect_err("plain captured secret without client_id must return ClientNotConfigured");
+
+        assert_eq!(err.code, OAuthErrorCode::ClientNotConfigured);
+        assert!(
+            err.message.contains("oauth-client-google"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(ENV_OAUTH_GOOGLE_CLIENT_ID),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("oauth-client-google-id"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("GOCSPX-top-secret-row1324"),
+            "secret must never appear in error message"
+        );
     }
 
     #[test]
