@@ -12,15 +12,42 @@ fn make_ui_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("ui tempdir");
     std::fs::write(
         dir.path().join("index.html"),
-        "<!doctype html><html><body>chariox-local-ui</body></html>",
+        "<!doctype html><html lang=\"en\"><body>chariox-local-ui</body></html>",
     )
     .expect("write index.html");
-    std::fs::create_dir_all(dir.path().join("assets")).expect("mkdir assets");
+    std::fs::create_dir_all(dir.path().join("assets").join("app-view-host"))
+        .expect("mkdir app-view-host");
+    std::fs::create_dir_all(dir.path().join("assets").join("visual-host"))
+        .expect("mkdir visual-host");
     std::fs::write(
         dir.path().join("assets").join("app.js"),
         "console.log('local-ui');",
     )
     .expect("write app.js");
+    std::fs::write(
+        dir.path()
+            .join("assets")
+            .join("app-view-host")
+            .join("host.html"),
+        "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"></head><body>app-view-host</body></html>",
+    )
+    .expect("write app-view-host/host.html");
+    std::fs::write(
+        dir.path()
+            .join("assets")
+            .join("app-view-host")
+            .join("trusted-host.html"),
+        "<!doctype html><html><body>trusted-app-view-host</body></html>",
+    )
+    .expect("write app-view-host/trusted-host.html");
+    std::fs::write(
+        dir.path()
+            .join("assets")
+            .join("visual-host")
+            .join("host.html"),
+        "<!doctype html><html><body>visual-host</body></html>",
+    )
+    .expect("write visual-host/host.html");
     dir
 }
 
@@ -451,5 +478,240 @@ fn unified_mode_a_refuses_foreign_origin_dns_rebinding_proxy_headers_traversal_a
             panic!("expected HTTP 403, got {err:?}");
         };
         assert_eq!(resp.status().as_u16(), 403);
+    });
+}
+
+fn parse_header_value(raw: &str, name: &str) -> Option<String> {
+    let head = raw.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(raw);
+    let prefix = format!("{}:", name.to_ascii_lowercase());
+    for line in head.lines().skip(1) {
+        if line.to_ascii_lowercase().starts_with(&prefix) {
+            return Some(line[prefix.len()..].trim().to_owned());
+        }
+    }
+    None
+}
+
+#[test]
+fn local_ui_stamps_html_marker_on_spa_and_allows_same_origin_iframe_hosts() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+
+        // Top-level SPA routes (/ and /terminal) carry data-chariox-local-ui="1" and frame-ancestors 'none'.
+        for path in ["/", "/terminal"] {
+            let resp = raw_http(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(parse_http_status(&resp), 200, "{path}: {resp}");
+            let body = parse_http_body(&resp);
+            assert!(
+                body.contains("<html data-chariox-local-ui=\"1\" lang=\"en\">"),
+                "expected local-ui marker in {path} body: {body}"
+            );
+            let csp = parse_header_value(&resp, "content-security-policy")
+                .expect("SPA index must send CSP");
+            assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+            assert!(
+                csp.contains(&format!("connect-src 'self' ws://127.0.0.1:{port}")),
+                "{path}: {csp}"
+            );
+        }
+
+        // Sandboxed app-view and visual host iframes get ONLY `frame-ancestors 'self'` and no local-ui SPA marker.
+        for path in [
+            "/assets/app-view-host/host.html",
+            "/assets/app-view-host/trusted-host.html",
+            "/assets/visual-host/host.html",
+        ] {
+            let resp = raw_http(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(parse_http_status(&resp), 200, "{path}: {resp}");
+            let csp = parse_header_value(&resp, "content-security-policy")
+                .expect("iframe host must send frame-ancestors CSP");
+            assert_eq!(csp, "frame-ancestors 'self'", "{path}: {csp}");
+            assert_eq!(
+                parse_header_value(&resp, "cache-control").as_deref(),
+                Some("no-store"),
+                "{path}: html host must not be cached immutable"
+            );
+            let body = parse_http_body(&resp);
+            assert!(
+                !body.contains("data-chariox-local-ui="),
+                "{path} must not receive SPA marker: {body}"
+            );
+        }
+    });
+}
+
+#[test]
+fn unified_mode_a_rpc_and_subscription_succeed_with_self_hosted_relay_configured() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.configure_self_hosted_relay();
+        assert!(
+            kernel.direct.router.self_host_terminal_pairing_required(),
+            "self-hosted relay must require paired terminal keys"
+        );
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+
+        let ticket = mint_ticket(port, handle.owner_secret()).await;
+        let (cookie, bootstrap) = redeem_ticket(port, &ticket).await;
+        let ws_nonce = bootstrap["ws_nonce"].as_str().unwrap().to_owned();
+        let daemon_pub = bootstrap["daemon_public_key"].as_str().unwrap().to_owned();
+        let kernel_id = bootstrap["kernel_id"].as_str().unwrap().to_owned();
+
+        let browser = Browser::new();
+        let (mut socket, verdict) =
+            connect_mode_a_ws(port, &cookie, &ws_nonce, &browser, &daemon_pub).await;
+        assert_eq!(verdict["kind"], "local_connected", "{verdict}");
+
+        // 1. Ordinary RPC (ListSessions) must succeed instead of failing unpaired.
+        let rpc_plain =
+            serde_json::to_vec(&LocalDaemonRequest::ListSessions(ListSessionsRequest)).unwrap();
+        let rpc_enc =
+            relay_crypto::encrypt_payload_for_peer(&browser.private_key, &daemon_pub, &rpc_plain)
+                .unwrap();
+        let rpc_frame = RelayEnvelope::ClientRequest {
+            request_id: "selfhost-mode-a-rpc".to_owned(),
+            target: ClientTarget {
+                daemon_id: Some(kernel_id.clone()),
+                daemon_alias: None,
+            },
+            encrypted_request: rpc_enc,
+        };
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&rpc_frame).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let rpc_reply_text = match socket.next().await.expect("rpc reply").expect("ws ok") {
+            Message::Text(text) => text,
+            other => panic!("unexpected rpc reply: {other:?}"),
+        };
+        let rpc_reply: RelayEnvelope = serde_json::from_str(&rpc_reply_text).unwrap();
+        let RelayEnvelope::ClientResponse {
+            request_id,
+            encrypted_response: Some(enc_resp),
+            error: None,
+        } = rpc_reply
+        else {
+            panic!("expected admitted ClientResponse under self-hosted relay, got {rpc_reply:?}");
+        };
+        assert_eq!(request_id, "selfhost-mode-a-rpc");
+        let dec =
+            relay_crypto::decrypt_payload_for_private_key(&browser.private_key, &enc_resp).unwrap();
+        let parsed: LocalDaemonResponse = serde_json::from_slice(&dec.plaintext).unwrap();
+        assert!(matches!(parsed, LocalDaemonResponse::SessionsListed { .. }));
+
+        // 2. Event subscription (kernel_resources) must also be admitted under self-hosted relay.
+        let sub_frame = RelayEnvelope::ClientSubscribe {
+            request_id: "selfhost-mode-a-sub".to_owned(),
+            subscription_id: "sub-local-ui-1".to_owned(),
+            target: ClientTarget {
+                daemon_id: Some(kernel_id.clone()),
+                daemon_alias: None,
+            },
+            session_id: "kernel-resources".to_owned(),
+            attachment_id: "attach-local-ui-1".to_owned(),
+            client_public_key: browser.public_key.clone(),
+            subscription_scope: Some(
+                crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE
+                    .to_owned(),
+            ),
+            resume_from_event_id: None,
+            heartbeat_interval_ms: Some(10_000),
+        };
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&sub_frame).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let mut saw_sub_ack = false;
+        for _ in 0..4 {
+            let text = match socket.next().await.expect("sub reply").expect("ws ok") {
+                Message::Text(text) => text,
+                other => panic!("unexpected sub reply: {other:?}"),
+            };
+            let env: RelayEnvelope = serde_json::from_str(&text).unwrap();
+            match env {
+                RelayEnvelope::DaemonResponse {
+                    relay_request_id,
+                    error,
+                    ..
+                } if relay_request_id == "selfhost-mode-a-sub" => {
+                    assert!(
+                        error.is_none(),
+                        "expected admitted subscription under self-hosted relay, got {error:?}"
+                    );
+                    saw_sub_ack = true;
+                    break;
+                }
+                RelayEnvelope::ClientResponse {
+                    request_id, error, ..
+                } if request_id == "selfhost-mode-a-sub" => {
+                    assert!(
+                        error.is_none(),
+                        "expected admitted subscription under self-hosted relay, got {error:?}"
+                    );
+                    saw_sub_ack = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_sub_ack, "expected subscription ack frame");
+
+        // 3. Closing the Mode A socket drops the ephemeral admission.
+        let _ = socket.close(None).await;
+        drop(socket);
+        let mut revoked = false;
+        for _ in 0..40 {
+            if kernel
+                .direct
+                .router
+                .admit_self_host_terminal(&browser.public_key, None)
+                .is_err()
+            {
+                revoked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            revoked,
+            "closing Mode A socket must drop ephemeral self-host admission"
+        );
     });
 }
