@@ -90,12 +90,15 @@ export function verifiedSourcePayload(source) {
   return source && typeof source === 'object' ? (verifiedSourcePayloads.get(source) ?? null) : null;
 }
 
-function validateSource(source) {
+function validateSource(source, maxUtf8Bytes = null) {
   if (!source || Object.keys(source).sort().join(',') !== 'rootId,schema,script,style'
       || source.schema !== 'chariox.app-view-source.v1' || !/^[a-z][a-z0-9_-]{0,63}$/.test(source.rootId)
       || typeof source.script !== 'string' || typeof source.style !== 'string') {
     throw new Error('Invalid self-contained App view source');
   }
+  // When decoded from UTF-8 JSON bytes whose total length is already within MAX_VIEW_BYTES,
+  // script + style UTF-8 length is guaranteed <= maxUtf8Bytes (JSON escapes only expand bytes).
+  if (maxUtf8Bytes !== null && maxUtf8Bytes <= MAX_VIEW_BYTES) return;
   // UTF-8 takes at most 3 bytes per UTF-16 code unit; only allocate encoded buffers when the upper bound exceeds the cap.
   if ((source.script.length + source.style.length) * 3 > MAX_VIEW_BYTES
       && encoder.encode(source.script).length + encoder.encode(source.style).length > MAX_VIEW_BYTES) {
@@ -146,8 +149,9 @@ export async function verifyView(bundle, trust) {
   const document = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (!document.startsWith(SOURCE_PREFIX) || !document.endsWith(SOURCE_SUFFIX)) throw new Error('App entry was not built by the self-contained packer');
   const innerBase64 = document.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length);
-  const source = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(unbase64(innerBase64)));
-  validateSource(source);
+  const innerBytes = unbase64(innerBase64);
+  const source = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(innerBytes));
+  validateSource(source, innerBytes.length);
   const frozen = Object.freeze({ ...source });
   verifiedSourcePayloads.set(frozen, innerBase64);
   return frozen;
