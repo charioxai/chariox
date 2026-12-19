@@ -3763,3 +3763,123 @@ fn call_agent_usage_limit_handoff_hides_raw_copied_account_id() {
     assert_no_internal_call_jargon("usage-limit transcript note", &note.text);
     assert_plain(&note.text);
 }
+
+#[test]
+fn call_agent_transient_failure_retries_turn_with_call_context_before_handing_over() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-transient-retry");
+    let state = rig.harness.runtime_state();
+    let ringing = rig.ring("+12025550192");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    conversation.note("Caller asked about tomorrow's reservation.");
+
+    let active_prompt_and_run = || {
+        rig.harness.with_app(|app| {
+            let run_id = app
+                .providers()
+                .get_run_for_agent(&rig.session_id, &rig.agent_id)
+                .map(|run| run.id().to_string());
+            let prompt = app
+                .sessions()
+                .get_session(&rig.session_id)
+                .ok()
+                .and_then(|session| session.active_prompt_for_agent(&rig.agent_id).cloned())
+                .map(|p| (p.id().to_string(), p.prompt().to_string()));
+            (run_id, prompt)
+        })
+    };
+
+    let (run_1, prompt_1) = active_prompt_and_run();
+    let run_1 = run_1.expect("initial provider run");
+    let (prompt_1_id, _) = prompt_1.expect("initial active call prompt");
+
+    // 1st transient failure: retries automatically with active call context & transcript.
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_1,
+            crate::provider::ProviderRunTermination::transport_failure(
+                "connection reset by peer",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("first transient failure settles");
+    rig.until("recovery attempt 1 prompt active", || {
+        active_prompt_and_run()
+            .1
+            .is_some_and(|(id, _)| id != prompt_1_id)
+    });
+    assert_eq!(conversation.turn_retry_count(), 1);
+    assert!(!conversation.has_agent_failed());
+    assert!(rig.card("call_hand_over").is_none());
+    let (run_2, prompt_2) = active_prompt_and_run();
+    let run_2 = run_2.expect("retry 1 provider run");
+    let (prompt_2_id, prompt_2_text) = prompt_2.expect("retry 1 active call prompt");
+    assert!(
+        prompt_2_text.contains("Recovery note (automatic retry 1/2)"),
+        "{prompt_2_text}"
+    );
+    assert!(
+        prompt_2_text.contains("Caller asked about tomorrow's reservation."),
+        "{prompt_2_text}"
+    );
+
+    // 2nd transient failure: uses the second retry slot before giving up.
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_2,
+            crate::provider::ProviderRunTermination::transport_failure(
+                "connection reset by peer",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("second transient failure settles");
+    rig.until("recovery attempt 2 prompt active", || {
+        active_prompt_and_run()
+            .1
+            .is_some_and(|(id, _)| id != prompt_2_id)
+    });
+    assert_eq!(conversation.turn_retry_count(), 2);
+    assert!(!conversation.has_agent_failed());
+    assert!(rig.card("call_hand_over").is_none());
+    let (run_3, prompt_3) = active_prompt_and_run();
+    let run_3 = run_3.expect("retry 2 provider run");
+    let (_, prompt_3_text) = prompt_3.expect("retry 2 active call prompt");
+    assert!(
+        prompt_3_text.contains("Recovery note (automatic retry 2/2)"),
+        "{prompt_3_text}"
+    );
+
+    // 3rd transient failure: retries exhausted -> hands the call to the person cleanly.
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_3,
+            crate::provider::ProviderRunTermination::transport_failure(
+                "connection reset by peer",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("third transient failure settles");
+    rig.until("call_hand_over card after retries exhausted", || {
+        rig.card("call_hand_over").is_some()
+    });
+    assert!(conversation.has_agent_failed());
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert_eq!(
+        card.message(),
+        "Take over the call? The call agent lost its connection."
+    );
+    assert_no_internal_call_jargon("exhausted retry hand_over card", card.message());
+    assert_plain(card.message());
+}

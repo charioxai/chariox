@@ -1536,3 +1536,119 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         );
     }
 }
+
+#[tokio::test]
+async fn live_voice_retries_transient_connect_drop_and_succeeds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/v1/realtime?model=gpt-realtime-2.1",
+        listener.local_addr().unwrap()
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // Drop the first TCP connection immediately to simulate a transient network error.
+                drop(stream);
+                continue;
+            }
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let (mut write, mut read) = ws.split();
+            while let Some(Ok(Message::Text(text))) = read.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["type"].as_str() == Some("response.create") {
+                    for msg in reply("Connected after retry.") {
+                        if write
+                            .send(Message::Text(msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    });
+
+    let phone = Phone::new(
+        "calls-p0-live-retry-transient",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+    assert!(conversation.is_live());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "transient connect drop must retry once and succeed on attempt 2"
+    );
+}
+
+#[tokio::test]
+async fn live_voice_does_not_retry_no_credit_account_refusal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/v1/realtime?model=gpt-realtime-2.1",
+        listener.local_addr().unwrap()
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let (mut write, mut read) = ws.split();
+            while let Some(Ok(Message::Text(text))) = read.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["type"].as_str() == Some("session.update") {
+                    let _ = write
+                        .send(Message::Text(no_credit().to_string().into()))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let phone = Phone::new(
+        "calls-p0-live-no-retry-credit",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade);
+    assert!(!conversation.is_live());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "account no-credit refusal must fall back immediately without retrying"
+    );
+}

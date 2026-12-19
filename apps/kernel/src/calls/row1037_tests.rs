@@ -1352,3 +1352,113 @@ async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_bou
         );
     }
 }
+
+#[tokio::test]
+async fn cascade_opening_greeting_is_not_aborted_by_caller_speech_before_first_audio_frame() {
+    struct DelayedGreetingTts {
+        delay: std::time::Duration,
+        sample_rate_hz: u32,
+        samples: usize,
+    }
+
+    impl TtsEngine for DelayedGreetingTts {
+        fn synthesize(
+            &self,
+            _voice_dir: &std::path::Path,
+            _voice: &crate::voice::catalog::VoiceSpec,
+            _text: &str,
+        ) -> Result<crate::voice::engine::SynthesizedAudio, DaemonError> {
+            std::thread::sleep(self.delay);
+            Ok(crate::voice::engine::SynthesizedAudio {
+                pcm: vec![0x22; self.samples * 2],
+                sample_rate_hz: self.sample_rate_hz,
+            })
+        }
+
+        fn release(&self) {}
+    }
+
+    struct CountingSink {
+        bytes: AtomicUsize,
+    }
+
+    impl CallAudioSink for CountingSink {
+        fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.bytes
+                .fetch_add(pcm_16khz_s16le.len(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("chariox-cascade-opening-greeting-protected");
+    let sink = Arc::new(CountingSink {
+        bytes: AtomicUsize::new(0),
+    });
+    // 120 ms synthesis delay + 10 frames (200 ms) of opening disclosure audio.
+    let tts = Arc::new(DelayedGreetingTts {
+        delay: std::time::Duration::from_millis(120),
+        sample_rate_hz: 16_000,
+        samples: 3_200,
+    });
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-opening-protected",
+            "0",
+            "+14155550188",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("Hello?")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Hello, this is the automated assistant.".to_string()),
+    ));
+
+    // Caller says "Hello?" immediately while Piper is still synthesizing frame 0.
+    // This must NOT abort the opening greeting into 0-frame dead silence.
+    for _ in 0..4 {
+        let _ = tx.send(speech_frame_20ms(4_500));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.bytes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        sink.bytes.load(Ordering::SeqCst) > 0,
+        "opening greeting must play audio instead of being aborted before frame 0"
+    );
+
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let summary = driver.await.unwrap().expect("driver exits cleanly");
+    assert!(
+        summary.outbound_bytes_written > 0,
+        "opening greeting must write outbound PCM bytes: {summary:?}"
+    );
+    assert_eq!(
+        summary.barge_in_count, 0,
+        "speech before first greeting frame must not count as barge-in abort"
+    );
+}

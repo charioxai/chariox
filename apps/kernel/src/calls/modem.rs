@@ -418,15 +418,36 @@ impl ModemBackend for MmcliModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
-            self.run_mmcli(vec![
-                "-m".to_string(),
-                modem_id,
-                "-o".to_string(),
-                call_id,
-                "--hangup".to_string(),
-            ])
-            .await?;
-            Ok(())
+            match self
+                .run_mmcli(vec![
+                    "-m".to_string(),
+                    modem_id.clone(),
+                    "-o".to_string(),
+                    call_id.clone(),
+                    "--hangup".to_string(),
+                ])
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) if super::is_call_already_gone_error(&error) => Err(error),
+                Err(error)
+                    if matches!(
+                        &error,
+                        DaemonError::RelayTransport { code, .. }
+                            if code == "calls_modem_command_failed"
+                    ) =>
+                {
+                    // ModemManager can reject `--hangup` with a generic error when the remote
+                    // party already disconnected milliseconds earlier. Re-read call state so
+                    // hang-up of an already-terminated or gone call is idempotent.
+                    match self.fetch_call_detail(&modem_id, &call_id).await {
+                        Ok(detail) if detail.state == ModemCallState::Terminated => Ok(()),
+                        Err(detail_err) if super::is_call_already_gone_error(&detail_err) => Ok(()),
+                        _ => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 

@@ -545,6 +545,9 @@ pub struct CallAgentSession {
     outbound_offset: usize,
     pending_outbound_sentences: VecDeque<String>,
     agent_speaking: bool,
+    /// True while the initial opening disclosure is still synthesizing and no outbound audio frame
+    /// has played yet: ambient noise or an early "hello?" must not abort the greeting into silence.
+    opening_greeting_pending: bool,
     barge_in_count: usize,
     debug_utterance_index: u64,
     pending_utterance_finish: bool,
@@ -579,6 +582,7 @@ impl CallAgentSession {
             outbound_offset: 0,
             pending_outbound_sentences: VecDeque::new(),
             agent_speaking: false,
+            opening_greeting_pending: false,
             barge_in_count: 0,
             debug_utterance_index: 0,
             pending_utterance_finish: false,
@@ -712,6 +716,7 @@ impl CallAgentSession {
             self.sink.write_16khz_pcm(chunk)?;
             chunk.len()
         };
+        self.opening_greeting_pending = false;
         self.outbound_offset = end;
 
         let remaining_bytes = self.outbound_pcm.len().saturating_sub(self.outbound_offset);
@@ -871,7 +876,7 @@ impl CallAgentSession {
 
         if saw_onset {
             self.pending_utterance_finish = false;
-            let interrupted = self.agent_speaking;
+            let interrupted = self.agent_speaking && !self.opening_greeting_pending;
             if interrupted {
                 self.abort_outbound_playback()?;
                 self.barge_in_count += 1;
@@ -1207,6 +1212,13 @@ impl CallAgentSession {
         // A caller can interrupt even in the gap between two sentences.
         self.agent_speaking =
             synthesizing || self.has_outbound_pcm() || !self.pending_outbound_sentences.is_empty();
+        if !self.agent_speaking {
+            self.opening_greeting_pending = false;
+        }
+    }
+
+    pub(crate) fn mark_opening_greeting_pending(&mut self) {
+        self.opening_greeting_pending = true;
     }
 
     pub(super) fn caller_speaking(&self) -> bool {
@@ -1268,6 +1280,7 @@ impl CallAgentSession {
         self.outbound_offset = 0;
         self.pending_outbound_sentences.clear();
         self.agent_speaking = false;
+        self.opening_greeting_pending = false;
         self.sink.stop_playback()
     }
 
