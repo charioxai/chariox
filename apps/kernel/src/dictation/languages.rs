@@ -43,6 +43,11 @@ impl RecognitionLanguages {
             _ => None,
         }
     }
+
+    /// True when more than one language may appear in a single utterance (`Auto` or `Only` with 2+ codes).
+    pub(crate) fn allows_multiple(&self) -> bool {
+        self.forced().is_none()
+    }
 }
 
 /// The kernel host's language (the phone's on a phone): the locale's primary subtag, else English.
