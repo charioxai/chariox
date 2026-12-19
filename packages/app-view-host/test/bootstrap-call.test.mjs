@@ -22,8 +22,8 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox), true);
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
-  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles']);
-  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
+  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles', 'dictation', 'onDictation']);
+  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'setUnsavedChanges', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').writable, false);
@@ -248,4 +248,318 @@ test('chariox.call normalizes bounded snake_case and camelCase call options and 
   assert.equal(seen.length, 4, 'rejected options must never post a frame');
 
   channel.port1.close(); channel.port2.close();
+});
+
+test('chariox.view.beforeClose reports dirty leave decision with zero writes when unsaved changes exist', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const seen = [];
+  const nextDone = () => new Promise(resolve => {
+    const prev = channel.port1.onmessage;
+    channel.port1.onmessage = event => {
+      seen.push(event.data);
+      if (event.data.type === 'chariox.app-view.before-close-done') {
+        channel.port1.onmessage = prev;
+        resolve(event.data);
+      }
+    };
+  });
+  deliver(parent, portMessage, [channel.port2]);
+
+  // 1. Dirty-only (no beforeClose handler registered): refuses with dirty:true and zero backend calls.
+  chariox.view.setUnsavedChanges(true);
+  const done1Promise = nextDone();
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 7 });
+  const done1 = await done1Promise;
+  assert.deepEqual(done1, {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: true,
+    id: 7,
+    reason: 'You have unsaved changes',
+  });
+
+  // 2. Clean after clearing dirty: reports ok:true, dirty:false with zero backend calls.
+  chariox.view.setUnsavedChanges(false);
+  const done2Promise = nextDone();
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 8 });
+  const done2 = await done2Promise;
+  assert.deepEqual(done2, {
+    type: 'chariox.app-view.before-close-done',
+    ok: true,
+    dirty: false,
+    id: 8,
+  });
+
+  // 3. Async beforeClose handler marks dirty while returning ok:true -> bootstrap still reports ok:false, dirty:true.
+  const unsub = chariox.view.beforeClose(async () => {
+    await Promise.resolve();
+    chariox.view.setUnsavedChanges(true);
+    return { ok: true };
+  });
+  const done3Promise = nextDone();
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 9 });
+  const done3 = await done3Promise;
+  assert.deepEqual(done3, {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: true,
+    id: 9,
+    reason: 'You have unsaved changes',
+  });
+  unsub();
+  assert.equal(seen.filter(item => item.type === 'chariox.app-view.call').length, 0, 'leave-decision close must write nothing');
+  channel.port1.close(); channel.port2.close();
+});
+
+test('chariox.view.beforeClose reports ok:false when a handler rejects or returns false, and setUnsavedChanges forwards boolean dirty state', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const frames = [];
+  channel.port1.onmessage = event => frames.push(event.data);
+  deliver(parent, portMessage, [channel.port2]);
+
+  const unsub1 = chariox.view.beforeClose(async () => ({ ok: false, reason: 'conflict kept locally' }));
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 1 });
+  while (frames.length < 1) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(frames[0], {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: false,
+    id: 1,
+    reason: 'conflict kept locally',
+  });
+  unsub1();
+
+  chariox.view.beforeClose(async () => { throw new Error('storage unavailable'); });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 2 });
+  while (frames.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(frames[1], {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: false,
+    id: 2,
+    reason: 'storage unavailable',
+  });
+
+  // 2-phase Stay: before-close-cancel ACKs idempotently while keeping guest paused;
+  // before-close-resume commits Stay and aborts the handler's signal, suppressing any late before-close-done reply.
+  let observedSignal = null;
+  let releaseSlow;
+  const { parent: p2, deliver: d2, chariox: c2 } = page();
+  const ch2 = new MessageChannel();
+  const f2 = [];
+  ch2.port1.onmessage = event => f2.push(event.data);
+  d2(p2, portMessage, [ch2.port2]);
+  c2.view.beforeClose(async ({ signal }) => {
+    observedSignal = signal;
+    await new Promise(resolve => { releaseSlow = resolve; });
+  });
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close', id: 9 });
+  while (!observedSignal) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(observedSignal.aborted, false);
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 9 });
+  while (f2.length < 1) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(f2, [{ type: 'chariox.app-view.before-close-cancelled', id: 9 }]);
+  assert.equal(observedSignal.aborted, false, 'cancel ACK alone must keep guest paused until before-close-resume');
+  // Duplicate cancel retry is idempotent and still does not abort before resume.
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 9 });
+  while (f2.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(observedSignal.aborted, false);
+  ch2.port1.postMessage({ type: 'chariox.app-view.before-close-resume', id: 9 });
+  while (!observedSignal.aborted) await new Promise(resolve => setTimeout(resolve, 5));
+  releaseSlow();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(f2, [
+    { type: 'chariox.app-view.before-close-cancelled', id: 9 },
+    { type: 'chariox.app-view.before-close-cancelled', id: 9 },
+  ]);
+  ch2.port1.close(); ch2.port2.close();
+
+  chariox.view.setUnsavedChanges(true);
+  chariox.view.setUnsavedChanges(false);
+  while (frames.length < 4) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(frames.slice(2), [
+    { type: 'chariox.app-view.unsaved-state', dirty: true },
+    { type: 'chariox.app-view.unsaved-state', dirty: false },
+  ]);
+
+  channel.port1.close(); channel.port2.close();
+});
+
+test('changes pauses view_changes polling while host marks the view hidden and wakes immediately on resume', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const seen = [];
+  const change = { latest: 5, dropped: false, changes: [{ seq: 5, delta: { kind: 'sync' } }] };
+  channel.port1.onmessage = event => {
+    seen.push(event.data);
+    const answer = seen.length === 1 ? change : quiet;
+    channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: answer });
+  };
+  deliver(parent, portMessage, [channel.port2]);
+
+  // Mark view hidden (e.g., Mail open on an inactive Desk or behind Phone home screen).
+  channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: false });
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  const hiddenResult = await chariox.changes(4, 250);
+  assert.deepEqual(
+    { latest: hiddenResult.latest, dropped: hiddenResult.dropped, changes: [...hiddenResult.changes] },
+    { latest: 4, dropped: false, changes: [] },
+  );
+  assert.equal(seen.length, 0, 'hidden view must make zero view_changes polls');
+
+  // While waiting hidden, becoming visible must wake immediately and poll view_changes at once.
+  const started = Date.now();
+  const pending = chariox.changes(4, 1500);
+  setTimeout(() => {
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: true });
+  }, 80);
+  const resumed = await pending;
+  const elapsed = Date.now() - started;
+  assert.deepEqual(resumed, change);
+  assert.equal(seen.length, 1);
+  assert.ok(elapsed < 1000, `expected immediate wake on visibility=true, took ${elapsed}ms`);
+
+  channel.port1.close(); channel.port2.close();
+});
+
+test('chariox.view.beforeClose rejects excess overlapping requests without evicting earlier Stay controllers', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const frames = [];
+  channel.port1.onmessage = event => frames.push(event.data);
+  deliver(parent, portMessage, [channel.port2]);
+
+  let handlerCalls = 0;
+  const aborted = [];
+  chariox.view.beforeClose(({ signal }) => {
+    const ordinal = ++handlerCalls;
+    signal.addEventListener('abort', () => aborted.push(ordinal), { once: true });
+    return { ok: true };
+  });
+
+  // Send 17 overlapping close requests (IDs 1..17) without cancelling any first.
+  for (let id = 1; id <= 17; id += 1) {
+    channel.port1.postMessage({ type: 'chariox.app-view.before-close', id });
+  }
+  while (frames.length < 17) await new Promise(resolve => setTimeout(resolve, 5));
+
+  // Only the first 16 invoked the guest handler; the 17th was explicitly rejected before running handlers.
+  assert.equal(handlerCalls, 16);
+  const reply17 = frames.find(f => f.type === 'chariox.app-view.before-close-done' && f.id === 17);
+  assert.deepEqual(reply17, {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: false,
+    id: 17,
+    reason: 'Too many concurrent close requests',
+  });
+
+  // Unnumbered close requests are rejected BEFORE invoking guest handlers.
+  const unnumberedFramesBefore = frames.length;
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close' });
+  while (frames.length < unnumberedFramesBefore + 1) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(handlerCalls, 16);
+  assert.deepEqual(frames[unnumberedFramesBefore], {
+    type: 'chariox.app-view.before-close-done',
+    ok: false,
+    dirty: false,
+    reason: 'Close request requires a numeric id',
+  });
+
+  // Cancelling then resuming all 16 accepted IDs (including ID 1) emits cancel ACKs and fires every abort listener 1..16!
+  for (let id = 1; id <= 16; id += 1) {
+    channel.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id });
+  }
+  while (frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length < 16) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(aborted, [], 'cancel ACKs alone keep all 16 controllers paused');
+  for (let id = 1; id <= 16; id += 1) {
+    channel.port1.postMessage({ type: 'chariox.app-view.before-close-resume', id });
+  }
+  while (aborted.length < 16) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(aborted, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+  // host-disconnected from parent aborts active controllers with VIEW_DISCONNECTED reason
+  // and terminally ignores any later cancel or resume for that closeId.
+  let disconnectedReason = null;
+  let abortCount99 = 0;
+  chariox.view.beforeClose(({ signal }) => {
+    signal.addEventListener('abort', () => {
+      abortCount99 += 1;
+      disconnectedReason = signal.reason;
+    }, { once: true });
+    return { ok: false, reason: 'dirty' };
+  });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close', id: 99 });
+  while (!frames.some(f => f.type === 'chariox.app-view.before-close-done' && f.id === 99)) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  deliver(parent, { type: 'chariox.app-view.host-disconnected', id: 99 }, []);
+  assert.equal(disconnectedReason?.code, 'VIEW_DISCONNECTED');
+  const cancelsBeforeLate = frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length;
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close-cancel', id: 99 });
+  channel.port1.postMessage({ type: 'chariox.app-view.before-close-resume', id: 99 });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(frames.filter(f => f.type === 'chariox.app-view.before-close-cancelled').length, cancelsBeforeLate);
+  assert.equal(abortCount99, 1);
+
+  channel.port1.close(); channel.port2.close();
+});
+
+test('row 1360: chariox.ui.dictation and onDictation round-trip actions and host dictation events cleanly', async () => {
+  const { chariox, parent, deliver } = page();
+  const channel = new MessageChannel();
+  try {
+    const receivedCalls = [];
+    channel.port1.onmessage = event => {
+      receivedCalls.push(event.data);
+      channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: { ok: true } });
+    };
+    deliver(parent, portMessage, [channel.port2]);
+    const events = [];
+    const off = chariox.ui.onDictation(evt => events.push(evt));
+
+    await chariox.ui.dictation('toggle');
+    await chariox.ui.dictation({ action: 'stop' });
+    await chariox.ui.dictation('cancel');
+    assert.deepEqual(
+      receivedCalls.map(c => [c.method, c.input]),
+      [
+        ['chariox.ui.dictation', { action: 'toggle' }],
+        ['chariox.ui.dictation', { action: 'stop' }],
+        ['chariox.ui.dictation', { action: 'cancel' }],
+      ],
+    );
+    await assert.rejects(chariox.ui.dictation('bogus'), error => error.code === 'INVALID_DICTATION');
+
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'listening' });
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'transcribing' });
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'idle', words: 'hello mail' });
+    channel.port1.postMessage({ type: 'chariox.app-view.dictation', phase: 'idle', error: 'No speech was heard.' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(events.map(e => ({ ...e })), [
+      { phase: 'listening' },
+      { phase: 'transcribing' },
+      { phase: 'idle', words: 'hello mail' },
+      { phase: 'idle', error: 'No speech was heard.' },
+    ]);
+    off();
+  } finally {
+    channel.port1.close(); channel.port2.close();
+  }
+});
+
+test('changes backs off idle view_changes polling while visible instead of hammering at 1 Hz', async () => {
+  const { chariox, seen, close } = feedPage([quiet]);
+  const started = Date.now();
+  assert.deepEqual(await chariox.changes(4, 3400), quiet);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 3300, `expected full wait window, got ${elapsed}ms`);
+  // With 1s -> 2s -> 4s backoff: t=0, t=1s, t=3s (3 polls instead of 4-5 at fixed 1 Hz).
+  assert.ok(seen.length <= 3, `expected <= 3 backed-off polls in 3.4s, got ${seen.length}`);
+  close();
 });

@@ -17,7 +17,7 @@ auth) printf '%s\n' '{"loggedIn":false}'; exit 1;;
   [ "$CLAUDE_CODE_OAUTH_TOKEN" = 'synthetic-accepted' ] || {
     printf '%s\n' '{"type":"result","is_error":true,"api_error_status":401}'; exit 1;
   }
-  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"CHARIOX_AUTH_OK","usage":{"output_tokens":7}}';;
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"OK","usage":{"output_tokens":7}}';;
 *) exit 2;;
 esac
 "#).unwrap();

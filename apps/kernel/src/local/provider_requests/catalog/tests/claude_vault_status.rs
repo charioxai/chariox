@@ -14,7 +14,7 @@ case "$1" in
   auth) printf '%s\n' '{"loggedIn":false}' ;;
   *) [ "${CLAUDE_CODE_OAUTH_TOKEN:-}" = "__CANARY__" ] || exit 42
      printf 'checked\n' >> "$CLAUDE_CONFIG_DIR/verified"
-     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"CHARIOX_AUTH_OK","usage":{"output_tokens":7}}' ;;
+     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"OK","usage":{"output_tokens":7}}' ;;
 esac
 "#.replace("__CANARY__", CANARY)).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();

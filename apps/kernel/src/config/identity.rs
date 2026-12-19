@@ -257,6 +257,36 @@ mod protected_retention_tests {
     }
 }
 
+fn valid_kernel_identity_record(record: &KernelIdentityRecord) -> bool {
+    !record.kernel_id.trim().is_empty()
+        && !record.relay_public_key.trim().is_empty()
+        && !record.relay_private_key.trim().is_empty()
+}
+
+fn existing_home_identity(
+    registry: &KernelRegistry,
+    endpoint_key: &str,
+) -> Option<KernelIdentityRecord> {
+    if let Some(record) = registry
+        .kernels
+        .get(endpoint_key)
+        .filter(|record| valid_kernel_identity_record(record))
+    {
+        return Some(record.clone());
+    }
+    registry
+        .kernels
+        .iter()
+        .filter(|(_, record)| valid_kernel_identity_record(record))
+        .max_by(|(left_key, left), (right_key, right)| {
+            left.last_seen_at_ms
+                .cmp(&right.last_seen_at_ms)
+                .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+                .then_with(|| right_key.cmp(left_key))
+        })
+        .map(|(_, record)| record.clone())
+}
+
 pub(super) fn read_registered_kernel_id(
     home: &Path,
     host: &str,
@@ -267,12 +297,31 @@ pub(super) fn read_registered_kernel_id(
         .map_err(|error| format!("cannot read kernel registry {} ({error})", path.display()))?;
     let registry = serde_json::from_str::<KernelRegistry>(&payload)
         .map_err(|_| format!("kernel registry {} is invalid", path.display()))?;
-    registry.kernels.get(&kernel_identity_key(host, port))
+    let endpoint_key = kernel_identity_key(host, port);
+    registry
+        .kernels
+        .get(&endpoint_key)
+        .filter(|record| !record.kernel_id.trim().is_empty())
+        .or_else(|| {
+            registry
+                .kernels
+                .iter()
+                .filter(|(_, record)| !record.kernel_id.trim().is_empty())
+                .max_by(|(left_key, left), (right_key, right)| {
+                    left.last_seen_at_ms
+                        .cmp(&right.last_seen_at_ms)
+                        .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+                        .then_with(|| right_key.cmp(left_key))
+                })
+                .map(|(_, record)| record)
+        })
         .map(|record| record.kernel_id.clone())
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| format!(
-            "kernel registry has no entry for {host}:{port}. Use the kernel's CHARIOX_KERNEL_HOST and CHARIOX_KERNEL_PORT",
-        ))
+        .ok_or_else(|| {
+            format!(
+                "kernel registry {} has no valid kernel identity entry",
+                path.display()
+            )
+        })
 }
 
 pub(super) fn load_or_create_runtime_identity(host: &str, port: u16) -> RuntimeIdentity {
@@ -287,10 +336,8 @@ pub(super) fn load_or_create_runtime_identity(host: &str, port: u16) -> RuntimeI
     registry.machine_id = machine_id.clone();
 
     let now_ms = now_unix_ms();
-    let record = registry
-        .kernels
-        .entry(endpoint_key.clone())
-        .or_insert_with(|| {
+    let mut record_snapshot =
+        existing_home_identity(&registry, &endpoint_key).unwrap_or_else(|| {
             let relay_private_key = relay_crypto::generate_private_key_base64();
             let relay_public_key =
                 relay_crypto::public_key_from_private_key_base64(&relay_private_key)
@@ -305,14 +352,15 @@ pub(super) fn load_or_create_runtime_identity(host: &str, port: u16) -> RuntimeI
                 last_seen_at_ms: now_ms,
             }
         });
-    if record.host.trim().is_empty() {
-        record.host = host.trim().to_string();
-    }
-    if record.port == 0 {
-        record.port = port;
-    }
-    record.last_seen_at_ms = now_ms;
-    let record_snapshot = record.clone();
+    record_snapshot.host = host.trim().to_string();
+    record_snapshot.port = port;
+    record_snapshot.last_seen_at_ms = now_ms;
+    registry.kernels.retain(|key, existing| {
+        key == &endpoint_key || existing.kernel_id != record_snapshot.kernel_id
+    });
+    registry
+        .kernels
+        .insert(endpoint_key.clone(), record_snapshot.clone());
     let identity = RuntimeIdentity {
         daemon_id: record_snapshot.kernel_id.clone(),
         machine_id,

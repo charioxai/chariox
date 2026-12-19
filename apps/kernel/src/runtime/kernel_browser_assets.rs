@@ -107,6 +107,14 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-screencast-region.mjs"),
     ),
     (
+        "kernel-browser-h264.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-h264.mjs"),
+    ),
+    (
+        "kernel-browser-direct-video.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-direct-video.mjs"),
+    ),
+    (
         "kernel-browser-window-display.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-window-display.mjs"),
     ),
@@ -157,6 +165,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "kernel-browser-motion.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-motion.mjs"),
+    ),
+    (
+        "kernel-browser-cpu-governor.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-cpu-governor.mjs"),
     ),
     (
         "kernel-browser-tiles.mjs",
@@ -629,6 +641,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "kernel-browser-refusal.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-refusal.mjs"),
+    ),
+    (
+        "kernel-browser-audio.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-audio.mjs"),
     ),
     (
         "kernel-browser-screenshot.mjs",

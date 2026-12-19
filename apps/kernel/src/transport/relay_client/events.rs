@@ -3,7 +3,27 @@
 use super::*;
 use crate::runtime::event_log::SerializedEvent;
 
-const RELAY_EVENT_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const RELAY_EVENT_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether a relay event belongs in the durable replay log (`relay-events.jsonl`).
+///
+/// Only session-scoped replayable events are persisted. Inventory (`__room_list__`),
+/// `kernel_resources`, and `ui_surface` subscriptions never replay from `EventLog`,
+/// and transient keepalives (`Heartbeat`) or display frames are never replayed.
+fn should_persist_relay_event(event_stream_id: &str, event: &KernelEvent) -> bool {
+    if matches!(
+        event_stream_id,
+        ROOM_LIST_SUBSCRIPTION_SCOPE
+            | crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE
+            | crate::runtime::ui_surface::UI_SURFACE_SUBSCRIPTION_SCOPE
+    ) {
+        return false;
+    }
+    !matches!(
+        event,
+        KernelEvent::Heartbeat { .. } | KernelEvent::KernelBrowserFrame { .. }
+    )
+}
 
 /// The two socket lanes a viewer's subscriptions travel on: a Room's session streams and the kernel-wide
 /// inventory and resource feeds.
@@ -193,15 +213,25 @@ pub(super) async fn emit_relay_event(
     let encrypted_event =
         relay_crypto::encrypt_payload_for_peer(&daemon_private_key, client_public_key, &plaintext)?;
     let append_started = std::time::Instant::now();
-    let event_id = event_runtime
-        .event_log
-        .append(event_stream_id.to_string(), event.clone())
-        .await
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "reserve relay event id",
-            message: error.to_string(),
-        })?
-        .event_id;
+    let event_id = if should_persist_relay_event(event_stream_id, &event) {
+        event_runtime
+            .event_log
+            .append(event_stream_id.to_string(), event.clone())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "reserve relay event id",
+                message: error.to_string(),
+            })?
+            .event_id
+    } else {
+        event_runtime
+            .event_log
+            .next_event_id()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "reserve relay event id",
+                message: error.to_string(),
+            })?
+    };
     crate::runtime::perf_timing::record_relay_event(
         subscription_id,
         event_id,

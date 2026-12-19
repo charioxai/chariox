@@ -20,7 +20,9 @@ fn kernel_access_socket(root: &Path) -> PathBuf {
 }
 
 mod cover;
+mod covered_kernels;
 mod credential_authority;
+mod job_cover;
 mod outbound_credentials;
 mod owner_cards;
 mod standing;
@@ -1235,17 +1237,18 @@ async fn grant_for_holder(kernel: &mut Kernel, holder: &mut Client, holder_pid: 
         }
     };
     let id = prompt["interaction_id"].as_str().unwrap().to_owned();
-    // Owner copy is short: no pid, path, scope or lifetime; those stay in the
-    // structured requester and the audit record.
+    assert!(prompt["requester"]["pid"].is_u64());
+    let pid = prompt["requester"]["pid"].as_u64().unwrap();
+    // Owner copy names the verified origin (harness or External process + PID)
+    // and target scope, never text from the executable path.
     assert_eq!(
         prompt["message"],
-        "An external agent wants access to this machine and your other machines. Allow?"
+        format!("External process (PID {pid}) wants access to all your machines. Allow?")
     );
     assert_eq!(prompt["title"], "External agent access");
     // The popup starts on the kernel default; pre-568 clients read the minutes too.
     assert_eq!(prompt["term"], serde_json::json!({"minutes": 480}));
     assert_eq!(prompt["lifetime_minutes"], 480);
-    assert!(prompt["requester"]["pid"].is_u64());
     kernel.control("guest").await;
     let missing = kernel.answer(&id, None, None).await;
     assert!(missing["error"]["message"]
@@ -1422,9 +1425,12 @@ async fn kernel_access_grants_authorize_all_local_sessions_and_refuse_siblings_a
             .contains("PASSKEY_REQUIRED")
     );
     let extend_copy = extension_prompt["message"].as_str().unwrap();
+    let expected_prefix = format!(
+        "External process (PID {}): access to all your machines ends in ",
+        holder.child.id()
+    );
     assert!(
-        extend_copy.starts_with("The external agent's access ends in ")
-            && extend_copy.ends_with(" minutes. Extend?"),
+        extend_copy.starts_with(&expected_prefix) && extend_copy.ends_with(" minutes. Extend?"),
         "{extend_copy}"
     );
     // MP-08 / MP-10 / MP-11: identity is OS-established structured metadata.
@@ -2448,7 +2454,10 @@ async fn the_extension_notice_follows_the_displayed_expiry_after_host_sleep() {
     let prompt = kernel.access_popup("-extension").await;
     assert_eq!(
         prompt["message"],
-        "The external agent's access ends in 4 minutes. Extend?"
+        format!(
+            "External process (PID {}): access to all your machines ends in 4 minutes. Extend?",
+            holder.child.id()
+        )
     );
 }
 

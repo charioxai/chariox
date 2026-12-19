@@ -817,3 +817,33 @@ fn the_tools_are_looked_up_on_the_environments_path_only() {
 
     assert_eq!(without_path.err(), Some(sound::Missing::Tools));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_input_muted_tracks_pipewire_source_mute_and_unmute() {
+    let device = phone(Setup::default());
+    assert_eq!(device.services.default_input_muted().await, Some(false));
+
+    device
+        .sound(SoundCommand::SetMuted {
+            target: SoundTarget::Input,
+            muted: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(device.services.default_input_muted().await, Some(true));
+
+    device
+        .sound(SoundCommand::SetMuted {
+            target: SoundTarget::Input,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(device.services.default_input_muted().await, Some(false));
+
+    let without_pipewire = phone(Setup {
+        pipewire: false,
+        ..Setup::default()
+    });
+    assert_eq!(without_pipewire.services.default_input_muted().await, None);
+}

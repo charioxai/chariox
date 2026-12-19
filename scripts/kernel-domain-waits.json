@@ -122,7 +122,7 @@
   {
     "path": "apps/kernel/src/durable_state/agent_lifecycle.rs",
     "method": "wait",
-    "context": "Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event[ ]) else { continue; }; let occurrence = format!( ); event[ ] = occurrence.clone().into(); tx.execute( , params![occurrence, encode(&event)?, sequence], ) .map_err(sql)?; } tx.execute( , params![ INBOX_RENAME_MIGRATION_OWNER, INBOX_RENAME_MIGRATION_KEY, crate::session::unix_epoch_ms() as i64, ], ) .map_err(sql)?; tx.commit().map_err(sql)?; Ok(()) } impl DurableKernelStateStore { pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> { let step = transition_log::followed_step(&operation); let outcome = self.enqueue_agent_lifecycle(operation)?"
+    "context": "let Ok(event) = decode_inbox(seq, &room, &agent, &source, &occ, &payload) else { continue; }; if delivery::is_timer_event_in(&tx, &event)? { tx.execute( , params![room, agent, seq], ) .map_err(sql)?; } } tx.execute( , params![ INBOX_RENAME_MIGRATION_OWNER, INBOX_INDEX_BACKFILL_KEY, crate::session::unix_epoch_ms() as i64, ], ) .map_err(sql)?; tx.commit().map_err(sql)?; Ok(()) } impl DurableKernelStateStore { pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> { let step = transition_log::followed_step(&operation); let outcome = self.enqueue_agent_lifecycle(operation)?"
   },
   {
     "path": "apps/kernel/src/runtime/browser_controller_process/cancellation.rs",
@@ -162,7 +162,7 @@
   {
     "path": "apps/kernel/src/runtime/kernel_browser_host.rs",
     "method": "wait",
-    "context": "; let mirror_credit = method == && params[ ] == ; let display_subscribe = method == && params[ ] == ; let note = method == && matches!( params[ ].as_str(), Some( | | ) ); let display_release = method == && params[ ] == ; let mut result = if method == { let pending = backend.begin_app_view_request(method, params)?; drop(backend); pending"
+    "context": "== && matches!( params[ ].as_str(), Some( | | | ) ); let display_subscribe = method == && params[ ] == ; let note = method == && matches!( params[ ].as_str(), Some( | | ) ); let display_release = method == && params[ ] == ; let mut result = if method == { let pending = backend.begin_app_view_request(method, params)?; drop(backend); pending"
   },
   {
     "path": "apps/kernel/src/runtime/state/metaagent_task_runtime_state.rs",

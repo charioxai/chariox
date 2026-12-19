@@ -139,6 +139,9 @@ impl KernelRuntimeState {
         let max_attempts = 1usize;
 
         for attempt in 1..=max_attempts {
+            // Only a Linux cgroup setup is retried; elsewhere there is one attempt.
+            #[cfg(not(target_os = "linux"))]
+            let _ = attempt;
             recheck()?;
             let id = format!("vault-command-{:016x}", rand::random::<u64>());
             let (mut command, resources, run) = match &request.launch {

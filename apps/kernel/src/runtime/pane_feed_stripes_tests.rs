@@ -223,3 +223,163 @@ fn a_goal_shows_its_real_state_and_cancelled_reads_cancelled() {
         assert_eq!(kinds, [word], "{state}");
     }
 }
+
+/// Row 1382: an `owner_wait` wake whose confirmation card is already active in the Room must not
+/// add a duplicate `"Waiting ..."` stripe underneath the card, while ordinary wakes (timers) still
+/// appear as usual.
+#[test]
+fn an_owner_wait_wake_for_an_active_card_adds_no_duplicate_waiting_stripe() {
+    use crate::session::{
+        RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+        RuntimeInteractionLevel,
+    };
+
+    let owner_wait = serde_json::json!({
+        "id": "wake-card-1", "task_id": "task", "room_id": "room", "agent_id": "agent",
+        "registration_id": "completion-wake-card-1", "kind": "owner_wait",
+        "label": "Send email to alice@example.com?: waiting for the person", "state": "starting",
+        "created_at_ms": 1, "verified_at_ms": 1, "next_due_ms": null, "interval_ms": null,
+        "command": [], "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+        "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
+        "last_delivery": null, "last_delivered_at_ms": null, "last_acknowledged_at_ms": null,
+        "alerted_sequence": null,
+        "detail": { "interaction_id": "app-confirm-mail-1" },
+    });
+    let (mut session, agent) = room_with_a_task("working", "", Some(owner_wait));
+    session.add_interaction_fixture(RuntimeInteraction::new(
+        "app-confirm-mail-1",
+        "agent",
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Warning,
+        Some("Send email to alice@example.com?".into()),
+        "To: alice@example.com",
+        vec![RuntimeInteractionChoice::new(
+            "confirm", "Send", "confirm", None,
+        )],
+        None,
+        Some(300),
+        Some("cancel".into()),
+    ));
+
+    let shown = stripes(&session, &agent, &[]);
+    assert!(
+        shown.iter().all(|stripe| !stripe.id.starts_with("wake:")),
+        "active card must suppress duplicate owner_wait Waiting stripe: {shown:?}"
+    );
+
+    // An ordinary timer wake alongside the card still renders its stripe.
+    session.set_agent_wakes(vec![
+        session.agent_wakes()[0].clone(),
+        serde_json::from_value(timer("scheduled")).unwrap(),
+    ]);
+    let with_timer = stripes(&session, &agent, &[]);
+    let wake_stripes: Vec<_> = with_timer
+        .iter()
+        .filter(|stripe| stripe.id.starts_with("wake:"))
+        .collect();
+    assert_eq!(wake_stripes.len(), 1, "{with_timer:?}");
+    assert_eq!(wake_stripes[0].kind, "/wait-in");
+    assert_eq!(wake_stripes[0].text, "check the build");
+}
+
+/// Row 1382: when a task yields on an `owner_wait` card registration (`completion-<wake>`) whose
+/// wake was omitted from `session.agent_wakes()` because its card is active, `tasks()` must not
+/// emit a duplicate `"Waiting"` stripe, while still emitting one if a non-card registration is
+/// also awaited or if the card is no longer active.
+#[test]
+fn yielded_owner_wait_task_adds_no_duplicate_waiting_stripe_while_card_is_active() {
+    use crate::session::{
+        RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+        RuntimeInteractionLevel,
+    };
+
+    let (mut session, agent) = room_with_a_task("done", "", None);
+    let make_task = |registrations: Vec<&str>, obligations: Vec<serde_json::Value>| {
+        serde_json::from_value(serde_json::json!({
+            "task_id": "task-yield-owner-wait",
+            "room_id": "room",
+            "agent_id": "agent",
+            "prompt_id": "task-yield-owner-wait",
+            "provider_run_id": null,
+            "revision": 2,
+            "state": "waiting",
+            "reason": "Waiting for person to confirm mail send",
+            "obligations": obligations,
+            "wait": {
+                "registration_ids": registrations,
+                "deadline_ms": null,
+                "started_at_ms": 1,
+                "inbox_cursor": 0,
+            },
+            "last_progress_at_ms": 1,
+            "correction_used": false,
+            "pending_prompt_id": null,
+        }))
+        .unwrap()
+    };
+    let owner_wait_obligation = serde_json::json!({
+        "id": "wake-card-1",
+        "kind": "owner_wait",
+        "resource_id": "wake-card-1",
+        "completion_task_id": null,
+        "status": "open",
+        "dispatch_state": "accepted",
+    });
+    let delegate_obligation = serde_json::json!({
+        "id": "child-work-1",
+        "kind": "delegate",
+        "resource_id": "child-work-1",
+        "completion_task_id": "child-work-1",
+        "status": "open",
+        "dispatch_state": "accepted",
+    });
+
+    // Without an active card, the fallback waiting stripe still renders.
+    session.set_agent_tasks(vec![make_task(
+        vec!["completion-wake-card-1"],
+        vec![owner_wait_obligation.clone()],
+    )]);
+    let without_card = stripes(&session, &agent, &[]);
+    assert!(
+        without_card
+            .iter()
+            .any(|stripe| stripe.id == "wait:task-yield-owner-wait"),
+        "waiting stripe should appear when no active card represents the wait: {without_card:?}"
+    );
+
+    // Register an active confirmation card without asking_task_id (matching confirmation.rs).
+    session.add_interaction_fixture(RuntimeInteraction::new(
+        "app-confirm-mail-2",
+        "agent",
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Warning,
+        Some("Send email to alice@example.com?".into()),
+        "To: alice@example.com",
+        vec![RuntimeInteractionChoice::new(
+            "confirm", "Send", "confirm", None,
+        )],
+        None,
+        Some(300),
+        Some("cancel".into()),
+    ));
+    let with_card = stripes(&session, &agent, &[]);
+    assert!(
+        with_card
+            .iter()
+            .all(|stripe| stripe.id != "wait:task-yield-owner-wait"),
+        "active confirmation card must suppress duplicate Waiting stripe for yielded owner_wait task: {with_card:?}"
+    );
+
+    // If the task also waits on a non-card registration alongside the card, keep the waiting stripe.
+    session.set_agent_tasks(vec![make_task(
+        vec!["completion-wake-card-1", "completion-child-work-1"],
+        vec![owner_wait_obligation, delegate_obligation],
+    )]);
+    let mixed_wait = stripes(&session, &agent, &[]);
+    assert!(
+        mixed_wait
+            .iter()
+            .any(|stripe| stripe.id == "wait:task-yield-owner-wait"),
+        "mixed wait with a non-card registration must still show its Waiting stripe: {mixed_wait:?}"
+    );
+}

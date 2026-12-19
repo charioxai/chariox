@@ -69,6 +69,7 @@ fn grant(
         covered,
         summary: KernelAccessGrant {
             covered: Vec::new(),
+            covered_jobs: Vec::new(),
             grant_id: id.into(),
             owner_user_id: "local".into(),
             holder_pid: holder.pid,
@@ -81,6 +82,7 @@ fn grant(
         },
         holder: holder.clone(),
         adopted: Vec::new(),
+        covered_jobs: Vec::new(),
         clock,
     }
 }

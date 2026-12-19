@@ -175,7 +175,7 @@ fn lock_relay_health(
 }
 
 fn decrement_saturating(value: &AtomicUsize) {
-    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = value.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         current.checked_sub(1)
     });
 }

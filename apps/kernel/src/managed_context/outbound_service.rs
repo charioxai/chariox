@@ -378,7 +378,8 @@ impl ManagedContextOutboundOperationStore {
                 drop(state);
                 drop(_guard);
                 self.reclaim_rejected_preparation(context_id)?;
-                return Err(outbound_service_error(
+                return Err(outbound_service_error_with_code(
+                    "managed_context_copy_limit_reached",
                     "managed-context transfer concurrency limit is reached",
                     true,
                 ));
@@ -395,7 +396,8 @@ impl ManagedContextOutboundOperationStore {
                 .min_by_key(|status| status.updated_at_ms)
                 .map(|status| status.context_id.clone())
             else {
-                return Err(outbound_service_error(
+                return Err(outbound_service_error_with_code(
+                    "managed_context_copy_limit_reached",
                     "too many managed-context transfers are active or retryable",
                     true,
                 ));
@@ -651,6 +653,15 @@ async fn run_outbound_operation(
     let task_config = config.clone();
     let task_ticket = authoritative_ticket.clone();
     let task_provider_account_profiles = provider_account_profiles.clone();
+    let task_project_names = caller
+        .as_ref()
+        .map(|caller| {
+            collect_source_project_names(
+                &caller.runtime,
+                &authoritative_ticket.context_plan.package_binding(),
+            )
+        })
+        .unwrap_or_default();
     let task_event_connections = caller.map(|caller| {
         EventConnectionSource::new(
             caller.runtime.event_connection_registry().clone(),
@@ -665,6 +676,7 @@ async fn run_outbound_operation(
             &package_store,
             &task_provider_account_profiles,
             task_event_connections.as_ref(),
+            &task_project_names,
             &task_ticket,
         )
     })
@@ -852,13 +864,31 @@ fn prepare_managed_context_package(
     provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
     ticket: &ManagedContextTransferTicket,
 ) -> Result<PreparedOutboundArtifact, DaemonError> {
+    let empty_project_names = BTreeMap::new();
     prepare_managed_context_package_for_ticket(
         config,
         store,
         provider_account_profiles,
         None,
+        &empty_project_names,
         ticket,
     )
+}
+
+fn collect_source_project_names(
+    runtime: &crate::runtime::state::KernelRuntimeState,
+    plan: &crate::managed_context::package::ManagedContextPlanBinding,
+) -> BTreeMap<String, String> {
+    let ManagedContextDevelopmentSelection::SourceProjects { projects } = &plan.development else {
+        return BTreeMap::new();
+    };
+    let mut names = BTreeMap::new();
+    for project in projects {
+        if let Some(name) = runtime.project_name_for_export(&project.project_id) {
+            names.insert(project.project_id.clone(), name);
+        }
+    }
+    names
 }
 
 /// The registry that holds the event connections a transfer may copy, and the
@@ -889,6 +919,7 @@ fn prepare_managed_context_package_for_ticket(
     store: &ManagedContextOutboundOperationStore,
     provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
     event_connections: Option<&EventConnectionSource>,
+    project_names: &BTreeMap<String, String>,
     ticket: &ManagedContextTransferTicket,
 ) -> Result<PreparedOutboundArtifact, DaemonError> {
     let plan = ticket.context_plan.package_binding();
@@ -928,7 +959,8 @@ fn prepare_managed_context_package_for_ticket(
         remove_artifact_root(&artifact_root)?;
     }
     if inventory.root_count >= MAX_OUTBOUND_ARTIFACT_SCAN_ENTRIES {
-        return Err(outbound_service_error(
+        return Err(outbound_service_error_with_code(
+            "managed_context_copy_limit_reached",
             "managed-context outbound artifact root quota is reached",
             false,
         ));
@@ -959,6 +991,7 @@ fn prepare_managed_context_package_for_ticket(
                         repositories: selections,
                         archive_path: artifact_root.join(format!("development-{index}.tar.gz")),
                     },
+                    project_names.get(&project.project_id).map(String::as_str),
                     Some(&vault),
                 )?;
                 archives.push(ManagedContextPackageDevelopmentArchive {
@@ -1328,7 +1361,8 @@ fn reconcile_outbound_artifacts(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| outbound_service_io_error("list outbound artifacts", error))?;
     if entries.len() > MAX_OUTBOUND_ARTIFACT_SCAN_ENTRIES + 1 {
-        return Err(outbound_service_error(
+        return Err(outbound_service_error_with_code(
+            "managed_context_copy_limit_reached",
             "managed-context outbound artifact inventory exceeds its scan limit",
             false,
         ));
@@ -1751,8 +1785,18 @@ fn fail_status(status: &mut ManagedContextOutboundOperationStatus, error: &Daemo
             status.failure_code = Some((*code).to_string());
             status.retryable = *retryable;
         }
-        DaemonError::RelayTransport { retryable, .. }
-        | DaemonError::ExternalRequestFailed { retryable, .. } => {
+        DaemonError::RelayTransport { retryable, .. } => {
+            status.failure_code = Some(
+                if *retryable {
+                    "managed_context_target_stopped"
+                } else {
+                    "managed_context_transfer_failed"
+                }
+                .to_string(),
+            );
+            status.retryable = *retryable;
+        }
+        DaemonError::ExternalRequestFailed { retryable, .. } => {
             status.failure_code = Some("managed_context_transfer_failed".to_string());
             status.retryable = *retryable;
         }
@@ -3584,7 +3628,36 @@ mod tests {
         };
         assert!(error_is_retryable(&retryable));
         fail_status(&mut status, &retryable);
+        assert_eq!(
+            status.failure_code.as_deref(),
+            Some("managed_context_target_stopped")
+        );
         assert!(status.retryable);
+    }
+
+    #[test]
+    fn concurrency_limit_refusal_reports_copy_limit_reached_code() {
+        let store = ManagedContextOutboundOperationStore::default();
+        let (_s1, _p1) = store
+            .start("ctx-1", "sha256:one", false, BULK_TRANSFER_SLOTS)
+            .unwrap();
+        let (_s2, _p2) = store
+            .start("ctx-2", "sha256:two", false, BULK_TRANSFER_SLOTS)
+            .unwrap();
+        let error = store
+            .start("ctx-3", "sha256:three", false, BULK_TRANSFER_SLOTS)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DaemonError::ManagedContext {
+                    code: "managed_context_copy_limit_reached",
+                    retryable: true,
+                    ..
+                }
+            ),
+            "expected managed_context_copy_limit_reached, got {error:?}"
+        );
     }
 
     #[test]

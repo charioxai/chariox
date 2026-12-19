@@ -113,7 +113,12 @@ export async function handleCloudSlashCommand(
     return
   }
   if (area === "link" || area === "login") {
-    await startHostedCloudLink(deps)
+    const [apiUrl, ...extra] = command.args.slice(1)
+    if (extra.length > 0) {
+      deps.flashFooter(`usage: /cloud ${area} [api-url]`, "error")
+      return
+    }
+    await startHostedCloudLink({ ...deps, ...(apiUrl ? { cloudRelayApiUrl: apiUrl } : {}) })
     return
   }
   if (area === "unlink" || area === "logout") {
@@ -140,7 +145,7 @@ export async function handleCloudSlashCommand(
   if (await handleCloudSessionCommand(deps, controlProfile, area, action, args)) {
     return
   }
-  deps.flashFooter("usage: /cloud [open|link|status|unlink] | /cloud deployments list|show|setup|create|adopt|preflight|release|promote|rollback|start|stop|restart|usage|limits|operations|credentials|domains|audience | /cloud invite create|accept | /cloud members | /cloud collaborators", "error")
+  deps.flashFooter("usage: /cloud [open|link [api-url]|status|unlink] | /cloud deployments list|show|setup|create|adopt|preflight|release|promote|rollback|start|stop|restart|usage|limits|operations|credentials|domains|audience | /cloud invite create|accept | /cloud members | /cloud collaborators", "error")
 }
 
 export async function handleCollabSlashCommand(

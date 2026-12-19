@@ -37,9 +37,12 @@ impl KernelRuntimeOwnedState {
         for room in rooms.iter().filter(|room| {
             room.owner_user_id() == owner
                 && room.status() != crate::session::SessionStatus::Ended
-                && !known
-                    .iter()
-                    .any(|s| s.source_id == owner_action_source(room).source_id)
+                && !known.iter().any(|s| {
+                    s.kind == crate::local::NotificationSourceKind::OwnerAction
+                        && s.kernel_id == room.host_daemon_id()
+                        && s.session_id == room.id()
+                        && s.enabled
+                })
         }) {
             self.ensure_owner_action_notification_source(room)?;
         }

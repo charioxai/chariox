@@ -99,6 +99,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Makes the next deletion of a managed-context rollback on this thread fail, as when another
+/// process still writes into the account's files while the rollback removes them.
+#[cfg(test)]
+pub(crate) fn fail_next_managed_context_rollback_cleanup() {
+    FAIL_MANAGED_CONTEXT_ROLLBACK_CLEANUP_ONCE.with(|fail| fail.set(true));
+}
+
 /// Provider accounts belong to the person operating the home kernel. Local
 /// clients identify that person as `local`, while the owner's Cloud clients
 /// use the configured Cloud user id. Only that configured id aliases the host
@@ -659,9 +666,15 @@ fn provider_account_usage_block(
                 )
             })
             .collect::<Vec<_>>();
-        let all_reported_credit_capacity_exhausted =
-            !credit_capacity.is_empty() && credit_capacity.iter().all(is_currently_exhausted);
-        if exhausted_usage.is_empty() || !all_reported_credit_capacity_exhausted {
+        // Credits may pay past an exhausted allowance, so only credits reported exhausted block it.
+        // Antigravity reports no credit balance at all, and its own refusal ("Individual quota
+        // reached") says the exhausted allowance is the limit, so its allowance alone blocks.
+        let credits_may_pay = if credit_capacity.is_empty() {
+            provider != "antigravity"
+        } else {
+            !credit_capacity.iter().all(is_currently_exhausted)
+        };
+        if exhausted_usage.is_empty() || credits_may_pay {
             return None;
         }
         // The account runs again when its allowance resets; credits name no reset of their own.
@@ -1291,6 +1304,8 @@ struct StoredProviderAccountProfile {
     locator: ProviderAccountLocator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_account_id: Option<String>,
     /// `None` only on records written before label tracking; `open` infers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label_source: Option<ProviderAccountLabelSource>,
@@ -1342,6 +1357,8 @@ struct ReplacedProviderAccountProfile {
     locator: ProviderAccountLocator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label_source: Option<ProviderAccountLabelSource>,
 }
@@ -1602,6 +1619,7 @@ impl ProviderAccountProfileRegistry {
             document.profiles.push(StoredProviderAccountProfile {
                 public: profile,
                 provider_account_id: locator.claude_account_id(),
+                antigravity_account_id: locator.antigravity_account_id(),
                 locator,
                 label_source: Some(ProviderAccountLabelSource::AutomaticAlias),
                 materialized_replica: false,
@@ -1721,7 +1739,8 @@ impl ProviderAccountProfileRegistry {
         let profile = self.get(owner_user_id, provider, profile_id)?;
         // Leased prompt admission retains its existing generic code; other
         // refusals keep their reason for the local and relay projections.
-        let refused = |reason: crate::error::ProviderProfileRefusal| {
+        let refused = |reason: crate::error::ProviderProfileRefusal,
+                       usage: Option<crate::error::UsageExhaustion>| {
             if operation == crate::transport::relay_peer::ADMIT_LEASED_PROMPT_ACCOUNT_OPERATION {
                 DaemonError::LocalTransport {
                     operation,
@@ -1733,6 +1752,7 @@ impl ProviderAccountProfileRegistry {
                     provider: profile.provider.clone(),
                     account_name: profile.label.clone(),
                     requester: None,
+                    usage: usage.map(Box::new),
                 }
             }
         };
@@ -1762,16 +1782,18 @@ impl ProviderAccountProfileRegistry {
                 &profile.profile_id,
             )? || self.is_home_token_claude_replica(owner_user_id, &profile.profile_id)?);
         if auth_state == ProviderAccountAuthState::Authenticated || deferred_claude_check {
-            if provider_account_usage_block(
+            if let Some(block) = provider_account_usage_block(
                 &profile.provider,
                 model,
                 &profile.usage,
                 crate::session::unix_epoch_ms(),
-            )
-            .is_some()
-            {
+            ) {
                 return Err(refused(
                     crate::error::ProviderProfileRefusal::UsageExhausted,
+                    Some(crate::error::UsageExhaustion {
+                        meters: block.exhausted_labels,
+                        resets_at_ms: block.resets_at_ms,
+                    }),
                 ));
             }
             return Ok(profile);
@@ -1782,6 +1804,7 @@ impl ProviderAccountProfileRegistry {
             } else {
                 crate::error::ProviderProfileRefusal::Unauthenticated
             },
+            None,
         ))
     }
 
@@ -1843,6 +1866,28 @@ impl ProviderAccountProfileRegistry {
             .map(|profile| profile.public.clone())
     }
 
+    /// Authenticated Antigravity sibling profiles that have not yet recorded their
+    /// non-secret `default_project_id.txt` account ID.
+    pub(crate) fn antigravity_profiles_missing_account_id(
+        &self,
+        owner_user_id: &str,
+        exclude_profile_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let document = self.read_document()?;
+        Ok(document
+            .profiles
+            .iter()
+            .filter(|stored| {
+                stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == "antigravity"
+                    && stored.public.profile_id != exclude_profile_id
+                    && stored.public.auth_state == ProviderAccountAuthState::Authenticated
+                    && stored.resolved_antigravity_account_id().is_none()
+            })
+            .map(|stored| stored.public.profile_id.clone())
+            .collect())
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the existing update_observation operation signature and explicit context arguments"
@@ -1865,57 +1910,80 @@ impl ProviderAccountProfileRegistry {
         if provider == "claude" && auth_state == ProviderAccountAuthState::Authenticated {
             stored.observe_claude_account_id()?;
         }
+        if provider == "antigravity" && auth_state == ProviderAccountAuthState::Authenticated {
+            stored.observe_antigravity_account_id();
+        }
         let has_provider_id = stored.provider_account_id.is_some();
+        let incoming_antigravity_id = (provider == "antigravity")
+            .then(|| stored.resolved_antigravity_account_id())
+            .flatten();
         if auth_state == ProviderAccountAuthState::Authenticated {
-            if let Some(identity) = normalized_account_identity(identity_summary.as_deref()) {
-                let duplicate_index =
-                    document
-                        .profiles
-                        .iter()
-                        .enumerate()
-                        .find_map(|(index, candidate)| {
-                            (index != profile_index
-                                && candidate.public.owner_user_id == owner_user_id
-                                && candidate.public.provider == provider
-                                && !candidate.locator.same_credential_scope(
-                                    &document.profiles[profile_index].locator,
-                                )
-                                && !(has_provider_id && candidate.provider_account_id.is_some())
-                                && candidate.public.auth_state
-                                    == ProviderAccountAuthState::Authenticated
-                                && normalized_account_identity(
-                                    candidate.public.identity_summary.as_deref(),
-                                )
-                                .is_some_and(
-                                    |candidate_identity| {
-                                        candidate_identity.eq_ignore_ascii_case(identity)
-                                    },
-                                ))
-                            .then_some(index)
-                        });
-                if let Some(duplicate_index) = duplicate_index {
-                    let incoming_wins = document.profiles[profile_index].public.is_default
-                        && !document.profiles[duplicate_index].public.is_default;
-                    let losing_index = if incoming_wins {
-                        duplicate_index
-                    } else {
-                        profile_index
-                    };
-                    document.profiles[losing_index].public.auth_state =
-                        ProviderAccountAuthState::Error;
-                    document.profiles[losing_index].public.last_validated_at_ms =
-                        Some(crate::session::unix_epoch_ms());
-                    if !incoming_wins {
-                        let existing_label =
-                            document.profiles[duplicate_index].public.label.clone();
-                        self.persist_locked(&document)?;
-                        return Err(registry_error(
-                            "validate account profile",
-                            format!(
-                                "this {provider} account is already authenticated as `{existing_label}`"
-                            ),
-                        ));
-                    }
+            let duplicate_index = if let Some(ref incoming_id) = incoming_antigravity_id {
+                document
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, candidate)| {
+                        (index != profile_index
+                            && candidate.public.owner_user_id == owner_user_id
+                            && candidate.public.provider == provider
+                            && !candidate
+                                .locator
+                                .same_credential_scope(&document.profiles[profile_index].locator)
+                            && candidate.public.auth_state
+                                == ProviderAccountAuthState::Authenticated
+                            && candidate.resolved_antigravity_account_id().is_some_and(
+                                |candidate_id| candidate_id.eq_ignore_ascii_case(incoming_id),
+                            ))
+                        .then_some(index)
+                    })
+            } else if let Some(identity) = normalized_account_identity(identity_summary.as_deref())
+            {
+                document
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, candidate)| {
+                        (index != profile_index
+                            && candidate.public.owner_user_id == owner_user_id
+                            && candidate.public.provider == provider
+                            && !candidate
+                                .locator
+                                .same_credential_scope(&document.profiles[profile_index].locator)
+                            && !(has_provider_id && candidate.provider_account_id.is_some())
+                            && candidate.public.auth_state
+                                == ProviderAccountAuthState::Authenticated
+                            && normalized_account_identity(
+                                candidate.public.identity_summary.as_deref(),
+                            )
+                            .is_some_and(|candidate_identity| {
+                                candidate_identity.eq_ignore_ascii_case(identity)
+                            }))
+                        .then_some(index)
+                    })
+            } else {
+                None
+            };
+            if let Some(duplicate_index) = duplicate_index {
+                let incoming_wins = provider != "antigravity"
+                    && document.profiles[profile_index].public.is_default
+                    && !document.profiles[duplicate_index].public.is_default;
+                let losing_index = if incoming_wins {
+                    duplicate_index
+                } else {
+                    profile_index
+                };
+                document.profiles[losing_index].public.auth_state = ProviderAccountAuthState::Error;
+                document.profiles[losing_index].public.last_validated_at_ms =
+                    Some(crate::session::unix_epoch_ms());
+                if !incoming_wins {
+                    document.profiles[losing_index].antigravity_account_id = None;
+                    let existing_label = document.profiles[duplicate_index].public.label.clone();
+                    self.persist_locked(&document)?;
+                    return Err(DaemonError::DuplicateProviderAccount {
+                        provider: provider.to_string(),
+                        existing_label,
+                    });
                 }
             }
         }
@@ -1931,7 +1999,10 @@ impl ProviderAccountProfileRegistry {
         profile.public.plan = plan;
         profile.public.detected_provider_version = detected_provider_version;
         profile.public.last_validated_at_ms = Some(crate::session::unix_epoch_ms());
-        if let Some(usage) = usage {
+        if let Some(mut usage) = usage {
+            if usage.management_url.is_none() {
+                usage.management_url = profile.public.usage.management_url.clone();
+            }
             profile.public.usage = usage;
         }
         if auth_state == ProviderAccountAuthState::Authenticated {
@@ -1981,6 +2052,7 @@ impl ProviderAccountProfileRegistry {
         profile.public.services.clear();
         profile.public.last_validated_at_ms = Some(crate::session::unix_epoch_ms());
         profile.public.usage = ProviderAccountUsageSnapshot::unavailable(profile_id, provider);
+        profile.antigravity_account_id = None;
         let result = profile.public.clone();
         let locator = profile.locator.clone();
         for peer in &mut document.profiles {
@@ -1993,6 +2065,7 @@ impl ProviderAccountProfileRegistry {
                 peer.public.last_validated_at_ms = result.last_validated_at_ms;
                 peer.public.usage =
                     ProviderAccountUsageSnapshot::unavailable(&peer.public.profile_id, provider);
+                peer.antigravity_account_id = None;
             }
         }
         self.persist_locked(&document)?;
@@ -2087,6 +2160,9 @@ impl ProviderAccountProfileRegistry {
             }
             merged.retain(|meter| !meter.is_retired(now_ms));
             usage.meters = merged;
+        }
+        if usage.management_url.is_none() {
+            usage.management_url = profile.public.usage.management_url.clone();
         }
         profile.public.usage = usage;
         let result = profile.public.clone();
@@ -2198,11 +2274,6 @@ impl ProviderAccountProfileRegistry {
                     .any(|service| service.service_id == "opencode-go")
                 {
                     "https://opencode.ai/console/go"
-                } else if services
-                    .iter()
-                    .any(|service| service.service_id == "opencode")
-                {
-                    "https://opencode.ai/zen"
                 } else {
                     "https://opencode.ai/console"
                 }
@@ -2373,6 +2444,7 @@ impl ProviderAccountProfileRegistry {
         document.profiles.push(StoredProviderAccountProfile {
             public: profile.clone(),
             provider_account_id: None,
+            antigravity_account_id: None,
             locator,
             label_source: Some(label_source),
             materialized_replica: false,
@@ -2450,6 +2522,7 @@ impl ProviderAccountProfileRegistry {
         document.profiles.push(StoredProviderAccountProfile {
             public: profile.clone(),
             provider_account_id,
+            antigravity_account_id: locator.antigravity_account_id(),
             locator,
             label_source: Some(label_source),
             materialized_replica: false,
@@ -2518,6 +2591,7 @@ impl ProviderAccountProfileRegistry {
         document.profiles.push(StoredProviderAccountProfile {
             public: profile.clone(),
             provider_account_id,
+            antigravity_account_id: locator.antigravity_account_id(),
             locator,
             label_source: Some(ProviderAccountLabelSource::AutomaticAlias),
             materialized_replica: false,
@@ -2595,6 +2669,66 @@ impl ProviderAccountProfileRegistry {
         ensure_no_credential_dependents(&document, index, deletes_data)
     }
 
+    pub(crate) fn ensure_managed_profile_deletable(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+        confirmation_profile_id: &str,
+    ) -> Result<(), DaemonError> {
+        let document = self.read_document()?;
+        self.validate_managed_profile_delete(
+            &document,
+            owner_user_id,
+            provider,
+            profile_id,
+            confirmation_profile_id,
+        )?;
+        Ok(())
+    }
+
+    fn validate_managed_profile_delete(
+        &self,
+        document: &RegistryDocument,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+        confirmation_profile_id: &str,
+    ) -> Result<(&'static str, usize, PathBuf), DaemonError> {
+        if profile_id != confirmation_profile_id {
+            return Err(registry_error(
+                "delete account profile",
+                "destructive confirmation does not match profile id",
+            ));
+        }
+        let provider = normalize_provider(provider)?;
+        let index = resolved_profile_index(document, owner_user_id, provider, profile_id)?;
+        let stored = &document.profiles[index];
+        if stored.public.origin != ProviderAccountProfileOrigin::CharioxCreated {
+            return Err(registry_error(
+                "delete account profile",
+                "only Chariox-created profile data can be deleted",
+            ));
+        }
+        ensure_no_credential_dependents(document, index, true)?;
+        let managed_root = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("provider-accounts")
+            .join(safe_path_component(owner_user_id))
+            .join(provider)
+            .join(&stored.public.profile_id);
+        let expected_locator = ProviderAccountLocator::managed(provider, &managed_root)?;
+        if stored.locator != expected_locator {
+            return Err(registry_error(
+                "delete account profile",
+                "managed profile root does not match its registration",
+            ));
+        }
+        Ok((provider, index, managed_root))
+    }
+
     pub fn remove_registration(
         &self,
         owner_user_id: &str,
@@ -2617,38 +2751,14 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
         confirmation_profile_id: &str,
     ) -> Result<ProviderAccountProfile, DaemonError> {
-        if profile_id != confirmation_profile_id {
-            return Err(registry_error(
-                "delete account profile",
-                "destructive confirmation does not match profile id",
-            ));
-        }
-        let provider = normalize_provider(provider)?;
         let mut document = self.write_document()?;
-        let index = resolved_profile_index(&document, owner_user_id, provider, profile_id)?;
-        let stored = &document.profiles[index];
-        if stored.public.origin != ProviderAccountProfileOrigin::CharioxCreated {
-            return Err(registry_error(
-                "delete account profile",
-                "only Chariox-created profile data can be deleted",
-            ));
-        }
-        ensure_no_credential_dependents(&document, index, true)?;
-        let managed_root = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("provider-accounts")
-            .join(safe_path_component(owner_user_id))
-            .join(provider)
-            .join(&stored.public.profile_id);
-        let expected_locator = ProviderAccountLocator::managed(provider, &managed_root)?;
-        if stored.locator != expected_locator {
-            return Err(registry_error(
-                "delete account profile",
-                "managed profile root does not match its registration",
-            ));
-        }
+        let (provider, index, managed_root) = self.validate_managed_profile_delete(
+            &document,
+            owner_user_id,
+            provider,
+            profile_id,
+            confirmation_profile_id,
+        )?;
         if path_entry_exists(&managed_root)? {
             remove_managed_root(&managed_root, &self.path)?;
         }
@@ -3912,6 +4022,25 @@ impl ProviderAccountProfileRegistry {
                 return Ok((stored.public.clone(), None));
             }
         }
+        // No profile holds this import's copy, so a rollback of this same import already took
+        // its profile away; files left under the rollback name mean that rollback could not
+        // delete them. Finish it before publishing again: a publication beside them would make
+        // every later rollback of this import refuse, and each retry fail the same way.
+        if let Some(intent) = managed_context {
+            let unfinished_rollback = managed_context_sibling_root(
+                &managed_root,
+                "rollback",
+                intent.context_id,
+                intent.package_sha256,
+                intent.materialization_sha256,
+            );
+            if let Err(error) =
+                cleanup_managed_context_rollback_root(&unfinished_rollback, &self.path)
+            {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(error);
+            }
+        }
         let replace_existing_replica = match existing_profile {
             Some(stored)
                 if managed_context.is_some()
@@ -4084,6 +4213,7 @@ impl ProviderAccountProfileRegistry {
                     locator: stored.locator.clone(),
                     local_credential_source: stored.local_credential_source.clone(),
                     provider_account_id: stored.provider_account_id.clone(),
+                    antigravity_account_id: stored.antigravity_account_id.clone(),
                     label_source: stored.label_source,
                 })
         });
@@ -4134,6 +4264,7 @@ impl ProviderAccountProfileRegistry {
             existing.public.last_validated_at_ms = None;
             existing.public.usage = ProviderAccountUsageSnapshot::unavailable(profile_id, provider);
             existing.provider_account_id = provider_account_id;
+            existing.antigravity_account_id = None;
             existing.locator = locator;
             existing.materialized_replica = true;
             existing.pending_native_validation = pending_native_validation;
@@ -4156,6 +4287,7 @@ impl ProviderAccountProfileRegistry {
             document.profiles.push(StoredProviderAccountProfile {
                 public: public.clone(),
                 provider_account_id,
+                antigravity_account_id: None,
                 locator,
                 label_source: Some(ProviderAccountLabelSource::Explicit),
                 materialized_replica: true,
@@ -4284,6 +4416,7 @@ impl ProviderAccountProfileRegistry {
                 public: replaced.public,
                 locator: replaced.locator,
                 provider_account_id: replaced.provider_account_id,
+                antigravity_account_id: replaced.antigravity_account_id,
                 label_source: replaced.label_source,
                 materialized_replica: false,
                 legacy_unpinned_replica: false,
@@ -7395,6 +7528,40 @@ mod tests {
                 .is_some(),
             "exhausted 3p quota with exhausted credits should block Claude/GPT models"
         );
+        // Row 1222: an account that reports no credit balance is held by its exhausted allowance.
+        let without_credits = capacity_snapshot(
+            "antigravity",
+            ProviderAccountUsageAvailability::Available,
+            vec![ProviderAccountUsageMeter {
+                meter_id: "rolling/10080/gemini".to_string(),
+                ..capacity_meter(
+                    "Gemini weekly",
+                    ProviderAccountUsageMeterKind::RollingLimit,
+                    ProviderAccountUsageMeterState::Exhausted,
+                    now,
+                    Some(now + 60_000),
+                )
+            }],
+            now,
+        );
+        let block = provider_account_usage_block(
+            "antigravity",
+            Some("gemini-4-neon"),
+            &without_credits,
+            now,
+        )
+        .expect("an exhausted Gemini allowance with no credits blocks Gemini models");
+        assert_eq!(block.resets_at_ms, Some(now + 60_000));
+        assert!(
+            provider_account_usage_block(
+                "antigravity",
+                Some("claude-opus-5-5"),
+                &without_credits,
+                now
+            )
+            .is_none(),
+            "the Gemini allowance does not hold Claude/GPT models"
+        );
         let unavailable = ProviderAccountUsageSnapshot::unavailable("default", "antigravity");
         assert_eq!(
             unavailable.management_url.as_deref(),
@@ -8104,13 +8271,18 @@ mod tests {
         registry
             .migrate_effective_defaults("owner-a", &root.join("home"))
             .expect("defaults should migrate");
-        let claude_profile_id = registry
+        let claude_profile = registry
             .list("owner-a", Some("claude"))
             .expect("profiles should list")
             .into_iter()
             .find(|profile| profile.provider == "claude")
-            .expect("claude profile should migrate")
-            .profile_id;
+            .expect("claude profile should migrate");
+        let claude_profile_id = claude_profile.profile_id;
+        let expected_management_url = claude_profile.usage.management_url;
+        assert_eq!(
+            expected_management_url.as_deref(),
+            Some("https://claude.ai/settings/usage")
+        );
         let now_ms = crate::session::unix_epoch_ms();
         let aged_snapshot = ProviderAccountUsageSnapshot {
             profile_id: claude_profile_id.clone(),
@@ -8158,15 +8330,21 @@ mod tests {
             ProviderAccountUsageAvailability::Stale
         );
 
-        // Read-side projection must not rewrite the persisted document.
+        // Read-side projection must not rewrite the persisted document, and
+        // update_usage preserves the profile's existing management_url when an
+        // incoming snapshot omits it.
         let stored = ProviderAccountProfileRegistry::open(root.join("profiles.json"))
             .expect("registry should reopen");
+        let expected_stored = ProviderAccountUsageSnapshot {
+            management_url: expected_management_url,
+            ..aged_snapshot.clone()
+        };
         assert_eq!(
             stored
                 .get_raw_for_test("owner-a", "claude", &claude_profile_id)
                 .expect("stored profile should resolve")
                 .usage,
-            aged_snapshot.clone()
+            expected_stored
         );
 
         let fresh_snapshot = ProviderAccountUsageSnapshot {
@@ -10354,7 +10532,17 @@ mod tests {
             )
             .unwrap_err();
 
-        assert!(error.to_string().contains("already authenticated as `dev`"));
+        assert!(
+            matches!(
+                error,
+                DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "codex" && existing_label == "dev"
+            ),
+            "expected DuplicateProviderAccount naming dev, got: {error}"
+        );
+        assert!(error.to_string().contains("already signed in as dev"));
         assert_eq!(
             registry
                 .get("owner-a", "codex", &secondary.profile_id)
@@ -10762,6 +10950,136 @@ mod tests {
         assert!(registry
             .link_existing("owner-a", "opencode", "Linked", &linked)
             .is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row1150_antigravity_duplicate_account_id_rejected_and_distinct_accounts_coexist() {
+        let (root, registry) = fixture();
+        let write_project_id = |profile_id: &str, project_id: &str| {
+            let env = registry
+                .resolve_environment("owner-a", "antigravity", profile_id)
+                .unwrap();
+            let gemini_dir = PathBuf::from(
+                env.get(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+                    .unwrap(),
+            );
+            let cache_dir = gemini_dir.join("antigravity-acp").join("cache");
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(cache_dir.join("default_project_id.txt"), project_id).unwrap();
+        };
+
+        // Existing default (Account A) + non-default antigravity-test1 (Account B).
+        let default = registry
+            .create_managed("owner-a", "antigravity", "antigravity-primary")
+            .unwrap();
+        let default = registry
+            .set_default("owner-a", "antigravity", &default.profile_id)
+            .unwrap();
+        assert!(default.is_default);
+        write_project_id(&default.profile_id, "companion-alpha-11111");
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &default.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-ultra".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap();
+
+        let test1 = registry
+            .create_managed("owner-a", "antigravity", "antigravity-test1")
+            .unwrap();
+        write_project_id(&test1.profile_id, "companion-beta-22222");
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &test1.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-pro".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .expect("distinct Antigravity Google account must coexist");
+
+        // Adding a third profile (antigravity-test2) with the SAME Google account as antigravity-test1
+        // must be rejected naming antigravity-test1.
+        let test2 = registry
+            .create_managed("owner-a", "antigravity", "antigravity-test2")
+            .unwrap();
+        write_project_id(&test2.profile_id, "COMPANION-BETA-22222\n");
+        let error = registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &test2.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-pro".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "antigravity" && existing_label == "antigravity-test1"
+            ),
+            "expected DuplicateProviderAccount naming antigravity-test1, got: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "This Google account is already signed in as antigravity-test1. Use a different Google account."
+        );
+        // Existing profiles remain visible and authenticated.
+        let listed = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert!(listed.iter().any(|p| p.profile_id == default.profile_id
+            && p.auth_state == ProviderAccountAuthState::Authenticated));
+        assert!(listed.iter().any(|p| p.profile_id == test1.profile_id
+            && !p.is_default
+            && p.auth_state == ProviderAccountAuthState::Authenticated));
+
+        // Signing into a signed-out DEFAULT Antigravity profile with the same Google account
+        // as an existing authenticated non-default profile must ALSO be rejected so the existing
+        // named profile keeps the account.
+        registry
+            .mark_logged_out("owner-a", "antigravity", &default.profile_id)
+            .unwrap();
+        write_project_id(&default.profile_id, "companion-beta-22222");
+        let default_dup_error = registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &default.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                Some("google-one-ai-pro".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                default_dup_error,
+                DaemonError::DuplicateProviderAccount {
+                    ref provider,
+                    ref existing_label,
+                } if provider == "antigravity" && existing_label == "antigravity-test1"
+            ),
+            "expected default incoming duplicate to be rejected naming antigravity-test1, got: {default_dup_error}"
+        );
+        let listed_after = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert!(listed_after.iter().any(|p| p.profile_id == test1.profile_id
+            && p.auth_state == ProviderAccountAuthState::Authenticated));
         let _ = fs::remove_dir_all(root);
     }
 }

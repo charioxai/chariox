@@ -766,8 +766,8 @@ fn skills_v2_cold_start_explicit_body_fits_the_supported_context_floor() {
         )
         .unwrap();
     assert!(turn.loaded[0].body.len() > 24_000);
-    // A smaller reported window still bounds the same body.
-    let small = super::resolver::remaining_turn_budget(Some(16_000), Some(1_000), 4_096);
+    // A smaller remaining token budget still bounds the same body (24 KB ~= 8,000+ tokens).
+    let small = super::resolver::remaining_turn_budget(Some(16_000), Some(8_000), 4_096);
     assert!(service
         .pinned_turn(
             None,
@@ -782,6 +782,23 @@ fn skills_v2_cold_start_explicit_body_fits_the_supported_context_floor() {
             "g1",
         )
         .is_err());
+    // While a budget with enough tokens (13,634 tokens > ~8,067 tokens) succeeds even though
+    // raw bytes (~24,200) exceed the token count.
+    let fits_in_tokens = super::resolver::remaining_turn_budget(Some(16_000), Some(1_000), 4_096);
+    assert!(service
+        .pinned_turn(
+            None,
+            "agent1",
+            "session1",
+            "Use $big",
+            &[],
+            &[],
+            Some(16_000),
+            1.0,
+            fits_in_tokens,
+            "g2",
+        )
+        .is_ok());
 }
 #[test]
 fn skills_v2_prepared_bytes_and_dispatch_revision_are_pinned() {

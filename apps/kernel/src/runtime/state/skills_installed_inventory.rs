@@ -89,23 +89,23 @@ fn installed_executable(provider: &str) -> Result<PathBuf, DaemonError> {
 }
 
 impl KernelRuntimeState {
-    /// The skills of every installed provider for the Project, except the families in
+    /// The inventories of every installed provider for the Project, except the family in
     /// `listed_by_run`, whose focused run already lists them. A provider that is not
     /// installed lists nothing; one whose listing fails is logged and left out.
-    pub(super) fn installed_native_entries(
+    pub(super) fn installed_native_inventories(
         &self,
         user: &str,
         project_id: &str,
         catalog_revision: u64,
         listed_by_run: Option<&str>,
-    ) -> Vec<NativeSkillEntry> {
-        let mut entries = Vec::new();
+    ) -> Vec<NativeSkillInventory> {
+        let mut inventories = Vec::new();
         for provider in crate::provider::PROVIDER_IDS {
             if listed_by_run == Some(provider) || installed_executable(provider).is_err() {
                 continue;
             }
             match self.installed_skill_inventory(user, provider, project_id, catalog_revision) {
-                Ok(Some(inventory)) => entries.extend(inventory.entries),
+                Ok(Some(inventory)) => inventories.push(inventory),
                 Ok(None) => {}
                 Err(error) => crate::logging::warn_with_fields(
                     "daemon.skills",
@@ -118,7 +118,23 @@ impl KernelRuntimeState {
                 ),
             }
         }
-        entries
+        inventories
+    }
+
+    /// The skills of every installed provider for the Project, except the families in
+    /// `listed_by_run`, whose focused run already lists them. A provider that is not
+    /// installed lists nothing; one whose listing fails is logged and left out.
+    pub(super) fn installed_native_entries(
+        &self,
+        user: &str,
+        project_id: &str,
+        catalog_revision: u64,
+        listed_by_run: Option<&str>,
+    ) -> Vec<NativeSkillEntry> {
+        self.installed_native_inventories(user, project_id, catalog_revision, listed_by_run)
+            .into_iter()
+            .flat_map(|inventory| inventory.entries)
+            .collect()
     }
 
     /// The inventory a Details or Import selection of an installed provider names.
@@ -190,21 +206,10 @@ impl KernelRuntimeState {
             None => return Ok(None),
         };
         let environment = capture_launch_skill_environment(&account_environment, &[]);
-        let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+        let config = self.owned.config_projection.snapshot();
+        let daemon_id = config.daemon_id.clone();
+        let cache_root = config.private_runtime_state_root();
         let execution_id = installed_execution_id(provider, &daemon_id, project_id);
-        let endpoint = match provider {
-            "codex" => Some(crate::provider::ensure_codex_account_endpoint(
-                &owner,
-                &account_profile,
-                account_environment,
-            )?),
-            "opencode" => Some(crate::provider::ensure_opencode_account_endpoint(
-                &owner,
-                &account_profile,
-                account_environment,
-            )?),
-            _ => None,
-        };
         let listing = self
             .owned
             .installed_skill_inventories
@@ -212,7 +217,69 @@ impl KernelRuntimeState {
         let mut listing = listing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if listing.version.is_none() {
+
+        // Row 1362: check OpenCode's cached installed-skills snapshot and verify on-disk skill
+        // roots/digests BEFORE spawning `opencode serve`, so repeat Skills opens and reloads with
+        // no active OpenCode agent never cold-spawn the Bun daemon.
+        if provider == "opencode" {
+            if let Some(cached) = crate::provider::get_cached_opencode_skills(
+                &cache_root,
+                &owner,
+                &account_profile,
+                &execution_id,
+                &root,
+                &account_environment,
+            ) {
+                let binding = SkillInventoryBinding {
+                    provider: provider.into(),
+                    provider_version: cached.provider_version.clone(),
+                    account_profile: account_profile.clone(),
+                    execution_id: execution_id.clone(),
+                    cwd: root.clone(),
+                    environment: environment.clone(),
+                    project_id: Some(project_id.into()),
+                    catalog_revision,
+                    source_revision: 0,
+                    started_at_ms: u64::MAX,
+                };
+                if let Ok(on_disk) = crate::provider::skill_inventory::filesystem_skill_candidates(
+                    &binding,
+                    &root,
+                    &[],
+                ) {
+                    if on_disk_skill_entries(&on_disk) == cached.on_disk_entries
+                        && !crate::provider::opencode_listing_is_stale(&cached.candidates, &on_disk)
+                    {
+                        if let Ok(inventory) = NativeSkillInventory::from_candidates(
+                            &binding,
+                            cached.candidates.clone(),
+                        ) {
+                            if inventory.physical_digests() == &cached.physical_digests {
+                                listing.version = Some(cached.provider_version);
+                                return Ok(Some(inventory));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let opencode_cache_generation = (provider == "opencode")
+            .then(|| crate::provider::opencode_cache_profile_generation(&owner, &account_profile));
+        let endpoint = match provider {
+            "codex" => Some(crate::provider::ensure_codex_account_endpoint(
+                &owner,
+                &account_profile,
+                account_environment.clone(),
+            )?),
+            "opencode" => Some(crate::provider::ensure_opencode_account_endpoint(
+                &owner,
+                &account_profile,
+                account_environment.clone(),
+            )?),
+            _ => None,
+        };
+        if listing.version.is_none() || provider == "opencode" {
             listing.version = Some(match (provider, endpoint.as_deref()) {
                 ("codex", Some(endpoint)) => {
                     crate::provider::CodexClient::new(&execution_id, endpoint)?
@@ -225,10 +292,11 @@ impl KernelRuntimeState {
                 _ => crate::provider::probe_claude_skill_version(&executable, &environment)?,
             });
         }
+        let provider_version = listing.version.clone().expect("resolved above");
         let binding = SkillInventoryBinding {
             provider: provider.into(),
-            provider_version: listing.version.clone().expect("resolved above"),
-            account_profile,
+            provider_version: provider_version.clone(),
+            account_profile: account_profile.clone(),
             execution_id: execution_id.clone(),
             cwd: root.clone(),
             environment,
@@ -238,7 +306,10 @@ impl KernelRuntimeState {
             // No process yet: a provider started now loads every skill on disk.
             started_at_ms: u64::MAX,
         };
-        inventory_for_binding(
+        // For OpenCode we only reach this path after a cache miss (or change on disk/config),
+        // so bypass the 2s inner cache and query the server freshly.
+        let force_refresh = provider == "opencode";
+        let inventory = inventory_for_binding(
             &binding,
             &mut listing.inventory,
             ProviderListing {
@@ -248,10 +319,46 @@ impl KernelRuntimeState {
             },
             &root,
             &[],
-            false,
-        )
-        .map(Some)
+            force_refresh,
+        )?;
+        if provider == "opencode" {
+            if let Some(candidates) = listing.inventory.last_candidates() {
+                if let Ok(on_disk) = crate::provider::skill_inventory::filesystem_skill_candidates(
+                    &binding,
+                    &root,
+                    &[],
+                ) {
+                    crate::provider::store_cached_opencode_skills(
+                        &cache_root,
+                        &owner,
+                        &account_profile,
+                        &execution_id,
+                        &root,
+                        &account_environment,
+                        opencode_cache_generation.unwrap_or(0),
+                        crate::provider::CachedOpenCodeSkills {
+                            provider_version,
+                            candidates: candidates.to_vec(),
+                            physical_digests: inventory.physical_digests().clone(),
+                            on_disk_entries: on_disk_skill_entries(&on_disk),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(Some(inventory))
     }
+}
+
+fn on_disk_skill_entries(
+    candidates: &[crate::provider::skill_inventory::NativeSkillCandidate],
+) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<(String, PathBuf)> = candidates
+        .iter()
+        .map(|candidate| (candidate.invocation_name(), candidate.skill_file.clone()))
+        .collect();
+    entries.sort();
+    entries
 }
 
 #[cfg(test)]

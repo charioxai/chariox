@@ -20,6 +20,26 @@ impl CommandRouter {
         command: KernelCommand,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.dispatch_inner(command, request, true).await
+    }
+
+    /// Dispatches a read request on behalf of `kernel_resource_feed`.
+    /// Feed reads never notify `kernel_resource_changes`, making a self-triggering
+    /// `Feed::refresh() -> notify() -> changes.changed() -> Feed::refresh()` loop impossible.
+    pub(crate) async fn dispatch_resource_feed_read(
+        &self,
+        command: KernelCommand,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.dispatch_inner(command, request, false).await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        command: KernelCommand,
+        request: LocalDaemonRequest,
+        notify_resource_changes: bool,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_external_request(&command, &request)?;
         self.authorize_device_lock(&command, &request)?;
         let mut router = self.clone();
@@ -42,7 +62,7 @@ impl CommandRouter {
             .request_metrics
             .observe(
                 command.command_type.clone(),
-                Box::pin(router.dispatch_authorized(command, request)),
+                Box::pin(router.dispatch_authorized(command, request, notify_resource_changes)),
             )
             .await;
         if let Ok(accepted) = &response {
@@ -96,15 +116,17 @@ impl CommandRouter {
         {
             self.finish_created_peers_in_background();
         }
-        if may_change_resources
-            || matches!(
-                follow_request,
-                LocalDaemonRequest::Device(crate::local::DeviceRequest {
-                    command: crate::local::DeviceCommand::Lock(
-                        crate::local::LockCommand::Lock | crate::local::LockCommand::Unlock { .. }
-                    )
-                })
-            )
+        if notify_resource_changes
+            && (may_change_resources
+                || matches!(
+                    follow_request,
+                    LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                        command: crate::local::DeviceCommand::Lock(
+                            crate::local::LockCommand::Lock
+                                | crate::local::LockCommand::Unlock { .. }
+                        )
+                    })
+                ))
         {
             self.kernel_resource_changes.notify();
         }
@@ -152,19 +174,63 @@ impl CommandRouter {
         if !self.is_device_screen_locked(&command.caller, command.same_computer) {
             return Ok(());
         }
-        let allowed_while_locked = matches!(
-            request,
+        let allowed_while_locked = match request {
             LocalDaemonRequest::Device(crate::local::DeviceRequest {
-                command: crate::local::DeviceCommand::Areas
+                command:
+                    crate::local::DeviceCommand::Areas
                     | crate::local::DeviceCommand::Lock(
                         crate::local::LockCommand::Status
-                            | crate::local::LockCommand::Lock
-                            | crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::Lock
+                        | crate::local::LockCommand::Unlock { .. },
                     )
-            }) | LocalDaemonRequest::RelayStatus(_)
-                | LocalDaemonRequest::GetDaemonHealth(_)
-                | LocalDaemonRequest::WatchKernelResources(_)
-        );
+                    | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
+                    | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)
+                    | crate::local::DeviceCommand::Airplane(crate::local::AirplaneCommand::Status)
+                    | crate::local::DeviceCommand::Notifications(
+                        crate::local::NotificationsCommand::Status,
+                    ),
+            })
+            | LocalDaemonRequest::RelayStatus(_)
+            | LocalDaemonRequest::GetDaemonHealth(_)
+            | LocalDaemonRequest::WatchKernelResources(_) => true,
+            LocalDaemonRequest::Call(crate::local::CallRequest {
+                command: call_command,
+            }) => match call_command {
+                crate::local::CallCommand::Status
+                | crate::local::CallCommand::Answer {
+                    handler: crate::local::CallHandlerChoice::Person,
+                    ..
+                }
+                | crate::local::CallCommand::Decline { .. }
+                | crate::local::CallCommand::Hangup { .. }
+                | crate::local::CallCommand::SendDtmf { .. }
+                | crate::local::CallCommand::SetAudioRoute { .. } => true,
+                crate::local::CallCommand::Answer {
+                    handler: crate::local::CallHandlerChoice::Agent { instruction },
+                    ..
+                } => instruction.trim().is_empty(),
+                crate::local::CallCommand::Place {
+                    number,
+                    handler: crate::local::CallHandlerChoice::Person,
+                } => crate::calls::emergency::normalize_dial_number(number)
+                    .is_ok_and(|dial| crate::calls::emergency::is_emergency_number(&dial, &[])),
+                _ => false,
+            },
+            LocalDaemonRequest::RespondToInteraction(respond) => {
+                respond.interaction_id.starts_with("call-ring-")
+                    && matches!(
+                        respond.choice_id.as_str(),
+                        "answer" | "decline" | "agent_answers"
+                    )
+                    && respond
+                        .custom_reply
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+            }
+            _ => false,
+        };
         if allowed_while_locked {
             return Ok(());
         }
@@ -178,6 +244,7 @@ impl CommandRouter {
         &self,
         command: KernelCommand,
         request: LocalDaemonRequest,
+        notify_resource_changes: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         if let LocalDaemonRequest::RequestKernelSudo(sudo_request) = &request {
             crate::runtime::kernel_runtime_role_policy::ensure_public_request_allowed(
@@ -229,20 +296,30 @@ impl CommandRouter {
                 &self.config_projection.snapshot(),
                 &request,
             )?;
-            if command.caller.connection_class
-                != Some(crate::local::KernelConnectionClass::ExternalAgent)
+            // Row 1162: an owner's agent follows other Rooms' agents from its shell as an external
+            // agent does (subscribe, then wait), under its run's reach identity.
+            let origin = if let Some(reach) = command
+                .reach_caller_id()
+                .and_then(|id| self.runtime_state.reach_for_id(&id))
             {
+                reach.origin()
+            } else if command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent)
+            {
+                let grant = self
+                    .runtime_state
+                    .access_grant_summary(&command.caller.caller_id)
+                    .ok_or_else(|| {
+                        crate::runtime::kernel_access::error("grant revoked or expired")
+                    })?;
+                crate::runtime::kernel_gateway::Origin {
+                    grant_id: grant.grant_id.clone(),
+                    harness: crate::runtime::kernel_gateway::harness_name(&grant),
+                }
+            } else {
                 return Err(crate::runtime::kernel_access::error(
-                    "outside event subscriptions require a local external access grant",
+                    "outside event subscriptions need a local external access grant or an agent of the kernel's owner",
                 ));
-            }
-            let grant = self
-                .runtime_state
-                .access_grant_summary(&command.caller.caller_id)
-                .ok_or_else(|| crate::runtime::kernel_access::error("grant revoked or expired"))?;
-            let origin = crate::runtime::kernel_gateway::Origin {
-                grant_id: grant.grant_id.clone(),
-                harness: crate::runtime::kernel_gateway::harness_name(&grant),
             };
             return self
                 .kernel_gateway
@@ -340,6 +417,17 @@ impl CommandRouter {
         };
         let view_user_id =
             request_room_member_user_id(&self.runtime_state, &command, &request, &caller_user_id);
+        if !notify_resource_changes
+            && matches!(
+                &request,
+                LocalDaemonRequest::SyncPersonDoc(sync)
+                    if sync.after == u64::MAX && sync.entries.is_empty()
+            )
+        {
+            let result = self.person_doc_feed_sequence(&command);
+            log_command_completed(&command_trace, &result);
+            return result;
+        }
         if command.caller.connection_class == Some(crate::local::KernelConnectionClass::Terminal) {
             if let LocalDaemonRequest::RespondToInteraction(answer) = &request {
                 if self

@@ -93,6 +93,7 @@ impl KernelRuntimeState {
         if self.owned.kernel_browser_host.reclaim_idle_takeovers() {
             self.schedule_agent_lifecycle_sweep();
         }
+        self.owned.kernel_browser_host.schedule_idle_browser_reap();
         let now = crate::session::unix_epoch_ms();
         let next = self
             .owned
@@ -127,9 +128,14 @@ impl KernelRuntimeState {
             tracing::warn!(%error, "MP-08/MP-10/MP-11: dev App binding failed; retrying after the next maintenance pass");
         }
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.app_control()
-            .lifecycle()
-            .schedule_recovery(tokio::runtime::Handle::current());
+        {
+            if crate::runtime::app_memory_pressure::is_under_memory_pressure() {
+                self.evict_idle_app("", "").await;
+            }
+            self.app_control()
+                .lifecycle()
+                .schedule_recovery(tokio::runtime::Handle::current());
+        }
         let now_ms = crate::session::unix_epoch_ms();
         progress.stage(
             "sweep stale terminal attachments",
@@ -400,6 +406,12 @@ impl KernelRuntimeState {
             .await;
     }
 
+    /// Resolves when something wakes the App event pump, so its pass runs at the
+    /// one-second floor and not at the next idle tick.
+    pub(crate) async fn wait_for_app_event_wake(&self) {
+        self.app_control().event_pump().woken().await;
+    }
+
     /// Resolves when an App starts that an agent's tool listing left out, so
     /// the pump refreshes that agent's catalog at once.
     pub(crate) async fn wait_for_started_app_refreshes(&self) {
@@ -533,7 +545,11 @@ impl KernelRuntimeState {
                     .clone(),
             );
         }
+        crate::shutdown::stage("camera viewfinder");
+        let device = self.owned.device.clone();
+        let _ = tokio::task::spawn_blocking(move || device.stop_camera_preview()).await;
         crate::shutdown::stage("Files transfers and records");
+        self.folder_syncs.shutdown();
         self.peer_file_watches.shutdown();
         let files = self.file_transfers.clone();
         let files_shutdown = tokio::spawn(async move { files.shutdown().await });

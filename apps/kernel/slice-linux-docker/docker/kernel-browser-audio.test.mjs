@@ -1,0 +1,138 @@
+// Row 1347: per-tab remote browser audio hub, host wiring, launch allowlist, and policy exemption tests.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { BrowserAudioHub, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
+import { scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { launchArguments } from "./kernel-browser-process.mjs";
+import { admitComputerMutation, EXTENSIONS_REFUSED } from "./kernel-browser-policy.mjs";
+import { TAB_AUDIO_OFFSCREEN_PATH, TAB_GROUPS_EXTENSION_ID } from "./kernel-browser-tab-groups.mjs";
+
+test("Row 1347: BrowserAudioHub ref-counts capture per target, fans out frames, and stops capture when last viewer leaves", async () => {
+  const started = [];
+  const stopped = [];
+  const hub = new BrowserAudioHub({
+    startCapture: async target => {
+      started.push(target);
+      return { codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 };
+    },
+    stopCapture: async target => { stopped.push(target); },
+  });
+
+  const sub1 = await hub.subscribe({ tab_id: "tab-1", target_id: "target-a", generation: 2 });
+  const sub2 = await hub.subscribe({ tab_id: "tab-1", target_id: "target-a", generation: 2 });
+  assert.deepEqual(started, ["target-a"], "two viewers on the same tab share one capture");
+  assert.equal(sub1.codec, "opus");
+  assert.equal(sub1.sample_rate_hz, 48_000);
+  assert.equal(hub.hasTab("tab-1"), true);
+
+  const wait1 = hub.next({ subscription_id: sub1.subscription_id, wait_ms: 2_000 });
+  const wait2 = hub.next({ subscription_id: sub2.subscription_id, wait_ms: 2_000 });
+  hub.onCaptureEvent({
+    op: "frame",
+    target: "target-a",
+    seq: 1,
+    timestamp_us: 20_000,
+    duration_us: 20_000,
+    codec: "opus",
+    sample_rate_hz: 48_000,
+    channels: 2,
+    data_base64: "T3B1cw==",
+  });
+
+  const [r1, r2] = await Promise.all([wait1, wait2]);
+  assert.equal(r1.frames.length, 1);
+  assert.equal(r2.frames.length, 1);
+  assert.equal(r1.frames[0].data_base64, "T3B1cw==");
+  assert.equal(r2.frames[0].data_base64, "T3B1cw==");
+  assert.equal(r1.ended, false);
+
+  assert.equal(await hub.unsubscribe(sub1.subscription_id), true);
+  assert.deepEqual(stopped, [], "capture stays live while the second viewer remains subscribed");
+  assert.equal(hub.hasTab("tab-1"), true);
+
+  assert.equal(await hub.unsubscribe(sub2.subscription_id), true);
+  assert.deepEqual(stopped, ["target-a"], "capture stops when the last viewer unsubscribes");
+  assert.equal(hub.hasTab("tab-1"), false);
+});
+
+test("Row 1347: BrowserAudioHub bounds per-viewer queue, drops oldest frames on lag, and wakes waiters on tab retirement", async () => {
+  const stopped = [];
+  const hub = new BrowserAudioHub({
+    startCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopCapture: async target => { stopped.push(target); },
+  });
+
+  const sub = await hub.subscribe({ tab_id: "tab-2", target_id: "target-b", generation: 1 });
+  for (let seq = 1; seq <= MAX_BUFFERED_AUDIO_FRAMES + 5; seq++) {
+    hub.onCaptureEvent({
+      op: "frame",
+      target: "target-b",
+      seq,
+      timestamp_us: seq * 20_000,
+      duration_us: 20_000,
+      codec: "opus",
+      sample_rate_hz: 48_000,
+      channels: 2,
+      data_base64: Buffer.from(`f${seq}`).toString("base64"),
+    });
+  }
+
+  const batch = await hub.next({ subscription_id: sub.subscription_id, wait_ms: 0 });
+  assert.equal(batch.dropped, 5, "overflow drops oldest 5 frames instead of growing memory");
+  assert.equal(batch.frames[0].seq, 6);
+
+  // Drain remaining frames then park and verify tab retirement wakes waiter cleanly with ended=true.
+  while ((await hub.next({ subscription_id: sub.subscription_id, wait_ms: 0 })).frames.length > 0) {}
+  const parked = hub.next({ subscription_id: sub.subscription_id, wait_ms: 5_000 });
+  await hub.retireTarget("target-b", "tab_closed");
+  const end = await parked;
+  assert.equal(end.ended, true);
+  assert.equal(end.reason, "tab_closed");
+  assert.deepEqual(stopped, ["target-b"]);
+});
+
+test("Row 1347: launchArguments allowlists only the pinned component extension id and audio ops run on the bridge lane", () => {
+  const args = launchArguments("/tmp/profile", true);
+  assert.ok(
+    args.includes(`--allowlisted-extension-id=${TAB_GROUPS_EXTENSION_ID}`),
+    "Chromium must allowlist only the pinned kernel tab-groups extension id for tabCapture",
+  );
+  for (const op of ["audio_subscribe", "audio_next", "audio_unsubscribe"]) {
+    assert.deepEqual(
+      scheduleHostRequest({ method: "host.browser", params: { op } }),
+      { kind: "bridge" },
+      `${op} must not block browser input or display barriers`,
+    );
+  }
+});
+
+test("Row 1347: admitComputerMutation exempts only the kernel's pinned audio offscreen document while keeping other extensions fenced", async () => {
+  const makeHost = targets => ({
+    chromium: { child: { exitCode: null, signalCode: null } },
+    browser: {
+      ensureConnection: async () => ({
+        isOpen: () => true,
+        send: async method => method === "Target.getTargets" ? { targetInfos: targets } : {},
+      }),
+    },
+  });
+
+  const withPinnedOffscreen = makeHost([
+    { type: "page", url: "https://example.com/" },
+    { type: "background_page", url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}${TAB_AUDIO_OFFSCREEN_PATH}` },
+  ]);
+  await assert.doesNotReject(
+    admitComputerMutation(withPinnedOffscreen, { _agent_input: true, op: "input" }),
+    "kernel's own pinned audio offscreen document must not block computer input",
+  );
+
+  const withForeignExtensionBg = makeHost([
+    { type: "page", url: "https://example.com/" },
+    { type: "background_page", url: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/offscreen.html" },
+  ]);
+  await assert.rejects(
+    admitComputerMutation(withForeignExtensionBg, { _agent_input: true, op: "input" }),
+    new RegExp(EXTENSIONS_REFUSED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    "foreign extension background_page must stay fenced",
+  );
+});

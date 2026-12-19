@@ -6,6 +6,7 @@ use crate::runtime::external_response::{project_response_value, redact_secret_va
 pub(super) struct OutboundBoundary {
     runtime: crate::runtime::state::KernelRuntimeState,
     peer: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
+    access_job_token: Option<zeroize::Zeroizing<String>>,
     grant: Arc<std::sync::Mutex<Option<String>>>,
     connection: Arc<Mutex<ConnectionState>>,
 }
@@ -19,12 +20,14 @@ impl OutboundBoundary {
     pub(super) fn new(
         runtime: crate::runtime::state::KernelRuntimeState,
         peer: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
+        access_job_token: Option<zeroize::Zeroizing<String>>,
         grant: Arc<std::sync::Mutex<Option<String>>>,
         connection: Arc<Mutex<ConnectionState>>,
     ) -> Self {
         Self {
             runtime,
             peer,
+            access_job_token,
             grant,
             connection,
         }
@@ -50,7 +53,14 @@ impl OutboundBoundary {
     {
         let mut payload = payload;
         let closing = matches!(&payload, Payload::Control(Message::Close(_)));
-        if !closing && !unix_access::delivery_live(&self.runtime, self.peer.as_ref(), &self.grant) {
+        if !closing
+            && !unix_access::delivery_live(
+                &self.runtime,
+                self.peer.as_ref(),
+                self.access_job_token.as_deref().map(String::as_str),
+                &self.grant,
+            )
+        {
             self.runtime.pump_kernel_access();
             let request = match &payload {
                 Payload::Frame(KernelOutgoingFrame::Response { request_id, .. }) => {

@@ -239,6 +239,18 @@ pub struct KernelAccessStatusReason {
     pub message: String,
 }
 
+/// Protocol 1040: one kernel an active access grant or owner-agent reach already covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelAccessCoveredKernel {
+    pub kernel_id: String,
+    pub name: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<GatewayKernelVia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<GatewayKernelStatus>,
+}
+
 /// Protocol 938: one holder identity's access, never another process's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelAccessStatus {
@@ -259,6 +271,11 @@ pub struct KernelAccessStatus {
     pub follows: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<KernelAccessStatusReason>,
+    /// Protocol 1040: the kernels this grant or owner-agent reach already covers
+    /// (this kernel and every owner/paired/managed kernel reached through the gateway),
+    /// with why each is covered. Absent when access is not granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernels: Vec<KernelAccessCoveredKernel>,
 }
 
 /// Protocol 641: a process the grant already covers asks the grant to go on covering a
@@ -279,6 +296,31 @@ pub struct CoveredProcess {
     pub pid: u32,
     pub start: u64,
     pub executable: String,
+}
+
+/// Protocol 1040 (row 819): a covered agent covers a scheduled job it set up
+/// (launchd, cron, systemd timer) under its grant or reach identity. Over the
+/// Unix socket only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverKernelAccessJobRequest {
+    pub name: String,
+}
+
+/// Protocol 1040 (row 819): a scheduled job covered by a grant or reach identity.
+/// `file` is the mode-0600 file the scheduled job passes via `CHARIOX_ACCESS_JOB_FILE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoveredJob {
+    pub job_id: String,
+    pub name: String,
+    pub file: String,
+}
+
+/// Protocol 1040 (row 819): public metadata of a covered scheduled job listed on a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoveredJobSummary {
+    pub job_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +363,9 @@ pub struct KernelAccessGrant {
     /// Protocol 641: the live background processes the grant covers by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covered: Vec<CoveredProcess>,
+    /// Protocol 1041 (row 819): the scheduled jobs the grant covers by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered_jobs: Vec<CoveredJobSummary>,
     /// Protocol 1040: the durable identity that backs this grant when durable re-attach is approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_identity_id: Option<String>,

@@ -222,6 +222,7 @@ fn account_copy_recipient_protocol_710_peer_274_snapshot_and_hash() {
             account_profile: "work".into(),
             label: "Work".into(),
         }],
+        unavailable_peers: Vec::new(),
     };
     let mut metadata: chariox_relay::protocol::RelayProviderAccountSummary =
         serde_json::from_value(serde_json::json!({
@@ -261,6 +262,31 @@ fn provider_account_auth_error_shape_is_versioned() {
     assert_eq!(actual, expected);
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&actual).unwrap())),
-        "cdba6d919f6700e18ff0c3da43084e831ecac72ed741ebb1b2ce2e7c6ad8dcf2"
+        "b1854abca69c1442e2d47c517bc81ebfbb733997abc6d172947f4f014a5a6b34"
     );
+}
+
+#[test]
+fn provider_account_copy_offers_reports_unavailable_peers_when_present() {
+    let response = LocalDaemonResponse::ProviderAccountCopyOffers {
+        offers: Vec::new(),
+        unavailable_peers: vec![
+            crate::provider_account_copy::ProviderAccountCopyUnavailablePeer {
+                machine_id: "machine-bad".into(),
+                kernel_ids: vec!["kernel-bad".into()],
+                peer_label: "lima-phoneusb".into(),
+                code: "provider_account_copy_unavailable".into(),
+                message:
+                    "Could not check accounts on lima-phoneusb; reconnect lima-phoneusb and retry."
+                        .into(),
+            },
+        ],
+    };
+    let wire = serde_json::to_value(&response).unwrap();
+    assert_eq!(
+        wire["ProviderAccountCopyOffers"]["unavailable_peers"][0]["peer_label"],
+        "lima-phoneusb"
+    );
+    let roundtrip: LocalDaemonResponse = serde_json::from_value(wire).unwrap();
+    assert_eq!(roundtrip, response);
 }

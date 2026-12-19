@@ -5,14 +5,30 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
+from kiosk_proximity import Proximity
+from kiosk_screen import ScreenGuard
+from kiosk_toplevel import ToplevelWatcher
+from kiosk_wifi import WifiPanel
+
+Atspi = None
+
+
+def _ensure_atspi():
+    global Atspi
+    if Atspi is None:
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi as _Atspi
+        _Atspi.init()
+        Atspi = _Atspi
+    return Atspi
 
 
 def splash():
@@ -37,6 +53,10 @@ def splash():
         #clock { font: bold 18px Sans; margin: 12px 32px; }
         button { background: #262e40; color: white; border: 0; border-radius: 24px;
                  padding: 14px 40px; box-shadow: none; text-shadow: none; }
+        #wifi button, #wifi entry, #wifi combobox { padding: 8px 14px; min-height: 36px;
+            font-size: 17px; border-radius: 16px; }
+        #wifi button:disabled { background: #171d29; color: #b7c8e3; }
+        #wifi entry { background: #f2f5fa; color: #0d0f14; }
         button:active { background: #414e69; }
     """)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -64,11 +84,21 @@ def splash():
     return window, box
 
 
-def show_offline(box, manual):
+def wifi_gesture(window, show):
+    gesture = Gtk.GestureDrag.new(window)
+    gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    gesture.connect("drag-end", lambda _, dx, dy: show() if dy > 72 and dy > abs(dx) else None)
+    return gesture
+
+
+def show_offline(box, manual, show):
     # Until the delay expires there is no button to focus, activate or announce.
     box.add(Gtk.Label(label="No connection yet"))
     retry = Gtk.Button(label="Retry", halign=Gtk.Align.CENTER)
     retry.connect("clicked", manual)
+    wifi = Gtk.Button(label="Wi-Fi", halign=Gtk.Align.CENTER)
+    wifi.connect("clicked", lambda _: show())
+    box.add(wifi)
     box.add(retry)
     box.show_all()
 
@@ -102,6 +132,18 @@ def interactive(page):
     return False
 
 
+def visible_document(app):
+    # A provider can open a second window. The first document in the tree
+    # may still be showing behind the active window.
+    for i in range(app.get_child_count()):
+        window = app.get_child_at_index(i)
+        if window and window.get_state_set().contains(Atspi.StateType.ACTIVE):
+            return document(window)
+    if app.get_child_count() == 1:
+        return document(app)
+    return None
+
+
 def loaded(pid):
     # Inspect only the visible top-level document in this browser. The address bar can
     # retain the requested HTTPS URL even when the actual document is chrome-error://.
@@ -109,7 +151,7 @@ def loaded(pid):
     for i in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(i)
         if app and app.get_process_id() == pid:
-            page = document(app)
+            page = visible_document(app)
             if page and not page.get_state_set().contains(Atspi.StateType.BUSY):
                 uri = page.get_document_attribute_value("URI") or ""
                 if uri.startswith("chrome-error:"):
@@ -117,6 +159,124 @@ def loaded(pid):
                 if uri.startswith("https://") and interactive(page):
                     return True
     return None
+
+
+def wifi_requested(source, pid, origin):
+    # Only an open gesture from a visible button in our top-level app. No
+    # access to field values, no browser commands and no listener on a port.
+    if source.get_process_id() != pid or source.get_role() != Atspi.Role.PUSH_BUTTON:
+        return False
+    if source.get_attributes().get("id") not in ("chariox-wifi-settings", "chariox-wifi-quick"):
+        return False
+    if not source.get_state_set().contains(Atspi.StateType.SHOWING):
+        return False
+    page = source.get_parent()
+    while page and page.get_role() != Atspi.Role.DOCUMENT_WEB:
+        page = page.get_parent()
+    if not page or page != visible_document(source.get_application()):
+        return False
+    current = urlsplit(page.get_document_attribute_value("URI") or "")
+    return current.scheme == origin.scheme == "https" and current.netloc == origin.netloc
+
+
+def watch_wifi(pid, url, covers):
+    origin = urlsplit(url)
+    active = None
+
+    def close():
+        nonlocal active
+        if active:
+            active.destroy()
+            active = None
+
+    def expanded(event, *_):
+        nonlocal active
+        if not event.detail1 or active or any(cover.get_visible() for cover in covers):
+            return
+        try:
+            if not wifi_requested(event.source, pid, origin):
+                return
+        except (GLib.Error, ValueError):
+            return  # The document may have gone away during navigation.
+        active, box = splash()
+        box.hide()
+        Layer.set_exclusive_zone(active, 0)
+        panel = WifiPanel(close, close)
+        box.get_parent().add(panel)
+        active.connect("key-press-event", lambda _, key: panel.key(key))
+        panel.request()
+
+    listener = Atspi.EventListener.new(expanded)
+    event = "object:state-changed:expanded"
+    listener.register(event)
+
+    def dispose():
+        listener.deregister(event)
+        close()
+
+    return dispose
+
+
+def sign_in_control(pid, url, covers):
+    # The app window has no browser controls. Keep a way home on provider pages
+    # and Chromium's blocked-page document, without reading any page content.
+    home = urlsplit(url)
+    bar = Gtk.Window()
+    Layer.init_for_window(bar)
+    Layer.set_layer(bar, Layer.Layer.OVERLAY)
+    Layer.set_keyboard_mode(bar, Layer.KeyboardMode.NONE)
+    for edge in (Layer.Edge.TOP, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+        Layer.set_anchor(bar, edge, True)
+    Layer.auto_exclusive_zone_enable(bar)
+    button = Gtk.Button(label="Return to Chariox")
+    # The browser scales CSS pixels, while the compositor uses logical pixels.
+    inset = parse_qs(home.query).get("top_inset", ["0"])[0]
+    if inset.isdecimal() and len(inset) <= 3 and int(inset) <= 128:
+        button.set_margin_top(round(int(inset) * float(os.getenv("CHARIOX_KIOSK_PAGE_SCALE") or 1)))
+    # Use the same profile and managed URL as a normal kiosk window close.
+    button.connect("clicked", lambda _: Gtk.main_quit())
+    bar.add(button)
+    button.show()
+
+    def update(*_):
+        # Exclusive bars can sit above other overlays on phoc.
+        if any(cover.get_visible() for cover in covers):
+            bar.hide()
+            return False
+        try:
+            desk = Atspi.get_desktop(0)
+            for i in range(desk.get_child_count()):
+                app = desk.get_child_at_index(i)
+                if not app or app.get_process_id() != pid:
+                    continue
+                page = visible_document(app)
+                uri = page.get_document_attribute_value("URI") if page else None
+                current = urlsplit(uri or "")
+                # Keep recovery on same-origin login routes and browser errors.
+                # Only the managed app itself should occupy the entire display.
+                in_app = (current.scheme == home.scheme and current.netloc == home.netloc
+                          and current.path.rstrip("/") in (home.path.rstrip("/"), "/terminal")
+                          and not current.path.startswith(("/auth/", "/cdn-cgi/")))
+                bar.set_visible(not in_app)
+                break
+        except (GLib.Error, ValueError):
+            bar.show()  # A window in transition must still have a way home.
+        return False
+
+    def changed(event, *_):
+        try:
+            if event.source.get_process_id() == pid:
+                GLib.idle_add(update)
+        except GLib.Error:
+            return  # The source document was already replaced.
+
+    for cover in covers:
+        cover.connect("notify::visible", update)
+    listener = Atspi.EventListener.new(changed, None)
+    for event in ("document:load-complete", "document:reload", "window:activate", "window:destroy"):
+        listener.register(event)
+    update()
+    return listener
 
 
 def stop(child):
@@ -138,11 +298,19 @@ def destination_ready(result):
 
 def start(command):
     window, box = splash()
+    proximity = Proximity()
+    screen = ScreenGuard()
+    covers = (proximity.window, screen.window)
     offline_at = time.monotonic() + 30
-    Atspi.init()
+    use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command
     url = command[1].removeprefix("--app=")
-    browser = probe = None
+    browser = probe = listener = unwatch = watcher = None
+    if use_atspi:
+        _ensure_atspi()
+    else:
+        watcher = ToplevelWatcher(url)
     next_try = ready_since = deadline = 0
+    recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
     def manual(_button):
         nonlocal next_try, probe, browser
@@ -151,25 +319,72 @@ def start(command):
         browser = probe = None
         next_try = 0
 
+    panel = None
+
+    def leave():
+        nonlocal panel
+        if panel:
+            panel.destroy()
+            panel = None
+            Layer.set_exclusive_zone(window, -1)
+            box.show_all()
+
+    def joined():
+        nonlocal next_try
+        leave()
+        next_try = 0
+
+    def show():
+        nonlocal panel
+        if panel is None:
+            box.hide()
+            # Give the compositor's on-screen keyboard its reserved space.
+            Layer.set_exclusive_zone(window, 0)
+            panel = WifiPanel(leave, joined)
+            box.get_parent().add(panel)
+            panel.request()
+
+    window.connect("key-press-event", lambda _, event: panel.key(event) if panel else False)
+    gesture = wifi_gesture(window, show)
+
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
                 Gtk.main_quit()  # kiosk-session owns crash counting and relaunch.
                 return False
-            try:
-                status = loaded(browser.pid)
-            except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
-                status = None
+            if use_atspi:
+                try:
+                    status = loaded(browser.pid)
+                except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
+                    status = None
+            else:
+                status = watcher.browser_status()
             if status:
+                # A background reconnect must never redirect password keystrokes to Chromium.
+                if panel and panel.entry is not None:
+                    ready_since = 0
+                    return True
                 ready_since = ready_since or now
                 if now - ready_since >= .5:
+                    if use_atspi and parse_qs(urlsplit(url).query).get("local_wifi") == ["1"]:
+                        unwatch = watch_wifi(browser.pid, url, covers)
+                    if watcher is not None:
+                        watcher.close()
                     window.destroy()
+                    if use_atspi:
+                        listener = sign_in_control(browser.pid, url, covers)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
                     return False
             else:
                 ready_since = 0
+            # A blocked first redirect never reaches the interactive page that
+            # installs the normal return bar. Keep the error behind the cover.
+            if status is False and offline_at is not None and not recovery.get_parent():
+                recovery.connect("clicked", manual)
+                box.add(recovery)
+                recovery.show()
             if status is False or now >= deadline:
                 stop(browser)
                 browser = None
@@ -178,7 +393,14 @@ def start(command):
             if probe.poll() is not None:
                 result = probe.stdout.read()
                 if probe.returncode == 0 and destination_ready(result):
-                    browser = subprocess.Popen(command, env=dict(os.environ, ACCESSIBILITY_ENABLED="1"))
+                    child_env = dict(os.environ)
+                    if use_atspi:
+                        child_env["ACCESSIBILITY_ENABLED"] = "1"
+                        child_env.pop("NO_AT_BRIDGE", None)
+                    else:
+                        child_env["ACCESSIBILITY_ENABLED"] = "0"
+                        child_env["NO_AT_BRIDGE"] = "1"
+                    browser = subprocess.Popen(command, env=child_env)
                     deadline = now + 30
                     ready_since = 0
                 else:
@@ -193,8 +415,11 @@ def start(command):
         # A successful probe followed by a slow login is still loading. Keep the
         # original deadline across automatic probe retries and failed navigations.
         if offline_at is not None and now >= offline_at and not browser:
-            show_offline(box, manual)
+            show_offline(box, manual, show)
+            if panel:
+                box.hide()
             offline_at = None
+            recovery.destroy()  # Retry now serves the same purpose.
         return True
 
     def advance():
@@ -210,6 +435,13 @@ def start(command):
     try:
         Gtk.main()
     finally:
+        if watcher is not None:
+            watcher.close()
+        if unwatch:
+            unwatch()
+        if panel:
+            panel.dispose()
+        screen.dispose()
         stop(probe)
         stop(browser)
 

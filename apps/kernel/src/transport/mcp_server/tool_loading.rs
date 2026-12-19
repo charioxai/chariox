@@ -62,10 +62,39 @@ pub(super) fn without_alias_twins(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToo
 
 const CLAUDE_SUB_AGENT_SERVER_INSTRUCTIONS: &str = "Chariox runtime tools. Your inbox tools (chariox.events.inbox, chariox.events.ack, chariox.events.blocked) are loaded. Every other Chariox tool is loaded on demand: load it with ToolSearch before use, by purpose or with `select:mcp__chariox__chariox_<name with dots as underscores>`, for example `select:mcp__chariox__chariox_send_agent_message`. Waiting (chariox.events.yield, process, timer), messages to other agents (chariox.send_agent_message) and Vault-filled commands (chariox.vault.use_env) are the ones a worker most often needs.";
 
+const CLAUDE_ASSISTANT_SERVER_INSTRUCTIONS: &str = "Chariox assistant tools: chariox.ui_invoke (call directly for app.open with \"messages\", \"phone\", \"browser\", \"files\", \"notifications\", \"contacts\", \"store\", or app.open_installed), chariox.list_extensions, chariox.request_extension, and chariox.load_kernel_browser are already loaded—call them directly without ToolSearch. Load any other Chariox tool (for example chariox.ui_catalog, chariox.messages.list_threads, chariox_kernel_request, chariox.events.inbox) with ToolSearch before use, by purpose or `select:mcp__chariox__chariox_<name with dots as underscores>`, several per call.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolLoadingRole {
+    Agent,
+    SubAgent,
+    Assistant,
+}
+
+impl ToolLoadingRole {
+    pub(super) fn for_run(run: &crate::provider::RuntimeProviderRun) -> Self {
+        if run.is_assistant() {
+            Self::Assistant
+        } else if run.is_sub_agent() {
+            Self::SubAgent
+        } else {
+            Self::Agent
+        }
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::SubAgent => "sub_agent",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
 /// How one Claude Code run loads the runtime tools.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClaudeLoading {
-    sub_agent: bool,
+    role: ToolLoadingRole,
 }
 
 impl ClaudeLoading {
@@ -76,22 +105,21 @@ impl ClaudeLoading {
     ) -> Option<Self> {
         let run = router.runtime_mcp_provider_run(auth_token)?;
         (run.adapter_key() == "claude").then(|| Self {
-            sub_agent: run.is_sub_agent(),
+            role: ToolLoadingRole::for_run(&run),
         })
     }
 
     pub(super) fn instructions(self) -> &'static str {
-        if self.sub_agent {
-            CLAUDE_SUB_AGENT_SERVER_INSTRUCTIONS
-        } else {
-            CLAUDE_SERVER_INSTRUCTIONS
+        match self.role {
+            ToolLoadingRole::Agent => CLAUDE_SERVER_INSTRUCTIONS,
+            ToolLoadingRole::SubAgent => CLAUDE_SUB_AGENT_SERVER_INSTRUCTIONS,
+            ToolLoadingRole::Assistant => CLAUDE_ASSISTANT_SERVER_INSTRUCTIONS,
         }
     }
 
     pub(super) fn loads_upfront(self, tool_name: &str) -> bool {
-        let role = if self.sub_agent { "sub_agent" } else { "agent" };
         [
-            upfront_names("claude", role),
+            upfront_names("claude", self.role.as_str()),
             upfront_names("claude", "workflow_turn"),
         ]
         .iter()
@@ -110,11 +138,16 @@ mod tests {
             if spec.name == crate::transport::runtime_tools::AGENT_APP_ACTION_TOOL_QUALIFIED {
                 continue;
             }
-            for sub_agent in [false, true] {
+            for role in [
+                ToolLoadingRole::Agent,
+                ToolLoadingRole::SubAgent,
+                ToolLoadingRole::Assistant,
+            ] {
                 assert!(
-                    ClaudeLoading { sub_agent }.loads_upfront(&spec.name),
-                    "{} is deferred",
-                    spec.name
+                    ClaudeLoading { role }.loads_upfront(&spec.name),
+                    "{} is deferred for {:?}",
+                    spec.name,
+                    role
                 );
             }
         }

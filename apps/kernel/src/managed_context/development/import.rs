@@ -850,6 +850,7 @@ pub(super) fn import_development_context_with_options(
                 publication_id: publication_id.clone(),
                 archive_sha256: request.expected_archive_sha256.to_ascii_lowercase(),
                 project_id: request.expected_project_id.clone(),
+                project_name: result.manifest.project_name.clone(),
                 destination_root: control_destination_root.clone(),
                 primary_repository_id: result.primary_repository_id.clone(),
                 source_repository_binding_sha256s: result
@@ -1943,6 +1944,7 @@ fn validate_publication_receipt(
             "development context publication receipt does not match the import",
         ));
     }
+    validate_optional_project_name(receipt.project_name.as_deref())?;
     if let Some(expected) = request.expected_source_repositories.as_deref() {
         let expected_binding_sha256s = expected
             .iter()

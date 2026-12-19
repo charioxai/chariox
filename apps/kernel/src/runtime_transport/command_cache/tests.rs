@@ -747,25 +747,25 @@ fn a_typed_wifi_password_or_sim_pin_never_enters_the_persisted_fingerprint() {
         assert!(should_persist_completed_result(&fingerprint));
         CommandResultCache::request_hash_for_test(&fingerprint)
     };
-    let join = |ssid: &str, password: &str| {
-        hash(
-            serde_json::json!({"op": "wifi", "action": "connect", "ssid": ssid, "password": password}),
-        )
+    // A plaintext join must fail before any fingerprint or receipt can be made.
+    for password in ["fake-password-1", "fake-password-2"] {
+        let invalid = serde_json::json!({"Device": {"command": {
+            "op": "wifi", "action": "connect", "ssid": "Home", "password": password
+        }}});
+        let err = serde_json::from_value::<LocalDaemonRequest>(invalid).unwrap_err();
+        assert!(!err.to_string().contains(password));
+    }
+    let join = |ssid: &str, id: &str| {
+        hash(serde_json::json!({"op":"wifi","action":"connect","ssid":ssid,"password_ref":id}))
     };
     let unlock =
         |pin: &str| hash(serde_json::json!({"op": "mobile", "action": "unlock_sim", "pin": pin}));
 
-    assert_eq!(
-        join("Home", "fake-password-1"),
-        join("Home", "fake-password-2")
-    );
     assert_eq!(unlock("0000"), unlock("9999"));
-    // What is not secret still tells two requests apart.
-    assert_ne!(
-        join("Home", "fake-password-1"),
-        join("Cafe", "fake-password-1")
-    );
-    assert_ne!(join("Home", "fake-password-1"), unlock("0000"));
+    // The selected entry ID and SSID are public parts of the request identity.
+    assert_ne!(join("Home", "entry-a"), join("Home", "entry-b"));
+    assert_ne!(join("Home", "entry-a"), join("Cafe", "entry-a"));
+    assert_ne!(join("Home", "entry-a"), unlock("0000"));
     // The at-most-once receipt of a gateway request binds the request the same way.
     let receipt = |pin: &str| {
         let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({

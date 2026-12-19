@@ -1,12 +1,14 @@
 //! Kernel dictation: speech-to-text on the kernel the person is connected to.
 //!
 //! Recordings arrive as 16 kHz mono PCM and are never stored. The kernel runs
-//! whisper.cpp locally or sends a WAV to the selected speech service using the
+//! the selected model locally or sends a WAV to the selected speech service using the
 //! authenticated user’s Vault key. The local model downloads only on first use.
 mod audio;
 mod catalog;
 mod download;
 mod engine;
+pub mod languages;
+mod parakeet;
 mod remote;
 pub mod streaming;
 
@@ -18,16 +20,18 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::audio::pcm16_to_f32;
+pub(crate) use self::audio::{normalize_speech_pcm, prepare_local_samples};
+#[cfg(test)]
+pub(crate) use self::audio::{pcm16_to_f32, WHISPER_PAD_SAMPLES};
 use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
-use self::engine::Transcription;
-pub(crate) use self::engine::{is_language_code, SpeechEngine, WhisperEngine};
+pub(crate) use self::engine::Transcription;
+use self::engine::{SpeechEngine, WhisperEngine};
 pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, VadUtteranceStats, CALL_HANGOVER_FRAMES,
     CALL_MIN_SPEECH_FRAMES, CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES,
-    PARTIAL_WINDOW_BYTES,
+    PARTIAL_WINDOW_BYTES, REMOTE_MIN_PARTIAL_DELTA_BYTES,
 };
 use crate::error::DaemonError;
 use crate::local::{
@@ -35,8 +39,36 @@ use crate::local::{
     DictationStatus, DICTATION_SAMPLE_RATE_HZ,
 };
 
+pub(crate) fn phone_runtime() -> Option<PathBuf> {
+    std::env::var_os("CHARIOX_PHONE_STT_RUNTIME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
 const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
+const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
+const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
+
+/// Filters remote-saved language choices down to Parakeet's 25 supported languages for phone calls.
+pub(crate) fn parakeet_call_languages(
+    languages: languages::RecognitionLanguages,
+) -> languages::RecognitionLanguages {
+    match languages {
+        languages::RecognitionLanguages::Only(codes) => {
+            let supported: Vec<String> = codes
+                .into_iter()
+                .filter(|code| parakeet::is_supported(code))
+                .collect();
+            if supported.is_empty() {
+                languages::RecognitionLanguages::Auto
+            } else {
+                languages::RecognitionLanguages::Only(supported)
+            }
+        }
+        languages::RecognitionLanguages::Auto => languages::RecognitionLanguages::Auto,
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,8 +76,10 @@ struct Settings {
     /// None migrates an already downloaded model or remote selection from earlier releases.
     configured: Option<bool>,
     service: DictationProvider,
-    /// The language each user chose; users without an entry get automatic detection.
-    languages: HashMap<String, String>,
+    /// True once the user explicitly selected a service via `SetService`.
+    service_explicit: bool,
+    /// Each person's recognition languages; without an entry, the phone's language.
+    recognition: HashMap<String, languages::LanguageChoice>,
 }
 
 enum Download {
@@ -59,6 +93,8 @@ struct Inner {
     settings: Settings,
     uploads: AudioUploads,
     partials: StreamingPartialTracker,
+    partial_slow_threshold: Duration,
+    partials_slow_until: Option<std::time::Instant>,
 }
 
 pub struct DictationService {
@@ -67,7 +103,7 @@ pub struct DictationService {
     engine: Arc<dyn SpeechEngine>,
     services: remote::SpeechServices,
     inner: Mutex<Inner>,
-    transcribing: tokio::sync::Semaphore,
+    transcribing: Arc<tokio::sync::Semaphore>,
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
 }
@@ -82,7 +118,19 @@ fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
 }
 
 impl DictationService {
+    /// Where this kernel keeps its speech model and dictation settings.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
+        if let Some(runtime) = phone_runtime() {
+            return Self::with_parts(
+                dir,
+                ModelSpec::parakeet(),
+                Arc::new(parakeet::Parakeet::new(runtime)),
+            );
+        }
         Self::with_parts(dir, ModelSpec::pinned(), Arc::new(WhisperEngine::default()))
     }
 
@@ -105,8 +153,10 @@ impl DictationService {
                 settings,
                 uploads: AudioUploads::default(),
                 partials: StreamingPartialTracker::default(),
+                partial_slow_threshold: PARTIAL_SLOW_THRESHOLD,
+                partials_slow_until: None,
             }),
-            transcribing: tokio::sync::Semaphore::new(1),
+            transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -133,16 +183,29 @@ impl DictationService {
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
-        self.handle_with_provider(owner, command, vault, self.selected_service())
+        let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
+        self.handle_with_resolution(owner, command, vault, provider, auto_selected, false)
             .await
     }
 
-    pub(crate) async fn handle_with_provider(
+    pub(crate) fn discard_device_screen_uploads(&self) -> usize {
+        let mut inner = self.lock();
+        let removed = inner.uploads.discard_device_screen();
+        let count = removed.len();
+        for (owner, upload_id) in removed {
+            inner.partials.clear(&owner, &upload_id);
+        }
+        count
+    }
+
+    pub(crate) async fn handle_with_resolution(
         self: &Arc<Self>,
         owner: &str,
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
+        from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
         let result = match command {
             DictationCommand::Status => Ok(DictationResult::Status {
@@ -156,7 +219,10 @@ impl DictationService {
             }
             DictationCommand::SetService { service } => self.set_service(owner, service),
             DictationCommand::ClearService => self.set_configured(owner, false),
-            DictationCommand::SetLanguage { language } => self.set_language(owner, language),
+            DictationCommand::SetLanguages {
+                languages,
+                auto_detect,
+            } => self.set_languages(owner, languages, auto_detect),
             DictationCommand::AppendAudio {
                 upload_id,
                 offset,
@@ -164,7 +230,13 @@ impl DictationService {
             } => {
                 let received_bytes = {
                     let mut inner = self.lock();
-                    match inner.uploads.append(owner, &upload_id, offset, &pcm_base64) {
+                    match inner.uploads.append_with_origin(
+                        owner,
+                        &upload_id,
+                        offset,
+                        &pcm_base64,
+                        from_device_screen,
+                    ) {
                         Ok(received) => {
                             if offset == 0 {
                                 inner.partials.clear(owner, &upload_id);
@@ -179,13 +251,19 @@ impl DictationService {
                         }
                     }
                 };
+                if offset == 0 {
+                    let (effective, _) = self.resolved_service(owner, vault.as_ref());
+                    self.prewarm_for_dictation(effective);
+                }
                 Ok(DictationResult::AudioAccepted {
                     upload_id,
                     received_bytes,
                 })
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
-                let partial = self.transcribe_partial(owner, &upload_id).await?;
+                let partial = self
+                    .transcribe_partial_with_provider(owner, &upload_id, vault.clone(), provider)
+                    .await?;
                 Ok(DictationResult::PartialTranscript {
                     text: partial.text,
                     stable_prefix: partial.stable_prefix,
@@ -194,22 +272,35 @@ impl DictationService {
                 })
             }
             DictationCommand::Transcribe { upload_id, .. } => {
-                self.transcribe_with_provider(owner, &upload_id, vault.clone(), provider)
-                    .await
+                self.transcribe_with_resolution(
+                    owner,
+                    &upload_id,
+                    vault.clone(),
+                    provider,
+                    auto_selected,
+                )
+                .await
             }
         }?;
         Ok(match result {
             DictationResult::Status { mut status } => {
-                if let Some(key) = status.vault_key.as_deref() {
-                    status.key_state = match read_key(vault.as_ref(), key) {
-                        Ok(_) => DictationKeyState::Saved,
-                        Err(DaemonError::RelayTransport { code, .. })
-                            if code == "dictation_vault_locked" =>
-                        {
-                            DictationKeyState::Locked
-                        }
-                        Err(_) => DictationKeyState::Missing,
-                    };
+                let (effective, effective_auto) = self.resolved_service(owner, vault.as_ref());
+                if effective_auto {
+                    status.service = effective;
+                    status.configured = true;
+                    status.vault_key = vault_key(owner, effective);
+                    status.key_state = DictationKeyState::Saved;
+                } else if status.service != DictationProvider::Local {
+                    status.key_state =
+                        match read_provider_key(owner, status.service, vault.as_ref()) {
+                            Ok(_) => DictationKeyState::Saved,
+                            Err(DaemonError::RelayTransport { code, .. })
+                                if code == "dictation_vault_locked" =>
+                            {
+                                DictationKeyState::Locked
+                            }
+                            Err(_) => DictationKeyState::Missing,
+                        };
                 }
                 DictationResult::Status { status }
             }
@@ -221,9 +312,127 @@ impl DictationService {
         self.lock().settings.service
     }
 
+    pub(crate) fn model_path(&self) -> PathBuf {
+        self.spec.path(&self.dir)
+    }
+
+    pub(crate) fn uses_parakeet(&self) -> bool {
+        self.spec.id == parakeet::ID
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_partial_slow_threshold(&self, threshold: Duration) {
+        self.lock().partial_slow_threshold = threshold;
+    }
+
+    pub(crate) fn warm_for_call(&self) {
+        if self.model_ready() {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            if let Err(error) = self.engine.warm(&self.model_path()) {
+                tracing::warn!(%error, "could not preload the speech model");
+            }
+            self.release_model_when_idle();
+        }
+    }
+
+    pub(crate) async fn recognize_caller(
+        self: &Arc<Self>,
+        kernel: &tokio::runtime::Handle,
+        samples: Vec<f32>,
+        languages: languages::RecognitionLanguages,
+    ) -> Result<Transcription, DaemonError> {
+        if !self.model_ready() {
+            return Err(refuse(
+                "calls_stt_model_missing",
+                "Download the local dictation model before answering by voice.",
+                false,
+            ));
+        }
+        let permit = self
+            .transcribing
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                refuse(
+                    "calls_stt_failed",
+                    "Speech recognition is shutting down.",
+                    true,
+                )
+            })?;
+        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        let result = kernel
+            .spawn_blocking(move || {
+                // Aborting a speculative turn cannot stop native inference. Hold its permit
+                // until it actually finishes so a resumed sentence never queues unbounded work.
+                let _permit = permit;
+                let heard = service
+                    .engine
+                    .transcribe(&service.model_path(), &samples, &languages);
+                service.release_model_when_idle();
+                heard
+            })
+            .await;
+        result
+            .map_err(|e| {
+                refuse(
+                    "calls_stt_failed",
+                    &format!("Speech recognition stopped: {e}"),
+                    true,
+                )
+            })?
+            .map_err(|message| refuse("calls_stt_failed", &message, true))
+    }
+
+    /// Quality-first service resolution: when the owner has not explicitly pinned a service and
+    /// dictation has not been cleared, an unlocked OpenAI key in Vault (dictation or shared Voice)
+    /// promotes dictation to OpenAI (`gpt-transcribe`) with clean local fallback on transient failure.
+    pub(crate) fn resolved_service(
+        &self,
+        owner: &str,
+        vault: Option<&crate::config::UserCredentialVaultConfig>,
+    ) -> (DictationProvider, bool) {
+        let (configured, selected, explicit) = {
+            let inner = self.lock();
+            (
+                inner.settings.configured,
+                inner.settings.service,
+                inner.settings.service_explicit,
+            )
+        };
+        if configured == Some(false) || explicit || selected != DictationProvider::Local {
+            return (selected, false);
+        }
+        if read_provider_key(owner, DictationProvider::Openai, vault).is_ok() {
+            return (DictationProvider::Openai, true);
+        }
+        (DictationProvider::Local, false)
+    }
+
     pub(crate) fn model_ready(&self) -> bool {
+        if self.uses_parakeet() {
+            return parakeet::ready(&self.model_path());
+        }
         std::fs::metadata(self.spec.path(&self.dir))
             .is_ok_and(|meta| meta.len() == self.spec.size_bytes)
+    }
+
+    /// True when an active upload holds only near-digital-zero audio (`<= -85 dBFS`, e.g.
+    /// `-96 dBFS` captured while PipeWire's default audio source is muted).
+    pub(crate) fn upload_is_silent(&self, owner: &str, upload_id: &str) -> bool {
+        const MUTED_SILENCE_DBFS: f32 = -85.0;
+        self.lock()
+            .uploads
+            .rms_dbfs(owner, upload_id)
+            .is_some_and(|rms| rms <= MUTED_SILENCE_DBFS)
+    }
+
+    /// Discards an upload whose recording came from a muted microphone so it does not linger.
+    pub(crate) fn discard_upload(&self, owner: &str, upload_id: &str) {
+        let mut inner = self.lock();
+        inner.partials.clear(owner, upload_id);
+        let _ = inner.uploads.take(owner, upload_id);
     }
 
     fn status(&self, owner: &str) -> DictationStatus {
@@ -256,7 +465,16 @@ impl DictationService {
             model_id: self.spec.id.clone(),
             model_size_bytes: self.spec.size_bytes,
             model,
-            language: inner.settings.languages.get(owner).cloned(),
+            languages: match inner.settings.recognition.get(owner) {
+                Some(choice) => choice.languages.clone(),
+                None => vec![languages::phone_language()],
+            },
+            auto_detect: inner
+                .settings
+                .recognition
+                .get(owner)
+                .is_some_and(|choice| choice.auto_detect),
+            languages_chosen: inner.settings.recognition.contains_key(owner),
         }
     }
 
@@ -281,34 +499,36 @@ impl DictationService {
         self.status(owner)
     }
 
-    fn set_language(
+    fn set_languages(
         &self,
         owner: &str,
-        language: Option<String>,
+        languages: Vec<String>,
+        auto_detect: bool,
     ) -> Result<DictationResult, DaemonError> {
-        if language
-            .as_deref()
-            .is_some_and(|code| !engine::is_language_code(code))
-        {
-            return Err(refuse(
-                "dictation_language_invalid",
-                "Choose a two-letter language code such as `en` or `es`, or none to detect it.",
-                false,
-            ));
-        }
+        let choice = languages::checked_choice(languages, auto_detect)
+            .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
         {
             let mut inner = self.lock();
             let mut next = inner.settings.clone();
-            match language {
-                Some(code) => next.languages.insert(owner.to_string(), code),
-                None => next.languages.remove(owner),
-            };
+            if self.uses_parakeet()
+                && next.service == DictationProvider::Local
+                && !choice.auto_detect
+            {
+                parakeet::validate(&choice.languages)
+                    .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
+            }
+            next.recognition.insert(owner.to_string(), choice);
             self.save_settings(&next)?;
             inner.settings = next;
         }
         Ok(DictationResult::Status {
             status: self.status(owner),
         })
+    }
+
+    /// What `owner`'s speech is recognized as.
+    pub fn recognition_languages(&self, owner: &str) -> languages::RecognitionLanguages {
+        languages::RecognitionLanguages::of(self.lock().settings.recognition.get(owner))
     }
 
     fn set_configured(
@@ -322,6 +542,7 @@ impl DictationService {
             next.configured = Some(configured);
             if !configured {
                 next.service = DictationProvider::Local;
+                next.service_explicit = false;
             }
             self.save_settings(&next)?;
             inner.settings = next;
@@ -341,6 +562,7 @@ impl DictationService {
             let mut next = inner.settings.clone();
             next.service = service;
             next.configured = Some(true);
+            next.service_explicit = true;
             self.save_settings(&next)?;
             inner.settings = next;
         }
@@ -369,18 +591,28 @@ impl DictationService {
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
-        self.transcribe_with_provider(owner, upload_id, vault, self.selected_service())
+        let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
+        self.transcribe_with_resolution(owner, upload_id, vault, provider, auto_selected)
             .await
     }
 
-    async fn transcribe_with_provider(
+    async fn transcribe_with_resolution(
         self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
     ) -> Result<DictationResult, DaemonError> {
-        if self.selected_service() != provider {
+        let service_changed = {
+            let inner = self.lock();
+            if auto_selected {
+                inner.settings.configured == Some(false) || inner.settings.service_explicit
+            } else {
+                inner.settings.service != provider
+            }
+        };
+        if service_changed {
             return Err(refuse("dictation_service_changed", "The dictation service changed while waiting for the Vault. Record again with the selected service.", true));
         }
 
@@ -399,13 +631,28 @@ impl DictationService {
                     .uploads
                     .take(owner, upload_id)
                     .map_err(audio_refusal)?,
-                inner.settings.languages.get(owner).cloned(),
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
             )
         };
+        let started = std::time::Instant::now();
+        let pcm_bytes = pcm.len();
+        let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
+        let rms_dbfs = (pcm16_rms_dbfs(&pcm) * 10.0).round() / 10.0;
         if pcm.len() < MIN_SPEECH_BYTES {
+            log_dictation_outcome(
+                provider_label(provider),
+                auto_selected,
+                None,
+                pcm_bytes,
+                duration_ms,
+                rms_dbfs,
+                started.elapsed().as_millis() as u64,
+                true,
+                Some("too_short"),
+            );
             return Ok(DictationResult::Transcript {
                 text: String::new(),
-                language: language.unwrap_or_default(),
+                language: language.label(),
             });
         }
         let _permit = self.transcribing.acquire().await.map_err(|_| {
@@ -415,92 +662,226 @@ impl DictationService {
                 true,
             )
         })?;
+        let local_attempted = Arc::new(std::sync::atomic::AtomicBool::new(
+            provider == DictationProvider::Local,
+        ));
+        let fallback_reason_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
         }
         let service = self.clone();
-        let key = vault_key(owner, provider);
+        let owner_owned = owner.to_owned();
+        let local_attempted_inner = local_attempted.clone();
+        let fallback_reason_inner = fallback_reason_slot.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
-                return service
+                if !engine::has_local_speech_pcm(&pcm) {
+                    return Ok(Transcription {
+                        text: String::new(),
+                        language: language.label(),
+                    });
+                }
+                let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
+                let heard = service
                     .engine
-                    .transcribe(
-                        &service.spec.path(&service.dir),
-                        &pcm16_to_f32(&pcm),
-                        language.as_deref(),
-                    )
-                    .map_err(|message| refuse("dictation_transcription_failed", &message, true));
+                    .transcribe(&service.spec.path(&service.dir), &samples, &language)
+                    .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
+                return Ok(heard);
             }
-            let key = read_key(
-                vault.as_ref(),
-                key.as_deref().expect("remote service has a Vault handle"),
-            )?;
-            let text = service
+            let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
+            let remote_languages = service.resolve_remote_languages(&pcm, &language);
+            match service
                 .services
-                .transcribe(provider, &key, &pcm, language.as_deref())?;
-            Ok(Transcription {
-                text,
-                language: language.unwrap_or_default(),
-            })
+                .transcribe(provider, &key, &pcm, &remote_languages)
+            {
+                Ok(text) => Ok(Transcription {
+                    text,
+                    language: remote_languages.label(),
+                }),
+                Err(remote_err)
+                    if auto_selected
+                        && service.model_ready()
+                        && fallback_error_code(&remote_err).is_some() =>
+                {
+                    *fallback_reason_inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        fallback_error_code(&remote_err).map(str::to_owned);
+                    local_attempted_inner.store(true, Ordering::SeqCst);
+                    service.model_use.fetch_add(1, Ordering::SeqCst);
+                    if !engine::has_local_speech_pcm(&pcm) {
+                        return Ok(Transcription {
+                            text: String::new(),
+                            language: language.label(),
+                        });
+                    }
+                    let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
+                    let heard = service
+                        .engine
+                        .transcribe(&service.spec.path(&service.dir), &samples, &language)
+                        .map_err(|message| {
+                            refuse("dictation_transcription_failed", &message, true)
+                        })?;
+                    Ok(heard)
+                }
+                Err(remote_err) => Err(remote_err),
+            }
         })
         .await;
-        if provider == DictationProvider::Local {
+        let used_local = local_attempted.load(Ordering::SeqCst);
+        if used_local {
             self.release_model_when_idle();
         }
-        let heard = attempt.map_err(|_| {
-            refuse(
-                "dictation_transcription_failed",
-                "Transcription stopped unexpectedly. Try again.",
-                true,
-            )
-        })??;
-        Ok(DictationResult::Transcript {
-            text: if provider == DictationProvider::Local {
-                spoken_text(&heard.text)
-            } else {
-                heard.text
-            },
-            language: heard.language,
-        })
+        let fallback_reason = fallback_reason_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let actual_provider = if used_local {
+            "local"
+        } else {
+            provider_label(provider)
+        };
+        let outcome = match attempt {
+            Ok(Ok(heard)) => {
+                let text = if used_local {
+                    spoken_text(&heard.text)
+                } else {
+                    heard.text
+                };
+                log_dictation_outcome(
+                    actual_provider,
+                    auto_selected,
+                    fallback_reason.as_deref(),
+                    pcm_bytes,
+                    duration_ms,
+                    rms_dbfs,
+                    started.elapsed().as_millis() as u64,
+                    text.is_empty(),
+                    None,
+                );
+                Ok(DictationResult::Transcript {
+                    text,
+                    language: heard.language,
+                })
+            }
+            Ok(Err(error)) => {
+                log_dictation_outcome(
+                    actual_provider,
+                    auto_selected,
+                    fallback_reason.as_deref(),
+                    pcm_bytes,
+                    duration_ms,
+                    rms_dbfs,
+                    started.elapsed().as_millis() as u64,
+                    true,
+                    error_code_of(&error),
+                );
+                Err(error)
+            }
+            Err(_) => {
+                log_dictation_outcome(
+                    actual_provider,
+                    auto_selected,
+                    fallback_reason.as_deref(),
+                    pcm_bytes,
+                    duration_ms,
+                    rms_dbfs,
+                    started.elapsed().as_millis() as u64,
+                    true,
+                    Some("dictation_transcription_failed"),
+                );
+                Err(refuse(
+                    "dictation_transcription_failed",
+                    "Transcription stopped unexpectedly. Try again.",
+                    true,
+                ))
+            }
+        };
+        outcome
     }
 
     /// Runs a bounded streaming partial transcription on the current upload snapshot
-    /// using the local Whisper engine without consuming the upload buffer.
+    /// without consuming the upload buffer.
     pub async fn transcribe_partial(
         self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
     ) -> Result<PartialHypothesis, DaemonError> {
-        if self.selected_service() != DictationProvider::Local {
-            return Err(refuse(
-                "dictation_partial_unsupported",
-                "Streaming partial transcription is available with local Whisper.",
-                false,
-            ));
-        }
-        if !self.model_ready() {
-            return Err(refuse(
-                "dictation_model_missing",
-                "The speech model is not downloaded. Download it, then dictate again.",
-                false,
-            ));
-        }
+        let provider = self.selected_service();
+        self.transcribe_partial_with_provider(owner, upload_id, None, provider)
+            .await
+    }
+
+    async fn transcribe_partial_with_provider(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+    ) -> Result<PartialHypothesis, DaemonError> {
+        let remote_key = if provider == DictationProvider::Local {
+            if !self.model_ready() {
+                return Err(refuse(
+                    "dictation_model_missing",
+                    "The speech model is not downloaded. Download it, then dictate again.",
+                    false,
+                ));
+            }
+            if !self.engine.supports_fast_partials() {
+                return Err(refuse(
+                    "dictation_partial_unsupported",
+                    "Streaming partial transcription is disabled while local speech recognition is too slow for live updates.",
+                    false,
+                ));
+            }
+            None
+        } else {
+            let Ok(key) = read_provider_key(owner, provider, vault.as_ref()) else {
+                return Err(refuse(
+                    "dictation_partial_unsupported",
+                    "Live streaming partials require an unlocked Vault key or local speech model.",
+                    false,
+                ));
+            };
+            Some(key)
+        };
+        let min_delta = if provider == DictationProvider::Local {
+            MIN_PARTIAL_DELTA_BYTES
+        } else {
+            REMOTE_MIN_PARTIAL_DELTA_BYTES
+        };
         let (generation, language, cached) = {
             let mut inner = self.lock();
             let (generation, total_bytes) = inner
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let language = inner.settings.languages.get(owner).cloned();
-            let cached =
-                inner
-                    .partials
-                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64);
+            if provider == DictationProvider::Local {
+                let now = std::time::Instant::now();
+                if inner.partials_slow_until.is_some_and(|until| now < until)
+                    || inner.partials.is_slow(owner, upload_id, generation)
+                {
+                    return Err(refuse(
+                        "dictation_partial_unsupported",
+                        "Streaming partial transcription is paused because local speech recognition is slower than live updates.",
+                        false,
+                    ));
+                }
+            }
+            let language =
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
+            let cached = inner.partials.cached_if_fresh_with_delta(
+                owner,
+                upload_id,
+                generation,
+                total_bytes as u64,
+                min_delta,
+            );
             (generation, language, cached)
         };
         if let Some(mut hypothesis) = cached {
             if hypothesis.language.is_empty() {
-                hypothesis.language = language.unwrap_or_default();
+                hypothesis.language = language.label();
             }
             return Ok(hypothesis);
         }
@@ -510,12 +891,9 @@ impl DictationService {
                 let mut inner = self.lock();
                 let mut hypothesis = inner.partials.latest(owner, upload_id, generation);
                 if hypothesis.language.is_empty() {
-                    hypothesis.language = inner
-                        .settings
-                        .languages
-                        .get(owner)
-                        .cloned()
-                        .unwrap_or_default();
+                    hypothesis.language =
+                        languages::RecognitionLanguages::of(inner.settings.recognition.get(owner))
+                            .label();
                 }
                 return Ok(hypothesis);
             }
@@ -533,14 +911,17 @@ impl DictationService {
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            let language = inner.settings.languages.get(owner).cloned();
-            if let Some(mut hypothesis) =
-                inner
-                    .partials
-                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64)
-            {
+            let language =
+                languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
+            if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
+                owner,
+                upload_id,
+                generation,
+                total_bytes as u64,
+                min_delta,
+            ) {
                 if hypothesis.language.is_empty() {
-                    hypothesis.language = language.unwrap_or_default();
+                    hypothesis.language = language.label();
                 }
                 return Ok(hypothesis);
             }
@@ -550,21 +931,48 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             (snap_gen, snap_total as u64, window_pcm, language)
         };
-        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let was_loaded = if provider == DictationProvider::Local {
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            self.engine.is_loaded()
+        } else {
+            false
+        };
+        let started = std::time::Instant::now();
+        let window_bytes = window_pcm.len();
         let service = self.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
+            if let Some(key) = remote_key {
+                let remote_languages =
+                    service.resolve_remote_languages(&window_pcm, &model_language);
+                let text = service.services.transcribe_partial(
+                    provider,
+                    &key,
+                    &window_pcm,
+                    &remote_languages,
+                )?;
+                return Ok(Transcription {
+                    text,
+                    language: remote_languages.label(),
+                });
+            }
+            if !engine::has_local_speech_pcm(&window_pcm) {
+                return Ok(Transcription {
+                    text: String::new(),
+                    language: model_language.label(),
+                });
+            }
+            let samples = prepare_local_samples(&window_pcm, false);
             service
                 .engine
-                .transcribe(
-                    &service.spec.path(&service.dir),
-                    &pcm16_to_f32(&window_pcm),
-                    model_language.as_deref(),
-                )
+                .transcribe(&service.spec.path(&service.dir), &samples, &model_language)
                 .map_err(|message| refuse("dictation_transcription_failed", &message, true))
         })
         .await;
-        self.release_model_when_idle();
+        let elapsed = started.elapsed();
+        if provider == DictationProvider::Local {
+            self.release_model_when_idle();
+        }
         let heard = attempt.map_err(|_| {
             refuse(
                 "dictation_transcription_failed",
@@ -572,21 +980,44 @@ impl DictationService {
                 true,
             )
         })??;
-        let cleaned = spoken_text(&heard.text);
+        let cleaned = if provider == DictationProvider::Local {
+            spoken_text(&heard.text)
+        } else {
+            heard.text
+        };
         let mut inner = self.lock();
+        let is_slow =
+            provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
+        // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
+        if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
+            inner.partials_slow_until = Some(std::time::Instant::now() + RELEASE_MODEL_AFTER);
+        }
         if inner
             .uploads
             .meta(owner, upload_id)
             .is_some_and(|(current_gen, _)| current_gen == generation)
         {
-            Ok(inner.partials.record(
+            if cleaned.is_empty() {
+                let mut existing = inner.partials.latest(owner, upload_id, generation);
+                if !existing.text.is_empty() {
+                    if existing.language.is_empty() {
+                        existing.language = heard.language;
+                    }
+                    return Ok(existing);
+                }
+            }
+            let hypothesis = inner.partials.record(
                 owner,
                 upload_id,
                 generation,
                 total_bytes,
                 &cleaned,
                 &heard.language,
-            ))
+            );
+            if is_slow {
+                inner.partials.mark_slow(owner, upload_id, generation);
+            }
+            Ok(hypothesis)
         } else {
             Ok(PartialHypothesis {
                 text: cleaned,
@@ -599,6 +1030,63 @@ impl DictationService {
 }
 
 impl DictationService {
+    /// When the person configured 2+ specific languages and local Whisper is ready, picks the
+    /// highest-probability configured language so remote OpenAI/ElevenLabs can force that exact
+    /// ISO code instead of unconstrained auto-detect.
+    fn resolve_remote_languages(
+        &self,
+        pcm: &[u8],
+        languages: &languages::RecognitionLanguages,
+    ) -> languages::RecognitionLanguages {
+        if let languages::RecognitionLanguages::Only(candidates) = languages {
+            if candidates.len() >= 2 && self.model_ready() && !self.uses_parakeet() {
+                let window = &pcm[..pcm.len().min(PARTIAL_WINDOW_BYTES) & !1];
+                if engine::has_local_speech_pcm(window) {
+                    let samples = prepare_local_samples(window, false);
+                    self.model_use.fetch_add(1, Ordering::SeqCst);
+                    let detected = self.engine.detect_language(
+                        &self.spec.path(&self.dir),
+                        &samples,
+                        candidates,
+                    );
+                    self.release_model_when_idle();
+                    if let Some(detected) = detected {
+                        return languages::RecognitionLanguages::Only(vec![detected]);
+                    }
+                }
+            }
+        }
+        languages.clone()
+    }
+
+    fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider) {
+        if provider == DictationProvider::Local {
+            if !self.model_ready() {
+                return;
+            }
+            self.model_use.fetch_add(1, Ordering::SeqCst);
+            let service = self.clone();
+            tokio::spawn(async move {
+                let warm_service = service.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = warm_service
+                        .engine
+                        .warm(&warm_service.spec.path(&warm_service.dir));
+                })
+                .await;
+                service.release_model_when_idle();
+            });
+            return;
+        }
+        if !self.services.claim_prewarm(provider) {
+            return;
+        }
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            service.services.prewarm_now(provider);
+        });
+    }
+
     /// Runs after every attempt that can have loaded the model, failed or not.
     fn release_model_when_idle(&self) {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
@@ -626,6 +1114,99 @@ fn vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     Some(format!("dictation-{owner}-{name}"))
+}
+
+/// Shared owner-scoped Voice Vault handle (`voice-<sha256(owner)>-<provider>`) so a key already
+/// saved in Settings → Voice also powers dictation without re-entry.
+fn shared_voice_vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
+    let voice_provider = match provider {
+        DictationProvider::Local => return None,
+        DictationProvider::Openai => crate::voice::VoiceProvider::Openai,
+        DictationProvider::Elevenlabs => crate::voice::VoiceProvider::Elevenlabs,
+    };
+    crate::voice::vault_key(owner, voice_provider)
+}
+
+fn read_provider_key(
+    owner: &str,
+    provider: DictationProvider,
+    vault: Option<&crate::config::UserCredentialVaultConfig>,
+) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+    let primary = vault_key(owner, provider).ok_or_else(|| {
+        refuse(
+            "dictation_no_key",
+            "Add your speech service API key in Settings → Dictation, then try again.",
+            false,
+        )
+    })?;
+    match read_key(vault, &primary) {
+        Ok(secret) => Ok(secret),
+        Err(error) if error_code_of(&error) == Some("dictation_vault_locked") => Err(error),
+        Err(primary_err) => {
+            if let Some(shared) = shared_voice_vault_key(owner, provider) {
+                read_key(vault, &shared)
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+fn provider_label(provider: DictationProvider) -> &'static str {
+    match provider {
+        DictationProvider::Local => "local",
+        DictationProvider::Openai => "openai",
+        DictationProvider::Elevenlabs => "elevenlabs",
+    }
+}
+
+fn error_code_of(error: &DaemonError) -> Option<&str> {
+    match error {
+        DaemonError::RelayTransport { code, .. } => Some(code.as_str()),
+        _ => None,
+    }
+}
+
+fn fallback_error_code(error: &DaemonError) -> Option<&str> {
+    match error_code_of(error) {
+        Some(
+            code @ ("dictation_quota"
+            | "dictation_network"
+            | "dictation_bad_key"
+            | "dictation_transcription_failed"),
+        ) => Some(code),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_dictation_outcome(
+    provider: &str,
+    auto_selected: bool,
+    fallback_reason: Option<&str>,
+    pcm_bytes: usize,
+    duration_ms: u64,
+    rms_dbfs: f32,
+    elapsed_ms: u64,
+    empty: bool,
+    error_code: Option<&str>,
+) {
+    // Metadata only: never log audio, transcript text, or credentials.
+    crate::logging::info_with_fields(
+        "dictation",
+        "transcribe",
+        serde_json::json!({
+            "provider": provider,
+            "auto_selected": auto_selected,
+            "fallback_reason": fallback_reason,
+            "pcm_bytes": pcm_bytes,
+            "duration_ms": duration_ms,
+            "rms_dbfs": rms_dbfs,
+            "elapsed_ms": elapsed_ms,
+            "empty": empty,
+            "error_code": error_code,
+        }),
+    );
 }
 
 fn read_key(
@@ -692,6 +1273,10 @@ fn audio_refusal(error: AudioError) -> DaemonError {
     }
 }
 
+#[cfg(test)]
+mod latency_tests;
+#[cfg(test)]
+mod live_dictation_tests;
 #[cfg(test)]
 mod streaming_tests;
 #[cfg(test)]

@@ -1,6 +1,10 @@
 // MP-08 / MP-10 / MP-11: one process-bound grant for the whole local kernel.
 import assert from "node:assert/strict"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
+import { LocalIpcClient } from "@chariox/kernel-client/ipc"
 import { parseAccessRequest, runAccessCommand } from "./access-command.js"
 import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
@@ -56,12 +60,24 @@ test("--no-wait leaves the pending request with the kernel: exit 6 and no proces
   const empty = JSON.parse((await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, follows: 0 }))).out)
   assert.equal(empty.follows, 0)
   assert.match(empty.note, /follows nothing.*events subscribe --like/)
+  const kernels = [
+    { kernel_id: "k-local", name: "mac", reason: "local kernel covered by active access grant", status: "online" },
+    { kernel_id: "k-rent", name: "gpu-box", reason: "owner's kernel covered by active access grant (no new approval needed)", via: "hosted", status: "online" },
+  ]
+  const covered = JSON.parse((await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, kernels }))).out)
+  assert.deepEqual(covered, { ...grant, kernels })
 })
 
 test("access status asks the kernel about one holder identity and prints its state and reason", async () => {
   const granted = await run(["access", "status"], status("granted"))
   assert.deepEqual(granted.requests, [{ GetKernelAccessStatus: {} }])
   assert.equal(granted.out, '{"status":"granted","holder_pid":4242}')
+  const kernels = [
+    { kernel_id: "k-local", name: "mac", reason: "local kernel covered by active access grant", status: "online" },
+    { kernel_id: "k-rent", name: "gpu-box", reason: "owner's kernel covered by active access grant (no new approval needed)", via: "hosted", status: "online" },
+  ]
+  const grantedWithKernels = JSON.parse((await run(["access", "status"], status("granted", { kernels }))).out)
+  assert.deepEqual(grantedWithKernels, { status: "granted", holder_pid: 4242, kernels })
   const followsNothing = JSON.parse((await run(["access", "status"], status("granted", { follows: 0 }))).out)
   assert.deepEqual({ ...followsNothing, note: undefined }, { status: "granted", holder_pid: 4242, follows: 0, note: undefined })
   assert.match(followsNothing.note, /follows nothing.*events subscribe --like <grant id>/)
@@ -69,6 +85,9 @@ test("access status asks the kernel about one holder identity and prints its sta
   const named = await run(["access", "status", "--holder-pid", "4243"], status("not_requested"))
   assert.deepEqual(named.requests, [{ GetKernelAccessStatus: { holder_pid: 4243 } }])
   assert.equal(named.out, '{"status":"not_requested","holder_pid":4242}')
+  assert.equal(JSON.parse(named.out).kernels, undefined)
+  const emptyKernels = await run(["access", "status"], status("not_requested", { kernels: [] }))
+  assert.equal(emptyKernels.out, '{"status":"not_requested","holder_pid":4242}')
   const refused = await run(["access", "status"], status("ended", { reason: { code: "access_refused", message: "the user refused access" } }))
   assert.deepEqual(JSON.parse(refused.out), { status: "ended", holder_pid: 4242, reason: "access_refused", message: "the user refused access" })
   // A pid outside the caller's chain is the kernel's refusal, never the caller's own grant.
@@ -207,6 +226,152 @@ test("C1030-3: access request --durable and access reattach send durable/reattac
     assert.equal(denied.out, "")
     assert.equal(denied.exit, 3)
     assert.equal(JSON.parse(stderr.trim().split("\n").pop()!).error.code, "kernel_access_not_covered")
+  } finally {
+    process.stderr.write = previousErr
+  }
+})
+
+test("access cover --job covers a scheduled job and CHARIOX_ACCESS_JOB_FILE sends it over ws+unix only", async () => {
+  const job = { job_id: "job-01", name: "release-idle-boats", file: "/tmp/private/access-jobs/job-01.access" }
+  const kernel = await startFakeKernel((socket, frame) => {
+    if ("CoverKernelAccessJob" in frame.request) {
+      replyWith(socket, frame, { response: { KernelAccessJobCovered: { grant_id: "access-1", job } } })
+    } else {
+      replyWith(socket, frame, status("granted"))
+    }
+  })
+  const previous = { out: console.log, err: process.stderr.write, exit: process.exitCode, env: process.env.CHARIOX_ACCESS_JOB_FILE }
+  let out = ""
+  let err = ""
+  console.log = (line: string) => { out += line }
+  process.stderr.write = ((chunk: string) => { err += chunk; return true }) as typeof process.stderr.write
+  const dir = mkdtempSync(join(tmpdir(), "chx-job-file-"))
+  try {
+    assert.equal(await runAccessCommand(["access", "cover", "--job", "release-idle-boats", "--socket", kernel.path]), true)
+    assert.deepEqual(kernel.frames.map(frame => frame.request), [{ CoverKernelAccessJob: { name: "release-idle-boats" } }])
+    assert.deepEqual(JSON.parse(out), { grant_id: "access-1", job })
+
+    // Mutual exclusion & required flag
+    for (const bad of [["access", "cover"], ["access", "cover", "--pid", "4242", "--job", "boats"], ["access", "cover", "--job", "   "]]) {
+      process.exitCode = undefined
+      err = ""
+      await runAccessCommand(bad)
+      assert.equal(process.exitCode, 2, bad.join(" "))
+      assert.equal(JSON.parse(err.trim().split("\n").pop()!).error.code, "usage", bad.join(" "))
+    }
+
+    // CHARIOX_ACCESS_JOB_FILE attaches x-chariox-access-job over Unix socket
+    const goodFile = join(dir, "job-01.access")
+    writeFileSync(goodFile, "deadbeef01234567\n", { mode: 0o600 })
+    chmodSync(goodFile, 0o600)
+    process.env.CHARIOX_ACCESS_JOB_FILE = goodFile
+    process.exitCode = undefined
+    out = ""
+    await runAccessCommand(["access", "status", "--socket", kernel.path])
+    assert.equal(process.exitCode, undefined)
+    assert.equal(kernel.headers.at(-1)?.["x-chariox-access-job"], "deadbeef01234567")
+
+    // Missing file (e.g. unlinked after grant revoke) fails with kernel_access_ended
+    process.env.CHARIOX_ACCESS_JOB_FILE = join(dir, "unlinked.access")
+    process.exitCode = undefined
+    err = ""
+    await runAccessCommand(["access", "status", "--socket", kernel.path])
+    assert.notEqual(process.exitCode, 0)
+    assert.equal(JSON.parse(err.trim().split("\n").pop()!).error.code, "kernel_access_ended")
+
+    // Mode-0644 file is refused before connecting
+    const looseFile = join(dir, "loose.access")
+    writeFileSync(looseFile, "deadbeef01234567\n", { mode: 0o644 })
+    chmodSync(looseFile, 0o644)
+    process.env.CHARIOX_ACCESS_JOB_FILE = looseFile
+    process.exitCode = undefined
+    err = ""
+    await runAccessCommand(["access", "status", "--socket", kernel.path])
+    assert.notEqual(process.exitCode, 0)
+    assert.equal(JSON.parse(err.trim().split("\n").pop()!).error.code, "kernel_access_not_covered")
+
+    // accessJobToken is forbidden on non-unix endpoints
+    assert.throws(() => new LocalIpcClient("ws://127.0.0.1:43118", { accessJobToken: "deadbeef" }), /local Unix kernel access/i)
+  } finally {
+    if (previous.env === undefined) delete process.env.CHARIOX_ACCESS_JOB_FILE
+    else process.env.CHARIOX_ACCESS_JOB_FILE = previous.env
+    console.log = previous.out
+    process.stderr.write = previous.err
+    process.exitCode = previous.exit
+    rmSync(dir, { recursive: true, force: true })
+    await kernel.close()
+  }
+})
+
+test("row 771: access status with CHARIOX_AGENT_CLI_TOKEN stays on Unix grant socket and names grant path on unconfirmed refusal", async () => {
+  const tcpServer = await import("node:net").then(({ createServer }) => new Promise<{ port: number; connections: number; close: () => Promise<void> }>((resolve) => {
+    let connections = 0
+    const server = createServer((socket) => { connections += 1; socket.destroy() })
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address() as { port: number }
+      resolve({
+        port: address.port,
+        get connections() { return connections },
+        close: () => new Promise<void>(done => server.close(() => done())),
+      })
+    })
+  }))
+  const unixKernel = await startFakeKernel((socket, frame) => replyWith(socket, frame, {
+    error: { code: "kernel_access_unconfirmed", message: "The kernel could not confirm this process or its host ancestry.", retryable: false },
+  }))
+  const envNames = ["CHARIOX_KERNEL_URL", "CHARIOX_AGENT_CLI_TOKEN", "CHARIOX_KERNEL_STATE_CONFINED"] as const
+  const prevEnv = envNames.map(name => process.env[name])
+  const prevWrite = process.stderr.write
+  const prevExit = process.exitCode
+  let err = ""
+  process.stderr.write = ((chunk: string) => { err += chunk; return true }) as typeof process.stderr.write
+  try {
+    process.env.CHARIOX_KERNEL_URL = `ws://127.0.0.1:${tcpServer.port}/kernel`
+    process.env.CHARIOX_AGENT_CLI_TOKEN = "agent-token-present"
+    delete process.env.CHARIOX_KERNEL_STATE_CONFINED
+    process.exitCode = undefined
+    await runAccessCommand(["access", "status", "--socket", unixKernel.path])
+    const parsed = JSON.parse(err.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(parsed.error.code, "kernel_access_unconfirmed")
+    assert.match(parsed.error.message, /Unix grant socket/)
+    assert.doesNotMatch(parsed.error.message, /without that agent's credential/i)
+    assert.equal(tcpServer.connections, 0, "grant-only access status must never use bearer TCP")
+    assert.deepEqual(unixKernel.frames.map(frame => frame.request), [{ GetKernelAccessStatus: {} }])
+    assert.equal(process.exitCode, 5)
+  } finally {
+    process.stderr.write = prevWrite
+    process.exitCode = prevExit
+    envNames.forEach((name, idx) => { if (prevEnv[idx] === undefined) delete process.env[name]; else process.env[name] = prevEnv[idx] })
+    await unixKernel.close()
+    await tcpServer.close()
+  }
+})
+
+test("row 1352: access request --no-wait fails cleanly instead of exiting 6 when kernel returns ended or holder_unavailable", async () => {
+  const previousErr = process.stderr.write
+  let stderr = ""
+  process.stderr.write = ((chunk: string) => { stderr += chunk; return true }) as typeof process.stderr.write
+  try {
+    const ended = await run(
+      ["access", "request", "--durable", "--no-wait"],
+      status("ended", { reason: { code: "kernel_access_ended", message: "Access ended when its program exited." } }),
+    )
+    assert.equal(ended.out, "")
+    assert.equal(ended.exit, 3)
+    const endedErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(endedErr.error.code, "kernel_access_ended")
+    assert.match(endedErr.error.message, /program exited/)
+
+    stderr = ""
+    const unavailable = await run(
+      ["access", "request", "--durable", "--no-wait"],
+      { error: { code: "kernel_access_holder_unavailable", message: "pass --holder-pid", retryable: false } },
+    )
+    assert.equal(unavailable.out, "")
+    assert.equal(unavailable.exit, 3)
+    const unavailableErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(unavailableErr.error.code, "kernel_access_holder_unavailable")
+    assert.match(unavailableErr.error.message, /--holder-pid/)
   } finally {
     process.stderr.write = previousErr
   }

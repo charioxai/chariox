@@ -2554,8 +2554,8 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('R7 P2 #1: Mail Add account discovery prints a kernel-valid ^[a-z0-9-]{1,32}$ account slug', async () => {
-    const { normalizeAccountSlug, formatAccountGrantCommand } = await import('../ui/setup-helpers.mjs');
+  it('row 1354 + row 1327: normalizeAccountSlug emits kernel-valid account names, settings UI hides CLI grants, and viewAccount returns vaultAccountLabel', async () => {
+    const { normalizeAccountSlug } = await import('../ui/setup-helpers.mjs');
     const kernelAccountNameRe = /^[a-z0-9-]{1,32}$/;
     for (const email of [
       'alice@gmail.com',
@@ -2566,19 +2566,29 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     ]) {
       const slug = normalizeAccountSlug(email);
       assert.match(slug, kernelAccountNameRe, `slug for ${JSON.stringify(email)} must match kernel account_name(): got ${JSON.stringify(slug)}`);
-      const cmd = formatAccountGrantCommand(email, {
-        imap: { host: 'imap.fastmail.com', port: 993 },
-        smtp: { host: 'smtp.fastmail.com', port: 465 },
-      });
-      assert.ok(cmd && cmd.startsWith('/app account grant <mail-installation-id> '));
-      const parts = cmd.split(/\s+/);
-      assert.match(parts[4], kernelAccountNameRe, `printed /app account grant account arg must match kernel validator: ${parts[4]}`);
     }
     const settingsUiSrc = fs.readFileSync(new URL('../ui/components/settings.mjs', import.meta.url), 'utf8');
-    assert.ok(
-      settingsUiSrc.includes('formatAccountGrantCommand'),
-      'apps/mail/ui/components/settings.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
+    assert.doesNotMatch(
+      settingsUiSrc,
+      /CLI grant:|\/app account grant/,
+      'apps/mail/ui/components/settings.mjs must not print raw CLI grant instructions in person-facing UI (row 1354)',
     );
+
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-alice-example-com',
+      email: 'alice@example.com',
+      displayName: '',
+      authKind: 'oauth2',
+      vaultAccountLabel: 'alice',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const actions = new MailActions({ db, sync: {}, outbox: {}, log: { write() {} }, uiActions: [] });
+    assert.deepEqual(actions.viewAccount(), { account: 'alice' });
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('row 960: upsertFolder preserves uid_next across folder discovery and syncAccount only fetches new UIDs', async () => {
@@ -3492,6 +3502,123 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.deepEqual(syncedOrder, ['INBOX', 'Archive', 'Sent']);
 
     engine.closeAllSyncClients();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('Row 1225: fits over-limit multi-line Mail subjects to notification title limits and isolates raise errors from event fanout', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-r1225-'));
+    const db = new MailDatabase(dir);
+    const acc = db.upsertAccount({
+      id: 'acc-r1225',
+      email: 'owner@example.test',
+      displayName: 'Owner',
+      authKind: 'password',
+      vaultAccountLabel: 'owner',
+      vaultBindingId: 'vb-r1225',
+      imap: { host: 'imap.example.test', port: 993, tls: true },
+      smtp: { host: 'smtp.example.test', port: 465, tls: true },
+    });
+    db.upsertFolder({
+      accountId: acc.id,
+      path: 'INBOX',
+      specialUse: 'inbox',
+      uidValidity: '42',
+      uidNext: 2,
+      notifyEnabled: true,
+    });
+
+    const raised = [];
+    const published = [];
+    const emitted = [];
+    let shouldThrow = false;
+    const longSubject = `Quarterly\nReview\r\n${'Äöü-🚀-'.repeat(40)}end`;
+    const makeRaw = (uid, subject) =>
+      Buffer.from(
+        `From: "Alice Example" <alice@example.test>\r\nTo: owner@example.test\r\nSubject: =?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=\r\nMessage-ID: <m-${uid}@example.test>\r\nDate: Wed, 16 Dec 2026 12:00:00 +0000\r\n\r\nHello body ${uid}\r\n`,
+        'utf8',
+      );
+
+    let batch = [{ uid: 2, subject: longSubject }];
+    let serverUidNext = 10;
+    const engine = new MailSyncEngine({
+      db,
+      notifications: {
+        async raise(payload) {
+          if (shouldThrow) throw new Error('simulated notification failure');
+          raised.push(payload);
+          return { cardId: `app:${payload.itemId}` };
+        },
+      },
+      events: {
+        async publish(ev) {
+          published.push(ev);
+        },
+        async automations() {
+          return [{ automationId: 'auto-1', eventName: 'mail_received', status: 'active' }];
+        },
+        async emit(ev) {
+          emitted.push(ev);
+        },
+      },
+      createImapClient: () => ({
+        async connect() {},
+        async logout() {},
+        async list() {
+          return [{ path: 'INBOX', specialUse: '\\Inbox', flags: new Set() }];
+        },
+        async getMailboxLock() {
+          this.mailbox = { path: 'INBOX', uidValidity: 42, uidNext: serverUidNext, exists: batch.length, noModseq: true };
+          return { release() {} };
+        },
+        async search() {
+          return batch.map((m) => m.uid);
+        },
+        async *fetch() {
+          for (const item of batch) {
+            yield {
+              uid: item.uid,
+              flags: new Set(),
+              envelope: { messageId: `<m-${item.uid}@example.test>`, subject: item.subject },
+              source: makeRaw(item.uid, item.subject),
+            };
+          }
+        },
+      }),
+    });
+
+    const first = await engine.syncAccount(acc.id);
+    assert.equal(first.ok, true);
+    assert.equal(raised.length, 1);
+    assert.ok(!/[\r\n]/.test(raised[0].title), 'notification title must be a single line');
+    assert.ok(Buffer.byteLength(raised[0].title, 'utf8') <= 256, 'notification title must fit 256 UTF-8 bytes');
+    assert.equal(published.length, 1, 'events.publish must run alongside notification');
+    assert.equal(emitted.length, 1, 'events.emit must run alongside notification');
+
+    // Even when notifications.raise throws, existing events.publish + events.emit must still execute!
+    shouldThrow = true;
+    batch = [{ uid: 3, subject: 'Follow-up after raise error' }];
+    serverUidNext = 11;
+    const second = await engine.syncAccount(acc.id);
+    assert.equal(second.ok, true);
+    assert.equal(published.length, 2, 'events.publish must still run when notifications.raise fails');
+    assert.equal(emitted.length, 2, 'events.emit must still run when notifications.raise fails');
+
+    engine.closeAllSyncClients();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('viewChanges marks dropped=true when client revision is ahead of restarted worker changeSeq', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mail-view-changes-'));
+    const db = new MailDatabase(dir);
+    const actions = new MailActions({ db, sync: null, outbox: null, dns: null, fetchFn: null, log: null });
+
+    const res = actions.viewChanges({ since: 5 });
+    assert.equal(res.latest, 0);
+    assert.equal(res.dropped, true);
+    assert.deepEqual(res.changes, []);
+
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });

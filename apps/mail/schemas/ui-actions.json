@@ -152,6 +152,19 @@
       }
     },
     {
+      "name": "mail_draft_get",
+      "description": "Load a saved local draft by draftId to hydrate Compose",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["draftId"],
+        "properties": {
+          "draftId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    {
       "name": "mail_send",
       "description": "Send an email using the complete pinned canonical message snapshot and messageDigest",
       "effect": "person_confirmed",
@@ -403,6 +416,17 @@
             }
           }
         }
+      }
+    },
+    {
+      "name": "mail_open_add_account",
+      "description": "Open Mail's Settings > Add Account with this email address filled in and its servers discovered; the person signs in themselves",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email"],
+        "properties": { "email": { "type": "string", "minLength": 3, "maxLength": 254 } }
       }
     },
     {

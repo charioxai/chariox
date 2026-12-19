@@ -13,6 +13,7 @@ pub(crate) enum VaultKind {
     CommandSecret,
     FileSecret,
     PaymentCard,
+    MachineLogin,
 }
 
 impl VaultKind {
@@ -24,6 +25,7 @@ impl VaultKind {
             "Command secret" => Self::CommandSecret,
             "File secret" => Self::FileSecret,
             "Payment card" => Self::PaymentCard,
+            "Machine login" => Self::MachineLogin,
             _ => return None,
         })
     }
@@ -36,6 +38,7 @@ impl VaultKind {
             Self::CommandSecret => "Command secret",
             Self::FileSecret => "File secret",
             Self::PaymentCard => "Payment card",
+            Self::MachineLogin => "Machine login",
         }
     }
 
@@ -48,6 +51,7 @@ impl VaultKind {
             Self::CommandSecret => "owner_command",
             Self::FileSecret => "owner_file",
             Self::PaymentCard => "owner_payment_card",
+            Self::MachineLogin => "owner_machine_login",
         }
     }
 
@@ -60,6 +64,7 @@ impl VaultKind {
             Self::CommandSecret => "command environment or stdin",
             Self::FileSecret => "workspace file",
             Self::PaymentCard => "payments",
+            Self::MachineLogin => "sudo on its machine",
         }
     }
 
@@ -70,14 +75,14 @@ impl VaultKind {
             (VaultUseTarget::AnySite, _) if binding.value_kind == VaultValueKind::PaymentCard => {
                 Some(Self::PaymentCard)
             }
-            (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Browser) => {
+            (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Browser)
+            | (VaultUseTarget::Wifi { .. }, UserCredentialInjectionConfig::Wifi) => {
                 Some(Self::Password)
             }
-            (VaultUseTarget::Site { .. }, UserCredentialInjectionConfig::Header { .. })
-                if credential.allowed_uses.contains(&UserCredentialUse::Http) =>
-            {
-                Some(Self::ApiKey)
-            }
+            (
+                VaultUseTarget::Site { .. } | VaultUseTarget::HttpHeader { .. },
+                UserCredentialInjectionConfig::Header { .. },
+            ) if credential.allowed_uses.contains(&UserCredentialUse::Http) => Some(Self::ApiKey),
             (VaultUseTarget::Totp { .. }, UserCredentialInjectionConfig::Totp(_)) => {
                 Some(Self::TwoFactorCode)
             }
@@ -88,12 +93,16 @@ impl VaultKind {
             (VaultUseTarget::File { .. }, UserCredentialInjectionConfig::File) => {
                 Some(Self::FileSecret)
             }
+            (VaultUseTarget::MachineLogin { .. }, UserCredentialInjectionConfig::Env) => {
+                Some(Self::MachineLogin)
+            }
             _ => None,
         }
     }
 
     /// A saved card and a saved 2FA setup key are stored in their own canonical form: their
-    /// value fits no other Kind, and no other value fits them.
+    /// value fits no other Kind, and no other value fits them. A Machine login password is only
+    /// for sudo on its machine, so it may move to another kernel id but never to another Kind.
     pub(crate) fn change_refusal(self, to: Self) -> Option<String> {
         if self.has_own_value() {
             Some(format!(
@@ -105,6 +114,11 @@ impl VaultKind {
                 "An entry cannot become a {}: it needs its own kind of value. Create a new entry.",
                 to.label()
             ))
+        } else if self != to && (self == Self::MachineLogin || to == Self::MachineLogin) {
+            Some(
+                "A Machine login password is only for sudo on its machine; create a new entry for another Kind."
+                    .into(),
+            )
         } else {
             None
         }
@@ -172,5 +186,50 @@ impl VaultKind {
             .as_ref()
             .and_then(|metadata| metadata.created_by_kind.as_deref())
             .is_some_and(|kind| kind.starts_with("owner_"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_login_kind_cannot_convert_to_or_from_other_kinds_but_can_retarget_machine() {
+        assert_eq!(
+            VaultKind::from_label("Machine login"),
+            Some(VaultKind::MachineLogin)
+        );
+        assert_eq!(VaultKind::MachineLogin.label(), "Machine login");
+        assert_eq!(
+            VaultKind::MachineLogin.created_by_kind(),
+            "owner_machine_login"
+        );
+        assert_eq!(VaultKind::MachineLogin.effect(), "sudo on its machine");
+        assert!(VaultKind::MachineLogin
+            .change_refusal(VaultKind::MachineLogin)
+            .is_none());
+        for other in [
+            VaultKind::Password,
+            VaultKind::ApiKey,
+            VaultKind::CommandSecret,
+            VaultKind::FileSecret,
+        ] {
+            let from_machine = VaultKind::MachineLogin.change_refusal(other).unwrap();
+            assert!(
+                from_machine.contains("A Machine login password is only for sudo on its machine"),
+                "{from_machine}"
+            );
+            let to_machine = other.change_refusal(VaultKind::MachineLogin).unwrap();
+            assert!(
+                to_machine.contains("A Machine login password is only for sudo on its machine"),
+                "{to_machine}"
+            );
+        }
+        assert!(VaultKind::MachineLogin
+            .change_refusal(VaultKind::PaymentCard)
+            .is_some());
+        assert!(VaultKind::PaymentCard
+            .change_refusal(VaultKind::MachineLogin)
+            .is_some());
     }
 }

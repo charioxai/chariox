@@ -23,6 +23,19 @@ export function mutateSkillCatalogRequest(mutation: SkillCatalogMutation, review
 export function nativeSkillDetailsRequest(agentId: string | null, selection: Extract<SkillSelection, { source: "native" }>) {
   return skillsV2Request({ action: "native_details", agent_id: agentId, selection })
 }
+export function nativeSkillDetailsBatchRequest(
+  projectId: string | null,
+  agentId: string | null = null,
+  options?: { cursor?: string | null; limit?: number | null },
+) {
+  return skillsV2Request({
+    action: "native_details_batch",
+    project_id: projectId,
+    agent_id: agentId,
+    ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+    ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+  })
+}
 export function previewSkillCatalogRequest(mutation: SkillCatalogMutation) {
   return skillsV2Request({ action: "preview", mutation })
 }

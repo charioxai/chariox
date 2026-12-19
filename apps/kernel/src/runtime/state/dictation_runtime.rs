@@ -8,11 +8,57 @@ impl KernelRuntimeState {
         command_context: &crate::runtime::command::KernelCommand,
         owner: &str,
         command: DictationCommand,
+        from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
-        let provider = self.owned.dictation.selected_service();
+        let from_this_device = command_context.same_computer
+            || command_context.source == crate::runtime::command::KernelCommandSource::LocalCli
+            || command_context
+                .caller
+                .public_key_thumbprint
+                .as_deref()
+                .is_some_and(|thumbprint| {
+                    self.device_services()
+                        .is_device_screen_thumbprint(thumbprint)
+                });
+        let check_muted = match &command {
+            DictationCommand::AppendAudio { offset: 0, .. } => from_this_device,
+            DictationCommand::TranscribePartial { upload_id, .. }
+            | DictationCommand::Transcribe { upload_id, .. } => {
+                from_this_device || self.owned.dictation.upload_is_silent(owner, upload_id)
+            }
+            _ => false,
+        };
+        if check_muted && self.device_services().default_input_muted().await == Some(true) {
+            if let DictationCommand::Transcribe { upload_id, .. } = &command {
+                self.owned.dictation.discard_upload(owner, upload_id);
+            }
+            return Err(DaemonError::RelayTransport {
+                operation: "dictation",
+                code: "dictation_mic_muted".into(),
+                message: "Microphone is muted. Unmute it, then dictate again.".into(),
+                retryable: true,
+            });
+        }
+        let needs_resolution = matches!(
+            command,
+            DictationCommand::Transcribe { .. } | DictationCommand::TranscribePartial { .. }
+        );
+        let (provider, auto_selected) = if needs_resolution {
+            let initial_vault = self
+                .owned
+                .config_projection
+                .snapshot()
+                .user_config
+                .credential_vault;
+            self.owned
+                .dictation
+                .resolved_service(owner, Some(&initial_vault))
+        } else {
+            (self.owned.dictation.selected_service(), false)
+        };
         let remote = provider != crate::local::DictationProvider::Local;
         let _vault_unlock = if let DictationCommand::Transcribe { context, .. } = &command {
-            if remote {
+            if remote && !auto_selected {
                 if let Some(context) = context {
                     let session = self.owned.session_store.get_session(&context.session_id)?;
                     if !self.acts_for_room_owner(&session, owner) {
@@ -55,7 +101,14 @@ impl KernelRuntimeState {
             .credential_vault;
         self.owned
             .dictation
-            .handle_with_provider(owner, command, Some(config), provider)
+            .handle_with_resolution(
+                owner,
+                command,
+                Some(config),
+                provider,
+                auto_selected,
+                from_device_screen,
+            )
             .await
     }
 }
@@ -114,7 +167,7 @@ mod tests {
                 // Past the Room check the request may wait for the Vault; that wait is admission.
                 tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    state.dictation_request(&caller, user, command.clone()),
+                    state.dictation_request(&caller, user, command.clone(), false),
                 )
                 .await
                 .is_ok_and(|reply| {
@@ -185,7 +238,7 @@ mod tests {
             &request,
         );
         let reply = harness.block_on_test_task(async {
-            let pending = state.dictation_request(&caller, "alice", command);
+            let pending = state.dictation_request(&caller, "alice", command, false);
             tokio::pin!(pending);
             let interaction = tokio::select! {
                 result = &mut pending => panic!("must wait for Vault: {result:?}"),
@@ -215,5 +268,293 @@ mod tests {
                 },
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn row1360_dictation_request_auto_selects_openai_from_shared_voice_vault_key() {
+        let root = crate::test_support::TestWorktree::new("dictation-r1360-runtime");
+        let path = root.path().join("vault.json");
+        crate::secret::create_chariox_encrypted_vault_for_test(&path, "synthetic-passphrase")
+            .unwrap();
+        crate::secret::unlock_chariox_encrypted_vault(
+            &path,
+            "synthetic-passphrase",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.path = path.display().to_string();
+        config.user_config.credential_vault.unlock_policy =
+            crate::config::CredentialVaultUnlockPolicy::KernelInit;
+        crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap()
+        .set_vault_secret(
+            &crate::voice::vault_key("alice", crate::voice::VoiceProvider::Openai).unwrap(),
+            "synthetic-openai-voice-key",
+        )
+        .unwrap();
+        let harness = crate::local::test_support::LocalRouterTestHarness::with_config(config);
+        let state = harness.runtime_state();
+        let command = DictationCommand::Status;
+        let request = LocalDaemonRequest::Dictation(DictationRequest {
+            command: command.clone(),
+        });
+        let caller = crate::runtime::command::KernelCommand::from_local_request(
+            "dictation-r1360-status",
+            None,
+            None,
+            &request,
+        );
+        let DictationResult::Status { status: alice } = harness
+            .block_on_test_task(state.dictation_request(&caller, "alice", command.clone(), false))
+            .unwrap()
+        else {
+            panic!("alice status")
+        };
+        assert_eq!(alice.service, DictationProvider::Openai);
+        assert!(alice.configured);
+        assert_eq!(alice.key_state, crate::local::DictationKeyState::Saved);
+        let DictationResult::Status { status: bob } = harness
+            .block_on_test_task(state.dictation_request(&caller, "bob", command, false))
+            .unwrap()
+        else {
+            panic!("bob status")
+        };
+        assert_eq!(bob.service, DictationProvider::Local);
+        let _ = crate::secret::lock_chariox_encrypted_vault(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dictation_refuses_muted_default_source_and_recovers_after_device_unmute() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let temp = crate::test_temp_dir::TestTempDir::new("dictation-muted-source");
+        let runtime_dir = temp.path().join("runtime");
+        let bin_dir = temp.path().join("bin");
+        let state_dir = temp.path().join("sound");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _pipewire = UnixListener::bind(runtime_dir.join("pipewire-0")).unwrap();
+        std::fs::write(state_dir.join("muted-50"), "1\n").unwrap();
+        std::fs::write(state_dir.join("volume-50"), "1.00\n").unwrap();
+
+        let pw_dump = r#"#!/bin/sh
+cat <<'EOF'
+[
+  {
+    "id": 50,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "props": {
+        "media.class": "Audio/Source",
+        "node.name": "alsa_input.platform-sound.HiFi__Mic2__source",
+        "node.description": "Bottom Microphone"
+      }
+    }
+  },
+  {
+    "id": 39,
+    "type": "PipeWire:Interface:Metadata",
+    "props": { "metadata.name": "default" },
+    "metadata": [
+      { "subject": 0, "key": "default.audio.source", "type": "Spa:String:JSON", "value": { "name": "alsa_input.platform-sound.HiFi__Mic2__source" } }
+    ]
+  }
+]
+EOF
+"#;
+        let wpctl = format!(
+            r#"#!/bin/sh
+state='{}'
+target="$2"
+if [ "$target" = "@DEFAULT_AUDIO_SOURCE@" ]; then
+  target="50"
+fi
+case "$1" in
+  get-volume)
+    vol=$(cat "$state/volume-$target") || exit 3
+    if [ "$(cat "$state/muted-$target")" = "1" ]; then
+      echo "Volume: $vol [MUTED]"
+    else
+      echo "Volume: $vol"
+    fi
+    ;;
+  set-mute)
+    printf '%s\n' "$3" > "$state/muted-$target"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            state_dir.display()
+        );
+        for (name, body) in [("pw-dump", pw_dump), ("wpctl", wpctl.as_str())] {
+            let path = bin_dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let config = crate::config::DaemonConfig::for_tests();
+        let mut app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut device_env =
+            crate::device::DeviceEnvironment::without_buses(&config.private_runtime_state_root());
+        device_env.runtime_dir = Some(runtime_dir);
+        device_env.tool_path = Some(bin_dir.into_os_string());
+        app.device = Arc::new(crate::device::DeviceServices::new(device_env));
+        let provider_lanes = app.provider_run_operation_lanes();
+        let app = Arc::new(tokio::sync::Mutex::new(app));
+        let router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity_and_provider_lanes(
+                Arc::clone(&app),
+                8,
+                provider_lanes,
+            );
+        let state = router.runtime_state();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        use base64::Engine as _;
+        let silent_pcm = base64::engine::general_purpose::STANDARD.encode(vec![0_u8; 16_000]);
+        let speech_pcm = {
+            let mut bytes = Vec::with_capacity(16_000);
+            for i in 0..8_000 {
+                let sample: i16 = if i % 2 == 0 { 12_000 } else { -12_000 };
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+
+        // 1. Local caller (same_computer = true) is refused immediately at recording start while muted.
+        let local_append = DictationCommand::AppendAudio {
+            upload_id: "local-muted".into(),
+            offset: 0,
+            pcm_base64: silent_pcm.clone(),
+        };
+        let local_req = LocalDaemonRequest::Dictation(DictationRequest {
+            command: local_append.clone(),
+        });
+        let mut local_caller = crate::runtime::command::KernelCommand::from_local_request(
+            "dictation-local-muted",
+            None,
+            None,
+            &local_req,
+        );
+        local_caller.same_computer = true;
+        let err = rt
+            .block_on(state.dictation_request(&local_caller, "local", local_append, false))
+            .expect_err("local dictation must fail immediately when default mic is muted");
+        assert!(
+            matches!(&err, DaemonError::RelayTransport { code, message, .. } if code == "dictation_mic_muted" && message.contains("Microphone is muted")),
+            "expected dictation_mic_muted, got: {err:?}"
+        );
+
+        // 2. Relay caller sending silent -96 dBFS PCM while kernel mic is muted gets dictation_mic_muted
+        // on Transcribe instead of silently returning empty text.
+        let relay_append = DictationCommand::AppendAudio {
+            upload_id: "relay-silent".into(),
+            offset: 0,
+            pcm_base64: silent_pcm.clone(),
+        };
+        let relay_transcribe = DictationCommand::Transcribe {
+            upload_id: "relay-silent".into(),
+            context: None,
+        };
+        let relay_req = LocalDaemonRequest::Dictation(DictationRequest {
+            command: relay_transcribe.clone(),
+        });
+        let mut relay_caller = crate::runtime::command::KernelCommand::from_local_request(
+            "dictation-relay-silent",
+            None,
+            None,
+            &relay_req,
+        );
+        relay_caller.source = crate::runtime::command::KernelCommandSource::RelayClient;
+        rt.block_on(state.dictation_request(&relay_caller, "local", relay_append, false))
+            .unwrap();
+        let err = rt
+            .block_on(state.dictation_request(&relay_caller, "local", relay_transcribe, false))
+            .expect_err("silent relay dictation with muted kernel mic must not return empty text");
+        assert!(
+            matches!(&err, DaemonError::RelayTransport { code, message, .. } if code == "dictation_mic_muted" && message.contains("Microphone is muted")),
+            "expected dictation_mic_muted, got: {err:?}"
+        );
+
+        // 3. Remote caller with real speech audio is NOT blocked by the phone's muted mic.
+        let remote_speech_append = DictationCommand::AppendAudio {
+            upload_id: "remote-speech".into(),
+            offset: 0,
+            pcm_base64: speech_pcm,
+        };
+        rt.block_on(state.dictation_request(&relay_caller, "local", remote_speech_append, false))
+            .unwrap();
+        let remote_speech_err = rt
+            .block_on(state.dictation_request(
+                &relay_caller,
+                "local",
+                DictationCommand::Transcribe {
+                    upload_id: "remote-speech".into(),
+                    context: None,
+                },
+                false,
+            ))
+            .expect_err("uninstalled test model errors on missing model, not mic muted");
+        assert!(
+            matches!(&remote_speech_err, DaemonError::RelayTransport { code, .. } if code == "dictation_model_missing"),
+            "remote speech must bypass kernel mic mute check, got: {remote_speech_err:?}"
+        );
+
+        // 4. One-tap Unmute through existing Device.sound.set_muted(input, false) unblocks local dictation.
+        let unmuted = rt
+            .block_on(
+                state
+                    .device_services()
+                    .handle(crate::local::DeviceCommand::Sound(
+                        crate::local::SoundCommand::SetMuted {
+                            target: crate::local::SoundTarget::Input,
+                            muted: false,
+                        },
+                    )),
+            )
+            .unwrap();
+        match unmuted {
+            crate::local::DeviceResult::Sound { sound } => {
+                assert!(
+                    sound
+                        .inputs
+                        .iter()
+                        .any(|input| input.default && !input.muted),
+                    "default input should now be unmuted: {sound:?}"
+                );
+            }
+            other => panic!("unexpected device result: {other:?}"),
+        }
+        let accepted = rt
+            .block_on(state.dictation_request(
+                &local_caller,
+                "local",
+                DictationCommand::AppendAudio {
+                    upload_id: "local-unmuted".into(),
+                    offset: 0,
+                    pcm_base64: silent_pcm,
+                },
+                false,
+            ))
+            .expect("local dictation succeeds once default input is unmuted");
+        assert!(matches!(
+            accepted,
+            DictationResult::AudioAccepted {
+                received_bytes: 16_000,
+                ..
+            }
+        ));
     }
 }

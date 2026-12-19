@@ -183,6 +183,24 @@ const MIB: u64 = 1024 * 1024;
 /// A kernel short of descriptors for long says so once per this interval.
 const SHORT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_millis(250);
+/// Consecutive quiet ticks at full cadence before an idle watcher backs off.
+const IDLE_BACKOFF_TICKS: u8 = 8;
+/// Slowest cadence for a steady workload with no pressure, holds, or disk writes.
+const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(2);
+/// Per-process RSS change below which a tick counts as steady.
+const IDLE_RESIDENT_DELTA: u64 = MIB;
+/// Per-command written-bytes change below which a tick counts as steady.
+const IDLE_WRITE_DELTA: u64 = 64 * 1024;
+
+fn watch_interval(quiet_ticks: u8) -> Duration {
+    if quiet_ticks < IDLE_BACKOFF_TICKS {
+        return INTERVAL;
+    }
+    let shift = u32::from((quiet_ticks - IDLE_BACKOFF_TICKS + 1).min(3));
+    INTERVAL
+        .saturating_mul(1u32 << shift)
+        .min(IDLE_MAX_INTERVAL)
+}
 /// Minimum span between two samples before dividing resident or write growth
 /// by elapsed time, preventing control wakeups from amplifying a single chunk.
 const RATE_MIN_MS: u64 = 100;
@@ -465,6 +483,11 @@ impl Run {
     /// One bounded step of the end asked for (`RunRecord::poll_end`).
     pub(crate) fn poll_end(&self) -> EndPoll {
         self.0.poll_end()
+    }
+
+    /// As `RunRecord::others_alive`.
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        self.0.others_alive(leader)
     }
 
     /// Whether the leader's owner may reap it (`RunRecord::may_reap`).
@@ -896,8 +919,6 @@ impl PreparedDomain {
         let oom_baseline = cgroup.as_deref().map_or(0, cgroup::oom_kills);
         #[cfg(not(target_os = "linux"))]
         let cgroup = None;
-        #[cfg(not(target_os = "linux"))]
-        let oom_baseline = 0;
         let handed_over = listing.is_some();
         // Preserve the inherited listing before admitting the first client;
         // the asynchronous worker may not have reached its first tick yet.
@@ -921,6 +942,7 @@ impl PreparedDomain {
             cap: self.cap,
             in_cgroup,
             cgroup,
+            #[cfg(target_os = "linux")]
             oom_baseline,
             listed: listing,
             released: handed_over,
@@ -951,10 +973,12 @@ impl PreparedDomain {
             std::collections::BTreeMap::<u32, std::collections::VecDeque<(u64, u64)>>::new();
         // Per command: its growth over the last minute while it ran.
         let mut windows = std::collections::BTreeMap::<u32, growth_window::Window>::new();
+        // Consecutive steady ticks without growth, pressure, holds, or control activity.
+        let mut quiet_ticks = 0u8;
         let worker = std::thread::Builder::new()
             .name("chariox-process-resources".into())
             .spawn(move || 'watch: loop {
-                let ended = match tree.sample() {
+                let (ended, tick_interval) = match tree.sample() {
                     Ok(samples) => {
                 // A job that left soon after its parent may not be observed yet;
                 // its cgroup still holds it, and ending the watch would kill it.
@@ -977,7 +1001,12 @@ impl PreparedDomain {
                 #[cfg(not(unix))]
                 let ended = released && samples.is_empty();
                 #[cfg(target_os = "linux")]
+                let mut oom_killed = false;
+                #[cfg(not(target_os = "linux"))]
+                let oom_killed = false;
+                #[cfg(target_os = "linux")]
                 if let Some(kill) = oom_kills_since(&watched, &mut oom_seen) {
+                    oom_killed = true;
                     waits::push_kill(waits::ScopeKill {
                         keys: keys_of(&watched),
                         reason: kill.0.notice(),
@@ -990,6 +1019,10 @@ impl PreparedDomain {
                 let deleted = samples
                     .iter()
                     .map(|sample| (sample.pid, sample.deleted_open_bytes))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let written = samples
+                    .iter()
+                    .map(|sample| (sample.pid, sample.disk_written_bytes.unwrap_or(0)))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 let mut disk_writes = std::collections::BTreeMap::new();
                 // A stopped command measures no growth: its minute is what it
@@ -1006,7 +1039,7 @@ impl PreparedDomain {
                     .commands(&samples)
                     .into_iter()
                     .map(|(pid, (resident, pids))| {
-                        let writes = pids.iter().map(|pid| admission::written(*pid)).sum();
+                        let writes = pids.iter().filter_map(|pid| written.get(pid)).sum();
                         let rate = |now: u64, before: u64, at: u64, rate: u64| {
                             (now.saturating_sub(before).saturating_mul(1000) / (sampled_at - at))
                                 .max(rate / 2)
@@ -1074,6 +1107,30 @@ impl PreparedDomain {
                 write_growth_cache.retain(|pid, _| commands.iter().any(|command| command.pid == *pid));
                 write_windows.retain(|pid, _| commands.iter().any(|command| command.pid == *pid));
                 windows.retain(|pid, _| commands.iter().any(|command| command.effective == *pid));
+                let same_processes = !samples.is_empty()
+                    && samples.len() == last_resident.1.len()
+                    && samples.iter().all(|sample| {
+                        last_resident.1.get(&sample.pid).is_some_and(|before| {
+                            sample.resident_set_bytes.abs_diff(*before) < IDLE_RESIDENT_DELTA
+                        })
+                    });
+                let commands_quiet = !commands.is_empty()
+                    && commands.iter().all(|command| {
+                        command.growth < admission::GROWING
+                            && command.measured_growth < admission::GROWING
+                            && command.write_growth < admission::GROWING
+                            && command.write_rate < admission::GROWING
+                            && previous.get(&command.pid).is_some_and(|before| {
+                                command.writes.abs_diff(before.writes) < IDLE_WRITE_DELTA
+                            })
+                    });
+                let tick_steady = !released
+                    && leftover.is_none()
+                    && !oom_killed
+                    && stopped.is_empty()
+                    && disk_writes.is_empty()
+                    && same_processes
+                    && commands_quiet;
                 if sampled_at.saturating_sub(last_resident.0) >= RATE_MIN_MS
                     || last_resident.0 == 0
                 {
@@ -1127,12 +1184,28 @@ impl PreparedDomain {
                             drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                             admit(&tree, &watched);
                         }
-                        ended
+                        let holds_idle = {
+                            let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
+                            observation.frozen.is_empty()
+                                && observation
+                                    .admission
+                                    .values()
+                                    .all(|entry| entry.wait.is_none())
+                        };
+                        if tick_steady && holds_idle && !self.pool.is_busy_for_idle_backoff() {
+                            quiet_ticks = quiet_ticks
+                                .saturating_add(1)
+                                .min(IDLE_BACKOFF_TICKS + 3);
+                        } else {
+                            quiet_ticks = 0;
+                        }
+                        (ended, watch_interval(quiet_ticks))
                     }
                     // The kernel is short of descriptors or memory for a
                     // moment, which says nothing of the tree: leave it and
                     // what was last sampled alone, and read again next tick.
                     Err(sampling::SamplingError::Short(errno)) => {
+                        quiet_ticks = 0;
                         if short_logged.is_none_or(|at| at.elapsed() >= SHORT_LOG_INTERVAL) {
                             short_logged = Some(std::time::Instant::now());
                             crate::logging::warn_with_fields(
@@ -1141,18 +1214,25 @@ impl PreparedDomain {
                                 serde_json::json!({"pid": root, "errno": errno}),
                             );
                         }
-                        false
+                        (false, INTERVAL)
                     }
-                    // The sampler has just resumed: the tree says nothing, so
-                    // read again next tick.
-                    Err(sampling::SamplingError::Pending) => false,
+                    // The sampler has just resumed: keep the current quiet
+                    // streak so a non-cgroup watch collects the fresh table on
+                    // the next short tick instead of resetting its idle backoff.
+                    Err(sampling::SamplingError::Pending) => (false, INTERVAL),
                     // A signal ended `ps` (a hot reload ends the children the
                     // kernel leaves behind while a sample runs): the same.
                     #[cfg(not(target_os = "linux"))]
-                    Err(sampling::SamplingError::Ended) => false,
+                    Err(sampling::SamplingError::Ended) => {
+                        quiet_ticks = 0;
+                        (false, INTERVAL)
+                    }
                     // A busy host answers late; the tree is as it was.
                     #[cfg(not(target_os = "linux"))]
-                    Err(sampling::SamplingError::TimedOut) => false,
+                    Err(sampling::SamplingError::TimedOut) => {
+                        quiet_ticks = 0;
+                        (false, INTERVAL)
+                    }
                     Err(error) => {
                         crate::logging::error_with_fields(
                             "process_resources.monitor",
@@ -1174,27 +1254,39 @@ impl PreparedDomain {
                 // Keep the normal sampling cadence when handling control
                 // commands (e.g. Apply resuming a paused command) so a
                 // millisecond-later sample cannot spike measured_growth.
-                let next_sample = std::time::Instant::now() + INTERVAL;
+                let mut next_sample = std::time::Instant::now() + tick_interval;
                 loop {
                     let remaining =
                         next_sample.saturating_duration_since(std::time::Instant::now());
-                    match stopped.recv_timeout(remaining) {
+                    let command = match stopped.recv_timeout(remaining) {
+                        Ok(command) => {
+                            quiet_ticks = 0;
+                            next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
+                            command
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            tree.terminate();
+                            break 'watch;
+                        }
+                    };
+                    match command {
                         #[cfg(test)]
-                        Ok(WatchCommand::PauseSampling { reply, resume }) => {
+                        WatchCommand::PauseSampling { reply, resume } => {
                             let _ = reply.send(Ok(Vec::new()));
                             let _ = resume.recv();
                             break;
                         }
-                        Ok(WatchCommand::Release) => released = true,
-                        Ok(WatchCommand::FinishEnd(left)) => {
+                        WatchCommand::Release => released = true,
+                        WatchCommand::FinishEnd(left) => {
                             released = true;
                             leftover = Some(left);
                         }
-                    Ok(WatchCommand::MemoryStop {
+                    WatchCommand::MemoryStop {
                         pid,
                         limit_bytes,
                         notice,
-                    }) => {
+                    } => {
                         let protection = self.pool.protection();
                         if !protection.memory { continue; }
                         if tree.is_root(pid) {
@@ -1217,14 +1309,14 @@ impl PreparedDomain {
                         }
                         tree.kill(pid);
                     }
-                    Ok(WatchCommand::DiskStop { pid, notice }) => {
+                    WatchCommand::DiskStop { pid, notice } => {
                         let protection = self.pool.protection();
                         if !protection.disk { continue; }
                         announce(pid, &notice);
                         tell_stopped(&watched, pid, notice, WaitReason::Disk);
                         tree.kill(pid);
                     }
-                    Ok(WatchCommand::Stop { process_id, reply }) => {
+                    WatchCommand::Stop { process_id, reply } => {
                         let result = tree.stop(
                             process_id.as_deref(),
                             || {
@@ -1242,7 +1334,7 @@ impl PreparedDomain {
                         );
                         let _ = reply.send(result);
                     }
-                    Ok(WatchCommand::StartNow { process_id, reply }) => {
+                    WatchCommand::StartNow { process_id, reply } => {
                         // A workload memory exhaustion froze: its owner starts it again by hand.
                         let frozen_root = {
                             let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
@@ -1297,7 +1389,7 @@ impl PreparedDomain {
                             Err("the process is not waiting; refresh Health".into())
                         });
                     }
-                    Ok(WatchCommand::ExhaustFreeze { pid, freeze, command, message }) => {
+                    WatchCommand::ExhaustFreeze { pid, freeze, command, message } => {
                         // Holding or letting go of a workload and a hot reload's release of
                         // every hold exclude each other: a hold either completes (and is
                         // recorded) before the release looks, or sees the handover and is dropped.
@@ -1336,13 +1428,12 @@ impl PreparedDomain {
                             pool::Pool::tell(&watched, pid, message, step);
                         }
                     }
-                    Ok(WatchCommand::Apply) => {
+                    WatchCommand::Apply => {
                         let protection = self.pool.protection();
                         drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                         admit(&tree, &watched);
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    _ => {
+                    WatchCommand::Shutdown => {
                         tree.terminate();
                         break 'watch;
                     }
@@ -1709,7 +1800,8 @@ struct Observation {
     /// The memory domain directory, which a hot reload hands to the next program.
     cgroup: Option<std::path::PathBuf>,
     /// OOM kills the owner's unit had counted when this workload began, so
-    /// only kills since then are told as its own.
+    /// only kills since then are told as its own. Only Linux cgroups count them.
+    #[cfg(target_os = "linux")]
     oom_baseline: u64,
     /// The workload's own process.
     root: u32,
@@ -1988,8 +2080,10 @@ pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
             reap();
             continue;
         };
-        if let LeftRun::Run(run) = &run {
-            run.request_end(EndKind::Whole);
+        match &run {
+            LeftRun::Run(run) => run.request_end(EndKind::Whole),
+            #[cfg(target_os = "linux")]
+            LeftRun::Unopened(_) => {}
         }
         EndHandover {
             run,
@@ -2108,6 +2202,11 @@ impl ProcessDomain {
     /// only its own process, which its owner ends.
     pub(crate) fn end_processes(&self) -> bool {
         self.run.as_ref().is_none_or(Run::end)
+    }
+
+    /// The workload's processes still alive besides `leader` (`Run::others_alive`).
+    pub(crate) fn others_alive(&self, leader: u32) -> usize {
+        self.run.as_ref().map_or(0, |run| run.others_alive(leader))
     }
 
     pub(crate) fn run(&self) -> Option<Run> {

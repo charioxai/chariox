@@ -11,13 +11,14 @@ fn release(release: ReleaseMetadata) -> AppReleaseSummary {
         icon: release.icon,
         window_mode: release.window_mode,
         links: release.links,
+        has_view: release.has_view,
     }
 }
 
 pub(super) fn installation(value: Installation) -> AppInstallationSummary {
     let data_kept = value.active.is_none() && value.retained.is_some();
     // An uninstalled installation keeps showing the App its data belongs to.
-    let (display_name, icon, window_mode, links) = value
+    let (display_name, icon, window_mode, links, has_view) = value
         .data_release()
         .map(|data| {
             (
@@ -25,9 +26,10 @@ pub(super) fn installation(value: Installation) -> AppInstallationSummary {
                 data.release.icon.clone(),
                 data.release.window_mode,
                 data.release.links.clone(),
+                data.release.has_view,
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| (None, None, None, Vec::new(), false));
     AppInstallationSummary {
         channel: value.channel,
         dev_room_id: value.dev_room_id,
@@ -39,6 +41,7 @@ pub(super) fn installation(value: Installation) -> AppInstallationSummary {
         icon,
         window_mode,
         links,
+        has_view,
         pending_generation: value
             .pending_generation
             .map(|generation| generation.to_string()),

@@ -5,12 +5,42 @@ use crate::durable_state::agent_lifecycle::{self as ledger, ExecutionState, Oper
 const MAX_WAKE_BATCH: usize = 63;
 /// How long a steer waits for the running turn's provider lane.
 const STEER_LANE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum inline redelivery retries when a steer races with the target turn ending (or starting).
+const MAX_INLINE_STEER_RETRIES: usize = 3;
 
 fn names_task(event: &ledger::InboxEvent, task: &str) -> bool {
     event.payload["task_id"].as_str() == Some(task)
         || event.payload["task_ids"]
             .as_array()
             .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(task)))
+}
+
+/// Whether `event` is a non-message wake whose live task already holds an active continuation
+/// (`Working` or `Waiting` with a pending or queued prompt). A `Blocked` task's stale
+/// `pending_prompt_id` from an interrupted attempt is not an active continuation.
+fn task_has_active_continuation(
+    event: &ledger::InboxEvent,
+    tasks: &[ledger::AgentTaskExecution],
+    session: &crate::session::RuntimeSession,
+    agent: &str,
+) -> bool {
+    event.kind != "message"
+        && tasks.iter().any(|t| {
+            matches!(t.state, ExecutionState::Working | ExecutionState::Waiting)
+                && names_task(event, &t.task_id)
+                && (t.pending_prompt_id.is_some()
+                    || session
+                        .queued_prompts_for_agent(agent)
+                        .is_some_and(|q| q.iter().any(|p| p.id() == t.prompt_id)))
+        })
+}
+
+/// Whether an inbox delivery call finished synchronously or handed off a still-pending urgent
+/// retry to a background delivery/sweep task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboxDeliveryOutcome {
+    Settled,
+    HandedOff,
 }
 
 enum WakeDisposition {
@@ -179,292 +209,334 @@ impl KernelRuntimeState {
         room: &str,
         agent: &str,
     ) -> Result<(), DaemonError> {
-        if self.is_shutting_down() {
-            return Ok(());
-        }
-        if self.owned.agent_store.get_agent(agent)?.archived() {
-            return Ok(());
-        }
-        // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
-        // with nothing armed, so it starts that turn.
-        self.owned.release_queued_for_stranded(room, agent)?;
-        let tasks = self
-            .owned
-            .durable_state_store
-            .agent_tasks(Some(room), Some(agent))?;
-        let session = self.owned.session_store.get_session(room)?;
-        let active = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent);
-        if active.is_none()
-            && self
+        self.deliver_agent_inbox_with_outcome(room, agent)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn deliver_agent_inbox_with_outcome(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<InboxDeliveryOutcome, DaemonError> {
+        self.deliver_agent_inbox_with_retry_limit(room, agent, MAX_INLINE_STEER_RETRIES)
+            .await
+    }
+
+    pub(super) async fn deliver_agent_inbox_with_retry_limit(
+        &self,
+        room: &str,
+        agent: &str,
+        max_inline_steer_retries: usize,
+    ) -> Result<InboxDeliveryOutcome, DaemonError> {
+        for inline_attempt in 0..=max_inline_steer_retries {
+            if self.is_shutting_down() {
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            let target = self.owned.agent_store.get_agent(agent)?;
+            if target.archived() {
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            let leased = target.remote_execution().is_some();
+            // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
+            // with nothing armed, so it starts that turn.
+            self.owned.release_queued_for_stranded(room, agent)?;
+            let tasks = self
+                .owned
+                .durable_state_store
+                .agent_tasks(Some(room), Some(agent))?;
+            let session = self.owned.session_store.get_session(room)?;
+            let active = self
                 .owned
                 .prompt_state_owner
-                .peek_next_queued_prompt(&session, agent)
-                .is_some()
-        {
-            return Ok(());
-        }
-        // Checks use a separate tool-free conversation. Keep ordinary work in
-        // the inbox until its agent can handle it in a work turn.
-        if active.as_ref().is_some_and(|prompt| {
-            prompt.prompt_origin() == crate::session::PromptOrigin::CompletionCheck
-        }) {
-            return Ok(());
-        }
-        // A04 causal fence: during sudo-bound work only that task's correlated
-        // wakes are delivered (never by steering); other events stay pending
-        // visibly and run as regular turns once the window ends.
-        let work = self.owned.sudo_work_task(room, agent);
-        if let Some(work) = work.as_deref() {
-            if active.is_some() {
-                return Ok(());
-            }
-            self.defer_unrelated_sudo_event(room, agent, work)?;
-        }
-        let event = loop {
-            let front = if active.is_some() {
-                self.owned
-                    .durable_state_store
-                    .agent_urgent_delivery_front(room, agent)?
-            } else {
-                self.owned.durable_state_store.agent_work_delivery_front(
-                    room,
-                    agent,
-                    work.as_deref(),
-                )?
-            };
-            let Some(event) = front else {
-                return Ok(());
-            };
-            if event.state == "pending"
-                && event.kind == super::decision_holder::CHILD_DECISION_EVENT
-                && !self.decision_open(room, &event)
+                .active_prompt_for_agent(&session, agent);
+            if active.is_none()
+                && self
+                    .owned
+                    .prompt_state_owner
+                    .peek_next_queued_prompt(&session, agent)
+                    .is_some()
             {
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::Expire {
-                        room: room.into(),
-                        agent: agent.into(),
-                        sequence: event.sequence,
-                    })?;
-                continue;
+                return Ok(InboxDeliveryOutcome::Settled);
             }
-            if event.state == "pending" && event.kind != "message" {
-                match wake_disposition(&event, &tasks) {
-                    WakeDisposition::Retire => {
-                        self.owned
-                            .durable_state_store
-                            .agent_lifecycle(Operation::Expire {
-                                room: room.into(),
-                                agent: agent.into(),
-                                sequence: event.sequence,
-                            })?;
-                        continue;
-                    }
-                    WakeDisposition::Hold => match self.urgent_past_held_wake(
+            // Checks use a separate tool-free conversation. Keep ordinary work in
+            // the inbox until its agent can handle it in a work turn.
+            if active.as_ref().is_some_and(|prompt| {
+                prompt.prompt_origin() == crate::session::PromptOrigin::CompletionCheck
+            }) {
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            // A04 causal fence: during sudo-bound work only that task's correlated
+            // wakes are delivered (never by steering); other events stay pending
+            // visibly and run as regular turns once the window ends.
+            let work = self.owned.sudo_work_task(room, agent);
+            if let Some(work) = work.as_deref() {
+                if active.is_some() {
+                    return Ok(InboxDeliveryOutcome::Settled);
+                }
+                self.defer_unrelated_sudo_event(room, agent, work)?;
+            }
+            let event = loop {
+                let front = if active.is_some() {
+                    self.owned
+                        .durable_state_store
+                        .agent_urgent_delivery_front(room, agent)?
+                } else {
+                    self.owned.durable_state_store.agent_work_delivery_front(
+                        room,
+                        agent,
+                        work.as_deref(),
+                    )?
+                };
+                let Some(event) = front else {
+                    return Ok(InboxDeliveryOutcome::Settled);
+                };
+                if self
+                    .reconcile_or_expire_inbox_candidate(
                         room,
                         agent,
                         &event,
                         &tasks,
-                        work.as_deref(),
-                    )? {
+                        active.is_none(),
+                        leased,
+                        &work,
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                if active.is_none() && event.state == "blocked" {
+                    match self
+                        .urgent_past_held_front(
+                            room,
+                            agent,
+                            &event,
+                            &tasks,
+                            &session,
+                            leased,
+                            work.as_deref(),
+                            "blocked_delivery",
+                        )
+                        .await?
+                    {
                         Some(urgent) => break urgent,
-                        None => return Ok(()),
-                    },
-                    WakeDisposition::Deliver => {}
+                        None => return Ok(InboxDeliveryOutcome::Settled),
+                    }
                 }
-            }
-            break event;
-        };
-        if event.state != "pending" {
-            return Ok(());
-        }
-        // A start that failed is tried again at the time its failure named, not at every sweep.
-        if active.is_none()
-            && self
-                .owned
-                .durable_state_store
-                .agent_start_failure(event.sequence)?
-                .is_some_and(|failure| failure.retry_at_ms > crate::session::unix_epoch_ms())
-        {
-            return Ok(());
-        }
-        // Usage recovery owns the next turn. Preserve notes until it claims the stop or an
-        // accepted prompt clears it, rather than trying the exhausted account for every note.
-        if active.is_none()
-            && event.kind == "message"
-            && self
-                .owned
-                .agent_store
-                .get_agent(agent)?
-                .usage_limit_wait()
-                .is_some()
-        {
-            return Ok(());
-        }
-        // An explicitly stopped agent stays stopped: messages, urgent ones too,
-        // stay pending and visible until the owner prompts it again or gives it a new parent.
-        if active.is_none()
-            && event.kind == "message"
-            && tasks.last().is_some_and(|t| t.stopped_by_owner())
-        {
-            return self.hold_message_for_stopped_agent(room, agent, &event);
-        }
-        if active.is_none()
-            && event.kind != "message"
-            && tasks.iter().any(|t| {
-                (event.payload["task_id"].as_str() == Some(t.task_id.as_str())
-                    || event.payload["task_ids"].as_array().is_some_and(|ids| {
-                        ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
-                    }))
-                    && (t.pending_prompt_id.is_some()
-                        || session
-                            .queued_prompts_for_agent(agent)
-                            .is_some_and(|q| q.iter().any(|p| p.id() == t.prompt_id)))
-            })
-        {
-            return Ok(());
-        }
-        if active.is_some() && (!event.urgent || event.attempted_at_ms.is_some()) {
-            return Ok(());
-        }
-        if let child_finish_window::Window::Open { left, first } =
-            self.sibling_window(room, agent, &event)
-        {
-            if first {
-                self.deliver_when_window_ends(room, agent, left);
-            }
-            return Ok(());
-        }
-        let target = self.owned.agent_store.get_agent(agent)?;
-        let leased = target.remote_execution().is_some();
-        // If this inbox event's deterministic transport prompt already settled into a non-working
-        // task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done), retrying it under the
-        // same prompt_id would fail task admission on every sweep and append spurious cancelled
-        // settlements. Reconcile the inbox row directly instead.
-        if active.is_none() && !leased {
-            let prompt_id = event.transport_prompt_id(false);
-            if let Some(settled) = tasks.iter().find(|task| {
-                task.prompt_id == prompt_id
-                    && matches!(
-                        task.state,
-                        ExecutionState::Done | ExecutionState::Blocked | ExecutionState::Cancelled
-                    )
-            }) {
-                if settled.state == ExecutionState::Done {
-                    self.reconcile_settled_inbox_event(
-                        room, agent, &event, &prompt_id, "accepted", work,
-                    )
-                    .await?;
-                } else if event.kind == "message" {
-                    self.reconcile_settled_inbox_event(
-                        room, agent, &event, &prompt_id, "failed", work,
-                    )
-                    .await?;
-                } else {
-                    // Non-message wakes must not be marked `"failed"` when their prompt settled as
-                    // Blocked/Cancelled: `"expired"` retires the automatic wake while preserving
-                    // `task_settle_steps` and `Operation::Ack` obligation settlement on Resume.
-                    self.owned
+                if event.state == "pending" && event.kind != "message" {
+                    match wake_disposition(&event, &tasks) {
+                        WakeDisposition::Retire => {
+                            self.owned
+                                .durable_state_store
+                                .agent_lifecycle(Operation::Expire {
+                                    room: room.into(),
+                                    agent: agent.into(),
+                                    sequence: event.sequence,
+                                })?;
+                            continue;
+                        }
+                        WakeDisposition::Hold => match self
+                            .urgent_past_held_front(
+                                room,
+                                agent,
+                                &event,
+                                &tasks,
+                                &session,
+                                leased,
+                                work.as_deref(),
+                                "held_wake",
+                            )
+                            .await?
+                        {
+                            Some(urgent) => break urgent,
+                            None => return Ok(InboxDeliveryOutcome::Settled),
+                        },
+                        WakeDisposition::Deliver => {}
+                    }
+                }
+                if active.is_none() && event.state == "pending" {
+                    // A start that failed is tried again at the time its failure named, not at every
+                    // sweep; a fresh urgent message behind it still gets a try.
+                    if self
+                        .owned
                         .durable_state_store
-                        .agent_lifecycle(Operation::Expire {
-                            room: room.into(),
-                            agent: agent.into(),
-                            sequence: event.sequence,
-                        })?;
-                    self.schedule_agent_lifecycle_sweep();
+                        .agent_start_failure(event.sequence)?
+                        .is_some_and(|failure| {
+                            failure.retry_at_ms > crate::session::unix_epoch_ms()
+                        })
+                    {
+                        match self
+                            .urgent_past_held_front(
+                                room,
+                                agent,
+                                &event,
+                                &tasks,
+                                &session,
+                                leased,
+                                work.as_deref(),
+                                "start_failure_backoff",
+                            )
+                            .await?
+                        {
+                            Some(urgent) => break urgent,
+                            None => return Ok(InboxDeliveryOutcome::Settled),
+                        }
+                    }
+                    if task_has_active_continuation(&event, &tasks, &session, agent) {
+                        match self
+                            .urgent_past_held_front(
+                                room,
+                                agent,
+                                &event,
+                                &tasks,
+                                &session,
+                                leased,
+                                work.as_deref(),
+                                "continuing_task",
+                            )
+                            .await?
+                        {
+                            Some(urgent) => break urgent,
+                            None => return Ok(InboxDeliveryOutcome::Settled),
+                        }
+                    }
+                    if let child_finish_window::Window::Open { left, first } =
+                        self.sibling_window(room, agent, &event)
+                    {
+                        if first {
+                            self.deliver_when_window_ends(room, agent, left);
+                        }
+                        match self
+                            .urgent_past_held_front(
+                                room,
+                                agent,
+                                &event,
+                                &tasks,
+                                &session,
+                                leased,
+                                work.as_deref(),
+                                "sibling_window",
+                            )
+                            .await?
+                        {
+                            Some(urgent) => break urgent,
+                            None => return Ok(InboxDeliveryOutcome::Settled),
+                        }
+                    }
                 }
-                return Ok(());
-            }
-        }
-        // Take the provider lane before choosing the batch. Other arrivals while
-        // the turn holds the lane remain pending until the same delivery opportunity.
-        let steer_lane = if let Some(active) = active.as_ref().filter(|_| !leased) {
-            let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) else {
-                self.defer_inbox_steer(room, agent, event.sequence)?;
-                return Ok(());
+                break event;
             };
-            let Ok(lane) = tokio::time::timeout(
-                STEER_LANE_WAIT,
-                self.provider_runtime_lanes.acquire(run.id()),
+            if event.state != "pending" {
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            // Usage recovery owns the next turn. Preserve notes until it claims the stop or an
+            // accepted prompt clears it, rather than trying the exhausted account for every note.
+            if active.is_none() && event.kind == "message" && target.usage_limit_wait().is_some() {
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            // An explicitly stopped agent stays stopped: messages, urgent ones too,
+            // stay pending and visible until the owner prompts it again or gives it a new parent.
+            if active.is_none()
+                && event.kind == "message"
+                && tasks.last().is_some_and(|t| t.stopped_by_owner())
+            {
+                self.hold_message_for_stopped_agent(room, agent, &event)?;
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            if active.is_some() && (!event.urgent || event.attempted_at_ms.is_some()) {
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
+            // Take the provider lane before choosing the batch. Other arrivals while
+            // the turn holds the lane remain pending until the same delivery opportunity.
+            let steer_lane = if let Some(active) = active.as_ref().filter(|_| !leased) {
+                let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) else {
+                    self.defer_inbox_steer(room, agent, event.sequence)?;
+                    return Ok(InboxDeliveryOutcome::Settled);
+                };
+                let Ok(lane) = tokio::time::timeout(
+                    STEER_LANE_WAIT,
+                    self.provider_runtime_lanes.acquire(run.id()),
+                )
+                .await
+                else {
+                    self.schedule_agent_lifecycle_sweep();
+                    return Ok(InboxDeliveryOutcome::HandedOff);
+                };
+                let session = self.owned.session_store.get_session(room)?;
+                let same_turn = self
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent)
+                    .is_some_and(|current| current.id() == active.id());
+                let still_first = self
+                    .owned
+                    .durable_state_store
+                    .agent_urgent_delivery_front(room, agent)?
+                    .is_some_and(|front| {
+                        front.sequence == event.sequence && front.state == "pending"
+                    });
+                if !same_turn || !still_first {
+                    drop(lane);
+                    if inline_attempt < max_inline_steer_retries {
+                        continue;
+                    }
+                    self.schedule_agent_lifecycle_sweep();
+                    return Ok(InboxDeliveryOutcome::HandedOff);
+                }
+                Some((run.id().to_owned(), lane))
+            } else {
+                None
+            };
+            let batch = self.delivery_batch(
+                room,
+                agent,
+                &event,
+                &tasks,
+                &session,
+                active.is_some(),
+                work.as_deref(),
+            )?;
+            let through = batch.last().map_or(event.sequence, |last| last.sequence);
+            let attachment = self.ensure_agent_message_attachment(room, &target)?;
+            let WakeBatch {
+                text,
+                shown,
+                workflow,
+            } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
+            let workflow_attachment = workflow.as_ref().map(|(run, _)| {
+                crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
+            });
+            let prompt_id = event.transport_prompt_id(leased);
+            let attachments = std::iter::once(&event)
+                .chain(&batch)
+                .map(|row| {
+                    row.payload
+                        .get("attachments")
+                        .cloned()
+                        .map(serde_json::from_value::<Vec<_>>)
+                        .transpose()
+                        .map_err(|_| ledger::error("corrupt message attachments"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect::<Vec<_>>();
+            let prompt = crate::session::PromptQueueItem::new(
+                &prompt_id,
+                workflow_attachment.as_deref().unwrap_or(&attachment),
+                agent,
+                text,
+                crate::session::PromptStatus::Queued,
             )
-            .await
-            else {
-                self.schedule_agent_lifecycle_sweep();
-                return Ok(());
+            .with_durable_operation(&prompt_id, format!("event:{}", event.sequence))
+            .with_attachments(attachments);
+            let prompt = match workflow {
+                Some((run, node)) => prompt.with_workflow_context(run, node),
+                None => prompt,
             };
-            let session = self.owned.session_store.get_session(room)?;
-            let same_turn = self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, agent)
-                .is_some_and(|current| current.id() == active.id());
-            let still_first = self
-                .owned
-                .durable_state_store
-                .agent_urgent_delivery_front(room, agent)?
-                .is_some_and(|front| front.sequence == event.sequence && front.state == "pending");
-            if !same_turn || !still_first {
-                self.schedule_agent_lifecycle_sweep();
-                return Ok(());
-            }
-            Some((run.id().to_owned(), lane))
-        } else {
-            None
-        };
-        let batch = self.delivery_batch(
-            room,
-            agent,
-            &event,
-            &tasks,
-            &session,
-            active.is_some(),
-            work.as_deref(),
-        )?;
-        let through = batch.last().map_or(event.sequence, |last| last.sequence);
-        let attachment = self.ensure_agent_message_attachment(room, &target)?;
-        let WakeBatch {
-            text,
-            shown,
-            workflow,
-        } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
-        let workflow_attachment = workflow
-            .as_ref()
-            .map(|(run, _)| crate::scheduler::runtime::workflow_prompt_source_attachment_id(run));
-        let prompt_id = event.transport_prompt_id(leased);
-        let attachments = std::iter::once(&event)
-            .chain(&batch)
-            .map(|row| {
-                row.payload
-                    .get("attachments")
-                    .cloned()
-                    .map(serde_json::from_value::<Vec<_>>)
-                    .transpose()
-                    .map_err(|_| ledger::error("corrupt message attachments"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect::<Vec<_>>();
-        let prompt = crate::session::PromptQueueItem::new(
-            &prompt_id,
-            workflow_attachment.as_deref().unwrap_or(&attachment),
-            agent,
-            text,
-            crate::session::PromptStatus::Queued,
-        )
-        .with_durable_operation(&prompt_id, format!("event:{}", event.sequence))
-        .with_attachments(attachments);
-        let prompt = match workflow {
-            Some((run, node)) => prompt.with_workflow_context(run, node),
-            None => prompt,
-        };
-        if let Some(active) = active.as_ref().filter(|_| leased) {
-            return self
-                .steer_leased_inbox_event(
+            if let Some(active) = active.as_ref().filter(|_| leased) {
+                self.steer_leased_inbox_event(
                     room,
                     agent,
                     event.sequence,
@@ -474,166 +546,218 @@ impl KernelRuntimeState {
                     work,
                     &shown,
                 )
-                .await;
-        }
-        let steer = if let Some((run, _lane)) = &steer_lane {
-            match self.prepare_local_active_prompt_steer_dispatch(room, &prompt) {
-                Ok(Some(dispatch)) if &dispatch.provider_run_id == run => Some(dispatch),
-                _ => {
-                    self.defer_inbox_steer(room, agent, event.sequence)?;
-                    return Ok(());
-                }
+                .await?;
+                return Ok(InboxDeliveryOutcome::Settled);
             }
-        } else {
-            None
-        };
-        let run = steer.as_ref().map(|d| d.provider_run_id.clone());
-        let target_prompt = steer
-            .as_ref()
-            .and_then(|d| d.target_active_prompt_id.clone());
-        let waiting = self.owned.waiting_tasks(room, agent);
-        let attempted = self
-            .owned
-            .durable_state_store
-            .agent_lifecycle(Operation::Attempt {
-                room: room.into(),
-                agent: agent.into(),
-                sequence: event.sequence,
-                prompt: prompt_id.clone(),
-                target: target_prompt,
-                run,
-                now: crate::session::unix_epoch_ms(),
-                work,
-                through,
-            });
-        let attempted = match attempted {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // A message queued before the limit ended is refused here, before any start.
-                if crate::error::is_agent_deadline_refusal(&error) {
-                    self.tell_parent_limit_ended(room, agent).await;
-                    self.show_deadline_status(room, agent).await;
+            let steer = if let Some((run, _lane)) = &steer_lane {
+                match self.prepare_local_active_prompt_steer_dispatch(room, &prompt) {
+                    Ok(Some(dispatch)) if &dispatch.provider_run_id == run => Some(dispatch),
+                    _ => {
+                        self.defer_inbox_steer(room, agent, event.sequence)?;
+                        return Ok(InboxDeliveryOutcome::Settled);
+                    }
                 }
-                return Err(error);
-            }
-        };
-        let Outcome::Event(attempt) = attempted else {
-            unreachable!()
-        };
-        self.owned.record_woken_waits(&waiting, &attempt);
-        self.mark_prompt_events_shown(room, agent, &shown)?;
-        if let Some(dispatch) = steer {
-            if !self
+            } else {
+                None
+            };
+            let run = steer.as_ref().map(|d| d.provider_run_id.clone());
+            let target_prompt = steer
+                .as_ref()
+                .and_then(|d| d.target_active_prompt_id.clone());
+            let waiting = self.owned.waiting_tasks(room, agent);
+            let attempted = self
                 .owned
-                .prompt_dispatch_matches_active_prompt(&dispatch)
-                .unwrap_or(false)
-            {
-                if self.is_shutting_down() {
-                    return Ok(());
-                }
-                self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
-                if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
-                    self.deliver_skipped_steer_again(room, agent, pending, &dispatch, None);
-                }
-                return Ok(());
-            }
-
-            // The provider reads the wake as a user message of its running
-            // turn. Recorded before the write, the way a queued steer is, the
-            // transcript observer knows the message as kernel-owned instead of
-            // importing it, and the answer after it, as an external turn.
-            if let Some(active_prompt_id) = dispatch.target_active_prompt_id.as_deref() {
-                let sequence = self.owned.append_steering_prompt_history(
-                    &dispatch.session_id,
-                    &dispatch.provider_run_id,
-                    active_prompt_id,
-                    &dispatch.source_attachment_id,
-                    &dispatch.agent_id,
-                    &dispatch.prompt_id,
-                    &dispatch.prompt,
-                    &dispatch.attachments,
-                    dispatch.prompt_origin,
-                )?;
-                self.owned.echo_steering_prompt_to_other_attachments(
-                    &dispatch.session_id,
-                    &dispatch.provider_run_id,
-                    &dispatch.agent_id,
-                    &dispatch.prompt_id,
-                    &dispatch.source_attachment_id,
-                    &dispatch.source_attachment_id,
-                    &dispatch.prompt,
-                    &dispatch.attachments,
-                    dispatch.prompt_origin,
-                    Some(sequence),
-                );
-            }
-            let result = self
-                .enqueue_prompt_dispatch_with_acceptance(&dispatch)
-                .await;
-            if self.is_shutting_down() && !matches!(result, Ok(true)) {
-                return Ok(());
-            }
-            self.record_agent_event_dispatch_result(&dispatch, &result)?;
-            // The shared dispatch checks the target turn again at the native write: a turn that
-            // ended in between took nothing, and the row is pending again.
-            if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
-                let error = result.err().map(|error| error.to_string());
-                self.deliver_skipped_steer_again(room, agent, pending, &dispatch, error.as_deref());
-                return Ok(());
-            }
-            result?;
-        } else {
-            let result = Box::pin(self.submit_prepared_prompt_with_queue_policy(
-                crate::app::KernelPreparedPromptSubmission {
-                    session_id: room.into(),
-                    prompt,
-                    force_queue: false,
-                    refresh_projection: true,
-                },
-                false,
-            ))
-            .await;
-            match result {
-                Ok(mut submission) => {
-                    // A10: home ordering is already committed; the worker's exact
-                    // receipt settles this attempt through the leased dispatch.
-                    if let Some(dispatch) = submission.remote_dispatch.take() {
-                        self.spawn_remote_prompt_dispatch(dispatch);
-                    }
-                    if let Some(dispatch) = submission.dispatch.take() {
-                        // The caller can hold another run's lane (a child's settling turn wakes
-                        // its parent), and a holder of the recipient's lane can wait for that
-                        // one: a held recipient lane is waited for outside the caller.
-                        match self
-                            .provider_runtime_lanes
-                            .try_acquire(&dispatch.provider_run_id)
-                        {
-                            Some(_permit) => self.dispatch_agent_event_prompt(dispatch).await?,
-                            None => self.spawn_agent_event_dispatch(dispatch),
-                        }
-                    }
-                }
-                // The agent took a turn between the check and the start: the event stays pending
-                // and goes into its next turn. Not a failed start, and nobody is told to retry.
-                Err(DaemonError::LocalTransport { message, .. })
-                    if message == crate::runtime::prompt_state::TARGET_BUSY_MESSAGE =>
-                {
-                    self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
-                }
-                Err(e) => {
-                    self.record_refused_inbox_start(room, agent, event.sequence, &e)?;
-                    // The parent is told once that the ended limit refused this work, with the way to
-                    // extend it; the refused delivery itself stays retired.
-                    if crate::error::is_agent_deadline_refusal(&e) {
+                .durable_state_store
+                .agent_lifecycle(Operation::Attempt {
+                    room: room.into(),
+                    agent: agent.into(),
+                    sequence: event.sequence,
+                    prompt: prompt_id.clone(),
+                    target: target_prompt,
+                    run,
+                    now: crate::session::unix_epoch_ms(),
+                    work,
+                    through,
+                });
+            let attempted = match attempted {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // A message queued before the limit ended is refused here, before any start.
+                    if crate::error::is_agent_deadline_refusal(&error) {
                         self.tell_parent_limit_ended(room, agent).await;
                         self.show_deadline_status(room, agent).await;
                     }
-                    self.publish_task_change(room);
-                    return Err(e);
+                    return Err(error);
+                }
+            };
+            let Outcome::Event(attempt) = attempted else {
+                unreachable!()
+            };
+            self.owned.record_woken_waits(&waiting, &attempt);
+            self.mark_prompt_events_shown(room, agent, &shown)?;
+            if let Some(dispatch) = steer {
+                if !self
+                    .owned
+                    .prompt_dispatch_matches_active_prompt(&dispatch)
+                    .unwrap_or(false)
+                {
+                    if self.is_shutting_down() {
+                        return Ok(InboxDeliveryOutcome::Settled);
+                    }
+                    self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
+                    if let Some(pending) =
+                        self.first_pending_in_batch(room, agent, &event, &batch)?
+                    {
+                        if inline_attempt < max_inline_steer_retries {
+                            self.log_skipped_steer_retry(room, agent, pending, &dispatch, None);
+                            drop(steer_lane);
+                            continue;
+                        }
+                        self.deliver_skipped_steer_again(room, agent, pending, &dispatch, None);
+                        return Ok(InboxDeliveryOutcome::HandedOff);
+                    }
+                    return Ok(InboxDeliveryOutcome::Settled);
+                }
+
+                // The provider reads the wake as a user message of its running
+                // turn. Recorded before the write, the way a queued steer is, the
+                // transcript observer knows the message as kernel-owned instead of
+                // importing it, and the answer after it, as an external turn.
+                if let Some(active_prompt_id) = dispatch.target_active_prompt_id.as_deref() {
+                    let sequence = self.owned.append_steering_prompt_history(
+                        &dispatch.session_id,
+                        &dispatch.provider_run_id,
+                        active_prompt_id,
+                        &dispatch.source_attachment_id,
+                        &dispatch.agent_id,
+                        &dispatch.prompt_id,
+                        &dispatch.prompt,
+                        &dispatch.attachments,
+                        dispatch.prompt_origin,
+                    )?;
+                    self.owned.echo_steering_prompt_to_other_attachments(
+                        &dispatch.session_id,
+                        &dispatch.provider_run_id,
+                        &dispatch.agent_id,
+                        &dispatch.prompt_id,
+                        &dispatch.source_attachment_id,
+                        &dispatch.source_attachment_id,
+                        &dispatch.prompt,
+                        &dispatch.attachments,
+                        dispatch.prompt_origin,
+                        Some(sequence),
+                    );
+                }
+                let result = self
+                    .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+                    .await;
+                if self.is_shutting_down() && !matches!(result, Ok(true)) {
+                    return Ok(InboxDeliveryOutcome::Settled);
+                }
+                self.record_agent_event_dispatch_result(&dispatch, &result)?;
+                // The shared dispatch checks the target turn again at the native write: a turn that
+                // ended in between took nothing, and the row is pending again. If the same turn is
+                // still active and explicitly refused steering (e.g. Antigravity paused on a
+                // background continuation or settling after Stop), defer the row for idle delivery
+                // instead of spinning on immediate steer retries.
+                if let Some(pending) = self.first_pending_in_batch(room, agent, &event, &batch)? {
+                    if matches!(result, Err(DaemonError::ProviderPromptSteerRejected { .. }))
+                        && self
+                            .owned
+                            .prompt_dispatch_matches_active_prompt(&dispatch)
+                            .unwrap_or(false)
+                    {
+                        self.defer_inbox_steer(room, agent, pending)?;
+                        return Ok(InboxDeliveryOutcome::Settled);
+                    }
+                    let error = result.err().map(|error| error.to_string());
+                    if inline_attempt < max_inline_steer_retries {
+                        self.log_skipped_steer_retry(
+                            room,
+                            agent,
+                            pending,
+                            &dispatch,
+                            error.as_deref(),
+                        );
+                        drop(steer_lane);
+                        continue;
+                    }
+                    self.deliver_skipped_steer_again(
+                        room,
+                        agent,
+                        pending,
+                        &dispatch,
+                        error.as_deref(),
+                    );
+                    return Ok(InboxDeliveryOutcome::HandedOff);
+                }
+                result?;
+            } else {
+                let result = Box::pin(self.submit_prepared_prompt_with_queue_policy(
+                    crate::app::KernelPreparedPromptSubmission {
+                        session_id: room.into(),
+                        prompt,
+                        force_queue: false,
+                        refresh_projection: true,
+                    },
+                    false,
+                ))
+                .await;
+                match result {
+                    Ok(mut submission) => {
+                        // A10: home ordering is already committed; the worker's exact
+                        // receipt settles this attempt through the leased dispatch.
+                        if let Some(dispatch) = submission.remote_dispatch.take() {
+                            self.spawn_remote_prompt_dispatch(dispatch);
+                        }
+                        if let Some(dispatch) = submission.dispatch.take() {
+                            // The caller can hold another run's lane (a child's settling turn wakes
+                            // its parent), and a holder of the recipient's lane can wait for that
+                            // one: a held recipient lane is waited for outside the caller.
+                            match self
+                                .provider_runtime_lanes
+                                .try_acquire(&dispatch.provider_run_id)
+                            {
+                                Some(_permit) => self.dispatch_agent_event_prompt(dispatch).await?,
+                                None => self.spawn_agent_event_dispatch(dispatch),
+                            }
+                        }
+                    }
+                    // The agent took a turn between the check and the start: the event stays pending
+                    // and goes into its next turn (or steers immediately if urgent).
+                    Err(DaemonError::LocalTransport { message, .. })
+                        if message == crate::runtime::prompt_state::TARGET_BUSY_MESSAGE =>
+                    {
+                        self.record_agent_delivery_receipt(
+                            room,
+                            agent,
+                            event.sequence,
+                            "rejected",
+                        )?;
+                        if event.urgent {
+                            if inline_attempt < max_inline_steer_retries {
+                                continue;
+                            }
+                            self.schedule_agent_lifecycle_sweep();
+                            return Ok(InboxDeliveryOutcome::HandedOff);
+                        }
+                    }
+                    Err(e) => {
+                        self.record_refused_inbox_start(room, agent, event.sequence, &e)?;
+                        // The parent is told once that the ended limit refused this work, with the way to
+                        // extend it; the refused delivery itself stays retired.
+                        if crate::error::is_agent_deadline_refusal(&e) {
+                            self.tell_parent_limit_ended(room, agent).await;
+                            self.show_deadline_status(room, agent).await;
+                        }
+                        self.publish_task_change(room);
+                        return Err(e);
+                    }
                 }
             }
+            return Ok(InboxDeliveryOutcome::Settled);
         }
-        Ok(())
+        Ok(InboxDeliveryOutcome::Settled)
     }
     fn first_pending_in_batch(
         &self,
@@ -691,9 +815,7 @@ impl KernelRuntimeState {
             .is_some_and(|row| row.state == "pending"))
     }
 
-    /// A steer whose target turn ended before the native write took nothing: its row is
-    /// pending again and goes to the agent's next turn, started now if the agent is idle.
-    fn deliver_skipped_steer_again(
+    fn log_skipped_steer_retry(
         &self,
         room: &str,
         agent: &str,
@@ -714,6 +836,19 @@ impl KernelRuntimeState {
                 "error": error.map(crate::secret_redaction::redact_secrets),
             }),
         );
+    }
+
+    /// A steer whose target turn ended before the native write took nothing: its row is
+    /// pending again and goes to the agent's next turn, started now if the agent is idle.
+    fn deliver_skipped_steer_again(
+        &self,
+        room: &str,
+        agent: &str,
+        sequence: u64,
+        dispatch: &crate::app::KernelPromptDispatch,
+        error: Option<&str>,
+    ) {
+        self.log_skipped_steer_retry(room, agent, sequence, dispatch, error);
         drop(self.spawn_agent_inbox_delivery(room.to_owned(), agent.to_owned(), sequence));
     }
 
@@ -875,15 +1010,7 @@ impl KernelRuntimeState {
                     WakeDisposition::Hold => break,
                     WakeDisposition::Deliver => {}
                 }
-                if !steer
-                    && tasks.iter().any(|t| {
-                        names_task(&next, &t.task_id)
-                            && (t.pending_prompt_id.is_some()
-                                || session
-                                    .queued_prompts_for_agent(agent)
-                                    .is_some_and(|q| q.iter().any(|p| p.id() == t.prompt_id)))
-                    })
-                {
+                if !steer && task_has_active_continuation(&next, tasks, session, agent) {
                     break;
                 }
             }
@@ -921,40 +1048,183 @@ impl KernelRuntimeState {
             )
         }))
     }
-    /// The urgent row that starts a turn while the front is a wake held for its blocked task's
-    /// Resume: the held wake keeps its answer for the owner, and an urgent message, or an urgent
-    /// wake of other work, does not wait for that answer. A sudo-bound window keeps its fence.
-    fn urgent_past_held_wake(
+    /// Expires a closed child-decision wake or reconciles an already-settled idle transport
+    /// prompt. Returns `Ok(true)` when `event` was retired/reconciled and delivery should move on.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_or_expire_inbox_candidate(
+        &self,
+        room: &str,
+        agent: &str,
+        event: &ledger::InboxEvent,
+        tasks: &[ledger::AgentTaskExecution],
+        active_is_none: bool,
+        leased: bool,
+        work: &Option<String>,
+    ) -> Result<bool, DaemonError> {
+        if event.state == "pending"
+            && event.kind == super::decision_holder::CHILD_DECISION_EVENT
+            && !self.decision_open(room, event)
+        {
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Expire {
+                    room: room.into(),
+                    agent: agent.into(),
+                    sequence: event.sequence,
+                })?;
+            return Ok(true);
+        }
+        // If this inbox event's deterministic transport prompt already settled into a
+        // non-working task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done),
+        // reconcile it and continue so a later urgent message still wakes this idle agent.
+        if active_is_none && !leased && event.state == "pending" {
+            let prompt_id = event.transport_prompt_id(false);
+            if let Some(settled) = tasks.iter().find(|task| {
+                task.prompt_id == prompt_id
+                    && matches!(
+                        task.state,
+                        ExecutionState::Done | ExecutionState::Blocked | ExecutionState::Cancelled
+                    )
+            }) {
+                if settled.state == ExecutionState::Done {
+                    self.reconcile_settled_inbox_event(
+                        room,
+                        agent,
+                        event,
+                        &prompt_id,
+                        "accepted",
+                        work.clone(),
+                    )
+                    .await?;
+                } else if event.kind == "message" {
+                    self.reconcile_settled_inbox_event(
+                        room,
+                        agent,
+                        event,
+                        &prompt_id,
+                        "failed",
+                        work.clone(),
+                    )
+                    .await?;
+                } else {
+                    // Non-message wakes must not be marked `"failed"` when their prompt settled as
+                    // Blocked/Cancelled: `"expired"` retires the automatic wake while preserving
+                    // `task_settle_steps` and `Operation::Ack` obligation settlement on Resume.
+                    self.owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Expire {
+                            room: room.into(),
+                            agent: agent.into(),
+                            sequence: event.sequence,
+                        })?;
+                    self.schedule_agent_lifecycle_sweep();
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The urgent row that starts a turn while the front is held back (a quarantined `blocked`
+    /// delivery, a wake held for a blocked task's Resume, a live continuation, start-failure
+    /// backoff, or an open sibling window). A sudo-bound window keeps its fence.
+    #[allow(clippy::too_many_arguments)]
+    async fn urgent_past_held_front(
         &self,
         room: &str,
         agent: &str,
         held: &ledger::InboxEvent,
         tasks: &[ledger::AgentTaskExecution],
+        session: &crate::session::RuntimeSession,
+        leased: bool,
         work: Option<&str>,
+        reason: &'static str,
     ) -> Result<Option<ledger::InboxEvent>, DaemonError> {
         if work.is_some() {
             return Ok(None);
         }
-        let Some(urgent) = self
+        // Never jump an urgent message past an in-flight (`submitting`) or unconfirmed
+        // (`uncertain`) delivery, even if a quarantined `blocked` or held row sits ahead of it.
+        if self
             .owned
             .durable_state_store
-            .agent_urgent_delivery_front(room, agent)?
-            .filter(|urgent| {
-                urgent.state == "pending"
-                    && (urgent.kind == "message"
-                        || matches!(wake_disposition(urgent, tasks), WakeDisposition::Deliver))
-            })
-        else {
+            .agent_work_inbox(room, agent, 0, None)?
+            .iter()
+            .any(|row| matches!(row.state.as_str(), "submitting" | "uncertain"))
+        {
+            return Ok(None);
+        }
+        let now = crate::session::unix_epoch_ms();
+        let candidates = self
+            .owned
+            .durable_state_store
+            .agent_idle_urgent_candidates(room, agent)?;
+        let mut selected = None;
+        for candidate in candidates {
+            if candidate.sequence == held.sequence {
+                continue;
+            }
+            if self
+                .reconcile_or_expire_inbox_candidate(
+                    room, agent, &candidate, tasks, true, leased, &None,
+                )
+                .await?
+            {
+                continue;
+            }
+            if candidate.kind != "message" {
+                match wake_disposition(&candidate, tasks) {
+                    WakeDisposition::Retire => {
+                        self.owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::Expire {
+                                room: room.into(),
+                                agent: agent.into(),
+                                sequence: candidate.sequence,
+                            })?;
+                        continue;
+                    }
+                    WakeDisposition::Hold => continue,
+                    WakeDisposition::Deliver => {}
+                }
+            }
+            if task_has_active_continuation(&candidate, tasks, session, agent) {
+                continue;
+            }
+            if self
+                .owned
+                .durable_state_store
+                .agent_start_failure(candidate.sequence)?
+                .is_some_and(|failure| failure.retry_at_ms > now)
+            {
+                continue;
+            }
+            if candidate.kind == "child_finished" {
+                if let child_finish_window::Window::Open { left, first } =
+                    self.sibling_window(room, agent, &candidate)
+                {
+                    if first {
+                        self.deliver_when_window_ends(room, agent, left);
+                    }
+                    continue;
+                }
+            }
+            selected = Some(candidate);
+            break;
+        }
+        let Some(urgent) = selected else {
             return Ok(None);
         };
         crate::logging::info_with_fields(
             "runtime.agent_inbox",
-            "urgent inbox event passes a wake held for its blocked task's Resume",
+            "urgent inbox event passes a held or blocked front row",
             serde_json::json!({
                 "session_id": room,
                 "agent_id": agent,
+                "reason": reason,
                 "sequence": urgent.sequence,
                 "held_sequence": held.sequence,
+                "held_state": held.state,
                 "held_task_ids": tasks
                     .iter()
                     .filter(|t| t.state == ExecutionState::Blocked && names_task(held, &t.task_id))

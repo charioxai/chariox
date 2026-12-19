@@ -625,7 +625,7 @@ if [ "$1" = -p ]; then
     sleep 0.1
     waited=$((waited + 1))
   done
-  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}'
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"OK"}'
   exit 0
 fi
 while IFS= read -r line; do :; done
@@ -725,6 +725,146 @@ fn two_imports_of_one_login_never_delete_the_winning_credential() {
         transfer.target.vault_token(&profile_id).as_deref(),
         Some(*token),
         "the winning login ({context_id}) still resolves from the Vault"
+    );
+}
+
+/// Row 1233: a failed provider check during a managed-context import must leave neither
+/// the target profile folder nor any session files written by the check behind on disk,
+/// and a later rollback of a published Vault login must remove the profile folder too.
+#[test]
+fn a_failed_provider_check_leaves_no_profile_folder_or_session_files_on_the_target() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::new("row-1233-failed-check-cleanup");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let exported = transfer.export("context-row-1233", &[&profile_id]);
+
+    let executable = PathBuf::from(std::env::var_os("CHARIOX_CLAUDE_BIN").expect("test claude"));
+    let recorded_dir = transfer.fixture.root.join("recorded-check-dir.txt");
+    let write_check_script = |succeed: bool| {
+        let (result, exit_code) = if succeed {
+            (
+                r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":7},"result":"CHARIOX_AUTH_OK"}"#,
+                0,
+            )
+        } else {
+            (
+                r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":529,"usage":{"output_tokens":0},"result":"API Error: 529 Overloaded"}"#,
+                1,
+            )
+        };
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 2.2.0; exit 0; fi\n\
+             if [ \"$1\" = -p ]; then\n\
+               mkdir -p \"$CLAUDE_CONFIG_DIR/projects\"\n\
+               printf 'session-data\\n' > \"$CLAUDE_CONFIG_DIR/projects/check.jsonl\"\n\
+               printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"{}\"\n\
+               printf '%s\\n' '{}'\n\
+               exit {}\n\
+             fi\n\
+             while IFS= read -r line; do :; done\n",
+            recorded_dir.display(),
+            result,
+            exit_code,
+        );
+        fs::write(&executable, script).expect("rewrite the test claude executable");
+    };
+
+    let target_profile_root = transfer
+        .target
+        .home
+        .join("provider-accounts")
+        .join(OWNER)
+        .join("claude")
+        .join(&profile_id);
+
+    // 1. Failed check must leave no profile folder and no check session files on disk.
+    write_check_script(false);
+    let failed = transfer
+        .apply(&exported)
+        .expect_err("a failing provider check stops the import");
+    assert!(
+        matches!(
+            failed,
+            DaemonError::LocalTransport {
+                operation: "verify provider account login",
+                ..
+            }
+        ),
+        "expected verify provider account login failure: {failed:?}"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "claude", &profile_id)
+            .is_err(),
+        "failed check leaves no registered profile"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_id).is_none(),
+        "failed check writes no Vault credential"
+    );
+    assert!(
+        !target_profile_root.exists(),
+        "failed check must not leave the target profile folder behind: {}",
+        target_profile_root.display()
+    );
+    let check_dir = PathBuf::from(
+        fs::read_to_string(&recorded_dir).expect("provider check recorded its CLAUDE_CONFIG_DIR"),
+    );
+    assert!(
+        !check_dir.exists(),
+        "failed check must clean up its own scratch CLAUDE_CONFIG_DIR: {}",
+        check_dir.display()
+    );
+
+    // 2. Once the check succeeds, the import publishes cleanly without stale check session files.
+    write_check_script(true);
+    let receipt = transfer
+        .apply(&exported)
+        .expect("import succeeds once the provider check passes");
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+    assert!(
+        target_profile_root.join("claude").exists(),
+        "published Vault login creates its managed profile root"
+    );
+    assert!(
+        !target_profile_root
+            .join("claude")
+            .join("projects")
+            .join("check.jsonl")
+            .exists(),
+        "verification session files must not stay in the published profile folder"
+    );
+    let passing_check_dir = PathBuf::from(
+        fs::read_to_string(&recorded_dir).expect("passing check recorded its CLAUDE_CONFIG_DIR"),
+    );
+    assert!(
+        !passing_check_dir.exists(),
+        "passing check cleans up its scratch CLAUDE_CONFIG_DIR: {}",
+        passing_check_dir.display()
+    );
+
+    // 3. Rolling back the published package removes the profile folder completely.
+    transfer.target.enter();
+    rollback_managed_context_package_application(
+        &receipt,
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+        None,
+    )
+    .expect("rollback of published Vault login succeeds");
+    assert!(
+        !target_profile_root.exists(),
+        "rollback must remove the managed profile folder itself: {}",
+        target_profile_root.display()
     );
 }
 
@@ -1551,5 +1691,185 @@ fn separate_import_commit_preserves_vault_when_seed_creator_rolls_back() {
             context_a
         ),
         "terminal rollback cleans Import A's marker"
+    );
+}
+
+/// The official check of this test machine cannot tell whether the login works: the provider
+/// answers the turn with an overload error, as it may for any carried login.
+fn make_provider_check_inconclusive() -> String {
+    let executable = PathBuf::from(std::env::var_os("CHARIOX_CLAUDE_BIN").expect("test claude"));
+    let working = fs::read_to_string(&executable).expect("read the test claude executable");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
+if [ "$1" = -p ]; then
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":529,"usage":{"output_tokens":0},"result":"API Error: 529 Overloaded"}'
+  exit 1
+fi
+while IFS= read -r line; do :; done
+"#,
+    )
+    .expect("rewrite the test claude executable");
+    working
+}
+
+/// L21: a carried login whose check is inconclusive makes the import roll back the file logins
+/// it already installed. When that rollback takes a profile away but cannot delete its files
+/// (another process still writing there), the next attempt of the same transfer must finish
+/// that rollback, not publish beside it: otherwise every later rollback finds both copies and
+/// each retry answers `managed_context_unavailable` for good.
+#[test]
+fn a_retry_after_a_rollback_that_left_files_behind_imports_the_same_package() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("retry-after-unfinished-rollback");
+    let _homes = FixtureProviderHomes::new(&transfer.fixture.root.join("target-home"));
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let source_files = ProviderAccountProfileRegistry::open(
+        transfer.fixture.root.join("source-files/accounts.json"),
+    )
+    .expect("open source file-login registry");
+    let codex = source_files
+        .create_managed(OWNER, "codex", "Codex")
+        .expect("create source Codex account");
+    let codex_home = source_files
+        .resolve_environment(OWNER, "codex", &codex.profile_id)
+        .expect("resolve source Codex account")["CODEX_HOME"]
+        .clone();
+    fs::write(
+        Path::new(&codex_home).join("auth.json"),
+        r#"{"token":"codex-file-login"}"#,
+    )
+    .expect("write source Codex login");
+    let codex_login = source_files
+        .export_managed_context_materialization(OWNER, "codex", &codex.profile_id)
+        .expect("export source Codex login");
+
+    let context_id = "context-retry-after-rollback";
+    transfer.source.enter();
+    let vault_logins = vec![transfer
+        .source
+        .registry
+        .export_vault_login(
+            &transfer.source.config,
+            OWNER,
+            "claude",
+            &profile_id,
+            &transfer.seal(context_id),
+        )
+        .expect("export Vault login")];
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let mut request = transfer
+        .fixture
+        .export_request(ManagedContextPackageKernel::Empty);
+    request.plan.context_id = context_id.to_string();
+    request.plan.development = ManagedContextDevelopmentSelection::Empty;
+    request.development = ManagedContextPackageDevelopment::Empty;
+    request.plan.provider_accounts = ManagedContextProviderAccountSelection::All;
+    request.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
+        materializations: vec![codex_login],
+        vault_logins,
+        vault_seed: Some(Box::new(seed)),
+    };
+    request.package_path = transfer.fixture.root.join(format!("{context_id}.chariox"));
+    let exported = export_managed_context_package(request).expect("export package");
+    let codex_parent = transfer
+        .target
+        .home
+        .join("provider-accounts")
+        .join(OWNER)
+        .join("codex");
+    let leftovers = || {
+        fs::read_dir(&codex_parent)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".managed-context-"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    let working_check = make_provider_check_inconclusive();
+    crate::account_profile::fail_next_managed_context_rollback_cleanup();
+    let first = transfer
+        .apply(&exported)
+        .expect_err("an inconclusive check stops the import");
+    assert!(
+        matches!(
+            first,
+            DaemonError::ManagedContext {
+                code: "managed_context_unavailable",
+                retryable: true,
+                ..
+            }
+        ),
+        "the unfinished rollback is reported as retryable: {first:?}"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "codex", &codex.profile_id)
+            .is_err(),
+        "the rollback took the Codex profile away"
+    );
+    assert_eq!(
+        leftovers().len(),
+        1,
+        "its files stayed under the rollback name"
+    );
+
+    let retried = transfer
+        .apply(&exported)
+        .expect_err("the check is still inconclusive");
+    assert!(
+        matches!(
+            retried,
+            DaemonError::LocalTransport {
+                operation: "verify provider account login",
+                ..
+            }
+        ),
+        "the retry fails for the check's own reason, its rollback completes: {retried:?}"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "codex", &codex.profile_id)
+            .is_err(),
+        "no Codex replica stays behind a failed import"
+    );
+    assert!(
+        leftovers().is_empty(),
+        "nothing stays on disk: {:?}",
+        leftovers()
+    );
+
+    fs::write(
+        std::env::var_os("CHARIOX_CLAUDE_BIN").expect("test claude"),
+        working_check,
+    )
+    .expect("restore the working check");
+    transfer
+        .apply(&exported)
+        .expect("the same transfer imports once the check passes");
+    transfer
+        .target
+        .registry
+        .get(OWNER, "codex", &codex.profile_id)
+        .expect("the Codex login is installed");
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+    assert!(
+        leftovers().is_empty(),
+        "nothing stays on disk: {:?}",
+        leftovers()
     );
 }

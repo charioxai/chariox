@@ -172,6 +172,16 @@ pub struct WorkflowOrigin {
     pub created_at_ms: u64,
 }
 
+/// Catalog entry and version that an installed workflow copy (and its runs) came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRegistrySource {
+    pub entry_name: String,
+    pub version: String,
+    pub source_scope: crate::workflow_code::WorkflowRegistrySourceScope,
+    pub source_sha256: String,
+    pub definition_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
     id: String,
@@ -206,6 +216,8 @@ pub struct WorkflowDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_source: Option<WorkflowCodeSourceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_source: Option<WorkflowRegistrySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     canvas_layout: Option<WorkflowCanvasLayout>,
     #[serde(default = "default_workflow_flush_agent_context_before_run")]
     flush_agent_context_before_run: bool,
@@ -237,6 +249,7 @@ impl WorkflowDefinition {
             archived_at_ms: None,
             revision: 0,
             code_source: None,
+            registry_source: None,
             canvas_layout: None,
             flush_agent_context_before_run: default_workflow_flush_agent_context_before_run(),
             max_concurrent: default_workflow_max_concurrent(),
@@ -347,6 +360,14 @@ impl WorkflowDefinition {
 
     pub fn code_source(&self) -> Option<&WorkflowCodeSourceBinding> {
         self.code_source.as_ref()
+    }
+
+    pub fn registry_source(&self) -> Option<&WorkflowRegistrySource> {
+        self.registry_source.as_ref()
+    }
+
+    pub(crate) fn set_registry_source(&mut self, source: Option<WorkflowRegistrySource>) {
+        self.registry_source = source;
     }
 
     pub(crate) fn bind_code_source(

@@ -93,9 +93,8 @@ pub(super) fn queue(control: &Control, slots: &Arc<Semaphore>) -> Result<OwnedSe
         }
     }
 }
-pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
+pub(super) fn run(context: Context) {
     let _completion = Completion(context.control.clone());
-    let _live = live;
     // The claim is a writer operation: it holds a shared App slot through the
     // claim and, if it fails, through the terminal receipt and deferred stop writes.
     let operation = queue(&context.control, &context.admission);

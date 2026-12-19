@@ -184,4 +184,6 @@ pub enum NotificationSourceKind {
     Device,
     /// A change this kernel saw in the presence of its owner's kernels, itself included.
     KernelPresence,
+    /// The cards that need the person on this kernel: each opens and ends once (row 1223).
+    PersonCards,
 }

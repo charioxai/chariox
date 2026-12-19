@@ -268,6 +268,7 @@ mod tests {
                 provider: "codex".into(),
                 account_name: "default".into(),
                 requester: None,
+                usage: None,
             }
         ));
     }

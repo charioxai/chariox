@@ -138,6 +138,9 @@ async fn a_leased_child_cancelled_at_home_tells_its_parent_once_when_its_turn_cl
     let events = child_finished();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].payload["outcome"]["kind"], "cancelled");
+    assert!(events[0].payload["finished_at_ms"].as_u64().is_some());
+    assert!(events[0].payload["delivered_at_ms"].as_u64().is_some());
+    assert!(events[0].payload["finish_to_inbox_ms"].as_u64().is_some());
     assert_eq!(
         store
             .agent_task(&child_task.task_id)
@@ -147,4 +150,146 @@ async fn a_leased_child_cancelled_at_home_tells_its_parent_once_when_its_turn_cl
         ExecutionState::Cancelled
     );
     std::fs::remove_file(&fault).unwrap();
+}
+
+/// Row 777: when a cancelled child's task settles asynchronously (for example after an initial
+/// cancellation left physical work pending, after a kernel restart, or while the child has
+/// already advanced to another prompt and the sweep holds a 300 s ask backoff), the
+/// finished-task publisher delivers `child_finished` immediately with complete outcome and
+/// measured finish-to-inbox latency (`finished_at_ms`, `delivered_at_ms`, `finish_to_inbox_ms`).
+#[tokio::test]
+async fn row777_cancelled_child_publishes_immediately_via_finished_task_publisher_with_latency() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(crate::session::CreateSessionRequest::new(
+            "row777-publisher-cancelled",
+            std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ))
+        .unwrap();
+    // Parent stays busy on an active turn (proving busy-parent inbox delivery is immediate too).
+    crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_parent_agent_id(parent.id()),
+        )
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row777-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    // Child starts a newer unrelated prompt after the cancelled prompt already settled.
+    let _next_prompt = app
+        .prompt_owner_submit_prepared_prompt(
+            session.id(),
+            crate::session::PromptQueueItem::new(
+                "child-next-prompt",
+                attachment.id(),
+                child.id(),
+                "unrelated later turn",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = &runtime.owned.durable_state_store;
+    let settled_at_ms = crate::session::unix_epoch_ms().saturating_sub(25);
+    let Outcome::Task(child_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: session.owner_user_id().into(),
+            room: session.id().into(),
+            agent: child.id().into(),
+            prompt: "cancelled-child-prompt".into(),
+            run: None,
+            now: settled_at_ms,
+        })
+        .unwrap()
+    else {
+        panic!("child task");
+    };
+    let Outcome::Task(cancelled_task) = store
+        .agent_lifecycle(Operation::CancelTask {
+            task: child_task.task_id.clone(),
+            owner: session.owner_user_id().into(),
+            revision: child_task.revision,
+        })
+        .unwrap()
+    else {
+        panic!("cancelled child task");
+    };
+    // Simulate a 300 s ask backoff having been placed on this task by an earlier sweep timeout.
+    let now = crate::session::unix_epoch_ms();
+    let _ = runtime
+        .owned
+        .agent_wakes
+        .task_did_not_settle(&cancelled_task.task_id, now);
+    assert!(runtime
+        .owned
+        .agent_wakes
+        .task_ask_held(&cancelled_task.task_id, now));
+
+    // Record the child's prompt settlement timestamp (as local/remote cancellation does).
+    runtime
+        .owned
+        .operational_history_store
+        .append_prompt_settlement(
+            false,
+            session.id(),
+            child.id(),
+            "cancelled-child-prompt",
+            None,
+            settled_at_ms,
+            "cancelled",
+            None,
+        )
+        .unwrap();
+
+    // Run the finished-task publisher (same entry point used on commit wake and on kernel restart).
+    runtime.publish_due_finished_tasks();
+    let child_finished = || {
+        store
+            .agent_inbox(session.id(), parent.id(), 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "child_finished")
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..100 {
+        if !child_finished().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let events = child_finished();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let payload = &events[0].payload;
+    assert_eq!(payload["outcome"]["kind"], "cancelled");
+    assert_eq!(payload["finished_at_ms"].as_u64(), Some(settled_at_ms));
+    let delivered_at_ms = payload["delivered_at_ms"]
+        .as_u64()
+        .expect("delivered_at_ms recorded");
+    let finish_to_inbox_ms = payload["finish_to_inbox_ms"]
+        .as_u64()
+        .expect("finish_to_inbox_ms recorded");
+    assert_eq!(
+        finish_to_inbox_ms,
+        delivered_at_ms.saturating_sub(settled_at_ms)
+    );
+    assert!(
+        !runtime
+            .owned
+            .agent_wakes
+            .task_ask_held(&cancelled_task.task_id, crate::session::unix_epoch_ms()),
+        "publishing the settled cancelled task clears any prior sweep backoff"
+    );
 }

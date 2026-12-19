@@ -165,7 +165,7 @@ pub(crate) fn failed_provider_resume_state_replacement_from_message(
     {
         "provider_stream/network_error"
     } else if run.adapter_key().eq_ignore_ascii_case("opencode")
-        && provider_message.starts_with("OpenCode became idle without producing assistant output")
+        && provider_message.starts_with(crate::provider::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE)
     {
         "provider_stream/empty_idle_assistant"
     } else {
@@ -505,7 +505,7 @@ mod tests {
 
             let replacement = failed_provider_resume_state_replacement_from_message(
                 &run,
-                "OpenCode became idle without producing assistant output. Chariox closed this turn so the agent can be retried with a fresh provider session.",
+                crate::provider::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE,
             )
             .expect("an empty idle assistant poisons the resumed OpenCode session");
 

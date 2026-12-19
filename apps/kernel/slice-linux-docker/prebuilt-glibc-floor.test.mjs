@@ -32,5 +32,5 @@ test("the prebuilt runtime install checks the glibc floor before installing", as
   assert.ok(check > 0, "Dockerfile does not check prebuilt binaries")
   assert.ok(check < dockerfile.indexOf("install -m 0755 /opt/chariox-prebuilt/chariox-kernel"))
   assert.match(dockerfile, /CHARIOX_GLIBC_FLOOR=2\.36 bash \/opt\/chariox-ffmpeg\/display-codecs\/build-ffmpeg\.sh/)
-  assert.match(dockerfile, /check-prebuilt-glibc\.sh \/opt\/chariox-prebuilt\/libavcodec\.so\.61 \/opt\/chariox-prebuilt\/libavutil\.so\.59/)
+  assert.match(dockerfile, /check-prebuilt-glibc\.sh \/opt\/chariox-prebuilt\/libavcodec\.so\.61 \/opt\/chariox-prebuilt\/libavutil\.so\.59 \/opt\/chariox-prebuilt\/libva\.so\.2 \/opt\/chariox-prebuilt\/libva-drm\.so\.2 \/opt\/chariox-prebuilt\/libdrm\.so\.2/)
 })

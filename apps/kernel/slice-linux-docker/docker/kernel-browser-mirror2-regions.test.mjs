@@ -1,7 +1,7 @@
 // MP-08/MP-10/MP-11: §2a private resolver regressions; not live acceptance.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
+import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
 
 function fixture() {
   const tab = { tab_id: 'tab', document_id: 'doc', target_id: 'target' };
@@ -148,6 +148,153 @@ test('V1-B region lease translates crop on scroll via moveRegionCrop and updates
   assert.deepEqual(f.host.removed,['disp']);
 });
 
+test('row 1218 fix 5: transient same-document frameStartedNavigating does not retire a healthy region lease while cross-document loader change still retires', async () => {
+  const { BrowserActionError } = await import('./browser-controller-actions.mjs');
+  const f = fixture();
+  let currentLoader = 'doc';
+  f.stream.world = {
+    sessionId: 'sess-1',
+    connection: {
+      isOpen: () => true,
+      send: async (method) => {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: currentLoader } } };
+        return {};
+      },
+    },
+  };
+  f.host.browser = {
+    documentIdsByTarget: new Map([['target', 'doc']]),
+    suspendedPageFrames: new Map([['target', { frame: { id: 'main', loaderId: 'doc' } }]]),
+  };
+  const lease = await f.regions.resolve(f.target, 'owner');
+  let removed = 0;
+  f.host.removeDisplay = async () => { removed++; };
+  lease.attachDisplay({ subscription_id: 'disp-1', observed_by: 'owner', tab_id: 'tab', endLease() {} });
+
+  // Simulate a transient captureDocumentOwner stale_document_reference while pageFramesByTarget
+  // was briefly suspended by a same-document navigation (loaderId is still 'doc').
+  let calls = 0;
+  f.mirror.regionBoxes = async () => {
+    calls++;
+    if (calls === 1) throw new BrowserActionError('stale_document_reference', 'browser capture owner retired');
+    return f.boxes;
+  };
+  assert.equal(await lease.isCurrent(), true, 'same-document transient owner suspension must not retire region lease');
+  assert.equal(removed, 0, 'display must remain attached across same-document URL change');
+  assert.equal(lease.isAlive(), true);
+
+  // Now simulate a REAL cross-document navigation (loaderId changes to 'doc-2'): MUST retire immediately.
+  currentLoader = 'doc-2';
+  f.mirror.regionBoxes = async () => { throw new BrowserActionError('stale_document_reference', 'browser capture owner retired'); };
+  assert.equal(await lease.isCurrent(), false, 'real cross-document navigation must retire region lease');
+  assert.equal(removed, 1, 'display must be removed on real cross-document navigation');
+  assert.equal(lease.isAlive(), false);
+});
+
+test('row 1218 fix 6: periodic re-measure uses targeted regionBox, absorbs sub-pixel DPR rounding, updates moves in place, and only retires on real removal', async () => {
+  const f = fixture();
+  const marks = [];
+  f.host.timing = label => marks.push(label);
+  let fullRegionBoxesCalls = 0, targetedRegionBoxCalls = 0;
+  let currentBox = { id: 'n3', box: [10, 20, 200, 100], clip: [10, 20, 200, 100], distorted: false };
+  f.mirror.regionBoxes = async () => { fullRegionBoxesCalls++; return []; };
+  // Initial resolve uses regionBoxes; make sure n3 is visible at resolve time, then omit n3 from full
+  // regionBoxes (simulating sibling sameClip/coveredBy churn) while targeted regionBox still sees n3 alive.
+  f.mirror.regionBoxes = async () => {
+    fullRegionBoxesCalls++;
+    return fullRegionBoxesCalls === 1 ? [currentBox] : [];
+  };
+  f.mirror.regionBox = async (_stream, _tab, regionId) => {
+    targetedRegionBoxCalls++;
+    return regionId === 'n3' && currentBox ? { box: currentBox } : { missing: 'stale' };
+  };
+  const lease = await f.regions.resolve(f.target, 'owner');
+  assert.equal(fullRegionBoxesCalls, 1, 'initial resolve checks full regionBoxes admission');
+  const moves = [];
+  const display = {
+    subscription_id: 'disp-fix6', observed_by: 'owner', tab_id: 'tab',
+    moveRegionCrop: async now => {
+      moves.push(now.rect);
+      return Math.abs(now.rect.width - 200) <= 1 && Math.abs(now.rect.height - 100) <= 1;
+    },
+  };
+  lease.attachDisplay(display);
+
+  // 1) Repeated periodic re-measures on a static player with sibling regionBoxes churn must NOT retire.
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await lease.isCurrent(), true, `static periodic re-measure #${i + 1} must not retire`);
+  }
+  assert.equal(fullRegionBoxesCalls, 1, 'periodic validate must use targeted regionBox instead of full-page regionBoxes');
+  assert.equal(targetedRegionBoxCalls, 4);
+  assert.deepEqual(f.host.removed, []);
+
+  // 2) Sub-pixel / DPR 2 rounding jitter (< 1/scale px) must update in place without retiring even when display has no moveRegionCrop.
+  const fSub = fixture();
+  let subBox = { id: 'n3', box: [10, 20, 200, 100], clip: [10, 20, 200, 100], distorted: false };
+  fSub.mirror.regionBoxes = async () => [subBox];
+  fSub.mirror.regionBox = async () => ({ box: subBox });
+  const subLease = await fSub.regions.resolve(fSub.target, 'owner');
+  subBox = { id: 'n3', box: [10.25, 20.25, 199.75, 100.25], clip: [10.25, 20.25, 199.75, 100.25], distorted: false };
+  assert.equal(await subLease.isCurrent(), true, 'sub-pixel DPR rounding (< 0.5 css px at DPR 2) must update lease in place without retiring');
+
+  // 3) Real move (including fractional phase) updates in place via moveRegionCrop; resolveInput follows moved coordinates.
+  currentBox = { id: 'n3', box: [10.25, 140.25, 200, 100], clip: [10.25, 140.25, 200, 100], distorted: false };
+  assert.equal(await lease.isCurrent(), true, 'real move must update lease in place');
+  assert.equal(moves.length, 1);
+  assert.deepEqual(f.host.removed, []);
+  const resolved = await lease.resolveInput({ sequence: 5, x: 15, y: 25, kind: 'click' }, 'owner');
+  assert.deepEqual(resolved.input.action, { kind: 'click', node_id: 'n3', x: 15, y: 25 });
+
+  // 4) Real target disappearance still retires immediately and records measure_region_target.
+  currentBox = null;
+  assert.equal(await lease.isCurrent(), false, 'actually removed target must retire lease');
+  assert.deepEqual(f.host.removed, ['disp-fix6']);
+  assert.ok(marks.some(m => m.startsWith('region_lease_retired measure_region_target')), `expected measure_region_target mark, got: ${marks.join(', ')}`);
+});
+
+test('row 1218 fix 7: resolve refuses duplicate active display for same region and classifies excluded tiles as region_excluded', async () => {
+  const f = fixture();
+  const lease1 = await f.regions.resolve(f.target, 'owner');
+  lease1.attachDisplay({ subscription_id: 'disp-owner', observed_by: 'owner', tab_id: 'tab', regionLease: lease1 });
+
+  // A second independent subscribe for the exact same (stream, region_id) must be refused while disp-owner is active.
+  await assert.rejects(
+    f.regions.resolve(f.target, 'owner'),
+    err => err?.mirrorReason === 'region_duplicate',
+    'second independent resolve for an already-active region display must refuse with region_duplicate',
+  );
+
+  // Rebinding with the SAME bindingId (resizeRebind) must still succeed.
+  const rebound = await f.regions.resolve(f.target, 'owner', { bindingId: lease1.binding_id });
+  assert.equal(rebound.binding_id, lease1.binding_id);
+  await lease1.close();
+  await rebound.close();
+
+  // Resolving a tile excluded from regionBoxes() (e.g. hidden/occluded ambient canvas) marks resolveExcluded while keeping region_target.
+  const f2 = fixture();
+  f2.setBoxes([]);
+  await assert.rejects(
+    f2.regions.resolve(f2.target, 'owner'),
+    err => err?.mirrorReason === 'region_target' && err?.resolveExcluded === true,
+    'tile excluded from regionBoxes at resolve time must mark resolveExcluded while keeping region_target',
+  );
+
+  // An already-admitted canvas lease must retire cleanly when targeted regionBox reports excluded
+  // (e.g. an opaque player or playing <video> later appears above the backdrop canvas).
+  const f3 = fixture();
+  const marks = [];
+  f3.host.timing = m => marks.push(m);
+  let excluded = false;
+  f3.mirror.regionBox = async () => (excluded ? { missing: 'excluded' } : { box: f3.boxes[0] });
+  const canvasLease = await f3.regions.resolve(f3.target, 'owner');
+  canvasLease.attachDisplay({ subscription_id: 'disp-canvas', observed_by: 'owner', tab_id: 'tab', regionLease: canvasLease });
+  assert.equal(await canvasLease.isCurrent(), true, 'uncovered canvas lease stays current while valid');
+  excluded = true;
+  assert.equal(await canvasLease.isCurrent(), false, 'canvas lease must retire once targeted measureRegion excludes it');
+  assert.deepEqual(f3.host.removed, ['disp-canvas']);
+  assert.ok(marks.includes('region_lease_retired measure_region_target_excluded'), `expected measure_region_target_excluded mark, got: ${marks.join(', ')}`);
+});
+
 test('V5-C retiring an old lease after resizeRebind does not delete the rebound lease or remove the shared display', async () => {
   const f=fixture();
   const lease1=await f.regions.resolve(f.target,'owner');
@@ -201,4 +348,216 @@ test('V1-scroll: stationary sticky regions keep their direct lease across scroll
   // Next prepareScroll treats it as un-pinned again.
   f.regions.prepareScroll(f.stream);
   assert.equal(ended,3,'un-pinned region ends direct lease before scroll again');
+});
+
+test('row 1218: mirror2 observer listens to window resize so CSS-resized tiles emit size updates',async()=>{
+ const {readFileSync}=await import('node:fs');
+ const source=readFileSync(new URL('./kernel-browser-mirror2-observer.mjs',import.meta.url),'utf8');
+ assert.match(source,/addEventListener\(['"]resize['"],\s*wake/,'observer watch() must wake on window resize for pure-CSS tile resizes');
+});
+
+test('MP-08/MP-10: endDirectLeases scopes to scrolled subtree so unrelated sibling scrollers never disturb live video leases', async () => {
+  const f = fixture();
+  // Tree: n1 (doc) -> n2 (main) -> n3 (tile video), n1 -> n4 (unrelated sidebar) -> n5 (sidebar tile)
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'tile' },
+      { id: 'n4', parent: 'n1', kind: 'element' },
+      { id: 'n5', parent: 'n4', kind: 'tile' },
+    ],
+  });
+  f.stream.introduced.set('n4', 3);
+  f.stream.introduced.set('n5', 3);
+  f.setBoxes([
+    { id: 'n3', box: [10, 20, 200, 100] },
+    { id: 'n5', box: [250, 20, 100, 100] },
+  ]);
+  let measureCalls = 0;
+  const origRegionBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async (...args) => { measureCalls++; return origRegionBoxes(...args); };
+  const leaseMain = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  const leaseSide = await f.regions.resolve({ ...f.target, region_id: 'n5' }, 'owner');
+  let mainEnded = 0, sideEnded = 0;
+  leaseMain.attachDisplay({ subscription_id: 'disp-main', observed_by: 'owner', tab_id: 'tab', endLease() { mainEnded++; } });
+  leaseSide.attachDisplay({ subscription_id: 'disp-side', observed_by: 'owner', tab_id: 'tab', endLease() { sideEnded++; } });
+  measureCalls = 0;
+
+  // Scrolling unrelated sidebar n4 must only end leaseSide, keeping leaseMain steady without extra CDP measure.
+  f.regions.endDirectLeases(f.stream, 'n4');
+  assert.equal(mainEnded, 0, 'unrelated main video lease must not receive endLease on sidebar scroll');
+  assert.equal(sideEnded, 1, 'descendant tile inside scrolled sidebar must receive endLease');
+  assert.equal(leaseMain.isSteady(), true, 'unrelated main video lease stays steady');
+  assert.equal(leaseSide.isSteady(), false, 'affected sidebar lease marks non-steady');
+  assert.equal(await leaseMain.publishCurrent(), true);
+  assert.equal(measureCalls, 0, 'steady unrelated lease skips redundant CDP measure in publishCurrent');
+
+  // Scrolling ancestor n2 ends leaseMain only.
+  f.regions.endDirectLeases(f.stream, 'n2');
+  assert.equal(mainEnded, 1);
+  assert.equal(sideEnded, 1);
+
+  // Root scroll (null) ends both.
+  f.regions.endDirectLeases(f.stream, null);
+  assert.equal(mainEnded, 2);
+  assert.equal(sideEnded, 2);
+});
+
+test('V1-scroll + MP-08/MP-10: a container scroll_to prepares and reconciles only leases inside that scroller', async () => {
+  const f = fixture();
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'tile' },
+      { id: 'n4', parent: 'n1', kind: 'element' },
+      { id: 'n5', parent: 'n4', kind: 'tile' },
+    ],
+  });
+  f.stream.introduced.set('n4', 3);
+  f.stream.introduced.set('n5', 3);
+  f.setBoxes([{ id: 'n3', box: [10, 20, 200, 100] }, { id: 'n5', box: [250, 20, 100, 100] }]);
+  const leaseMain = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  const leaseSide = await f.regions.resolve({ ...f.target, region_id: 'n5' }, 'owner');
+  let mainEnded = 0, sideEnded = 0;
+  const dispMain = { subscription_id: 'disp-main', observed_by: 'owner', tab_id: 'tab', endLease() { mainEnded++; } };
+  const dispSide = { subscription_id: 'disp-side', observed_by: 'owner', tab_id: 'tab', endLease() { sideEnded++; } };
+  leaseMain.attachDisplay(dispMain);
+  leaseSide.attachDisplay(dispSide);
+  f.host.displays.set('disp-main', dispMain);
+  f.host.displays.set('disp-side', dispSide);
+  // Sidebar n4 scroll: only n5 is watched and ended; the reconcile (which reports no box for n3) leaves n3 alone.
+  assert.deepEqual(f.regions.prepareScroll(f.stream, 'n4'), ['n5']);
+  f.regions.reconcileScroll(f.stream, [{ id: 'n5', box: [250, 60, 100, 100] }], 1001, 'n4');
+  assert.equal(mainEnded, 0, 'a lease outside the scrolled container keeps its direct lease');
+  assert.equal(leaseMain.isSteady(), true);
+  assert.ok(sideEnded >= 1, 'a lease inside the scrolled container ends its direct lease');
+  assert.equal(leaseSide.isSteady(), false);
+  // A main-document scroll (null) still prepares every lease.
+  assert.deepEqual(f.regions.prepareScroll(f.stream, null).sort(), ['n3', 'n5']);
+  assert.equal(mainEnded, 1);
+});
+
+test('MP-08/MP-10/MP-11: ancestor attribute mutations bust publishCurrent cache and end only affected direct leases', async () => {
+  const f = fixture();
+  f.stream.attrSequence = new Map();
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'tile' },
+      { id: 'n4', parent: 'n1', kind: 'element' },
+      { id: 'n5', parent: 'n4', kind: 'tile' },
+    ],
+  });
+  f.stream.introduced = new Map([['n1', 3], ['n2', 3], ['n3', 3], ['n4', 3], ['n5', 3]]);
+  let boxCalls = 0;
+  let currentBoxes = [
+    { id: 'n3', box: [10, 20, 200, 100] },
+    { id: 'n5', box: [300, 20, 200, 100] },
+  ];
+  f.mirror.regionBoxes = async () => { boxCalls++; return currentBoxes; };
+
+  const leaseA = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  const leaseB = await f.regions.resolve({ ...f.target, region_id: 'n5' }, 'owner');
+  let endedA = 0, endedB = 0;
+  leaseA.attachDisplay({ subscription_id: 'dispA', observed_by: 'owner', tab_id: 'tab', endLease() { endedA++; } });
+  leaseB.attachDisplay({ subscription_id: 'dispB', observed_by: 'owner', tab_id: 'tab', endLease() { endedB++; } });
+
+  boxCalls = 0;
+  // Unrelated sibling n4 mutates -> leaseA stays cached and steady (0 regionBoxes calls).
+  f.stream.attrSequence.set('n4', 7);
+  assert.equal(leaseA.isSteady(), true, 'unrelated branch attribute change keeps leaseA steady');
+  assert.equal(await leaseA.publishCurrent(), true);
+  assert.equal(boxCalls, 0, 'unrelated branch attribute change must not bust leaseA publishCurrent cache');
+
+  // Ancestor n2 of leaseA mutates (e.g. carousel track transform/scale) -> leaseA immediately loses steady cache & proactively retires on changed box even without another publishCurrent call!
+  currentBoxes = [
+    { id: 'n3', box: [250, 20, 200, 100] },
+    { id: 'n5', box: [300, 20, 200, 100] },
+  ];
+  f.stream.attrSequence.set('n2', 8);
+  f.regions.endDirectLeasesForNodes(f.stream, ['n2']);
+  assert.equal(endedA, 1, 'affected leaseA ends its direct lease immediately on ancestor mutation');
+  assert.equal(endedB, 0, 'unrelated leaseB keeps its direct lease uninterrupted');
+  assert.equal(leaseA.isSteady(), false, 'ancestor attribute change invalidates leaseA.isSteady()');
+  await f.stream.chain;
+  assert.equal(boxCalls, 1, 'coalesced proactive revalidation measures regionBoxes once');
+  assert.equal(leaseA.isAlive(), false, 'moved leaseA proactively retires even when old crop has no new pixel damage');
+  assert.equal(leaseB.isAlive(), true, 'unrelated leaseB stays alive');
+  assert.deepEqual(f.host.removed, ['dispA']);
+});
+
+
+test('MP-08/MP-10: sibling/document layout mutations proactively revalidate and retire moved region leases while preserving steady leases', async () => {
+  assert.equal(packetAffectsRegionLayout([{ op: 'attr', id: 'n9', name: 'class', value: 'collapsed' }]), true);
+  assert.equal(packetAffectsRegionLayout([{ op: 'children', id: 'n1', children: ['n2'], nodes: [] }]), true);
+  assert.equal(packetAffectsRegionLayout([{ op: 'css', id: 'n5', css: 'body{}' }]), true);
+  assert.equal(packetAffectsRegionLayout([{ op: 'text', id: 'n9', text: 'tick 42' }]), false);
+  assert.equal(packetAffectsRegionLayout([{ op: 'attr', id: 'n9', name: 'aria-label', value: 'tick' }]), false);
+
+  const f = fixture();
+  let calls = 0;
+  const readBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async () => { calls++; return readBoxes(); };
+  f.setBoxes([{ id: 'n3', box: [24, 234, 480, 260] }]);
+  const lease = await f.regions.resolve(f.target, 'owner');
+  let endedDirect = 0;
+  lease.attachDisplay({ subscription_id: 'display-1', observed_by: 'owner', tab_id: 'tab', endLease: () => { endedDirect++; } });
+  const before = calls;
+
+  // Unchanged box after a layout-affecting delta keeps the lease and direct stream alive.
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await f.stream.chain;
+  assert.equal(calls, before + 1);
+  assert.equal(lease.isAlive(), true);
+  assert.equal(endedDirect, 0);
+  assert.deepEqual(f.host.removed, []);
+
+  // Sibling banner collapses, shifting region n3 vertically from y=234 to y=74 without mutating n3 or its ancestors.
+  f.setBoxes([{ id: 'n3', box: [24, 74, 480, 260] }]);
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await f.stream.chain;
+  assert.equal(calls, before + 2);
+  assert.equal(lease.isAlive(), false);
+  assert.equal(endedDirect >= 1, true);
+  assert.deepEqual(f.host.removed, ['display-1']);
+
+  // No live leases left -> zero work.
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), false);
+  assert.equal(calls, before + 2);
+});
+
+test('MP-08/MP-10: revalidateStreamLeases coalesces overlapping layout deltas and re-checks a shift arriving mid-flight', async () => {
+  const f = fixture();
+  let resolveFirst;
+  let calls = 0;
+  f.setBoxes([{ id: 'n3', box: [24, 234, 480, 260] }]);
+  const lease = await f.regions.resolve(f.target, 'owner');
+  lease.attachDisplay({ subscription_id: 'display-2', observed_by: 'owner', tab_id: 'tab' });
+  const readBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async () => {
+    calls++;
+    if (calls === 1) {
+      const snap = await readBoxes();
+      await new Promise(r => { resolveFirst = r; });
+      return snap;
+    }
+    return readBoxes();
+  };
+
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await new Promise(r => setImmediate(r));
+  // Second layout shift arrives while first regionBoxes() is still in flight.
+  f.setBoxes([{ id: 'n3', box: [184, 74, 480, 260] }]);
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  resolveFirst();
+  await f.stream.chain;
+  assert.equal(calls, 2);
+  assert.equal(lease.isAlive(), false);
+  assert.deepEqual(f.host.removed, ['display-2']);
 });

@@ -405,3 +405,53 @@ async fn only_the_owners_request_makes_one_and_only_for_a_class_the_app_declares
     );
     assert!(store(&rig).app_standing("alice", APP).unwrap().is_empty());
 }
+
+/// Row 1176 review: a remote assistant's call that names no account is pinned to the account
+/// the App resolves, through the person's view, before the standing check, as a local call is.
+#[tokio::test]
+async fn a_remote_assistants_call_that_names_no_account_is_covered_when_the_app_resolves_it() {
+    let mut rig = rig();
+    rig.grant().await;
+    let action = gated("approve", UiActionEffect::Approval, StandingClass::Review);
+    let binding = backend_context(&rig, vec![action.clone()]).binding;
+    bind(&rig, "work");
+    bind(&rig, "home");
+    stand(&rig, "standing-remote", "o/a", StandingClass::Review, None);
+    let view = "user-app-remote-pin";
+    let covered = |input: Value| {
+        let (rig, binding, action) = (&rig, &binding, &action);
+        async move {
+            let pinned = rig
+                .runtime
+                .pin_standing_account_for_remote(
+                    "alice",
+                    view,
+                    binding,
+                    action,
+                    input,
+                    "assistant@origin",
+                )
+                .await;
+            rig.runtime
+                .standing_covers_for(binding, action, &pinned)
+                .await
+                .unwrap()
+        }
+    };
+    // Without the App's answer the omitted account is ambiguous between two bound accounts.
+    assert!(!covered(json!({"repo": "o/a"})).await);
+    backend::test_backend::serve(view, "view_account", json!({"account": "work"}));
+    assert!(
+        covered(json!({"repo": "O/A"})).await,
+        "the App resolves the call to the account the permission names"
+    );
+    assert_eq!(
+        backend::test_backend::asked(view, "view_account"),
+        [json!({"repo": "o/a"})]
+    );
+    backend::test_backend::serve(view, "view_account", json!({"account": "home"}));
+    assert!(
+        !covered(json!({"repo": "o/a"})).await,
+        "resolved to another account, the permission does not cover it"
+    );
+}

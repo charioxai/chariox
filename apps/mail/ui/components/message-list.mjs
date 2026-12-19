@@ -4,12 +4,67 @@
  * Structured search (local FTS5 + "Search server" toggle + filters), density toggle,
  * sort keys, thread grouping, account color chips, multi-select bulk toolbar.
  */
+import { createCharioxMenu } from './menu.mjs';
 import {
   colorForString,
+  formatCount,
+  formatFolderDisplayName,
   formatTimestamp,
   getMonogram,
   parseSearchQuery,
 } from './utils.mjs';
+
+export const LOCAL_DRAFT_UNSUPPORTED_BULK_ACTIONS = new Set([
+  'read',
+  'unread',
+  'star',
+  'archive',
+  'move',
+  'label',
+  'delete_permanent',
+]);
+
+export function partitionSelectionByDraft(messages = [], selectedIds = []) {
+  const byId = new Map((messages ?? []).map((m) => [m.id, m]));
+  const draftIds = [];
+  const messageIds = [];
+  for (const id of selectedIds ?? []) {
+    const item = byId.get(id);
+    if (item?.isLocalDraft && item.draftId) {
+      draftIds.push(item.draftId);
+    } else {
+      messageIds.push(id);
+    }
+  }
+  return { draftIds, messageIds };
+}
+
+export function applyFolderSwitch({
+  state,
+  folderKey,
+  accountId,
+  unifiedInbox,
+  setMobilePane,
+  closeDrawer,
+  rail,
+  messageList,
+  refreshMessages,
+}) {
+  if (typeof unifiedInbox === 'boolean') {
+    state.unifiedInbox = unifiedInbox;
+  }
+  if (accountId !== undefined) {
+    if (accountId) state.unifiedInbox = false;
+    state.selectedAccountId = accountId;
+  }
+  state.selectedFolder = folderKey;
+  state.selectedIds.clear();
+  setMobilePane?.('list');
+  closeDrawer?.();
+  rail?.render?.(state);
+  messageList?.clearSelectionUi?.();
+  return refreshMessages();
+}
 
 export function groupMessagesByThread(messages = [], threaded = true) {
   if (!threaded) {
@@ -90,10 +145,6 @@ export function createMessageListView({
   filterAfterEl,
   filterBeforeEl,
   quickFilterBarEl,
-  sortSelectEl,
-  sortDirBtnEl,
-  densitySelectEl,
-  threadedToggleBtnEl,
   folderMenuBtnEl,
   folderMenuEl,
   bulkToolbarEl,
@@ -104,6 +155,7 @@ export function createMessageListView({
   callbacks,
 }) {
   let searchDebounce = null;
+  let currentSortDir = 'desc';
 
   function emitSearchUpdate() {
     const parsed = parseSearchQuery(searchInputEl?.value || '');
@@ -154,31 +206,31 @@ export function createMessageListView({
     callbacks.onQuickFilter(btn.dataset.filter);
   });
 
-  sortSelectEl?.addEventListener('change', () => {
-    callbacks.onSortChange(sortSelectEl.value, undefined);
-  });
-  sortDirBtnEl?.addEventListener('click', () => {
-    const next = sortDirBtnEl.dataset.dir === 'desc' ? 'asc' : 'desc';
-    callbacks.onSortChange(undefined, next);
-  });
-
-  densitySelectEl?.addEventListener('change', () => {
-    callbacks.onDensityChange(densitySelectEl.value);
-  });
-
-  threadedToggleBtnEl?.addEventListener('click', () => {
-    callbacks.onToggleThreaded();
-  });
-
-  folderMenuBtnEl?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    folderMenuEl?.classList.toggle('hidden');
-  });
-  folderMenuEl?.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-folder-action]');
-    if (!btn) return;
-    folderMenuEl.classList.add('hidden');
-    callbacks.onFolderMaintenance(btn.dataset.folderAction);
+  createCharioxMenu({
+    triggerEl: folderMenuBtnEl,
+    menuEl: folderMenuEl,
+    onSelect: (item) => {
+      const sortKey = item.dataset?.listSort;
+      if (sortKey) {
+        callbacks.onSortChange(sortKey, undefined);
+        return;
+      }
+      if (item.dataset?.listSortDir === 'toggle') {
+        callbacks.onSortChange(undefined, currentSortDir === 'desc' ? 'asc' : 'desc');
+        return;
+      }
+      const density = item.dataset?.listDensity;
+      if (density) {
+        callbacks.onDensityChange(density);
+        return;
+      }
+      if (item.dataset?.listToggle === 'threaded') {
+        callbacks.onToggleThreaded();
+        return;
+      }
+      const action = item.dataset?.folderAction;
+      if (action) callbacks.onFolderMaintenance(action);
+    },
   });
 
   bulkSelectAllEl?.addEventListener('change', () => {
@@ -187,7 +239,7 @@ export function createMessageListView({
 
   bulkToolbarEl?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-bulk-action]');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     callbacks.onBulkAction(btn.dataset.bulkAction);
   });
 
@@ -196,18 +248,33 @@ export function createMessageListView({
     const grouped = groupMessagesByThread(state.messages ?? [], state.uiPrefs.threadedView !== false);
     const items = sortMessageItems(grouped, state.sortBy, state.sortDir);
 
-    // Sync controls state
-    if (sortSelectEl) sortSelectEl.value = state.sortBy;
-    if (sortDirBtnEl) {
-      sortDirBtnEl.dataset.dir = state.sortDir;
-      sortDirBtnEl.textContent = state.sortDir === 'desc' ? '↓' : '↑';
-      sortDirBtnEl.title = state.sortDir === 'desc' ? 'Descending (newest first)' : 'Ascending';
-    }
-    if (densitySelectEl) densitySelectEl.value = state.preferences.messageListDensity || 'comfortable';
-    if (threadedToggleBtnEl) {
-      const threaded = state.uiPrefs.threadedView !== false;
-      threadedToggleBtnEl.setAttribute('aria-pressed', String(threaded));
-      threadedToggleBtnEl.classList.toggle('active', threaded);
+    // Sync list menu checked states (sort, sort direction, density, threaded view)
+    currentSortDir = state.sortDir || 'desc';
+    if (folderMenuEl) {
+      for (const btn of folderMenuEl.querySelectorAll('[data-list-sort]')) {
+        const active = btn.dataset.listSort === state.sortBy;
+        btn.setAttribute('aria-checked', String(active));
+        btn.classList.toggle('selected', active);
+      }
+      const dirBtn = folderMenuEl.querySelector('[data-list-sort-dir="toggle"]');
+      if (dirBtn) {
+        const lbl = dirBtn.querySelector('.chariox-menu-label');
+        const text = currentSortDir === 'desc' ? 'Order: Newest first' : 'Order: Oldest first';
+        if (lbl) lbl.textContent = text;
+        else dirBtn.textContent = text;
+      }
+      const curDensity = state.preferences.messageListDensity || 'comfortable';
+      for (const btn of folderMenuEl.querySelectorAll('[data-list-density]')) {
+        const active = btn.dataset.listDensity === curDensity;
+        btn.setAttribute('aria-checked', String(active));
+        btn.classList.toggle('selected', active);
+      }
+      const threadedBtn = folderMenuEl.querySelector('[data-list-toggle="threaded"]');
+      if (threadedBtn) {
+        const threaded = state.uiPrefs.threadedView !== false;
+        threadedBtn.setAttribute('aria-checked', String(threaded));
+        threadedBtn.classList.toggle('selected', threaded);
+      }
     }
 
     // Quick filter pills
@@ -225,26 +292,76 @@ export function createMessageListView({
       if (bulkSelectAllEl) {
         bulkSelectAllEl.checked = items.length > 0 && selectedCount >= items.length;
       }
+      const { draftIds, messageIds } = partitionSelectionByDraft(state.messages, state.selectedIds);
+      const onlyLocalDraftsSelected = draftIds.length > 0 && messageIds.length === 0;
+      for (const btn of bulkToolbarEl.querySelectorAll('button[data-bulk-action]')) {
+        const action = btn.dataset.bulkAction;
+        const unsupported = onlyLocalDraftsSelected && LOCAL_DRAFT_UNSUPPORTED_BULK_ACTIONS.has(action);
+        btn.disabled = unsupported;
+        if (unsupported) {
+          btn.setAttribute('aria-disabled', 'true');
+        } else {
+          btn.setAttribute('aria-disabled', 'false');
+        }
+      }
     }
 
+    const matchesScope = (accId) =>
+      state.unifiedInbox || !state.selectedAccountId || accId === state.selectedAccountId;
+    const isSyncing =
+      (Boolean(state.syncing) && (!state.syncingAccountId || matchesScope(state.syncingAccountId))) ||
+      (Boolean(state.syncingAccountId) && matchesScope(state.syncingAccountId)) ||
+      (state.accounts ?? []).some((a) => a.status === 'syncing' && matchesScope(a.id));
+
     if (statusEl) {
-      const folderName = state.selectedFolder || 'All Mail';
-      statusEl.textContent = `${folderName} · ${items.length} ${state.uiPrefs.threadedView !== false ? 'conversations' : 'messages'}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      const folderName = formatFolderDisplayName(state.selectedFolder);
+      if (items.length === 0 && isSyncing) {
+        statusEl.textContent = `${folderName} · Syncing…`;
+      } else {
+        const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
+        statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+      }
     }
 
     if (!listEl) return;
     if (items.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'list-empty';
-      empty.textContent = state.searchFilters.rawQuery
-        ? 'No messages match your search.'
-        : 'No messages in this folder.';
+      if ((state.accounts?.length ?? 0) === 0 && !state.searchFilters.rawQuery) {
+        empty.classList.add('list-empty-no-account');
+        const heading = document.createElement('p');
+        heading.className = 'list-empty-title';
+        heading.textContent = 'No mailbox connected yet.';
+        const hint = document.createElement('p');
+        hint.className = 'list-empty-hint';
+        hint.textContent = 'Connect an email account to read and send mail here.';
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'btn-primary list-empty-add-account';
+        addBtn.dataset.action = 'empty-add-account';
+        addBtn.textContent = 'Add account';
+        addBtn.addEventListener('click', () => callbacks.onAddAccount?.());
+        empty.append(heading, hint, addBtn);
+      } else if (!state.searchFilters.rawQuery && isSyncing) {
+        empty.classList.add('list-empty-syncing');
+        const heading = document.createElement('p');
+        heading.className = 'list-empty-title';
+        heading.textContent = 'Syncing your mail…';
+        const hint = document.createElement('p');
+        hint.className = 'list-empty-hint';
+        hint.textContent = 'Your messages will appear here automatically.';
+        empty.append(heading, hint);
+      } else {
+        empty.textContent = state.searchFilters.rawQuery
+          ? 'No messages match your search.'
+          : 'No messages in this folder.';
+      }
       listEl.replaceChildren(empty);
       return;
     }
 
     const dateMode = state.uiPrefs.dateFormat || 'contextual';
-    const showAccountChip = state.unifiedInbox || (state.accounts?.length ?? 0) > 1;
+    const showAccountChip = (state.accounts?.length ?? 0) > 1;
     const isSentFolder = String(state.selectedFolder || '').toLowerCase() === 'sent';
 
     listEl.replaceChildren(
@@ -283,7 +400,6 @@ export function createMessageListView({
           : m.from?.name || m.from?.address || '(unknown)';
         const avatar = document.createElement('span');
         avatar.className = 'account-avatar';
-        avatar.style.background = colorForString(m.from?.address || correspondent);
         avatar.textContent = getMonogram(correspondent);
 
         // Col 3: Content
@@ -336,17 +452,19 @@ export function createMessageListView({
           att.style.fontSize = '11px';
           indicators.append(att);
         }
-        const star = document.createElement('button');
-        star.type = 'button';
-        star.className = `star-btn${m.starred ? ' starred' : ''}`;
-        star.textContent = m.starred ? '★' : '☆';
-        star.title = m.starred ? 'Unstar' : 'Star';
-        star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
-        star.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          callbacks.onToggleStar(m.id, !m.starred);
-        });
-        indicators.append(star);
+        if (!m.isLocalDraft) {
+          const star = document.createElement('button');
+          star.type = 'button';
+          star.className = `star-btn${m.starred ? ' starred' : ''}`;
+          star.textContent = m.starred ? '★' : '☆';
+          star.title = m.starred ? 'Unstar' : 'Star';
+          star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
+          star.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            callbacks.onToggleStar(m.id, !m.starred);
+          });
+          indicators.append(star);
+        }
 
         subjLine.append(subj, indicators);
 
@@ -375,5 +493,10 @@ export function createMessageListView({
     );
   }
 
-  return { render };
+  function clearSelectionUi() {
+    bulkToolbarEl?.classList.add('hidden');
+    if (bulkSelectAllEl) bulkSelectAllEl.checked = false;
+  }
+
+  return { render, clearSelectionUi };
 }

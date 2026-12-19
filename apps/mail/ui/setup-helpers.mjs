@@ -12,9 +12,3 @@ export function normalizeAccountSlug(email) {
     .replace(/-+$/, '');
   return cleaned || 'mail-account';
 }
-
-export function formatAccountGrantCommand(email, discovery) {
-  if (!discovery?.imap?.host || !discovery?.smtp?.host) return null;
-  const acctSlug = normalizeAccountSlug(email);
-  return `/app account grant <mail-installation-id> ${acctSlug} mail-secret <vault-entry-id> --allow write --auth-kind secret --tcp-endpoint ${discovery.imap.host}:${discovery.imap.port} --tcp-endpoint ${discovery.smtp.host}:${discovery.smtp.port}`;
-}

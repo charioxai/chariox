@@ -377,12 +377,21 @@ impl AgentObligation {
 
     /// Work the turn that started it may leave running: a watched process, a job, a terminal watch,
     /// a timer, a background command the kernel adopted or a delegate stays supervised after the turn ends and wakes the agent when it ends.
+    /// So does a person's card (row 1216).
     pub(crate) fn outlives_turn(&self) -> bool {
         self.status == "open"
-            && matches!(
-                self.kind.as_str(),
-                "process" | "job" | "terminal" | "delegate" | "timer" | "adopted_process"
-            )
+            && (self.is_person_card()
+                || matches!(
+                    self.kind.as_str(),
+                    "process" | "job" | "terminal" | "delegate" | "timer" | "adopted_process"
+                ))
+    }
+
+    /// A card that waits for the person (row 1216): it stays open until the person answers, it
+    /// expires, or its asker withdraws it or is removed. Ending, stopping or cancelling the work
+    /// that raised it does not close it; its answer wakes the agent.
+    pub(crate) fn is_person_card(&self) -> bool {
+        matches!(self.kind.as_str(), "interaction" | "owner_wait")
     }
 
     pub(crate) fn tracks_workflow_run(&self) -> bool {
@@ -804,13 +813,6 @@ pub(crate) enum Operation {
     /// The runtime opened a working task's question, or the task's turn is over.
     WorkingQuestionSettled {
         task: String,
-    },
-    /// Supersedes earlier blocked question tasks of the same agent when the agent asks again.
-    SupersedeAgentQuestions {
-        room: String,
-        agent: String,
-        keep_task: Option<String>,
-        now: u64,
     },
     /// The kernel blocks a task whose attempt was interrupted (a refused or failed
     /// dispatch, a lost run): a later turn of the agent may supersede it. An owner block
@@ -1243,6 +1245,13 @@ pub(crate) enum Operation {
         tail: String,
         now: u64,
     },
+    /// Watched process exceeded its configured deadline and was terminated.
+    ProcessTimedOut {
+        id: String,
+        exit_code: Option<i32>,
+        tail: String,
+        now: u64,
+    },
     /// The owner ends one wake of a waiting task (a timer, a watched process, any driver source)
     /// without a running provider turn. A process comes back `cancelling`: it settles on its exit.
     CancelOwnerWake {
@@ -1351,10 +1360,16 @@ pub(crate) enum Outcome {
     },
     Saved,
 }
+pub(super) const REQUEST_GATE_WAITING: u8 = 0;
+pub(super) const REQUEST_GATE_RUNNING: u8 = 1;
+pub(super) const REQUEST_GATE_CANCELLED: u8 = 2;
+
 pub(crate) struct Request {
     pub(super) enqueued_at: std::time::Instant,
     pub(super) operation: Operation,
     pub(super) response: mpsc::Sender<Result<Outcome, DaemonError>>,
+    /// Pre-execution cancellation gate for bounded callers (e.g. `chariox.events.ack`).
+    pub(super) gate: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -75,6 +75,55 @@ fn lost_reply(effect: bool, phase: &AtomicU8, error: HttpError) -> HttpError {
         error
     }
 }
+impl Exchange {
+    /// Signals a pre-transport failure (e.g. deferred GraphQL body rejection)
+    /// to both headers and body readers so the stream closes with the exact
+    /// policy error without touching DNS, sockets or the Vault.
+    pub(super) fn fail(&mut self, error: HttpError) {
+        if let Some(headers) = self.headers.take() {
+            let _ = headers.send(Err(error));
+        }
+        let _ = self.chunks.try_send(Err(error));
+    }
+
+    /// Buffers the entire streamed request body up to `limit` bytes before any
+    /// network I/O, then replaces `self.upload` with a fixed body holding the
+    /// exact verified bytes (preventing any TOCTOU divergence on the wire).
+    pub(super) async fn buffer_upload(
+        &mut self,
+        limit: usize,
+        deadline: Instant,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> Result<Vec<u8>> {
+        let mut buffer = Vec::new();
+        loop {
+            if super::stopped(stopped) {
+                return Err(HttpError::Cancelled);
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = super::cancelled(stopped) => return Err(HttpError::Cancelled),
+                _ = tokio::time::sleep_until(deadline) => return Err(HttpError::Deadline),
+                frame = self.upload.frame() => frame,
+            };
+            match frame {
+                None => break,
+                Some(Err(error)) => return Err(error),
+                Some(Ok(frame)) => {
+                    if let Ok(bytes) = frame.into_data() {
+                        if buffer.len().saturating_add(bytes.len()) > limit {
+                            return Err(HttpError::Limit);
+                        }
+                        buffer.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        let (_, fixed_body) = body::fixed(Bytes::copy_from_slice(&buffer));
+        self.upload = fixed_body;
+        Ok(buffer)
+    }
+}
 #[cfg(test)]
 impl Exchange {
     pub(super) fn fixture_parts(

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import {
   computeOfflineIndicator,
@@ -265,5 +266,39 @@ describe('M4 Phone single-pane nav stack, modal composer, swipe, pull-to-refresh
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(refreshed, 0, 'pull-to-refresh must not trigger at >= 768px');
     dom.destroy();
+  });
+});
+
+describe('Row 1378 Phone Mail Settings sheet layout, typography & tab bar contract', () => {
+  const phoneCss = fs.readFileSync(new URL('../ui/phone.css', import.meta.url), 'utf8');
+  const stylesCss = fs.readFileSync(new URL('../ui/styles.css', import.meta.url), 'utf8');
+
+  it('renders #settings-modal as an edge-to-edge full-screen sheet on phone viewports', () => {
+    assert.match(phoneCss, /#settings-modal[\s\S]*padding:\s*0;/);
+    assert.match(phoneCss, /#settings-modal\s*>\s*\.modal-card\.wide[\s\S]*width:\s*100%;[\s\S]*height:\s*100%;[\s\S]*border-radius:\s*0;[\s\S]*border:\s*0;/);
+    assert.match(phoneCss, /#settings-modal\s*>\s*\.modal-card\.wide[\s\S]*background:\s*var\(--page\);/);
+  });
+
+  it('uses a 4-column zero-overflow tab grid with >=44px tap targets on phone', () => {
+    assert.match(
+      phoneCss,
+      /#settings-modal\s+\.settings-tabs\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);[^}]*overflow-x:\s*hidden;/,
+    );
+    assert.match(phoneCss, /#settings-modal\s+\.settings-tab\s*\{[^}]*min-height:\s*4[4-9]px;[^}]*font-size:\s*14px;/);
+  });
+
+  it('enforces readable phone typography (>=16px body/inputs/buttons, >=14px labels/hints) and >=44px tap targets in Settings', () => {
+    assert.match(phoneCss, /#settings-modal\s+\.modal-body\s*\{[^}]*font-size:\s*16px;/);
+    assert.match(phoneCss, /#settings-modal\s+\.field\s+input\[type="email"\][\s\S]*min-height:\s*48px;[\s\S]*font-size:\s*16px;/);
+    assert.match(phoneCss, /#settings-modal\s+\.btn-primary[\s\S]*width:\s*100%;[\s\S]*min-height:\s*48px;[\s\S]*font-size:\s*16px;/);
+    assert.match(phoneCss, /#settings-modal\s+\.setup-manual-summary\s*\{[^}]*min-height:\s*48px;[^}]*font-size:\s*16px;/);
+    assert.match(phoneCss, /#settings-modal\s+#btn-settings-close\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;/);
+  });
+
+  it('styles manual setup disclosure, hides scrollbars on .settings-tabs, and keeps light-theme checkbox ticks visible under Chariox host theme', () => {
+    assert.match(stylesCss, /\.settings-tabs\s*\{[^}]*scrollbar-width:\s*none;/);
+    assert.match(stylesCss, /\.setup-manual-details\s*\{/);
+    assert.match(stylesCss, /\.setup-manual-summary\s*\{/);
+    assert.match(stylesCss, /:root\[data-chariox-theme="light"\]:not\(\[data-theme="dark"\]\)\s+input\[type="checkbox"\]:checked/);
   });
 });

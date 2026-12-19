@@ -260,9 +260,45 @@ impl ProcessTree {
     }
 
     pub fn sample(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        #[cfg(target_os = "linux")]
+        if self
+            .cgroup
+            .as_ref()
+            .is_some_and(|group| group.path().starts_with("/sys/fs/cgroup"))
+            && self.marker.is_none()
+            && table_failure::injected(self.root).is_none()
+        {
+            // When every owned process is inside a real Linux cgroup v2, Linux
+            // keeps every descendant in `cgroup.procs` (or a child cgroup walked
+            // by `Domain::pids()`), so we can read only our own PIDs without
+            // waking the global `/proc` table sampler (`chariox-sampler`).
+            let cgroup_pids = self.refresh_owned()?;
+            let cgroup_covers_tree = cgroup_pids.as_ref().is_some_and(|pids| {
+                if self.owned.is_empty() {
+                    pids.is_empty() && self.root_unread.is_none()
+                } else {
+                    self.owned.keys().all(|pid| pids.contains(pid))
+                }
+            });
+            if cgroup_covers_tree {
+                if !self.owned.is_empty() {
+                    self.empty_since = None;
+                }
+                let rows = proc_table::current(self.ours())?;
+                return Ok(self.finish_sample(&rows));
+            }
+            let table = process_rows(self.root)?;
+            self.observe_table(&table);
+            let rows = self.own_rows(&table)?;
+            return Ok(self.finish_sample(&rows));
+        }
         let table = process_rows(self.root)?;
         self.observe(&table)?;
         let rows = self.own_rows(&table)?;
+        Ok(self.finish_sample(&rows))
+    }
+
+    fn finish_sample(&mut self, rows: &[Row]) -> Vec<ProcessSample> {
         self.parents = rows
             .iter()
             .filter(|row| self.owned.contains_key(&row.pid))
@@ -325,8 +361,7 @@ impl ProcessTree {
         }
         // Once the original root is gone, only previously observed descendants
         // can remain owned. Never adopt a replacement process with its PID.
-        Ok(rows
-            .iter()
+        rows.iter()
             .filter(|row| self.owned.contains_key(&row.pid))
             .map(|row| {
                 let io = super::admission::disk_io(row.pid);
@@ -352,7 +387,7 @@ impl ProcessTree {
                     sampled_at_ms: row.sampled_at_ms,
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// The rows of the root and the processes this tree owns, read now: the
@@ -382,7 +417,7 @@ impl ProcessTree {
         )
     }
 
-    fn observe(&mut self, rows: &[Row]) -> Result<(), SamplingError> {
+    fn refresh_owned(&mut self) -> Result<Option<std::collections::BTreeSet<u32>>, SamplingError> {
         self.identify_root()?;
         // A recorded start identity survives exec but never PID recycling.
         let unreadable = &mut self.unreadable;
@@ -411,6 +446,10 @@ impl ProcessTree {
             .retain(|pid, _| self.owned.contains_key(pid));
         self.ids.retain(|pid, _| self.owned.contains_key(pid));
         #[cfg(target_os = "linux")]
+        let mut cgroup_pids = None;
+        #[cfg(not(target_os = "linux"))]
+        let cgroup_pids = None;
+        #[cfg(target_os = "linux")]
         if let Some(group) = self.cgroup.clone() {
             // A vanished cgroup cannot hold any process (Linux rejects `rmdir`
             // with EBUSY while populated). Treating `NotFound` as empty keeps
@@ -428,7 +467,16 @@ impl ProcessTree {
                     });
                 }
             };
+            let track_coverage = group.path().starts_with("/sys/fs/cgroup");
+            let mut covered = if track_coverage {
+                Some(std::collections::BTreeSet::new())
+            } else {
+                None
+            };
             for pid in pids {
+                if let Some(set) = covered.as_mut() {
+                    set.insert(pid);
+                }
                 if pid > 1 && !self.owned.contains_key(&pid) && group.owns(pid) {
                     if let Ok((identity, _)) = inspect(pid) {
                         if group.owns(pid) && same_process(pid, &identity) {
@@ -437,7 +485,18 @@ impl ProcessTree {
                     }
                 }
             }
+            cgroup_pids = covered;
         }
+        Ok(cgroup_pids)
+    }
+
+    fn observe(&mut self, rows: &[Row]) -> Result<(), SamplingError> {
+        let _ = self.refresh_owned()?;
+        self.observe_table(rows);
+        Ok(())
+    }
+
+    fn observe_table(&mut self, rows: &[Row]) {
         #[cfg(unix)]
         self.adopt_marked(rows);
         let mut changed = true;
@@ -458,7 +517,6 @@ impl ProcessTree {
         if !self.owned.is_empty() {
             self.empty_since = None;
         }
-        Ok(())
     }
 
     /// A job that detached (`setsid job &`) and lost its parent is no
@@ -1654,6 +1712,77 @@ mod snapshot_stall_tests {
         assert!(
             reads.load(Ordering::SeqCst) > idle,
             "the next read resumes sampling"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_covered_linux_tree_samples_without_waking_global_sampler() {
+        use std::io::BufRead;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let prepared = super::super::PreparedDomain::new("cgroup-fast-sample")
+            .expect("Linux test host should provide a delegated cgroup");
+        let run = prepared.run().expect("Linux prepared domain owns a run");
+        let group = Arc::clone(
+            &prepared
+                .record
+                .as_ref()
+                .expect("Linux prepared domain holds a cgroup record")
+                .domain,
+        );
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut shell = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let child_pid: u32 = line.trim().parse().unwrap();
+
+        let sampler_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sampler_calls);
+        let sampler = Sampler::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            read_process_rows()
+        });
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while sampler.rows().is_err() {
+            assert!(Instant::now() < ready_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(SAMPLER_IDLE + SAMPLER_INTERVAL * 2);
+        let baseline_calls = sampler_calls.load(Ordering::SeqCst);
+        TEST_SAMPLER.with(|slot| *slot.borrow_mut() = Some(sampler));
+
+        let mut tree = ProcessTree::new(shell.id());
+        tree.set_cgroup(group);
+        let samples = tree.sample();
+        std::thread::sleep(Duration::from_millis(50));
+        let calls_after = sampler_calls.load(Ordering::SeqCst);
+        TEST_SAMPLER.with(|slot| slot.borrow_mut().take());
+
+        let _ = run.end();
+        let _ = shell.wait();
+
+        let samples = samples.expect("cgroup-covered tree should sample cleanly");
+        assert!(
+            samples.iter().any(|sample| sample.pid == shell.id()),
+            "root shell should be sampled: {samples:?}"
+        );
+        assert!(
+            samples.iter().any(|sample| sample.pid == child_pid),
+            "descendant sleep in the cgroup should be sampled: {samples:?}"
+        );
+        assert_eq!(
+            calls_after, baseline_calls,
+            "cgroup-covered Linux sampling must not wake the global process-table sampler"
         );
     }
 }

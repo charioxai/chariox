@@ -30,6 +30,7 @@ fn mp08_mp11_viewer_density_stills_1015_snapshot_hash() {
         tab_display: false,
         viewer_density_stills: false,
         resize_rebind: false,
+        focused: None,
     };
     // A viewer that does not ask sends no field.
     assert!(

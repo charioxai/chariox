@@ -1,6 +1,7 @@
 // MP-08/MP-10/MP-11: temporal admission of native pixels around CDP capture.
 import test from 'node:test';import assert from 'node:assert/strict';
 import {CapturePresentationFence,fenceScreenshotPresentation} from './browser-capture-presentation.mjs';
+import {NativeWorkerControl} from './kernel-browser-native-worker.mjs';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}};
 test('MP-08/MP-10 capture and restoration both exclude native pixels, including delayed delivery',async()=>{
  let clock=100;const fence=new CapturePresentationFence(()=>clock),capture=deferred(),restore=deferred();
@@ -126,4 +127,54 @@ test('MP-08/MP-10 a Tab the native window does not show needs no restoration pro
  assert.ok(sent.includes('Runtime.evaluate'));
  owner.nativeActiveTarget=async()=>{throw Error('extension unavailable')};
  await assert.rejects(connection.send('Page.captureScreenshot',{},'popup'),/did not restore/,'an unknown shown Tab keeps the proof');
+});
+
+test('row 532: CapturePresentationFence.run synchronously retires active native worker states before capture starts',async()=>{
+ const retired=[];
+ const retirePipe={destroyed:false,writableLength:0,on(){},write(chunk){retired.push(String(chunk));}};
+ const child={stdin:{destroyed:false,write(){}},stdio:[null,null,null,retirePipe],kill(){}};
+ const worker=new NativeWorkerControl(child);
+ try{
+  const armed=worker.arm({encoder:'enc-1',bitrate:2_000_000,reduced:false,until_ms:Date.now()+500});
+  assert.ok(armed,'native worker armed');
+  let clock=100;
+  const fence=new CapturePresentationFence(()=>clock);
+  let sawRetiredBeforeCapture=false,sawFenceClosedBeforeCapture=false,sawPipeBeforeCapture=false;
+  await fence.run(async()=>{
+   sawRetiredBeforeCapture=worker.auto===null;
+   sawFenceClosedBeforeCapture=fence.stable(clock)===false;
+   sawPipeBeforeCapture=retired.length===1&&retired[0]===`${armed.generation}\n`;
+   return 'png';
+  },async()=>{clock=120;});
+  assert.equal(sawRetiredBeforeCapture,true,'active native auto-encode/lease state must be retired before capture starts');
+  assert.equal(sawPipeBeforeCapture,true,'retire generation must be written to the synchronous retire pipe before capture starts');
+  assert.equal(sawFenceClosedBeforeCapture,true,'presentation fence must be closed before capture starts');
+ }finally{worker.close();}
+});
+
+test('row 532: fenceScreenshotPresentation waits 5 animation frames before restoring',async()=>{
+ let evaluatedExpression='';
+ const connection={send:async(method,params)=>{
+  if(method==='Page.captureScreenshot')return {data:'png'};
+  if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'top'}}};
+  if(method==='Page.createIsolatedWorld')return {executionContextId:3};
+  if(method==='Runtime.evaluate'){evaluatedExpression=params.expression;return {result:{value:true}};}
+  return {ok:true};
+ }};
+ fenceScreenshotPresentation(connection);
+ await connection.send('Page.captureScreenshot',{},'session');
+ assert.ok(evaluatedExpression,'Runtime.evaluate expression captured');
+ const queue=[];
+ let settled=false,resolvedValue;
+ const runExpr=new Function('requestAnimationFrame','setTimeout',`return (${evaluatedExpression});`);
+ const promise=runExpr(cb=>{queue.push(cb);return queue.length;},()=>0);
+ promise.then(v=>{settled=true;resolvedValue=v;});
+ const flushOne=async()=>{assert.ok(queue.length>0,'expected queued rAF');const next=queue.shift();next();await Promise.resolve();await Promise.resolve();};
+ for(let frame=1;frame<=4;frame++){
+  await flushOne();
+  assert.equal(settled,false,`restoration must not resolve after only ${frame} rAF(s)`);
+ }
+ await flushOne();
+ assert.equal(settled,true,'restoration should resolve on the 5th rAF');
+ assert.equal(resolvedValue,true);
 });

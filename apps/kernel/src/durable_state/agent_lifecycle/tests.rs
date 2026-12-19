@@ -678,6 +678,56 @@ fn a02_corrupt_delivery_is_quarantined_without_replay() {
         })
         .unwrap();
     assert_eq!(count, 1);
+
+    // An idle urgent message passes a quarantined `blocked` row without clearing it, while
+    // non-urgent FIFO delivery still waits on the quarantined front.
+    let mut urgent = occurrence(
+        "room",
+        "parent",
+        "sender",
+        "urgent-past-quarantine",
+        "message",
+        serde_json::json!({"message": "new urgent work"}),
+    );
+    urgent.urgent = true;
+    let Outcome::Event(urgent) = f.apply(Operation::Occur(urgent)) else {
+        panic!()
+    };
+    let candidates = f
+        .store
+        .agent_idle_urgent_candidates("room", "parent")
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sequence, urgent.sequence);
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: urgent.sequence,
+        prompt: "urgent-prompt".into(),
+        target: None,
+        run: None,
+        now: 11,
+        work: None,
+        through: urgent.sequence,
+    });
+    assert_eq!(
+        f.store
+            .agent_inbox_event(e.sequence)
+            .unwrap()
+            .unwrap()
+            .0
+            .state,
+        "blocked"
+    );
+    assert_eq!(
+        f.store
+            .agent_inbox_event(urgent.sequence)
+            .unwrap()
+            .unwrap()
+            .0
+            .state,
+        "submitting"
+    );
 }
 #[test]
 fn a02_source_occurrence_preceding_subscription_is_recovered() {
@@ -2195,7 +2245,7 @@ fn late_steer_rejection_retries_idle(timed_out: bool) {
             source: Box::new(error("target turn ended")),
         }),
         settlement_retry_attempt: 0,
-        failure_reported: false,
+        failure: crate::provider::DeliveryFailureReport::Unreported,
     };
     let receipt = finish_provider_event_submit(&f.store, 7, &finished)
         .unwrap()
@@ -2677,23 +2727,105 @@ fn a02_security_f1_full_recipient_cannot_abort_deadline_sweep() {
 fn a02_security_f1_accepted_history_does_not_exhaust_admission() {
     let f = Fixture::new();
     security_fill_inbox(&f, "parent", "accepted");
-    f.apply(Operation::Occur(occurrence(
+    let Outcome::Event(fresh) = f.apply(Operation::Occur(occurrence(
         "room",
         "parent",
         "sender",
         "fresh",
         "message",
         serde_json::json!({}),
-    )));
-    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
-    let count: i64 = db
+    ))) else {
+        panic!()
+    };
+    assert_eq!(fresh.state, "pending");
+    // Row 780: the delivered window ages where a message enters it (`save_event`), not at
+    // admission, which only adds pending rows. Accept the fresh message and never acknowledge it.
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: fresh.sequence,
+        prompt: "fresh".into(),
+        target: None,
+        run: None,
+        now: 10,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: fresh.sequence,
+        state: "accepted".into(),
+        now: 11,
+    });
+    assert_eq!(security_delivered_messages(&f, "parent"), 256);
+    let kept: String = Connection::open(f.root.join("state.sqlite"))
+        .unwrap()
         .query_row(
-            "SELECT count(*) FROM agent_inbox WHERE json_extract(payload,'$.state')='accepted'",
-            [],
+            "SELECT json_extract(payload,'$.state') FROM agent_inbox WHERE sequence=?1",
+            [sql_integer(fresh.sequence).unwrap()],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(count <= 256, "accepted history retained {count} rows");
+    assert_eq!(kept, "accepted");
+}
+#[test]
+fn a02_security_f1_never_acknowledged_flood_keeps_delivered_window_bounded() {
+    let f = Fixture::new();
+    for n in 0..300u64 {
+        let Outcome::Event(e) = f.apply(Operation::Occur(occurrence(
+            "room",
+            "parent",
+            "sender",
+            &format!("flood-{n}"),
+            "message",
+            serde_json::json!({}),
+        ))) else {
+            panic!()
+        };
+        f.apply(Operation::Attempt {
+            room: "room".into(),
+            agent: "parent".into(),
+            sequence: e.sequence,
+            prompt: format!("flood-{n}"),
+            target: None,
+            run: None,
+            now: 10 + n,
+            work: None,
+            through: 0,
+        });
+        f.apply(Operation::Receipt {
+            room: "room".into(),
+            agent: "parent".into(),
+            sequence: e.sequence,
+            state: "accepted".into(),
+            now: 10 + n,
+        });
+        let delivered = security_delivered_messages(&f, "parent");
+        assert_eq!(delivered, (n + 1).min(256) as i64, "after message {n}");
+    }
+    assert!(matches!(
+        f.apply(Operation::Occur(occurrence(
+            "room",
+            "parent",
+            "sender",
+            "after-flood",
+            "message",
+            serde_json::json!({}),
+        ))),
+        Outcome::Event(ref e) if e.state == "pending"
+    ));
+}
+/// Accepted and acknowledged messages of `agent`: the delivered window `age_delivered_events` bounds.
+fn security_delivered_messages(f: &Fixture, agent: &str) -> i64 {
+    Connection::open(f.root.join("state.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM agent_inbox WHERE agent_id=?1 AND json_extract(payload,'$.kind')='message' AND json_extract(payload,'$.state') IN ('accepted','acknowledged')",
+            [agent],
+            |r| r.get(0),
+        )
+        .unwrap()
 }
 #[test]
 fn a02_security_f1_done_task_closes_registrations() {
@@ -3237,7 +3369,7 @@ fn a02_g02_provider_start_failure_after_the_fence_is_a_refusal() {
                 message: "failed to start Claude Code: No such file or directory".into(),
             }),
             settlement_retry_attempt: 0,
-            failure_reported: false,
+            failure: crate::provider::DeliveryFailureReport::Unreported,
         };
         finish_provider_event_submit(&f.store, 7, &finished).unwrap();
         assert_eq!(
