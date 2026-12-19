@@ -146,6 +146,12 @@ pub trait CallAgentResponder: Send + Sync {
 pub trait CallAudioSink: Send + Sync {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError>;
     fn stop_playback(&self) -> Result<(), DaemonError>;
+    /// Gracefully closes the current turn's playback stream after all reply frames have been
+    /// enqueued so the underlying sink drains its buffered tail and exits cleanly instead of
+    /// suffering idle ALSA DMA underruns between turns.
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// Number of playback underruns observed by the underlying sink (for `calls.audio`).
     fn underrun_count(&self) -> u64 {
         0

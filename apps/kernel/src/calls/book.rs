@@ -247,6 +247,17 @@ impl CallService {
                     Some(_) => {}
                 }
                 if tracked.snapshot != before {
+                    if tracked.snapshot.state != before.state {
+                        crate::logging::info_with_fields(
+                            "calls.state",
+                            "call state changed",
+                            serde_json::json!({
+                                "call_id": tracked.snapshot.call_id,
+                                "direction": tracked.snapshot.direction,
+                                "state": tracked.snapshot.state,
+                            }),
+                        );
+                    }
                     changed.push(tracked.snapshot.clone());
                 }
             }
@@ -633,12 +644,12 @@ impl CallService {
         let tracked = self
             .begin_action(call_id, |call| match (&call.state, &call.handler) {
                 (
-                    CallState::Active,
+                    CallState::Active | CallState::Dialing | CallState::RingingOut,
                     CallHandler::Person | CallHandler::Agent { .. } | CallHandler::AutoAnswer,
                 ) => Ok(()),
                 _ => Err(refuse(
                     "call_not_active",
-                    "Mute and speaker change only on an active call.",
+                    "Mute and speaker change only on an open outgoing or active call.",
                     false,
                 )),
             })
@@ -818,6 +829,15 @@ impl CallService {
                 s.audio_owner = Some(CallAudioOwner::Phone);
                 s.audit.handler_chosen_by = Some(actor);
             });
+        crate::logging::info_with_fields(
+            "calls.state",
+            "call state changed",
+            serde_json::json!({
+                "call_id": snapshot.call_id,
+                "direction": snapshot.direction,
+                "state": snapshot.state,
+            }),
+        );
         // The person's call never waits on the phone's call audio: without it the phone still carries the call.
         self.lock().active_calls.insert(
             (modem_id.clone(), call.id.clone()),

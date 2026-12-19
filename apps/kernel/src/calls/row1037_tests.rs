@@ -484,9 +484,9 @@ fn row_1334_alsa_capture_and_playback_pass_low_latency_period_and_start_delay() 
         .expect("aplay command logged");
     assert!(
         aplay_line.contains("--period-time=20000")
-            && aplay_line.contains("--buffer-time=100000")
-            && aplay_line.contains("--start-delay=40000"),
-        "aplay must configure 20 ms period / 100 ms buffer / 40 ms start delay: {aplay_line}"
+            && aplay_line.contains("--buffer-time=240000")
+            && aplay_line.contains("--start-delay=120000"),
+        "aplay must configure 20 ms period / 240 ms buffer / 120 ms start delay: {aplay_line}"
     );
     assert_eq!(sink.spawn_count(), 1);
 }
@@ -1113,6 +1113,58 @@ fn row1335_alsa_sink_counts_aplay_stderr_underruns() {
         2,
         "AlsaCallAudioSink must count underrun lines printed on aplay stderr"
     );
+}
+
+#[test]
+fn alsa_sink_finish_turn_playback_drains_stdin_cleanly_without_killing_tail() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-alsa-finish-turn");
+    let drained_path = dir.path().join("drained.raw");
+    let arecord = dir.path().join("fake-arecord.sh");
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\ncat > \"{}\"\necho DONE >> \"{}\"\n",
+            drained_path.display(),
+            dir.path().join("done.flag").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "turn-drain".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    let frame = speech_frame_20ms(4_000);
+    sink.write_16khz_pcm(&frame).unwrap();
+    sink.write_16khz_pcm(&frame).unwrap();
+    sink.finish_turn_playback().unwrap();
+
+    let done_flag = dir.path().join("done.flag");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !done_flag.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        done_flag.exists(),
+        "finish_turn_playback must let aplay drain stdin and exit cleanly"
+    );
+    assert_eq!(std::fs::read(&drained_path).unwrap().len(), frame.len() * 2);
 }
 
 #[tokio::test]

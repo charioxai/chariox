@@ -8,6 +8,73 @@
 use std::f64::consts::PI;
 
 const HALF_TAPS: usize = 12;
+const FULL_TAPS: usize = HALF_TAPS * 2;
+/// Number of precomputed fractional phases in the polyphase Blackman-windowed sinc FIR table.
+/// Linearly interpolating between adjacent phases gives >75 dB SNR with zero live trig calls.
+const POLYPHASE_PHASES: usize = 256;
+
+/// Precomputed polyphase Blackman-windowed sinc FIR table (normalized to unity DC gain per phase).
+#[derive(Debug, Clone)]
+struct PolyphaseTable {
+    /// `(POLYPHASE_PHASES + 1)` rows of `FULL_TAPS` coefficients, flattened row-major.
+    coeffs: Vec<f32>,
+}
+
+impl PolyphaseTable {
+    fn build(cutoff: f64) -> Self {
+        let mut coeffs = vec![0.0_f32; (POLYPHASE_PHASES + 1) * FULL_TAPS];
+        let half_taps_f = HALF_TAPS as f64;
+        for phase in 0..=POLYPHASE_PHASES {
+            let frac = phase as f64 / POLYPHASE_PHASES as f64;
+            let mut row = [0.0_f64; FULL_TAPS];
+            let mut wsum = 0.0_f64;
+            for (offset, slot) in row.iter_mut().enumerate() {
+                // `start = center + 1 - HALF_TAPS`, so `x = (center + frac) - (start + offset)
+                // = (HALF_TAPS - 1 - offset) + frac`.
+                let x = ((HALF_TAPS - 1) as isize - offset as isize) as f64 + frac;
+                let sinc = if x.abs() < 1e-9 {
+                    2.0 * cutoff
+                } else {
+                    (2.0 * PI * cutoff * x).sin() / (PI * x)
+                };
+                let u = x / half_taps_f;
+                let window = if u.abs() < 1.0 {
+                    0.42 + 0.5 * (PI * u).cos() + 0.08 * (2.0 * PI * u).cos()
+                } else {
+                    0.0
+                };
+                let weight = sinc * window;
+                *slot = weight;
+                wsum += weight;
+            }
+            let base = phase * FULL_TAPS;
+            if wsum.abs() > 1e-9 {
+                for (i, weight) in row.iter().enumerate() {
+                    coeffs[base + i] = (*weight / wsum) as f32;
+                }
+            }
+        }
+        Self { coeffs }
+    }
+
+    #[inline]
+    fn convolve(&self, samples: &[f32], frac: f64) -> f32 {
+        debug_assert_eq!(samples.len(), FULL_TAPS);
+        let scaled = frac.clamp(0.0, 1.0) * POLYPHASE_PHASES as f64;
+        let phase_lo = (scaled.floor() as usize).min(POLYPHASE_PHASES - 1);
+        let alpha = (scaled - phase_lo as f64) as f32;
+        let row_lo = &self.coeffs[phase_lo * FULL_TAPS..(phase_lo + 1) * FULL_TAPS];
+        let row_hi = &self.coeffs[(phase_lo + 1) * FULL_TAPS..(phase_lo + 2) * FULL_TAPS];
+        let mut acc_lo = 0.0_f32;
+        let mut acc_hi = 0.0_f32;
+        for i in 0..FULL_TAPS {
+            let s = samples[i];
+            acc_lo += s * row_lo[i];
+            acc_hi += s * row_hi[i];
+        }
+        acc_lo + alpha * (acc_hi - acc_lo)
+    }
+}
 
 /// Streaming mono signed 16-bit little-endian PCM resampler.
 #[derive(Debug, Clone)]
@@ -15,7 +82,7 @@ pub struct Pcm16Resampler {
     from_hz: u32,
     to_hz: u32,
     ratio: f64,
-    cutoff: f64,
+    table: Option<PolyphaseTable>,
     history: Vec<f32>,
     next_pos: f64,
     pending_byte: Option<u8>,
@@ -37,11 +104,16 @@ impl Pcm16Resampler {
         } else {
             0.45
         };
+        let table = if from_hz > 0 && to_hz > 0 && from_hz != to_hz {
+            Some(PolyphaseTable::build(cutoff))
+        } else {
+            None
+        };
         Self {
             from_hz,
             to_hz,
             ratio,
-            cutoff,
+            table,
             history: vec![0.0; HALF_TAPS],
             next_pos: HALF_TAPS as f64,
             pending_byte: None,
@@ -141,8 +213,10 @@ impl Pcm16Resampler {
     }
 
     fn emit(&mut self, max_out: Option<u64>) -> Vec<u8> {
+        let Some(table) = self.table.as_ref() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
-        let half_taps_f = HALF_TAPS as f64;
         while max_out.is_none_or(|limit| self.total_out < limit) {
             let center = self.next_pos.floor() as usize;
             if center + HALF_TAPS >= self.history.len() {
@@ -150,30 +224,11 @@ impl Pcm16Resampler {
             }
             let start = center + 1 - HALF_TAPS;
             let end = center + HALF_TAPS;
-            let mut acc = 0.0_f64;
-            let mut wsum = 0.0_f64;
-            for (offset, &sample) in self.history[start..=end].iter().enumerate() {
-                let k = start + offset;
-                let x = self.next_pos - k as f64;
-                let sinc = if x.abs() < 1e-9 {
-                    2.0 * self.cutoff
-                } else {
-                    (2.0 * PI * self.cutoff * x).sin() / (PI * x)
-                };
-                let u = x / half_taps_f;
-                let window = if u.abs() < 1.0 {
-                    0.42 + 0.5 * (PI * u).cos() + 0.08 * (2.0 * PI * u).cos()
-                } else {
-                    0.0
-                };
-                let weight = sinc * window;
-                acc += f64::from(sample) * weight;
-                wsum += weight;
-            }
-            let value = if wsum.abs() > 1e-9 { acc / wsum } else { 0.0 };
+            let frac = self.next_pos - center as f64;
+            let value = table.convolve(&self.history[start..=end], frac);
             let clamped = value
                 .round()
-                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
             out.extend_from_slice(&clamped.to_le_bytes());
             self.total_out += 1;
             self.next_pos += self.ratio;
@@ -186,6 +241,74 @@ impl Pcm16Resampler {
             self.next_pos -= drop as f64;
         }
         out
+    }
+}
+
+/// Gentle 2nd-order Butterworth high-pass filter (~210 Hz) for outbound cellular voice PCM.
+/// Trims boomy sub-200 Hz energy that overwhelms narrowband/wideband telephony codecs while
+/// leaving speech intelligibility (300 Hz–3.4 kHz) crisp and flat.
+#[derive(Debug, Clone)]
+pub struct TelephonyHighPass {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl TelephonyHighPass {
+    pub const DEFAULT_CUTOFF_HZ: f64 = 210.0;
+
+    pub fn new(sample_rate_hz: u32) -> Self {
+        Self::with_cutoff(sample_rate_hz, Self::DEFAULT_CUTOFF_HZ)
+    }
+
+    pub fn with_cutoff(sample_rate_hz: u32, cutoff_hz: f64) -> Self {
+        if sample_rate_hz == 0 || cutoff_hz <= 0.0 || cutoff_hz >= f64::from(sample_rate_hz) * 0.45
+        {
+            return Self {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 0.0,
+                z1: 0.0,
+                z2: 0.0,
+            };
+        }
+        let w0 = 2.0 * PI * cutoff_hz / f64::from(sample_rate_hz);
+        let cos_w0 = w0.cos();
+        // Butterworth Q = 1 / sqrt(2)
+        let alpha = w0.sin() / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: (-(1.0 + cos_w0)) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    /// Filters mono s16le PCM bytes in place (odd trailing byte untouched).
+    pub fn process_in_place(&mut self, pcm_le: &mut [u8]) {
+        for chunk in pcm_le.chunks_exact_mut(2) {
+            let x = f64::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+            let y = self.b0 * x + self.z1;
+            self.z1 = self.b1 * x - self.a1 * y + self.z2;
+            self.z2 = self.b2 * x - self.a2 * y;
+            let sample = y.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            chunk.copy_from_slice(&sample.to_le_bytes());
+        }
     }
 }
 
@@ -328,5 +451,48 @@ mod tests {
             let fresh = resample_pcm16(&sample, from_hz, to_hz);
             assert_eq!(reused, fresh);
         }
+    }
+
+    #[test]
+    fn polyphase_resampler_handles_24k_and_16k_to_8k_and_high_pass_cuts_rumble() {
+        // Clean 24k -> 8k and 16k -> 8k narrowband telephony downsampling.
+        for (from_hz, stopband_hz) in [(24_000_u32, 5_200.0_f64), (16_000_u32, 5_200.0_f64)] {
+            let stop = sine_pcm16(from_hz, stopband_hz, 200, 20_000);
+            let out_stop = resample_pcm16(&stop, from_hz, 8_000);
+            let atten = rms_dbfs(&out_stop, 24) - rms_dbfs(&stop, 48);
+            assert!(
+                atten < -45.0,
+                "{from_hz}->8000 stopband {stopband_hz} Hz must attenuate >45 dB, got {atten:.1} dB"
+            );
+
+            let pass = sine_pcm16(from_hz, 1_000.0, 200, 12_000);
+            let out_pass = resample_pcm16(&pass, from_hz, 8_000);
+            let drift = (rms_dbfs(&out_pass, 24) - rms_dbfs(&pass, 48)).abs();
+            assert!(
+                drift < 0.5,
+                "{from_hz}->8000 passband 1 kHz drifted {drift:.2} dB"
+            );
+        }
+
+        // Gentle ~210 Hz Butterworth high-pass trims 80 Hz boom while preserving 1 kHz speech.
+        let mut hpf = TelephonyHighPass::new(16_000);
+        let mut rumble = sine_pcm16(16_000, 80.0, 200, 16_000);
+        let rumble_in = rms_dbfs(&rumble, 80);
+        hpf.process_in_place(&mut rumble);
+        let rumble_atten = rms_dbfs(&rumble, 200) - rumble_in;
+        assert!(
+            rumble_atten < -14.0,
+            "80 Hz rumble must attenuate >14 dB, got {rumble_atten:.1} dB"
+        );
+
+        hpf.reset();
+        let mut voice = sine_pcm16(16_000, 1_000.0, 200, 16_000);
+        let voice_in = rms_dbfs(&voice, 80);
+        hpf.process_in_place(&mut voice);
+        let voice_drift = (rms_dbfs(&voice, 200) - voice_in).abs();
+        assert!(
+            voice_drift < 0.3,
+            "1 kHz speech must stay flat within 0.3 dB, got {voice_drift:.2} dB"
+        );
     }
 }
