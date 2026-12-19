@@ -52,6 +52,6 @@
   "docker/kernel-browser-node-ref.mjs": "ee5c0f20c61044131fbbb7f228aca1a467cb47eec147e416f7f00494cca0e44a",
   "docker/kernel-browser-payment.mjs": "0e0a9603e89af208c19109c16b44668c5e04f8c6a8de1e3e88c130d113737c5a",
   "docker/kernel-browser-refusal.mjs": "fcdeb4ed6e2abdbaa462ead51fed75825bd0f6cc436101c5fc074bf274aad5c4",
-  "docker/browser-password-capture-shim.mjs": "4e0050508daddeb968896f5e3dc1cb8849626f74801f1cbc5ec400379e25e9dc",
-  "docker/browser-password-capture.mjs": "f0859bd24cf4ed815ce26c58652bb2e961640569c6a7954e13dad1eef42c9292"
+  "docker/browser-password-capture-shim.mjs": "2d8735da261af31b485c864cf83d4e912f85744bfbc6714e220f8e2d3d11638f",
+  "docker/browser-password-capture.mjs": "11c2de6a9a4777f2042c5dd3a180a4055367a3d3310e7f3f8ff1ad1f6b851831"
 }

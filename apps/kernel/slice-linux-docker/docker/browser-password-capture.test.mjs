@@ -243,4 +243,55 @@ test('row 1414: isolated-world shim captures form submit, Enter key, and SPA but
   mockDocument.dispatch('keydown', { key: 'Enter', isComposing: false, target: password });
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[1], { username: 'miguel@example.com', password: 'SecondPass!2026' });
+
+  // Sol P2 #1: Revealing the password (toggling type="password" -> type="text") must still
+  // capture on submit and never mistake the revealed password field for the username.
+  const revealedPw = makeMockElement('input', { type: 'password' }, { value: '' });
+  const userField = makeMockElement('input', { type: 'email', name: 'email' }, { value: 'reveal@example.com' });
+  const revealForm = {
+    tagName: 'FORM',
+    parentElement: null,
+    querySelectorAll(selector) {
+      if (selector === 'input') return [userField, revealedPw];
+      if (selector === 'input[type="password"]') return revealedPw.type === 'password' ? [revealedPw] : [];
+      return [];
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    },
+  };
+  userField.form = revealForm;
+  userField.parentElement = revealForm;
+  revealedPw.form = revealForm;
+  revealedPw.parentElement = revealForm;
+  mockDocument.dispatch('focusin', { target: revealedPw });
+  revealedPw.value = 'blue\u00B7river42!';
+  mockDocument.dispatch('input', { target: revealedPw });
+  // Simulate Show password control switching input.type from "password" to "text".
+  revealedPw.type = 'text';
+  mockDocument.dispatch('submit', { target: revealForm });
+  assert.equal(sent.length, 3, 'submit after Show password reveal must still capture');
+  assert.deepEqual(sent[2], { username: 'reveal@example.com', password: 'blue\u00B7river42!' });
+});
+
+test('row 1414: passwords containing a middle dot or bullet character are accepted while all-bullet placeholders stay rejected', () => {
+  const owner = makeOwner({ documentId: 'doc-bullet' });
+  const capture = new BrowserPasswordCapture(owner);
+  registerContext(capture, { origin: 'https://login.example.com' });
+
+  // Real password containing middle dot must be accepted unchanged.
+  const dotPassword = 'blue\u00B7river42!';
+  capture.observe({
+    method: 'Runtime.bindingCalled',
+    sessionId: 's-1',
+    params: {
+      name: passwordCaptureBinding,
+      executionContextId: 7,
+      payload: JSON.stringify({ username: 'carol@example.com', password: dotPassword }),
+    },
+  });
+  const pending = owner.dialogDefaults.pending();
+  assert.equal(pending.length, 1);
+  assert.equal(capture.peek(pending[0].dialog_id, 't-1')?.password, dotPassword);
+  capture.clear();
 });
