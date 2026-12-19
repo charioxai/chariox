@@ -22,6 +22,7 @@ pub(super) fn slim_agent_reply(
     let acting = acting_tab
         .map(str::to_owned)
         .or_else(|| payload["tab_id"].as_str().map(str::to_owned));
+    super::kernel_browser_password_save::strip_owner_only_dialogs(&mut payload);
     let Some(object) = payload.as_object_mut() else {
         return payload;
     };
@@ -330,5 +331,19 @@ mod tests {
             swapped.get("tab_count").is_none(),
             "same-count swap reports tabs_changed without repeating tab_count"
         );
+    }
+
+    #[test]
+    fn agent_replies_strip_owner_only_save_password_dialogs() {
+        let mut seen = SeenTabs::default();
+        let mut payload = reply(1);
+        payload["dialogs"] = json!([
+            {"dialog_id": "d-save", "kind": "save_password", "message": "Save password for site0.example.com to Vault?", "origin": "https://site0.example.com"},
+            {"dialog_id": "d-alert", "kind": "alert", "message": "Done", "origin": "https://site0.example.com"}
+        ]);
+        let out = slim_agent_reply("state", None, payload, &mut seen);
+        let dialogs = out["dialogs"].as_array().unwrap();
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0]["dialog_id"], "d-alert");
     }
 }

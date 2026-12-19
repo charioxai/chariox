@@ -43,6 +43,8 @@ const browserCloseModules = [
   "browser-page-fonts.mjs",
   "browser-page-permission-shim.mjs",
   "browser-page-permissions.mjs",
+  "browser-password-capture-shim.mjs",
+  "browser-password-capture.mjs",
   "browser-protection-regions.mjs",
   "browser-renderer-recovery.mjs",
   "kernel-browser-geometry.mjs",
