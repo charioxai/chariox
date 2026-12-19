@@ -253,7 +253,7 @@ fn subscription_deadlines_keep_process_observations_fresh() {
     assert_eq!(subscription_heartbeat_interval(), Duration::from_secs(5));
     assert_eq!(
         subscription_snapshot_reconciliation_interval(),
-        Duration::from_secs(2)
+        Duration::from_secs(30)
     );
 }
 

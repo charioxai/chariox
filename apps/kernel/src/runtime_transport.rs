@@ -74,7 +74,7 @@ const PUMP_INTERVAL_MS: u64 = 500;
 /// stops provider utilities, and must still run before the watchdog ends the process.
 const PROVIDER_OUTPUT_PUMP_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const IDLE_PUMP_INTERVAL_MS: u64 = 5_000;
-pub(crate) const SESSION_SNAPSHOT_RECONCILIATION_INTERVAL_TICKS: u64 = 20;
+pub(crate) const SESSION_SNAPSHOT_RECONCILIATION_INTERVAL_TICKS: u64 = 300;
 const HEARTBEAT_INTERVAL_TICKS: u64 = 50;
 const RELAY_DISCOVERY_INTERVAL_TICKS: u64 = 150;
 const ROOM_LIST_INTERVAL_TICKS: u64 = 100;
