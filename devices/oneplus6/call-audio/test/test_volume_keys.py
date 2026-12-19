@@ -201,6 +201,7 @@ class VolumeKeysTest(unittest.TestCase):
 
     def test_settings_sound_wpctl_change_syncs_hardware_during_call(self):
         ctrl = self.make_ctrl()
+        self.card_route = "earpiece"
         ctrl.on_audio_mode(1)
         self.hw_calls.clear()
 
@@ -215,6 +216,66 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(ctrl.on_sink_change_event(), 80)
         self.assertEqual(self.hw_calls[-1], ("earpiece", 80))
         self.assertEqual(ctrl.call_volumes["earpiece"], 80)
+
+    def test_sink_change_ignores_non_voice_profile_and_muted_or_zero_sink(self):
+        ctrl = self.make_ctrl()
+        self.card_route = "earpiece"
+        ctrl.on_audio_mode(1)
+        self.now += 2.0
+        self.wpctl_pct = 80
+        self.assertEqual(ctrl.on_sink_change_event(), 80)
+        self.hw_calls.clear()
+
+        # Card reverted to HiFi (read_card_route returns None) while audio_mode is still 1:
+        # muted or low HiFi Speaker must never poison call-volume.json or RX0 Digital Volume.
+        self.card_route = None
+        self.now += 2.0
+        self.wpctl_pct = 15
+        self.wpctl_muted = True
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["earpiece"], 80)
+        self.assertEqual(self.hw_calls, [])
+
+        # Even while on Voice Call profile, muted=True or pct<=0 must never persist 0%.
+        self.card_route = "earpiece"
+        self.now += 2.0
+        self.wpctl_pct = 75
+        self.wpctl_muted = True
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["earpiece"], 80)
+        self.assertEqual(self.hw_calls, [])
+
+        self.now += 2.0
+        self.wpctl_pct = 0
+        self.wpctl_muted = False
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["earpiece"], 80)
+        self.assertEqual(self.hw_calls, [])
+
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["earpiece"], 80)
+
+    def test_incall_volume_down_clamps_at_10_percent_floor_and_heals_zero_state(self):
+        # Persisted 0% from an older build self-heals to CALL_MIN_VOLUME_PCT (10%) on load.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 0, "speaker": 0}, f)
+        ctrl = self.make_ctrl()
+        self.assertEqual(ctrl.call_volumes, {"earpiece": 10, "speaker": 10})
+
+        self.card_route = "earpiece"
+        ctrl.on_audio_mode(1)
+        self.assertEqual(ctrl.on_volume_key(1), 20)
+        # Holding KEY_VOLUMEDOWN repeatedly stops at 10% and never silences the earpiece to 0%.
+        for _ in range(5):
+            val = ctrl.on_volume_key(-1)
+        self.assertEqual(val, 10)
+        self.assertEqual(ctrl.call_volumes["earpiece"], 10)
+        self.assertEqual(self.hw_calls[-1], ("earpiece", 10))
+
+        # Media/ringer volume outside a call still allows muting down to 0%.
+        ctrl.on_audio_mode(0)
+        self.wpctl_pct = 5
+        self.assertEqual(ctrl.on_volume_key(-1), 0)
 
     def test_osd_command_line_parsing(self):
         self.assertEqual(osd_mod.parse_command_line("Call volume\t60\n"), ("Call volume", 60))
