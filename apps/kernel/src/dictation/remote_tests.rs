@@ -836,3 +836,245 @@ async fn row1360_fallback_local_failure_releases_model_and_logs_local_provider_w
     crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn row1430_explicit_remote_falls_back_to_ready_local_on_network_failure_and_timeout() {
+    let logs = crate::logging::capture::start();
+
+    // 1. Explicitly selected OpenAI hitting an unreachable/503 endpoint falls back to a ready
+    // local model (e.g. Parakeet on phone) and logs provider=local, auto_selected=false,
+    // fallback_reason=dictation_network.
+    let (url1, req1) = fake_service_bounded(503, "upstream down");
+    let (dir1, svc1, eng1, vault1) = service_with_local(
+        "r1430-explicit-net-fb",
+        url1,
+        "[BLANK_AUDIO] hola offline",
+        true,
+    );
+    choose(&svc1, DictationProvider::Openai).await;
+    store(
+        &vault1,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-openai-key",
+    );
+    speech(&svc1, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc1, OWNER, &vault1).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "hola offline"
+    ));
+    assert_eq!(eng1.heard.lock().unwrap().len(), 1);
+    assert!(req1.join().unwrap().is_some());
+    let matching: Vec<String> = logs
+        .records()
+        .into_iter()
+        .filter(|line| {
+            line.starts_with("dictation ")
+                && line.contains("\"provider\":\"local\"")
+                && line.contains("\"auto_selected\":false")
+                && line.contains("\"fallback_reason\":\"dictation_network\"")
+                && line.contains("\"empty\":false")
+        })
+        .collect();
+    assert!(
+        !matching.is_empty(),
+        "expected dictation log with explicit-remote offline fallback: {:?}",
+        logs.records()
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault1.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir1);
+
+    // 2. Explicitly selected OpenAI with a ready local model hitting a blackholed socket (TCP
+    // connected, no HTTP response) times out once (no second retry hang on a reused keep-alive
+    // socket) and falls back cleanly to local.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_thread = accepts.clone();
+    let blackhole = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let (mut stream, _) = listener.accept().unwrap();
+        accepts_thread.fetch_add(1, Ordering::SeqCst);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut req_buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            if n == 0 || req_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        while stream.read(&mut req_buf).unwrap_or(0) > 0 {}
+        let body = r#"{"text":"warmed"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+        listener.set_nonblocking(true).unwrap();
+        let mut extra = Vec::new();
+        while stop_rx.try_recv().is_err() {
+            if let Ok((s2, _)) = listener.accept() {
+                accepts_thread.fetch_add(1, Ordering::SeqCst);
+                extra.push(s2);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(extra);
+        drop(stream);
+    });
+    let dir2 = scratch("r1430-blackhole-fb");
+    let spec2 = spec_for("unused".into(), MODEL_BYTES);
+    let eng2 = Arc::new(ScriptedEngine {
+        heard: Mutex::default(),
+        text: "blackhole recovered locally".into(),
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(spec2.path(&dir2), MODEL_BYTES).unwrap();
+    let mut svc2 = DictationService::with_parts(dir2.clone(), spec2, eng2.clone());
+    Arc::get_mut(&mut svc2).unwrap().services = remote::SpeechServices::for_test_with_final_timeout(
+        format!("http://{addr}/v1/audio/transcriptions"),
+        Duration::from_millis(250),
+    );
+    let vault2 = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: "dictation-r1430-blackhole".into(),
+        path: dir2.join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault2.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault2.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    choose(&svc2, DictationProvider::Openai).await;
+    store(
+        &vault2,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-openai-key",
+    );
+
+    speech(&svc2, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc2, OWNER, &vault2).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "warmed"
+    ));
+
+    speech(&svc2, OWNER).await;
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        transcribe(&svc2, OWNER, &vault2).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "blackhole recovered locally"
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "blackholed reused socket must not double-timeout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "timed-out reused socket must not open a redundant second connection"
+    );
+    assert_eq!(eng2.heard.lock().unwrap().len(), 1);
+    let _ = stop_tx.send(());
+    blackhole.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault2.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir2);
+
+    // 3. Explicitly selected OpenAI hitting 401 (bad key) STILL surfaces dictation_bad_key even
+    // when local is ready.
+    let (url3, req3) = fake_service_bounded(401, r#"{"error":{"code":"invalid_api_key"}}"#);
+    let (dir3, svc3, eng3, vault3) =
+        service_with_local("r1430-explicit-badkey", url3, "must not fallback", true);
+    choose(&svc3, DictationProvider::Openai).await;
+    store(
+        &vault3,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-openai-key",
+    );
+    speech(&svc3, OWNER).await;
+    let err3 = transcribe(&svc3, OWNER, &vault3).await.unwrap_err();
+    assert!(
+        matches!(&err3, DaemonError::RelayTransport { code, .. } if code == "dictation_bad_key"),
+        "expected dictation_bad_key, got {err3:?}"
+    );
+    assert!(eng3.heard.lock().unwrap().is_empty());
+    assert!(req3.join().unwrap().is_some());
+    crate::secret::lock_chariox_encrypted_vault(&vault3.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir3);
+}
+
+#[tokio::test]
+async fn row1430_explicit_remote_partial_falls_back_to_fast_local_on_network_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/audio/transcriptions",
+        listener.local_addr().unwrap()
+    );
+    drop(listener);
+    let (dir, svc, eng, vault) =
+        service_with_local("r1430-partial-net-fb", url, "live offline partial", true);
+    choose(&svc, DictationProvider::Openai).await;
+    store(
+        &vault,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-openai-key",
+    );
+    let samples = DICTATION_SAMPLE_RATE_HZ as usize * 11 / 10;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for idx in 0..samples {
+        let s = if (idx / 20) % 2 == 0 {
+            6000i16
+        } else {
+            -6000i16
+        };
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    svc.handle_with_vault(
+        OWNER,
+        DictationCommand::AppendAudio {
+            upload_id: "partial-offline".into(),
+            offset: 0,
+            pcm_base64: base64::engine::general_purpose::STANDARD.encode(&pcm),
+        },
+        Some(vault.clone()),
+    )
+    .await
+    .unwrap();
+    let reply = svc
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::TranscribePartial {
+                upload_id: "partial-offline".into(),
+                context: None,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, DictationResult::PartialTranscript { ref text, .. } if text == "live offline partial"),
+        "expected local fallback partial transcript, got {reply:?}"
+    );
+    assert_eq!(eng.heard.lock().unwrap().len(), 1);
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

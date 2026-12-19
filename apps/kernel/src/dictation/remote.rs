@@ -13,6 +13,10 @@ const PREWARM_COOLDOWN: Duration = Duration::from_secs(45);
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POOL_TTL: Duration = Duration::from_secs(45);
 const REMOTE_PARTIAL_TIMEOUT: Duration = Duration::from_secs(12);
+/// Per-chunk remote transcription ceiling (`split_remote_pcm_chunks` caps each chunk at <= 20 s)
+/// so a blackholed cellular connection falls back to on-device speech recognition promptly instead
+/// of hanging for 100 s.
+const REMOTE_FINAL_TIMEOUT: Duration = Duration::from_secs(25);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
 const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
 const REMOTE_CHUNK_MAX_FRAMES: usize = 20 * 50; // 20 s max per remote final-pass chunk (< 30 s model window)
@@ -56,19 +60,39 @@ pub(super) struct SpeechServices {
     elevenlabs: String,
     pool: Mutex<PoolState>,
     idle_pool_ttl: Duration,
+    final_timeout: Duration,
     #[cfg(test)]
     allow_insecure_prewarm: bool,
 }
 
 fn build_agent() -> ureq::Agent {
     crate::outbound_dial::agent_builder()
-        .timeout(Duration::from_secs(100))
+        .timeout(REMOTE_FINAL_TIMEOUT)
         .max_idle_connections(2)
         // DictationService serializes transcriptions with a 1-permit semaphore.
         .max_idle_connections_per_host(1)
         // Never forward an API key to a redirect destination.
         .redirects(0)
         .build()
+}
+
+fn is_transport_timeout(error: &ureq::Error) -> bool {
+    let ureq::Error::Transport(transport) = error else {
+        return false;
+    };
+    let mut source = std::error::Error::source(transport);
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                return true;
+            }
+        }
+        source = err.source();
+    }
+    false
 }
 
 // The ignored live drill runs the real daemon against a loopback speech server.
@@ -87,6 +111,7 @@ impl Default for SpeechServices {
             elevenlabs: "https://api.elevenlabs.io/v1/speech-to-text".into(),
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
             #[cfg(test)]
             allow_insecure_prewarm: false,
         }
@@ -235,8 +260,13 @@ impl SpeechServices {
         };
         let chunks = split_remote_pcm_chunks(trimmed);
         if chunks.len() == 1 {
-            let text =
-                self.transcribe_trimmed_with_timeout(provider, key, trimmed, languages, None)?;
+            let text = self.transcribe_trimmed_with_timeout(
+                provider,
+                key,
+                trimmed,
+                languages,
+                Some(self.final_timeout),
+            )?;
             return Ok(filter_unexpected_script(&text, languages));
         }
         let mut parts = Vec::with_capacity(chunks.len());
@@ -249,7 +279,7 @@ impl SpeechServices {
                 key,
                 trimmed_chunk,
                 languages,
-                None,
+                Some(self.final_timeout),
             )?;
             let filtered = filter_unexpected_script(&part, languages);
             if !filtered.is_empty() {
@@ -333,6 +363,12 @@ impl SpeechServices {
         let attempt =
             Self::send_transcription_post(&agent, provider, url, &boundary, key, &body, timeout);
         let attempt = match attempt {
+            // A blackholed socket that already hit our read timeout must be discarded without
+            // waiting through a second full timeout; fall straight through to offline fallback.
+            Err(err) if is_transport_timeout(&err) => {
+                let _ = self.reset_agent();
+                Err(err)
+            }
             // ureq 2.x never auto-retries non-empty POSTs on reset/stale pooled sockets.
             // Retry this stateless transcription once on a fresh TCP/TLS connection.
             Err(err) if reused && matches!(*err, ureq::Error::Transport(_)) => {
@@ -394,6 +430,7 @@ impl SpeechServices {
             elevenlabs: url,
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
             allow_insecure_prewarm: false,
         }
     }
@@ -405,6 +442,7 @@ impl SpeechServices {
             elevenlabs: url,
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
             allow_insecure_prewarm: true,
         }
     }
@@ -416,6 +454,19 @@ impl SpeechServices {
             elevenlabs: url,
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
+            allow_insecure_prewarm: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_with_final_timeout(url: String, final_timeout: Duration) -> Self {
+        Self {
+            openai: url.clone(),
+            elevenlabs: url,
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout,
             allow_insecure_prewarm: false,
         }
     }
