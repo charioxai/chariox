@@ -350,9 +350,12 @@ async function fetchPreviewFrame() {
     if (res?.state) applyCameraState(res.state);
     if (res?.frame?.data_base64) {
       el('viewfinder-img').src = `data:${res.frame.mime_type};base64,${res.frame.data_base64}`;
+      el('viewfinder-img').classList.remove('hidden');
       el('viewfinder-empty').classList.add('hidden');
     }
   } catch (err) {
+    el('viewfinder-img').classList.add('hidden');
+    el('viewfinder-img').removeAttribute('src');
     el('viewfinder-empty-text').textContent = err?.message || 'Camera preview unavailable.';
     el('viewfinder-empty').classList.remove('hidden');
   } finally {
@@ -560,7 +563,10 @@ async function boot() {
     await fetchPreviewFrame();
     startPreviewLoop();
   } catch (err) {
+    el('viewfinder-img').classList.add('hidden');
+    el('viewfinder-img').removeAttribute('src');
     el('viewfinder-empty-text').textContent = err?.message || 'No camera available on this machine.';
+    el('viewfinder-empty').classList.remove('hidden');
     showBanner(err?.message || 'Could not start camera.');
   }
 }

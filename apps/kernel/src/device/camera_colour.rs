@@ -20,32 +20,33 @@ const DEFAULT_CHARIOX_IPA_CONFIG_DIR: &str = "/usr/share/chariox/libcamera/ipa";
 const ONEPLUS6_SDM845_PATH_PREFIX: &str = "/base/soc@0/cci@ac4a000/";
 
 /// Sony IMX371 (un-binned 10-bit Quad-Bayer) IPA tuning with explicit 10-bit 64 optical black pedestal.
-const ONEPLUS6_IMX371_IPA_YAML: &str = "\
-# SPDX-License-Identifier: CC0-1.0\n\
-%YAML 1.1\n\
----\n\
-version: 1\n\
-algorithms:\n\
-  - BlackLevel:\n\
-      blackLevel: 4096\n\
-  - Awb:\n\
-  - Lut:\n\
-  - Agc:\n\
-...\n";
+/// Uses a raw string literal (never `\` line continuations, which strip leading indentation in Rust).
+const ONEPLUS6_IMX371_IPA_YAML: &str = r#"# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Lut:
+  - Agc:
+...
+"#;
 
 /// Sony IMX376 (2x2 binned Bayer) IPA tuning letting libcamera run adaptive BlackLevel without crushing
 /// low-light R/B channels under a fixed 4096 pedestal; Rust ISP removes any residual pedestal per channel.
-const ONEPLUS6_IMX376_IPA_YAML: &str = "\
-# SPDX-License-Identifier: CC0-1.0\n\
-%YAML 1.1\n\
----\n\
-version: 1\n\
-algorithms:\n\
-  - BlackLevel:\n\
-  - Awb:\n\
-  - Lut:\n\
-  - Agc:\n\
-...\n";
+const ONEPLUS6_IMX376_IPA_YAML: &str = r#"# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+  - Awb:
+  - Lut:
+  - Agc:
+...
+"#;
 
 /// Native `libcamerasrc` `RGB24` stream parameters for OnePlus 6 sensors processed by `camera_isp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,8 +269,39 @@ mod tests {
             })
         );
         let ipa_dir = front.ipa_config_dir.expect("runtime IPA dir materialized");
-        let yaml = std::fs::read_to_string(ipa_dir.join("simple/imx371.yaml")).unwrap();
-        assert!(yaml.contains("blackLevel: 4096"), "{yaml}");
+        let imx371_yaml = std::fs::read_to_string(ipa_dir.join("simple/imx371.yaml")).unwrap();
+        let imx371_doc: serde_yaml::Value = serde_yaml::from_str(&imx371_yaml)
+            .unwrap_or_else(|err| panic!("imx371.yaml must be valid YAML: {err}\n{imx371_yaml}"));
+        assert_eq!(imx371_doc["version"].as_u64(), Some(1), "{imx371_yaml}");
+        let imx371_algos = imx371_doc["algorithms"]
+            .as_sequence()
+            .expect("imx371.yaml algorithms sequence");
+        assert_eq!(imx371_algos.len(), 4, "{imx371_yaml}");
+        assert_eq!(
+            imx371_algos[0]["BlackLevel"]["blackLevel"].as_u64(),
+            Some(4096),
+            "imx371.yaml must nest blackLevel: 4096 under BlackLevel:\n{imx371_yaml}"
+        );
+        assert!(imx371_algos[1].as_mapping().unwrap().contains_key("Awb"));
+        assert!(imx371_algos[2].as_mapping().unwrap().contains_key("Lut"));
+        assert!(imx371_algos[3].as_mapping().unwrap().contains_key("Agc"));
+
+        let imx376_yaml = std::fs::read_to_string(ipa_dir.join("simple/imx376.yaml")).unwrap();
+        let imx376_doc: serde_yaml::Value = serde_yaml::from_str(&imx376_yaml)
+            .unwrap_or_else(|err| panic!("imx376.yaml must be valid YAML: {err}\n{imx376_yaml}"));
+        assert_eq!(imx376_doc["version"].as_u64(), Some(1), "{imx376_yaml}");
+        let imx376_algos = imx376_doc["algorithms"]
+            .as_sequence()
+            .expect("imx376.yaml algorithms sequence");
+        assert_eq!(imx376_algos.len(), 4, "{imx376_yaml}");
+        assert_eq!(
+            imx376_algos[0].as_mapping().unwrap().get("BlackLevel"),
+            Some(&serde_yaml::Value::Null),
+            "imx376.yaml must leave BlackLevel adaptive (null):\n{imx376_yaml}"
+        );
+        assert!(imx376_algos[1].as_mapping().unwrap().contains_key("Awb"));
+        assert!(imx376_algos[2].as_mapping().unwrap().contains_key("Lut"));
+        assert!(imx376_algos[3].as_mapping().unwrap().contains_key("Agc"));
 
         let rear = SensorColourProfile::for_sensor(
             "imx376",
