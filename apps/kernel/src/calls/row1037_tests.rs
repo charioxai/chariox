@@ -1167,6 +1167,109 @@ fn alsa_sink_finish_turn_playback_drains_stdin_cleanly_without_killing_tail() {
     assert_eq!(std::fs::read(&drained_path).unwrap().len(), frame.len() * 2);
 }
 
+#[test]
+fn alsa_sink_barge_in_cuts_off_turn_end_drain_immediately() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-alsa-bargein-drain");
+    let arecord = dir.path().join("fake-arecord.sh");
+    let aplay = dir.path().join("fake-aplay.sh");
+    let draining_flag = dir.path().join("draining.flag");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\necho DRAINING > \"{}\"\nsleep 5\n",
+            draining_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "bargein-drain".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000)).unwrap();
+    sink.finish_turn_playback().unwrap();
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !draining_flag.exists() && std::time::Instant::now() < wait_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        draining_flag.exists(),
+        "fake aplay must enter post-EOF drain before barge-in"
+    );
+
+    let start = std::time::Instant::now();
+    sink.stop_playback().unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "barge-in during turn-end drain must terminate aplay within 300 ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn alsa_sink_stop_playback_does_not_deadlock_when_write_queue_is_full() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-alsa-full-queue");
+    let arecord = dir.path().join("fake-arecord.sh");
+    let aplay = dir.path().join("fake-aplay.sh");
+    let started_flag = dir.path().join("started.flag");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    // Simulate a momentarily slow aplay consumer so >48 writes pile up in the queue,
+    // then confirm stop_playback() never blocks waiting for write slots.
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\necho STARTED > \"{}\"\nwhile dd bs=640 count=1 >/dev/null 2>&1; do sleep 0.05; done\n",
+            started_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "full-queue".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    let frame = speech_frame_20ms(4_000);
+    for _ in 0..80 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    let start = std::time::Instant::now();
+    sink.stop_playback().unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "stop_playback must never deadlock when the write queue is full"
+    );
+}
+
 #[tokio::test]
 async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_boundaries() {
     struct TimestampSink {

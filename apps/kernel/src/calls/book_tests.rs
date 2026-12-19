@@ -290,13 +290,14 @@ async fn audio_route_changes_during_outgoing_dialing_and_ringing_out() {
         .expect("speaker toggle must work while dialing");
     assert!(on_speaker.audio.speaker && !on_speaker.audio.muted);
 
-    let (_, modem_call_id) = phone
+    let (modem_id, modem_call_id) = phone
         .service
         .modem_identity(&placed.call_id)
         .expect("modem identity");
     phone
         .modem
-        .set_call_state(&modem_call_id, ModemCallState::RingingOut);
+        .set_call_state(&modem_id, &modem_call_id, ModemCallState::RingingOut)
+        .expect("set call state to ringing out");
     let changes = phone.service.reconcile(0).await.expect("reconcile");
     assert!(changes.iter().any(|c| c.state == CallState::RingingOut));
 
