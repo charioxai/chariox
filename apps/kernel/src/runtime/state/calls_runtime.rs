@@ -342,6 +342,53 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
     )
 }
 
+/// Continuation prompt when a call agent's turn stalled transiently (slow network / stream ended
+/// early) while the call is still active, preserving the original instructions and transcript.
+pub(super) fn call_recovery_prompt(
+    call: &CallSnapshot,
+    binding: &AgentBinding,
+    live: bool,
+    lines: &[CallTranscriptLine],
+    attempt: u8,
+) -> String {
+    let base = call_prompt(call, binding, live);
+    let max_retries = crate::calls::agent_call::MAX_CALL_AGENT_TURN_RETRIES;
+    let recent_start = lines.len().saturating_sub(24);
+    let transcript = lines[recent_start..]
+        .iter()
+        .filter_map(|line| {
+            let text = line.text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let speaker = match line.speaker {
+                crate::local::CallTranscriptSpeaker::Caller => "Caller",
+                crate::local::CallTranscriptSpeaker::Agent => "Assistant",
+                crate::local::CallTranscriptSpeaker::PersonInstruction => "Person guidance",
+                crate::local::CallTranscriptSpeaker::Note => "Note",
+            };
+            Some(format!("- {speaker}: {text}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if transcript.is_empty() {
+        format!(
+            "{base}\n\nRecovery note (automatic retry {attempt}/{max_retries}): Your previous turn \
+             stopped responding on a slow network, so the kernel restarted your turn automatically. \
+             The call is STILL ACTIVE — do NOT repeat the opening disclosure or re-introduce \
+             yourself. Continue right where the call left off with chariox.call.speak."
+        )
+    } else {
+        format!(
+            "{base}\n\nRecovery note (automatic retry {attempt}/{max_retries}): Your previous turn \
+             stopped responding on a slow network, so the kernel restarted your turn automatically. \
+             The call is STILL ACTIVE — do NOT repeat the opening disclosure or re-introduce \
+             yourself. Continue right where the call left off with chariox.call.speak.\n\n\
+             Transcript so far:\n{transcript}"
+        )
+    }
+}
+
 impl KernelRuntimeState {
     pub(crate) fn calls(&self) -> &Arc<crate::calls::CallService> {
         &self.owned.calls
@@ -1136,9 +1183,6 @@ impl KernelRuntimeState {
         binding: &AgentBinding,
         call: &CallSnapshot,
     ) -> Result<(), DaemonError> {
-        let attachment = self
-            .owned
-            .ensure_agent_trigger_attachment(&binding.session_id)?;
         let conversation = self.owned.calls.conversation(&call.call_id);
         if let Some(failure) = conversation
             .as_ref()
@@ -1146,15 +1190,28 @@ impl KernelRuntimeState {
         {
             self.live_voice_failure_notice(binding, call, failure);
         }
+        let prompt_text = call_prompt(
+            call,
+            binding,
+            conversation.is_some_and(|conversation| conversation.is_live()),
+        );
+        self.submit_call_prompt_text(binding, prompt_text).await
+    }
+
+    /// Submits a call-agent turn prompt (initial or automatic recovery retry).
+    pub(super) async fn submit_call_prompt_text(
+        &self,
+        binding: &AgentBinding,
+        prompt_text: String,
+    ) -> Result<(), DaemonError> {
+        let attachment = self
+            .owned
+            .ensure_agent_trigger_attachment(&binding.session_id)?;
         let prompt = crate::session::PromptQueueItem::new(
             self.owned.session_store.reserve_prompt_id(),
             &attachment,
             &binding.agent_id,
-            call_prompt(
-                call,
-                binding,
-                conversation.is_some_and(|conversation| conversation.is_live()),
-            ),
+            prompt_text,
             crate::session::PromptStatus::Queued,
         );
         let mut submission = self

@@ -97,7 +97,9 @@ impl KernelRuntimeState {
             .owned
             .calls
             .active_agent_call_of(&task.room_id, &task.agent_id)
-            .is_some_and(|(_, conversation)| conversation.has_agent_failed());
+            .is_some_and(|(_, conversation)| {
+                conversation.has_agent_failed() || conversation.is_retrying_turn()
+            });
         if !told && changed && task.state != ExecutionState::Blocked && !active_call_failed {
             self.notify_owner_of_failed_turn(task, prompt.id(), &name, reason)?;
         }

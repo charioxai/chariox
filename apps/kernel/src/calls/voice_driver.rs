@@ -78,6 +78,7 @@ pub(super) async fn run_call_voice_duplex_owned(
     let run_result: Result<(), DaemonError> = async {
         if let Some(greeting) = initial_greeting.as_deref() {
             if let Some(first_sentence) = session.prepare_greeting_sentences(greeting) {
+                session.mark_opening_greeting_pending();
                 in_flight_tts = Some(session.spawn_synthesize_sentence(first_sentence));
             }
         }

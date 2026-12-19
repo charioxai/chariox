@@ -48,6 +48,8 @@ pub(super) struct AgentCall {
     owner_id: String,
     /// Context resolved for this call (used when an outgoing call's voice starts on answer).
     context: CallContext,
+    /// Original agent binding kept so transient call-agent turn stalls can retry with full context.
+    binding: AgentBinding,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
 }
@@ -185,14 +187,64 @@ impl CallService {
             instruction: &conversation.instruction,
             context,
         };
-        let started = match self
-            .live_voice
-            .connect(conversation, owner_id, &provider_id, voice, &brief)
-            .await
-        {
-            Ok(mut live) => live.open().await.map(|()| live),
-            Err(error) => Err(super::live_voice::reason(&error)),
-        };
+        let backoffs = &self.live_voice.start_retry_backoffs;
+        let max_attempts = backoffs.len() + 1;
+        let mut started = Err(String::new());
+        for attempt in 0..max_attempts {
+            let result = match self
+                .live_voice
+                .connect(conversation, owner_id, &provider_id, voice.clone(), &brief)
+                .await
+            {
+                Ok(mut live) => live.open().await.map(|()| live),
+                Err(error) => Err(super::live_voice::reason(&error)),
+            };
+            match result {
+                Ok(live) => {
+                    if attempt > 0 {
+                        crate::logging::info_with_fields(
+                            "calls.voice",
+                            "live voice started after transient retry",
+                            serde_json::json!({
+                                "call_id": call_id,
+                                "attempt": attempt + 1,
+                                "max_attempts": max_attempts,
+                            }),
+                        );
+                    }
+                    started = Ok(live);
+                    break;
+                }
+                Err(reason) => {
+                    let can_retry = attempt < backoffs.len()
+                        && super::live_voice::is_retryable_start_error(&reason)
+                        && conversation.ended().is_none()
+                        && !conversation.cancelled();
+                    if can_retry {
+                        let backoff = backoffs[attempt];
+                        crate::logging::warn_with_fields(
+                            "calls.voice",
+                            "live voice start failed transiently; retrying",
+                            serde_json::json!({
+                                "call_id": call_id,
+                                "attempt": attempt + 1,
+                                "max_attempts": max_attempts,
+                                "backoff_ms": backoff.as_millis() as u64,
+                                "reason": reason,
+                            }),
+                        );
+                        tokio::time::sleep(backoff).await;
+                        if conversation.ended().is_some() || conversation.cancelled() {
+                            started = Err(reason);
+                            break;
+                        }
+                        continue;
+                    }
+                    started = Err(reason);
+                    break;
+                }
+            }
+        }
         match started {
             Ok(live) => {
                 let audit = VoiceAudit {
@@ -468,6 +520,7 @@ impl CallService {
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
+                    binding: binding.clone(),
                     requester: None,
                 },
             );
@@ -558,6 +611,7 @@ impl CallService {
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
+                    binding: binding.clone(),
                     requester: None,
                 },
             );
@@ -720,6 +774,14 @@ impl CallService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(call_id)
             .map(|call| call.conversation.clone())
+    }
+
+    pub fn agent_binding(&self, call_id: &str) -> Option<AgentBinding> {
+        self.agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .map(|call| call.binding.clone())
     }
 
     pub fn lines(&self, call_id: &str, after_seq: u64) -> Vec<CallTranscriptLine> {

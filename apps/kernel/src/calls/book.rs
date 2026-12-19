@@ -571,9 +571,17 @@ impl CallService {
                     .ok_or_else(|| not_found(call_id))?)
             }
             Err(error) if super::is_call_already_gone_error(&error) => {
-                // It ended on its own meanwhile; the next reconcile names how.
-                self.finish_action(call_id, None);
-                Err(refuse("call_not_found", "The call already ended.", false))
+                // The remote side already terminated the call before hang-up reached the modem:
+                // finish cleanly as RemoteEnded so hang-up is idempotent.
+                end(
+                    &mut snapshot,
+                    CallEndReason::RemoteEnded,
+                    None,
+                    crate::session::unix_epoch_ms(),
+                );
+                Ok(self
+                    .finish_action(call_id, Some(snapshot))
+                    .ok_or_else(|| not_found(call_id))?)
             }
             Err(error) => {
                 self.finish_action(call_id, None);

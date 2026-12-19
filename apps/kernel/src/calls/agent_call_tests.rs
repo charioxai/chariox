@@ -351,6 +351,7 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
     phone.caller_starts(&conversation).await;
+    let pre_reply_bytes = phone.voice.sink.total_bytes_written();
     let waiting = {
         let conversation = conversation.clone();
         tokio::spawn(async move {
@@ -363,6 +364,10 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
         })
     };
     phone.until_spoken("First sentence.").await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while phone.voice.sink.total_bytes_written() == pre_reply_bytes && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let before = phone.voice.sink.total_bytes_written();
 
     phone

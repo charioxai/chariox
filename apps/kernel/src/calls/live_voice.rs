@@ -40,10 +40,19 @@ const CALLER_HANGOVER: std::time::Duration = std::time::Duration::from_millis(40
 /// service error) fails within it, before the call depends on it.
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Default retry backoffs when Live Voice fails transiently on call start.
+pub(crate) fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
+    vec![
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(1_000),
+    ]
+}
+
 /// The live voice models an agent call can talk through, with the Vault their keys are in.
 pub struct LiveVoiceKit {
     pub sessions: Arc<DuplexSessionManager>,
     pub vault: Option<UserCredentialVaultConfig>,
+    pub start_retry_backoffs: Vec<std::time::Duration>,
 }
 
 /// What the live voice of one call is told before it says anything.
@@ -874,6 +883,36 @@ fn is_actionable_account_reason(reason: &str) -> bool {
         || trimmed.starts_with("The speech service refused the call:")
         || trimmed.starts_with("The speech service API key")
         || trimmed.contains("Settings → Voice")
+}
+
+/// True when a live-voice start error looks transient (network/connect/TLS/WS/opening timeout)
+/// and is worth a short bounded retry before falling back to the phone's local voice.
+/// Account, credit, key, vault, and model-configuration refusals never retry.
+pub(super) fn is_retryable_start_error(reason: &str) -> bool {
+    if is_actionable_account_reason(reason) {
+        return false;
+    }
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    for non_retryable in [
+        "vault",
+        "no key",
+        "no api key",
+        "not configured",
+        "unsupported",
+        "invalid api key",
+        "insufficient_quota",
+        "no api credit",
+        "refused the saved api key",
+        "rejected the api key",
+    ] {
+        if lower.contains(non_retryable) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Person-facing note when live voice could not start before the call began.

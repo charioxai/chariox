@@ -70,6 +70,38 @@ impl KernelRuntimeState {
             return;
         };
         let cause = self.call_agent_failure_cause(agent_id, failure, run);
+        if is_retryable_call_agent_failure(failure.kind) {
+            if let Some(attempt) = conversation.try_claim_turn_retry() {
+                crate::logging::warn_with_fields(
+                    "calls.agent",
+                    "the call agent turn stalled transiently; retrying with active call context",
+                    serde_json::json!({
+                        "call_id": call_id,
+                        "provider": run.provider(),
+                        "account_profile": run.account_profile(),
+                        "outcome": failure.kind.label(),
+                        "attempt": attempt,
+                        "max_retries": crate::calls::agent_call::MAX_CALL_AGENT_TURN_RETRIES,
+                        "live_voice": conversation.is_live(),
+                    }),
+                );
+                let state = self.clone();
+                let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
+                tokio::spawn(async move {
+                    state
+                        .retry_stalled_call_agent_turn(
+                            &session_id,
+                            &agent_id,
+                            &call_id,
+                            conversation,
+                            &cause,
+                            attempt,
+                        )
+                        .await;
+                });
+                return;
+            }
+        }
         let note = format!("{cause}.");
         if !conversation.agent_failed(&note) {
             return;
@@ -117,6 +149,92 @@ impl KernelRuntimeState {
                 .map(super::usage_limit_runtime::clock)
         });
         plain_call_agent_failure_cause(failure.kind, usage_reset_clock.flatten().as_deref())
+    }
+
+    async fn retry_stalled_call_agent_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        call_id: &str,
+        conversation: Arc<AgentConversation>,
+        cause: &str,
+        attempt: u8,
+    ) {
+        // Wait briefly for the failed prompt settlement to clear the active prompt slot.
+        for _ in 0..20 {
+            if conversation.ended().is_some() {
+                conversation.finish_turn_retry();
+                return;
+            }
+            let still_active = self
+                .owned
+                .session_store
+                .get_session(session_id)
+                .ok()
+                .and_then(|session| session.active_prompt_for_agent(agent_id).cloned())
+                .is_some();
+            if !still_active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if conversation.ended().is_some() {
+            conversation.finish_turn_retry();
+            return;
+        }
+        let Some(call) = self.owned.calls.open_call(call_id) else {
+            conversation.finish_turn_retry();
+            return;
+        };
+        let Some(binding) = self.owned.calls.agent_binding(call_id) else {
+            conversation.finish_turn_retry();
+            return;
+        };
+        let lines = conversation.lines_after(0);
+        let prompt = super::calls_runtime::call_recovery_prompt(
+            &call,
+            &binding,
+            conversation.is_live(),
+            &lines,
+            attempt,
+        );
+        let submitted = self.submit_call_prompt_text(&binding, prompt).await;
+        conversation.finish_turn_retry();
+        match submitted {
+            Ok(()) => {
+                crate::logging::info_with_fields(
+                    "calls.agent",
+                    "call agent recovery turn started",
+                    serde_json::json!({
+                        "call_id": call_id,
+                        "attempt": attempt,
+                        "live_voice": conversation.is_live(),
+                    }),
+                );
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.agent",
+                    "call agent recovery turn could not start; handing call to the person",
+                    serde_json::json!({
+                        "call_id": call_id,
+                        "attempt": attempt,
+                        "error": error.to_string(),
+                    }),
+                );
+                let note = format!("{cause}.");
+                if conversation.agent_failed(&note) {
+                    self.hand_failed_call_to_person(
+                        session_id,
+                        agent_id,
+                        call_id,
+                        conversation,
+                        cause,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     async fn hand_failed_call_to_person(
@@ -188,6 +306,16 @@ impl KernelRuntimeState {
             );
         }
     }
+}
+
+/// True when a call-agent turn failure is transient (stall / stream drop / network / overload)
+/// and should automatically retry with the active call context before handing the call off.
+/// Permanent refusals (`UsageLimit`, `SignInRequired`, `ModelRefused`, `Other`) hand off immediately.
+fn is_retryable_call_agent_failure(kind: TurnOutcomeKind) -> bool {
+    matches!(
+        kind,
+        TurnOutcomeKind::StreamEnded | TurnOutcomeKind::Network | TurnOutcomeKind::Overloaded
+    )
 }
 
 /// Plain-word cause for every call-agent turn failure, without trailing punctuation.
@@ -270,5 +398,33 @@ mod tests {
             ),
             "The call agent stopped responding, so the call is being handed to you."
         );
+    }
+
+    #[test]
+    fn transient_call_agent_failures_are_retryable_while_permanent_refusals_hand_off() {
+        for retryable in [
+            TurnOutcomeKind::StreamEnded,
+            TurnOutcomeKind::Network,
+            TurnOutcomeKind::Overloaded,
+        ] {
+            assert!(
+                is_retryable_call_agent_failure(retryable),
+                "{retryable:?} should trigger automatic call-agent turn retry"
+            );
+        }
+        for permanent in [
+            TurnOutcomeKind::UsageLimit,
+            TurnOutcomeKind::SignInRequired,
+            TurnOutcomeKind::ModelRefused,
+            TurnOutcomeKind::InterruptedByRestart,
+            TurnOutcomeKind::ProviderCrashed,
+            TurnOutcomeKind::Other,
+            TurnOutcomeKind::Unknown,
+        ] {
+            assert!(
+                !is_retryable_call_agent_failure(permanent),
+                "{permanent:?} must hand off immediately without retrying"
+            );
+        }
     }
 }

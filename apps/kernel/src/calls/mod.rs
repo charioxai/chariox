@@ -271,6 +271,10 @@ impl CallService {
         service.voice_kit = voice.clone();
         service.test_voice = Some(voice);
         service.live_voice.sessions = sessions;
+        service.live_voice.start_retry_backoffs = vec![
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+        ];
         service.into_arc()
     }
 
@@ -378,6 +382,7 @@ impl CallService {
             live_voice: live_voice::LiveVoiceKit {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
                 vault: None,
+                start_retry_backoffs: live_voice::default_start_retry_backoffs(),
             },
             agent_calls: Mutex::new(BTreeMap::new()),
             remote_audio_factory: Arc::new(remote_audio::AlsaRemoteAudioFactory),
@@ -860,6 +865,38 @@ impl CallService {
                     let _ = self.stop_bridge_after_end(call_id).await;
                 }
                 Err(error)
+            }
+            Err(error)
+                if matches!(
+                    &error,
+                    DaemonError::RelayTransport { code, .. }
+                        if code == "calls_modem_command_failed"
+                ) && self.lock().active_calls.contains_key(&key) =>
+            {
+                // If the modem already transitioned the call to Terminated or removed it,
+                // treat hang-up as idempotent and tear down local state cleanly.
+                let already_ended =
+                    self.backend
+                        .list_calls(modem_id)
+                        .await
+                        .ok()
+                        .is_some_and(|calls| {
+                            calls
+                                .iter()
+                                .find(|call| call.id == call_id)
+                                .is_none_or(|call| call.state == modem::ModemCallState::Terminated)
+                        });
+                if already_ended {
+                    crate::logging::info_with_fields(
+                        "calls.modem",
+                        "hangup confirmed modem call already terminated; cleaning up idempotently",
+                        serde_json::json!({ "modem_id": modem_id, "modem_call_id": call_id }),
+                    );
+                    self.lock().active_calls.remove(&key);
+                    self.stop_bridge_after_end(call_id).await
+                } else {
+                    Err(error)
+                }
             }
             Err(error) => Err(error),
         }
