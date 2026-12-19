@@ -111,7 +111,13 @@ impl AudioUploads {
                 });
             }
             if upload.pcm.len() + chunk.len() > DICTATION_MAX_AUDIO_BYTES {
-                self.uploads.remove(&key);
+                // Keep everything captured up to the two-minute limit so the client can still transcribe it.
+                let remaining = DICTATION_MAX_AUDIO_BYTES.saturating_sub(upload.pcm.len()) & !1;
+                if remaining > 0 {
+                    upload.pcm.extend_from_slice(&chunk[..remaining]);
+                }
+                upload.touched = now;
+                upload.from_device_screen |= from_device_screen;
                 return Err(AudioError::TooLong);
             }
             upload.pcm.extend_from_slice(&chunk);
