@@ -48,7 +48,9 @@ impl KernelRuntimeState {
             .owned
             .calls
             .active_agent_call_of(&task.room_id, &task.agent_id)
-            .is_some_and(|(_, conversation)| conversation.has_agent_failed());
+            .is_some_and(|(_, conversation)| {
+                conversation.has_agent_failed() || conversation.is_retrying_turn()
+            });
         let name = self.agent_notice_name(&task.agent_id);
         let failed_at_ms = crate::session::unix_epoch_ms();
         let parent = agent
