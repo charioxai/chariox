@@ -314,7 +314,7 @@ impl VaultUseBinding {
                 });
             }
             extra.validate()?;
-            if seen.iter().any(|existing| *existing == extra) {
+            if seen.contains(&extra) {
                 return Err(DaemonError::LocalTransport {
                     operation: "vault_use_binding",
                     message: "duplicate use destination in Vault entry".into(),

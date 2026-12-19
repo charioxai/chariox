@@ -643,7 +643,7 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
             session_id: Some(assistant_session_id.clone()),
         })
     );
-    assert_eq!(normal_card.delivery, PersonInboxDelivery::CenterOnly);
+    assert_eq!(normal_card.delivery, PersonInboxDelivery::BannerAndSound);
     assert_eq!(notice(normal_card).priority, PersonInboxPriority::Normal);
     assert!(!notice(normal_card).read);
 

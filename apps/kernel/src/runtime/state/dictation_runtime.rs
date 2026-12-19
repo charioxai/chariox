@@ -277,7 +277,7 @@ mod tests {
         crate::secret::create_chariox_encrypted_vault_for_test(&path, "synthetic-passphrase")
             .unwrap();
         crate::secret::unlock_chariox_encrypted_vault(
-            &path.display().to_string(),
+            &path,
             "synthetic-passphrase",
             crate::secret::VaultUnlockLease::KernelShutdown,
         )
@@ -326,7 +326,7 @@ mod tests {
             panic!("bob status")
         };
         assert_eq!(bob.service, DictationProvider::Local);
-        let _ = crate::secret::lock_chariox_encrypted_vault(&path.display().to_string());
+        let _ = crate::secret::lock_chariox_encrypted_vault(&path);
     }
 
     #[cfg(target_os = "linux")]
@@ -346,33 +346,31 @@ mod tests {
         std::fs::write(state_dir.join("muted-50"), "1\n").unwrap();
         std::fs::write(state_dir.join("volume-50"), "1.00\n").unwrap();
 
-        let pw_dump = format!(
-            r#"#!/bin/sh
+        let pw_dump = r#"#!/bin/sh
 cat <<'EOF'
 [
-  {{
+  {
     "id": 50,
     "type": "PipeWire:Interface:Node",
-    "info": {{
-      "props": {{
+    "info": {
+      "props": {
         "media.class": "Audio/Source",
         "node.name": "alsa_input.platform-sound.HiFi__Mic2__source",
         "node.description": "Bottom Microphone"
-      }}
-    }}
-  }},
-  {{
+      }
+    }
+  },
+  {
     "id": 39,
     "type": "PipeWire:Interface:Metadata",
-    "props": {{ "metadata.name": "default" }},
+    "props": { "metadata.name": "default" },
     "metadata": [
-      {{ "subject": 0, "key": "default.audio.source", "type": "Spa:String:JSON", "value": {{ "name": "alsa_input.platform-sound.HiFi__Mic2__source" }} }}
+      { "subject": 0, "key": "default.audio.source", "type": "Spa:String:JSON", "value": { "name": "alsa_input.platform-sound.HiFi__Mic2__source" } }
     ]
-  }}
+  }
 ]
 EOF
-"#
-        );
+"#;
         let wpctl = format!(
             r#"#!/bin/sh
 state='{}'
@@ -397,7 +395,7 @@ esac
 "#,
             state_dir.display()
         );
-        for (name, body) in [("pw-dump", pw_dump), ("wpctl", wpctl)] {
+        for (name, body) in [("pw-dump", pw_dump), ("wpctl", wpctl.as_str())] {
             let path = bin_dir.join(name);
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();

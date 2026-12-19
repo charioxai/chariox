@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::device::{Shell, ShellAlert};
 use crate::local::{
     LocalDaemonResponse, LockScreenCard, LockScreenCardKind, LockState, PersonInboxCard,
-    PersonInboxCardBody, PersonInboxNoticeAction, PersonInboxPriority,
+    PersonInboxCardBody, PersonInboxNoticeAction,
 };
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
 use crate::runtime::state::KernelRuntimeState;
@@ -608,6 +608,7 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::PersonInboxPriority;
 
     fn text(summary: &str) -> ShellText {
         ShellText {

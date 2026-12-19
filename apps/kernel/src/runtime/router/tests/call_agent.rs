@@ -923,7 +923,6 @@ fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id,
-        ..stub_choice()
     };
     rig.call(policy_with(claude_choice(Some(primary.profile_id.clone()))));
     let primary_stop = crate::agent::UsageLimitStop {
@@ -1107,7 +1106,6 @@ fn call_agent_recovers_after_take_over_and_handles_subsequent_calls_cleanly() {
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id: Some(spare.profile_id),
-        ..stub_choice()
     };
     for round in 0..4 {
         rig.call(policy_with(claude_spare.clone()));

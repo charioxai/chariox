@@ -131,11 +131,11 @@ impl LoopbackVoice {
                         if kind != "input_audio_buffer.append" {
                             recorded.lock().unwrap().push(frame);
                         }
-                        let fails = match (service, kind.as_str()) {
+                        let fails = matches!(
+                            (service, kind.as_str()),
                             (Service::NoCredit, "response.create")
-                            | (Service::NoCreditAtSetup, "session.update") => true,
-                            _ => false,
-                        };
+                                | (Service::NoCreditAtSetup, "session.update")
+                        );
                         if fails {
                             let _ = write.send(Message::Text(no_credit().to_string().into())).await;
                             break;
