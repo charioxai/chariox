@@ -583,14 +583,19 @@ async fn a_restart_while_locked_then_unlock_replaces_in_place_without_alerting_a
     assert_eq!(sent[0].summary, "Notification");
     let shown = sent[0].id;
     assert_eq!(world.screen_wakes(1).await, 1);
+    assert_eq!(world.feedback(1).await.len(), 1);
 
     let task = phone.restart_showing(task).await;
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let sent = world.sent(2).await;
+    assert_eq!(sent[1].replaces_id, shown);
+    assert_eq!(
+        (sent[1].summary.as_str(), sent[1].body.as_str()),
+        ("Notification", "Unlock to view")
+    );
     phone
         .device(json!({"op": "lock", "action": "unlock", "pin": "2580"}))
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let sent = world.get().sent.clone();
+    let sent = world.sent(3).await;
     assert!(
         sent[1..].iter().all(|later| later.replaces_id == shown),
         "after a restart the kernel only replaces what it showed: {sent:?}"
@@ -600,6 +605,8 @@ async fn a_restart_while_locked_then_unlock_replaces_in_place_without_alerting_a
         (last.summary.as_str(), last.body.as_str()),
         ("RESTART_PRIVATE_TITLE", "RESTART_PRIVATE_BODY")
     );
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(world.get().sent.len(), 3);
     assert_eq!(
         world.get().screen_wakes,
         1,
@@ -629,15 +636,20 @@ async fn a_restart_while_unlocked_then_lock_replaces_the_shown_words_in_place() 
         .unwrap();
     let shown = world.sent(1).await[0].id;
     assert_eq!(world.screen_wakes(1).await, 1);
+    assert_eq!(world.feedback(1).await.len(), 1);
 
     let task = phone.restart_showing(task).await;
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let sent = world.sent(2).await;
+    assert_eq!(sent[1].replaces_id, shown);
+    assert_eq!(
+        (sent[1].summary.as_str(), sent[1].body.as_str()),
+        ("BEFORE_PRIVATE_TITLE", "BEFORE_PRIVATE_BODY")
+    );
     phone
         .device(json!({"op": "lock", "action": "set_pin", "new_pin": "2580"}))
         .await;
     phone.device(json!({"op": "lock", "action": "lock"})).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let sent = world.get().sent.clone();
+    let sent = world.sent(3).await;
     assert!(
         sent[1..].iter().all(|later| later.replaces_id == shown),
         "after a restart the kernel only replaces what it showed: {sent:?}"
@@ -647,6 +659,8 @@ async fn a_restart_while_unlocked_then_lock_replaces_the_shown_words_in_place() 
         (last.summary.as_str(), last.body.as_str()),
         ("Notification", "Unlock to view")
     );
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(world.get().sent.len(), 3);
     assert_eq!(world.get().screen_wakes, 1);
     assert_eq!(world.get().feedback.len(), 1);
     task.abort();

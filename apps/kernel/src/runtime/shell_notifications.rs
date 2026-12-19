@@ -271,64 +271,6 @@ fn kind_text(card: &PersonInboxCard) -> ShellText {
     }
 }
 
-/// Brings what `shell` shows to `waiting`.
-async fn show_waiting(
-    shell: &mut Shell,
-    shown: &mut BTreeMap<String, Shown>,
-    waiting: Vec<Waiting>,
-    quiet: &std::collections::BTreeSet<&str>,
-) {
-    for step in steps(shown, &waiting) {
-        match step {
-            Step::Show {
-                card_id,
-                replaces,
-                text,
-                alert,
-                arrives,
-                arrived_ms,
-            } => {
-                // A card the shell did not take is not offered again: the Inbox has it,
-                // and a shell that does not answer would be asked forever.
-                // Remember quiet cards too, so ending Do not disturb never replays them. A
-                // quiet card the shell already shows still gets its new words (locking must
-                // take a card's words off the lock screen): only an alert is held back, and a
-                // replacement never alerts.
-                // A card that arrived again (a second text in a thread) wakes and sounds like a
-                // new one, in place of its notification; Do Not Disturb holds that back too.
-                let quiet = quiet.contains(card_id.as_str());
-                let id = if quiet && replaces.is_none() {
-                    None
-                } else {
-                    let id = shell.show(replaces, &text.summary, &text.body, alert).await;
-                    if arrives && !quiet && id.is_some() {
-                        shell.alert_locked_device(alert).await;
-                    }
-                    id
-                };
-                // A replacement the shell did not take leaves the card as it was shown, so the
-                // next change tries again (the old words may still be on a locked screen).
-                if id.is_some() || replaces.is_none() {
-                    shown.insert(
-                        card_id,
-                        Shown {
-                            id,
-                            text,
-                            arrived_ms,
-                        },
-                    );
-                }
-            }
-            Step::Close { card_id, id } => {
-                if let Some(id) = id {
-                    shell.close(id).await;
-                }
-                shown.remove(&card_id);
-            }
-        }
-    }
-}
-
 /// What a kernel keeps for the next one: the shell id of each card the shell shows, and the
 /// notification service that numbered them (another service numbers its own notifications, and
 /// its ids may be another app's).
@@ -529,8 +471,15 @@ impl KernelRuntimeState {
                     .map(|card| card.card_id.as_str())
                     .collect();
                 let locked = self.device_services().is_locked();
-                show_waiting(&mut shell, &mut shown, waiting(cards, locked), &quiet).await;
-                self.keep_shell_ids(&service, &shown, &mut kept).await;
+                self.show_waiting(
+                    &mut shell,
+                    &mut shown,
+                    &service,
+                    &mut kept,
+                    waiting(cards, locked),
+                    &quiet,
+                )
+                .await;
             }
             let snooze_ends = cards
                 .iter()
@@ -558,6 +507,70 @@ impl KernelRuntimeState {
                 }
             }
             tokio::time::sleep(SETTLE).await;
+        }
+    }
+
+    /// Brings what `shell` shows to `waiting`, persisting each shell notification id on disk
+    /// right after `shell.show` and before `alert_locked_device` so a restart mid-alert cannot
+    /// lose track of a shown notification.
+    async fn show_waiting(
+        &self,
+        shell: &mut Shell,
+        shown: &mut BTreeMap<String, Shown>,
+        service: &Option<String>,
+        kept: &mut KeptIds,
+        waiting: Vec<Waiting>,
+        quiet: &std::collections::BTreeSet<&str>,
+    ) {
+        for step in steps(shown, &waiting) {
+            match step {
+                Step::Show {
+                    card_id,
+                    replaces,
+                    text,
+                    alert,
+                    arrives,
+                    arrived_ms,
+                } => {
+                    // A card the shell did not take is not offered again: the Inbox has it,
+                    // and a shell that does not answer would be asked forever.
+                    // Remember quiet cards too, so ending Do not disturb never replays them. A
+                    // quiet card the shell already shows still gets its new words (locking must
+                    // take a card's words off the lock screen): only an alert is held back, and a
+                    // replacement never alerts.
+                    // A card that arrived again (a second text in a thread) wakes and sounds like a
+                    // new one, in place of its notification; Do Not Disturb holds that back too.
+                    let quiet = quiet.contains(card_id.as_str());
+                    let id = if quiet && replaces.is_none() {
+                        None
+                    } else {
+                        shell.show(replaces, &text.summary, &text.body, alert).await
+                    };
+                    // A replacement the shell did not take leaves the card as it was shown, so the
+                    // next change tries again (the old words may still be on a locked screen).
+                    if id.is_some() || replaces.is_none() {
+                        shown.insert(
+                            card_id,
+                            Shown {
+                                id,
+                                text,
+                                arrived_ms,
+                            },
+                        );
+                        self.keep_shell_ids(service, shown, kept).await;
+                    }
+                    if arrives && !quiet && id.is_some() {
+                        shell.alert_locked_device(alert).await;
+                    }
+                }
+                Step::Close { card_id, id } => {
+                    if let Some(id) = id {
+                        shell.close(id).await;
+                    }
+                    shown.remove(&card_id);
+                    self.keep_shell_ids(service, shown, kept).await;
+                }
+            }
         }
     }
 
