@@ -46,13 +46,16 @@ test("Row 1347: BrowserAudioHub ref-counts capture per target, fans out frames, 
   assert.equal(r2.frames[0].data_base64, "T3B1cw==");
   assert.equal(r1.ended, false);
 
-  assert.equal(await hub.unsubscribe(sub1.subscription_id), true);
+  assert.deepEqual(await hub.unsubscribe(sub1.subscription_id), { unsubscribed: true, tab_id: "tab-1" });
   assert.deepEqual(stopped, [], "capture stays live while the second viewer remains subscribed");
   assert.equal(hub.hasTab("tab-1"), true);
 
-  assert.equal(await hub.unsubscribe(sub2.subscription_id), true);
+  assert.deepEqual(await hub.unsubscribe(sub2.subscription_id), { unsubscribed: true, tab_id: "tab-1" });
   assert.deepEqual(stopped, ["target-a"], "capture stops when the last viewer unsubscribes");
   assert.equal(hub.hasTab("tab-1"), false);
+
+  assert.deepEqual(await hub.unsubscribe(sub2.subscription_id), { unsubscribed: false, tab_id: null });
+  assert.deepEqual(await hub.unsubscribe("missing-subscription"), { unsubscribed: false, tab_id: null });
 });
 
 test("Row 1347: BrowserAudioHub bounds per-viewer queue, drops oldest frames on lag, and wakes waiters on tab retirement", async () => {
