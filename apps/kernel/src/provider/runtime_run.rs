@@ -133,6 +133,11 @@ pub struct RuntimeProviderRun {
     utility_system_prompt_file: Option<PathBuf>,
     #[serde(skip)]
     project_environment_revision: Option<String>,
+    /// Runtime-only: true when the Room's Project Environment configured `PATH`
+    /// for this launch, so `put_chariox_command_on_path` preserves Room `PATH`
+    /// precedence instead of prepending the `chariox` folder ahead of Room tools.
+    #[serde(skip)]
+    preserve_room_path_precedence: bool,
     #[serde(default, skip_serializing_if = "AgentExecutionMode::is_build")]
     execution_mode: AgentExecutionMode,
     #[serde(default, skip_serializing_if = "AgentPermissionLevel::is_yolo")]
@@ -244,6 +249,7 @@ impl RuntimeProviderRun {
             metadata_only_discovery: false,
             utility_system_prompt_file: None,
             project_environment_revision: request.project_environment_revision.clone(),
+            preserve_room_path_precedence: request.provider_cli_env.configured_path.is_some(),
             execution_mode: request.execution_mode.unwrap_or_default(),
             permission_level: request.permission_level.unwrap_or_default(),
             control_capabilities: default_provider_control_capabilities(
@@ -329,6 +335,7 @@ impl RuntimeProviderRun {
             metadata_only_discovery: false,
             utility_system_prompt_file: None,
             project_environment_revision: None,
+            preserve_room_path_precedence: false,
             execution_mode: AgentExecutionMode::default(),
             permission_level: AgentPermissionLevel::default(),
             control_capabilities: default_provider_control_capabilities(
@@ -513,7 +520,10 @@ impl RuntimeProviderRun {
         };
         environment.insert("CHARIOX_KERNEL_URL".into(), endpoint.clone());
         environment.insert("CHARIOX_AGENT_CLI_TOKEN".into(), token);
-        put_chariox_command_on_path(environment);
+        put_chariox_command_on_path_with_precedence(
+            environment,
+            self.preserve_room_path_precedence,
+        );
     }
 
     pub(crate) fn requested_provider_env_remove(&self) -> Option<&[String]> {
@@ -1330,11 +1340,21 @@ impl ProviderRunTokenUsage {
 }
 
 /// The agent's shell runs `chariox` with the credential it was given: the
-/// command's folder leads its PATH. Launch preparation may already have named the
-/// command (`CHARIOX_CLI`, with the local access socket): that selection is kept
-/// and its folder still goes on PATH. Otherwise the `chariox` beside the kernel
-/// is named; with none installed, nothing is added.
+/// command's folder leads its PATH unless an explicit Room `PATH` override
+/// already sets tool precedence (in which case the folder is inserted ahead of
+/// any shadowing `chariox` or appended so Room-pinned tools stay first). Launch
+/// preparation may already have named the command (`CHARIOX_CLI`, with the
+/// local access socket): that selection is kept and its folder still goes on
+/// PATH. Otherwise the `chariox` beside the kernel is named; with none
+/// installed, nothing is added.
 pub(crate) fn put_chariox_command_on_path(environment: &mut BTreeMap<String, String>) {
+    put_chariox_command_on_path_with_precedence(environment, true);
+}
+
+fn put_chariox_command_on_path_with_precedence(
+    environment: &mut BTreeMap<String, String>,
+    preserve_existing_path_precedence: bool,
+) {
     let prepared = environment.get("CHARIOX_CLI").map(PathBuf::from);
     let installed = crate::provider::chariox_cli_command();
     // The folder that names the command: an installed link keeps its own folder
@@ -1352,36 +1372,49 @@ pub(crate) fn put_chariox_command_on_path(environment: &mut BTreeMap<String, Str
     let Some(folder) = command.parent().map(Path::to_path_buf) else {
         return;
     };
-    let chariox_bin_name = format!("chariox{}", std::env::consts::EXE_SUFFIX);
-    if let Some(existing_path) = environment.get("PATH").cloned() {
-        let existing_entries: Vec<PathBuf> = std::env::split_paths(&existing_path).collect();
-        let already_present = existing_entries.iter().any(|entry| entry == &folder);
-        let shadowed_before_folder = existing_entries
-            .iter()
-            .take_while(|entry| *entry != &folder)
-            .any(|entry| entry.join(&chariox_bin_name).is_file());
-        if !already_present || shadowed_before_folder {
-            let mut folders = Vec::with_capacity(existing_entries.len() + 1);
-            let mut inserted = false;
-            for entry in existing_entries {
-                if entry == folder {
-                    continue;
+    if preserve_existing_path_precedence {
+        if let Some(existing_path) = environment.get("PATH").cloned() {
+            let chariox_bin_name = format!("chariox{}", std::env::consts::EXE_SUFFIX);
+            let existing_entries: Vec<PathBuf> = std::env::split_paths(&existing_path).collect();
+            let already_present = existing_entries.iter().any(|entry| entry == &folder);
+            let shadowed_before_folder = existing_entries
+                .iter()
+                .take_while(|entry| *entry != &folder)
+                .any(|entry| entry.join(&chariox_bin_name).is_file());
+            if !already_present || shadowed_before_folder {
+                let mut folders = Vec::with_capacity(existing_entries.len() + 1);
+                let mut inserted = false;
+                for entry in existing_entries {
+                    if entry == folder {
+                        continue;
+                    }
+                    if !inserted && entry.join(&chariox_bin_name).is_file() {
+                        folders.push(folder.clone());
+                        inserted = true;
+                    }
+                    folders.push(entry);
                 }
-                if !inserted && entry.join(&chariox_bin_name).is_file() {
+                if !inserted {
                     folders.push(folder.clone());
-                    inserted = true;
                 }
-                folders.push(entry);
+                if let Ok(path) = std::env::join_paths(folders) {
+                    environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+                }
             }
-            if !inserted {
-                folders.push(folder.clone());
-            }
+        } else {
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let mut folders = vec![folder.clone()];
+            folders.extend(std::env::split_paths(&inherited).filter(|entry| entry != &folder));
             if let Ok(path) = std::env::join_paths(folders) {
                 environment.insert("PATH".into(), path.to_string_lossy().into_owned());
             }
         }
     } else {
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let inherited = environment
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
         let mut folders = vec![folder.clone()];
         folders.extend(std::env::split_paths(&inherited).filter(|entry| entry != &folder));
         if let Ok(path) = std::env::join_paths(folders) {
@@ -1754,4 +1787,89 @@ fn put_chariox_command_on_path_preserves_room_path_precedence_while_keeping_char
         Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
         None => std::env::remove_var("CHARIOX_CLI_BIN"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn process_environment_leads_with_prepared_chariox_unless_room_path_override_is_configured() {
+    let _guard = crate::env_lock::lock();
+    let root = crate::test_support::TestTempDir::new("chariox-run-path-precedence");
+    let room_bin = root.path().join("room-cli");
+    let chariox_bin = root.path().join("opt-chariox-bin");
+    let system_bin = root.path().join("sys-bin");
+    for dir in [&room_bin, &chariox_bin, &system_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let cli = chariox_bin.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let chariox_bin = chariox_bin.canonicalize().unwrap();
+    let cli = chariox_bin.join("chariox");
+    let base_path = std::env::join_paths([&room_bin, &system_bin])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut plain_request =
+        LaunchProviderRequest::new("session-1", "claude", "claude", "default", "model")
+            .with_agent_id("agent-1")
+            .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+                "http://127.0.0.1:43652/mcp".to_string(),
+                "run-key".to_string(),
+            ));
+    plain_request.agent_cli_endpoint = Some("ws://127.0.0.1:43651".to_string());
+
+    let plain_run = RuntimeProviderRun::new(
+        "run-plain",
+        &plain_request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "claude".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::from([
+                ("CHARIOX_CLI".to_string(), cli.display().to_string()),
+                ("PATH".to_string(), base_path.clone()),
+            ]),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let plain_entries: Vec<PathBuf> =
+        std::env::split_paths(plain_run.process_environment().get("PATH").unwrap()).collect();
+    assert_eq!(plain_entries.first(), Some(&chariox_bin));
+
+    let mut room_request = plain_request;
+    room_request.provider_cli_env = crate::provider::ProviderCliEnvironment::from_variables(&[(
+        "PATH".to_string(),
+        base_path.clone(),
+    )]);
+    let room_run = RuntimeProviderRun::new(
+        "run-room-path",
+        &room_request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "claude".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::from([
+                ("CHARIOX_CLI".to_string(), cli.display().to_string()),
+                ("PATH".to_string(), base_path),
+            ]),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let room_entries: Vec<PathBuf> =
+        std::env::split_paths(room_run.process_environment().get("PATH").unwrap()).collect();
+    assert_eq!(room_entries.first(), Some(&room_bin));
+    assert!(room_entries.contains(&chariox_bin));
 }
