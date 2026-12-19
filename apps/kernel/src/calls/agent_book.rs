@@ -673,6 +673,7 @@ impl CallService {
                 )
         };
         if !still_agent_owned() {
+            engine.close().await;
             return;
         }
         match self
