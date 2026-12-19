@@ -50,6 +50,7 @@ import {
   navigateBrowserHistory,
 } from "./browser-controller-history.mjs";
 import { BLOCKED_BROWSER_PERMISSIONS, BrowserPagePermissions } from './browser-page-permissions.mjs';
+import { BrowserPasswordCapture } from './browser-password-capture.mjs';
 import { BrowserPageFonts } from './browser-page-fonts.mjs';
 import { BrowserDialogDefaults } from "./browser-controller-dialogs.mjs";
 import { applyBrowserBar } from "./browser-controller-bar.mjs";
@@ -116,6 +117,7 @@ export class BrowserCdpClient {
     focusWorldSource,
     memory = new BrowserMemory(),
     permissionRequests = false,
+    passwordCapture = false,
   } = {}) {
     this.memory = memory;
     this.rendererRecovery = new BrowserRendererRecovery(this);
@@ -172,6 +174,7 @@ export class BrowserCdpClient {
     this.fillRevision = 0;
     this.dialogDefaults = new BrowserDialogDefaults();
     this.pagePermissions = permissionRequests ? new BrowserPagePermissions(this) : null;
+    this.passwordCapture = passwordCapture ? new BrowserPasswordCapture(this) : null;
     // F5: faces a page makes by script reach the mirror as @font-face rules (browser-page-fonts.mjs).
     this.pageFonts = new BrowserPageFonts(this);
     this.networkRequestsBySession = new Map();
@@ -447,6 +450,7 @@ export class BrowserCdpClient {
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
+    this.passwordCapture?.clear();
     this.pageFonts.clear();
     this.dialogDefaults.clear();
     this.networkRequestsBySession.clear();
@@ -592,6 +596,7 @@ export class BrowserCdpClient {
       ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
+      ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
       this.pageFonts.install(connection, sessionId),
     ];
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
@@ -743,6 +748,7 @@ export class BrowserCdpClient {
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);
     this.pagePermissions?.dropTarget(targetId);
+    this.passwordCapture?.dropTarget(targetId);
     this.pageFonts.dropTarget(targetId);
     this.dialogDefaults.delete(targetId);
     this.targetsByFrame.removeTarget(targetId);
@@ -1391,6 +1397,9 @@ export class BrowserCdpClient {
         `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
       );
     }
+    if (this.dialogDefaults.passwordSaves.has(rawRequest.dialog_id)) {
+      throw new BrowserControllerError("browser_dialog_invalid", "Save to Vault dialogs can only be answered by the owner");
+    }
     const permissionDialog = this.dialogDefaults.permissions.get(rawRequest.dialog_id);
     if (permissionDialog) {
       if (promptText != null || !this.dialogDefaults.current(targetId, rawRequest.dialog_id, documentId)) {
@@ -1694,6 +1703,8 @@ export class BrowserCdpClient {
   }
 
   recordConnectionEvent(message) {
+    // Row 1414: consume password-capture binding calls before passive capture or event journaling.
+    if (this.passwordCapture?.observe(message) === true) return;
     this.webBotAuth.observe(message);
     this.pagePermissions?.observe(message);
     this.pageFonts.observe(message);
@@ -1740,6 +1751,7 @@ export class BrowserCdpClient {
         this.navigationHistoryByTarget?.delete(targetId);
         this.historyRevisionByTarget?.delete(targetId);
         this.pagePermissions?.dropTarget(targetId);
+        this.passwordCapture?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
         this.targetsByFrame.removeTarget(targetId);

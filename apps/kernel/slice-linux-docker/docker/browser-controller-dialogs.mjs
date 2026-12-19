@@ -9,6 +9,7 @@ export class BrowserDialogDefaults {
     this.byTarget = new Map();
     this.dialogs = new Map();
     this.permissions = new Map();
+    this.passwordSaves = new Map();
     this.answering = new Set();
   }
 
@@ -47,8 +48,24 @@ export class BrowserDialogDefaults {
     return entry?.documentId === documentId ? entry.text : undefined;
   }
 
-  pending() { return [...this.dialogs.values(), ...this.permissions.values()].map(dialog => ({ ...dialog })); }
-  current(targetId, dialogId, documentId) {
+  pending(currentDocumentForTarget) {
+    const saves = [...this.passwordSaves.values()].map(dialog => {
+      const currentDoc = typeof currentDocumentForTarget === "function"
+        ? currentDocumentForTarget(dialog.target_id)
+        : null;
+      return { ...dialog, ...(typeof currentDoc === "string" && currentDoc ? { document_id: currentDoc } : {}) };
+    });
+    return [...this.dialogs.values(), ...this.permissions.values(), ...saves].map(dialog => ({ ...dialog }));
+  }
+  current(targetId, dialogId, documentId, currentDocumentForTarget) {
+    const save = this.passwordSaves.get(dialogId);
+    if (save) {
+      if (save.target_id !== targetId) return false;
+      const currentDoc = typeof currentDocumentForTarget === "function"
+        ? currentDocumentForTarget(targetId)
+        : null;
+      return save.document_id === documentId || (typeof currentDoc === "string" && currentDoc === documentId);
+    }
     const dialog = this.permissions.get(dialogId) ?? this.dialogs.get(targetId);
     return dialog?.dialog_id === dialogId && dialog.target_id === targetId && dialog.document_id === documentId;
   }
@@ -59,5 +76,5 @@ export class BrowserDialogDefaults {
   }
   release(dialogId) { this.answering.delete(dialogId); }
   delete(targetId) { this.byTarget.delete(targetId); this.dialogs.delete(targetId); }
-  clear() { this.byTarget.clear(); this.dialogs.clear(); this.permissions.clear(); this.answering.clear(); }
+  clear() { this.byTarget.clear(); this.dialogs.clear(); this.permissions.clear(); this.passwordSaves.clear(); this.answering.clear(); }
 }
