@@ -895,6 +895,30 @@ impl MockModemBackend {
             .get(&(modem_id.to_string(), call_id.to_string()))
             .cloned()
     }
+
+    #[cfg(test)]
+    pub fn set_call_state(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        new_state: ModemCallState,
+    ) -> Result<ModemCall, DaemonError> {
+        validate_modem_id(modem_id)?;
+        validate_call_id(call_id)?;
+        let mut state = self.lock();
+        let record = state
+            .calls
+            .get_mut(&(modem_id.to_string(), call_id.to_string()))
+            .ok_or_else(|| {
+                super::refuse(
+                    "calls_not_found",
+                    format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                    false,
+                )
+            })?;
+        record.state = new_state;
+        Ok(record.clone())
+    }
 }
 
 impl ModemBackend for MockModemBackend {

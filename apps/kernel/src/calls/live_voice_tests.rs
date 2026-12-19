@@ -1536,3 +1536,114 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         );
     }
 }
+
+#[tokio::test]
+async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
+    use super::modem::ModemBackend as _;
+    use crate::local::CallHandler;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/v1/realtime?model=gpt-realtime-2.1",
+        listener.local_addr().unwrap()
+    );
+    let (opening_tx, opening_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut write, mut read) = ws.split();
+        let mut opening_tx = Some(opening_tx);
+        let mut release_rx = Some(release_rx);
+        while let Some(Ok(Message::Text(text))) = read.next().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["type"] == "response.create" {
+                if let Some(tx) = opening_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+                for item in reply("Okay.") {
+                    if write
+                        .send(Message::Text(item.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let phone = Phone::new(
+        "calls-takeover-live-startup-close",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let person = || CallActor::Person {
+        client: "phone".into(),
+    };
+    let binding = AgentBinding {
+        owner_id: OWNER.into(),
+        live_voice: phone.live_voice.clone(),
+        session_id: "phone-room".into(),
+        agent_id: "call-agent".into(),
+        instruction: "Ask for opening hours.".into(),
+        opening: None,
+        context: Default::default(),
+    };
+    let super::PlaceOutcome::Placed(placed) = phone
+        .service
+        .place_for_agent("+491701234567", binding, person())
+        .await
+        .unwrap()
+    else {
+        panic!("expected placed outgoing call");
+    };
+    let dialled = phone.modem.list_calls("0").await.unwrap().remove(0);
+
+    // Callee answers while live voice startup pauses on the opening turn.
+    phone.modem.remote_answer("0", &dialled.id).unwrap();
+    let reconcile_task = {
+        let service = Arc::clone(&phone.service);
+        tokio::spawn(async move { service.reconcile(600).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), opening_rx)
+        .await
+        .expect("live voice startup should reach response.create")
+        .unwrap();
+    assert_eq!(
+        phone.service.live_voice_sessions().active_session_count(),
+        1,
+        "live voice duplex session is open during startup"
+    );
+
+    // Person takes over before start_engine finishes opening audio.
+    let taken = phone
+        .service
+        .take_over(&placed.call_id, person())
+        .await
+        .unwrap();
+    assert_eq!(taken.handler, CallHandler::Person);
+
+    // Release startup: start_answered_agent_voice must close the started duplex engine cleanly.
+    let _ = release_tx.send(());
+    reconcile_task.await.unwrap().unwrap();
+    assert_eq!(
+        phone.service.live_voice_sessions().active_session_count(),
+        0,
+        "started live voice duplex session must be closed when takeover wins during startup"
+    );
+    let open = phone.service.open_call(&placed.call_id).unwrap();
+    assert_eq!(open.handler, CallHandler::Person);
+    assert!(!open.audit.disclosure_played);
+
+    server.abort();
+}
