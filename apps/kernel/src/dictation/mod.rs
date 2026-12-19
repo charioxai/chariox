@@ -699,14 +699,20 @@ impl DictationService {
                     language: remote_languages.label(),
                 }),
                 Err(remote_err)
-                    if auto_selected
-                        && service.model_ready()
-                        && fallback_error_code(&remote_err).is_some() =>
+                    if service.model_ready()
+                        && (if auto_selected {
+                            fallback_error_code(&remote_err).is_some()
+                        } else {
+                            // Even an explicitly selected cloud provider falls back to a ready
+                            // on-device model when the network is unreachable or times out
+                            // (while still surfacing billing/key errors like dictation_quota).
+                            error_code_of(&remote_err) == Some("dictation_network")
+                        }) =>
                 {
                     *fallback_reason_inner
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        fallback_error_code(&remote_err).map(str::to_owned);
+                        error_code_of(&remote_err).map(str::to_owned);
                     local_attempted_inner.store(true, Ordering::SeqCst);
                     service.model_use.fetch_add(1, Ordering::SeqCst);
                     if !engine::has_local_speech_pcm(&pcm) {
@@ -937,6 +943,8 @@ impl DictationService {
         } else {
             false
         };
+        let local_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_fallback_inner = local_fallback.clone();
         let started = std::time::Instant::now();
         let window_bytes = window_pcm.len();
         let service = self.clone();
@@ -945,16 +953,28 @@ impl DictationService {
             if let Some(key) = remote_key {
                 let remote_languages =
                     service.resolve_remote_languages(&window_pcm, &model_language);
-                let text = service.services.transcribe_partial(
+                match service.services.transcribe_partial(
                     provider,
                     &key,
                     &window_pcm,
                     &remote_languages,
-                )?;
-                return Ok(Transcription {
-                    text,
-                    language: remote_languages.label(),
-                });
+                ) {
+                    Ok(text) => {
+                        return Ok(Transcription {
+                            text,
+                            language: remote_languages.label(),
+                        });
+                    }
+                    Err(remote_err)
+                        if error_code_of(&remote_err) == Some("dictation_network")
+                            && service.model_ready()
+                            && service.engine.supports_fast_partials() =>
+                    {
+                        local_fallback_inner.store(true, Ordering::SeqCst);
+                        service.model_use.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(remote_err) => return Err(remote_err),
+                }
             }
             if !engine::has_local_speech_pcm(&window_pcm) {
                 return Ok(Transcription {
@@ -970,7 +990,9 @@ impl DictationService {
         })
         .await;
         let elapsed = started.elapsed();
-        if provider == DictationProvider::Local {
+        let used_local =
+            provider == DictationProvider::Local || local_fallback.load(Ordering::SeqCst);
+        if used_local {
             self.release_model_when_idle();
         }
         let heard = attempt.map_err(|_| {
@@ -980,7 +1002,7 @@ impl DictationService {
                 true,
             )
         })??;
-        let cleaned = if provider == DictationProvider::Local {
+        let cleaned = if used_local {
             spoken_text(&heard.text)
         } else {
             heard.text
