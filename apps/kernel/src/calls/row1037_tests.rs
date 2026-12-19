@@ -1462,3 +1462,121 @@ async fn cascade_opening_greeting_is_not_aborted_by_caller_speech_before_first_a
         "speech before first greeting frame must not count as barge-in abort"
     );
 }
+
+#[tokio::test]
+async fn cascade_two_sentence_reply_finishes_playback_once_after_both_sentences() {
+    struct SecondSentenceDelayedTts {
+        calls: AtomicUsize,
+        second_delay: std::time::Duration,
+        sample_rate_hz: u32,
+        samples: usize,
+    }
+
+    impl TtsEngine for SecondSentenceDelayedTts {
+        fn synthesize(
+            &self,
+            _voice_dir: &std::path::Path,
+            _voice: &crate::voice::catalog::VoiceSpec,
+            _text: &str,
+        ) -> Result<crate::voice::engine::SynthesizedAudio, DaemonError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                // Keep sentence 2 in flight past sentence 1's drain so `pending_outbound_sentences`
+                // is empty while `has_tts` is still true.
+                std::thread::sleep(self.second_delay);
+            }
+            Ok(crate::voice::engine::SynthesizedAudio {
+                pcm: vec![0x33; self.samples * 2],
+                sample_rate_hz: self.sample_rate_hz,
+            })
+        }
+
+        fn release(&self) {}
+    }
+
+    struct FinishRecordingSink {
+        frames_written: AtomicUsize,
+        finish_at_frames: Mutex<Vec<usize>>,
+    }
+
+    impl CallAudioSink for FinishRecordingSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.frames_written.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+            let written = self.frames_written.load(Ordering::SeqCst);
+            self.finish_at_frames.lock().unwrap().push(written);
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("chariox-cascade-two-sentence-single-finish");
+    let sink = Arc::new(FinishRecordingSink {
+        frames_written: AtomicUsize::new(0),
+        finish_at_frames: Mutex::new(Vec::new()),
+    });
+    // 5 frames (100 ms) per sentence × 2 sentences = 10 frames total.
+    let tts = Arc::new(SecondSentenceDelayedTts {
+        calls: AtomicUsize::new(0),
+        second_delay: std::time::Duration::from_millis(160),
+        sample_rate_hz: 16_000,
+        samples: 1_600,
+    });
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-two-sentence-finish",
+            "0",
+            "+14155550177",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("First sentence. Second sentence.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while sink.finish_at_frames.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    // Feed a few extra idle ticks to verify no duplicate finish fires after the reply ends.
+    for _ in 0..4 {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let _summary = driver.await.unwrap().expect("driver exits cleanly");
+
+    let finishes = sink.finish_at_frames.lock().unwrap().clone();
+    assert_eq!(
+        finishes,
+        vec![10],
+        "finish_turn_playback must fire exactly once after all 10 frames of both sentences, got {finishes:?}"
+    );
+}

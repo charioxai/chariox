@@ -164,6 +164,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                     if !has_outbound {
                         session.update_speaking(has_tts);
                         if !session.is_agent_speaking() {
+                            session.finish_outbound_playback()?;
                             pacer.reset_burst();
                         }
                         continue;
@@ -174,7 +175,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                             break;
                         }
                         if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                            session.step_outbound_frame()?
+                            session.step_outbound_frame_with_in_flight(has_tts)?
                         {
                             summary.outbound_bytes_written += bytes_written;
                             pacer.record_frame_written();

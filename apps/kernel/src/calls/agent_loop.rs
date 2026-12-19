@@ -545,6 +545,9 @@ pub struct CallAgentSession {
     outbound_offset: usize,
     pending_outbound_sentences: VecDeque<String>,
     agent_speaking: bool,
+    /// True after at least one outbound frame was written for the current reply and before
+    /// `finish_turn_playback` or `abort_outbound_playback` closes it.
+    turn_playback_active: bool,
     /// True while the initial opening disclosure is still synthesizing and no outbound audio frame
     /// has played yet: ambient noise or an early "hello?" must not abort the greeting into silence.
     opening_greeting_pending: bool,
@@ -582,6 +585,7 @@ impl CallAgentSession {
             outbound_offset: 0,
             pending_outbound_sentences: VecDeque::new(),
             agent_speaking: false,
+            turn_playback_active: false,
             opening_greeting_pending: false,
             barge_in_count: 0,
             debug_utterance_index: 0,
@@ -698,6 +702,15 @@ impl CallAgentSession {
 
     /// Writes the next outbound TTS chunk to the sink and updates `agent_speaking`.
     pub fn step_outbound_frame(&mut self) -> Result<OutboundFrameResult, DaemonError> {
+        self.step_outbound_frame_with_in_flight(false)
+    }
+
+    /// Writes the next outbound TTS chunk, keeping the playback stream open when another
+    /// sentence of the same reply is still queued or synthesizing in the background.
+    pub(super) fn step_outbound_frame_with_in_flight(
+        &mut self,
+        has_in_flight_tts: bool,
+    ) -> Result<OutboundFrameResult, DaemonError> {
         if self.ended {
             self.abort_outbound_playback()?;
             return Ok(OutboundFrameResult::Idle);
@@ -705,7 +718,7 @@ impl CallAgentSession {
         if !self.agent_speaking || self.outbound_offset >= self.outbound_pcm.len() {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
-            self.agent_speaking = !self.pending_outbound_sentences.is_empty();
+            self.agent_speaking = has_in_flight_tts || !self.pending_outbound_sentences.is_empty();
             return Ok(OutboundFrameResult::Idle);
         }
 
@@ -717,16 +730,17 @@ impl CallAgentSession {
             chunk.len()
         };
         self.opening_greeting_pending = false;
+        self.turn_playback_active = true;
         self.outbound_offset = end;
 
         let remaining_bytes = self.outbound_pcm.len().saturating_sub(self.outbound_offset);
         if remaining_bytes == 0 {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
-            let more_sentences = !self.pending_outbound_sentences.is_empty();
+            let more_sentences = has_in_flight_tts || !self.pending_outbound_sentences.is_empty();
             self.agent_speaking = more_sentences;
             if !more_sentences {
-                self.sink.finish_turn_playback()?;
+                self.finish_outbound_playback()?;
             }
         }
 
@@ -734,6 +748,14 @@ impl CallAgentSession {
             bytes_written,
             remaining_bytes,
         })
+    }
+
+    /// Finishes the current playback turn once after all sentences and background TTS finish.
+    pub(super) fn finish_outbound_playback(&mut self) -> Result<(), DaemonError> {
+        if std::mem::take(&mut self.turn_playback_active) {
+            self.sink.finish_turn_playback()?;
+        }
+        Ok(())
     }
 
     /// Writes the next outbound TTS chunk, synthesizing the next queued sentence lazily once the
@@ -1280,6 +1302,7 @@ impl CallAgentSession {
         self.outbound_offset = 0;
         self.pending_outbound_sentences.clear();
         self.agent_speaking = false;
+        self.turn_playback_active = false;
         self.opening_greeting_pending = false;
         self.sink.stop_playback()
     }
