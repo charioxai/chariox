@@ -2472,6 +2472,60 @@ mod device {
         );
         drop(local_inbox);
 
+        // 2b. Device's own screen connecting over relay (same_computer=false, matched via persisted
+        // screen thumbprint) also gets local_audio and never starts host tabCapture, including across
+        // replacement watch sets.
+        let phone_thumbprint = "phone-screen-browser-audio-thumbprint";
+        kernel
+            .router
+            .runtime_state()
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone-kiosk".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+        let (phone_inbox, mut phone_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &phone_inbox,
+            vec![audio_watch.clone()],
+            device_screen.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, phone_local_body) = next_change(&mut phone_events).await;
+        assert_eq!(phone_local_body["snapshot"]["data"]["kind"], "local_audio");
+        assert_eq!(
+            phone_local_body["snapshot"]["data"]["tab_id"],
+            "host-tab-fixture"
+        );
+        assert!(
+            !fixture_dir.path().join("audio-subscribes").exists(),
+            "device screen over relay must not start host tabCapture"
+        );
+        let refused = submit_watch_set_with_locality(
+            &phone_inbox,
+            vec![audio_watch.clone(), watch("vault_status", None)],
+            device_screen,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(
+            !fixture_dir.path().join("audio-subscribes").exists(),
+            "retaining browser_audio on device screen over relay must not start host tabCapture"
+        );
+        drop(phone_inbox);
+
         // 3. Remote owner gets ready metadata, then live Opus frames pushed from the browser host.
         let (remote_inbox, mut remote_events) = kernel.feed();
         let refused = submit_watch_set_with_locality(

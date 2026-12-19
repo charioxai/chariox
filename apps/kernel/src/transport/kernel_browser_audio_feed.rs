@@ -65,7 +65,8 @@ impl BrowserAudioFeed {
         let Ok(user) = authorize_browser_audio_owner(router, caller) else {
             return false;
         };
-        if user != self.user || self.same_computer != same_computer {
+        let local_audio = router.is_device_screen_caller(caller, same_computer);
+        if user != self.user || self.same_computer != local_audio {
             return false;
         }
         if self
@@ -118,9 +119,11 @@ pub(super) async fn start(
         return Err("invalid browser_audio watch: tab_id and positive generation required".into());
     }
     let params = watch.params.clone();
-    // Row 1346/1347: local same-machine viewers already hear host speakers directly; skip capture
-    // so local speakers stay unmuted and never double-play.
-    if same_computer {
+    let local_audio = router.is_device_screen_caller(&caller, same_computer);
+    // Row 1346/1347: local same-machine viewers (including this device's own screen over relay)
+    // already hear host speakers directly; skip capture so local speakers stay unmuted and never
+    // run tabCapture/Opus loopback on the device itself.
+    if local_audio {
         let initial = KernelEvent::KernelResourceChanged {
             resource: "browser_audio".into(),
             params,
