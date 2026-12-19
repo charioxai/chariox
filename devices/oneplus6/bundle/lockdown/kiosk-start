@@ -13,6 +13,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell as Layer
+from kiosk_bootstrap import LoopbackBootstrapCoordinator, resolve_loopback_target
 from kiosk_proximity import Proximity
 from kiosk_screen import ScreenGuard
 from kiosk_toplevel import ToplevelWatcher
@@ -304,7 +305,14 @@ def start(command):
     offline_at = time.monotonic() + 30
     use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command
     url = command[1].removeprefix("--app=")
+    loopback_target = resolve_loopback_target(
+        url,
+        os.path.expanduser("~"),
+        env_override=os.environ.get("CHARIOX_KIOSK_LOCAL_BOOTSTRAP"),
+    )
+    loopback = LoopbackBootstrapCoordinator(loopback_target)
     browser = probe = listener = unwatch = watcher = None
+    browser_via_loopback = False
     if use_atspi:
         _ensure_atspi()
     else:
@@ -312,11 +320,23 @@ def start(command):
     next_try = ready_since = deadline = 0
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
+    def launch_browser():
+        child_env = dict(os.environ)
+        if use_atspi:
+            child_env["ACCESSIBILITY_ENABLED"] = "1"
+            child_env.pop("NO_AT_BRIDGE", None)
+        else:
+            child_env["ACCESSIBILITY_ENABLED"] = "0"
+            child_env["NO_AT_BRIDGE"] = "1"
+        return subprocess.Popen(command, env=child_env)
+
     def manual(_button):
-        nonlocal next_try, probe, browser
+        nonlocal next_try, probe, browser, browser_via_loopback
         stop(probe)
         stop(browser)
         browser = probe = None
+        browser_via_loopback = False
+        loopback.reset()
         next_try = 0
 
     panel = None
@@ -332,6 +352,7 @@ def start(command):
     def joined():
         nonlocal next_try
         leave()
+        loopback.reset()
         next_try = 0
 
     def show():
@@ -348,7 +369,7 @@ def start(command):
     gesture = wifi_gesture(window, show)
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch, browser_via_loopback
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
@@ -381,37 +402,43 @@ def start(command):
                 ready_since = 0
             # A blocked first redirect never reaches the interactive page that
             # installs the normal return bar. Keep the error behind the cover.
-            if status is False and offline_at is not None and not recovery.get_parent():
+            if status is False and not browser_via_loopback and offline_at is not None and not recovery.get_parent():
                 recovery.connect("clicked", manual)
                 box.add(recovery)
                 recovery.show()
             if status is False or now >= deadline:
                 stop(browser)
                 browser = None
+                if browser_via_loopback:
+                    browser_via_loopback = False
+                    loopback.note_browser_launch_failed(now)
                 next_try = now + 2
         elif probe:
             if probe.poll() is not None:
                 result = probe.stdout.read()
                 if probe.returncode == 0 and destination_ready(result):
-                    child_env = dict(os.environ)
-                    if use_atspi:
-                        child_env["ACCESSIBILITY_ENABLED"] = "1"
-                        child_env.pop("NO_AT_BRIDGE", None)
-                    else:
-                        child_env["ACCESSIBILITY_ENABLED"] = "0"
-                        child_env["NO_AT_BRIDGE"] = "1"
-                    browser = subprocess.Popen(command, env=child_env)
+                    browser = launch_browser()
+                    browser_via_loopback = False
                     deadline = now + 30
                     ready_since = 0
                 else:
                     next_try = now + 2
                 probe = None
         elif now >= next_try:
-            # One bounded GET, no cookies or redirects. Only Chromium follows login
-            # redirects, with its normal managed policy and persistent profile.
-            probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", "=https",
-                                      "--max-time", "5", "--output", "/dev/null", "--write-out",
-                                      "%{http_code} %{size_download} %{content_type}", "--", url], stdout=subprocess.PIPE)
+            # Prefer a ready on-device loopback kernel so cold boot does not stall
+            # on degraded Cloud/relay discovery; fall back to bounded HTTPS probe.
+            loopback_state = loopback.poll_ready(now)
+            if loopback_state is True:
+                browser = launch_browser()
+                browser_via_loopback = True
+                deadline = now + 30
+                ready_since = 0
+            elif loopback_state is False:
+                # One bounded GET, no cookies or redirects. Only Chromium follows login
+                # redirects, with its normal managed policy and persistent profile.
+                probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", "=https",
+                                          "--max-time", "5", "--output", "/dev/null", "--write-out",
+                                          "%{http_code} %{size_download} %{content_type}", "--", url], stdout=subprocess.PIPE)
         # A successful probe followed by a slow login is still loading. Keep the
         # original deadline across automatic probe retries and failed navigations.
         if offline_at is not None and now >= offline_at and not browser:

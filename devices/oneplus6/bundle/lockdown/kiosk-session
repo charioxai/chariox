@@ -31,9 +31,21 @@ app_url() {
 	if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
 		local_wifi='&local_wifi=1'
 	fi
+	local_bootstrap=
+	if [ -n "${CHARIOX_KIOSK_LOCAL_BOOTSTRAP:-}" ] || [ -s "$1" ]; then
+		helper=${CHARIOX_KIOSK_BOOTSTRAP_PY:-/usr/local/libexec/chariox/kiosk_bootstrap.py}
+		if [ -f "$helper" ]; then
+			local_bootstrap=$(python3 "$helper" query-param "$CHARIOX_KIOSK_URL" "$1" "${CHARIOX_KIOSK_LOCAL_BOOTSTRAP:-}" 2>/dev/null || true)
+		fi
+	fi
+	base=${CHARIOX_KIOSK_URL%%#*}
+	case "$base" in
+	*'?'*) sep='&' ;;
+	*) sep='?' ;;
+	esac
 	case "$CHARIOX_KIOSK_URL" in
-	*'#'*) printf '%s&machine=%s%s#%s' "${CHARIOX_KIOSK_URL%%#*}" "$machine" "$local_wifi" "${CHARIOX_KIOSK_URL#*#}" ;;
-	*) printf '%s&machine=%s%s' "$CHARIOX_KIOSK_URL" "$machine" "$local_wifi" ;;
+	*'#'*) printf '%s%smachine=%s%s%s#%s' "$base" "$sep" "$machine" "$local_wifi" "$local_bootstrap" "${CHARIOX_KIOSK_URL#*#}" ;;
+	*) printf '%s%smachine=%s%s%s' "$base" "$sep" "$machine" "$local_wifi" "$local_bootstrap" ;;
 	esac
 }
 
