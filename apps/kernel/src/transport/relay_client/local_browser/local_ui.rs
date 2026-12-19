@@ -1,0 +1,833 @@
+//! Unified same-machine local UI HTTP & bootstrap layer (Mode A of `local_browser`).
+//!
+//! Serves locally installed static web UI assets from `CHARIOX_KERNEL_UI_DIR` on the same
+//! `127.0.0.1:<port>` listener as `/v1/browser` (`CHARIOX_KERNEL_BROWSER_PORT`). Local OS-user
+//! launchers (phone kiosk, `chariox ui`, Electron) mint a single-use 30 s boot ticket using the
+//! owner-only `0600` endpoint descriptor, redeem it for an `HttpOnly; SameSite=Strict` session
+//! cookie (`chariox_local_ui_session`), and upgrade `ws://127.0.0.1:<port>/v1/browser` with the
+//! exact same `LocalChallenge`/`LocalConnect`/`LocalConnected` key-proof handshake — requiring
+//! zero Cloud connectivity, zero relay tokens, and zero 30 s Cloud leases.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use chariox_relay::auth::RelaySubjectKind;
+use chariox_relay::protocol::RelayCallerIdentity;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
+use hyper::{Method, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+pub(crate) const LOCAL_UI_DIR_ENV: &str = "CHARIOX_KERNEL_UI_DIR";
+pub(crate) const LOCAL_UI_ENDPOINT_FILE_ENV: &str = "CHARIOX_KERNEL_UI_ENDPOINT_FILE";
+
+pub(crate) const LOCAL_UI_TICKET_PATH: &str = "/v1/local-ui/ticket";
+pub(crate) const LOCAL_UI_SESSION_PATH: &str = "/v1/local-ui/session";
+pub(crate) const LOCAL_UI_WS_NONCE_PATH: &str = "/v1/local-ui/ws-nonce";
+pub(crate) const LOCAL_UI_OWNER_HEADER: &str = "x-chariox-local-ui-owner";
+pub(crate) const LOCAL_UI_COOKIE_NAME: &str = "chariox_local_ui_session";
+
+const TICKET_TTL_MS: u64 = 30_000;
+const WS_NONCE_TTL_MS: u64 = 30_000;
+const MAX_TICKETS: usize = 16;
+const MAX_SESSIONS: usize = 16;
+const MAX_WS_NONCES: usize = 32;
+const MAX_JSON_BODY_BYTES: usize = 4096;
+const STATIC_ASSET_PREFIXES: [&str; 6] = [
+    "/assets/", "/kernel/", "/react/", "/styles/", "/vendor/", "/ui/",
+];
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EndpointFileRecord {
+    port: u16,
+    url: String,
+    secret: String,
+    kernel_id: String,
+    daemon_public_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemTicketRequest {
+    ticket: String,
+}
+
+pub(super) struct LocalUiState {
+    ui_root: PathBuf,
+    port: u16,
+    endpoint_epoch: String,
+    owner_secret: String,
+    tickets: Mutex<BTreeMap<String, u64>>,
+    sessions: Mutex<BTreeMap<String, u64>>,
+    ws_nonces: Mutex<BTreeMap<String, (String, u64)>>,
+}
+
+/// Live local UI registration on the unified `local_browser` listener.
+/// Removes its `0600` endpoint descriptor and disables Mode A when dropped.
+pub(crate) struct LocalUiHandle {
+    direct: std::sync::Weak<LocalBrowserDirect>,
+    state_ptr: usize,
+    port: u16,
+    endpoint_path: PathBuf,
+    #[cfg(test)]
+    owner_secret: String,
+}
+
+impl LocalUiHandle {
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_secret(&self) -> &str {
+        &self.owner_secret
+    }
+}
+
+impl Drop for LocalUiHandle {
+    fn drop(&mut self) {
+        if let Some(direct) = self.direct.upgrade() {
+            direct.clear_local_ui_if_matching(self.state_ptr);
+        }
+        let _ = std::fs::remove_file(&self.endpoint_path);
+    }
+}
+
+impl LocalUiState {
+    pub(super) fn new(ui_root: PathBuf, port: u16, endpoint_epoch: String) -> Self {
+        Self {
+            ui_root,
+            port,
+            endpoint_epoch,
+            owner_secret: random_token(),
+            tickets: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(BTreeMap::new()),
+            ws_nonces: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(super) fn owner_secret(&self) -> &str {
+        &self.owner_secret
+    }
+
+    pub(super) fn origin(&self) -> String {
+        expected_origin(self.port)
+    }
+
+    pub(super) fn validate_session_cookie(&self, req: &Request<Incoming>) -> Option<String> {
+        let cookie = extract_local_ui_cookie(req)?;
+        let sessions = self.sessions.lock().expect("local ui sessions poisoned");
+        sessions.contains_key(&cookie).then_some(cookie)
+    }
+
+    /// Single-use redemption of a Mode A WebSocket nonce bound to the authenticated session cookie.
+    pub(super) fn redeem_ws_nonce(
+        &self,
+        direct: &LocalBrowserDirect,
+        nonce: &str,
+        session_cookie: &str,
+        thumbprint: &str,
+    ) -> Result<LocalBrowserGrant, &'static str> {
+        let now_ms = crate::session::unix_epoch_ms();
+        let bound = {
+            let mut nonces = self.ws_nonces.lock().expect("local ui ws nonces poisoned");
+            nonces.retain(|_, (_, exp)| *exp > now_ms);
+            nonces.remove(nonce)
+        };
+        let Some((cookie, exp)) = bound else {
+            return Err("local ui websocket nonce is unknown or already used");
+        };
+        if exp <= now_ms || !constant_time_eq(cookie.as_bytes(), session_cookie.as_bytes()) {
+            return Err("local ui websocket nonce is expired or bound to another session");
+        }
+        let session_live = self
+            .sessions
+            .lock()
+            .expect("local ui sessions poisoned")
+            .contains_key(session_cookie);
+        if !session_live {
+            return Err("local ui session is no longer active");
+        }
+        let owner_user_id = direct.router.local_owner_user_id();
+        let config = direct.router.relay_config_snapshot();
+        let realm_id = config
+            .cloud_relay
+            .as_ref()
+            .map(|profile| profile.realm_id.clone())
+            .unwrap_or_else(|| "local-ui".to_owned());
+        let account_id = config
+            .cloud_relay
+            .as_ref()
+            .map(|profile| profile.account_id.clone())
+            .unwrap_or_else(|| owner_user_id.clone());
+        let user_id = config
+            .cloud_relay
+            .as_ref()
+            .map(|profile| profile.user_id.clone())
+            .unwrap_or_else(|| owner_user_id.clone());
+        let identity = RelayCallerIdentity {
+            subject: format!("local-ui:{thumbprint}"),
+            subject_kind: RelaySubjectKind::Client,
+            realm_id: realm_id.clone(),
+            user_id: Some(user_id.clone()),
+            token_id: None,
+            public_key_thumbprint: Some(thumbprint.to_owned()),
+            expires_at_ms: u64::MAX,
+        };
+        let authority = LocalBrowserAuthority {
+            realm_id,
+            account_id,
+            user_id,
+            origin: self.origin(),
+            relay_public_key: config.relay_public_key,
+        };
+        Ok(LocalBrowserGrant {
+            lease_id: format!("local-ui-{}", random_token()),
+            client: LocalDirectClient::Browser,
+            identity,
+            thumbprint: thumbprint.to_owned(),
+            authority,
+            expires_at_ms: u64::MAX,
+            local_ui: true,
+        })
+    }
+}
+
+pub(super) fn build_handle(
+    direct: &Arc<LocalBrowserDirect>,
+    state: &Arc<LocalUiState>,
+    endpoint_path: PathBuf,
+) -> Result<LocalUiHandle, String> {
+    let config = direct.router.relay_config_snapshot();
+    write_endpoint_file(
+        &endpoint_path,
+        &EndpointFileRecord {
+            port: state.port(),
+            url: state.origin(),
+            secret: state.owner_secret().to_owned(),
+            kernel_id: config.daemon_id,
+            daemon_public_key: config.relay_public_key,
+        },
+    )?;
+    Ok(LocalUiHandle {
+        direct: Arc::downgrade(direct),
+        state_ptr: Arc::as_ptr(state) as usize,
+        port: state.port(),
+        endpoint_path,
+        #[cfg(test)]
+        owner_secret: state.owner_secret().to_owned(),
+    })
+}
+
+pub(super) fn validate_ui_root(ui_root: &Path) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(ui_root)
+        .map_err(|error| format!("local ui dir invalid ({}): {error}", ui_root.display()))?;
+    let index_path = canonical.join("index.html");
+    if !index_path.is_file() {
+        return Err(format!(
+            "local ui dir missing index.html ({})",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(super) fn default_endpoint_file_path() -> PathBuf {
+    if let Ok(path) = std::env::var(LOCAL_UI_ENDPOINT_FILE_ENV) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("CHARIOX_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let base = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+            PathBuf::from(base).join(".chariox")
+        });
+    home.join("private").join("local-ui.json")
+}
+
+pub(super) fn expected_origin(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+pub(super) async fn handle_http(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let path = req.uri().path();
+    match (req.method(), path) {
+        (&Method::POST, LOCAL_UI_TICKET_PATH) => handle_mint_ticket(direct, state, &req),
+        (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
+        (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, &req),
+        (&Method::POST, LOCAL_UI_WS_NONCE_PATH) => handle_mint_ws_nonce(direct, state, &req),
+        (&Method::GET, _) | (&Method::HEAD, _) => handle_static_asset(state, &req),
+        _ => plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
+    }
+}
+
+fn check_exact_origin(req: &Request<Incoming>, port: u16) -> Result<(), &'static str> {
+    let want = expected_origin(port);
+    let mut origins = req.headers().get_all(ORIGIN).iter();
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(want.as_str())
+        || origins.next().is_some()
+    {
+        return Err("origin is not the local ui origin");
+    }
+    Ok(())
+}
+
+fn check_optional_same_origin(req: &Request<Incoming>, port: u16) -> Result<(), &'static str> {
+    if let Some(site) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if site != "same-origin" {
+            return Err("cross-site fetch refused on local ui session");
+        }
+    }
+    let mut origins = req.headers().get_all(ORIGIN).iter();
+    if let Some(first) = origins.next() {
+        let want = expected_origin(port);
+        if first.to_str().ok() != Some(want.as_str()) || origins.next().is_some() {
+            return Err("origin is not the local ui origin");
+        }
+    }
+    Ok(())
+}
+
+fn extract_local_ui_cookie(req: &Request<Incoming>) -> Option<String> {
+    let prefix = format!("{LOCAL_UI_COOKIE_NAME}=");
+    for header in req.headers().get_all(COOKIE) {
+        let Ok(raw) = header.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(value) = trimmed.strip_prefix(&prefix) {
+                if !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn handle_mint_ticket(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: &Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    // Browser fetches send Origin on POST; local CLI/launcher requests never do.
+    if req.headers().contains_key(ORIGIN) {
+        return plain_response(
+            StatusCode::FORBIDDEN,
+            "browser origin refused on ticket endpoint",
+        );
+    }
+    let Some(supplied) = req
+        .headers()
+        .get(LOCAL_UI_OWNER_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return plain_response(StatusCode::FORBIDDEN, "missing local ui owner secret");
+    };
+    if !constant_time_eq(supplied.as_bytes(), state.owner_secret.as_bytes()) {
+        return plain_response(StatusCode::FORBIDDEN, "invalid local ui owner secret");
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let ticket = random_token();
+    {
+        let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
+        tickets.retain(|_, exp| *exp > now_ms);
+        while tickets.len() >= MAX_TICKETS {
+            if let Some(oldest) = tickets
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                tickets.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        tickets.insert(ticket.clone(), now_ms.saturating_add(TICKET_TTL_MS));
+    }
+    let config = direct.router.relay_config_snapshot();
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "ticket": ticket,
+            "port": state.port,
+            "url": state.origin(),
+            "kernel_id": config.daemon_id,
+            "daemon_public_key": config.relay_public_key,
+        }),
+        None,
+    )
+}
+
+async fn handle_redeem_session(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if let Err(reason) = check_exact_origin(&req, state.port) {
+        return plain_response(StatusCode::FORBIDDEN, reason);
+    }
+    let body_bytes = match Limited::new(req.into_body(), MAX_JSON_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "invalid request body"),
+    };
+    let parsed: RedeemTicketRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "invalid ticket payload"),
+    };
+    let now_ms = crate::session::unix_epoch_ms();
+    let redeemed_exp = {
+        let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
+        tickets.retain(|_, exp| *exp > now_ms);
+        tickets.remove(&parsed.ticket)
+    };
+    if redeemed_exp.is_none_or(|exp| exp <= now_ms) {
+        return plain_response(
+            StatusCode::FORBIDDEN,
+            "local ui boot ticket is invalid or expired",
+        );
+    }
+    let session_cookie = random_token();
+    {
+        let mut sessions = state.sessions.lock().expect("local ui sessions poisoned");
+        while sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, created)| *created)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        sessions.insert(session_cookie.clone(), now_ms);
+    }
+    let ws_nonce = mint_ws_nonce(state, &session_cookie, now_ms);
+    let cookie_header =
+        format!("{LOCAL_UI_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Strict; Path=/");
+    json_response(
+        StatusCode::OK,
+        session_bootstrap_payload(direct, state, Some(&ws_nonce)),
+        Some(&cookie_header),
+    )
+}
+
+fn handle_get_session(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: &Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if let Err(reason) = check_optional_same_origin(req, state.port) {
+        return plain_response(StatusCode::FORBIDDEN, reason);
+    }
+    if state.validate_session_cookie(req).is_none() {
+        return plain_response(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid local ui session",
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        session_bootstrap_payload(direct, state, None),
+        None,
+    )
+}
+
+fn handle_mint_ws_nonce(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: &Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if let Err(reason) = check_exact_origin(req, state.port) {
+        return plain_response(StatusCode::FORBIDDEN, reason);
+    }
+    let Some(session_cookie) = state.validate_session_cookie(req) else {
+        return plain_response(StatusCode::FORBIDDEN, "missing or invalid local ui session");
+    };
+    let now_ms = crate::session::unix_epoch_ms();
+    let ws_nonce = mint_ws_nonce(state, &session_cookie, now_ms);
+    json_response(
+        StatusCode::OK,
+        session_bootstrap_payload(direct, state, Some(&ws_nonce)),
+        None,
+    )
+}
+
+fn session_bootstrap_payload(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    ws_nonce: Option<&str>,
+) -> serde_json::Value {
+    let config = direct.router.relay_config_snapshot();
+    let cloud_origin = config
+        .cloud_relay
+        .as_ref()
+        .and_then(|profile| paired_cloud_origin(&profile.api_url));
+    let mut payload = serde_json::json!({
+        "kernel_id": config.daemon_id,
+        "daemon_public_key": config.relay_public_key,
+        "endpoint_epoch": state.endpoint_epoch,
+        "ws_url": format!("ws://127.0.0.1:{}{LOCAL_BROWSER_PATH}", state.port),
+        "cloud_origin": cloud_origin,
+    });
+    if let Some(nonce) = ws_nonce {
+        payload["ws_nonce"] = serde_json::json!(nonce);
+    }
+    payload
+}
+
+fn mint_ws_nonce(state: &LocalUiState, session_cookie: &str, now_ms: u64) -> String {
+    let nonce = random_token();
+    let mut nonces = state.ws_nonces.lock().expect("local ui ws nonces poisoned");
+    nonces.retain(|_, (_, exp)| *exp > now_ms);
+    while nonces.len() >= MAX_WS_NONCES {
+        if let Some(oldest) = nonces
+            .iter()
+            .min_by_key(|(_, (_, exp))| *exp)
+            .map(|(k, _)| k.clone())
+        {
+            nonces.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    nonces.insert(
+        nonce.clone(),
+        (
+            session_cookie.to_owned(),
+            now_ms.saturating_add(WS_NONCE_TTL_MS),
+        ),
+    );
+    nonce
+}
+
+fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Response<Full<Bytes>> {
+    let raw_path = req.uri().path();
+    let decoded = match percent_decode_path(raw_path) {
+        Some(path) => path,
+        None => return plain_response(StatusCode::BAD_REQUEST, "invalid path"),
+    };
+    let is_asset_path = STATIC_ASSET_PREFIXES
+        .iter()
+        .any(|prefix| decoded.starts_with(prefix))
+        || (decoded.starts_with("/terminal/") && decoded != "/terminal/");
+    let relative = decoded.trim_start_matches('/');
+    let target = if relative.is_empty() {
+        Some(state.ui_root.join("index.html"))
+    } else {
+        safe_join(&state.ui_root, relative)
+    };
+    let Some(candidate) = target else {
+        return plain_response(StatusCode::FORBIDDEN, "path traversal refused");
+    };
+    let resolved = match std::fs::canonicalize(&candidate) {
+        Ok(canonical) if canonical.starts_with(&state.ui_root) && canonical.is_file() => canonical,
+        _ if !is_asset_path => match std::fs::canonicalize(state.ui_root.join("index.html")) {
+            Ok(index) if index.starts_with(&state.ui_root) && index.is_file() => index,
+            _ => return plain_response(StatusCode::NOT_FOUND, "Not Found"),
+        },
+        _ => return plain_response(StatusCode::NOT_FOUND, "Not Found"),
+    };
+    let bytes = match std::fs::read(&resolved) {
+        Ok(bytes) => bytes,
+        Err(_) => return plain_response(StatusCode::NOT_FOUND, "Not Found"),
+    };
+    let content_type = content_type_for(&resolved);
+    let cache = if decoded.starts_with("/assets/") && !resolved.ends_with("build-identity.json") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+    let body = if req.method() == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(bytes)
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type)
+        .header(CACHE_CONTROL, cache)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("cross-origin-resource-policy", "same-origin");
+    if content_type.starts_with("text/html") {
+        let csp = format!(
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{}; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'",
+            state.port
+        );
+        builder = builder.header("content-security-policy", csp);
+    }
+    builder.body(Full::new(body)).expect("static response")
+}
+
+fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.contains('\0') || relative.contains('\\') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let value = ((hi << 4) | lo) as u8;
+            if value == 0 || value < 0x20 || value == 0x7f {
+                return None;
+            }
+            out.push(value);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] < 0x20 || bytes[i] == 0x7f {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(super) fn plain_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Full::new(Bytes::from(body.to_owned())))
+        .expect("plain response")
+}
+
+fn json_response(
+    status: StatusCode,
+    value: serde_json::Value,
+    set_cookie: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff");
+    if let Some(cookie) = set_cookie {
+        builder = builder.header(SET_COOKIE, cookie);
+    }
+    builder
+        .body(Full::new(Bytes::from(value.to_string())))
+        .expect("json response")
+}
+
+fn write_endpoint_file(path: &Path, record: &EndpointFileRecord) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create local ui endpoint dir: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let serialized = serde_json::to_vec(record)
+        .map_err(|error| format!("failed to encode local ui endpoint record: {error}"))?;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|error| format!("failed to create local ui endpoint temp file: {error}"))?;
+        file.write_all(&serialized)
+            .map_err(|error| format!("failed to write local ui endpoint temp file: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &serialized)
+            .map_err(|error| format!("failed to write local ui endpoint temp file: {error}"))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|error| format!("failed to publish local ui endpoint file: {error}"))?;
+    Ok(())
+}
+
+/// Local OS-user CLI helper (`chariox-kernel --local-ui-ticket` / `chariox-cli --local-ui-ticket`):
+/// reads the owner-only `0600` endpoint file and mints one single-use 30 s boot ticket over `127.0.0.1`.
+pub fn mint_local_ui_ticket_from_endpoint(
+    endpoint_override: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    let path = endpoint_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_endpoint_file_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "local ui endpoint file unavailable ({}): {error}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & 0o077) != 0
+        {
+            return Err("local ui endpoint file must be a private owner-only 0600 file".into());
+        }
+    }
+    let raw = std::fs::read(&path)
+        .map_err(|error| format!("failed to read local ui endpoint file: {error}"))?;
+    let record: EndpointFileRecord = serde_json::from_slice(&raw)
+        .map_err(|error| format!("invalid local ui endpoint file: {error}"))?;
+    let url = format!("http://127.0.0.1:{}{LOCAL_UI_TICKET_PATH}", record.port);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .try_proxy_from_env(false)
+        .build();
+    let response = agent
+        .post(&url)
+        .set(LOCAL_UI_OWNER_HEADER, &record.secret)
+        .call()
+        .map_err(|error| format!("local ui ticket request failed: {error}"))?;
+    let body = response
+        .into_string()
+        .map_err(|error| format!("failed to read local ui ticket response: {error}"))?;
+    serde_json::from_str::<serde_json::Value>(&body)
+        .map_err(|error| format!("invalid local ui ticket response: {error}"))
+}
+
+/// Runs `--local-ui-ticket [--endpoint PATH] [--kiosk] [--top-inset N] [--url]`
+/// and prints JSON or a ready launch URL.
+pub fn run_local_ui_ticket_cli(args: &[String]) -> Result<(), String> {
+    let mut endpoint: Option<PathBuf> = None;
+    let mut top_inset: Option<String> = None;
+    let mut kiosk = false;
+    let mut print_url = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--endpoint" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "--endpoint requires a path".to_string())?;
+                endpoint = Some(PathBuf::from(value));
+            }
+            "--top-inset" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "--top-inset requires a pixel value".to_string())?;
+                if !value.chars().all(|c| c.is_ascii_digit()) || value.is_empty() {
+                    return Err("--top-inset must be a non-negative integer".into());
+                }
+                top_inset = Some(value.clone());
+            }
+            "--kiosk" => kiosk = true,
+            "--url" => print_url = true,
+            other => return Err(format!("unknown --local-ui-ticket option `{other}`")),
+        }
+        index += 1;
+    }
+    let minted = mint_local_ui_ticket_from_endpoint(endpoint.as_deref())?;
+    if print_url {
+        let base = minted["url"]
+            .as_str()
+            .ok_or_else(|| "missing url in ticket response".to_string())?;
+        let ticket = minted["ticket"]
+            .as_str()
+            .ok_or_else(|| "missing ticket in ticket response".to_string())?;
+        let kernel_id = minted["kernel_id"].as_str().unwrap_or("");
+        let mut launch = format!("{base}/terminal?local_ui=1");
+        if kiosk {
+            launch.push_str("&kiosk=1");
+        }
+        if let Some(inset) = top_inset {
+            launch.push_str(&format!("&top_inset={inset}"));
+        }
+        if !kernel_id.is_empty() {
+            launch.push_str(&format!("&machine={kernel_id}"));
+        }
+        launch.push_str(&format!("#local_ui_ticket={ticket}"));
+        println!("{launch}");
+    } else {
+        println!("{minted}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "local_ui_tests.rs"]
+mod tests;

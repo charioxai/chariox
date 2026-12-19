@@ -293,6 +293,10 @@ impl CommandRouter {
         self.config_projection.snapshot().daemon_id
     }
 
+    pub(crate) fn local_owner_user_id(&self) -> String {
+        self.config_projection.local_owner_user_id()
+    }
+
     pub(crate) fn admit_self_host_terminal(
         &self,
         public_key: &str,

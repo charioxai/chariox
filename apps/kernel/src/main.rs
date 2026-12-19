@@ -20,6 +20,17 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     allocator::configure();
     if std::env::args_os()
         .nth(1)
+        .is_some_and(|arg| arg == "--local-ui-ticket")
+    {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if let Err(error) = chariox_kernel::run_local_ui_ticket_cli(&args) {
+            eprintln!("local-ui-ticket error: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if std::env::args_os()
+        .nth(1)
         .is_some_and(|arg| arg == "--rtc-dial")
     {
         let rt = tokio::runtime::Builder::new_current_thread()

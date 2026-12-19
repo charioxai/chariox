@@ -18,12 +18,75 @@ restart_phoc() {
 	return 1
 }
 
+# Prefer the phone's locally served UI bundle on 127.0.0.1 (unified local_browser Mode A:
+# zero Cloud dependency offline, direct /v1/browser to the phone's own kernel).
+# Falls back to CHARIOX_KIOSK_URL when no local UI bundle is installed.
+kiosk_top_inset() {
+	query=${CHARIOX_KIOSK_URL#*\?}
+	[ "$query" != "$CHARIOX_KIOSK_URL" ] || return 0
+	query=${query%%#*}
+	old_ifs=$IFS
+	IFS='&'
+	for pair in $query; do
+		case "$pair" in
+		top_inset=*)
+			val=${pair#top_inset=}
+			case "$val" in
+			''|*[!0-9]*) ;;
+			*) IFS=$old_ifs; printf '%s' "$val"; return 0 ;;
+			esac
+			;;
+		esac
+	done
+	IFS=$old_ifs
+}
+
+local_ui_url() {
+	ui_dir=${CHARIOX_KERNEL_UI_DIR:-/usr/local/share/chariox/web-ui}
+	[ -f "$ui_dir/index.html" ] || return 1
+	ticket_bin=
+	if [ -x "$HOME/.local/bin/chariox-kernel" ]; then
+		ticket_bin="$HOME/.local/bin/chariox-kernel"
+	elif [ -x "$HOME/.local/bin/chariox-cli" ]; then
+		ticket_bin="$HOME/.local/bin/chariox-cli"
+	else
+		return 1
+	fi
+	inset=$(kiosk_top_inset)
+	tries=0
+	while [ "$tries" -lt 75 ]; do
+		if [ -n "$inset" ]; then
+			url=$("$ticket_bin" --local-ui-ticket --url --kiosk --top-inset "$inset" 2>/dev/null)
+		else
+			url=$("$ticket_bin" --local-ui-ticket --url --kiosk 2>/dev/null)
+		fi
+		if [ -n "$url" ]; then
+			if [ "${CHARIOX_KIOSK_AT_SPI:-0}" = "1" ]; then
+				case "$url" in
+				*'#'*) printf '%s&local_wifi=1#%s' "${url%%#*}" "${url#*#}" ;;
+				*) printf '%s&local_wifi=1' "$url" ;;
+				esac
+			else
+				printf '%s' "$url"
+			fi
+			return 0
+		fi
+		tries=$((tries + 1))
+		sleep 0.2
+	done
+	return 1
+}
+
 # The app learns which machine it runs on (machine=, the phone's own Chariox), so its status bar and call screen read
 # this phone. Asked at every start: the id belongs to the Chariox installation, not to the lock-down.
 # Only advertise local_wifi=1 when AT-SPI is enabled (CHARIOX_KIOSK_AT_SPI=1): kiosk-start registers watch_wifi only in
 # that mode; without AT-SPI, advertising local_wifi=1 makes Settings -> Wi-Fi wait for a listener that never runs
 # instead of opening the built-in web Wi-Fi panel.
 app_url() {
+	if local_url=$(local_ui_url); then
+		printf '%s' "$local_url"
+		return
+	fi
 	set -- "$HOME"/.chariox/kernels/active/kernel-*.json
 	[ "$#" -eq 1 ] && [ -f "$1" ] || { printf '%s' "$CHARIOX_KIOSK_URL"; return; }
 	machine=$(basename "$1" .json)

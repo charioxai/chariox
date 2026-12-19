@@ -409,9 +409,20 @@ def start(command):
         elif now >= next_try:
             # One bounded GET, no cookies or redirects. Only Chromium follows login
             # redirects, with its normal managed policy and persistent profile.
-            probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", "=https",
+            # Allow plain HTTP strictly for literal 127.0.0.1 local-UI URLs (no credentials).
+            parsed_url = urlsplit(url)
+            is_loopback_http = (
+                parsed_url.scheme == "http"
+                and parsed_url.hostname == "127.0.0.1"
+                and parsed_url.port is not None
+                and parsed_url.username is None
+                and parsed_url.password is None
+            )
+            probe_url = url.split("#", 1)[0]
+            probe_proto = "=http" if is_loopback_http else "=https"
+            probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", probe_proto,
                                       "--max-time", "5", "--output", "/dev/null", "--write-out",
-                                      "%{http_code} %{size_download} %{content_type}", "--", url], stdout=subprocess.PIPE)
+                                      "%{http_code} %{size_download} %{content_type}", "--", probe_url], stdout=subprocess.PIPE)
         # A successful probe followed by a slow login is still loading. Keep the
         # original deadline across automatic probe retries and failed navigations.
         if offline_at is not None and now >= offline_at and not browser:

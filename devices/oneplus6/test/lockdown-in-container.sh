@@ -77,7 +77,7 @@ assert len(set(regional)) == len(regional)
 for entry in regional:
     assert re.fullmatch(r"https://\.accounts\.google\.(?:com?\.)?[a-z]{2,3}", entry), entry
 assert "github.com" not in sign_in, "a general site opens at its sign-in pages only"
-assert p["URLAllowlist"] == [sys.argv[1], *sign_in, *sys.argv[2:]], p["URLAllowlist"]
+assert p["URLAllowlist"] == [sys.argv[1], "http://127.0.0.1:*", *sign_in, *sys.argv[2:]], p["URLAllowlist"]
 PYTHON
 }
 check "new tab, home and startup open the installed app" "app_policy 'https://app.example.test?kiosk=1'"
@@ -88,7 +88,7 @@ check "no permission prompt: the app's origin allowed, the rest refused" "python
 import json
 p = json.load(open('/etc/chromium/policies/managed/chariox.json'))
 for key in ('NotificationsAllowedForUrls', 'AudioCaptureAllowedUrls', 'VideoCaptureAllowedUrls', 'ClipboardAllowedForUrls'):
-    assert p[key] == ['https://app.example.test'], (key, p.get(key))
+    assert p[key] == ['https://app.example.test', 'http://127.0.0.1:*'], (key, p.get(key))
 assert p['AudioCaptureAllowed'] is False and p['VideoCaptureAllowed'] is False
 for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGeolocationSetting', 'DefaultSensorsSetting',
             'DefaultWebBluetoothGuardSetting', 'DefaultWebUsbGuardSetting', 'DefaultSerialGuardSetting',

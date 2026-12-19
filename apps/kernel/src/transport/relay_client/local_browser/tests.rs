@@ -13,7 +13,7 @@ const ORIGIN: &str = "https://cloud.example.test";
 static BROWSER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Debug builds of the shared dispatch path need the kernel's large stacks.
-fn large_stack(test: impl std::future::Future<Output = ()> + Send + 'static) {
+pub(super) fn large_stack(test: impl std::future::Future<Output = ()> + Send + 'static) {
     let _guard = BROWSER_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -40,7 +40,7 @@ impl Drop for Scratch {
 }
 
 pub(super) struct Browser {
-    private_key: String,
+    pub(super) private_key: String,
     public_key: String,
 }
 
@@ -69,8 +69,8 @@ impl Browser {
     }
 }
 
-struct Kernel {
-    direct: Arc<LocalBrowserDirect>,
+pub(super) struct Kernel {
+    pub(super) direct: Arc<LocalBrowserDirect>,
     projection: crate::runtime::projection::DaemonConfigProjectionStore,
     daemon_id: String,
     daemon_public_key: String,
@@ -79,8 +79,15 @@ struct Kernel {
 }
 
 impl Kernel {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_pairing(true)
+    }
+
+    pub(super) fn clear_cloud_pairing(&self) {
+        let mut config = self.projection.snapshot();
+        config.cloud_relay = None;
+        self.projection.update(config);
+        self.direct.refresh_authority();
     }
 
     /// `paired_at_start: false` pairs only after the carrier exists, as when a
@@ -170,7 +177,7 @@ impl Kernel {
     }
 
     /// Mints a grant exactly as the relay carrier does.
-    async fn mint(
+    pub(super) async fn mint(
         &self,
         browser: &Browser,
         identity: RelayCallerIdentity,
@@ -205,9 +212,9 @@ impl Kernel {
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-struct Grant {
-    endpoint: String,
-    grant: String,
+pub(super) struct Grant {
+    pub(super) endpoint: String,
+    pub(super) grant: String,
     kernel_id: String,
     endpoint_epoch: String,
     expires_at_ms: u64,

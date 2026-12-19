@@ -21,6 +21,7 @@ pub(super) async fn run<S, E>(
 ) where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
 {
+    let local_ui = grant.local_ui;
     let mut identity = grant.identity.clone();
     let lease_id = grant.lease_id.clone();
     let mut lease = direct.activate_lease(&lease_id, &grant);
@@ -32,10 +33,14 @@ pub(super) async fn run<S, E>(
     let (mut writer, mut reader) = socket.split();
     let mut shutdown = direct.shutdown.clone();
     let mut authority = direct.authority.subscribe();
-    let expiry_ms = grant
-        .expires_at_ms
-        .saturating_sub(crate::session::unix_epoch_ms());
-    let expiry = sleep(Duration::from_millis(expiry_ms));
+    let expiry_ms = if local_ui {
+        u64::MAX
+    } else {
+        grant
+            .expires_at_ms
+            .saturating_sub(crate::session::unix_epoch_ms())
+    };
+    let expiry = sleep(Duration::from_millis(expiry_ms.min(86_400_000)));
     tokio::pin!(expiry);
     // The upgrade just proved the connection live: the first keepalive is one interval out.
     let mut ping =
@@ -61,21 +66,21 @@ pub(super) async fn run<S, E>(
     let close_reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "daemon shutting down",
-            _ = &mut expiry => {
+            _ = &mut expiry, if !local_ui => {
                 if lease.borrow().expires_at_ms > crate::session::unix_epoch_ms() {
                     expiry.as_mut().reset(tokio::time::Instant::now() + lease_remaining(&lease));
                     continue;
                 }
                 break if identity.expires_at_ms <= crate::session::unix_epoch_ms() { "relay token expired" } else { "local browser lease expired" };
             },
-            changed = lease.changed() => {
+            changed = lease.changed(), if !local_ui => {
                 if changed.is_err() { break "local browser lease retired"; }
                 let renewed = lease.borrow().clone();
                 identity = renewed.identity;
                 let remaining_ms = renewed.expires_at_ms.saturating_sub(crate::session::unix_epoch_ms());
                 expiry.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(remaining_ms));
             },
-            changed = authority.changed() => {
+            changed = authority.changed(), if !local_ui => {
                 if changed.is_err() || authority.borrow().as_ref() != Some(&grant.authority) {
                     break "local browser authority revoked";
                 }
@@ -84,17 +89,17 @@ pub(super) async fn run<S, E>(
                 if last_read.elapsed() >= IDLE_TIMEOUT {
                     break "local browser connection idle timeout";
                 }
-                if guarded_io(&lease, &mut authority, &mut shutdown, writer.send(Message::Ping(Vec::new().into()))).await.is_none_or(|result| result.is_err()) {
+                if guarded_io(local_ui, &lease, &mut authority, &mut shutdown, writer.send(Message::Ping(Vec::new().into()))).await.is_none_or(|result| result.is_err()) {
                     break "local browser connection closed";
                 }
             }
             Some(envelope) = priority_rx.recv() => {
-                if !guarded_io(&lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
+                if !guarded_io(local_ui, &lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
                     break "local browser connection closed";
                 }
             }
             Some(envelope) = event_rx.recv() => {
-                if !guarded_io(&lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
+                if !guarded_io(local_ui, &lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
                     break "local browser connection closed";
                 }
             }
@@ -106,17 +111,20 @@ pub(super) async fn run<S, E>(
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => break "local browser connection closed",
                 };
-                let still_admitted = direct.authority.borrow().as_ref() == Some(&grant.authority)
-                    && lease.borrow().expires_at_ms > crate::session::unix_epoch_ms();
-                if !still_admitted {
-                    break "local browser authority revoked";
+                if !local_ui {
+                    let still_admitted = direct.authority.borrow().as_ref() == Some(&grant.authority)
+                        && lease.borrow().expires_at_ms > crate::session::unix_epoch_ms();
+                    if !still_admitted {
+                        break "local browser authority revoked";
+                    }
+                    identity = lease.borrow().identity.clone();
                 }
-                identity = lease.borrow().identity.clone();
-                match guarded_io(&lease, &mut authority, &mut shutdown, handle_client_frame(
+                match guarded_io(local_ui, &lease, &mut authority, &mut shutdown, handle_client_frame(
                     &direct,
                     FrameCaller {
                         identity: &identity,
                         same_computer: datagram_is_local.as_ref().is_none_or(|local| local.load(std::sync::atomic::Ordering::Relaxed)),
+                        local_ui,
                     },
                     &outgoing_tx,
                     &subscription_tasks,
@@ -163,11 +171,20 @@ pub(super) async fn run<S, E>(
 }
 
 async fn guarded_io<F: std::future::Future>(
+    local_ui: bool,
     lease: &watch::Receiver<LocalBrowserLeaseState>,
     authority: &mut watch::Receiver<Option<LocalBrowserAuthority>>,
     shutdown: &mut watch::Receiver<bool>,
     io: F,
 ) -> Option<F::Output> {
+    if local_ui {
+        tokio::pin!(io);
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => return None,
+            result = &mut io => return Some(result),
+        }
+    }
     let mut live_lease = lease.clone();
     tokio::pin!(io);
     loop {
@@ -205,6 +222,7 @@ fn lease_remaining(lease: &watch::Receiver<LocalBrowserLeaseState>) -> Duration 
 struct FrameCaller<'a> {
     identity: &'a RelayCallerIdentity,
     same_computer: bool,
+    local_ui: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +239,7 @@ async fn handle_client_frame(
     let FrameCaller {
         identity,
         same_computer,
+        local_ui,
     } = caller;
     let envelope = serde_json::from_str::<RelayEnvelope>(payload)
         .map_err(|_| "local browser sent an invalid frame")?;
@@ -256,8 +275,12 @@ async fn handle_client_frame(
             #[cfg(test)]
             direct.await_frame_for_test().await;
             let gate = StartGate::default();
-            direct.register_start_gate(gate_session, admitted, gate.clone());
-            requests.spawn(start_gate::scope(Some(gate.clone()), async move {
+            if !local_ui {
+                direct.register_start_gate(gate_session, admitted, gate.clone());
+            }
+            requests.spawn(start_gate::scope(
+                (!local_ui).then(|| gate.clone()),
+                async move {
                 if gate.is_cancelled() {
                     return;
                 }
@@ -485,7 +508,7 @@ mod tests {
             let _ = done.send(());
             sleep(Duration::from_millis(50)).await;
         });
-        let result = guarded_io(&lease, &mut authority, &mut shutdown, io).await;
+        let result = guarded_io(false, &lease, &mut authority, &mut shutdown, io).await;
         if shorten {
             assert!(
                 result.is_none(),

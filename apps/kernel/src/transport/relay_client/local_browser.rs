@@ -21,6 +21,7 @@ use super::*;
 
 mod admission;
 mod leases;
+pub(crate) mod local_ui;
 pub(super) mod port_mapping;
 pub(super) mod rtc;
 mod session;
@@ -62,6 +63,9 @@ struct LocalBrowserGrant {
     thumbprint: String,
     authority: LocalBrowserAuthority,
     expires_at_ms: u64,
+    /// Unified same-machine Mode A session admitted via local OS-user bootstrap cookie
+    /// without Cloud relay tokens or 30 s Cloud lease expiry.
+    local_ui: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +99,7 @@ pub(crate) struct LocalBrowserDirect {
     >,
     rtc: rtc::RtcEndpoint,
     ice_servers: std::sync::Mutex<Vec<chariox_relay::protocol::RelayIceServer>>,
+    local_ui: std::sync::Mutex<Option<Arc<local_ui::LocalUiState>>>,
 }
 
 impl LocalBrowserDirect {
@@ -178,6 +183,7 @@ impl LocalBrowserDirect {
             frame_pause: tokio::sync::Mutex::new(None),
             rtc,
             ice_servers: std::sync::Mutex::new(Vec::new()),
+            local_ui: std::sync::Mutex::new(None),
         });
         // A logout, re-pairing or key change cuts the queue before its own call returns; the poll below only backstops.
         let weak = Arc::downgrade(&direct);
@@ -190,6 +196,78 @@ impl LocalBrowserDirect {
         // that can issue grants, so it must not be part of `ensure_endpoint`.
         tokio::spawn(admission::run_when_bound(Arc::downgrade(&direct), bound_rx));
         direct
+    }
+
+    pub(super) async fn start_local_ui_from_env(
+        self: &Arc<Self>,
+    ) -> Option<local_ui::LocalUiHandle> {
+        let ui_dir = std::env::var(local_ui::LOCAL_UI_DIR_ENV).ok()?;
+        let ui_dir = ui_dir.trim();
+        if ui_dir.is_empty() {
+            return None;
+        }
+        let endpoint_path = local_ui::default_endpoint_file_path();
+        match self
+            .enable_local_ui(std::path::PathBuf::from(ui_dir), endpoint_path)
+            .await
+        {
+            Ok(handle) => {
+                crate::logging::info_with_fields(
+                    "daemon.local_ui",
+                    "unified local ui carrier listening",
+                    serde_json::json!({
+                        "port": handle.port(),
+                        "ui_dir": ui_dir,
+                    }),
+                );
+                Some(handle)
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.local_ui",
+                    "local ui mode unavailable",
+                    serde_json::json!({"ui_dir": ui_dir, "error": error}),
+                );
+                None
+            }
+        }
+    }
+
+    pub(super) async fn enable_local_ui(
+        self: &Arc<Self>,
+        ui_root: std::path::PathBuf,
+        endpoint_path: std::path::PathBuf,
+    ) -> Result<local_ui::LocalUiHandle, String> {
+        let canonical = local_ui::validate_ui_root(&ui_root)?;
+        let endpoint = self
+            .ensure_endpoint()
+            .await
+            .map_err(|error| error.message)?;
+        let state = Arc::new(local_ui::LocalUiState::new(
+            canonical,
+            endpoint.port,
+            endpoint.epoch,
+        ));
+        let handle = local_ui::build_handle(self, &state, endpoint_path)?;
+        *self.local_ui.lock().expect("local ui state poisoned") = Some(state);
+        Ok(handle)
+    }
+
+    fn local_ui_state(&self) -> Option<Arc<local_ui::LocalUiState>> {
+        self.local_ui
+            .lock()
+            .expect("local ui state poisoned")
+            .clone()
+    }
+
+    fn clear_local_ui_if_matching(&self, state_ptr: usize) {
+        let mut guard = self.local_ui.lock().expect("local ui state poisoned");
+        if guard
+            .as_ref()
+            .is_some_and(|state| Arc::as_ptr(state) as usize == state_ptr)
+        {
+            *guard = None;
+        }
     }
 
     /// Issues a grant for the relay-verified browser identity. The caller has
@@ -327,6 +405,7 @@ impl LocalBrowserDirect {
             thumbprint,
             authority: authority.clone(),
             expires_at_ms,
+            local_ui: false,
         };
         let mut grants = self.grants.lock().expect("local browser grants poisoned");
         grants.retain(|_, grant| grant.expires_at_ms > now_ms);
