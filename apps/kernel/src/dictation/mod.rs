@@ -244,9 +244,6 @@ impl DictationService {
                             received
                         }
                         Err(error) => {
-                            if error == AudioError::TooLong {
-                                inner.partials.clear(owner, &upload_id);
-                            }
                             return Err(audio_refusal(error));
                         }
                     }
@@ -1267,7 +1264,7 @@ fn audio_refusal(error: AudioError) -> DaemonError {
         AudioError::InvalidId => refuse("dictation_audio_invalid", "The recording id is invalid.", false),
         AudioError::InvalidChunk => refuse("dictation_audio_invalid", "The recording chunk is not 16 kHz 16-bit PCM or is too large.", false),
         AudioError::OutOfOrder { held } => refuse("dictation_audio_out_of_order", &format!("The kernel holds {held} bytes of this recording; send the next chunk at that offset."), false),
-        AudioError::TooLong => refuse("dictation_audio_too_long", "The recording is longer than two minutes. Dictate in shorter parts.", false),
+        AudioError::TooLong => refuse("dictation_audio_too_long", "The recording reached the two-minute limit. Transcribe what was captured or dictate in shorter parts.", false),
         AudioError::Busy => refuse("dictation_busy", "Too many recordings are in progress. Try again in a moment.", true),
         AudioError::Unknown => refuse("dictation_audio_unknown", "The kernel has no recording with this id. Record again.", false),
     }
