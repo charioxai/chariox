@@ -6,7 +6,6 @@ mod process;
 mod protocol;
 mod state;
 mod steer_hooks;
-mod watchdog;
 
 #[cfg(unix)]
 pub(crate) use handover::{hand_over_antigravity_runtime, AntigravityHandover};
@@ -1697,27 +1696,18 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn stalled_turn_after_partial_output_settles_preserves_session_and_resumes_next_prompt() {
-        let script = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-stall-partial-{}-{:08x}.py",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        let trace_file = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-stall-trace-{}-{:08x}.jsonl",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+    fn row1421_quiet_turn_stays_alive_without_policing_and_completes_when_provider_finishes() {
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1421-quiet-turn");
+        let script = dir.path().join("mock-acp-r1421-quiet.py");
+        let gate_silent = dir.path().join("gate-silent");
+        let gate_partial = dir.path().join("gate-partial");
         let body = format!(
             r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys, time
 
-TRACE = {trace:?}
-session_id = "ag-stall-sess-1"
-
-def log(event):
-    with open(TRACE, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(event) + "\n")
+GATE_SILENT = {gate_silent:?}
+GATE_PARTIAL = {gate_partial:?}
+session_id = "ag-r1421-quiet-1"
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1734,7 +1724,6 @@ for line in sys.stdin:
     if method == "initialize":
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
     elif method in ("session/new", "session/resume"):
-        log({{"method": method, "sessionId": params.get("sessionId")}})
         if method == "session/resume" and params.get("sessionId"):
             session_id = params["sessionId"]
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
@@ -1742,15 +1731,22 @@ for line in sys.stdin:
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
     elif method == "session/prompt":
         text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
-        log({{"method": "session/prompt", "text": text, "sessionId": params.get("sessionId")}})
-        if "STALL_AFTER_CHUNK" in text:
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "PARTIAL_OUTPUT"}}}}}}}})
-            time.sleep(30)
-        else:
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "OK:" + text}}}}}}}})
+        if "QUIET_BEFORE_OUTPUT" in text:
+            deadline = time.time() + 10.0
+            while not os.path.exists(GATE_SILENT) and time.time() < deadline:
+                time.sleep(0.02)
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "SILENT_TURN_DONE"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+        elif "QUIET_AFTER_PARTIAL" in text:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "PARTIAL_OK "}}}}}}}})
+            deadline = time.time() + 10.0
+            while not os.path.exists(GATE_PARTIAL) and time.time() < deadline:
+                time.sleep(0.02)
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "FINAL_OK"}}}}}}}})
             send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
 "#,
-            trace = trace_file.display().to_string()
+            gate_silent = gate_silent.display().to_string(),
+            gate_partial = gate_partial.display().to_string(),
         );
         fs::write(&script, body).expect("write mock script");
         #[cfg(unix)]
@@ -1758,259 +1754,88 @@ for line in sys.stdin:
 
         let run = mock_run(&script, "", None);
         let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let initial_pid = binding.state.child_pid();
 
-        // Turn 1 establishes session_id cleanly.
-        let turn1 = PromptEnvelope::new("turn1", "", Vec::new(), Default::default());
+        // Turn 1: quiet before first output stays alive on the same child and finishes cleanly.
+        let turn1 = PromptEnvelope::new("QUIET_BEFORE_OUTPUT", "", Vec::new(), Default::default());
         submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn1");
+        for _ in 0..5 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                !batch.prompt_completed && batch.terminal_failure.is_none(),
+                "quiet unacknowledged turn must not be errored or settled by kernel policing"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            binding.state.child_pid(),
+            initial_pid,
+            "quiet turn must not restart the provider child"
+        );
+        fs::write(&gate_silent, "go").expect("release silent gate");
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut t1_out = String::new();
         let mut t1_done = false;
         while Instant::now() < deadline && !t1_done {
             let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    t1_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(batch.terminal_failure.is_none());
             if batch.prompt_completed {
                 t1_done = true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(t1_done, "turn 1 must complete");
-        assert_eq!(binding.state.session_id(), Some("ag-stall-sess-1"));
+        assert!(
+            t1_done && t1_out.contains("SILENT_TURN_DONE"),
+            "got: {t1_out}"
+        );
 
-        // Turn 2 emits a partial chunk then never sends a final JSON-RPC response.
-        let turn2 = PromptEnvelope::new("STALL_AFTER_CHUNK", "", Vec::new(), Default::default());
+        // Turn 2: quiet after partial output stays alive and completes cleanly on the same child.
+        let turn2 = PromptEnvelope::new("QUIET_AFTER_PARTIAL", "", Vec::new(), Default::default());
         submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn2");
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_partial = false;
-        while Instant::now() < deadline && !saw_partial {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-            if batch
-                .chunks
-                .iter()
-                .any(|c| String::from_utf8_lossy(&c.bytes).contains("PARTIAL_OUTPUT"))
-            {
-                saw_partial = true;
-            }
-            assert!(!batch.prompt_completed);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            saw_partial,
-            "turn 2 must observe partial output before stalling"
-        );
-
-        // Backdate last activity past the stall timeout: watchdog must settle without replay.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let settled =
-            drain_antigravity_events(&run, &mut binding.state, None).expect("drain stall");
-        assert!(settled.prompt_completed, "stalled turn must settle");
-        assert!(
-            settled.terminal_failure.is_some(),
-            "stalled turn must report a terminal failure"
-        );
-        assert!(
-            settled.turn_outcome.is_some(),
-            "stalled turn must carry a definitive TurnOutcome"
-        );
-        assert_eq!(
-            settled
-                .resolved_resume_state
-                .as_ref()
-                .and_then(ProviderResumeState::antigravity_session_id),
-            Some("ag-stall-sess-1"),
-            "stalled turn settlement must preserve session_id for resume"
-        );
-
-        // Turn 3 (the queued prompt) runs cleanly on a restarted child via session/resume.
-        let turn3 = PromptEnvelope::new("QUEUED_AFTER_STALL", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn3).expect("submit turn3");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut t3_done = false;
-        let mut t3_out = String::new();
-        while Instant::now() < deadline && !t3_done {
+        let mut t2_out = String::new();
+        while Instant::now() < deadline && !t2_out.contains("PARTIAL_OK") {
             let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
             for chunk in batch.chunks {
                 if chunk.kind == TerminalOutputKind::ProviderOutput {
-                    t3_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                    t2_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(!batch.prompt_completed && batch.terminal_failure.is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..5 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                !batch.prompt_completed && batch.terminal_failure.is_none(),
+                "quiet turn after partial output must stay alive while provider process runs"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::write(&gate_partial, "go").expect("release partial gate");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut t2_done = false;
+        while Instant::now() < deadline && !t2_done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    t2_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
                 }
             }
             assert!(batch.terminal_failure.is_none());
             if batch.prompt_completed {
-                t3_done = true;
+                t2_done = true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(t3_done, "turn 3 must complete after turn 2 settled");
-        assert!(t3_out.contains("OK:QUEUED_AFTER_STALL"), "got: {t3_out}");
-
-        let trace = fs::read_to_string(&trace_file).unwrap_or_default();
-        assert!(
-            trace.contains(r#""method": "session/resume", "sessionId": "ag-stall-sess-1""#),
-            "restarted child must resume preserved session_id: {trace}"
-        );
-        assert_eq!(
-            trace.matches("STALL_AFTER_CHUNK").count(),
-            1,
-            "turn after runtime message must never be replayed: {trace}"
-        );
-
+        assert!(t2_done && t2_out.contains("FINAL_OK"), "got: {t2_out}");
+        assert_eq!(binding.state.child_pid(), initial_pid);
         drop(binding);
-        let _ = fs::remove_file(&script);
-        let _ = fs::remove_file(&trace_file);
-    }
-
-    #[test]
-    fn silent_unacknowledged_turn_restarts_once_and_fails_if_retry_also_stalls() {
-        let script = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-stall-silent-{}-{:08x}.py",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        let count_file = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-stall-count-{}-{:08x}.txt",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        let body = format!(
-            r#"#!/usr/bin/env python3
-import json, os, sys, time
-
-COUNT = {count:?}
-session_id = "ag-silent-sess-1"
-
-def bump():
-    n = int(open(COUNT).read().strip()) if os.path.exists(COUNT) else 0
-    n += 1
-    open(COUNT, "w").write(str(n))
-    return n
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if method == "initialize":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
-    elif method in ("session/new", "session/resume"):
-        if method == "session/resume" and params.get("sessionId"):
-            session_id = params["sessionId"]
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
-    elif method == "session/set_config_option":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
-    elif method == "session/prompt":
-        bump()
-        # Stay completely silent on every attempt to verify bounded single restart.
-        time.sleep(30)
-"#,
-            count = count_file.display().to_string()
-        );
-        fs::write(&script, body).expect("write mock script");
-        #[cfg(unix)]
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let run = mock_run(&script, "", None);
-        let mut binding = initialize_antigravity_runtime(&run).expect("init");
-
-        let turn1 = PromptEnvelope::new("silent-prompt", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit");
-
-        // Wait until child #1 has actually received the initial session/prompt.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if fs::read_to_string(&count_file).unwrap_or_default().trim() == "1" {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            fs::read_to_string(&count_file).unwrap_or_default().trim(),
-            "1",
-            "child #1 must receive initial prompt"
-        );
-
-        // First stall with zero runtime messages triggers a single bounded restart.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let first = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 1");
-        assert!(
-            !first.prompt_completed,
-            "first unacknowledged stall must restart and retry rather than failing immediately"
-        );
-        assert!(
-            first
-                .chunks
-                .iter()
-                .any(|chunk| chunk.kind == TerminalOutputKind::ProviderStatus),
-            "restart should emit a ProviderStatus retry notice"
-        );
-
-        // Wait until restarted child #2 has actually received the retried session/prompt.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if fs::read_to_string(&count_file).unwrap_or_default().trim() == "2" {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            fs::read_to_string(&count_file).unwrap_or_default().trim(),
-            "2",
-            "bounded watchdog must attempt exactly 1 initial prompt + 1 restart retry"
-        );
-
-        // Second stall after the single restart must fail definitively without restarting again.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let second = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 2");
-        assert!(second.prompt_completed, "second stall must settle the turn");
-        assert!(second.terminal_failure.is_some());
-        let outcome = second
-            .turn_outcome
-            .as_ref()
-            .expect("second stall must carry TurnOutcome");
-        assert_eq!(
-            (outcome.kind, outcome.retryable),
-            (crate::provider::TurnOutcomeKind::StreamEnded, true),
-            "second stall must be retryable StreamEnded, not Other: {outcome:?}"
-        );
-        let notice = outcome.notice();
-        let lower = notice.to_ascii_lowercase();
-        for forbidden in [
-            "runtime events",
-            "bounded",
-            "settled",
-            "acp",
-            "kernel",
-            "check the provider account",
-        ] {
-            assert!(
-                !lower.contains(forbidden),
-                "antigravity stall notice leaked `{forbidden}`: `{notice}`"
-            );
-        }
-        assert!(
-            first.chunks.iter().all(|chunk| {
-                !String::from_utf8_lossy(&chunk.bytes)
-                    .to_ascii_lowercase()
-                    .contains("runtime unresponsive")
-            }),
-            "retry status must not contain `runtime unresponsive`"
-        );
-
-        drop(binding);
-        let _ = fs::remove_file(&script);
-        let _ = fs::remove_file(&count_file);
     }
 
     #[test]
@@ -2104,111 +1929,6 @@ for line in sys.stdin:
         assert!(
             t2_done,
             "follow-up turn must complete after stdout EOF settlement"
-        );
-
-        drop(binding);
-        let _ = fs::remove_file(&script);
-    }
-
-    #[test]
-    fn active_native_tool_and_runtime_mcp_tool_wait_prevent_false_stall() {
-        let script = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-long-tool-{}-{:08x}.py",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        let body = r#"#!/usr/bin/env python3
-import json, sys, time
-
-session_id = "ag-tool-sess-1"
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {}
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
-    elif method in ("session/new", "session/resume"):
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
-    elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
-    elif method == "session/prompt":
-        send({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": session_id,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "tool-long-1",
-                    "name": "run_command",
-                    "status": "in_progress"
-                }
-            }
-        })
-        time.sleep(30)
-"#;
-        fs::write(&script, body).expect("write mock script");
-        #[cfg(unix)]
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let run = mock_run(&script, "", None);
-        let mut binding = initialize_antigravity_runtime(&run).expect("init");
-
-        let turn = PromptEnvelope::new("long tool", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
-
-        // Wait for the in-progress native tool update.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && binding.state.active_tool_ids.is_empty() {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-            assert!(!batch.prompt_completed);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(binding.state.active_tool_ids.contains("tool-long-1"));
-
-        // Backdate past stall timeout while native tool is still running: must NOT stall.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let during_tool = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-        assert!(
-            !during_tool.prompt_completed && during_tool.terminal_failure.is_none(),
-            "active native tool must not false-positive as a stall"
-        );
-
-        // Simulate tool completion, then hold a Chariox runtime MCP tool wait: must NOT stall.
-        binding.state.active_tool_ids.remove("tool-long-1");
-        let mcp_wait = crate::provider::begin_claude_runtime_tool_wait(run.id());
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let during_mcp = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-        assert!(
-            !during_mcp.prompt_completed && during_mcp.terminal_failure.is_none(),
-            "in-flight runtime MCP tool wait must not false-positive as a stall"
-        );
-        drop(mcp_wait);
-
-        // Once both native tool and MCP wait are gone, quiet past timeout settles the turn.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let after_done = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-        assert!(
-            after_done.prompt_completed && after_done.terminal_failure.is_some(),
-            "turn silent after tools finish must settle cleanly"
         );
 
         drop(binding);
@@ -2406,7 +2126,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn statusless_tool_update_and_extra_terminal_statuses_do_not_wedge_stall_watchdog() {
+    fn statusless_tool_update_and_extra_terminal_statuses_clear_active_tools() {
         let script = std::env::temp_dir().join(format!(
             "chariox-mock-antigravity-r944-tools-{}-{:08x}.py",
             std::process::id(),
@@ -2473,14 +2193,10 @@ for line in sys.stdin:
             binding.state.active_tool_ids
         );
 
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let settled = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        let still_alive = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
         assert!(
-            settled.prompt_completed && settled.terminal_failure.is_some(),
-            "stalled turn after completed tool + trailing content update must settle"
+            !still_alive.prompt_completed && still_alive.terminal_failure.is_none(),
+            "quiet turn after completed tools stays alive while provider process runs"
         );
 
         drop(binding);
@@ -2745,176 +2461,6 @@ for line in sys.stdin:
         drop(binding);
         let _ = fs::remove_file(&script);
         let _ = fs::remove_file(&trace_file);
-        assert!(!hook_root.exists());
-    }
-
-    #[test]
-    fn unclaimed_steer_continuation_preserves_hidden_system_context_on_stall_retry() {
-        let script = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-r944-cont-ctx-{}-{:08x}.py",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        let trace_file = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-r944-cont-ctx-trace-{}-{:08x}.jsonl",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        let body = format!(
-            r#"#!/usr/bin/env python3
-import json, os, sys, time
-
-TRACE = {trace:?}
-session_id = "ag-r944-cont-1"
-
-def log(event):
-    with open(TRACE, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(event) + "\n")
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if method == "initialize":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True, "_meta": {{"antigravity": {{"systemPrompt": {{"append": True}}}}}}}}}}}})
-    elif method in ("session/new", "session/resume"):
-        append = (((params.get("_meta") or {{}}).get("antigravity") or {{}}).get("systemPrompt") or {{}}).get("append")
-        log({{"method": method, "sessionId": params.get("sessionId"), "append": append}})
-        if method == "session/resume" and params.get("sessionId"):
-            session_id = params["sessionId"]
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
-    elif method == "session/set_config_option":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
-    elif method == "session/prompt":
-        text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
-        log({{"method": "session/prompt", "text": text}})
-        if "START_MAX_TURNS" in text:
-            time.sleep(0.15)
-            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "max_turn_requests"}}}})
-        else:
-            # First continuation attempt stays silent so stall watchdog restarts + resumes.
-            if not os.path.exists(TRACE + ".retried"):
-                open(TRACE + ".retried", "w").write("1")
-                time.sleep(30)
-            else:
-                send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "CONT_RETRIED_OK"}}}}}}}})
-                send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
-"#,
-            trace = trace_file.display().to_string()
-        );
-        fs::write(&script, body).expect("write mock script");
-        #[cfg(unix)]
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let request = LaunchProviderRequest::new(
-            "session-r944-ctx",
-            "antigravity",
-            "antigravity",
-            "default",
-            "",
-        )
-        .with_working_directory(std::env::temp_dir())
-        .with_execution_mode(AgentExecutionMode::Build)
-        .with_permission_level(AgentPermissionLevel::Yolo);
-        let mut launch = ProviderLaunchResult {
-            endpoint_mode: AgentEndpointMode::Managed,
-            process_label: "antigravity:test-r944-ctx".to_string(),
-            pty_target: None,
-            pty_program: Some(script.display().to_string()),
-            pty_args: Vec::new(),
-            pty_env: BTreeMap::new(),
-            pty_env_remove: Vec::new(),
-            working_directory: Some(std::env::temp_dir()),
-            structured_endpoint: Some("stdio://antigravity".to_string()),
-        };
-        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
-            .expect("attach steer hooks")
-            .expect("hook root");
-        let hook_root = hook_guard.path().to_path_buf();
-        hook_guard.persist_for_launch();
-
-        let run = RuntimeProviderRun::new("run-r944-ctx", &request, launch);
-        let mut binding = initialize_antigravity_runtime(&run).expect("init");
-
-        let t1 = PromptEnvelope::new(
-            "START_MAX_TURNS",
-            "HIDDEN_RUNTIME_SYSTEM_CONTEXT",
-            Vec::new(),
-            Default::default(),
-        );
-        submit_antigravity_prompt(&run, &mut binding.state, &t1).expect("submit t1");
-
-        let mut steer = PromptEnvelope::new("continue work", "", Vec::new(), Default::default());
-        steer.steering = true;
-        submit_antigravity_prompt(&run, &mut binding.state, &steer).expect("enqueue steer");
-
-        // Drain until Turn 1 finishes and the unclaimed-steer continuation is dispatched.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-            assert!(!batch.prompt_completed);
-            if std::path::Path::new(&format!("{}.retried", trace_file.display())).exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let retry_state = binding
-            .state
-            .active_prompt_retry
-            .as_ref()
-            .expect("continuation must retain retry state");
-        assert_eq!(
-            retry_state.session_append_context,
-            "HIDDEN_RUNTIME_SYSTEM_CONTEXT"
-        );
-        assert!(retry_state.session_append_hash.is_some());
-
-        // Trigger bounded stall restart on the silent continuation and confirm resume keeps append context.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let restart_batch =
-            drain_antigravity_events(&run, &mut binding.state, None).expect("drain restart");
-        assert!(!restart_batch.prompt_completed);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut done = false;
-        let mut out = String::new();
-        while Instant::now() < deadline && !done {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-            for chunk in batch.chunks {
-                if chunk.kind == TerminalOutputKind::ProviderOutput {
-                    out.push_str(&String::from_utf8_lossy(&chunk.bytes));
-                }
-            }
-            assert!(batch.terminal_failure.is_none());
-            if batch.prompt_completed {
-                done = true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(done, "retried continuation must complete");
-        assert!(out.contains("CONT_RETRIED_OK"), "got: {out}");
-
-        let trace = fs::read_to_string(&trace_file).unwrap_or_default();
-        assert!(
-            trace.contains(r#""method": "session/resume", "sessionId": "ag-r944-cont-1", "append": "HIDDEN_RUNTIME_SYSTEM_CONTEXT""#),
-            "continuation stall restart must preserve systemPrompt.append on session/resume: {trace}"
-        );
-
-        drop(binding);
-        let _ = fs::remove_file(&script);
-        let _ = fs::remove_file(&trace_file);
-        let _ = fs::remove_file(format!("{}.retried", trace_file.display()));
         assert!(!hook_root.exists());
     }
 
@@ -3831,16 +3377,17 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn row1154_backgrounded_run_command_superseded_by_model_output_settles_on_stall_and_resumes() {
-        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1154-bg-stall");
+    fn row1154_backgrounded_run_command_superseded_by_model_output_clears_active_tools_and_keeps_turn_alive(
+    ) {
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1154-bg-alive");
         let script = dir.path().join("mock-acp-r1154.py");
-        let trace_file = dir.path().join("trace.jsonl");
+        let gate_file = dir.path().join("release.gate");
         let body = format!(
             r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys, time
 
 session_id = "ag-r1154-sess-1"
-trace_path = {trace_path:?}
+gate_path = {gate_path:?}
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -3854,8 +3401,6 @@ for line in sys.stdin:
     req_id = msg.get("id")
     method = msg.get("method")
     params = msg.get("params") or {{}}
-    with open(trace_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({{"method": method, "sessionId": params.get("sessionId")}}) + "\n")
     if method == "initialize":
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
     elif method in ("session/new", "session/resume"):
@@ -3863,21 +3408,19 @@ for line in sys.stdin:
     elif method == "session/set_config_option":
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
     elif method == "session/prompt":
-        blocks = params.get("prompt") or []
-        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if "STALL_BG_CMD" in text:
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_bg_1154", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "sleep 120", "WaitMsBeforeAsync": 500}}}}}}}})
-            time.sleep(0.05)
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "BG_STALL_OK"}}}}}}}})
-            time.sleep(0.05)
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_bg_1154", "status": "in_progress", "content": [{{"type": "text", "text": "still running"}}]}} }}}})
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "config_option_update", "configOptions": [{{"id": "mode", "currentValue": "default"}}]}} }}}})
-            time.sleep(30)
-        else:
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "RESUMED_OK_1154"}}}}}}}})
-            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_bg_1154", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "sleep 120", "WaitMsBeforeAsync": 500}}}}}}}})
+        time.sleep(0.05)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "BG_PROGRESS_OK"}}}}}}}})
+        time.sleep(0.05)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_bg_1154", "status": "in_progress", "content": [{{"type": "text", "text": "still running"}}]}} }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "config_option_update", "configOptions": [{{"id": "mode", "currentValue": "default"}}]}} }}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": " BG_FINISHED_OK"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
 "#,
-            trace_path = trace_file.display().to_string()
+            gate_path = gate_file.display().to_string()
         );
         fs::write(&script, body).expect("write mock script");
         #[cfg(unix)]
@@ -3885,7 +3428,7 @@ for line in sys.stdin:
 
         let run = mock_run(&script, "", None);
         let mut binding = initialize_antigravity_runtime(&run).expect("init");
-        let turn1 = PromptEnvelope::new("STALL_BG_CMD", "", Vec::new(), Default::default());
+        let turn1 = PromptEnvelope::new("RUN_BG_CMD", "", Vec::new(), Default::default());
         submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
 
         let mut activity = crate::app::ActivePromptState::default();
@@ -3903,7 +3446,7 @@ for line in sys.stdin:
                         saw_trailing_update = true;
                     }
                 } else if chunk.kind == TerminalOutputKind::ProviderOutput
-                    && String::from_utf8_lossy(&chunk.bytes).contains("BG_STALL_OK")
+                    && String::from_utf8_lossy(&chunk.bytes).contains("BG_PROGRESS_OK")
                 {
                     saw_output = true;
                 }
@@ -3927,14 +3470,10 @@ for line in sys.stdin:
         assert_eq!(
             activity.running_tool(),
             None,
-            "reconciled superseded run_command must clear ActivePromptState.active_tools so liveness can detect stalls"
+            "reconciled superseded run_command must clear ActivePromptState.active_tools so global liveness stays accurate"
         );
 
-        // Metadata-only session/update notifications must NOT reset the watchdog or set provider_activity.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
+        // Metadata-only session/update notifications must NOT set provider_activity.
         let mut meta_batch = crate::provider::ProviderPromptSignalBatch::default();
         super::events::apply_antigravity_message(
             &run,
@@ -3959,173 +3498,52 @@ for line in sys.stdin:
             "metadata-only config_option_update must not mark provider_activity"
         );
 
-        // Stall watchdog must now settle cleanly without waiting forever.
-        let settled =
-            drain_antigravity_events(&run, &mut binding.state, None).expect("drain stall");
+        // Quiet turn stays alive until the provider completes it.
+        let still_alive =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain alive");
         assert!(
-            settled.prompt_completed,
-            "silent turn after superseded backgrounded run_command must settle"
-        );
-        assert!(
-            settled.terminal_failure.is_some(),
-            "stalled turn must report terminal failure"
-        );
-        assert!(
-            settled.turn_outcome.is_some(),
-            "stalled turn must carry definitive TurnOutcome"
-        );
-        assert_eq!(
-            settled
-                .resolved_resume_state
-                .as_ref()
-                .and_then(ProviderResumeState::antigravity_session_id),
-            Some("ag-r1154-sess-1"),
-            "session_id must be preserved for follow-up turn"
+            !still_alive.prompt_completed && still_alive.terminal_failure.is_none(),
+            "quiet turn after superseded backgrounded run_command must stay alive"
         );
 
-        // Follow-up prompt resumes cleanly in the preserved session.
-        let turn2 = PromptEnvelope::new("FOLLOW_UP", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn 2");
-        let mut resumed_out = String::new();
-        let mut turn2_done = false;
+        fs::write(&gate_file, "go").expect("release gate");
+        let mut final_out = String::new();
+        let mut done = false;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !turn2_done {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain t2");
+        while Instant::now() < deadline && !done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
             for chunk in batch.chunks {
                 if chunk.kind == TerminalOutputKind::ProviderOutput {
-                    resumed_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                    final_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
                 }
             }
+            assert!(batch.terminal_failure.is_none());
             if batch.prompt_completed {
-                assert!(batch.terminal_failure.is_none());
-                turn2_done = true;
+                done = true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(turn2_done && resumed_out.contains("RESUMED_OK_1154"));
-        let trace = fs::read_to_string(&trace_file).expect("read trace");
         assert!(
-            trace.contains(r#""method": "session/resume", "sessionId": "ag-r1154-sess-1""#),
-            "follow-up turn must resume preserved session: {trace}"
+            done && final_out.contains("BG_FINISHED_OK"),
+            "got: {final_out}"
         );
         drop(binding);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn row1154_adopted_handover_turn_arms_stall_watchdog() {
-        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1154-handover-stall");
-        let script = dir.path().join("mock-acp-handover-stall.py");
-        let body = r#"#!/usr/bin/env python3
-import json, sys, time
-
-session_id = "ag-r1154-handover-1"
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {}
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
-    elif method in ("session/new", "session/resume"):
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
-    elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
-    elif method == "session/prompt":
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "BEFORE_SWAP_STALL"}}}})
-        time.sleep(30)
-"#;
-        fs::write(&script, body).expect("write script");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let run_id = format!("run-r1154-handover-{:08x}", rand::random::<u32>());
-        let make_run = |id: &str| {
-            let request = LaunchProviderRequest::new(
-                "session-r1154-handover",
-                "antigravity",
-                "antigravity",
-                "default",
-                "",
-            )
-            .with_agent_id("agent-r1154-handover")
-            .with_execution_mode(AgentExecutionMode::Build)
-            .with_permission_level(AgentPermissionLevel::Yolo);
-            let launch = ProviderLaunchResult {
-                endpoint_mode: AgentEndpointMode::Managed,
-                process_label: "antigravity:r1154-handover".to_string(),
-                pty_target: None,
-                pty_program: Some(script.display().to_string()),
-                pty_args: Vec::new(),
-                pty_env: BTreeMap::new(),
-                pty_env_remove: Vec::new(),
-                working_directory: Some(dir.path().to_path_buf()),
-                structured_endpoint: Some("stdio://antigravity".to_string()),
-            };
-            RuntimeProviderRun::new(id, &request, launch)
-        };
-
-        let run_before = make_run(&run_id);
-        let mut binding = initialize_antigravity_runtime(&run_before).expect("init");
-        let turn = PromptEnvelope::new("go", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run_before, &mut binding.state, &turn).expect("submit");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_chunk = false;
-        while Instant::now() < deadline && !saw_chunk {
-            let batch =
-                drain_antigravity_events(&run_before, &mut binding.state, None).expect("drain");
-            if batch
-                .chunks
-                .iter()
-                .any(|c| String::from_utf8_lossy(&c.bytes).contains("BEFORE_SWAP_STALL"))
-            {
-                saw_chunk = true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(saw_chunk);
-
-        let handover = super::hand_over_antigravity_runtime(binding.state).expect("hand over");
-        let round_tripped: super::AntigravityHandover =
-            serde_json::from_slice(&serde_json::to_vec(&handover).expect("ser")).expect("de");
-        crate::hot_reload::adopt_antigravity_for_tests(&run_id, round_tripped);
-
-        let run_after = make_run(&run_id);
-        let mut adopted = initialize_antigravity_runtime(&run_after).expect("adopt");
-        submit_antigravity_prompt(&run_after, &mut adopted.state, &turn).expect("release adopted");
-
-        // Adopted turn that goes silent past the stall timeout must settle cleanly.
-        adopted
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let settled =
-            drain_antigravity_events(&run_after, &mut adopted.state, None).expect("drain stall");
-        assert!(
-            settled.prompt_completed && settled.terminal_failure.is_some(),
-            "silent adopted turn must settle via armed watchdog"
-        );
-        drop(adopted);
-    }
-
-    #[test]
-    fn row1389_glass_backgrounded_run_command_with_nonfinal_stop_and_urgent_steer_settles_and_resumes(
+    fn row1421_backgrounded_run_command_with_nonfinal_stop_keeps_turn_alive_and_rejects_steer_without_killing(
     ) {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
-        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1389-glass");
-        let script = dir.path().join("mock-acp-r1389-glass.py");
-        let body = r#"#!/usr/bin/env python3
-import json, sys, time
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1421-bg-nonfinal-stop");
+        let script = dir.path().join("mock-acp-r1421-bg.py");
+        let gate_file = dir.path().join("bg-complete.gate");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
 
-session_id = "ag-r1389-glass-sess-1"
+session_id = "ag-r1421-bg-sess-1"
+gate_path = {gate_path:?}
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -4138,36 +3556,33 @@ for line in sys.stdin:
     msg = json.loads(line)
     req_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
+    params = msg.get("params") or {{}}
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
     elif method in ("session/new", "session/resume"):
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
     elif method == "session/prompt":
-        blocks = params.get("prompt") or []
-        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if "GLASS_FREEZE" in text:
-            # Emulates glass task-3180: run_command backgrounds in_progress, model emits final text,
-            # then trailing non-terminal tool_call_update + config_option_update arrive while hung.
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_cat_3180", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "cat", "WaitMsBeforeAsync": 5000}}}})
-            time.sleep(0.05)
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PUBLISHED_C1624_YIELDING"}}}})
-            time.sleep(0.05)
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_cat_3180", "status": "in_progress", "content": [{"type": "text", "text": "still running"}]}}})
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "config_option_update", "configOptions": [{"id": "mode", "currentValue": "default"}]}}})
-            time.sleep(30)
-        else:
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GLASS_RESUMED_OK"}}}})
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
-"#;
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_cargo_1421", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "cargo test", "WaitMsBeforeAsync": 5000}}}}}}}})
+        time.sleep(0.05)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "WAITING_ON_CARGO"}}}}}}}})
+        time.sleep(0.05)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_cargo_1421", "status": "in_progress", "content": [{{"type": "text", "text": "compiling"}}]}} }}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": " CARGO_DONE_OK"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            gate_path = gate_file.display().to_string()
+        );
         fs::write(&script, body).expect("write mock script");
         #[cfg(unix)]
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let request = LaunchProviderRequest::new(
-            "session-r1389-glass",
+            "session-r1421-bg",
             "antigravity",
             "antigravity",
             "default",
@@ -4193,9 +3608,10 @@ for line in sys.stdin:
         let hook_root = hook_guard.path().to_path_buf();
         hook_guard.persist_for_launch();
 
-        let run = RuntimeProviderRun::new("run-r1389-glass", &request, launch);
+        let run = RuntimeProviderRun::new("run-r1421-bg", &request, launch);
         let mut binding = initialize_antigravity_runtime(&run).expect("init");
-        let turn1 = PromptEnvelope::new("GLASS_FREEZE", "", Vec::new(), Default::default());
+        let initial_pid = binding.state.child_pid();
+        let turn1 = PromptEnvelope::new("RUN_LONG_CARGO", "", Vec::new(), Default::default());
         submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
 
         let mut activity = crate::app::ActivePromptState::default();
@@ -4209,7 +3625,7 @@ for line in sys.stdin:
                     tool_chunk_count += 1;
                     activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
                 } else if chunk.kind == TerminalOutputKind::ProviderOutput
-                    && String::from_utf8_lossy(&chunk.bytes).contains("PUBLISHED_C1624_YIELDING")
+                    && String::from_utf8_lossy(&chunk.bytes).contains("WAITING_ON_CARGO")
                 {
                     saw_output = true;
                 }
@@ -4217,24 +3633,11 @@ for line in sys.stdin:
             assert!(!batch.prompt_completed);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_output, "must observe final assistant text");
-        assert!(
-            binding.state.active_tool_ids.is_empty(),
-            "superseded backgrounded run_command must clear active_tool_ids: {:?}",
-            binding.state.active_tool_ids
-        );
-        assert_eq!(
-            activity.running_tool(),
-            None,
-            "reconciled superseded run_command must clear ActivePromptState.running_tool"
-        );
+        assert!(saw_output, "must observe assistant text before yield");
+        assert!(binding.state.active_tool_ids.is_empty());
+        assert_eq!(activity.running_tool(), None);
 
-        // Trailing non-terminal tool_call_update on superseded tool must NOT mark provider_activity
-        // or reset turn_watchdog.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
+        // Trailing non-terminal tool_call_update on superseded tool must NOT mark provider_activity.
         let mut trailing_batch = crate::provider::ProviderPromptSignalBatch::default();
         super::events::apply_antigravity_message(
             &run,
@@ -4243,12 +3646,12 @@ for line in sys.stdin:
                 "jsonrpc": "2.0",
                 "method": "session/update",
                 "params": {
-                    "sessionId": "ag-r1389-glass-sess-1",
+                    "sessionId": "ag-r1421-bg-sess-1",
                     "update": {
                         "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call_cat_3180",
+                        "toolCallId": "call_cargo_1421",
                         "status": "in_progress",
-                        "content": [{"type": "text", "text": "still waiting on stdin"}]
+                        "content": [{"type": "text", "text": "still compiling"}]
                     }
                 }
             }),
@@ -4261,8 +3664,8 @@ for line in sys.stdin:
             "non-terminal tool_call_update on already-superseded tool must not mark provider_activity"
         );
 
-        // Invoke real Stop hook with fullyIdle=false, continuationActive=true (antigravity paused
-        // on background task-3180). Must write continuation-paused and NOT stop-allowed.
+        // Non-final Stop (fullyIdle=false, continuationActive=true) writes continuation-paused
+        // and NOT stop-allowed.
         let mut hook_child = Command::new("node")
             .arg("./chariox-steer-hook.mjs")
             .current_dir(hook_root.join(".agents"))
@@ -4282,29 +3685,17 @@ for line in sys.stdin:
             .unwrap();
         let out = hook_child.wait_with_output().expect("hook output");
         assert!(out.status.success(), "hook failed: {:?}", out.stderr);
-        assert!(
-            !hook_root.join("stop-allowed").exists(),
-            "non-final Stop must not write stop-allowed"
-        );
-        assert!(
-            hook_root.join("continuation-paused").exists(),
-            "non-final Stop must write continuation-paused marker"
-        );
+        assert!(!hook_root.join("stop-allowed").exists());
+        assert!(hook_root.join("continuation-paused").exists());
 
-        // Reset watchdog to fresh silence (20 s < 120 s) and attempt an urgent steer while paused.
-        // Because Antigravity is paused on a background continuation (no hooks will fire), steering
-        // must be explicitly rejected with ProviderPromptSteerRejected (never silently marked
-        // delivered) and record the waiting steer so the stalled continuation settles after 15 s.
-        binding
-            .state
-            .turn_watchdog
-            .record_runtime_message(Instant::now());
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(20));
-        let mut urgent =
-            PromptEnvelope::new("URGENT_STEER_388711", "", Vec::new(), Default::default());
+        // Urgent steer while continuation-paused is explicitly rejected so it queues cleanly,
+        // without arming any turn-killing timer.
+        let mut urgent = PromptEnvelope::new(
+            "URGENT_STEER_WHILE_WAITING",
+            "",
+            Vec::new(),
+            Default::default(),
+        );
         urgent.steering = true;
         let steer_err = submit_antigravity_prompt(&run, &mut binding.state, &urgent)
             .expect_err("steer while continuation-paused must be rejected, not silently accepted");
@@ -4315,87 +3706,66 @@ for line in sys.stdin:
             ),
             "expected ProviderPromptSteerRejected, got {steer_err:?}"
         );
-        assert!(
-            binding.state.steer_rejected_while_paused_at.is_some(),
-            "rejected steer while paused must arm the paused-continuation watchdog"
-        );
 
-        // Backdate continuation-paused and steer_rejected_while_paused_at past 15 s.
-        let backdate = |path: &std::path::Path, seconds_ago: u64| {
-            let status = Command::new("python3")
-                .arg("-c")
-                .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-float(sys.argv[2]); os.utime(p, (t, t))")
-                .arg(path)
-                .arg(seconds_ago.to_string())
-                .status()
-                .expect("backdate mtime");
-            assert!(status.success());
-        };
-        backdate(&hook_root.join("continuation-paused"), 20);
-        binding.state.steer_rejected_while_paused_at =
-            Some(Instant::now() - Duration::from_secs(20));
+        // Even long after continuation-paused was written (>120 s), draining must keep the turn
+        // alive on the same child without erroring or settling it.
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-180.0; os.utime(p, (t, t))")
+            .arg(hook_root.join("continuation-paused"))
+            .status()
+            .expect("backdate continuation-paused");
+        assert!(status.success());
 
-        let settled =
-            drain_antigravity_events(&run, &mut binding.state, None).expect("drain paused steer");
+        let still_alive =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain paused");
         assert!(
-            settled.prompt_completed,
-            "paused continuation with waiting urgent steer must settle definitively"
+            !still_alive.prompt_completed && still_alive.terminal_failure.is_none(),
+            "long-running background command with continuation-paused must never be killed by a silence timer"
         );
-        let failure_msg = settled
-            .terminal_failure
-            .as_deref()
-            .expect("stalled continuation must report terminal failure");
-        assert!(
-            failure_msg.contains("steering message"),
-            "failure diagnostic must mention the waiting steering message: {failure_msg}"
-        );
-        assert!(
-            settled.turn_outcome.is_some(),
-            "stalled continuation must carry definitive TurnOutcome"
-        );
-        assert_eq!(
-            settled
-                .resolved_resume_state
-                .as_ref()
-                .and_then(ProviderResumeState::antigravity_session_id),
-            Some("ag-r1389-glass-sess-1")
-        );
+        assert_eq!(binding.state.child_pid(), initial_pid);
 
-        // Next turn resumes preserved session cleanly on a fresh child.
-        let turn2 = PromptEnvelope::new("RESUME_AFTER_GLASS", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn 2");
+        // Once the background command finishes, the turn completes cleanly on the same child.
+        fs::write(&gate_file, "go").expect("release gate");
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut resumed = String::new();
+        let mut completion_out = String::new();
         let mut done = false;
         while Instant::now() < deadline && !done {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain t2");
-            for chunk in &batch.chunks {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in batch.chunks {
                 if chunk.kind == TerminalOutputKind::ProviderOutput {
-                    resumed.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                    completion_out.push_str(&String::from_utf8_lossy(&chunk.bytes));
                 }
             }
+            assert!(batch.terminal_failure.is_none());
             if batch.prompt_completed {
-                assert!(batch.terminal_failure.is_none());
                 done = true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            done && resumed.contains("GLASS_RESUMED_OK"),
-            "got {resumed:?}"
+            done && completion_out.contains("CARGO_DONE_OK"),
+            "got {completion_out:?}"
         );
+        assert_eq!(binding.state.child_pid(), initial_pid);
+        assert!(!hook_root.join("continuation-paused").exists());
+        drop(binding);
     }
 
     #[test]
-    fn row1389_uiplane_zero_text_backgrounded_run_command_with_nonfinal_stop_settles_on_watchdog() {
+    fn row1421_zero_text_backgrounded_run_command_with_nonfinal_stop_reconciles_tools_and_keeps_turn_alive(
+    ) {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
-        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1389-uiplane");
-        let script = dir.path().join("mock-acp-r1389-uiplane.py");
-        let body = r#"#!/usr/bin/env python3
-import json, sys, time
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1421-zero-text");
+        let script = dir.path().join("mock-acp-r1421-zero-text.py");
+        let gate_file = dir.path().join("zero-text.gate");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
 
-session_id = "ag-r1389-uiplane-sess-1"
+session_id = "ag-r1421-zero-text-1"
+gate_path = {gate_path:?}
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -4408,30 +3778,29 @@ for line in sys.stdin:
     msg = json.loads(line)
     req_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
+    params = msg.get("params") or {{}}
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
     elif method in ("session/new", "session/resume"):
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
     elif method == "session/prompt":
-        blocks = params.get("prompt") or []
-        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if "UIPLANE_ZERO_TEXT" in text:
-            # Emulates run_command backgrounding with zero subsequent model text before Stop(fullyIdle=false).
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_node_1516", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "node --test", "WaitMsBeforeAsync": 10000}}}})
-            time.sleep(30)
-        else:
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "UIPLANE_RESUMED_OK"}}}})
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
-"#;
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_rsync_1421", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "rsync -a src dst", "WaitMsBeforeAsync": 10000}}}}}}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "RSYNC_DONE_OK"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            gate_path = gate_file.display().to_string()
+        );
         fs::write(&script, body).expect("write mock script");
         #[cfg(unix)]
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let request = LaunchProviderRequest::new(
-            "session-r1389-uiplane",
+            "session-r1421-zero-text",
             "antigravity",
             "antigravity",
             "default",
@@ -4457,9 +3826,9 @@ for line in sys.stdin:
         let hook_root = hook_guard.path().to_path_buf();
         hook_guard.persist_for_launch();
 
-        let run = RuntimeProviderRun::new("run-r1389-uiplane", &request, launch);
+        let run = RuntimeProviderRun::new("run-r1421-zero-text", &request, launch);
         let mut binding = initialize_antigravity_runtime(&run).expect("init");
-        let turn1 = PromptEnvelope::new("UIPLANE_ZERO_TEXT", "", Vec::new(), Default::default());
+        let turn1 = PromptEnvelope::new("ZERO_TEXT_RSYNC", "", Vec::new(), Default::default());
         submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
 
         let mut activity = crate::app::ActivePromptState::default();
@@ -4474,7 +3843,7 @@ for line in sys.stdin:
             assert!(!batch.prompt_completed);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(binding.state.active_tool_ids.contains("call_node_1516"));
+        assert!(binding.state.active_tool_ids.contains("call_rsync_1421"));
 
         // Non-final Stop fires without any preceding agent_message_chunk.
         let mut hook_child = Command::new("node")
@@ -4497,119 +3866,45 @@ for line in sys.stdin:
         let out = hook_child.wait_with_output().expect("hook output");
         assert!(out.status.success(), "hook failed: {:?}", out.stderr);
 
-        // Drain while still inside 120 s watchdog: continuation-paused must reconcile active_tool_ids.
+        // continuation-paused reconciles open tools non-fatally and keeps the turn alive.
         let mid = drain_antigravity_events(&run, &mut binding.state, None).expect("drain mid");
         for chunk in &mid.chunks {
             if chunk.kind == TerminalOutputKind::ProviderTool {
                 activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
             }
         }
-        assert!(!mid.prompt_completed);
+        assert!(
+            !mid.prompt_completed && mid.terminal_failure.is_none(),
+            "zero-text background command must stay alive without kernel policing"
+        );
         assert!(
             binding.state.active_tool_ids.is_empty(),
             "continuation-paused must reconcile open tools even without model text"
         );
         assert_eq!(activity.running_tool(), None);
 
-        // Past 120 s silence: turn must settle definitively.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let settled =
-            drain_antigravity_events(&run, &mut binding.state, None).expect("drain stall");
-        assert!(
-            settled.prompt_completed,
-            "silent zero-text continuation must settle on watchdog"
-        );
-        assert!(settled.terminal_failure.is_some());
-        assert!(settled.turn_outcome.is_some());
-    }
-
-    #[test]
-    fn row1389_silent_foreground_native_tool_without_stop_hits_active_tool_ceiling() {
-        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1389-fg-tool");
-        let script = dir.path().join("mock-acp-r1389-fg.py");
-        let body = r#"#!/usr/bin/env python3
-import json, sys, time
-
-session_id = "ag-r1389-fg-sess-1"
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {}
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
-    elif method in ("session/new", "session/resume"):
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
-    elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
-    elif method == "session/prompt":
-        blocks = params.get("prompt") or []
-        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if "HANG_FG_TOOL" in text:
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_fg_hang", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "sleep 9999"}}}})
-            time.sleep(30)
-        else:
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FG_RESUMED_OK"}}}})
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
-"#;
-        fs::write(&script, body).expect("write mock script");
-        #[cfg(unix)]
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let run = mock_run(&script, "", None);
-        let mut binding = initialize_antigravity_runtime(&run).expect("init");
-        let turn1 = PromptEnvelope::new("HANG_FG_TOOL", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
-
+        // Release gate: provider finishes cleanly.
+        fs::write(&gate_file, "go").expect("release gate");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && binding.state.active_tool_ids.is_empty() {
+        let mut done = false;
+        let mut out_text = String::new();
+        while Instant::now() < deadline && !done {
             let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-            assert!(!batch.prompt_completed);
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    out_text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(batch.terminal_failure.is_none());
+            if batch.prompt_completed {
+                done = true;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(binding.state.active_tool_ids.contains("call_fg_hang"));
-
-        // At 125 s (< 600 s active-tool ceiling), a normal foreground tool stays running.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(125));
-        let still_running =
-            drain_antigravity_events(&run, &mut binding.state, None).expect("drain 125s");
         assert!(
-            !still_running.prompt_completed,
-            "active foreground tool must not be killed at 125 s"
+            done && out_text.contains("RSYNC_DONE_OK"),
+            "got {out_text:?}"
         );
-
-        // Past the 600 s silent active-tool ceiling, the turn must settle definitively.
-        binding
-            .state
-            .turn_watchdog
-            .backdate_last_activity(Duration::from_secs(480));
-        let settled = drain_antigravity_events(&run, &mut binding.state, None).expect("drain 605s");
-        assert!(
-            settled.prompt_completed,
-            "silent hung native tool past active-tool ceiling must settle definitively"
-        );
-        assert!(settled.terminal_failure.is_some());
-        assert!(settled.turn_outcome.is_some());
-        assert_eq!(
-            settled
-                .resolved_resume_state
-                .as_ref()
-                .and_then(ProviderResumeState::antigravity_session_id),
-            Some("ag-r1389-fg-sess-1")
-        );
+        drop(binding);
     }
 }
