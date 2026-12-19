@@ -25,6 +25,10 @@ impl CommandRouter {
         self.config_projection.snapshot().daemon_id
     }
 
+    pub(crate) fn user_agents_config(&self) -> crate::config::UserAgentsConfig {
+        self.config_projection.snapshot().user_config.agents
+    }
+
     pub(crate) fn kernel_websocket_bind_address(&self) -> (String, u16) {
         let config = self.config_projection.snapshot();
         (config.kernel_websocket_host, config.kernel_websocket_port)

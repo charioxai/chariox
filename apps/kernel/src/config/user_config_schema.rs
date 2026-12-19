@@ -67,6 +67,8 @@ pub(super) fn entries() -> Vec<UserConfigSchemaEntry> {
         entry("agents.offload_without_asking", "bool", &["true", "false"], true, true, "runtime_config", "live", "Agents may offload and acquire machines without asking, within the daily budget; outside it the owner is asked."),
         entry("agents.offload_daily_cap_micros", "u64", &[], true, true, "runtime_config", "live", "The daily budget for machines acquired without asking, per UTC day, in millionths of the account's currency; unset, the account's daily limit is the budget."),
         entry("agents.usage_limit_resume", "enum", &["ask", "automatic"], true, true, "runtime_config", "live", "What the kernel does when an agent hits a usage limit: ask the person, or resume it automatically when usage is back."),
+        entry("agents.assistant_tool_loading", "enum", &["upfront", "on_demand"], true, true, "runtime_config", "live", "How Assistant runs load Chariox runtime tools: upfront (default) or on demand."),
+        entry("agents.room_agent_tool_loading", "enum", &["on_demand", "upfront"], true, true, "runtime_config", "live", "How Room agent runs load Chariox runtime tools: on demand (default) or upfront."),
         entry("relay.accept_remote_leases", "bool", &["true", "false"], true, true, "runtime_config", "live", "Allow this kernel to accept same-user remote execution leases."),
         entry("history.operational.enabled", "bool", &["true", "false"], true, false, "runtime_config", "live", "Record searchable operational history."),
         entry("history.operational.backend", "enum", &["sqlite"], true, false, "restart_required", "boot", "Operational history storage backend."),

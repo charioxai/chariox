@@ -929,3 +929,348 @@ async fn antigravity_and_opencode_assistants_start_with_ui_invoke_without_tools_
         );
     }
 }
+
+async fn set_user_config(
+    router: &CommandRouter,
+    path: &str,
+    value: &str,
+) -> Result<crate::local::LocalDaemonResponse, crate::error::DaemonError> {
+    let request = crate::local::LocalDaemonRequest::SetUserConfigValue(
+        crate::local::SetUserConfigValueRequest {
+            path: path.to_owned(),
+            value: value.to_owned(),
+        },
+    );
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "test-set-user-config",
+        None,
+        None,
+        &request,
+    );
+    router.dispatch(command, request).await
+}
+
+async fn unset_user_config(
+    router: &CommandRouter,
+    path: &str,
+) -> Result<crate::local::LocalDaemonResponse, crate::error::DaemonError> {
+    let request = crate::local::LocalDaemonRequest::UnsetUserConfigValue(
+        crate::local::UnsetUserConfigValueRequest {
+            path: path.to_owned(),
+        },
+    );
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "test-unset-user-config",
+        None,
+        None,
+        &request,
+    );
+    router.dispatch(command, request).await
+}
+
+#[tokio::test]
+async fn user_config_schema_exposes_tool_loading_settings() {
+    let (_dir, router) = assistant_router("claude", "sonnet", "schema-tool-loading-token");
+    let request = crate::local::LocalDaemonRequest::GetUserConfigSchema(
+        crate::local::GetUserConfigSchemaRequest,
+    );
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "test-get-user-config-schema",
+        None,
+        None,
+        &request,
+    );
+    let response = router
+        .dispatch(command, request)
+        .await
+        .expect("schema request should succeed");
+    let crate::local::LocalDaemonResponse::UserConfigSchema { entries } = response else {
+        panic!("expected UserConfigSchema, got {response:?}");
+    };
+    let assistant = entries
+        .iter()
+        .find(|entry| entry.path == "agents.assistant_tool_loading")
+        .expect("schema must include agents.assistant_tool_loading");
+    assert_eq!(assistant.value_type, "enum");
+    assert_eq!(assistant.allowed_values, vec!["upfront", "on_demand"]);
+    assert_eq!(assistant.effect, "runtime_config");
+    assert_eq!(assistant.status, "live");
+
+    let room = entries
+        .iter()
+        .find(|entry| entry.path == "agents.room_agent_tool_loading")
+        .expect("schema must include agents.room_agent_tool_loading");
+    assert_eq!(room.value_type, "enum");
+    assert_eq!(room.allowed_values, vec!["on_demand", "upfront"]);
+    assert_eq!(room.effect, "runtime_config");
+    assert_eq!(room.status, "live");
+}
+
+#[tokio::test]
+async fn claude_assistant_tool_loading_setting_switches_between_upfront_and_on_demand() {
+    let token = "claude-assistant-setting-token";
+    let (_dir, router) = assistant_router("claude", "sonnet", token);
+
+    // Invalid value is rejected cleanly.
+    let invalid = set_user_config(&router, "agents.assistant_tool_loading", "bogus").await;
+    assert!(
+        matches!(
+            invalid,
+            Err(crate::error::DaemonError::InvalidConfig { .. })
+        ),
+        "invalid assistant_tool_loading value must fail: {invalid:?}"
+    );
+
+    // Default is upfront.
+    let (_, default_tools) = listing(&router, token).await;
+    assert!(
+        default_tools
+            .iter()
+            .any(|tool| tool["name"] == "chariox.ui_invoke" && always_load(tool)),
+        "default Assistant mode must load chariox.ui_invoke upfront"
+    );
+
+    // Subscribe to catalog invalidation so we verify live notifications/tools/list_changed.
+    let run = router
+        .runtime_mcp_provider_run(token)
+        .expect("assistant run registered");
+    let changes = router.runtime_mcp_catalog_changes();
+    let _watch = changes.subscribe(run.id()).expect("catalog watch");
+    let before_rev = changes.revision(run.id()).expect("initial revision").1;
+
+    // Switch live to on_demand.
+    let updated = set_user_config(&router, "agents.assistant_tool_loading", "on_demand")
+        .await
+        .expect("setting on_demand should succeed");
+    let crate::local::LocalDaemonResponse::UserConfigUpdated { effects, .. } = updated else {
+        panic!("expected UserConfigUpdated, got {updated:?}");
+    };
+    assert!(
+        effects.iter().any(|effect| effect.kind == "runtime_config"),
+        "expected live runtime_config effect, got {effects:?}"
+    );
+    let after_rev = changes.revision(run.id()).expect("updated revision").1;
+    assert!(
+        after_rev > before_rev,
+        "toggling agents.assistant_tool_loading must invalidate active assistant MCP catalog"
+    );
+
+    let (init_on_demand, on_demand_tools) = listing(&router, token).await;
+    let upfront_on_demand: Vec<&str> = on_demand_tools
+        .iter()
+        .filter(|tool| always_load(tool))
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for deferred in [
+        "chariox.ui_invoke",
+        "chariox.list_extensions",
+        "chariox.request_extension",
+        "chariox.load_kernel_browser",
+    ] {
+        assert!(
+            !upfront_on_demand.contains(&deferred),
+            "on_demand Claude Assistant must defer `{deferred}`; got upfront {upfront_on_demand:?}"
+        );
+        assert!(
+            on_demand_tools.iter().any(|tool| tool["name"] == deferred),
+            "deferred tool `{deferred}` must still remain discoverable via ToolSearch"
+        );
+    }
+    assert!(
+        upfront_on_demand.contains(&"chariox.permission_prompt"),
+        "permission_prompt must stay upfront even in on_demand mode: {upfront_on_demand:?}"
+    );
+    let instructions = init_on_demand["result"]["instructions"]
+        .as_str()
+        .expect("on_demand Claude Assistant must receive instructions");
+    assert!(instructions.contains("ToolSearch"), "{instructions}");
+    assert!(
+        !instructions.contains("already loaded"),
+        "on_demand instructions must not claim everyday tools are already loaded: {instructions}"
+    );
+
+    // Unsetting reverts live back to upfront.
+    unset_user_config(&router, "agents.assistant_tool_loading")
+        .await
+        .expect("unsetting assistant_tool_loading should succeed");
+    let (_, reverted_tools) = listing(&router, token).await;
+    assert!(
+        reverted_tools
+            .iter()
+            .any(|tool| tool["name"] == "chariox.ui_invoke" && always_load(tool)),
+        "unsetting agents.assistant_tool_loading must revert to upfront"
+    );
+}
+
+#[tokio::test]
+async fn lean_assistant_on_demand_starts_with_only_tools_find_and_loads_ui_invoke_on_demand() {
+    let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
+
+    for (provider, model, wire_underscores) in [
+        ("opencode", OPENCODE, false),
+        ("antigravity", ANTIGRAVITY, true),
+    ] {
+        let token = format!("{provider}-assistant-setting-token");
+        let (_dir, router) = assistant_router(provider, model, &token);
+        let encode = |name: &str| {
+            if wire_underscores {
+                name.replace('.', "_")
+            } else {
+                name.to_owned()
+            }
+        };
+
+        let (_, upfront_tools) = listing(&router, &token).await;
+        let upfront_bytes = bytes(&upfront_tools);
+        assert!(listed_names(&upfront_tools).contains(&encode("chariox.ui_invoke")));
+
+        // Switch live to on_demand: initial listing shrinks to ONLY chariox.tools.find.
+        set_user_config(&router, "agents.assistant_tool_loading", "on_demand")
+            .await
+            .expect("setting assistant on_demand should succeed");
+        let (_, on_demand_tools) = listing(&router, &token).await;
+        let on_demand_names = listed_names(&on_demand_tools);
+        assert_eq!(
+            on_demand_names,
+            vec![encode("chariox.tools.find")],
+            "{provider} on_demand Assistant should expose only tools.find initially"
+        );
+        assert!(
+            bytes(&on_demand_tools) < upfront_bytes,
+            "{provider} on_demand bytes ({}) must be smaller than upfront bytes ({})",
+            bytes(&on_demand_tools),
+            upfront_bytes
+        );
+
+        // Same-turn discovery + call via chariox.tools.find works cleanly for ui_invoke.
+        let find_name = encode("chariox.tools.find");
+        let open_messages = call_text(
+            &router,
+            &token,
+            &find_name,
+            serde_json::json!({
+                "call": {
+                    "name": encode("chariox.ui_invoke"),
+                    "arguments": {"action": "app.open", "input": {"app": "messages"}}
+                }
+            }),
+        )
+        .await;
+        assert!(
+            open_messages.contains("no_active_turn")
+                && !open_messages.contains("invalid_input")
+                && !open_messages.contains("unknown_action"),
+            "{provider} on_demand chariox.tools.find call to ui_invoke should dispatch cleanly: {open_messages}"
+        );
+
+        let (_, after_find) = listing(&router, &token).await;
+        assert!(
+            listed_names(&after_find).contains(&encode("chariox.ui_invoke")),
+            "{provider} ui_invoke should now be loaded in tools/list after tools.find"
+        );
+
+        // Switch back to upfront: restores everyday Assistant tools immediately.
+        set_user_config(&router, "agents.assistant_tool_loading", "upfront")
+            .await
+            .expect("setting assistant upfront should succeed");
+        let (_, restored) = listing(&router, &token).await;
+        assert!(listed_names(&restored).contains(&encode("chariox.list_extensions")));
+    }
+}
+
+#[tokio::test]
+async fn room_agent_tool_loading_setting_switches_between_on_demand_and_upfront() {
+    // 1. Claude Room agent: default on_demand -> upfront marks every tool alwaysLoad.
+    let claude_token = "claude-room-setting-token";
+    let claude_router = provider_router("claude", "sonnet", false, claude_token);
+    let invalid = set_user_config(&claude_router, "agents.room_agent_tool_loading", "bogus").await;
+    assert!(
+        matches!(
+            invalid,
+            Err(crate::error::DaemonError::InvalidConfig { .. })
+        ),
+        "invalid room_agent_tool_loading value must fail: {invalid:?}"
+    );
+    let (_, claude_default) = listing(&claude_router, claude_token).await;
+    assert!(
+        claude_default.iter().any(|tool| !always_load(tool)),
+        "default Claude Room agent must defer non-core tools"
+    );
+
+    let run = claude_router
+        .runtime_mcp_provider_run(claude_token)
+        .expect("room agent run registered");
+    let changes = claude_router.runtime_mcp_catalog_changes();
+    let _watch = changes.subscribe(run.id()).expect("catalog watch");
+    let before_rev = changes.revision(run.id()).expect("initial revision").1;
+
+    set_user_config(&claude_router, "agents.room_agent_tool_loading", "upfront")
+        .await
+        .expect("setting room_agent_tool_loading=upfront should succeed");
+    assert!(
+        changes.revision(run.id()).expect("updated revision").1 > before_rev,
+        "toggling agents.room_agent_tool_loading must invalidate active Room agent MCP catalog"
+    );
+    let (claude_upfront_init, claude_upfront) = listing(&claude_router, claude_token).await;
+    assert!(
+        !claude_upfront.is_empty() && claude_upfront.iter().all(always_load),
+        "upfront Claude Room agent must mark every authorized tool alwaysLoad"
+    );
+    let upfront_instructions = claude_upfront_init["result"]["instructions"]
+        .as_str()
+        .expect("Claude Room agent upfront instructions should be present");
+    assert!(
+        upfront_instructions.contains("loaded upfront"),
+        "{upfront_instructions}"
+    );
+
+    unset_user_config(&claude_router, "agents.room_agent_tool_loading")
+        .await
+        .expect("unsetting room_agent_tool_loading should succeed");
+    let (_, claude_reverted) = listing(&claude_router, claude_token).await;
+    assert!(
+        claude_reverted.iter().any(|tool| !always_load(tool)),
+        "unsetting room_agent_tool_loading must restore on_demand"
+    );
+
+    // 2. Lean providers (OpenCode / Antigravity) Room agent: default on_demand -> upfront exposes full catalog without tools.find.
+    for (provider, model, wire_underscores) in [
+        ("opencode", OPENCODE, false),
+        ("antigravity", ANTIGRAVITY, true),
+    ] {
+        let token = format!("{provider}-room-setting-token");
+        let router = provider_router(provider, model, false, &token);
+        let find_name = if wire_underscores {
+            "chariox_tools_find"
+        } else {
+            "chariox.tools.find"
+        };
+        let (_, default_tools) = listing(&router, &token).await;
+        let default_names = listed_names(&default_tools);
+        assert!(default_names.iter().any(|name| name == find_name));
+
+        set_user_config(&router, "agents.room_agent_tool_loading", "upfront")
+            .await
+            .expect("setting room_agent_tool_loading=upfront should succeed");
+        let (_, upfront_tools) = listing(&router, &token).await;
+        let upfront_names = listed_names(&upfront_tools);
+        assert!(
+            !upfront_names.iter().any(|name| name == find_name),
+            "{provider} upfront Room agent should not add tools.find; got {upfront_names:?}"
+        );
+        assert!(
+            upfront_names.len() > default_names.len(),
+            "{provider} upfront Room agent catalog ({}) must be larger than on_demand ({})",
+            upfront_names.len(),
+            default_names.len()
+        );
+
+        set_user_config(&router, "agents.room_agent_tool_loading", "on_demand")
+            .await
+            .expect("setting room_agent_tool_loading=on_demand should succeed");
+        let (_, back_to_lean) = listing(&router, &token).await;
+        assert!(listed_names(&back_to_lean)
+            .iter()
+            .any(|name| name == find_name));
+    }
+}

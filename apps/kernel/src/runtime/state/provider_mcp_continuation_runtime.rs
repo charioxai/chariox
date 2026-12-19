@@ -59,6 +59,23 @@ impl KernelRuntimeState {
         }
     }
 
+    pub(crate) fn invalidate_runtime_mcp_catalogs(&self, assistants: bool) {
+        let changes = self.owned.provider_run_projection.catalog_changes();
+        for run in self.owned.provider_store.list_runs() {
+            if run.state() == crate::provider::ProviderRunState::Ended {
+                continue;
+            }
+            let matches_role = if assistants {
+                run.is_assistant()
+            } else {
+                !run.is_assistant() && !run.is_sub_agent()
+            };
+            if matches_role {
+                changes.invalidate(run.id());
+            }
+        }
+    }
+
     pub(crate) fn runtime_tool_catalog_auth_tokens(&self) -> Vec<String> {
         self.owned
             .provider_store
