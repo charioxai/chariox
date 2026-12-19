@@ -718,7 +718,11 @@ impl CallAgentSession {
         if remaining_bytes == 0 {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
-            self.agent_speaking = !self.pending_outbound_sentences.is_empty();
+            let more_sentences = !self.pending_outbound_sentences.is_empty();
+            self.agent_speaking = more_sentences;
+            if !more_sentences {
+                self.sink.finish_turn_playback()?;
+            }
         }
 
         Ok(OutboundFrameResult::FrameWritten {

@@ -8,9 +8,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::agent_loop::CallAudioSink;
 use super::bridge::BridgeHandle;
@@ -29,8 +30,14 @@ pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 240_000;
 /// Default ALSA playback start delay (120 ms = 6 periods): strictly positive and inside the 160 ms
 /// `PlaybackPacer` pre-fill so `aplay` begins hardware DMA smoothly with 40 ms extra cushion.
 pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 120_000;
-/// Bounded queue depth for the dedicated `aplay` OS writer thread (~960 ms of 20 ms frames).
+/// Maximum queued PCM writes for the dedicated `aplay` OS writer thread (~960 ms of 20 ms frames).
+/// Control commands (`FinishTurn`, `StopImmediate`, `Shutdown`) bypass this cap on an unbounded
+/// channel so barge-in and shutdown can never deadlock behind a wedged ALSA write.
 const WRITER_QUEUE_CAPACITY: usize = 48;
+/// Maximum time `FinishTurn` waits for `aplay` to finish draining its buffered tail after stdin EOF.
+const DRAIN_LIMIT: Duration = Duration::from_millis(1_000);
+/// Poll cadence while draining so caller barge-in interrupts `aplay` within <= 10 ms.
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,13 +371,35 @@ fn kill_active_playback(active: Option<ActivePlayback>) {
     }
 }
 
-fn drain_active_playback(active: Option<ActivePlayback>) {
+fn drain_active_playback(
+    active: Option<ActivePlayback>,
+    generation: &AtomicU64,
+    expected_gen: u64,
+) {
     if let Some(mut active) = active {
         // Close stdin gracefully so `aplay` finishes playing its buffered tail into the DSP
         // and exits cleanly instead of sitting open to suffer idle-gap ALSA DMA XRUNs.
         drop(active.stdin);
-        if active.child.bounded_wait().is_err() {
-            terminate_and_reap(&mut active.child);
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        loop {
+            if generation.load(Ordering::Acquire) != expected_gen {
+                terminate_and_reap(&mut active.child);
+                break;
+            }
+            match active.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        terminate_and_reap(&mut active.child);
+                        break;
+                    }
+                    std::thread::sleep(DRAIN_POLL_INTERVAL);
+                }
+                Err(_) => {
+                    terminate_and_reap(&mut active.child);
+                    break;
+                }
+            }
         }
         if let Some(reader) = active.stderr_reader.take() {
             let _ = reader.join();
@@ -382,6 +411,7 @@ fn run_aplay_writer(
     config: AlsaCallConfig,
     rx: std::sync::mpsc::Receiver<WriterCommand>,
     generation: Arc<AtomicU64>,
+    queued_writes: Arc<AtomicUsize>,
     underruns: Arc<AtomicU64>,
     spawns: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -393,6 +423,7 @@ fn run_aplay_writer(
                 generation: cmd_gen,
                 pcm,
             } => {
+                queued_writes.fetch_sub(1, Ordering::AcqRel);
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
@@ -428,7 +459,7 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                drain_active_playback(active.take());
+                drain_active_playback(active.take(), &generation, cmd_gen);
             }
             WriterCommand::StopImmediate { ack } => {
                 kill_active_playback(active.take());
@@ -445,15 +476,18 @@ fn run_aplay_writer(
 
 /// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
 ///
-/// Blocking `aplay` spawn and pipe writes execute on a dedicated OS thread fed by a bounded
-/// channel so Tokio worker ticks never stall. Calling [`CallAudioSink::stop_playback`] bumps the
-/// generation counter and immediately kills and reaps the active `aplay` child for fast barge-in;
-/// calling [`CallAudioSink::finish_turn_playback`] closes `stdin` cleanly so the buffered tail
-/// plays out without idle ALSA DMA underruns between turns.
+/// Blocking `aplay` spawn and pipe writes execute on a dedicated OS thread fed by an unbounded
+/// control channel with an atomic write-depth cap so Tokio worker ticks never stall and control
+/// commands (`FinishTurn`, `StopImmediate`, `Shutdown`) never block or drop. Calling
+/// [`CallAudioSink::stop_playback`] bumps the generation counter and immediately kills and reaps
+/// the active `aplay` child for fast barge-in; calling [`CallAudioSink::finish_turn_playback`]
+/// closes `stdin` cleanly so the buffered tail plays out without idle ALSA DMA underruns between
+/// turns while still honoring barge-in within 10 ms.
 pub struct AlsaCallAudioSink {
-    tx: Mutex<Option<std::sync::mpsc::SyncSender<WriterCommand>>>,
+    tx: Mutex<Option<std::sync::mpsc::Sender<WriterCommand>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     generation: Arc<AtomicU64>,
+    queued_writes: Arc<AtomicUsize>,
     underruns: Arc<AtomicU64>,
     spawns: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -461,12 +495,14 @@ pub struct AlsaCallAudioSink {
 
 impl AlsaCallAudioSink {
     pub fn new(config: AlsaCallConfig) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel(WRITER_QUEUE_CAPACITY);
+        let (tx, rx) = std::sync::mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
+        let queued_writes = Arc::new(AtomicUsize::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
         let spawns = Arc::new(AtomicU64::new(0));
         let last_error = Arc::new(Mutex::new(None));
         let thread_gen = Arc::clone(&generation);
+        let thread_queued = Arc::clone(&queued_writes);
         let thread_underruns = Arc::clone(&underruns);
         let thread_spawns = Arc::clone(&spawns);
         let thread_err = Arc::clone(&last_error);
@@ -477,6 +513,7 @@ impl AlsaCallAudioSink {
                     config,
                     rx,
                     thread_gen,
+                    thread_queued,
                     thread_underruns,
                     thread_spawns,
                     thread_err,
@@ -487,13 +524,14 @@ impl AlsaCallAudioSink {
             tx: Mutex::new(writer.as_ref().map(|_| tx)),
             writer: Mutex::new(writer),
             generation,
+            queued_writes,
             underruns,
             spawns,
             last_error,
         }
     }
 
-    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::SyncSender<WriterCommand>>> {
+    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::Sender<WriterCommand>>> {
         self.tx
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -520,23 +558,33 @@ impl CallAudioSink for AlsaCallAudioSink {
                 true,
             )
         })?;
+        if self
+            .queued_writes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued < WRITER_QUEUE_CAPACITY).then_some(queued + 1)
+            })
+            .is_err()
+        {
+            // Queue already holds ~960 ms of buffered audio; drop overflow rather than
+            // blocking the Tokio event loop.
+            return Ok(());
+        }
         let generation = self.generation.load(Ordering::Acquire);
-        match sender.try_send(WriterCommand::Write {
-            generation,
-            pcm: pcm_16khz_s16le.to_vec(),
-        }) {
-            Ok(()) => Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                // Queue already holds ~960 ms of buffered audio; drop overflow rather than
-                // blocking the Tokio event loop.
-                Ok(())
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(super::refuse(
+        if sender
+            .send(WriterCommand::Write {
+                generation,
+                pcm: pcm_16khz_s16le.to_vec(),
+            })
+            .is_err()
+        {
+            self.queued_writes.fetch_sub(1, Ordering::AcqRel);
+            return Err(super::refuse(
                 "calls_audio_playback_failed",
                 "Call audio playback writer thread stopped unexpectedly.",
                 true,
-            )),
+            ));
         }
+        Ok(())
     }
 
     fn finish_turn_playback(&self) -> Result<(), DaemonError> {
@@ -544,7 +592,7 @@ impl CallAudioSink for AlsaCallAudioSink {
             return Ok(());
         };
         let generation = self.generation.load(Ordering::Acquire);
-        let _ = sender.try_send(WriterCommand::FinishTurn { generation });
+        let _ = sender.send(WriterCommand::FinishTurn { generation });
         Ok(())
     }
 
@@ -563,7 +611,7 @@ impl CallAudioSink for AlsaCallAudioSink {
             .send(WriterCommand::StopImmediate { ack: ack_tx })
             .is_ok()
         {
-            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         }
         Ok(())
     }
