@@ -69,10 +69,7 @@ pub(crate) struct LockController(Arc<LockInner>);
 
 impl LockController {
     pub(crate) fn new(state_path: PathBuf) -> Self {
-        let mut persisted = load_persisted(&state_path);
-        if !persisted.pin_configured() {
-            persisted.chariox_locked = false;
-        }
+        let persisted = load_persisted(&state_path);
         let initially_locked = persisted.chariox_locked;
         let (policy_changes, _) = tokio::sync::watch::channel(0u64);
         let (lock_changes, _) = tokio::sync::watch::channel(initially_locked);
@@ -135,12 +132,7 @@ impl LockController {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn auto_lock_secs(&self) -> Option<u64> {
-        let guard = self.lock_runtime();
-        guard
-            .persisted
-            .pin_configured()
-            .then_some(guard.persisted.auto_lock_secs)
-            .flatten()
+        self.lock_runtime().persisted.auto_lock_secs
     }
 
     pub(crate) fn record_screen_thumbprint(&self, thumbprint: &str) {
@@ -225,10 +217,7 @@ impl LockController {
     pub(crate) async fn lock_from_auto_timer(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
-            if !guard.persisted.pin_configured()
-                || !guard.screen_blanked
-                || guard.persisted.chariox_locked
-            {
+            if !guard.screen_blanked || guard.persisted.chariox_locked {
                 return false;
             }
             guard.persisted.chariox_locked = true;
@@ -243,13 +232,14 @@ impl LockController {
         true
     }
 
-    /// Engages Chariox's PIN lock immediately on a hardware power-button short press or logind
-    /// `PrepareForSleep(true)` transition. No-op when no PIN is configured or already locked.
+    /// Engages Chariox's screen lock immediately on a hardware power-button short press or logind
+    /// `PrepareForSleep(true)` transition, whether or not a PIN is configured. No-op when already
+    /// locked.
     #[cfg(target_os = "linux")]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
-            if !guard.persisted.pin_configured() || guard.persisted.chariox_locked {
+            if guard.persisted.chariox_locked {
                 return false;
             }
             guard.persisted.chariox_locked = true;
@@ -276,66 +266,65 @@ impl LockController {
         match command {
             LockCommand::Status => Ok(self.snapshot()),
             LockCommand::Lock => {
-                let has_pin = self.is_pin_configured();
-                if has_pin {
-                    let to_save = {
-                        let mut guard = self.lock_runtime();
-                        guard.persisted.chariox_locked = true;
-                        guard
-                            .locked_since_ms
-                            .get_or_insert_with(crate::session::unix_epoch_ms);
-                        guard.persisted.clone()
-                    };
-                    self.persist(to_save).await?;
-                    self.notify_state_change();
-                    // Best-effort also lock desktop shell if running, without failing if absent.
-                    let _ = lock_shell_fallback.await;
-                    return Ok(self.snapshot());
-                }
+                let to_save = {
+                    let mut guard = self.lock_runtime();
+                    guard.persisted.chariox_locked = true;
+                    guard
+                        .locked_since_ms
+                        .get_or_insert_with(crate::session::unix_epoch_ms);
+                    guard.persisted.clone()
+                };
+                self.persist(to_save).await?;
+                self.notify_state_change();
+                // Best-effort also lock desktop shell if running, without failing if absent.
                 if lock_shell_fallback.await {
                     self.set_shell_observation(Some(true), None);
-                    return Ok(self.snapshot());
                 }
-                Err(DaemonError::MachineRequest {
-                    code: "lock_pin_required".into(),
-                    message: "Set a Chariox lock PIN before locking this device.".into(),
-                })
+                Ok(self.snapshot())
             }
             LockCommand::Unlock { pin } => {
                 let now_ms = crate::session::unix_epoch_ms();
-                let (salt_b64, hash_b64) = {
+                let pin_creds = {
                     let guard = self.lock_runtime();
-                    if !guard.persisted.pin_configured() {
-                        if guard.shell_locked {
-                            return Err(DaemonError::MachineRequest {
-                                code: "shell_lock_active".into(),
-                                message: "This device is locked by the phone shell. Unlock it on the device screen.".into(),
-                            });
-                        }
-                        return Ok(snapshot_from(&guard, now_ms));
+                    if guard.persisted.pin_configured() {
+                        check_backoff(&guard, now_ms)?;
+                        Some((
+                            guard.persisted.pin_salt_b64.clone().unwrap_or_default(),
+                            guard.persisted.pin_hash_b64.clone().unwrap_or_default(),
+                        ))
+                    } else {
+                        None
                     }
-                    check_backoff(&guard, now_ms)?;
-                    (
-                        guard.persisted.pin_salt_b64.clone().unwrap_or_default(),
-                        guard.persisted.pin_hash_b64.clone().unwrap_or_default(),
-                    )
                 };
-                let matched = verify_pin_async(pin, salt_b64, hash_b64).await?;
-                if !matched {
-                    return Err(self.record_wrong_pin());
+                if let Some((salt_b64, hash_b64)) = pin_creds {
+                    let matched = verify_pin_async(pin, salt_b64, hash_b64).await?;
+                    if !matched {
+                        return Err(self.record_wrong_pin());
+                    }
                 }
-                let to_save = {
+                let (to_save, shell_locked, pin_configured) = {
                     let mut guard = self.lock_runtime();
+                    let pin_configured = guard.persisted.pin_configured();
+                    let changed = guard.persisted.chariox_locked || pin_configured;
                     guard.persisted.chariox_locked = false;
                     if !guard.shell_locked {
                         guard.locked_since_ms = None;
                     }
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
-                    guard.persisted.clone()
+                    let save = changed.then(|| guard.persisted.clone());
+                    (save, guard.shell_locked, pin_configured)
                 };
-                self.persist(to_save).await?;
-                self.notify_state_change();
+                if let Some(to_save) = to_save {
+                    self.persist(to_save).await?;
+                    self.notify_state_change();
+                }
+                if shell_locked && !pin_configured {
+                    return Err(DaemonError::MachineRequest {
+                        code: "shell_lock_active".into(),
+                        message: "This device is locked by the phone shell. Unlock it on the device screen.".into(),
+                    });
+                }
                 Ok(self.snapshot())
             }
             LockCommand::SetPin {
@@ -874,7 +863,7 @@ pub(super) mod linux {
                 if let Ok(builder) = LoginSessionProxy::builder(system).path(path) {
                     if let Ok(proxy) = uncached(builder).await {
                         if proxy.lock().await.is_ok() {
-                            return true;
+                            return proxy.locked_hint().await.unwrap_or(false);
                         }
                     }
                 }
