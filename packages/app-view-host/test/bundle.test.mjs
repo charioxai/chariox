@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
-import { base64, canonical, digest, encodeView, signingBytes, verifyView } from '../bundle.mjs';
+import { base64, canonical, digest, encodeView, signingBytes, unbase64, verifyView } from '../bundle.mjs';
+import { renderAppDocument } from '../document.mjs';
 import { packView } from '../pack.mjs';
 
 const manifest = { schema: 'chariox.app.v2', appContractVersion: 2, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } };
@@ -75,4 +76,69 @@ test('a full signed inventory may include portable license names outside the del
     new Map([['licenses/@scope/LICENSE (MIT).txt', new TextEncoder().encode('MIT notice')]]));
   assert.equal(packed.bundle.files.length, 1);
   assert.deepEqual(await verifyView(packed.bundle, packed.trust), source);
+});
+
+test('unbase64 validates canonical RFC 4648 padding in O(1) without re-encoding via btoa', () => {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  assert.deepEqual(unbase64(''), new Uint8Array(0));
+  assert.throws(() => unbase64('', -1), /Invalid|Non-canonical/);
+
+  for (let i = 0; i < alphabet.length; i += 1) {
+    const ch = alphabet[i];
+    const pad2 = `A${ch}==`;
+    if (i % 16 === 0) {
+      assert.equal(base64(unbase64(pad2)), pad2);
+    } else {
+      assert.throws(() => unbase64(pad2), /Non-canonical App view base64/);
+    }
+    const pad1 = `AA${ch}=`;
+    if (i % 4 === 0) {
+      assert.equal(base64(unbase64(pad1)), pad1);
+    } else {
+      assert.throws(() => unbase64(pad1), /Non-canonical App view base64/);
+    }
+  }
+
+  for (const bad of ['abc', 'ab=c', 'A===', '====', 'AA-A', 'AA\nA']) {
+    assert.throws(() => unbase64(bad), /Invalid App view base64/);
+  }
+  assert.throws(() => unbase64(base64(new Uint8Array(4)), 3), /Invalid|Non-canonical/);
+
+  const payload = new Uint8Array(4096);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
+  const encoded = base64(payload);
+  const originalBtoa = globalThis.btoa;
+  let btoaCalls = 0;
+  globalThis.btoa = value => { btoaCalls += 1; return originalBtoa(value); };
+  try {
+    assert.deepEqual(unbase64(encoded), payload);
+    assert.equal(btoaCalls, 0, 'unbase64 must not re-encode the decoded buffer with btoa');
+  } finally {
+    globalThis.btoa = originalBtoa;
+  }
+});
+
+test('renderAppDocument memoizes static bootstrap and assembly SHA-256 hashes across opens', async () => {
+  const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+  let digestCalls = 0;
+  const saved = crypto.subtle.digest;
+  crypto.subtle.digest = (algorithm, data) => {
+    digestCalls += 1;
+    return originalDigest(algorithm, data);
+  };
+  try {
+    const first = await renderAppDocument({ ...source, script: 'console.log(1)' });
+    const afterFirst = digestCalls;
+    const second = await renderAppDocument({ ...source, script: 'console.log(2)' });
+    assert.equal(digestCalls - afterFirst, 1, 'second renderAppDocument call must only hash source.script');
+    const cspHashes = html => html.match(/'sha256-[A-Za-z0-9+/=]+'/g) ?? [];
+    const firstHashes = cspHashes(first);
+    const secondHashes = cspHashes(second);
+    assert.equal(firstHashes.length, 3);
+    assert.equal(secondHashes.length, 3);
+    assert.deepEqual(firstHashes.slice(0, 2), secondHashes.slice(0, 2));
+    assert.notEqual(firstHashes[2], secondHashes[2]);
+  } finally {
+    crypto.subtle.digest = saved;
+  }
 });

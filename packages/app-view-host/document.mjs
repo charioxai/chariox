@@ -18,16 +18,28 @@ export const HOST_CSP = resources + "; script-src 'unsafe-inline' 'wasm-unsafe-e
 export const TRUSTED_HOST_CSP = resourcesFor(['https:']) + "; script-src 'unsafe-inline' 'wasm-unsafe-eval'";
 
 
+const encoder = new TextEncoder();
 const bootstrapScript = '(' + bootstrap.toString() + ')();';
 const assemblyScript = '(' + assemble.toString() + ')();';
 async function scriptHash(text) {
-  return "'sha256-" + base64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))) + "'";
+  return "'sha256-" + base64(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)))) + "'";
+}
+let staticScriptHashes = null;
+function getStaticScriptHashes() {
+  if (!staticScriptHashes) {
+    const pending = Promise.all([scriptHash(bootstrapScript), scriptHash(assemblyScript)]).catch(error => {
+      if (staticScriptHashes === pending) staticScriptHashes = null;
+      throw error;
+    });
+    staticScriptHashes = pending;
+  }
+  return staticScriptHashes;
 }
 
 export async function renderAppDocument(source, allowedOrigins = [], theme = null) {
-  const hashes = await Promise.all([bootstrapScript, assemblyScript, source.script].map(scriptHash));
-  const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + hashes.join(' ') + " 'wasm-unsafe-eval'";
-  const payload = base64(new TextEncoder().encode(JSON.stringify(source)));
+  const [[bootstrapHash, assemblyHash], appHash] = await Promise.all([getStaticScriptHashes(), scriptHash(source.script)]);
+  const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + " 'wasm-unsafe-eval'";
+  const payload = base64(encoder.encode(JSON.stringify(source)));
   const cleanTheme = theme ? readThemePayload(theme) : null;
   const htmlAttr = cleanTheme
     ? ' data-chariox-theme="' + cleanTheme.base + '"' + (cleanTheme.look ? ' data-chariox-look="' + cleanTheme.look + '"' : '')
