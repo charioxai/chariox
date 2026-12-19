@@ -4,6 +4,27 @@ use crate::runtime::kernel_access::process::{inspect, ProcessIdentity};
 use std::collections::BTreeMap;
 
 #[cfg(target_os = "linux")]
+const IDLE_PROC_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn reset_idle_proc_cache_for_test() {
+    proc_table::reset_idle_proc_cache_for_test();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn idle_stat_reads_for_test() -> usize {
+    proc_table::idle_stat_reads_for_test()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn sample_cached_pids_for_test(
+    pids: &[u32],
+    max_age: std::time::Duration,
+) -> Result<usize, SamplingError> {
+    proc_table::current_cached(pids.iter().copied(), max_age).map(|rows| rows.len())
+}
+
+#[cfg(target_os = "linux")]
 mod proc_table;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -260,9 +281,57 @@ impl ProcessTree {
     }
 
     pub fn sample(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        self.sample_with_idle(false)
+    }
+
+    pub fn sample_idle(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        self.sample_with_idle(true)
+    }
+
+    fn sample_with_idle(&mut self, idle: bool) -> Result<Vec<ProcessSample>, SamplingError> {
+        #[cfg(target_os = "linux")]
+        if self
+            .cgroup
+            .as_ref()
+            .is_some_and(|group| group.path().starts_with("/sys/fs/cgroup"))
+            && self.marker.is_none()
+            && table_failure::injected(self.root).is_none()
+        {
+            // When every owned process is inside a real Linux cgroup v2, Linux
+            // keeps every descendant in `cgroup.procs` (or a child cgroup walked
+            // by `Domain::pids()`), so we can read only our own PIDs without
+            // waking the global `/proc` table sampler (`chariox-sampler`).
+            let cgroup_pids = self.refresh_owned()?;
+            let cgroup_covers_tree = cgroup_pids.as_ref().is_some_and(|pids| {
+                if self.owned.is_empty() {
+                    pids.is_empty() && self.root_unread.is_none()
+                } else {
+                    self.owned.keys().all(|pid| pids.contains(pid))
+                }
+            });
+            if cgroup_covers_tree {
+                if !self.owned.is_empty() {
+                    self.empty_since = None;
+                }
+                let rows = if idle {
+                    proc_table::current_cached(self.ours(), IDLE_PROC_CACHE_TTL)?
+                } else {
+                    proc_table::current(self.ours())?
+                };
+                return Ok(self.finish_sample(&rows));
+            }
+            let table = process_rows(self.root)?;
+            self.observe_table(&table);
+            let rows = self.own_rows_with_idle(&table, idle)?;
+            return Ok(self.finish_sample(&rows));
+        }
         let table = process_rows(self.root)?;
         self.observe(&table)?;
-        let rows = self.own_rows(&table)?;
+        let rows = self.own_rows_with_idle(&table, idle)?;
+        Ok(self.finish_sample(&rows))
+    }
+
+    fn finish_sample(&mut self, rows: &[Row]) -> Vec<ProcessSample> {
         self.parents = rows
             .iter()
             .filter(|row| self.owned.contains_key(&row.pid))
@@ -325,8 +394,7 @@ impl ProcessTree {
         }
         // Once the original root is gone, only previously observed descendants
         // can remain owned. Never adopt a replacement process with its PID.
-        Ok(rows
-            .iter()
+        rows.iter()
             .filter(|row| self.owned.contains_key(&row.pid))
             .map(|row| {
                 let io = super::admission::disk_io(row.pid);
@@ -352,19 +420,23 @@ impl ProcessTree {
                     sampled_at_ms: row.sampled_at_ms,
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// The rows of the root and the processes this tree owns, read now: the
     /// shared table keeps what it first read of a process.
     #[cfg(target_os = "linux")]
-    fn own_rows(&self, _table: &[Row]) -> Result<Vec<Row>, SamplingError> {
-        proc_table::current(self.ours())
+    fn own_rows_with_idle(&self, _table: &[Row], idle: bool) -> Result<Vec<Row>, SamplingError> {
+        if idle {
+            proc_table::current_cached(self.ours(), IDLE_PROC_CACHE_TTL)
+        } else {
+            proc_table::current(self.ours())
+        }
     }
 
     /// The rows of the root and the processes this tree owns.
     #[cfg(not(target_os = "linux"))]
-    fn own_rows(&self, table: &[Row]) -> Result<Vec<Row>, SamplingError> {
+    fn own_rows_with_idle(&self, table: &[Row], _idle: bool) -> Result<Vec<Row>, SamplingError> {
         let ours = self.ours().collect::<std::collections::BTreeSet<_>>();
         Ok(table
             .iter()
@@ -382,7 +454,7 @@ impl ProcessTree {
         )
     }
 
-    fn observe(&mut self, rows: &[Row]) -> Result<(), SamplingError> {
+    fn refresh_owned(&mut self) -> Result<Option<std::collections::BTreeSet<u32>>, SamplingError> {
         self.identify_root()?;
         // A recorded start identity survives exec but never PID recycling.
         let unreadable = &mut self.unreadable;
@@ -411,6 +483,10 @@ impl ProcessTree {
             .retain(|pid, _| self.owned.contains_key(pid));
         self.ids.retain(|pid, _| self.owned.contains_key(pid));
         #[cfg(target_os = "linux")]
+        let mut cgroup_pids = None;
+        #[cfg(not(target_os = "linux"))]
+        let cgroup_pids = None;
+        #[cfg(target_os = "linux")]
         if let Some(group) = self.cgroup.clone() {
             // A vanished cgroup cannot hold any process (Linux rejects `rmdir`
             // with EBUSY while populated). Treating `NotFound` as empty keeps
@@ -428,7 +504,16 @@ impl ProcessTree {
                     });
                 }
             };
+            let track_coverage = group.path().starts_with("/sys/fs/cgroup");
+            let mut covered = if track_coverage {
+                Some(std::collections::BTreeSet::new())
+            } else {
+                None
+            };
             for pid in pids {
+                if let Some(set) = covered.as_mut() {
+                    set.insert(pid);
+                }
                 if pid > 1 && !self.owned.contains_key(&pid) && group.owns(pid) {
                     if let Ok((identity, _)) = inspect(pid) {
                         if group.owns(pid) && same_process(pid, &identity) {
@@ -437,7 +522,18 @@ impl ProcessTree {
                     }
                 }
             }
+            cgroup_pids = covered;
         }
+        Ok(cgroup_pids)
+    }
+
+    fn observe(&mut self, rows: &[Row]) -> Result<(), SamplingError> {
+        let _ = self.refresh_owned()?;
+        self.observe_table(rows);
+        Ok(())
+    }
+
+    fn observe_table(&mut self, rows: &[Row]) {
         #[cfg(unix)]
         self.adopt_marked(rows);
         let mut changed = true;
@@ -458,7 +554,6 @@ impl ProcessTree {
         if !self.owned.is_empty() {
             self.empty_since = None;
         }
-        Ok(())
     }
 
     /// A job that detached (`setsid job &`) and lost its parent is no

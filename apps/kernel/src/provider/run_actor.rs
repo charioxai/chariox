@@ -263,6 +263,15 @@ impl ProviderRunActorMailbox {
         self.runtime_registry.claude_runs_exited_while_idle(only)
     }
 
+    pub(crate) fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
+        self.runtime_registry
+            .claude_run_has_live_unparked_process(run_id)
+    }
+
+    pub(crate) fn park_idle_claude_process(&self, run: &RuntimeProviderRun) -> bool {
+        self.runtime_registry.park_idle_claude_process(run)
+    }
+
     pub(crate) fn insert_claude_runtime(&self, run_id: String, state: ClaudeRuntimeState) {
         state
             .output_notifier

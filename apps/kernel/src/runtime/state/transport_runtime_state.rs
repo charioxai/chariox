@@ -273,13 +273,17 @@ impl KernelRuntimeState {
                 app.reap_idle_provider_processes(now_ms, idle_ttl_ms)
             })
             .await?;
-        if summary.tracked_processes_reaped > 0 || summary.orphan_processes_reaped > 0 {
+        if summary.tracked_processes_reaped > 0
+            || summary.orphan_processes_reaped > 0
+            || summary.idle_runs_parked > 0
+        {
             crate::logging::warn_with_fields(
                 "daemon.provider_process_gc",
-                "provider process gc reaped idle processes",
+                "provider process gc reaped or parked idle processes",
                 serde_json::json!({
                     "tracked_processes_reaped": summary.tracked_processes_reaped,
                     "orphan_processes_reaped": summary.orphan_processes_reaped,
+                    "idle_runs_parked": summary.idle_runs_parked,
                 }),
             );
         }
