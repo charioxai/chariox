@@ -1,4 +1,4 @@
-import { allowedOriginsOf, base64 } from './bundle.mjs';
+import { allowedOriginsOf, base64, verifiedSourcePayload } from './bundle.mjs';
 import { bootstrap, assemble } from './bootstrap.mjs';
 import { readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
 
@@ -39,7 +39,7 @@ function getStaticScriptHashes() {
 export async function renderAppDocument(source, allowedOrigins = [], theme = null) {
   const [[bootstrapHash, assemblyHash], appHash] = await Promise.all([getStaticScriptHashes(), scriptHash(source.script)]);
   const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + " 'wasm-unsafe-eval'";
-  const payload = base64(encoder.encode(JSON.stringify(source)));
+  const payload = verifiedSourcePayload(source) ?? base64(encoder.encode(JSON.stringify(source)));
   const cleanTheme = theme ? readThemePayload(theme) : null;
   const htmlAttr = cleanTheme
     ? ' data-chariox-theme="' + cleanTheme.base + '"' + (cleanTheme.look ? ' data-chariox-look="' + cleanTheme.look + '"' : '')
