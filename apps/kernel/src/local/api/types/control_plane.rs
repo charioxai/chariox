@@ -201,7 +201,7 @@ pub enum ControlPlaneResponse {
     },
 }
 
-/// What a managed machine rental has cost so far (or its final billed cost once settled),
+/// What a managed machine allocation has cost so far (or its final billed cost once settled),
 /// in the account's currency (millionths).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

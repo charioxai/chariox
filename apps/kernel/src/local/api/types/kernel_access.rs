@@ -272,7 +272,7 @@ pub struct KernelAccessStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<KernelAccessStatusReason>,
     /// Protocol 1040: the kernels this grant or owner-agent reach already covers
-    /// (this kernel and every owner/paired/rented kernel reached through the gateway),
+    /// (this kernel and every owner/paired/managed kernel reached through the gateway),
     /// with why each is covered. Absent when access is not granted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernels: Vec<KernelAccessCoveredKernel>,

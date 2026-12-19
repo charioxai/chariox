@@ -89,7 +89,7 @@ impl CommandRouter {
     }
 
     /// Protocol 1040 (row 509): populates `status.kernels` only when access is granted,
-    /// listing this local kernel and every gateway-reachable owner/paired/rented kernel with
+    /// listing this local kernel and every gateway-reachable owner/paired/managed kernel with
     /// why each is already covered. Never populates inventory for uncovered callers, and
     /// excludes revoked (`Unpaired`) pairings so the existing unpaired/re-pairing path stays
     /// authoritative.
