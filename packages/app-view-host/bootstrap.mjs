@@ -1315,12 +1315,30 @@ export function bootstrap() {
 }
 
 export function assemble() {
-  const bytes = Uint8Array.from(atob(document.getElementById('app-source').textContent), c => c.charCodeAt(0));
+  const sourceEl = document.getElementById('app-source');
+  const raw = sourceEl.textContent;
+  sourceEl.remove();
+  let bytes;
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    bytes = Uint8Array.fromBase64(raw);
+  } else {
+    const binary = atob(raw);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  }
   const source = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  document.getElementById('app-source').remove();
   const style = document.createElement('link'); style.rel = 'stylesheet';
   const css = 'html,body{margin:0;width:100%;height:100%;overflow:hidden}#' + source.rootId + '{width:100%;height:100%}' + source.style;
-  style.href = 'data:text/css;base64,' + btoa(Array.from(new TextEncoder().encode(css), byte => String.fromCharCode(byte)).join(''));
+  const cssBytes = new TextEncoder().encode(css);
+  let cssBase64;
+  if (typeof cssBytes.toBase64 === 'function') {
+    cssBase64 = cssBytes.toBase64();
+  } else {
+    let cssBinary = '';
+    for (let i = 0; i < cssBytes.length; i += 8192) cssBinary += String.fromCharCode(...cssBytes.subarray(i, i + 8192));
+    cssBase64 = btoa(cssBinary);
+  }
+  style.href = 'data:text/css;base64,' + cssBase64;
   document.head.append(style);
   const root = document.createElement('div'); root.id = source.rootId; document.body.append(root);
   const script = document.createElement('script'); script.type = 'module'; script.textContent = source.script; document.body.append(script);

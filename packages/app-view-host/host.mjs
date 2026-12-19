@@ -77,7 +77,15 @@ addEventListener('message', async event => {
       try { port?.close(); } catch {}
     });
     // The page's bootstrap listens before any App script runs, so the load event cannot outrun it.
-    frame.addEventListener('load', () => frame.contentWindow.postMessage({ type: 'chariox.app-view.port' }, '*', [page.port2]), { once: true });
+    frame.addEventListener('load', () => {
+      frame.contentWindow.postMessage({ type: 'chariox.app-view.port' }, '*', [page.port2]);
+      const notifyContentReady = () => {
+        if (tornDown) return;
+        try { port?.postMessage({ type: 'chariox.app-host.content-ready' }); } catch {}
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => notifyContentReady());
+      else notifyContentReady();
+    }, { once: true });
     document.body.append(frame);
     port.postMessage({ type: 'chariox.app-host.mounted' });
   } catch (error) {

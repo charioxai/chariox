@@ -142,3 +142,24 @@ test('renderAppDocument memoizes static bootstrap and assembly SHA-256 hashes ac
     crypto.subtle.digest = saved;
   }
 });
+
+test('renderAppDocument reuses the verified base64 payload from verifyView without re-serializing source', async () => {
+  const packed = await packView(manifest, source, keyPair);
+  const verified = await verifyView(packed.bundle, packed.trust);
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = (...args) => {
+    stringifyCalls += 1;
+    return originalStringify(...args);
+  };
+  try {
+    const html = await renderAppDocument(verified);
+    assert.equal(stringifyCalls, 0, 'verified source from verifyView should not be re-serialized in renderAppDocument');
+    const match = html.match(/id="app-source">([^<]+)<\/script>/);
+    assert.ok(match, 'rendered document contains app-source payload');
+    const decoded = JSON.parse(new TextDecoder().decode(unbase64(match[1])));
+    assert.deepEqual(decoded, source);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+});

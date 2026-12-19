@@ -48,6 +48,10 @@ struct Delivery {
     entry: String,
     size: usize,
     lease: VerifiedReleaseLease,
+    /// Lazily populated on the first `Read` chunk so multi-chunk reads of large Apps
+    /// (e.g. Sheets) read and SHA-256 verify the UI entry once per delivery lease instead
+    /// of once per 64 KiB chunk. Dropped automatically when the delivery closes or expires.
+    cached_entry: Mutex<Option<Arc<[u8]>>>,
     expires: Instant,
     expiration: tokio::task::AbortHandle,
 }
@@ -307,10 +311,28 @@ impl ClientAppViews {
                 if max_bytes == 0 || max_bytes > MAX_CHUNK_BYTES || offset as usize >= view.size {
                     return Err(Error::InvalidRequest);
                 }
-                let bytes = view
-                    .lease
-                    .read_ui_asset(&view.entry, MAX_ENTRY_BYTES)
-                    .map_err(|_| Error::Conflict)?;
+                let bytes = {
+                    let existing = view
+                        .cached_entry
+                        .lock()
+                        .map_err(|_| Error::StorageUnavailable)?
+                        .clone();
+                    match existing {
+                        Some(cached) => cached,
+                        None => {
+                            let loaded: Arc<[u8]> = view
+                                .lease
+                                .read_ui_asset(&view.entry, MAX_ENTRY_BYTES)
+                                .map_err(|_| Error::Conflict)?
+                                .into();
+                            let mut slot = view
+                                .cached_entry
+                                .lock()
+                                .map_err(|_| Error::StorageUnavailable)?;
+                            slot.get_or_insert_with(|| Arc::clone(&loaded)).clone()
+                        }
+                    }
+                };
                 let end = (offset as usize + max_bytes as usize).min(bytes.len());
                 let body_base64 = BASE64.encode(&bytes[offset as usize..end]);
                 self.check(store, owner, &view_id, &view)?;
@@ -606,6 +628,7 @@ impl ClientAppViews {
             entry,
             size,
             lease,
+            cached_entry: Mutex::new(None),
             expires: Instant::now() + LEASE_DURATION,
             expiration: expiration.abort_handle(),
         });
