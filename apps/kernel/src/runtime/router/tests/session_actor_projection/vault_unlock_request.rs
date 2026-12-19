@@ -496,7 +496,7 @@ async fn unlocking_a_kernel_with_no_vault_asks_for_a_passphrase_and_creates_noth
     assert_eq!(code, "vault_awaiting_passphrase");
     assert_eq!(
         message,
-        "This kernel's Vault has no passphrase yet. Choose one to create it."
+        "This machine's Vault has no passphrase yet. Choose one to create it."
     );
     assert!(!f.vault.exists());
 }
@@ -665,7 +665,7 @@ async fn only_the_owners_own_client_may_unlock() {
         assert_eq!(code, "vault_unlock_owner_only");
         assert_eq!(
             message,
-            "Only the owner of this kernel can unlock its Vault."
+            "Only the owner of this machine can unlock its Vault."
         );
         assert!(
             !f.status().await.unlocked,
@@ -1844,4 +1844,49 @@ async fn row1054_owner_unlock_at_kernel_start_seals_upgrades_disables_and_revoke
     assert!(!locked.unlocked);
     assert!(!locked.unlock_at_start);
     assert!(!crate::secret::vault_unlock_at_start_enabled(&f.vault));
+}
+
+#[tokio::test]
+async fn vault_owner_gate_refusals_use_plain_machine_wording() {
+    let f = Fixture::locked();
+    let mut member = KernelCaller::for_source(&KernelCommandSource::RelayClient)
+        .with_connection_class(KernelConnectionClass::Terminal);
+    member.user_id = Some("session-member".into());
+
+    for (request, expected_code) in [
+        (
+            LocalDaemonRequest::LockCredentialVault(crate::local::LockCredentialVaultRequest),
+            "vault_lock_owner_only",
+        ),
+        (
+            LocalDaemonRequest::ManageCredentialVault(crate::local::ManageCredentialVaultRequest {
+                session_id: String::new(),
+                agent_id: None,
+            }),
+            "vault_menu_owner_only",
+        ),
+        (
+            LocalDaemonRequest::SetCredentialSecret(crate::local::SetCredentialSecretRequest {
+                session_id: None,
+                agent_id: None,
+                key: "login".into(),
+                value: "secret".into(),
+            }),
+            "vault_change_owner_only",
+        ),
+        (
+            LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
+                id: "entry-1".into(),
+            }),
+            "vault_owner_only",
+        ),
+    ] {
+        let (code, message) = code_of(f.send_as(member.clone(), request).await);
+        assert_eq!(code, expected_code);
+        let lower = message.to_ascii_lowercase();
+        assert!(
+            lower.contains("machine") && !lower.contains("kernel") && !lower.contains("relay"),
+            "expected plain machine wording for {expected_code}, got: {message:?}"
+        );
+    }
 }
