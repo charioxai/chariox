@@ -10,8 +10,8 @@ use super::voice_fixture::{write_wav, ScriptedVoiceKit, SENTENCE_BYTES};
 use super::*;
 use crate::dictation::streaming::{DEFAULT_MIN_SPEECH_FRAMES, VAD_FRAME_BYTES};
 use crate::local::{
-    CallActor, CallEndReason, CallHandler, CallState, CallTranscriptSpeaker, CallVoiceMode,
-    CallVoiceStage,
+    CallActor, CallAudioOwner, CallEndReason, CallHandler, CallState, CallTranscriptSpeaker,
+    CallVoiceMode, CallVoiceStage,
 };
 use crate::test_temp_dir::TestTempDir;
 
@@ -990,5 +990,75 @@ async fn row_1334_a_cascade_call_times_each_step_from_the_callers_words_to_the_r
         (CallVoiceStage::SpeechEnd, CallVoiceStage::FirstAudioOut),
     ] {
         assert!(has(from, to), "{from:?} -> {to:?} missing: {timing:?}");
+    }
+}
+
+#[tokio::test]
+async fn take_over_while_dialing_or_ringing_out_hands_microphone_to_person_and_skips_agent_voice_on_answer(
+) {
+    for target_state in [ModemCallState::Dialing, ModemCallState::RingingOut] {
+        let phone = Phone::new("calls-agent-takeover-outgoing").await;
+        let PlaceOutcome::Placed(placed) = phone
+            .service
+            .place_for_agent(
+                "+491701234567",
+                binding("Ask for the opening hours.", None),
+                person(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("dialled");
+        };
+        let dialled = phone.modem.list_calls("0").await.unwrap().remove(0);
+        if target_state == ModemCallState::RingingOut {
+            phone
+                .modem
+                .set_call_state("0", &dialled.id, ModemCallState::RingingOut)
+                .unwrap();
+            let changed = phone.service.reconcile(600).await.unwrap();
+            assert_eq!(changed[0].state, CallState::RingingOut);
+        }
+        let conversation = phone.service.conversation(&placed.call_id).unwrap();
+        assert_eq!(
+            phone.bridge.audio_use(&dialled.id),
+            Some(CallAudioUse::KernelVoice)
+        );
+
+        let taken = phone
+            .service
+            .take_over(&placed.call_id, person())
+            .await
+            .unwrap();
+        assert_eq!(taken.handler, CallHandler::Person);
+        assert_eq!(taken.audio_owner, Some(CallAudioOwner::Phone));
+        assert_eq!(
+            taken.state,
+            if target_state == ModemCallState::RingingOut {
+                CallState::RingingOut
+            } else {
+                CallState::Dialing
+            }
+        );
+        assert_eq!(conversation.ended(), Some(ConversationEnd::PersonTookOver));
+        assert_eq!(
+            phone.bridge.audio_use(&dialled.id),
+            Some(CallAudioUse::Person),
+            "handset microphone restored immediately on outgoing take over"
+        );
+
+        // When the callee answers after the person took over, the call becomes active for the
+        // person and the agent voice must never start.
+        phone.modem.remote_answer("0", &dialled.id).unwrap();
+        let changed = phone.service.reconcile(600).await.unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].state, CallState::Active);
+        assert_eq!(changed[0].handler, CallHandler::Person);
+        assert!(!changed[0].audit.disclosure_played);
+        assert_eq!(
+            phone.voice.opened(),
+            0,
+            "agent voice must not start after person took over during {target_state:?}"
+        );
     }
 }

@@ -546,15 +546,25 @@ impl super::CallService {
         actor: crate::local::CallActor,
     ) -> Result<crate::local::CallSnapshot, DaemonError> {
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (crate::local::CallState::Active, crate::local::CallHandler::Agent { .. }) => Ok(()),
-            (crate::local::CallState::Active, _) => Err(refuse(
+            (
+                crate::local::CallState::Active
+                | crate::local::CallState::Dialing
+                | crate::local::CallState::RingingOut,
+                crate::local::CallHandler::Agent { .. },
+            ) => Ok(()),
+            (
+                crate::local::CallState::Active
+                | crate::local::CallState::Dialing
+                | crate::local::CallState::RingingOut,
+                _,
+            ) => Err(refuse(
                 "call_not_agent",
                 "No agent is talking on this call.",
                 false,
             )),
             _ => Err(refuse(
                 "call_not_active",
-                "Only an active call can be taken over.",
+                "Only an active or outgoing call can be taken over.",
                 false,
             )),
         })?;
