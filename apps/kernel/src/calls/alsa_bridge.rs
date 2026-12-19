@@ -23,12 +23,14 @@ use crate::runtime::bounded_process::BoundedChildExt as _;
 pub const DEFAULT_ALSA_PERIOD_US: u32 = 20_000;
 /// Default ALSA capture ring buffer duration (80 ms = 4 periods) for zero capture overruns.
 pub const DEFAULT_ALSA_CAPTURE_BUFFER_US: u32 = 80_000;
-/// Default ALSA playback buffer duration (100 ms = 5 periods): holds the 60 ms pre-fill lead with
-/// headroom while barge-in still halts uplink speech well under 150 ms via `stop_playback`.
-pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 100_000;
-/// Default ALSA playback start delay (40 ms = 2 periods): strictly positive so `aplay` begins
-/// hardware DMA inside the 60 ms `PlaybackPacer` pre-fill instead of holding the full 100 ms buffer.
-pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 40_000;
+/// Default ALSA playback buffer duration (240 ms = 12 periods): holds the 160 ms pre-fill lead with
+/// headroom against ARM64 scheduling jitter while barge-in still halts uplink speech via `stop_playback`.
+pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 240_000;
+/// Default ALSA playback start delay (120 ms = 6 periods): strictly positive and inside the 160 ms
+/// `PlaybackPacer` pre-fill so `aplay` begins hardware DMA smoothly with 40 ms extra cushion.
+pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 120_000;
+/// Bounded queue depth for the dedicated `aplay` OS writer thread (~960 ms of 20 ms frames).
+const WRITER_QUEUE_CAPACITY: usize = 48;
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,95 +276,227 @@ struct ActivePlayback {
     stderr_reader: Option<JoinHandle<()>>,
 }
 
+enum WriterCommand {
+    Write {
+        generation: u64,
+        pcm: Vec<u8>,
+    },
+    FinishTurn {
+        generation: u64,
+    },
+    StopImmediate {
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+fn spawn_aplay_process(
+    config: &AlsaCallConfig,
+    underruns: &Arc<AtomicU64>,
+) -> Result<ActivePlayback, DaemonError> {
+    let mut command = crate::process_spawn::command(&config.aplay_binary);
+    command
+        .arg("-D")
+        .arg(&config.playback_device)
+        .arg("-t")
+        .arg("raw")
+        .arg("-f")
+        .arg("S16_LE")
+        .arg("-r")
+        .arg(config.sample_rate_hz.to_string())
+        .arg("-c")
+        .arg(config.channels.to_string())
+        .arg(format!("--period-time={}", config.playback_period_us))
+        .arg(format!("--buffer-time={}", config.playback_buffer_us))
+        .arg(format!("--start-delay={}", config.playback_start_delay_us))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        super::refuse(
+            "calls_audio_playback_failed",
+            format!(
+                "Cannot start call audio playback `{}` on `{}`: {error}.",
+                config.aplay_binary, config.playback_device
+            ),
+            true,
+        )
+    })?;
+    let Some(stdin) = child.stdin.take() else {
+        terminate_and_reap(&mut child);
+        return Err(super::refuse(
+            "calls_audio_playback_failed",
+            "Call audio playback child did not provide stdin.",
+            true,
+        ));
+    };
+    let stderr_reader = child.stderr.take().and_then(|stderr| {
+        let underruns = Arc::clone(underruns);
+        std::thread::Builder::new()
+            .name("call-aplay-stderr".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.to_ascii_lowercase().contains("underrun") {
+                        underruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    line.clear();
+                }
+            })
+            .ok()
+    });
+    Ok(ActivePlayback {
+        child,
+        stdin,
+        stderr_reader,
+    })
+}
+
+fn kill_active_playback(active: Option<ActivePlayback>) {
+    if let Some(mut active) = active {
+        drop(active.stdin);
+        terminate_and_reap(&mut active.child);
+        if let Some(reader) = active.stderr_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn drain_active_playback(active: Option<ActivePlayback>) {
+    if let Some(mut active) = active {
+        // Close stdin gracefully so `aplay` finishes playing its buffered tail into the DSP
+        // and exits cleanly instead of sitting open to suffer idle-gap ALSA DMA XRUNs.
+        drop(active.stdin);
+        if active.child.bounded_wait().is_err() {
+            terminate_and_reap(&mut active.child);
+        }
+        if let Some(reader) = active.stderr_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn run_aplay_writer(
+    config: AlsaCallConfig,
+    rx: std::sync::mpsc::Receiver<WriterCommand>,
+    generation: Arc<AtomicU64>,
+    underruns: Arc<AtomicU64>,
+    spawns: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
+) {
+    let mut active: Option<ActivePlayback> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            WriterCommand::Write {
+                generation: cmd_gen,
+                pcm,
+            } => {
+                if cmd_gen != generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                if active.is_none() {
+                    match spawn_aplay_process(&config, &underruns) {
+                        Ok(proc) => {
+                            active = Some(proc);
+                            spawns.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            *last_error
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(error.to_string());
+                            continue;
+                        }
+                    }
+                }
+                let write_result = active
+                    .as_mut()
+                    .map_or(Ok(()), |proc| proc.stdin.write_all(&pcm));
+                if let Err(error) = write_result {
+                    kill_active_playback(active.take());
+                    *last_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(format!("Call audio playback write failed: {error}."));
+                }
+            }
+            WriterCommand::FinishTurn {
+                generation: cmd_gen,
+            } => {
+                if cmd_gen != generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                drain_active_playback(active.take());
+            }
+            WriterCommand::StopImmediate { ack } => {
+                kill_active_playback(active.take());
+                let _ = ack.send(());
+            }
+            WriterCommand::Shutdown => {
+                kill_active_playback(active.take());
+                break;
+            }
+        }
+    }
+    kill_active_playback(active.take());
+}
+
 /// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
 ///
-/// Calling [`CallAudioSink::stop_playback`] immediately kills and reaps the active `aplay` child
-/// so caller barge-in halts uplink speech within the 100 ms ALSA buffer window.
+/// Blocking `aplay` spawn and pipe writes execute on a dedicated OS thread fed by a bounded
+/// channel so Tokio worker ticks never stall. Calling [`CallAudioSink::stop_playback`] bumps the
+/// generation counter and immediately kills and reaps the active `aplay` child for fast barge-in;
+/// calling [`CallAudioSink::finish_turn_playback`] closes `stdin` cleanly so the buffered tail
+/// plays out without idle ALSA DMA underruns between turns.
 pub struct AlsaCallAudioSink {
-    config: AlsaCallConfig,
-    playback: Mutex<Option<ActivePlayback>>,
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<WriterCommand>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    generation: Arc<AtomicU64>,
     underruns: Arc<AtomicU64>,
-    spawns: AtomicU64,
+    spawns: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl AlsaCallAudioSink {
     pub fn new(config: AlsaCallConfig) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(WRITER_QUEUE_CAPACITY);
+        let generation = Arc::new(AtomicU64::new(0));
+        let underruns = Arc::new(AtomicU64::new(0));
+        let spawns = Arc::new(AtomicU64::new(0));
+        let last_error = Arc::new(Mutex::new(None));
+        let thread_gen = Arc::clone(&generation);
+        let thread_underruns = Arc::clone(&underruns);
+        let thread_spawns = Arc::clone(&spawns);
+        let thread_err = Arc::clone(&last_error);
+        let writer = std::thread::Builder::new()
+            .name("call-aplay-writer".to_string())
+            .spawn(move || {
+                run_aplay_writer(
+                    config,
+                    rx,
+                    thread_gen,
+                    thread_underruns,
+                    thread_spawns,
+                    thread_err,
+                );
+            })
+            .ok();
         Self {
-            config,
-            playback: Mutex::new(None),
-            underruns: Arc::new(AtomicU64::new(0)),
-            spawns: AtomicU64::new(0),
+            tx: Mutex::new(writer.as_ref().map(|_| tx)),
+            writer: Mutex::new(writer),
+            generation,
+            underruns,
+            spawns,
+            last_error,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<ActivePlayback>> {
-        self.playback
+    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::SyncSender<WriterCommand>>> {
+        self.tx
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn spawn_aplay(&self) -> Result<ActivePlayback, DaemonError> {
-        let mut command = crate::process_spawn::command(&self.config.aplay_binary);
-        command
-            .arg("-D")
-            .arg(&self.config.playback_device)
-            .arg("-t")
-            .arg("raw")
-            .arg("-f")
-            .arg("S16_LE")
-            .arg("-r")
-            .arg(self.config.sample_rate_hz.to_string())
-            .arg("-c")
-            .arg(self.config.channels.to_string())
-            .arg(format!("--period-time={}", self.config.playback_period_us))
-            .arg(format!("--buffer-time={}", self.config.playback_buffer_us))
-            .arg(format!(
-                "--start-delay={}",
-                self.config.playback_start_delay_us
-            ))
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            super::refuse(
-                "calls_audio_playback_failed",
-                format!(
-                    "Cannot start call audio playback `{}` on `{}`: {error}.",
-                    self.config.aplay_binary, self.config.playback_device
-                ),
-                true,
-            )
-        })?;
-        let Some(stdin) = child.stdin.take() else {
-            terminate_and_reap(&mut child);
-            return Err(super::refuse(
-                "calls_audio_playback_failed",
-                "Call audio playback child did not provide stdin.",
-                true,
-            ));
-        };
-        let stderr_reader = child.stderr.take().and_then(|stderr| {
-            let underruns = Arc::clone(&self.underruns);
-            std::thread::Builder::new()
-                .name("call-aplay-stderr".to_string())
-                .spawn(move || {
-                    let mut reader = BufReader::new(stderr);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        if line.to_ascii_lowercase().contains("underrun") {
-                            underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                        line.clear();
-                    }
-                })
-                .ok()
-        });
-        Ok(ActivePlayback {
-            child,
-            stdin,
-            stderr_reader,
-        })
     }
 }
 
@@ -371,41 +505,65 @@ impl CallAudioSink for AlsaCallAudioSink {
         if pcm_16khz_s16le.is_empty() {
             return Ok(());
         }
-        let mut guard = self.lock();
-        if guard.is_none() {
-            *guard = Some(self.spawn_aplay()?);
-            self.spawns.fetch_add(1, Ordering::Relaxed);
+        if let Some(message) = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            return Err(super::refuse("calls_audio_playback_failed", message, true));
         }
-        let write_result = if let Some(active) = guard.as_mut() {
-            active.stdin.write_all(pcm_16khz_s16le)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = write_result {
-            if let Some(mut active) = guard.take() {
-                drop(active.stdin);
-                terminate_and_reap(&mut active.child);
-                if let Some(reader) = active.stderr_reader.take() {
-                    let _ = reader.join();
-                }
-            }
-            return Err(super::refuse(
+        let sender = self.tx_lock().clone().ok_or_else(|| {
+            super::refuse(
                 "calls_audio_playback_failed",
-                format!("Call audio playback write failed: {error}."),
+                "Call audio playback writer thread is not running.",
                 true,
-            ));
+            )
+        })?;
+        let generation = self.generation.load(Ordering::Acquire);
+        match sender.try_send(WriterCommand::Write {
+            generation,
+            pcm: pcm_16khz_s16le.to_vec(),
+        }) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                // Queue already holds ~960 ms of buffered audio; drop overflow rather than
+                // blocking the Tokio event loop.
+                Ok(())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(super::refuse(
+                "calls_audio_playback_failed",
+                "Call audio playback writer thread stopped unexpectedly.",
+                true,
+            )),
         }
+    }
+
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Ok(());
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let _ = sender.try_send(WriterCommand::FinishTurn { generation });
         Ok(())
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
-        let mut guard = self.lock();
-        if let Some(mut active) = guard.take() {
-            drop(active.stdin);
-            terminate_and_reap(&mut active.child);
-            if let Some(reader) = active.stderr_reader.take() {
-                let _ = reader.join();
-            }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let _ = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(sender) = self.tx_lock().clone() else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(WriterCommand::StopImmediate { ack: ack_tx })
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
         Ok(())
     }
@@ -421,7 +579,18 @@ impl CallAudioSink for AlsaCallAudioSink {
 
 impl Drop for AlsaCallAudioSink {
     fn drop(&mut self) {
-        let _ = self.stop_playback();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(sender) = self.tx_lock().take() {
+            let _ = sender.send(WriterCommand::Shutdown);
+        }
+        if let Some(handle) = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 

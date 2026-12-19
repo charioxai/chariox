@@ -274,6 +274,42 @@ async fn audio_route_changes_only_on_the_persons_active_call() {
 }
 
 #[tokio::test]
+async fn audio_route_changes_during_outgoing_dialing_and_ringing_out() {
+    let phone = Phone::new("calls-book-route-dialing").await;
+    let placed = phone
+        .service
+        .place("+491701234567", person("phone"))
+        .await
+        .expect("place outgoing person call");
+    assert_eq!(placed.state, CallState::Dialing);
+
+    let on_speaker = phone
+        .service
+        .set_audio_route(&placed.call_id, false, true)
+        .await
+        .expect("speaker toggle must work while dialing");
+    assert!(on_speaker.audio.speaker && !on_speaker.audio.muted);
+
+    let (_, modem_call_id) = phone
+        .service
+        .modem_identity(&placed.call_id)
+        .expect("modem identity");
+    phone
+        .modem
+        .set_call_state(&modem_call_id, ModemCallState::RingingOut);
+    let changes = phone.service.reconcile(0).await.expect("reconcile");
+    assert!(changes.iter().any(|c| c.state == CallState::RingingOut));
+
+    let muted_on_speaker = phone
+        .service
+        .set_audio_route(&placed.call_id, true, true)
+        .await
+        .expect("mute/speaker toggle must work while ringing out");
+    assert!(muted_on_speaker.audio.muted && muted_on_speaker.audio.speaker);
+    assert_eq!(phone.bridge.audio_route(&modem_call_id), Some((true, true)));
+}
+
+#[tokio::test]
 async fn a_refused_audio_route_leaves_the_route_as_it_was() {
     struct NoRoutes(LoopbackCallBridge);
     impl CallAudioBridge for NoRoutes {
