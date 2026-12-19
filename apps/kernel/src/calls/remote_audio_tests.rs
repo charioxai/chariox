@@ -386,3 +386,66 @@ async fn row_1406_remote_audio_speaker_toggle_switches_phone_bridge_output() {
 
     calls.hangup(&call_id, actor("phone")).await.unwrap();
 }
+
+#[tokio::test]
+async fn remote_take_over_while_ringing_out_attaches_remote_audio_and_skips_agent_voice_on_answer()
+{
+    let dir = TestTempDir::new("remote-takeover-ringing-out");
+    let calls = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, bridge) = calls.test_parts();
+    calls.watch_modem().await;
+    let binding = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Book a table.".into(),
+        opening: None,
+        context: Default::default(),
+    };
+    let super::PlaceOutcome::Placed(placed) = calls
+        .place_for_agent("+491704445566", binding, actor("laptop-2"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected placed outgoing call");
+    };
+    let dialled = modem.list_calls("0").await.unwrap().remove(0);
+    modem
+        .set_call_state("0", &dialled.id, super::modem::ModemCallState::RingingOut)
+        .unwrap();
+    let changed = calls.reconcile(600).await.unwrap();
+    assert_eq!(changed[0].state, CallState::RingingOut);
+    let conversation = calls.conversation(&placed.call_id).unwrap();
+
+    let taken = calls
+        .take_over_for_remote(&placed.call_id, actor("laptop-2"))
+        .await
+        .unwrap();
+    assert_eq!(taken.state, CallState::RingingOut);
+    assert_eq!(taken.handler, CallHandler::Person);
+    let stream_id = match taken.audio_owner {
+        Some(CallAudioOwner::Remote { stream_id }) => stream_id,
+        other => panic!("expected Remote audio owner after remote take over, got {other:?}"),
+    };
+    assert!(conversation.ended().is_some());
+    assert_eq!(
+        bridge.audio_use(&dialled.id),
+        Some(CallAudioUse::KernelVoice),
+        "handset mic must stay cut after remote take over while ringing out"
+    );
+
+    modem.remote_answer("0", &dialled.id).unwrap();
+    let answered = calls.reconcile(600).await.unwrap();
+    assert_eq!(answered[0].state, CallState::Active);
+    assert_eq!(answered[0].handler, CallHandler::Person);
+    assert!(!answered[0].audit.disclosure_played);
+    assert!(calls
+        .subscribe_remote_audio(&placed.call_id, &stream_id)
+        .is_ok());
+
+    calls
+        .hangup(&placed.call_id, actor("laptop-2"))
+        .await
+        .unwrap();
+}
