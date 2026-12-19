@@ -506,11 +506,26 @@ class PhoneUpdate(unittest.TestCase):
         self.apply()
         self.assertEqual(self.system.actions, [])
 
-        # Failure at pipewire-reload itself (before ANY unit enters touched) still reconnects
-        # every previously active audio consumer (chariox-ringd + chariox-kiosk) during rollback.
+        # Failure BEFORE forward pipewire-reload (e.g. daemon-reload fails) restores the file
+        # without reloading PipeWire, leaving active audio consumers untouched and connected.
         rule_v3 = updated_rule + b"# v3\n"
         rule_src.write_bytes(rule_v3)
         self.manifest()
+        self.system.actions.clear()
+        self.system.failure = (None, "daemon-reload")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(rule_dest.read_bytes(), updated_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "daemon-reload"),
+            ],
+        )
+
+        # Failure at pipewire-reload itself (before ANY unit enters touched) still reconnects
+        # every previously active audio consumer (chariox-ringd + chariox-kiosk) during rollback.
         self.system.actions.clear()
         self.system.failure = (None, "pipewire-reload")
         with self.assertRaisesRegex(RuntimeError, "unit failed"):

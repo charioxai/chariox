@@ -362,7 +362,7 @@ def apply(bundle, items, service, *, owner):
             restore(service, None, "daemon-reload")
         if any(item.source.startswith("udev/") for item in installed):
             restore(service, None, "udev-reload")
-        if any(item.source == "audio/51-oneplus6-mic-quantum.conf" for item in installed):
+        if pipewire_reloaded and any(item.source == "audio/51-oneplus6-mic-quantum.conf" for item in installed):
             restore(service, None, "pipewire-reload")
         rollback_restarts = list(touched)
         if pipewire_reloaded:
