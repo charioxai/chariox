@@ -654,6 +654,68 @@ window.__viewReady = view.ready.then(() => 'mounted');
     `expected dirty Compose edits to be saved with openCompose:false before switching, got: ${JSON.stringify(savedCalls.result.value)}`,
   );
 
+  // Row 1384 (Sol r2 P2): when Compose has dirty edits to the SAME draftId that receives an
+  // incoming agent update, local edits are saved as a separate copy (no draftId) so the incoming
+  // draft's stored version is never overwritten.
+  await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    returnByValue: true,
+    expression: `(() => {
+      const subj = document.getElementById('cmp-subject');
+      subj.value = 'User edit on same draft';
+      subj.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`,
+  }, appCtx.sessionId);
+
+  await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      window.__savedDraftCalls = [];
+      window.__emitAgentCompose({
+        draftId: 'draft-agent-1384-b',
+        draftVersion: 3,
+        accountId: 'acc-1',
+        to: ['carol@example.com'],
+        cc: [],
+        bcc: [],
+        subject: 'Agent draft B v3',
+        textBody: 'Version 3 untouched by local copy',
+        htmlBody: null,
+        stagedParts: [],
+      });
+    })()`,
+  }, pageSession);
+
+  const sameDraftUpdated = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const subj = document.getElementById('cmp-subject')?.value || '';
+        if (subj === 'Agent draft B v3') return true;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return false;
+    })()`,
+  }, appCtx.sessionId);
+  assert.equal(sameDraftUpdated.result.value, true, 'same-draft incoming update must hydrate v3');
+
+  const sameDraftSaves = await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: 'window.__savedDraftCalls',
+  }, pageSession);
+  assert.ok(
+    sameDraftSaves.result.value.some(
+      (call) =>
+        call.subject === 'User edit on same draft' &&
+        call.draftId === undefined &&
+        call.openCompose === false,
+    ),
+    `expected same-draft dirty edits to be saved as a separate copy without draftId, got: ${JSON.stringify(sameDraftSaves.result.value)}`,
+  );
+
   await browserCdp.send('Runtime.evaluate', {
     returnByValue: true,
     expression: `window.__emitCloseCompose('draft-agent-1384-b')`,

@@ -54,6 +54,9 @@ function fakeEl(tag = 'div') {
       const list = listeners.get(type) ?? [];
       listeners.set(type, list.filter((f) => f !== fn));
     },
+    dispatchEvent: (ev) => {
+      for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+    },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => attrs.get(k) ?? null,
     append: (...nodes) => children.push(...nodes),
@@ -850,4 +853,149 @@ test('Row 1384: agent mail_draft / mail_open_compose / mail_send_preview open Co
     ),
     'discarding an active compose draft must emit close_compose',
   );
+});
+
+test('Row 1384 (Sol r2 P2): same-draft incoming agent update saves local dirty edits as a separate copy without clobbering agent draftVersion', async (t) => {
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => fakeEl(tag),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  t.after(() => {
+    globalThis.document = prevDocument;
+  });
+
+  const db = makeTempDb(t);
+  const actions = new MailActions({
+    db,
+    sync: {},
+    outbox: {
+      async enqueueAndSend(row) {
+        return { outboxId: row.id || 'out-same-draft', sent: true, status: 'sent' };
+      },
+      async dispatchOutboxRow(outboxId) {
+        return { outboxId, sent: true, status: 'sent' };
+      },
+    },
+    dns: null,
+    fetchFn: null,
+    log: null,
+  });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+    vaultAccountLabel: 'alice-mail',
+    imap: { host: 'imap.example.com', port: 993, tls: true },
+    smtp: { host: 'smtp.example.com', port: 465, tls: true },
+  });
+
+  // Agent creates draft D (v1) and Mail Compose opens it.
+  const v1 = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['bob@example.com'],
+    subject: 'Lunch v1',
+    textBody: 'Initial draft body',
+  });
+
+  const modalEl = fakeEl('div');
+  modalEl.classList.add('hidden');
+  const subjectInputEl = fakeEl('input');
+  const plainTextareaEl = fakeEl('textarea');
+  const composer = createComposerController({
+    modalEl,
+    titleEl: fakeEl('h2'),
+    identityBtnEl: fakeEl('button'),
+    identityMenuEl: fakeEl('div'),
+    toWrapEl: fakeEl('div'),
+    toInputEl: fakeEl('input'),
+    ccWrapEl: fakeEl('div'),
+    ccInputEl: fakeEl('input'),
+    bccWrapEl: fakeEl('div'),
+    bccInputEl: fakeEl('input'),
+    subjectInputEl,
+    modeToggleBtnEl: fakeEl('button'),
+    formatBarEl: fakeEl('div'),
+    plainTextareaEl,
+    htmlEditorEl: fakeEl('div'),
+    dropzoneEl: fakeEl('div'),
+    fileInputEl: fakeEl('input'),
+    attachmentsEl: fakeEl('div'),
+    readReceiptEl: fakeEl('input'),
+    scheduleInputEl: fakeEl('input'),
+    autosaveStatusEl: fakeEl('span'),
+    correspondentDatalistEl: fakeEl('datalist'),
+    saveDraftBtnEl: fakeEl('button'),
+    discardBtnEl: fakeEl('button'),
+    sendBtnEl: fakeEl('button'),
+    closeBtnEl: fakeEl('button'),
+    outboxModalEl: fakeEl('div'),
+    outboxListEl: fakeEl('div'),
+    outboxFlushBtnEl: fakeEl('button'),
+    outboxCloseBtnEl: fakeEl('button'),
+    callBackend: async (tool, input) => {
+      if (tool === 'mail_draft_get') return actions.mailDraftGet(input);
+      if (tool === 'mail_draft') return actions.mailDraft(input);
+      throw new Error(`unexpected tool ${tool}`);
+    },
+    callbacks: { getPreferences: () => ({}) },
+  });
+
+  const uiState = {
+    accounts: [{ id: 'acc-1', email: 'alice@example.com', displayName: 'Alice' }],
+    identities: [{ id: 'ident-1', accountId: 'acc-1', email: 'alice@example.com', displayName: 'Alice', isDefault: true }],
+    correspondents: [],
+  };
+  composer.open(uiState, { restoreDraft: actions.mailDraftGet({ draftId: v1.draftId }), title: 'Compose' });
+
+  // Person makes dirty local edits to draft D inside Compose without saving.
+  subjectInputEl.value = 'User local edit to D';
+  subjectInputEl.dispatchEvent({ type: 'input' });
+  plainTextareaEl.value = 'Keep my local text safe';
+  plainTextareaEl.dispatchEvent({ type: 'input' });
+
+  // Meanwhile, the agent updates the SAME draft D to v2.
+  const v2 = actions.mailDraft({
+    draftId: v1.draftId,
+    accountId: 'acc-1',
+    to: ['bob@example.com'],
+    subject: 'Lunch v2 (agent update)',
+    textBody: 'Updated by agent at 1pm',
+  });
+  assert.equal(v2.draftId, v1.draftId);
+  assert.equal(v2.draftVersion, 2);
+
+  // Incoming openDraftById(D) path: fetch D v2, preserve local dirty edits as a separate copy
+  // because activeDraftId === D, then open D v2.
+  const hydratedV2 = actions.mailDraftGet({ draftId: v2.draftId });
+  const saveAsCopy = composer.getActiveDraftId() === v2.draftId;
+  assert.equal(saveAsCopy, true);
+  const preserved = await composer.requestClose({ saveAsCopy });
+  assert.equal(preserved, true);
+  composer.open(uiState, { restoreDraft: hydratedV2, title: 'Compose' });
+
+  // 1. Draft D in SQLite is still at v2 with the agent's exact content (never overwritten!).
+  const storedD = actions.mailDraftGet({ draftId: v2.draftId });
+  assert.equal(storedD.draftVersion, 2);
+  assert.equal(storedD.subject, 'Lunch v2 (agent update)');
+  assert.equal(storedD.textBody, 'Updated by agent at 1pm');
+
+  // 2. Compose displays D v2 cleanly.
+  assert.equal(composer.getActiveDraftId(), v2.draftId);
+  assert.equal(subjectInputEl.value, 'Lunch v2 (agent update)');
+  assert.equal(plainTextareaEl.value, 'Updated by agent at 1pm');
+
+  // 3. The person's dirty local edits were preserved in a separate draft row (never lost!).
+  const allDrafts = db.listDrafts('acc-1');
+  assert.equal(allDrafts.length, 2, 'must preserve local dirty edits as a second draft');
+  const localCopy = allDrafts.find((d) => d.id !== v2.draftId);
+  assert.ok(localCopy, 'expected separate local copy draft');
+  const hydratedCopy = actions.mailDraftGet({ draftId: localCopy.id });
+  assert.equal(hydratedCopy.subject, 'User local edit to D');
+  assert.equal(hydratedCopy.textBody, 'Keep my local text safe');
+
+  // 4. Agent sending v2's sendSnapshot succeeds with ZERO DRAFT_VERSION_MISMATCH!
+  const sent = await actions.mailSend(v2.sendSnapshot);
+  assert.equal(sent.sent, true);
 });

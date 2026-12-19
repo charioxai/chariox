@@ -555,7 +555,7 @@ export function createComposerController({
     }
   }
 
-  function buildDraftInput(preferences = {}) {
+  function buildDraftInput(preferences = {}, { omitDraftId = false } = {}) {
     const ident = selectedIdentity;
     if (!ident) throw new Error('Add an account before composing.');
     const textBody = isHtmlMode
@@ -564,7 +564,7 @@ export function createComposerController({
     const htmlBody = isHtmlMode ? (htmlEditorEl?.innerHTML || '') : undefined;
 
     const payload = {
-      ...(activeDraftId ? { draftId: activeDraftId } : {}),
+      ...(!omitDraftId && activeDraftId ? { draftId: activeDraftId } : {}),
       accountId: ident.accountId,
       identityId: ident.id,
       openCompose: false,
@@ -602,10 +602,10 @@ export function createComposerController({
     return payload;
   }
 
-  async function saveDraft({ silent = false } = {}) {
+  async function saveDraft({ silent = false, asCopy = false } = {}) {
     try {
       const prefs = callbacks.getPreferences?.() ?? {};
-      const input = buildDraftInput(prefs);
+      const input = buildDraftInput(prefs, { omitDraftId: asCopy });
       if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
       const res = await callBackend('mail_draft', input);
       activeDraftId = res.draftId;
@@ -805,11 +805,11 @@ export function createComposerController({
     );
   }
 
-  async function requestClose() {
+  async function requestClose({ saveAsCopy = false } = {}) {
     if (!isOpen) return true;
     if (dirty && hasUnsavedContent()) {
       try {
-        await saveDraft({ silent: false });
+        await saveDraft({ silent: false, asCopy: saveAsCopy });
       } catch (err) {
         if (autosaveStatusEl) {
           autosaveStatusEl.textContent = `Could not save draft (${err?.message || 'error'}). Keep editing or Discard.`;

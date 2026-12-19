@@ -988,7 +988,8 @@ async function openDraftById(draftId, { title = null } = {}) {
     return false;
   }
   if (composer.isOpen()) {
-    const preserved = await composer.requestClose();
+    const saveAsCopy = composer.getActiveDraftId() === draftId;
+    const preserved = await composer.requestClose({ saveAsCopy });
     if (!preserved) return false;
   }
   composer.open(state, { restoreDraft: hydrated, title });
