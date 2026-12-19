@@ -168,6 +168,8 @@ export function createMessageListView({
   let searchDebounce = null;
   let renderSeq = 0;
   let pendingFrameId = null;
+  let renderedListKey = null;
+  let renderedRowCount = 0;
 
   function cancelPendingHydration() {
     renderSeq += 1;
@@ -320,6 +322,17 @@ export function createMessageListView({
     cancelPendingHydration();
     const seq = renderSeq;
 
+    const sf = state.searchFilters || {};
+    const listKey = [
+      state.unifiedInbox ? 'unified' : (state.selectedAccountId || ''),
+      state.selectedFolder || '',
+      state.quickFilter || 'all',
+      sf.rawQuery || '',
+      sf.from || '',
+      sf.to || '',
+      sf.includeServer ? '1' : '0',
+    ].join('\0');
+
     if (items.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'list-empty';
@@ -327,6 +340,8 @@ export function createMessageListView({
         ? 'No messages match your search.'
         : 'No messages in this folder.';
       listEl.replaceChildren(empty);
+      renderedListKey = listKey;
+      renderedRowCount = 0;
       return;
     }
 
@@ -464,15 +479,39 @@ export function createMessageListView({
       return li;
     }
 
-    if (items.length <= INITIAL_VISIBLE_ROWS || !scheduleFrame) {
+    // Preserve the already-rendered scroll range on same-view rerenders (checkbox
+    // selection, opening a conversation, refreshes) so replacing children never
+    // shrinks scrollHeight and clamps scrollTop. Use two-stage first paint only
+    // for initial population or folder/filter switches.
+    const sameListView = renderedListKey !== null && renderedListKey === listKey && renderedRowCount > 0;
+    const prevScrollTop = sameListView ? Number(listEl.scrollTop || 0) : 0;
+    const syncCount = sameListView
+      ? Math.min(items.length, Math.max(INITIAL_VISIBLE_ROWS, renderedRowCount))
+      : Math.min(items.length, INITIAL_VISIBLE_ROWS);
+
+    if (syncCount >= items.length || !scheduleFrame) {
       listEl.replaceChildren(...items.map(buildRow));
+      renderedListKey = listKey;
+      renderedRowCount = items.length;
+      if (sameListView && prevScrollTop > 0) {
+        listEl.scrollTop = prevScrollTop;
+      } else if (!sameListView && listEl.scrollTop) {
+        listEl.scrollTop = 0;
+      }
       return;
     }
 
     // Two-stage first paint: commit the visible rows immediately, then hydrate
     // off-screen rows in bounded rAF chunks guarded by renderSeq.
-    listEl.replaceChildren(...items.slice(0, INITIAL_VISIBLE_ROWS).map(buildRow));
-    let cursor = INITIAL_VISIBLE_ROWS;
+    listEl.replaceChildren(...items.slice(0, syncCount).map(buildRow));
+    renderedListKey = listKey;
+    renderedRowCount = syncCount;
+    if (sameListView && prevScrollTop > 0) {
+      listEl.scrollTop = prevScrollTop;
+    } else if (!sameListView && listEl.scrollTop) {
+      listEl.scrollTop = 0;
+    }
+    let cursor = syncCount;
     const hydrateNext = () => {
       pendingFrameId = null;
       if (seq !== renderSeq) return;
@@ -485,6 +524,7 @@ export function createMessageListView({
         listEl.append(...batch);
       }
       cursor = end;
+      renderedRowCount = cursor;
       if (cursor < items.length) {
         pendingFrameId = scheduleFrame(hydrateNext);
       }
