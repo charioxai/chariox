@@ -463,9 +463,99 @@ fn recordings_are_bounded_and_ordered() {
         }
     };
     assert_eq!(outcome, AudioError::TooLong);
+    let preserved = uploads
+        .take(OWNER, "a")
+        .expect("hitting the two-minute limit preserves captured audio for transcription");
+    assert_eq!(
+        preserved.len(),
+        crate::local::DICTATION_MAX_AUDIO_BYTES,
+        "upload is capped cleanly at DICTATION_MAX_AUDIO_BYTES without discarding speech"
+    );
+}
+
+#[tokio::test]
+async fn row_1422_oversized_dictation_preserves_captured_audio_for_transcription() {
+    let dir = crate::test_temp_dir::TestTempDir::new("dictation-row1422-limit");
+    std::fs::write(dir.path().join("model.bin"), MODEL_BYTES).unwrap();
+    let (svc, engine) = service(
+        dir.path(),
+        spec_for("http://127.0.0.1:9/m".into(), MODEL_BYTES),
+        "captured before limit",
+    );
+    svc.handle_with_vault(
+        OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Local,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Stream chunks up to and past the 120-second cap (DICTATION_MAX_AUDIO_BYTES).
+    let chunk_samples = 100_000; // 200,000 bytes (< 256 KiB chunk cap)
+    let chunk_bytes = chunk_samples * 2;
+    let chunk_b64 = pcm_base64(chunk_samples);
+    let mut offset = 0u64;
+    let mut saw_too_long = false;
+    while offset <= crate::local::DICTATION_MAX_AUDIO_BYTES as u64 {
+        match svc
+            .handle_with_vault(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "long-rec".into(),
+                    offset,
+                    pcm_base64: chunk_b64.clone(),
+                },
+                None,
+            )
+            .await
+        {
+            Ok(DictationResult::AudioAccepted { received_bytes, .. }) => {
+                offset = received_bytes;
+            }
+            Err(error) => {
+                assert_eq!(code(error), "dictation_audio_too_long");
+                saw_too_long = true;
+                break;
+            }
+            other => panic!("unexpected append result: {other:?}"),
+        }
+    }
     assert!(
-        uploads.take(OWNER, "a").is_err(),
-        "an oversized recording is discarded"
+        saw_too_long,
+        "append past two minutes must report dictation_audio_too_long"
+    );
+    assert!(
+        offset + chunk_bytes as u64 > crate::local::DICTATION_MAX_AUDIO_BYTES as u64,
+        "overflow happened right at the two-minute boundary"
+    );
+
+    // Transcribing the upload immediately afterward must succeed with the full two-minute prefix preserved.
+    let transcript = svc
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "long-rec".into(),
+                context: None,
+            },
+            None,
+        )
+        .await
+        .expect("captured audio up to the two-minute limit must still transcribe");
+    assert_eq!(
+        transcript,
+        DictationResult::Transcript {
+            text: "captured before limit".into(),
+            language: "en".into(),
+        }
+    );
+    let heard = engine.heard.lock().unwrap();
+    assert_eq!(heard.len(), 1);
+    assert!(
+        heard[0].0 >= crate::local::DICTATION_MAX_AUDIO_BYTES / 2,
+        "engine must receive the full preserved two-minute recording (got {} samples)",
+        heard[0].0
     );
 }
 
