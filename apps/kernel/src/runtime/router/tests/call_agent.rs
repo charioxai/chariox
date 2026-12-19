@@ -3798,6 +3798,14 @@ fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_re
     rig.until("agent handoff disclosure spoken", || {
         !rig.spoken().is_empty()
     });
+    if let Some(conv) = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .conversation(&ringing.call_id)
+    {
+        conv.note("Segment one note before person takeover.");
+    }
 
     // Person takes the call back cleanly.
     let CallResult::Call { call: taken, .. } = rig.call(CallCommand::TakeOver {
@@ -3807,4 +3815,115 @@ fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_re
     };
     assert_eq!(taken.handler, CallHandler::Person);
     assert_eq!(taken.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    // Complete the stub call agent's first-segment turn after TakeOver so it is idle again.
+    rig.harness.with_app_mut(|app| {
+        app.prompt_owner_complete_active_prompt_only(&rig.session_id, &rig.agent_id)
+            .expect("complete first-segment call prompt");
+    });
+
+    let CallResult::Call {
+        lines: after_take_over,
+        ..
+    } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    })
+    else {
+        panic!("expected Read reply");
+    };
+    let cursor = after_take_over
+        .last()
+        .expect("segment 1 transcript must be non-empty")
+        .seq;
+    let spoken_before_second = rig.spoken().len();
+
+    // Person hands the call back to the assistant a second time: earlier transcript must survive
+    // live reads (including incremental after_seq) and persisted history after hangup.
+    let CallResult::Call {
+        call: handed_again, ..
+    } = rig.call(CallCommand::HandToAgent {
+        call_id: ringing.call_id.clone(),
+        instruction: "Wrap up and note the preferred callback time.".into(),
+    })
+    else {
+        panic!("expected Call reply");
+    };
+    assert!(matches!(handed_again.handler, CallHandler::Agent { .. }));
+    rig.until("second agent handoff disclosure spoken", || {
+        rig.spoken().len() > spoken_before_second
+    });
+    if let Some(conv) = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .conversation(&ringing.call_id)
+    {
+        conv.note("Segment two note after second handoff.");
+    }
+
+    let CallResult::Call {
+        lines: delta_lines, ..
+    } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: cursor,
+    })
+    else {
+        panic!("expected Read reply");
+    };
+    assert!(
+        delta_lines
+            .iter()
+            .any(|line| line.text == "Segment two note after second handoff."),
+        "incremental Read(after_seq={cursor}) must deliver segment 2 lines: {delta_lines:?}"
+    );
+    assert!(
+        delta_lines.iter().all(|line| line.seq > cursor),
+        "segment 2 lines must stay strictly above pre-handoff cursor {cursor}: {delta_lines:?}"
+    );
+
+    let CallResult::Call { call: hung_up, .. } = rig.call(CallCommand::Hangup {
+        call_id: ringing.call_id.clone(),
+    }) else {
+        panic!("expected Hangup reply");
+    };
+    assert!(matches!(hung_up.state, CallState::Ended { .. }));
+
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("expected History reply");
+    };
+    assert!(
+        calls.iter().any(|row| row.call_id == ringing.call_id),
+        "ended call must appear in persisted history: {calls:?}"
+    );
+
+    let CallResult::Call {
+        lines: persisted_lines,
+        ..
+    } = rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    })
+    else {
+        panic!("expected persisted Read reply");
+    };
+    assert!(
+        persisted_lines
+            .windows(2)
+            .all(|pair| pair[0].seq < pair[1].seq),
+        "persisted transcript sequences must be strictly monotonic: {persisted_lines:?}"
+    );
+    for expected in [
+        "Segment one note before person takeover.",
+        "The person took over the call.",
+        "The person handed the call to the assistant.",
+        "Segment two note after second handoff.",
+    ] {
+        assert!(
+            persisted_lines.iter().any(|line| line.text == expected),
+            "persisted transcript must keep {expected:?}: {persisted_lines:?}"
+        );
+    }
 }

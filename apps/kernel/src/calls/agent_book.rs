@@ -870,6 +870,10 @@ impl CallService {
         // Detach any active remote client audio stream before the agent takes ownership of the line.
         self.stop_remote_audio(call_id, "handed_to_agent");
         let conversation = self.new_conversation(call_id, &binding, &plan);
+        // Preserve transcript lines, monotonic sequence numbers, and recorded tools across repeated handoffs.
+        if let Some(prior) = self.conversation(call_id) {
+            conversation.carry_transcript_from(&prior);
+        }
         let greeting = greeting(
             tracked.snapshot.direction,
             binding.opening.as_deref(),

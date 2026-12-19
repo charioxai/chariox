@@ -53,6 +53,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/peer-workflow-start-1040.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/workflow-node-ran-on-1028.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/workflow-registry-source-1041.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/voice-conversation-1041.json",
   "apps/kernel/src/agent_move/protocol-639-241.json",
   "fixtures/cross-room-cards-protocol.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/room-list-1011.json",

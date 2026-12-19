@@ -1037,6 +1037,8 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
     );
     phone.until_spoken("I'm taking over from here.").await;
     phone.until_quiet(&conversation).await;
+    conversation.note("First segment note: caller asked for callback.");
+    conversation.record_tool("chariox.call.note");
 
     // Duplicate hand_to_agent while already agent-handled must be refused cleanly.
     let dup = phone
@@ -1058,9 +1060,14 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
         phone.bridge.audio_use(&modem_call_id),
         Some(CallAudioUse::Person)
     );
+    let before_second_handoff = phone.service.lines(&call_id, 0);
+    let cursor = before_second_handoff
+        .last()
+        .expect("first segment must record transcript lines")
+        .seq;
 
-    // Handing back to the agent a second time must also succeed cleanly.
-    let (handed_again, _) = phone
+    // Handing back to the agent a second time must preserve earlier transcript lines and keep seq monotonic.
+    let (handed_again, conversation_two) = phone
         .service
         .hand_to_agent(
             &call_id,
@@ -1075,6 +1082,47 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
         Some(CallAudioUse::KernelVoice)
     );
     phone.until_spoken("I'm back on the line.").await;
+    conversation_two.note("Second segment note: confirmed callback number.");
+
+    let full_lines = phone.service.lines(&call_id, 0);
+    assert!(
+        full_lines.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+        "transcript sequence must stay strictly monotonic across repeated handoffs: {full_lines:?}"
+    );
+    for expected in [
+        "I'm taking over from here.",
+        "First segment note: caller asked for callback.",
+        "The person took over the call.",
+        "The person handed the call to the assistant.",
+        "I'm back on the line.",
+        "Second segment note: confirmed callback number.",
+    ] {
+        assert!(
+            full_lines.iter().any(|line| line.text.contains(expected)),
+            "expected {expected:?} in combined transcript: {full_lines:?}"
+        );
+    }
+    let incremental = phone.service.lines(&call_id, cursor);
+    assert!(
+        incremental
+            .iter()
+            .any(|line| line.text.contains("I'm back on the line.")),
+        "reader keeping pre-handoff cursor {cursor} must see segment 2 lines immediately: {incremental:?}"
+    );
+    assert!(
+        incremental.iter().any(|line| line
+            .text
+            .contains("Second segment note: confirmed callback number.")),
+        "reader keeping pre-handoff cursor {cursor} must see segment 2 notes: {incremental:?}"
+    );
+    assert!(
+        phone
+            .service
+            .agent_tools_used(&call_id)
+            .iter()
+            .any(|tool| tool == "chariox.call.note"),
+        "tools recorded in segment 1 must be preserved across repeated handoffs"
+    );
     phone.service.hangup(&call_id, person()).await.unwrap();
 }
 

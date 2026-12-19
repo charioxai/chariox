@@ -55,9 +55,9 @@ fn call_requests_refuse_unknown_fields() {
 }
 
 #[test]
-fn call_hand_to_agent_1041_round_trip() {
+fn call_hand_to_agent_1042_round_trip() {
     const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1042);
     };
     for request in [
         serde_json::json!({"Call": {"command": {"op": "hand_to_agent", "call_id": "call-1"}}}),
@@ -67,6 +67,19 @@ fn call_hand_to_agent_1041_round_trip() {
             serde_json::from_value(request.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), request);
     }
+}
+
+#[test]
+fn calls_wire_types_1042_contract_hash() {
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    // Any CallCommand or call wire-shape change in `types/calls.rs` must bump protocol & update this pin.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(include_str!("../../types/calls.rs"))),
+        "1dbfd0325e7b36f6ae85c900b6b9f42137fecab0ad39b2a3719a2a5a7a50980d"
+    );
 }
 
 #[test]
