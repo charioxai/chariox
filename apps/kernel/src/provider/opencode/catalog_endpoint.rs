@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::ports::resolve_opencode_catalog_port;
@@ -24,6 +25,10 @@ pub(in crate::provider) struct OpenCodeCatalogStartup {
 }
 
 impl OpenCodeCatalogStartup {
+    pub(in crate::provider) fn set_port(&mut self, port: u16) {
+        self.port = port;
+    }
+
     pub(in crate::provider) fn failure(
         self,
         status: Option<ExitStatus>,
@@ -41,10 +46,17 @@ impl OpenCodeCatalogStartup {
             },
         );
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        // OpenCode can report a generic ServeError for a failed bind.
+        // OpenCode can report a generic ServeError for a failed bind, including
+        // when the port is held by a non-listening outbound client or TIME_WAIT
+        // socket (where connect_timeout gets ECONNREFUSED, while bind gets AddrInUse).
         let address_in_use = address_in_use
-            || (stderr.lines().any(|line| line == "ServeError")
-                && TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok());
+            || (self.port > 0
+                && stderr.lines().any(|line| line == "ServeError")
+                && (TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok()
+                    || matches!(
+                        TcpListener::bind(address),
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+                    )));
         crate::logging::warn_with_fields(
             "opencode.catalog",
             "OpenCode catalog helper failed to start",
@@ -154,22 +166,18 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 )
                 .with_owner_user_id(&owner_user_id)
                 .with_provider_account_env(environment);
-                let launch = super::plan_opencode_launch(Some(&request))?;
-                let endpoint = launch.structured_endpoint.clone().ok_or_else(|| {
-                    DaemonError::LocalTransport {
-                        operation: "ensure_opencode_account_endpoint",
-                        message: "OpenCode account launch did not expose an endpoint".to_string(),
-                    }
-                })?;
+                let launch = super::plan_opencode_catalog_launch(&request)?;
+                let explicit_endpoint = launch.structured_endpoint.clone();
                 let startup = OpenCodeCatalogStartup {
                     executable: launch
                         .pty_program
                         .clone()
                         .expect("managed OpenCode executable"),
-                    port: endpoint
-                        .rsplit_once(':')
+                    port: explicit_endpoint
+                        .as_deref()
+                        .and_then(|endpoint| endpoint.rsplit_once(':'))
                         .and_then(|(_, port)| port.parse().ok())
-                        .expect("managed OpenCode port"),
+                        .unwrap_or(0),
                 };
                 let launch = crate::provider::apply_managed_provider_isolation(launch, &request)?;
                 #[cfg(target_os = "linux")]
@@ -181,21 +189,31 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 let mut command = crate::provider::command_from_provider_launch(launch)?;
                 command
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(if explicit_endpoint.is_some() {
+                        Stdio::null()
+                    } else {
+                        Stdio::piped()
+                    })
                     .stderr(Stdio::piped());
                 for name in crate::account_profile::provider_auth_env_vars("opencode") {
                     command.env_remove(name);
                 }
                 #[cfg(unix)]
                 apply_catalog_child_pre_exec(&mut command);
-                let mut endpoint = ManagedAccountEndpoint::spawn(endpoint, command, |error| {
-                    DaemonError::LocalTransport {
+                let mut endpoint = ManagedAccountEndpoint::spawn(
+                    explicit_endpoint.unwrap_or_default(),
+                    command,
+                    |error| DaemonError::LocalTransport {
                         operation: "ensure_opencode_account_endpoint",
                         message: format!(
                             "failed to start profile-specific OpenCode server: {error}"
                         ),
-                    }
-                })?;
+                    },
+                )?;
+                if endpoint.endpoint.is_empty() {
+                    endpoint.announced_endpoint =
+                        Some(capture_announced_opencode_endpoint(&mut endpoint.child));
+                }
                 endpoint.opencode_startup = Some(startup);
                 Ok(endpoint)
             },
@@ -308,6 +326,82 @@ fn endpoint_is_healthy(base_url: &str) -> bool {
     OpenCodeClient::new("catalog", base_url)
         .and_then(|client| client.check_health())
         .is_ok()
+}
+
+const MAX_ANNOUNCEMENT_LINE_BYTES: usize = 512;
+
+fn parse_announced_opencode_endpoint(line: &str) -> Option<String> {
+    let line = line.trim();
+    let rest = line.strip_prefix("opencode server listening on ")?;
+    let rest = rest.strip_prefix("http://")?;
+    let (host, port_str) = rest.rsplit_once(':')?;
+    let port_str = port_str.trim_end_matches('/');
+    let port: u16 = port_str.parse().ok().filter(|&port| port > 0)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host {
+        "127.0.0.1" | "localhost" | "0.0.0.0" => Some(format!("http://127.0.0.1:{port}")),
+        "::1" | "::" => Some(format!("http://[::1]:{port}")),
+        _ => None,
+    }
+}
+
+/// Reads `opencode serve`'s stdout until it announces its OS-assigned loopback
+/// listening URL, then continues draining stdout until EOF so the pipe buffer
+/// can never fill and stall the child. Never retains arbitrary provider output.
+fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<String>>> {
+    let announced = Arc::new(Mutex::new(None));
+    let Some(mut stdout) = child.stdout.take() else {
+        return announced;
+    };
+    let slot = announced.clone();
+    let _ = std::thread::Builder::new()
+        .name("opencode-catalog-stdout".to_string())
+        .spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            let mut line = Vec::<u8>::new();
+            let mut line_overflowed = false;
+            let mut found = false;
+            while let Ok(count) = stdout.read(&mut chunk) {
+                if count == 0 {
+                    break;
+                }
+                if found {
+                    continue;
+                }
+                for &byte in &chunk[..count] {
+                    if byte == b'\n' {
+                        if !line_overflowed {
+                            let text = String::from_utf8_lossy(&line);
+                            if let Some(url) = parse_announced_opencode_endpoint(&text) {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(url);
+                                }
+                                found = true;
+                                line.clear();
+                                break;
+                            }
+                        }
+                        line.clear();
+                        line_overflowed = false;
+                    } else if !line_overflowed {
+                        if line.len() < MAX_ANNOUNCEMENT_LINE_BYTES {
+                            line.push(byte);
+                        } else {
+                            line_overflowed = true;
+                        }
+                    }
+                }
+            }
+            if !found && !line_overflowed && !line.is_empty() {
+                let text = String::from_utf8_lossy(&line);
+                if let Some(url) = parse_announced_opencode_endpoint(&text) {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(url);
+                    }
+                }
+            }
+        });
+    announced
 }
 
 #[cfg(test)]
@@ -533,5 +627,232 @@ mod tests {
                 "serve"
             ]
         );
+    }
+
+    #[test]
+    fn row1427_catalog_launch_uses_dynamic_port_zero_by_default_and_honors_port_range() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root = crate::test_support::TestWorktree::new("opencode-catalog-port-zero");
+        let fake_bin = root.path().join("opencode");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let prev_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
+        let prev_range = std::env::var_os("CHARIOX_OPENCODE_PORT_RANGE");
+        let prev_port = std::env::var_os("CHARIOX_OPENCODE_PORT");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &fake_bin);
+        std::env::remove_var("CHARIOX_OPENCODE_PORT_RANGE");
+        std::env::set_var("CHARIOX_OPENCODE_PORT", "43210");
+
+        let request = crate::provider::LaunchProviderRequest::new(
+            "provider-account",
+            "opencode",
+            "opencode",
+            "default",
+            "default",
+        );
+        let dynamic = super::super::plan_opencode_catalog_launch_unlocked(&request)
+            .expect("dynamic catalog launch should resolve");
+        assert_eq!(
+            dynamic.pty_args,
+            vec!["serve", "--hostname", "127.0.0.1", "--port", "0"]
+        );
+        assert_eq!(dynamic.structured_endpoint, None);
+
+        let reserved_port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::env::set_var(
+            "CHARIOX_OPENCODE_PORT_RANGE",
+            format!("{reserved_port}-{reserved_port}"),
+        );
+        let ranged = super::super::plan_opencode_catalog_launch_unlocked(&request)
+            .expect("ranged catalog launch should resolve");
+        assert_eq!(
+            ranged.pty_args,
+            vec![
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &reserved_port.to_string(),
+            ]
+        );
+        assert_eq!(
+            ranged.structured_endpoint.as_deref(),
+            Some(format!("http://127.0.0.1:{reserved_port}").as_str())
+        );
+
+        match prev_bin {
+            Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),
+            None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
+        }
+        match prev_range {
+            Some(v) => std::env::set_var("CHARIOX_OPENCODE_PORT_RANGE", v),
+            None => std::env::remove_var("CHARIOX_OPENCODE_PORT_RANGE"),
+        }
+        match prev_port {
+            Some(v) => std::env::set_var("CHARIOX_OPENCODE_PORT", v),
+            None => std::env::remove_var("CHARIOX_OPENCODE_PORT"),
+        }
+    }
+
+    #[test]
+    fn row1427_parse_announced_opencode_endpoint_accepts_loopback_and_rejects_external() {
+        assert_eq!(
+            parse_announced_opencode_endpoint(
+                "opencode server listening on http://127.0.0.1:43210\n"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:43210")
+        );
+        assert_eq!(
+            parse_announced_opencode_endpoint(
+                "opencode server listening on http://localhost:4096\r\n"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:4096")
+        );
+        assert_eq!(
+            parse_announced_opencode_endpoint("opencode server listening on http://[::1]:4096")
+                .as_deref(),
+            Some("http://[::1]:4096")
+        );
+        assert_eq!(
+            parse_announced_opencode_endpoint("opencode server listening on http://127.0.0.1:0"),
+            None
+        );
+        assert_eq!(
+            parse_announced_opencode_endpoint(
+                "opencode server listening on http://evil.example:4096"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_announced_opencode_endpoint(
+                "Warning: OPENCODE_SERVER_PASSWORD is not set; server is unsecured."
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn row1427_serve_error_on_non_listening_ephemeral_client_port_is_classified_as_address_in_use()
+    {
+        // Hold an ephemeral port with a connected outbound client socket (NOT a listener):
+        // connect_timeout gets ECONNREFUSED, while TcpListener::bind gets AddrInUse.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(server_addr).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        assert!(
+            TcpStream::connect_timeout(
+                &SocketAddr::from((Ipv4Addr::LOCALHOST, client_port)),
+                Duration::from_millis(50),
+            )
+            .is_err(),
+            "outbound client ephemeral port must not accept incoming TCP connections"
+        );
+
+        let mut child = crate::process_spawn::command("sh")
+            .args([
+                "-c",
+                "printf '\\033[91m\\033[1mError: \\033[0mUnexpected error\\n\\nServeError\\n' >&2; exit 1",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let diagnostic = ProviderStartupDiagnostic::capture(&mut child, true);
+        let status = child.wait().unwrap();
+        let err = OpenCodeCatalogStartup {
+            executable: "opencode-test-missing".to_string(),
+            port: client_port,
+        }
+        .failure(Some(status), &diagnostic);
+        assert_eq!(
+            message(err),
+            format!(
+                "Another program is using port {client_port}. Retry to start OpenCode on a free port."
+            )
+        );
+        drop(client);
+    }
+
+    #[test]
+    fn row1427_account_endpoints_discovers_announced_port_and_drains_large_stdout() {
+        use std::io::Write as _;
+
+        // Local stub server answering GET /global/health with {"healthy":true}.
+        let health_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let health_port = health_listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = stop_server.clone();
+        health_listener.set_nonblocking(true).unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !stop_clone.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                match health_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0_u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"healthy":true,"version":"1.19.0"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoints = AccountEndpoints::new("opencode.catalog.test");
+        let resolved = endpoints
+            .ensure(
+                "owner\0default".to_string(),
+                endpoint_is_healthy,
+                Duration::from_secs(5),
+                move || {
+                    let mut command = crate::process_spawn::command("sh");
+                    command
+                        .args([
+                            "-c",
+                            &format!(
+                                "printf 'Warning: OPENCODE_SERVER_PASSWORD is not set; server is unsecured.\\n'; \
+                                 printf 'opencode server listening on http://127.0.0.1:{health_port}\\n'; \
+                                 head -c 131072 /dev/zero | tr '\\0' 'x'; \
+                                 sleep 30"
+                            ),
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    let mut ep = ManagedAccountEndpoint::spawn(String::new(), command, |error| {
+                        DaemonError::LocalTransport {
+                            operation: "test_spawn",
+                            message: error.to_string(),
+                        }
+                    })?;
+                    ep.announced_endpoint =
+                        Some(capture_announced_opencode_endpoint(&mut ep.child));
+                    Ok(ep)
+                },
+            )
+            .expect("dynamic announced endpoint should become healthy");
+        assert_eq!(resolved, format!("http://127.0.0.1:{health_port}"));
+
+        endpoints.shutdown();
+        stop_server.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server_thread.join();
     }
 }
