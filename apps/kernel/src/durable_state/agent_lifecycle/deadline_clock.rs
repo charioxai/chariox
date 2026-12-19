@@ -1,7 +1,8 @@
 //! A deadline measures kernel uptime: the time a kernel is stopped is not counted.
 //!
-//! The deadline tick leaves a heartbeat while any deadline is armed. A starting kernel
-//! moves every armed deadline later by the time since that heartbeat.
+//! Arming a deadline, coarse heartbeats while a deadline is armed, and graceful
+//! shutdown leave a heartbeat. A starting kernel moves every armed deadline
+//! later by the time since that heartbeat.
 use super::*;
 use crate::local::AgentDeadlineState;
 

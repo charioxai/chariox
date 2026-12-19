@@ -117,6 +117,44 @@ pub(crate) mod workflow_runtime;
 
 pub(crate) const QUIESCENCE_STATE_SNAPSHOT_KIND: &str = "managed_kernel.quiescence.changed";
 
+#[derive(Debug, Default)]
+struct DurableEventWriteTracker {
+    latest_sequence: AtomicU64,
+    written: tokio::sync::Notify,
+}
+
+impl DurableEventWriteTracker {
+    fn with_initial_sequence(sequence: u64) -> Self {
+        Self {
+            latest_sequence: AtomicU64::new(sequence),
+            written: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn latest_sequence(&self) -> u64 {
+        self.latest_sequence.load(Ordering::Acquire)
+    }
+
+    fn record(&self, sequence: u64) {
+        if sequence > 0 {
+            let previous = self.latest_sequence.fetch_max(sequence, Ordering::AcqRel);
+            if sequence > previous {
+                self.written.notify_waiters();
+            }
+        }
+    }
+
+    fn sync_from_connection(&self, connection: &Connection) {
+        if let Ok(sequence) = connection.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM durable_state_events",
+            [],
+            |row| row.get::<_, i64>(0),
+        ) {
+            self.record(sequence.max(0) as u64);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DurableKernelStateStore {
     path: PathBuf,
@@ -124,7 +162,11 @@ pub struct DurableKernelStateStore {
     writer: Arc<DurableStateWriter>,
     workflow_runtime_transition_lock: Arc<Mutex<()>>,
     app_wake_changed: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    app_wake_poll_count: Arc<AtomicU64>,
     agent_lifecycle_committed: Arc<tokio::sync::Notify>,
+    event_writes: Arc<DurableEventWriteTracker>,
+    deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
     appended_events: tokio::sync::broadcast::Sender<DurableStateEvent>,
     _owner: Option<Arc<owner::OwnerLease>>,
     workflow_history_authority: workflow_invocation_provenance::WorkflowHistoryAuthority,
@@ -723,8 +765,29 @@ impl DurableKernelStateStore {
             operation: "durable_state.acquire_choices",
             message: error.to_string(),
         })?;
+        let initial_event_sequence: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM durable_state_events",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.initial_event_sequence",
+                message: error.to_string(),
+            })?;
+        let event_writes = Arc::new(DurableEventWriteTracker::with_initial_sequence(
+            initial_event_sequence.max(0) as u64,
+        ));
+        let deadline_clock = Arc::new(agent_lifecycle::DeadlineClockState::initialize(
+            &connection,
+        )?);
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
-        let writer = DurableStateWriter::start(&path, Arc::clone(&outside_followed))?;
+        let writer = DurableStateWriter::start(
+            &path,
+            Arc::clone(&outside_followed),
+            Arc::clone(&event_writes),
+            Arc::clone(&deadline_clock),
+        )?;
         connection
             .pragma_update(None, "query_only", true)
             .map_err(|error| DaemonError::LocalTransport {
@@ -737,7 +800,11 @@ impl DurableKernelStateStore {
             writer: Arc::new(writer),
             workflow_runtime_transition_lock: Arc::new(Mutex::new(())),
             app_wake_changed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            app_wake_poll_count: Arc::new(AtomicU64::new(0)),
             agent_lifecycle_committed: Arc::new(tokio::sync::Notify::new()),
+            event_writes,
+            deadline_clock,
             appended_events: tokio::sync::broadcast::channel(APPENDED_EVENT_BACKLOG).0,
             _owner: None,
             workflow_history_authority: Default::default(),
@@ -748,6 +815,37 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
         })
+    }
+
+    pub(crate) fn committed_event_sequence(&self) -> u64 {
+        self.event_writes.latest_sequence()
+    }
+
+    pub(crate) async fn wait_for_event_written_after(&self, seen_sequence: u64) {
+        loop {
+            let notified = self.event_writes.written.notified();
+            tokio::pin!(notified);
+            // Register interest before checking the atomic so a commit between
+            // the check and await cannot be missed.
+            notified.as_mut().enable();
+            if self.committed_event_sequence() > seen_sequence {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn has_agent_deadlines(&self) -> bool {
+        self.deadline_clock.has_deadlines()
+    }
+
+    pub(crate) fn last_deadline_clock_beat_ms(&self) -> u64 {
+        self.deadline_clock.last_beat_ms()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app_wake_poll_count(&self) -> u64 {
+        self.app_wake_poll_count.load(Ordering::Acquire)
     }
 
     pub fn append_event(
@@ -1726,6 +1824,8 @@ impl DurableStateWriter {
     fn start(
         path: &Path,
         outside_followed: Arc<agent_lifecycle::outside::Followed>,
+        event_writes: Arc<DurableEventWriteTracker>,
+        deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
     ) -> Result<Self, DaemonError> {
         let connection = sync_timing::open(path).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.open_writer",
@@ -1753,6 +1853,8 @@ impl DurableStateWriter {
                     worker_health,
                     agent_faults,
                     outside_followed,
+                    event_writes,
+                    deadline_clock,
                 )
             })
             .map_err(|error| DaemonError::LocalTransport {
@@ -1914,6 +2016,8 @@ fn run_durable_writer(
         health,
         agent_lifecycle::faults::AgentFaults::default(),
         Default::default(),
+        Default::default(),
+        Default::default(),
     )
 }
 
@@ -1923,6 +2027,8 @@ fn run_durable_writer_with(
     health: Arc<DurableWriterHealth>,
     agent_faults: agent_lifecycle::faults::AgentFaults,
     outside_followed: Arc<agent_lifecycle::outside::Followed>,
+    event_writes: Arc<DurableEventWriteTracker>,
+    deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
 ) {
     struct MarkStopped(Arc<DurableWriterHealth>);
     impl Drop for MarkStopped {
@@ -2059,11 +2165,13 @@ fn run_durable_writer_with(
                     *request,
                     &agent_faults,
                     &outside_followed,
+                    &deadline_clock,
                 ) {
                     health.fatal.store(true, Ordering::Release);
                     health.stopped_uncertain.store(true, Ordering::Release);
                     break;
                 }
+                event_writes.sync_from_connection(&connection);
                 continue;
             }
             DurableWriterRequest::StorageMaintenance(request) => {
@@ -2125,6 +2233,7 @@ fn run_durable_writer_with(
                     health.stop_uncertain("workflow_gate");
                     break;
                 }
+                event_writes.sync_from_connection(&connection);
                 continue;
             }
             DurableWriterRequest::AppEventQueue(request) => {
@@ -2173,7 +2282,7 @@ fn run_durable_writer_with(
         });
         let records = batch.len();
         let commit_started_at = Instant::now();
-        commit_durable_write_batch(&mut connection, batch, &health);
+        commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
         crate::runtime::perf_timing::record_durable_commit(
             records,
             commit_started_at.duration_since(received_at).as_micros(),
@@ -2200,6 +2309,7 @@ fn commit_durable_write_batch(
     connection: &mut Connection,
     batch: Vec<DurableWriteRequest>,
     health: &DurableWriterHealth,
+    event_writes: &DurableEventWriteTracker,
 ) {
     if health.fatal.load(Ordering::Acquire) {
         send_durable_batch_error(
@@ -2471,6 +2581,19 @@ fn commit_durable_write_batch(
         return;
     }
     let batch_len = batch.len() as u64;
+    let max_event_sequence = batch
+        .iter()
+        .zip(&results)
+        .filter_map(|(request, &sequence)| match request.operation {
+            DurableWriteOperation::Event { .. }
+            | DurableWriteOperation::QuiescenceSnapshotEvent { .. }
+            | DurableWriteOperation::WorkflowRuntimeTransition { .. }
+            | DurableWriteOperation::SessionDelete { .. } => Some(sequence),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    event_writes.record(max_event_sequence);
     health.committed_batches.fetch_add(1, Ordering::AcqRel);
     health
         .committed_records
