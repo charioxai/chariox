@@ -96,7 +96,72 @@ def test_kiosk_start_loopback_probe_policy():
     assert not is_loopback_http("https://staging.chariox.com/terminal")
 
 
+def test_kiosk_start_ticket_refresh_and_backoff():
+    """Execute the real _refresh_local_ui_url and _retry_delay_secs helpers from kiosk-start."""
+    import ast
+    from urllib.parse import parse_qs
+
+    source = KIOSK_START.read_text()
+    tree = ast.parse(source)
+    ns = {"os": os, "subprocess": subprocess, "urlsplit": urlsplit, "parse_qs": parse_qs}
+    wanted = {"_RETRY_BACKOFF_SECS", "_is_loopback_http_url", "_retry_delay_secs", "_refresh_local_ui_url"}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets):
+            exec(compile(ast.Module([node], []), str(KIOSK_START), "exec"), ns)
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted:
+            exec(compile(ast.Module([node], []), str(KIOSK_START), "exec"), ns)
+
+    retry_delay = ns["_retry_delay_secs"]
+    refresh = ns["_refresh_local_ui_url"]
+    assert [retry_delay(n) for n in (1, 2, 3, 4, 5, 10)] == [2, 5, 10, 15, 15, 15]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        bin_dir = home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        counter = home / "count"
+        counter.write_text("0")
+        fake_kernel = bin_dir / "chariox-kernel"
+        fake_kernel.write_text(
+            "#!/bin/sh\n"
+            f'n=$(( $(cat "{counter}") + 1 ))\n'
+            f'printf "%s" "$n" > "{counter}"\n'
+            "inset=\n"
+            'while [ $# -gt 0 ]; do\n'
+            '  if [ "$1" = "--top-inset" ]; then inset="&top_inset=$2"; shift; fi\n'
+            "  shift\n"
+            "done\n"
+            'printf "http://127.0.0.1:$((45000 + n))/terminal?local_ui=1&kiosk=1%s&machine=kernel-phone#local_ui_ticket=fresh-$n\\n" "$inset"\n'
+        )
+        fake_kernel.chmod(0o755)
+
+        stale = "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&local_wifi=1&machine=kernel-phone#local_ui_ticket=old-1"
+        fresh1 = refresh(stale, home=str(home))
+        assert fresh1 == "http://127.0.0.1:45001/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone&local_wifi=1#local_ui_ticket=fresh-1", fresh1
+        fresh2 = refresh(fresh1, home=str(home))
+        assert fresh2 == "http://127.0.0.1:45002/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone&local_wifi=1#local_ui_ticket=fresh-2", fresh2
+        assert fresh2 != fresh1
+
+        # Non-loopback URLs are untouched and never invoke chariox-kernel.
+        cloud = "https://staging.chariox.com/terminal?kiosk=1"
+        assert refresh(cloud, home=str(home)) == cloud
+        assert counter.read_text() == "2"
+
+        # Invalid/non-loopback output from binary is ignored safely.
+        fake_kernel.write_text("#!/bin/sh\necho https://evil.example/terminal\n")
+        assert refresh(fresh2, home=str(home)) == fresh2
+
+
+def test_lockdown_url_allowlist_has_no_invalid_port_wildcard():
+    lockdown = (REPO / "devices/oneplus6/lockdown.sh").read_text()
+    assert 'policy["URLAllowlist"] = [site, "http://127.0.0.1", "ws://127.0.0.1", *sign_in, *extra]' in lockdown
+    assert 'policy["URLAllowlist"] = [site, "http://127.0.0.1:*"' not in lockdown
+    assert 'app_origin = [f"{app.scheme}://{app.netloc}", "http://127.0.0.1:*"]' in lockdown
+
+
 if __name__ == "__main__":
     test_local_ui_preferred_when_bundle_present()
     test_kiosk_start_loopback_probe_policy()
-    print("PASS local-ui-launch-test.py (2/2)")
+    test_kiosk_start_ticket_refresh_and_backoff()
+    test_lockdown_url_allowlist_has_no_invalid_port_wildcard()
+    print("PASS local-ui-launch-test.py (4/4)")
