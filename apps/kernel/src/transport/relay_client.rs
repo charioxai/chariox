@@ -54,7 +54,7 @@ mod events;
 mod incoming_envelopes;
 mod incoming_tasks;
 mod kernel_resources;
-mod local_browser;
+pub(crate) mod local_browser;
 mod ui_surface;
 pub(crate) use local_browser::paired_cloud_origin;
 mod metadata_client;
