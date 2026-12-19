@@ -15,6 +15,10 @@ use std::time::Duration;
 const NODE: &str = "PipeWire:Interface:Node";
 const DEVICE: &str = "PipeWire:Interface:Device";
 const METADATA: &str = "PipeWire:Interface:Metadata";
+/// Bounded retries for transient `wpctl`/`pw-dump` lookups while WirePlumber tears down and
+/// recreates ALSA nodes during a `HiFi <-> Voice Call` profile switch.
+const PROFILE_SWITCH_RETRIES: usize = 3;
+const PROFILE_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// What a machine without sound control is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +180,23 @@ impl Sound {
     }
 
     async fn status(&self) -> Result<SoundState, DaemonError> {
+        let mut last_err = None;
+        for attempt in 0..PROFILE_SWITCH_RETRIES {
+            match self.status_once().await {
+                Ok(state) => return Ok(state),
+                Err(error)
+                    if is_sound_unavailable(&error) && attempt + 1 < PROFILE_SWITCH_RETRIES =>
+                {
+                    last_err = Some(error);
+                    tokio::time::sleep(PROFILE_SWITCH_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_err.unwrap_or_else(unavailable))
+    }
+
+    async fn status_once(&self) -> Result<SoundState, DaemonError> {
         let dump = self.read(&self.pw_dump, &[]).await?;
         let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {
             log_warn(
@@ -834,6 +855,13 @@ fn failure(code: &str, message: String) -> DaemonError {
         code: code.to_owned(),
         message,
     }
+}
+
+fn is_sound_unavailable(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::MachineRequest { code, .. } if code == "sound_unavailable"
+    )
 }
 
 fn unavailable() -> DaemonError {

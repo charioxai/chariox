@@ -23,8 +23,8 @@ use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::context::CallContext;
-use super::playback_pacer::PlaybackPacer;
-use super::resampler::Pcm16Resampler;
+use super::playback_pacer::{call_audio_verbose_enabled, PlaybackPacer};
+use super::resampler::{Pcm16Resampler, TelephonyHighPass};
 
 const CAPTURE_CHANNEL_CAPACITY: usize = 128;
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -459,8 +459,12 @@ pub async fn run_live_voice(
 
     let mut outbound: VecDeque<u8> = VecDeque::new();
     let mut pacer = PlaybackPacer::new();
+    let audio_verbose = call_audio_verbose_enabled();
+    let mut verbose_tick_counter: u64 = 0;
+    let mut last_downlink_in_hz: u32 = DEFAULT_CALL_SAMPLE_RATE_HZ;
     let mut uplink_resampler = Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
     let mut downlink_resampler: Option<Pcm16Resampler> = None;
+    let mut outbound_hpf = TelephonyHighPass::new(DEFAULT_CALL_SAMPLE_RATE_HZ);
     let mut uplink_dropped_frames = 0u64;
     // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
     let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
@@ -567,6 +571,9 @@ pub async fn run_live_voice(
                         &mut spoke,
                         &mut reply_on_line,
                         &mut reply_playing,
+                        audio_verbose,
+                        &mut verbose_tick_counter,
+                        last_downlink_in_hz,
                     ) {
                         break 'voice None;
                     }
@@ -574,6 +581,7 @@ pub async fn run_live_voice(
                     pacer.reset_burst();
                     if reply_playing {
                         reply_playing = false;
+                        let _ = sink.finish_turn_playback();
                         conversation.time(|timer| timer.reply_finished());
                     }
                 } else {
@@ -584,6 +592,7 @@ pub async fn run_live_voice(
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
                     conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
+                    last_downlink_in_hz = sample_rate_hz;
                     let resampler = match downlink_resampler.as_mut() {
                         Some(existing) if existing.from_hz() == sample_rate_hz => existing,
                         _ => {
@@ -594,7 +603,25 @@ pub async fn run_live_voice(
                             downlink_resampler.as_mut().expect("just inserted")
                         }
                     };
-                    outbound.extend(resampler.process(&pcm));
+                    let in_bytes = pcm.len();
+                    let mut resampled = resampler.process(&pcm);
+                    outbound_hpf.process_in_place(&mut resampled);
+                    let out_bytes = resampled.len();
+                    outbound.extend(resampled);
+                    if audio_verbose {
+                        crate::logging::info_with_fields(
+                            "calls.audio.verbose",
+                            "tts chunk resampled",
+                            serde_json::json!({
+                                "call_id": conversation.call_id,
+                                "in_hz": sample_rate_hz,
+                                "out_hz": DEFAULT_CALL_SAMPLE_RATE_HZ,
+                                "in_bytes": in_bytes,
+                                "out_bytes": out_bytes,
+                                "outbound_bytes": outbound.len(),
+                            }),
+                        );
+                    }
                     // Flush the first due frames immediately on burst start rather than waiting up
                     // to 20 ms for the next pacer tick (row 1334).
                     if !reply_on_line && outbound.len() >= VAD_FRAME_BYTES {
@@ -606,6 +633,9 @@ pub async fn run_live_voice(
                             &mut spoke,
                             &mut reply_on_line,
                             &mut reply_playing,
+                            audio_verbose,
+                            &mut verbose_tick_counter,
+                            last_downlink_in_hz,
                         ) {
                             break 'voice None;
                         }
@@ -623,6 +653,7 @@ pub async fn run_live_voice(
                     if let Some(resampler) = downlink_resampler.as_mut() {
                         resampler.reset();
                     }
+                    outbound_hpf.reset();
                     let _ = sink.stop_playback();
                     response_active = false;
                 }
@@ -658,9 +689,12 @@ pub async fn run_live_voice(
                         DuplexMark::ResponseFinished => {
                             response_active = false;
                             if let Some(resampler) = downlink_resampler.as_mut() {
-                                outbound.extend(resampler.flush());
+                                let mut tail = resampler.flush();
+                                outbound_hpf.process_in_place(&mut tail);
+                                outbound.extend(tail);
                                 resampler.reset();
                             }
+                            outbound_hpf.reset();
                         }
                     }
                 }
@@ -725,6 +759,7 @@ pub async fn run_live_voice(
 
 /// Writes due 20 ms frames from `outbound` to `sink`, updating `PlaybackPacer` and `TurnTimer`.
 /// Returns `false` if the sink failed so the caller terminates the voice loop cleanly.
+#[allow(clippy::too_many_arguments)]
 fn write_due_playback(
     outbound: &mut VecDeque<u8>,
     pacer: &mut PlaybackPacer,
@@ -733,8 +768,13 @@ fn write_due_playback(
     spoke: &mut bool,
     reply_on_line: &mut bool,
     reply_playing: &mut bool,
+    audio_verbose: bool,
+    verbose_tick_counter: &mut u64,
+    downlink_in_hz: u32,
 ) -> bool {
+    let before_underruns = pacer.stats().underruns;
     let due = pacer.frames_due(Instant::now());
+    let mut written_this_tick = 0usize;
     for _ in 0..due {
         if outbound.is_empty() {
             break;
@@ -746,12 +786,38 @@ fn write_due_playback(
             return false;
         }
         pacer.record_frame_written();
+        written_this_tick += 1;
         *spoke = true;
         if !*reply_on_line {
             *reply_on_line = true;
             *reply_playing = true;
             conversation.time(|timer| timer.mark(CallVoiceStage::FirstAudioOut, Instant::now()));
             conversation.log_reply_timing();
+        }
+    }
+    if audio_verbose {
+        *verbose_tick_counter += 1;
+        let stats = pacer.stats();
+        let anomaly = stats.last_tick_lag_ms > 20 || stats.underruns > before_underruns;
+        if anomaly || (*verbose_tick_counter).is_multiple_of(10) {
+            crate::logging::info_with_fields(
+                "calls.audio.verbose",
+                "playback pacer tick",
+                serde_json::json!({
+                    "call_id": conversation.call_id,
+                    "due_frames": due,
+                    "written_frames": written_this_tick,
+                    "outbound_bytes": outbound.len(),
+                    "tick_lag_ms": stats.last_tick_lag_ms,
+                    "frames_written": stats.frames_written,
+                    "pacer_underruns": stats.underruns,
+                    "sink_underruns": sink.underrun_count(),
+                    "late_ticks": stats.late_ticks,
+                    "max_tick_lag_ms": stats.max_tick_lag_ms,
+                    "in_hz": downlink_in_hz,
+                    "out_hz": DEFAULT_CALL_SAMPLE_RATE_HZ,
+                }),
+            );
         }
     }
     true
