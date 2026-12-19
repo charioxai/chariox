@@ -16,9 +16,9 @@ const NODE: &str = "PipeWire:Interface:Node";
 const DEVICE: &str = "PipeWire:Interface:Device";
 const METADATA: &str = "PipeWire:Interface:Metadata";
 /// Bounded retries for transient `wpctl`/`pw-dump` lookups while WirePlumber tears down and
-/// recreates ALSA nodes during a `HiFi <-> Voice Call` profile switch.
-const PROFILE_SWITCH_RETRIES: usize = 3;
-const PROFILE_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// recreates ALSA nodes during a `HiFi <-> Voice Call` profile switch (up to ~750 ms total).
+const PROFILE_SWITCH_RETRIES: usize = 6;
+const PROFILE_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 /// What a machine without sound control is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
