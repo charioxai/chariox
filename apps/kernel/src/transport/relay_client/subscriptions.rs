@@ -425,6 +425,11 @@ pub(super) async fn handle_relay_subscribe_with_locality(
                 .await
         };
         if let Err(error) = validation {
+            let mapped = map_relay_error(&error);
+            let resubscribe_required = matches!(
+                mapped.code.as_str(),
+                "attachment_not_found" | "attachment_not_in_session"
+            );
             if resume_from_event_id.is_none() {
                 crate::logging::warn_with_fields(
                     "daemon.relay_client",
@@ -435,6 +440,9 @@ pub(super) async fn handle_relay_subscribe_with_locality(
                         "session_id": session_id,
                         "attachment_id": attachment_id,
                         "subscription_scope": subscription_scope,
+                        "error_code": mapped.code,
+                        "retryable": mapped.retryable,
+                        "resubscribe_required": resubscribe_required,
                         "error": error.to_string(),
                     }),
                 );
@@ -448,6 +456,9 @@ pub(super) async fn handle_relay_subscribe_with_locality(
                         "session_id": session_id,
                         "attachment_id": attachment_id,
                         "subscription_scope": subscription_scope,
+                        "error_code": mapped.code,
+                        "retryable": mapped.retryable,
+                        "resubscribe_required": resubscribe_required,
                         "error": error.to_string(),
                     }),
                 );
@@ -457,7 +468,7 @@ pub(super) async fn handle_relay_subscribe_with_locality(
                 RelayEnvelope::DaemonResponse {
                     relay_request_id,
                     encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
+                    error: Some(mapped),
                 },
             )?;
             return Ok(());

@@ -2329,3 +2329,141 @@ async fn row_1362_relay_event_runtime_bounds_oversized_relay_events_jsonl_on_sta
         "relay-events.jsonl must be compacted within 4 MiB budget on startup (got {after_bytes})"
     );
 }
+
+#[tokio::test]
+async fn row1428_reaped_stale_attachment_returns_typed_attachment_not_found_and_fresh_attach_resumes(
+) {
+    let _guard = relay_client_test_guard().await;
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let session_id = create_test_session(&mut app, "workspace", "worktree");
+    let stale_attachment_id = attach_test_client(
+        &mut app,
+        &session_id,
+        "room-window-row1428",
+        ClientCapabilityLevel::FullTerminal,
+    );
+    let app = Arc::new(Mutex::new(app));
+    let router = Arc::new(CommandRouter::with_interactive_capacity(app.clone(), 4));
+    let runtime = Arc::new(RelayEventRuntime::for_tests(64));
+    let tasks: RelaySubscriptionTasks = Arc::new(Mutex::new(BTreeMap::new()));
+    let (outgoing_tx, mut priority_rx, mut event_rx) = RelayOutgoingSender::channel(64);
+    let private_key = relay_crypto::generate_private_key_base64();
+    let public_key = relay_crypto::public_key_from_private_key_base64(&private_key).unwrap();
+    approve_test_terminal(&config, &public_key);
+
+    // Mark the attachment as a leased Room view (as AttachSessionView does), then reap it as stale (>30s).
+    let now_ms = crate::session::unix_epoch_ms();
+    router
+        .runtime_state()
+        .renew_terminal_attachment_lease(&session_id, &stale_attachment_id, now_ms)
+        .await
+        .unwrap();
+    router
+        .runtime_state()
+        .sweep_stale_terminal_attachments(now_ms + 31_000)
+        .await;
+
+    // Even with caller_identity = None, handle_relay_subscribe must reject the reaped attachment
+    // immediately with typed non-retryable `attachment_not_found` and spawn zero subscription task.
+    handle_relay_subscribe(
+        &router,
+        &outgoing_tx,
+        &tasks,
+        &runtime,
+        "req-stale".to_string(),
+        "sub-stale".to_string(),
+        session_id.clone(),
+        stale_attachment_id.clone(),
+        None,
+        public_key.clone(),
+        Some("session_metadata".to_string()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(2), priority_rx.recv())
+        .await
+        .expect("expected daemon response for stale attachment")
+        .expect("channel closed");
+    match response {
+        RelayEnvelope::DaemonResponse {
+            relay_request_id,
+            encrypted_response,
+            error: Some(err),
+        } => {
+            assert_eq!(relay_request_id, "req-stale");
+            assert!(encrypted_response.is_none());
+            assert_eq!(err.code, "attachment_not_found");
+            assert!(!err.retryable);
+            assert!(err.message.contains(&stale_attachment_id));
+        }
+        other => panic!("expected attachment_not_found DaemonResponse, got {other:?}"),
+    }
+    assert!(
+        tasks.lock().await.is_empty(),
+        "rejected stale attachment must not leave a subscription task behind"
+    );
+
+    // Re-attaching with a fresh attachment and subscribing on session_metadata succeeds and delivers live events.
+    let fresh_attachment_id = {
+        let mut locked = app.lock().await;
+        attach_test_client(
+            &mut locked,
+            &session_id,
+            "room-window-row1428",
+            ClientCapabilityLevel::FullTerminal,
+        )
+    };
+    handle_relay_subscribe(
+        &router,
+        &outgoing_tx,
+        &tasks,
+        &runtime,
+        "req-fresh".to_string(),
+        "sub-fresh".to_string(),
+        session_id.clone(),
+        fresh_attachment_id,
+        None,
+        public_key,
+        Some("session_metadata".to_string()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ack = tokio::time::timeout(Duration::from_secs(2), priority_rx.recv())
+        .await
+        .expect("expected fresh subscribe ack")
+        .expect("channel closed");
+    match ack {
+        RelayEnvelope::DaemonResponse {
+            relay_request_id,
+            encrypted_response: Some(enc),
+            error: None,
+        } => {
+            assert_eq!(relay_request_id, "req-fresh");
+            let dec = relay_crypto::decrypt_payload_for_private_key(&private_key, &enc).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&dec.plaintext).unwrap();
+            assert_eq!(json["ok"], true);
+        }
+        other => panic!("expected ok DaemonResponse for fresh attachment, got {other:?}"),
+    }
+    let (_, first_event) = tokio::time::timeout(
+        Duration::from_secs(3),
+        decrypt_relay_event_from_channel(&mut event_rx, &private_key),
+    )
+    .await
+    .expect("expected live event on fresh session_metadata subscription");
+    assert!(
+        matches!(
+            first_event["event"].as_str(),
+            Some("session_snapshot" | "heartbeat" | "client_catalog_changed")
+        ),
+        "unexpected initial event on fresh subscription: {first_event}"
+    );
+    abort_subscription_tasks(&router, &tasks).await;
+}
