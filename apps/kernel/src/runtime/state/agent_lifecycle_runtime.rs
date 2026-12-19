@@ -292,6 +292,38 @@ impl KernelRuntimeOwnedState {
             })
     }
 
+    /// Row 1426: true when a turn that armed a catalog continuation did NOT end as an
+    /// explicit waiting-for-reload handoff — either because it emitted a substantive
+    /// visible answer, OR because it executed any non-loader provider tool after the
+    /// loader armed (even if the turn emitted empty/no final text).
+    pub(super) fn source_prompt_completed_without_reload_handoff(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_tool_keys: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        if self.source_prompt_has_substantive_answer(room, agent, prompt_id, answer_run) {
+            return true;
+        }
+        let Some(run_id) = answer_run else {
+            return false;
+        };
+        self.operational_history_store
+            .load_provider_tool_entries_for_prompt(room, run_id, prompt_id)
+            .ok()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    !armed_provider_tool_keys.contains(
+                        &super::provider_mcp_continuation_runtime::provider_tool_entry_identity(
+                            entry,
+                        ),
+                    ) && !super::provider_mcp_continuation_runtime::provider_tool_entry_is_catalog_loader(entry)
+                })
+            })
+    }
+
     /// Row 1426: when a turn that armed a catalog continuation settles cleanly (or is
     /// cancelled), discard the prompt-replay continuation and preserve only an idle
     /// provider reload so the refreshed catalog applies to future turns without
@@ -524,20 +556,28 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
         run: &str,
     ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-        let owed = self
+        let armed_provider_tool_keys = self
             .pending_mcp_continuations
             .write()
             .get(agent)
-            .is_some_and(|pending| {
+            .filter(|pending| {
                 pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
-            });
-        if !owed {
+            })
+            .map(|pending| pending.armed_provider_tool_keys.clone());
+        let Some(armed_provider_tool_keys) = armed_provider_tool_keys else {
             return Ok(None);
-        }
-        // Row 1426: if the turn already answered the user cleanly (whether with new tools,
-        // old tools, or a direct reply), never bind a replay continuation. Downgrade to an
-        // idle-only provider reload so the refreshed catalog applies to future turns.
-        if self.source_prompt_has_substantive_answer(room, agent, prompt, Some(run)) {
+        };
+        // Row 1426: ONLY an explicit waiting-for-reload handoff may bind a replay
+        // continuation. Any turn that produced a substantive answer OR ran post-loader
+        // non-loader tools (even with empty/no final text) must settle cleanly and
+        // downgrade to an idle-only provider reload for future turns.
+        if self.source_prompt_completed_without_reload_handoff(
+            room,
+            agent,
+            prompt,
+            Some(run),
+            &armed_provider_tool_keys,
+        ) {
             self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt);
             return Ok(None);
         }

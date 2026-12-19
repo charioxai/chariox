@@ -535,6 +535,7 @@ impl KernelRuntimeState {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        self.clear_satisfied_runtime_catalog_continuation_for_tool(auth_token, tool_name);
         if tool_name == super::kernel_restart_tool::TOOL {
             return self.kernel_restart_tool(auth_token, arguments).await;
         }
@@ -571,7 +572,6 @@ impl KernelRuntimeState {
                 self.refuse_during_completion_check(run.session_id(), agent)?;
             }
         }
-        self.clear_satisfied_runtime_catalog_continuation_for_tool(auth_token, tool_name);
         if let Some(result) =
             Box::pin(self.try_kernel_browser_tool(auth_token, tool_name, arguments.clone())).await
         {

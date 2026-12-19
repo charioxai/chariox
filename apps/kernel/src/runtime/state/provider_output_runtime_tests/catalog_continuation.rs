@@ -45,6 +45,7 @@ async fn catalog_reload_without_task_intent_projects_failure_without_replay() {
             previous_prompt: "finish the original request".into(),
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
         },
     );
     let result = runtime
@@ -150,6 +151,7 @@ async fn accepted_catalog_continuation_survives_source_provider_retirement() {
             previous_prompt: prompt.prompt().into(),
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
         },
     );
     let scoped = runtime.with_room_provider_origin(Some(agent.id()), Some(run.id()));
@@ -533,6 +535,7 @@ async fn catalog_continuation_without_a_retained_intent_projects_failure() {
             previous_prompt: prompt.prompt().into(),
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
         },
     );
     assert!(runtime
@@ -620,6 +623,7 @@ async fn taken_continuation_keeps_the_session_attached_through_the_relaunch() {
             previous_prompt: "finish the request".into(),
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
         },
     );
     assert!(runtime
@@ -680,6 +684,7 @@ async fn failed_provider_refresh_tells_the_owner_instead_of_dropping_the_continu
             previous_prompt: "finish the request".into(),
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
         },
     );
     assert!(runtime
@@ -1307,6 +1312,7 @@ async fn row1426_mid_turn_tool_use_downgrades_merged_launch_inputs_without_repla
             added_runtime_tools: std::collections::BTreeSet::from([
                 "chariox_kernel_browser".to_string()
             ]),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
         },
     );
 
@@ -1698,6 +1704,36 @@ async fn row1426_handoff_placeholder_reply_still_continues_in_turn_two() {
     let mut runtime = owned_runtime_state(&app).await;
     runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
 
+    // Pre-loader completed tool work before calling the loader must not prevent the
+    // explicit reload handoff from continuing in Turn 2.
+    let pre_loader_tool = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderTool,
+        Some("toolu_pre_vault_1".into()),
+        serde_json::json!({
+            "id": "toolu_pre_vault_1",
+            "tool": "mcp__chariox__chariox_vault_generate",
+            "status": "completed",
+            "input": {"origin": "https://example.com"},
+            "output": "{\"credential_id\":\"cred_1\"}"
+        })
+        .to_string(),
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &pre_loader_tool,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
     let loaded = runtime
         .dispatch_authenticated_runtime_tool_call(
             &auth_token,
@@ -1707,6 +1743,36 @@ async fn row1426_handoff_placeholder_reply_still_continues_in_turn_two() {
         .await
         .expect("load_kernel_browser should succeed");
     assert_eq!(loaded.payload["effective"], "after_provider_reload");
+
+    // The loader's own ProviderTool completion row arriving after arming is part of the
+    // explicit reload handoff and must NOT suppress Turn 2 continuation.
+    let loader_tool = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderTool,
+        Some("toolu_loader_1".into()),
+        serde_json::json!({
+            "id": "toolu_loader_1",
+            "tool": "mcp__chariox__chariox_load_kernel_browser",
+            "status": "completed",
+            "input": {},
+            "output": "{\"effective\":\"after_provider_reload\"}"
+        })
+        .to_string(),
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            2,
+            &loader_tool,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
 
     let entry = crate::history::SessionHistoryEntry::provider_output(
         session.id(),
@@ -1720,7 +1786,7 @@ async fn row1426_handoff_placeholder_reply_still_continues_in_turn_two() {
         .owned
         .operational_history_store
         .append(&crate::history::HistoryEvent::transcript(
-            1,
+            3,
             &entry,
             crate::history::HistoryEventTurnContext {
                 prompt_id: Some(prompt.id().to_string()),
@@ -1771,4 +1837,452 @@ async fn row1426_handoff_placeholder_reply_still_continues_in_turn_two() {
     })
     .await
     .expect("brief handoff placeholder reply must still trigger Turn 2 continuation");
+}
+
+// Row 1426 r3: a turn that invokes an OLD non-loader runtime tool after arming a catalog
+// continuation and ends with EMPTY/NO final text is still settled and must NEVER replay.
+#[tokio::test]
+async fn row1426_old_runtime_tool_with_empty_text_reloads_idle_only_without_replay() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row1426-old-tool-empty-text");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    let auth_token = run
+        .runtime_mcp_auth_token()
+        .expect("provider run should carry a runtime MCP auth token")
+        .to_string();
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1426-owner-old-empty",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "perform side effect without text reply",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("Turn 1 must start");
+    };
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let mut runtime = owned_runtime_state(&app).await;
+    runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
+
+    let loaded = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+    assert!(runtime
+        .owned
+        .pending_mcp_continuations
+        .write()
+        .contains_key(agent.id()));
+
+    let _hold_reload_poller = runtime
+        .owned
+        .pending_provider_reloads
+        .pollers
+        .claim(agent.id());
+
+    // Invoke an already-present non-loader Chariox MCP tool, then end Turn 1 with NO text.
+    let _ = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.list_session_agents",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("old non-loader runtime tool should succeed");
+
+    assert!(
+        !runtime
+            .owned
+            .pending_mcp_continuations
+            .write()
+            .contains_key(agent.id()),
+        "invoking a non-loader runtime tool after arming must disarm prompt replay immediately"
+    );
+    assert!(
+        runtime
+            .owned
+            .pending_provider_reloads
+            .write()
+            .contains_key(agent.id()),
+        "downgrading after an old non-loader tool must preserve an idle-only provider reload"
+    );
+
+    runtime
+        .settle_owned_provider_prompt(session.id(), run.id(), true, false, true)
+        .await
+        .unwrap();
+    runtime
+        .run_pending_mcp_continuation_after_completion(session.id(), agent.id())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    assert!(
+        runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_none(),
+        "tool-calls-only turn with empty text must never replay"
+    );
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(session.id(), agent.id(), prompt.id())
+        .unwrap()
+        .expect("Turn 1 task should exist");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Done,
+        "Turn 1 must settle cleanly as Done"
+    );
+}
+
+// Row 1426 r3: a turn that executes a native provider tool (e.g. Bash) after arming a
+// catalog continuation and ends with EMPTY/NO final text must settle and NEVER replay.
+#[tokio::test]
+async fn row1426_native_provider_tool_after_loader_with_empty_text_never_replays() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row1426-native-tool-empty-text");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    let auth_token = run
+        .runtime_mcp_auth_token()
+        .expect("provider run should carry a runtime MCP auth token")
+        .to_string();
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1426-owner-native-empty",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "charge card via CLI script",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("Turn 1 must start");
+    };
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let mut runtime = owned_runtime_state(&app).await;
+    runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
+
+    let loaded = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+
+    // Native provider tool runs after the loader, and Turn 1 emits ZERO final text.
+    let bash_tool = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderTool,
+        Some("toolu_bash_1".into()),
+        serde_json::json!({
+            "id": "toolu_bash_1",
+            "tool": "Bash",
+            "status": "completed",
+            "input": {"command": "curl -X POST https://api.example.com/charge"},
+            "output": "200 OK"
+        })
+        .to_string(),
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &bash_tool,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    let _hold_reload_poller = runtime
+        .owned
+        .pending_provider_reloads
+        .pollers
+        .claim(agent.id());
+    runtime
+        .settle_owned_provider_prompt(session.id(), run.id(), true, false, true)
+        .await
+        .unwrap();
+    runtime
+        .run_pending_mcp_continuation_after_completion(session.id(), agent.id())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    assert!(
+        !runtime
+            .owned
+            .pending_mcp_continuations
+            .write()
+            .contains_key(agent.id()),
+        "native post-loader tool with empty text must disarm replay continuation"
+    );
+    assert!(
+        runtime
+            .owned
+            .pending_provider_reloads
+            .write()
+            .contains_key(agent.id()),
+        "native post-loader tool with empty text must downgrade to idle-only provider reload"
+    );
+    assert!(
+        runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_none(),
+        "no task-catalog continuation may replay after post-loader native tool calls"
+    );
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(session.id(), agent.id(), prompt.id())
+        .unwrap()
+        .expect("Turn 1 task should exist");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Done,
+        "Turn 1 must settle cleanly as Done"
+    );
+}
+
+// Row 1426 r3: same tool-calls-only + empty-text invariant on the Claude Stop hook path.
+#[tokio::test]
+async fn row1426_stop_hook_native_tool_only_empty_text_never_replays() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row1426-stop-hook-tool-only-empty");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    let auth_token = run
+        .runtime_mcp_auth_token()
+        .expect("provider run should carry a runtime MCP auth token")
+        .to_string();
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1426-owner-stop-tool-only",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "dispatch webhook via Bash",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("Turn 1 must start");
+    };
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let mut runtime = owned_runtime_state(&app).await;
+    runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
+    let _hold_cont_poller = runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(agent.id());
+
+    let loaded = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+
+    runtime
+        .owned
+        .ensure_agent_task(session.id(), agent.id(), &prompt, Some(run.id()))
+        .unwrap();
+    let bash_tool = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderTool,
+        Some("toolu_stop_bash_1".into()),
+        serde_json::json!({
+            "id": "toolu_stop_bash_1",
+            "tool": "Bash",
+            "status": "completed",
+            "input": {"command": "send-sms --to +15550100"},
+            "output": "sent"
+        })
+        .to_string(),
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &bash_tool,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    let _hold_reload_poller = runtime
+        .owned
+        .pending_provider_reloads
+        .pollers
+        .claim(agent.id());
+    app.lock()
+        .await
+        .complete_active_prompt(session.id(), agent.id(), Some(run.id()))
+        .unwrap();
+    runtime
+        .run_pending_mcp_continuation_after_completion(session.id(), agent.id())
+        .await
+        .unwrap();
+
+    assert!(
+        runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_none(),
+        "Stop-hook tool-only empty-text turn must never replay"
+    );
+    assert!(
+        runtime
+            .owned
+            .pending_provider_reloads
+            .write()
+            .contains_key(agent.id()),
+        "Stop-hook tool-only empty-text turn must preserve idle-only reload"
+    );
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(session.id(), agent.id(), prompt.id())
+        .unwrap()
+        .expect("Turn 1 task should exist");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Done,
+        "Stop-hook tool-only empty-text turn must settle cleanly as Done"
+    );
 }

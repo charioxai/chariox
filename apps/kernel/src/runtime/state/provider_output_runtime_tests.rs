@@ -337,6 +337,7 @@ async fn mcp_catalog_continuation_uses_kernel_attachment_after_client_detach() {
         previous_prompt: "invoke the granted script".into(),
         reload_reason: ProviderReloadReason::RuntimeToolCatalog,
         added_runtime_tools: std::collections::BTreeSet::new(),
+        armed_provider_tool_keys: std::collections::BTreeSet::new(),
     };
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;

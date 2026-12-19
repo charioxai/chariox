@@ -166,18 +166,6 @@ impl KernelRuntimeState {
         crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload }
     }
 
-    pub(super) fn remember_runtime_catalog_continuation(
-        &self,
-        agent: &crate::agent::AgentInstance,
-        name: &str,
-    ) {
-        self.remember_runtime_catalog_continuation_with_tools(
-            agent,
-            name,
-            std::collections::BTreeSet::new(),
-        );
-    }
-
     pub(super) fn remember_runtime_catalog_continuation_with_tools(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -272,15 +260,23 @@ impl KernelRuntimeState {
         );
     }
 
-    /// Row 1426: if a provider refreshes its MCP catalog mid-turn and already invokes
-    /// one of the newly loaded runtime tools during the same turn, the loader turn is
-    /// already carrying out the user's request directly. Clear the prompt-replay
-    /// continuation so turn settlement never replays the prompt and duplicates work.
+    /// Row 1426: when a turn has armed a catalog continuation, invoking ANY non-loader
+    /// runtime MCP tool in the same turn proves the agent did not stop to wait for a
+    /// provider reload:
+    /// - If the tool is one of the newly added runtime tools, the provider already
+    ///   refreshed its catalog mid-turn — clear the continuation and drop any
+    ///   `RuntimeToolCatalog`-only reload (downgrading merged `LaunchInputs` to idle-only).
+    /// - If the tool is any other non-loader runtime tool, disarm the prompt-replay
+    ///   continuation and downgrade to an idle-only provider reload so the turn settles
+    ///   cleanly and never replays even if it emits no final text.
     pub(super) fn clear_satisfied_runtime_catalog_continuation_for_tool(
         &self,
         auth_token: &str,
         tool_name: &str,
     ) {
+        if is_catalog_loader_tool(tool_name) {
+            return;
+        }
         let key = runtime_tool_catalog_key(tool_name);
         for run in self
             .owned
@@ -310,7 +306,6 @@ impl KernelRuntimeState {
                 let matches = pending.get(agent_id).is_some_and(|entry| {
                     entry.session_id == session_id
                         && entry.source_prompt_id.as_deref() == Some(active_prompt_id.as_str())
-                        && entry.added_runtime_tools.contains(&key)
                 });
                 if matches {
                     pending.remove(agent_id)
@@ -321,33 +316,43 @@ impl KernelRuntimeState {
             let Some(removed) = removed else {
                 continue;
             };
-            match removed.reload_reason {
-                ProviderReloadReason::RuntimeToolCatalog => {
-                    let mut reloads = self.owned.pending_provider_reloads.write();
-                    if reloads.get(agent_id).is_some_and(|entry| {
-                        entry.session_id == session_id
-                            && matches!(entry.reason, ProviderReloadReason::RuntimeToolCatalog)
-                    }) {
-                        reloads.remove(agent_id);
+            let used_newly_added_tool = removed.added_runtime_tools.contains(&key);
+            if used_newly_added_tool {
+                match removed.reload_reason {
+                    ProviderReloadReason::RuntimeToolCatalog => {
+                        let mut reloads = self.owned.pending_provider_reloads.write();
+                        if reloads.get(agent_id).is_some_and(|entry| {
+                            entry.session_id == session_id
+                                && matches!(entry.reason, ProviderReloadReason::RuntimeToolCatalog)
+                        }) {
+                            reloads.remove(agent_id);
+                        }
+                    }
+                    ProviderReloadReason::LaunchInputs(label)
+                    | ProviderReloadReason::RuntimeToolCatalogAndLaunchInputs(label) => {
+                        self.remember_pending_provider_reload(
+                            session_id,
+                            agent_id,
+                            ProviderReloadReason::LaunchInputs(label),
+                        );
                     }
                 }
-                ProviderReloadReason::LaunchInputs(label)
-                | ProviderReloadReason::RuntimeToolCatalogAndLaunchInputs(label) => {
-                    self.remember_pending_provider_reload(
-                        session_id,
-                        agent_id,
-                        ProviderReloadReason::LaunchInputs(label),
-                    );
-                }
+            } else {
+                self.remember_pending_provider_reload(session_id, agent_id, removed.reload_reason);
             }
             crate::logging::info_with_fields(
                 "daemon.provider",
-                "cleared pending runtime catalog continuation after mid-turn tool invocation",
+                if used_newly_added_tool {
+                    "cleared pending runtime catalog continuation after mid-turn loaded tool invocation"
+                } else {
+                    "downgraded pending runtime catalog continuation to idle reload after non-loader tool invocation"
+                },
                 serde_json::json!({
                     "session_id": session_id,
                     "agent_id": agent_id,
                     "prompt_id": active_prompt_id,
                     "tool": tool_name,
+                    "used_newly_added_tool": used_newly_added_tool,
                 }),
             );
         }
@@ -373,12 +378,38 @@ impl KernelRuntimeState {
                     .active_prompt_for_agent(&session, agent_id)
             })
             .map(|prompt| prompt.id().to_string());
+        let armed_provider_tool_keys = source_prompt_id
+            .as_deref()
+            .zip(
+                self.owned
+                    .provider_store
+                    .get_run_for_agent(session_id, agent_id)
+                    .map(|run| run.id().to_string())
+                    .as_deref(),
+            )
+            .and_then(|(prompt_id, run_id)| {
+                self.owned
+                    .operational_history_store
+                    .load_provider_tool_entries_for_prompt(session_id, run_id, prompt_id)
+                    .ok()
+            })
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| provider_tool_entry_is_terminal(entry))
+                    .map(provider_tool_entry_identity)
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         let mut pending = self.owned.pending_mcp_continuations.write();
         if let Some(existing) = pending.get_mut(agent_id) {
             // The first continuation owns the interrupted turn. Later grants in
-            // that turn only widen the reload cause and newly-added tools it tracks.
+            // that turn only widen the reload cause, newly-added tools, and pre-loader tool set.
             existing.reload_reason = reload_reason.merge(&existing.reload_reason);
             existing.added_runtime_tools.extend(added_runtime_tools);
+            existing
+                .armed_provider_tool_keys
+                .extend(armed_provider_tool_keys);
         } else {
             pending.insert(
                 agent_id.to_string(),
@@ -390,6 +421,7 @@ impl KernelRuntimeState {
                     previous_prompt: previous_prompt.to_string(),
                     reload_reason,
                     added_runtime_tools,
+                    armed_provider_tool_keys,
                 },
             );
         }
@@ -490,9 +522,10 @@ impl KernelRuntimeState {
             return Ok(());
         }
         // Row 1426: a reload continuation must NEVER replay a prompt whose turn already
-        // produced a substantive answer (whatever tools it used — even if it never called
-        // the newly loaded tool). Settle any still-Working task (Stop hook path) and
-        // downgrade to an idle-only provider reload so the new tools apply to later turns.
+        // settled outside an explicit reload handoff — whether it produced a substantive
+        // answer OR ran post-loader tools and ended with empty/no final text. Settle any
+        // still-Working task (Stop hook path) and downgrade to an idle-only provider
+        // reload so the refreshed catalog applies to future turns.
         if let Some(source_prompt_id) = continuation.source_prompt_id.as_deref() {
             let source_task = self
                 .owned
@@ -511,12 +544,19 @@ impl KernelRuntimeState {
                 .map(|run| run.id().to_string())
                 .or_else(|| source_task.as_ref().and_then(|t| t.provider_run_id.clone()));
             if let Some(answer_run) = answer_run.as_deref() {
-                if self.owned.source_prompt_has_substantive_answer(
+                if self.owned.source_prompt_completed_without_reload_handoff(
                     &continuation.session_id,
                     &continuation.agent_id,
                     source_prompt_id,
                     Some(answer_run),
+                    &continuation.armed_provider_tool_keys,
                 ) {
+                    let has_answer = self.owned.source_prompt_has_substantive_answer(
+                        &continuation.session_id,
+                        &continuation.agent_id,
+                        source_prompt_id,
+                        Some(answer_run),
+                    );
                     if self.owned.config_projection.snapshot().room_agent_tools {
                         if let Some(task) = source_task {
                             if task.state
@@ -533,7 +573,7 @@ impl KernelRuntimeState {
                                         agent: continuation.agent_id.clone(),
                                         prompt: source_prompt_id.to_string(),
                                         run: run_id,
-                                        has_answer: true,
+                                        has_answer,
                                         cancelled: false,
                                         now: crate::session::unix_epoch_ms(),
                                     },
@@ -548,11 +588,12 @@ impl KernelRuntimeState {
                     );
                     crate::logging::info_with_fields(
                         "daemon.provider",
-                        "skipped catalog continuation replay for turn with substantive answer",
+                        "skipped catalog continuation replay for turn settled without reload handoff",
                         serde_json::json!({
                             "session_id": continuation.session_id,
                             "agent_id": continuation.agent_id,
                             "prompt_id": source_prompt_id,
+                            "has_substantive_answer": has_answer,
                         }),
                     );
                     return Ok(());
@@ -786,8 +827,108 @@ pub(in crate::runtime::state) fn is_catalog_reload_handoff_placeholder(text: &st
 }
 
 pub(in crate::runtime::state) fn runtime_tool_catalog_key(name: &str) -> String {
-    let stripped = name.strip_prefix("mcp__chariox__").unwrap_or(name);
-    stripped.replace('.', "_")
+    let double_chariox = name.starts_with("chariox_chariox_");
+    let stripped = name
+        .strip_prefix("mcp__chariox__")
+        .or_else(|| name.strip_prefix("mcp_chariox_"))
+        .or_else(|| name.strip_prefix("chariox_chariox_"))
+        .unwrap_or(name);
+    let normalized = stripped.replace('.', "_");
+    if double_chariox && !normalized.starts_with("chariox_") {
+        format!("chariox_{normalized}")
+    } else {
+        normalized
+    }
+}
+
+pub(in crate::runtime::state) fn is_catalog_loader_tool(name: &str) -> bool {
+    let key = runtime_tool_catalog_key(name);
+    let short = key.strip_prefix("chariox_").unwrap_or(key.as_str());
+    matches!(
+        short,
+        "load_kernel_browser"
+            | "request_extension"
+            | "list_extensions"
+            | "register_mcp"
+            | "register_environment"
+            | "register_script_path"
+            | "register_connector_path"
+            | "register_connector_adapter_path"
+            | "tools_find"
+    )
+}
+
+pub(in crate::runtime::state) fn provider_tool_entry_identity(
+    entry: &crate::history::SessionHistoryEntry,
+) -> String {
+    if let Some(merge_key) = entry.merge_key.as_deref() {
+        format!("key:{merge_key}")
+    } else {
+        format!("anon:{}:{}", entry.timestamp_ms, entry.text)
+    }
+}
+
+fn provider_tool_entry_is_terminal(entry: &crate::history::SessionHistoryEntry) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&entry.text) else {
+        return false;
+    };
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            value
+                .get("state")
+                .and_then(|state| state.get("status"))
+                .and_then(serde_json::Value::as_str)
+        });
+    matches!(status, Some("completed" | "error" | "failed" | "cancelled"))
+}
+
+pub(in crate::runtime::state) fn provider_tool_entry_is_catalog_loader(
+    entry: &crate::history::SessionHistoryEntry,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&entry.text) else {
+        return false;
+    };
+    let Some(raw_tool) = value.get("tool").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if raw_tool == "call_mcp_tool" {
+        let Some(input) = value.get("input") else {
+            return false;
+        };
+        if input.get("ServerName").and_then(serde_json::Value::as_str) != Some("chariox") {
+            return false;
+        }
+        let Some(target) = input.get("ToolName").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        if runtime_tool_catalog_key(target).ends_with("tools_find") {
+            let has_call = input
+                .get("Arguments")
+                .or_else(|| input.get("arguments"))
+                .and_then(|args| match args {
+                    serde_json::Value::String(raw) => {
+                        serde_json::from_str::<serde_json::Value>(raw).ok()
+                    }
+                    other => Some(other.clone()),
+                })
+                .is_some_and(|args| args.get("call").is_some_and(|v| !v.is_null()));
+            if has_call {
+                return false;
+            }
+        }
+        return is_catalog_loader_tool(target);
+    }
+    if runtime_tool_catalog_key(raw_tool).ends_with("tools_find")
+        && value
+            .get("input")
+            .and_then(|input| input.get("call"))
+            .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    is_catalog_loader_tool(raw_tool)
 }
 
 pub(in crate::runtime::state) fn added_runtime_catalog_tools(

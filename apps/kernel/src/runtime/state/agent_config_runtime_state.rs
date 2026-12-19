@@ -243,8 +243,10 @@ impl KernelRuntimeState {
                     agent.session_id(),
                     agent.id(),
                 )?;
-                if previous_grants.as_slice() != agent.extension_grants() {
-                    self.remember_runtime_catalog_continuation(&agent, "runtime tool catalog");
+                if previous_grants.as_slice() != agent.extension_grants()
+                    && crate::provider::provider_runtime_catalog_requires_reload(agent.provider())
+                {
+                    self.remember_pending_provider_catalog_reload(agent.session_id(), agent.id());
                 }
                 Ok(agent)
             }
@@ -278,8 +280,10 @@ impl KernelRuntimeState {
                     agent.session_id(),
                     agent.id(),
                 )?;
-                if previous_grants.as_slice() != agent.extension_grants() {
-                    self.remember_runtime_catalog_continuation(&agent, "runtime tool catalog");
+                if previous_grants.as_slice() != agent.extension_grants()
+                    && crate::provider::provider_runtime_catalog_requires_reload(agent.provider())
+                {
+                    self.remember_pending_provider_catalog_reload(agent.session_id(), agent.id());
                 }
                 Ok(agent)
             }

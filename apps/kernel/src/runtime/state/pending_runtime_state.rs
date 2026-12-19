@@ -19,6 +19,10 @@ pub(super) struct PendingMcpContinuation {
     /// Invoking any of them in the same turn proves the provider already
     /// refreshed its catalog mid-turn, so replaying the prompt would duplicate work.
     pub(super) added_runtime_tools: std::collections::BTreeSet<String>,
+    /// Terminal `ProviderTool` entry identities already recorded for `source_prompt_id`
+    /// when the loader last armed this handoff. Any non-loader `ProviderTool` recorded
+    /// afterward proves the turn kept executing work rather than stopping for a reload.
+    pub(super) armed_provider_tool_keys: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
