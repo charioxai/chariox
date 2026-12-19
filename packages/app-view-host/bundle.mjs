@@ -31,10 +31,22 @@ export function base64(bytes) {
   return btoa(binary);
 }
 
+const CANONICAL_PAD1 = 'AEIMQUYcgkosw048';
+const CANONICAL_PAD2 = 'AQgw';
+
 export function unbase64(text, maxBytes = MAX_VIEW_BYTES) {
   if (typeof text !== 'string' || text.length > Math.ceil(maxBytes / 3) * 4 || text.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) throw new Error('Invalid App view base64');
-  const bytes = Uint8Array.from(atob(text), c => c.charCodeAt(0));
-  if (bytes.length > maxBytes || base64(bytes) !== text) throw new Error('Non-canonical App view base64');
+  // RFC 4648 canonical check in O(1): non-zero unused trailing bits before '=' or '==' are non-canonical.
+  const pad = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const decodedLength = (text.length / 4) * 3 - pad;
+  if (decodedLength > maxBytes
+      || (pad === 2 && !CANONICAL_PAD2.includes(text[text.length - 3]))
+      || (pad === 1 && !CANONICAL_PAD1.includes(text[text.length - 2]))) {
+    throw new Error('Non-canonical App view base64');
+  }
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
 
