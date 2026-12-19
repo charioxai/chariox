@@ -72,6 +72,7 @@ function makeCameraHarness({ wideDesktop = false, callImpl, changesImpl } = {}) 
   const appEl = getEl('camera-app');
   appEl.dataset.view = 'capture';
   appEl.dataset.mode = 'photo';
+  getEl('viewfinder-img').classList.add('hidden');
   getEl('viewfinder-empty').classList.remove('hidden');
   getEl('gallery-thumb-img').classList.add('hidden');
   getEl('banner').classList.add('hidden');
@@ -274,6 +275,7 @@ test('app.mjs boots with parallel camera_viewfinder_start + camera_status, zero 
       0,
       'must not launch camera_read_media thumbnail RPCs before first viewfinder frame paints',
     );
+    assert.equal(harness.getEl('viewfinder-img').classList.contains('hidden'), true, 'viewfinder img stays hidden before first frame decodes');
     assert.equal(changeFeedCalls, 0, 'must not compete with first frame via view_changes before frame #1 paints');
 
     // 3. A slower camera_status resolving AFTER camera_viewfinder_start must NEVER regress state to Standby/closed.
@@ -289,6 +291,7 @@ test('app.mjs boots with parallel camera_viewfinder_start + camera_status, zero 
     });
     await new Promise((r) => setTimeout(r, 30));
 
+    assert.equal(harness.getEl('viewfinder-img').classList.contains('hidden'), false, 'viewfinder img becomes visible after first frame decodes');
     assert.equal(harness.getEl('viewfinder-empty').classList.contains('hidden'), true, 'viewfinder placeholder hidden after first frame');
     const postFrameReads = calls.filter((c) => c.tool === 'camera_read_media');
     assert.equal(postFrameReads.length, 1, `phone capture view should only load the 1 shutter thumbnail after frame #1, got ${postFrameReads.length}`);
