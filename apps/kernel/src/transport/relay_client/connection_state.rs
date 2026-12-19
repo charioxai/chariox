@@ -783,13 +783,34 @@ pub(super) async fn publish_offline_and_set_disconnected(
             "reason": reason,
         }),
     );
-    set_disconnected(state).await;
+    let _ = set_disconnected(state).await;
     presence.publish(false, reason);
 }
 
-pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) {
-    let (pending_peer, pending_display_tunnels) = {
+/// Disconnect for a transient link drop or failed connect attempt: only schedules
+/// a debounced offline presence update when transitioning out of a connected state,
+/// preventing offline flap storms on repeated connect timeouts.
+pub(super) async fn publish_transient_offline_and_set_disconnected(
+    presence: &super::CloudPresencePublisher,
+    state: &Arc<RwLock<RelayClientState>>,
+    reason: &str,
+) {
+    crate::logging::warn_with_fields(
+        "daemon.relay_client",
+        "relay socket disconnected",
+        serde_json::json!({
+            "reason": reason,
+        }),
+    );
+    if set_disconnected(state).await {
+        presence.publish_transient_offline(reason);
+    }
+}
+
+pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) -> bool {
+    let (was_connected, pending_peer, pending_display_tunnels) = {
         let mut guard = state.write().await;
+        let was_connected = guard.connected;
         guard.set_connection(false);
         guard.connected_relay_url = None;
         guard.outgoing_tx = None;
@@ -799,6 +820,7 @@ pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) {
         // Dropping the senders ends each waiting question; its caller asks again.
         guard.pending_metadata_requests.clear();
         (
+            was_connected,
             std::mem::take(&mut guard.pending_peer_requests),
             std::mem::take(&mut guard.pending_display_tunnel_registrations),
         )
@@ -815,6 +837,7 @@ pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) {
         });
     }
     drop(pending_display_tunnels);
+    was_connected
 }
 
 #[cfg(test)]
@@ -834,9 +857,20 @@ mod tests {
             Some("public-key-1")
         );
 
-        set_disconnected(&state).await;
+        let _ = set_disconnected(&state).await;
 
         assert!(state.read().await.peer_public_key("worker-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn set_disconnected_reports_whether_connection_was_active() {
+        let state = Arc::new(RwLock::new(RelayClientState::default()));
+        // Repeated failed connect attempts while already disconnected must report false
+        // so transient disconnects do not spam offline presence publishes.
+        assert!(!set_disconnected(&state).await);
+        state.write().await.set_connection(true);
+        assert!(set_disconnected(&state).await);
+        assert!(!set_disconnected(&state).await);
     }
 
     #[tokio::test]

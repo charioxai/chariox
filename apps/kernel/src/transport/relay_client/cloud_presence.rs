@@ -24,11 +24,16 @@ const CLOUD_PRESENCE_SHUTDOWN_TIMEOUT: Duration =
 
 const CLOUD_PRESENCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+/// Brief grace period before publishing offline after a transient disconnect so a
+/// quick mobile reconnect (< 3 s) never flaps Cloud presence offline or overwrites
+/// the reconnected online state with a stale in-flight offline POST.
+const CLOUD_PRESENCE_OFFLINE_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PresenceIntent {
     online: bool,
     reason: String,
+    delay: Duration,
 }
 
 pub(super) struct CloudPresencePublisher {
@@ -83,11 +88,22 @@ impl CloudPresencePublisher {
         }
     }
 
-    /// Replace whatever is pending with this state; it is sent next.
+    /// Replace whatever is pending with this state; it is sent immediately.
     pub(super) fn publish(&self, online: bool, reason: impl Into<String>) {
         self.intent.send_replace(Some(PresenceIntent {
             online,
             reason: reason.into(),
+            delay: Duration::ZERO,
+        }));
+    }
+
+    /// Schedule an offline publish after a brief grace window so a quick reconnect
+    /// cancels it without flapping Cloud presence offline. Shutdown drains it at once.
+    pub(super) fn publish_transient_offline(&self, reason: impl Into<String>) {
+        self.intent.send_replace(Some(PresenceIntent {
+            online: false,
+            reason: reason.into(),
+            delay: CLOUD_PRESENCE_OFFLINE_GRACE,
         }));
     }
 
@@ -130,6 +146,24 @@ where
         let Some(intent) = intents.borrow_and_update().clone() else {
             continue;
         };
+        if !intent.delay.is_zero() {
+            let replaced = tokio::select! {
+                changed = intents.changed() => {
+                    if changed.is_ok() {
+                        // A newer intent arrived during the grace period; skip this transient offline.
+                        intents.mark_changed();
+                        true
+                    } else {
+                        // Publisher dropped (shutdown): publish the offline intent immediately.
+                        false
+                    }
+                }
+                _ = tokio::time::sleep(intent.delay) => false,
+            };
+            if replaced {
+                continue;
+            }
+        }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {
             let delay = presence_retry_delay(attempt);

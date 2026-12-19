@@ -80,7 +80,10 @@ pub(crate) use connected_relays::{
     ConnectedRelays, SlicePrivateRelayConnector, SlicePrivateRelayConnectors,
 };
 use connection_config::{relay_config_continuity, RelayConfigContinuity};
-use connection_state::{publish_offline_and_set_disconnected, set_connected};
+use connection_state::{
+    publish_offline_and_set_disconnected, publish_transient_offline_and_set_disconnected,
+    set_connected,
+};
 use daemon_requests::{handle_prepared_daemon_request, prepare_daemon_request};
 use display_tunnel::handle_display_tunnel_open;
 use envelope_io::{
@@ -193,7 +196,7 @@ const RELAY_BARE_HEARTBEAT_TICKS: u64 = 6;
 const RELAY_REMOTE_MACHINE_DISCOVERY_INTERVAL_TICKS: u64 = 150;
 const RELAY_ROOM_LIST_INTERVAL_TICKS: u64 = 100;
 const RELAY_OUTGOING_QUEUE_LIMIT: usize = 1024;
-const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOUD_RELAY_TOKEN_REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const CLOUD_RELAY_PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const RELAY_HEARTBEAT_APP_WORK_SLOW_THRESHOLD: Duration = Duration::from_millis(500);

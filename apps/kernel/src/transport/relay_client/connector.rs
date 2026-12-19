@@ -157,18 +157,18 @@ struct StaticRelayConfig {
     relay_token: String,
 }
 
-const CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const _: () = assert!(
     crate::runtime::cloud_api_client::CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT.as_millis()
         < CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT.as_millis()
 );
 const CLOUD_RELAY_PRESENCE_JITTER_SPREAD_MS: u64 = 5_000;
 const RELAY_RECEIPT_STALL_LIMIT: Duration = Duration::from_secs(30);
-// The relay pings every 30 seconds, even while the kernel sends heartbeats.
-const RELAY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+// The relay pings every 15 seconds; 55 s tolerates two consecutive lost/delayed pings on lossy LTE.
+const RELAY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
 const RELAY_RECONNECT_BASE_DELAY_MS: u64 = 500;
-const RELAY_RECONNECT_MAX_DELAY_MS: u64 = 1_000;
-const RELAY_RECONNECT_JITTER_SPREAD_MS: u64 = 500;
+const RELAY_RECONNECT_MAX_DELAY_MS: u64 = 15_000;
+const RELAY_RECONNECT_JITTER_SPREAD_MS: u64 = 1_000;
 const CLOUD_TOKEN_REFRESH_RETRY_BASE_DELAY_MS: u64 = 1_000;
 const CLOUD_TOKEN_REFRESH_RETRY_MAX_DELAY_MS: u64 = 60_000;
 /// A relay link that stayed up this long was healthy; a shorter one keeps the reconnect backoff growing.
@@ -275,11 +275,12 @@ fn stable_jitter_ms(value: &str, spread_ms: u64) -> u64 {
 }
 
 fn relay_reconnect_delay(daemon_id: &str, attempt: u32) -> Duration {
-    let capped_attempt = attempt.min(4);
+    let capped_attempt = attempt.min(5);
     let backoff_ms = RELAY_RECONNECT_BASE_DELAY_MS.saturating_mul(1_u64 << capped_attempt);
     let bounded_backoff_ms = backoff_ms.min(RELAY_RECONNECT_MAX_DELAY_MS);
+    let jitter_key = format!("{daemon_id}:{attempt}");
     Duration::from_millis(
-        bounded_backoff_ms + stable_jitter_ms(daemon_id, RELAY_RECONNECT_JITTER_SPREAD_MS),
+        bounded_backoff_ms + stable_jitter_ms(&jitter_key, RELAY_RECONNECT_JITTER_SPREAD_MS),
     )
 }
 
@@ -731,7 +732,26 @@ async fn disconnect_relay(
                 "reason": reason,
             }),
         );
-        super::connection_state::set_disconnected(state).await;
+        let _ = super::connection_state::set_disconnected(state).await;
+    }
+}
+
+async fn disconnect_relay_transient(
+    state: &Arc<RwLock<RelayClientState>>,
+    reason: &str,
+    presence: Option<&CloudPresencePublisher>,
+) {
+    if let Some(presence) = presence {
+        publish_transient_offline_and_set_disconnected(presence, state, reason).await;
+    } else {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "relay socket disconnected",
+            serde_json::json!({
+                "reason": reason,
+            }),
+        );
+        let _ = super::connection_state::set_disconnected(state).await;
     }
 }
 
@@ -1042,7 +1062,7 @@ async fn run_daemon_relay_connector_inner(
                         "timeout_ms": RELAY_CONNECT_TIMEOUT.as_millis(),
                     }),
                 );
-                disconnect_relay(&state, "relay connect timed out", presence).await;
+                disconnect_relay_transient(&state, "relay connect timed out", presence).await;
                 let daemon_id = router.relay_daemon_id();
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay connect timed out", delay);
@@ -1163,6 +1183,16 @@ async fn run_daemon_relay_connector_inner(
                     Some(Err(reason)) => {
                         writer_task.abort();
                         drop(reader_task);
+                        if registration::is_transient_registration_disconnect(&reason) {
+                            disconnect_relay_transient(&state, &reason, presence).await;
+                            let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
+                            record_relay_reconnect(&router, &relay_url, &reason, delay);
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                                break 'connector;
+                            }
+                            continue;
+                        }
                         let token_refused = relay_refused_token(&reason);
                         if token_refused {
                             refused =
@@ -1192,7 +1222,7 @@ async fn run_daemon_relay_connector_inner(
                         Ok(count) => count,
                         Err(error) => {
                             writer_task.abort();
-                            disconnect_relay(&state, &error, presence).await;
+                            disconnect_relay_transient(&state, &error, presence).await;
                             let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                             record_relay_reconnect(&router, &relay_url, &error, delay);
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
@@ -1324,7 +1354,7 @@ async fn run_daemon_relay_connector_inner(
                                     payload_tasks.shutdown().await;
                                     abort_subscription_tasks(&router, &subscription_tasks).await;
                                     writer_task.abort();
-                                    disconnect_relay(&state, "relay receipt writer stalled", presence).await;
+                                    disconnect_relay_transient(&state, "relay receipt writer stalled", presence).await;
                                     break Ok("relay receipt writer stalled");
                                 }
                             }
@@ -1359,7 +1389,7 @@ async fn run_daemon_relay_connector_inner(
                             payload_tasks.shutdown().await;
                             abort_subscription_tasks(&router, &subscription_tasks).await;
                             writer_task.abort();
-                            disconnect_relay(&state, reason, presence).await;
+                            disconnect_relay_transient(&state, reason, presence).await;
                             break Ok(reason);
                         }
                         handled = payload_tasks.next(), if !payload_tasks.is_empty() => {
@@ -1382,7 +1412,7 @@ async fn run_daemon_relay_connector_inner(
                             payload_tasks.shutdown().await;
                             abort_subscription_tasks(&router, &subscription_tasks).await;
                             writer_task.abort();
-                            disconnect_relay(&state, reason, presence).await;
+                            disconnect_relay_transient(&state, reason, presence).await;
                             break Ok(reason);
                         }
                         moved = path.next_change(), if path.alive() => {
@@ -1400,7 +1430,7 @@ async fn run_daemon_relay_connector_inner(
                                 payload_tasks.shutdown().await;
                                 abort_subscription_tasks(&router, &subscription_tasks).await;
                                 writer_task.abort();
-                                disconnect_relay(&state, NETWORK_PATH_CHANGED, presence).await;
+                                disconnect_relay_transient(&state, NETWORK_PATH_CHANGED, presence).await;
                                 break Ok(NETWORK_PATH_CHANGED);
                             }
                         }
@@ -1599,7 +1629,7 @@ async fn run_daemon_relay_connector_inner(
                                 payload_tasks.shutdown().await;
                                 abort_subscription_tasks(&router, &subscription_tasks).await;
                                 writer_task.abort();
-                                disconnect_relay(&state, "relay heartbeat send failed", presence).await;
+                                disconnect_relay_transient(&state, "relay heartbeat send failed", presence).await;
                                 break Ok("relay heartbeat send failed");
                             }
                             if reauthenticated_heartbeat {
@@ -1653,7 +1683,7 @@ async fn run_daemon_relay_connector_inner(
                         payload_tasks.shutdown().await;
                         abort_subscription_tasks(&router, &subscription_tasks).await;
                         writer_task.abort();
-                        disconnect_relay(&state, &reason, presence).await;
+                        disconnect_relay_transient(&state, &reason, presence).await;
                         "relay payload handling failed"
                     }
                 };
@@ -1702,7 +1732,7 @@ async fn run_daemon_relay_connector_inner(
                         "error": error.to_string(),
                     }),
                 );
-                disconnect_relay(&state, "relay socket connect failed", presence).await;
+                disconnect_relay_transient(&state, "relay socket connect failed", presence).await;
                 let daemon_id = router.relay_daemon_id();
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay socket connect failed", delay);

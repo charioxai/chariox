@@ -140,3 +140,49 @@ async fn shutdown_aborts_a_presence_request_that_never_finishes() {
     publisher.finish().await;
     assert_eq!(started.elapsed(), CLOUD_PRESENCE_SHUTDOWN_TIMEOUT);
 }
+
+#[tokio::test(start_paused = true)]
+async fn transient_offline_is_cancelled_when_relay_reconnects_within_grace_window() {
+    let cloud = Arc::new(FakeCloud::default());
+    let publisher = fake_publisher(Arc::clone(&cloud));
+
+    publisher.publish_transient_offline("relay heartbeat timeout");
+    tokio::time::sleep(CLOUD_PRESENCE_OFFLINE_GRACE - Duration::from_millis(500)).await;
+    settle().await;
+    assert!(
+        cloud.published.lock().unwrap().is_empty(),
+        "transient offline must not publish during the grace window"
+    );
+
+    publisher.publish(true, "relay registration accepted");
+    settle().await;
+    assert_eq!(
+        *cloud.published.lock().unwrap(),
+        vec![true],
+        "fast reconnect must cancel the pending offline flap"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_offline_publishes_after_grace_window_or_immediately_on_shutdown() {
+    let cloud = Arc::new(FakeCloud::default());
+    let publisher = fake_publisher(Arc::clone(&cloud));
+
+    publisher.publish_transient_offline("relay stopped sending frames");
+    tokio::time::sleep(CLOUD_PRESENCE_OFFLINE_GRACE + Duration::from_millis(10)).await;
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![false]);
+
+    // Shutdown during the grace period must still flush offline immediately without waiting.
+    let cloud2 = Arc::new(FakeCloud::default());
+    let publisher2 = fake_publisher(Arc::clone(&cloud2));
+    publisher2.publish_transient_offline("relay read failed or ended");
+    settle().await;
+    let started = tokio::time::Instant::now();
+    publisher2.finish().await;
+    assert_eq!(*cloud2.published.lock().unwrap(), vec![false]);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "shutdown must flush offline without waiting out the grace window"
+    );
+}

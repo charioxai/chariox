@@ -1477,12 +1477,50 @@ async fn silent_peer_is_removed_within_original_heartbeat_bound() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(registry.read().await.peers.len(), 1);
     // Never read, so neither automatic Pong nor transport ACK can acknowledge data.
-    tokio::time::timeout(Duration::from_secs(25), task)
+    tokio::time::timeout(RELAY_PONG_TIMEOUT + Duration::from_secs(15), task)
         .await
-        .expect("dead peer must close within the original 5s check + 15s deadline + check jitter")
+        .expect("dead peer must close within the check interval + pong timeout + jitter")
         .unwrap();
     assert!(registry.read().await.peers.is_empty());
     drop(client);
+}
+
+#[test]
+fn heartbeat_tracker_tolerates_one_missed_ping_on_lossy_link_before_timing_out() {
+    let t0 = Instant::now();
+    let mut tracker = HeartbeatTracker::new(t0);
+
+    // First ping goes out on the initial check tick.
+    assert_eq!(tracker.on_tick(t0), HeartbeatTick::SendPing);
+    // Still unanswered after 15 s (old single-ping deadline): sends a retry ping instead of closing.
+    assert_eq!(
+        tracker.on_tick(t0 + Duration::from_secs(15)),
+        HeartbeatTick::SendPing
+    );
+    // Still unanswered at 25 s: survives brief mobile fades while awaiting retry pong.
+    assert_eq!(
+        tracker.on_tick(t0 + Duration::from_secs(25)),
+        HeartbeatTick::Continue
+    );
+    // Peer responds at 26 s -> resets unanswered ping timer.
+    tracker.record_peer_activity();
+    assert_eq!(
+        tracker.on_tick(t0 + Duration::from_secs(30)),
+        HeartbeatTick::SendPing
+    );
+    // Now peer goes completely silent across consecutive pings -> times out at RELAY_PONG_TIMEOUT.
+    assert_eq!(
+        tracker.on_tick(t0 + Duration::from_secs(45)),
+        HeartbeatTick::SendPing
+    );
+    assert_eq!(
+        tracker.on_tick(t0 + Duration::from_secs(60)),
+        HeartbeatTick::SendPing
+    );
+    assert!(matches!(
+        tracker.on_tick(t0 + Duration::from_secs(30) + RELAY_PONG_TIMEOUT),
+        HeartbeatTick::TimedOut(elapsed) if elapsed >= RELAY_PONG_TIMEOUT
+    ));
 }
 
 // MP-08 / MP-10 / MP-11: a healthy peer acknowledging many small frames in one

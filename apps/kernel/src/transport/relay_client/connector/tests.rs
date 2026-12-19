@@ -281,13 +281,35 @@ fn relay_reconnect_delay_is_stable_jittered_and_bounded() {
 }
 
 #[test]
-fn relay_reconnect_after_a_long_outage_waits_at_most_two_seconds() {
-    // A person's link that comes back after seconds must not wait out a long backoff (V1-INT-15).
+fn relay_reconnect_delay_backs_off_exponentially_with_jitter_and_cap() {
+    // Row 1429: repeated connect timeouts on a lossy mobile link must back off
+    // exponentially with per-attempt jitter instead of hammering every 1 s, while
+    // still staying bounded (<= 16 s) for fast recovery once the link clears.
     for daemon in ["daemon-a", "daemon-b", "0123456789abcdef"] {
-        for attempt in [4, 20, 99] {
-            assert!(relay_reconnect_delay(daemon, attempt) <= Duration::from_secs(2));
-        }
+        let a0 = relay_reconnect_delay(daemon, 0);
+        let a2 = relay_reconnect_delay(daemon, 2);
+        let a4 = relay_reconnect_delay(daemon, 4);
+        let a99 = relay_reconnect_delay(daemon, 99);
+        assert!(a0 < a2, "expected exponential growth: a0={a0:?}, a2={a2:?}");
+        assert!(a2 < a4, "expected exponential growth: a2={a2:?}, a4={a4:?}");
+        assert!(
+            a99 >= Duration::from_millis(RELAY_RECONNECT_MAX_DELAY_MS)
+                && a99
+                    < Duration::from_millis(
+                        RELAY_RECONNECT_MAX_DELAY_MS + RELAY_RECONNECT_JITTER_SPREAD_MS
+                    ),
+            "capped delay out of bounds: {a99:?}"
+        );
     }
+    assert!(registration::is_transient_registration_disconnect(
+        "relay connection idle timeout"
+    ));
+    assert!(registration::is_transient_registration_disconnect(
+        "relay closed before acknowledging registration"
+    ));
+    assert!(!registration::is_transient_registration_disconnect(
+        "invalid relay token"
+    ));
 }
 
 #[tokio::test]
