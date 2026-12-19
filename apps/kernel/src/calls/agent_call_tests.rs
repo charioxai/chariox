@@ -105,6 +105,7 @@ fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
         instruction: instruction.into(),
         opening: opening.map(str::to_string),
         context: Default::default(),
+        system_prompt_additions: None,
     }
 }
 

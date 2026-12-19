@@ -28,6 +28,7 @@ fn stub_choice() -> crate::calls::CallAgentChoice {
         provider: "dev-stub".into(),
         model: "workflow-test-idle".into(),
         account_id: None,
+        system_prompt_additions: None,
     }
 }
 
@@ -923,6 +924,7 @@ fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id,
+        system_prompt_additions: None,
     };
     rig.call(policy_with(claude_choice(Some(primary.profile_id.clone()))));
     let primary_stop = crate::agent::UsageLimitStop {
@@ -1106,6 +1108,7 @@ fn call_agent_recovers_after_take_over_and_handles_subsequent_calls_cleanly() {
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id: Some(spare.profile_id),
+        system_prompt_additions: None,
     };
     for round in 0..4 {
         rig.call(policy_with(claude_spare.clone()));
@@ -2777,6 +2780,7 @@ fn call_agent_cell_14_a_choice_this_phone_cannot_run_is_refused_in_plain_words_a
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some("work".into()),
+                system_prompt_additions: None,
             },
             "This phone has no claude account work. Choose one of its accounts in Phone settings.",
         ),
@@ -3231,6 +3235,7 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
                 provider: "claude".into(),
                 model: "claude-fable-5".into(),
                 account_id: Some(profile.profile_id),
+                system_prompt_additions: None,
             }),
         }))
         .unwrap();
@@ -3762,4 +3767,192 @@ fn call_agent_usage_limit_handoff_hides_raw_copied_account_id() {
         .expect("usage-limit transcript note");
     assert_no_internal_call_jargon("usage-limit transcript note", &note.text);
     assert_plain(&note.text);
+}
+
+#[test]
+fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_additions_with_audit_version(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1281-call-agent-prompt");
+
+    // 1. Status exposes the read-only versioned Chariox default call-agent prompt.
+    let status_json = serde_json::to_value(rig.status()).unwrap();
+    let default_prompt = &status_json["default_system_prompt"];
+    assert_eq!(
+        default_prompt["version"],
+        serde_json::json!("call-agent-default-v1"),
+        "status must expose versioned read-only Chariox default prompt: {status_json}"
+    );
+    let default_text = default_prompt["prompt"]
+        .as_str()
+        .expect("default prompt text");
+    assert!(
+        default_text.contains("assistant") && default_text.contains("likely scam"),
+        "default prompt must carry Chariox call safety rules: {default_text}"
+    );
+
+    // 2. Person saves editable additions via SetPolicy (per-agent on CallAgentChoice).
+    let set_policy_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Call": {
+            "command": {
+                "op": "set_policy",
+                "policy": {
+                    "inbound_mode": "ask_owner",
+                    "allowed_numbers": [],
+                    "blocked_numbers": [],
+                    "outbound_requires_confirmation": true,
+                    "outbound_allowed_numbers": [],
+                    "max_call_duration_secs": 600,
+                    "call_agent": {
+                        "provider": "dev-stub",
+                        "model": "workflow-test-idle",
+                        "account_id": null,
+                        "system_prompt_additions": "Always offer a callback after 14:00 Helsinki time."
+                    }
+                }
+            }
+        }
+    }))
+    .expect("set_policy accepts call_agent.system_prompt_additions");
+    let resp = rig
+        .harness
+        .dispatch(set_policy_req)
+        .expect("set_policy saves");
+    let resp_json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(
+        resp_json["Call"]["result"]["status"]["policy"]["call_agent"]["system_prompt_additions"],
+        serde_json::json!("Always offer a callback after 14:00 Helsinki time.")
+    );
+
+    // 3. Answering an incoming call composes read-only Chariox defaults BEFORE person additions
+    //    and records the prompt version in call.audit.
+    let ringing = rig.ring("+358405551281");
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    }) else {
+        panic!("expected answered call");
+    };
+    let answered_json = serde_json::to_value(&answered).unwrap();
+    assert_eq!(
+        answered_json["audit"]["system_prompt_version"],
+        serde_json::json!("call-agent-default-v1"),
+        "agent call audit must record prompt version: {answered_json}"
+    );
+
+    let prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .map(|item| item.prompt().to_owned())
+            .expect("call agent has active prompt")
+    });
+    let default_pos = prompt
+        .find(default_text)
+        .expect("composed prompt must include read-only Chariox default prompt");
+    let additions_pos = prompt
+        .find("Always offer a callback after 14:00 Helsinki time.")
+        .expect("composed prompt must include person-editable additions");
+    assert!(
+        default_pos < additions_pos,
+        "read-only Chariox default prompt must come before person additions: {prompt}"
+    );
+
+    // 4. Ending the call preserves system_prompt_version in persisted call history.
+    let hang = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({
+            "farewell": "Goodbye.",
+            "summary": "Caller left a callback request."
+        }),
+    );
+    rig.finish(hang).unwrap();
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("expected history");
+    };
+    let ended = calls
+        .into_iter()
+        .find(|call| call.call_id == ringing.call_id)
+        .expect("ended call in history");
+    let ended_json = serde_json::to_value(&ended).unwrap();
+    assert_eq!(
+        ended_json["audit"]["system_prompt_version"],
+        serde_json::json!("call-agent-default-v1"),
+        "persisted history audit must retain prompt version: {ended_json}"
+    );
+}
+
+#[test]
+fn row_1281_per_agent_additions_override_default_choice_and_person_call_omits_prompt_version() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1281-per-agent-override");
+
+    // 1. Configure both call_agent.system_prompt_additions and an explicit per-agent override for rig.agent_id.
+    let mut per_agent = std::collections::BTreeMap::new();
+    per_agent.insert(
+        rig.agent_id.clone(),
+        "Mention that replies happen on weekdays only.".to_owned(),
+    );
+    let mut choice = stub_choice();
+    choice.system_prompt_additions = Some("Fallback addition that should be overridden.".into());
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            call_agent: Some(choice),
+            agent_prompt_additions: per_agent,
+            ..crate::calls::CallPolicy::default()
+        },
+    });
+
+    let ringing = rig.ring("+358405551282");
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Screen the call.".into(),
+        },
+    }) else {
+        panic!("expected agent-answered call");
+    };
+    assert_eq!(
+        answered.audit.system_prompt_version.as_deref(),
+        Some(crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION)
+    );
+    let prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .map(|item| item.prompt().to_owned())
+            .expect("call agent has active prompt")
+    });
+    assert!(
+        prompt.contains("Mention that replies happen on weekdays only."),
+        "per-agent additions must be composed for that agent: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Fallback addition that should be overridden."),
+        "per-agent additions must take precedence over call_agent fallback: {prompt}"
+    );
+    let hang = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({ "farewell": "Goodbye.", "summary": "Screened." }),
+    );
+    rig.finish(hang).unwrap();
+
+    // 2. A person-handled call never records a call-agent system_prompt_version.
+    let person_ringing = rig.ring("+358405551283");
+    let CallResult::Call {
+        call: person_answered,
+        ..
+    } = rig.call(CallCommand::Answer {
+        call_id: person_ringing.call_id,
+        handler: CallHandlerChoice::Person,
+    })
+    else {
+        panic!("expected person-answered call");
+    };
+    assert_eq!(person_answered.audit.system_prompt_version, None);
 }

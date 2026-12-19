@@ -361,6 +361,7 @@ async fn an_agent_never_calls_an_emergency_number_and_the_person_dials_short_and
         instruction: "ask for help".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     for number in ["112", "+112", "911", " 1 1 0 "] {
         let outcome = phone
@@ -594,6 +595,7 @@ async fn row_1370_place_for_agent_reserves_call_before_audio_bridge_so_reconcile
         instruction: "Ask about office hours.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let svc_for_place = Arc::clone(&service);
     let place_task = tokio::spawn(async move {
@@ -731,6 +733,7 @@ async fn row_1370_place_and_place_for_agent_adopt_existing_modem_call_when_recon
         instruction: "Ask about office hours.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let svc_agent = Arc::clone(&service);
     let agent_task = tokio::spawn(async move {
@@ -789,6 +792,7 @@ async fn row_1370_place_for_agent_cleans_up_reserved_call_when_audio_bridge_fail
         instruction: "Ask about office hours.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let err = service
         .place_for_agent("+491709993333", agent, person("phone"))
@@ -911,6 +915,7 @@ async fn row_1370_adopted_call_on_bridge_failure_stays_reserved_through_hangup_a
         instruction: "Ask about office hours.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let svc_for_place = Arc::clone(&service);
     let place_task = tokio::spawn(async move {

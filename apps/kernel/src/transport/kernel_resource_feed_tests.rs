@@ -542,6 +542,7 @@ async fn calls_feed_streams_the_agent_and_caller_with_their_transcript_sequences
                 instruction: "Take a message".into(),
                 opening: None,
                 context: Default::default(),
+                system_prompt_additions: None,
             },
             CallActor::Person {
                 client: "web".into(),
@@ -675,6 +676,7 @@ async fn calls_feed_clears_tentative_caller_caption_on_empty_transcript() {
                 instruction: "Take a message".into(),
                 opening: None,
                 context: Default::default(),
+                system_prompt_additions: None,
             },
             CallActor::Person {
                 client: "web".into(),

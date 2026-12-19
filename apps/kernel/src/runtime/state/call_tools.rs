@@ -424,6 +424,12 @@ impl KernelRuntimeState {
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
         let context = self.resolve_call_context(Some(&number)).await;
+        let system_prompt_additions = self
+            .owned
+            .calls
+            .policy()
+            .prompt_additions_for_agent(&agent.agent_id)
+            .map(str::to_owned);
         let binding = AgentBinding {
             owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
@@ -432,6 +438,7 @@ impl KernelRuntimeState {
             opening: None,
             live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
             context,
+            system_prompt_additions,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),
@@ -489,6 +496,12 @@ impl KernelRuntimeState {
             ));
         }
         let context = self.resolve_call_context(call.number.as_deref()).await;
+        let system_prompt_additions = self
+            .owned
+            .calls
+            .policy()
+            .prompt_additions_for_agent(&agent.agent_id)
+            .map(str::to_owned);
         let binding = AgentBinding {
             owner_id: agent.session.owner_user_id().to_string(),
             session_id: agent.session.id().to_string(),
@@ -497,6 +510,7 @@ impl KernelRuntimeState {
             opening: None,
             live_voice: self.owned.voice.live_voice(agent.session.owner_user_id()),
             context,
+            system_prompt_additions,
         };
         let actor = CallActor::Agent {
             agent_id: agent.agent_id.clone(),

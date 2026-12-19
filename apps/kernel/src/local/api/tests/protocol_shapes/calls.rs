@@ -66,11 +66,82 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
         call_agent: None,
         open_calls: Vec::new(),
         missed_count: 2,
+        default_system_prompt: None,
     };
     let encoded = serde_json::to_value(&status).unwrap();
     assert_eq!(encoded["missed_count"], serde_json::json!(2));
     assert_eq!(
         serde_json::from_value::<crate::local::CallServiceStatus>(encoded).unwrap(),
         status
+    );
+}
+
+#[test]
+fn call_agent_system_prompt_and_audit_version_round_trip() {
+    let mut additions = std::collections::BTreeMap::new();
+    additions.insert(
+        "agent-phone-1".to_owned(),
+        "Answer in Finnish if greeted in Finnish.".to_owned(),
+    );
+    let policy = crate::calls::CallPolicy {
+        call_agent: Some(crate::calls::CallAgentChoice {
+            provider: "claude".into(),
+            model: "claude-sonnet-5-5".into(),
+            account_id: None,
+            system_prompt_additions: Some("Offer a callback after 14:00.".into()),
+        }),
+        agent_prompt_additions: additions,
+        ..crate::calls::CallPolicy::default()
+    };
+    let status = crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy,
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 0,
+        default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
+    };
+    let encoded = serde_json::to_value(&status).unwrap();
+    assert_eq!(
+        encoded["default_system_prompt"]["version"],
+        serde_json::json!(crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION)
+    );
+    assert_eq!(
+        encoded["policy"]["call_agent"]["system_prompt_additions"],
+        serde_json::json!("Offer a callback after 14:00.")
+    );
+    assert_eq!(
+        encoded["policy"]["agent_prompt_additions"]["agent-phone-1"],
+        serde_json::json!("Answer in Finnish if greeted in Finnish.")
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::local::CallServiceStatus>(encoded).unwrap(),
+        status
+    );
+
+    let audit = crate::local::CallAudit {
+        handler_chosen_by: None,
+        ended_by: None,
+        instruction: Some("Take a message.".into()),
+        voice_mode: crate::local::CallVoiceMode::Duplex,
+        voice_services: vec!["OpenAI live voice".into()],
+        disclosure_played: true,
+        tools_used: Vec::new(),
+        summary: None,
+        audio_kept: false,
+        guidance: Vec::new(),
+        voice_fallback: None,
+        voice_timing: None,
+        system_prompt_version: Some(crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION.into()),
+    };
+    let encoded_audit = serde_json::to_value(&audit).unwrap();
+    assert_eq!(
+        encoded_audit["system_prompt_version"],
+        serde_json::json!(crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION)
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::local::CallAudit>(encoded_audit).unwrap(),
+        audit
     );
 }

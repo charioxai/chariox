@@ -1039,6 +1039,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
             guidance: Vec::new(),
             voice_fallback: None,
             voice_timing: None,
+            system_prompt_version: None,
         },
         agent_unavailable: None,
     };
