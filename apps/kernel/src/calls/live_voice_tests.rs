@@ -1461,8 +1461,12 @@ async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() 
         .await;
     let instructions = session["session"]["instructions"].as_str().unwrap();
     assert!(
-        instructions.contains("Hello, this is Miguel's automated assistant calling for Miguel."),
+        instructions.contains("Hello, this is an automated assistant calling on behalf of Miguel."),
         "outgoing disclosure must introduce itself on behalf of the owner: {instructions}"
+    );
+    assert!(
+        !instructions.contains("the person I work for"),
+        "outgoing disclosure with known owner name must not say 'the person I work for': {instructions}"
     );
     assert!(!instructions.contains("agent-795369"), "{instructions}");
     assert!(!instructions.contains("15550199"), "{instructions}");
@@ -1472,4 +1476,63 @@ async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() 
         instructions.contains("Take Alex's message."),
         "{instructions}"
     );
+}
+
+#[test]
+fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or_unsafe() {
+    let named_context = super::context::CallContext {
+        owner_name: Some("Miguel".into()),
+        owner_numbers: vec!["+15550100".into()],
+        party: super::context::CallParty::Unknown,
+        contacts: Vec::new(),
+        total_contacts: 0,
+    };
+    let named_brief = super::live_voice::LiveVoiceBrief {
+        greeting: super::agent_call::DISCLOSURE_OUTGOING,
+        incoming: false,
+        instruction: "Take Alex's message.",
+        context: &named_context,
+    };
+    let named = super::live_voice::live_voice_instructions(&named_brief);
+    assert!(
+        named.contains("Hello, this is an automated assistant calling on behalf of Miguel."),
+        "{named}"
+    );
+    assert!(!named.contains("the person I work for"), "{named}");
+    assert!(
+        !named.contains("15550100") && !named.contains("agent-"),
+        "{named}"
+    );
+
+    for unsafe_owner in [
+        None,
+        Some("   "),
+        Some("miguel@example.com"),
+        Some("550e8400-e29b-41d4-a716-446655440000"),
+        Some("+15550199"),
+        Some("agent-795369cf"),
+    ] {
+        let ctx = super::context::CallContext {
+            owner_name: unsafe_owner.map(str::to_owned),
+            ..Default::default()
+        };
+        let brief = super::live_voice::LiveVoiceBrief {
+            greeting: super::agent_call::DISCLOSURE_OUTGOING,
+            incoming: false,
+            instruction: "Take a message.",
+            context: &ctx,
+        };
+        let instructions = super::live_voice::live_voice_instructions(&brief);
+        assert!(
+            instructions.contains("calling for the person I work for"),
+            "unset/unsafe owner ({unsafe_owner:?}) must fall back cleanly: {instructions}"
+        );
+        assert!(
+            !instructions.contains("miguel@example.com")
+                && !instructions.contains("550e8400")
+                && !instructions.contains("15550199")
+                && !instructions.contains("agent-795369cf"),
+            "unsafe owner ({unsafe_owner:?}) must never leak into instructions: {instructions}"
+        );
+    }
 }
