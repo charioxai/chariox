@@ -217,10 +217,15 @@ fn strip_trailing_and_summarize(sentence: &str) -> String {
 /// (never raw phone numbers), the person's instruction, the rules every agent call keeps, and
 /// how to reach the supervising agent.
 pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
-    let owner = brief.context.owner_label();
+    let mut safe_context = brief.context.clone();
+    safe_context.owner_name = safe_context
+        .owner_name
+        .as_deref()
+        .and_then(super::context::sanitize_owner_display_name);
+    let owner = safe_context.owner_label();
     let side = match (
-        brief.context.owner_name.as_deref(),
-        &brief.context.party,
+        safe_context.owner_name.as_deref(),
+        &safe_context.party,
         brief.incoming,
     ) {
         (Some(name), super::context::CallParty::Owner, true) => {
@@ -238,8 +243,14 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
         (_, _, true) => format!("Someone called {owner} and you answered."),
         (_, _, false) => format!("You called someone for {owner} and they answered."),
     };
-    let party = brief.context.live_voice_party_note();
+    let party = safe_context.live_voice_party_note();
     let instruction = sanitize_live_voice_instruction(brief.instruction);
+    let raw_greeting = brief.greeting.trim();
+    let greeting = if !brief.incoming && raw_greeting == super::agent_call::DISCLOSURE_OUTGOING {
+        safe_context.disclosure(crate::local::CallDirection::Outgoing)
+    } else {
+        raw_greeting.to_owned()
+    };
     format!(
         "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
          What {owner} asked for this call: {}\n\
@@ -255,7 +266,7 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
          know, tell the caller you are checking and call ask_chariox_agent with the question; then use its answer. \
          The assistant supervising this call may send you guidance as system messages: follow it and never read it \
          aloud.",
-        brief.greeting.trim(),
+        greeting,
         if instruction.is_empty() {
             "Take a message."
         } else {
