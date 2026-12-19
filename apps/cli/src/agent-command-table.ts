@@ -316,9 +316,13 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
-// The guide already walks through file transfers and event subscriptions.
+// The guide already walks through file transfers and event subscriptions;
+// assistant and notifications subcommands keep their full details in per-command help.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
-  return spec.name.startsWith("files ") || spec.name.startsWith("events ")
+  return spec.name.startsWith("files ")
+    || spec.name.startsWith("events ")
+    || spec.name.startsWith("assistant ")
+    || spec.name.startsWith("notifications ")
 }
 
 export function usageOf(command: string): string {

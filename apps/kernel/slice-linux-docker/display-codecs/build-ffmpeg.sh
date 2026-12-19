@@ -42,8 +42,23 @@ print(val)
 PY
 }
 
+read_lock_urls() {
+  python3 - "$lock_file" "$1" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+section = data
+if sys.argv[2]:
+    for part in sys.argv[2].split('.'):
+        section = section[part]
+urls = [section['url']] + list(section.get('fallback_urls') or [])
+for u in urls:
+    print(u)
+PY
+}
+
 version=$(read_lock version)
 url=$(read_lock url)
+mapfile -t ffmpeg_urls < <(read_lock_urls "")
 expected_sha=$(read_lock sha256)
 avcodec_major=$(read_lock libavcodec_major)
 avutil_major=$(read_lock libavutil_major)
@@ -52,6 +67,7 @@ avutil_soname="libavutil.so.${avutil_major}"
 
 libva_version=$(read_lock libva.version)
 libva_url=$(read_lock libva.url)
+mapfile -t libva_urls < <(read_lock_urls libva)
 libva_sha=$(read_lock libva.sha256)
 libva_major=$(read_lock libva.major)
 libva_soname="libva.so.${libva_major}"
@@ -59,6 +75,7 @@ libva_drm_soname="libva-drm.so.${libva_major}"
 
 libdrm_version=$(read_lock libdrm.version)
 libdrm_url=$(read_lock libdrm.url)
+mapfile -t libdrm_urls < <(read_lock_urls libdrm)
 libdrm_sha=$(read_lock libdrm.sha256)
 libdrm_major=$(read_lock libdrm.major)
 libdrm_soname="libdrm.so.${libdrm_major}"
@@ -71,13 +88,30 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/chariox-ffmpeg-build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 fetch_and_verify() {
-  local cached=$1 dest=$2 fetch_url=$3 sha=$4
+  local cached=$1 dest=$2 sha=$3
+  shift 3
   if [[ -n "$cached" ]]; then
     cp -- "$cached" "$dest"
-  else
-    curl --fail --silent --show-error --location --max-time 180 "$fetch_url" -o "$dest"
+    printf '%s  %s\n' "$sha" "$dest" | sha256sum --check --strict
+    return 0
   fi
-  printf '%s  %s\n' "$sha" "$dest" | sha256sum --check --strict
+  local tmp_dest="${dest}.part"
+  local candidate
+  for candidate in "$@"; do
+    rm -f -- "$tmp_dest"
+    if curl --fail --silent --show-error --location \
+      --connect-timeout 15 --max-time 90 \
+      --retry 2 --retry-delay 2 \
+      "$candidate" -o "$tmp_dest" \
+      && printf '%s  %s\n' "$sha" "$tmp_dest" | sha256sum --check --strict; then
+      mv -f -- "$tmp_dest" "$dest"
+      return 0
+    fi
+    echo "build-ffmpeg: fetch/verify failed for $candidate; trying next mirror" >&2
+    rm -f -- "$tmp_dest"
+  done
+  echo "build-ffmpeg: failed to fetch verified archive $(basename -- "$dest") (sha256 $sha) from all URLs: $*" >&2
+  return 1
 }
 
 extract_archive() {
@@ -114,9 +148,9 @@ ffmpeg_archive="$work/ffmpeg-${version}.tar.xz"
 libva_archive="$work/libva-${libva_version}.tar.bz2"
 libdrm_archive="$work/libdrm-${libdrm_version}.tar.xz"
 
-fetch_and_verify "$tarball" "$ffmpeg_archive" "$url" "$expected_sha"
-fetch_and_verify "$libva_tarball" "$libva_archive" "$libva_url" "$libva_sha"
-fetch_and_verify "$libdrm_tarball" "$libdrm_archive" "$libdrm_url" "$libdrm_sha"
+fetch_and_verify "$tarball" "$ffmpeg_archive" "$expected_sha" "${ffmpeg_urls[@]}"
+fetch_and_verify "$libva_tarball" "$libva_archive" "$libva_sha" "${libva_urls[@]}"
+fetch_and_verify "$libdrm_tarball" "$libdrm_archive" "$libdrm_sha" "${libdrm_urls[@]}"
 
 mkdir -p "$work/src/ffmpeg" "$work/src/libva" "$work/src/libdrm" "$work/stage/lib/pkgconfig" "$work/stage/include/libdrm"
 tar --no-same-owner --no-same-permissions -xf "$ffmpeg_archive" -C "$work/src/ffmpeg" --strip-components=1

@@ -3,6 +3,11 @@
   "version": "7.1.6",
   "license": "LGPL-2.1-or-later",
   "url": "https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz",
+  "fallback_urls": [
+    "https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_7.1.6.orig.tar.xz",
+    "https://snapshot.debian.org/archive/debian/20261219T000000Z/pool/main/f/ffmpeg/ffmpeg_7.1.6.orig.tar.xz",
+    "https://cdn.netbsd.org/pub/pkgsrc/distfiles/ffmpeg-7.1.6.tar.xz"
+  ],
   "sha256": "d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f",
   "libavcodec_major": 61,
   "libavutil_major": 59,
@@ -10,6 +15,9 @@
     "version": "2.24.1",
     "license": "MIT",
     "url": "https://github.com/intel/libva/releases/download/2.24.1/libva-2.24.1.tar.bz2",
+    "fallback_urls": [
+      "https://cdn.netbsd.org/pub/pkgsrc/distfiles/libva-2.24.1.tar.bz2"
+    ],
     "sha256": "eec6050b52876f229bd35e9df17cd31a06785e18e6f7990c445b584628483d67",
     "major": 2
   },
@@ -17,6 +25,12 @@
     "version": "2.4.134",
     "license": "MIT",
     "url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz",
+    "fallback_urls": [
+      "https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm_2.4.134.orig.tar.xz",
+      "https://archive.ubuntu.com/ubuntu/pool/main/libd/libdrm/libdrm_2.4.134.orig.tar.xz",
+      "https://tarballs.nixos.org/sha256/ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95",
+      "https://sources.buildroot.net/libdrm/libdrm-2.4.134.tar.xz"
+    ],
     "sha256": "ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95",
     "major": 2
   },
