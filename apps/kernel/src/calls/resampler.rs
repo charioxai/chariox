@@ -491,8 +491,8 @@ impl TelephonyHighPass {
     pub fn process_in_place(&mut self, pcm_le: &mut [u8]) {
         let limit = self.config.limit;
         let makeup_gain = self.makeup_gain;
-        for chunk in pcm_le.chunks_exact_mut(2) {
-            let x = f64::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+        for chunk in pcm_le.as_chunks_mut::<2>().0 {
+            let x = f64::from(i16::from_le_bytes(*chunk));
             let shaped = self.presence.step(self.hpf.step(x)) * makeup_gain;
             let y = if limit {
                 Self::soft_limit(shaped)
@@ -500,7 +500,7 @@ impl TelephonyHighPass {
                 shaped
             };
             let sample = y.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
-            chunk.copy_from_slice(&sample.to_le_bytes());
+            *chunk = sample.to_le_bytes();
         }
     }
 }
@@ -704,8 +704,10 @@ mod tests {
         );
 
         // Make-up gain delta check: +3 dB default vs 0 dB gain raises 1 kHz midband by +3.0 dB.
-        let mut zero_gain_cfg = TelephonyVoiceShaperConfig::default();
-        zero_gain_cfg.gain_db = 0.0;
+        let zero_gain_cfg = TelephonyVoiceShaperConfig {
+            gain_db: 0.0,
+            ..TelephonyVoiceShaperConfig::default()
+        };
         let mut eq_zero_gain = TelephonyHighPass::from_config(16_000, zero_gain_cfg);
         eq.reset();
         let mut mid_default = sine_pcm16(16_000, 1_000.0, 200, 6_000);
