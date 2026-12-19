@@ -1,17 +1,30 @@
-//! Loopback upgrade policy and the first-message grant/key handshake.
+//! Unified same-machine loopback HTTP + WebSocket admission and mutual key-proof handshake.
+//!
+//! One `127.0.0.1:<port>` listener serves both:
+//! - Mode A (local OS-user self-origin `http://127.0.0.1:<port>`): static UI + `/v1/local-ui/*` +
+//!   `/v1/browser` WebSocket authenticated by `chariox_local_ui_session` cookie and single-use WS nonce.
+//! - Mode B (paired Control Plane origin, `#916`): `/v1/browser` WebSocket authenticated by a
+//!   relay-minted 30 s grant.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 
-use serde::{Deserialize, Serialize};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::WebSocketStream;
-
+use bytes::Bytes;
 use futures_util::{Sink, Stream};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::header::{HeaderValue, CONNECTION, HOST, ORIGIN, UPGRADE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::WebSocketStream;
 
 use super::super::daemon_requests::request_limits::MAX_MESSAGE_BYTES;
 use super::*;
@@ -19,6 +32,7 @@ use super::*;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
 pub(super) const MAX_PENDING_HANDSHAKES: usize = 8;
+const MAX_PENDING_HTTP_CONNS: usize = 64;
 const MAX_SESSIONS: usize = 32;
 const FORWARDING_HEADERS: [&str; 5] = [
     "forwarded",
@@ -27,8 +41,6 @@ const FORWARDING_HEADERS: [&str; 5] = [
     "x-forwarded-proto",
     "x-real-ip",
 ];
-
-pub(super) type LocalBrowserSocket = WebSocketStream<TcpStream>;
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -53,7 +65,7 @@ pub(super) enum ClientHandshakeFrame {
     LocalConnect { proof: EncryptedRelayPayload },
 }
 
-/// Encrypted from the identity-bound browser key to the kernel key.
+/// Encrypted from the browser key to the kernel key.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClientProof {
@@ -70,6 +82,17 @@ struct ClientProof {
 struct KernelProof<'a> {
     grant: &'a str,
     challenge: &'a str,
+}
+
+enum WsAdmissionMode {
+    LocalUi {
+        state: Arc<local_ui::LocalUiState>,
+        session_cookie: String,
+        origin: String,
+    },
+    PairedOrigin {
+        origin: String,
+    },
 }
 
 // MP-08/MP-11: hold the service weakly until a listener binds. It owns the
@@ -100,7 +123,7 @@ async fn run_listener(
     listener: TcpListener,
     endpoint: LocalBrowserEndpoint,
 ) {
-    let mut handshakes = VecDeque::<tokio::task::AbortHandle>::new();
+    let mut pending_conns = VecDeque::<tokio::task::AbortHandle>::new();
     let sessions = Arc::new(Semaphore::new(MAX_SESSIONS));
     let health = direct.router.transport_health_store();
     let mut shutdown = direct.shutdown.clone();
@@ -114,92 +137,253 @@ async fn run_listener(
         if *shutdown.borrow() {
             return;
         }
-        let Ok(session) = Arc::clone(&sessions).try_acquire_owned() else {
-            refuse(peer, "local browser endpoint is at capacity");
-            continue;
-        };
         // Idle local connections cannot pin the endpoint: at capacity the
-        // oldest unauthenticated handshake makes room for the newest.
-        handshakes.retain(|handshake| !handshake.is_finished());
-        if handshakes.len() >= MAX_PENDING_HANDSHAKES {
-            if let Some(oldest) = handshakes.pop_front() {
+        // oldest pending HTTP/handshake connection makes room for the newest.
+        pending_conns.retain(|handle| !handle.is_finished());
+        let cap = if direct.local_ui_state().is_some() {
+            MAX_PENDING_HTTP_CONNS
+        } else {
+            MAX_PENDING_HANDSHAKES
+        };
+        while pending_conns.len() >= cap {
+            if let Some(oldest) = pending_conns.pop_front() {
                 oldest.abort();
+            } else {
+                break;
             }
         }
         let direct = Arc::clone(&direct);
         let endpoint = endpoint.clone();
-        let handshake = tokio::spawn(async move {
-            let admitted = timeout(HANDSHAKE_DEADLINE, admit(&direct, &endpoint, stream, peer))
-                .await
-                .unwrap_or(Err("local browser handshake timed out"));
-            match admitted {
-                Ok((socket, grant)) => {
-                    tokio::spawn(async move {
-                        session::run(direct, socket, grant, None).await;
-                        drop(session);
-                    });
+        let sessions = Arc::clone(&sessions);
+        let conn = tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let service = service_fn(move |req: Request<Incoming>| {
+                let direct = Arc::clone(&direct);
+                let endpoint = endpoint.clone();
+                let sessions = Arc::clone(&sessions);
+                async move {
+                    Ok::<_, Infallible>(
+                        handle_http_request(direct, endpoint, sessions, peer, req).await,
+                    )
                 }
-                Err(reason) => refuse(peer, reason),
-            }
+            });
+            let _ = http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HANDSHAKE_DEADLINE)
+                .half_close(true)
+                .keep_alive(true)
+                .serve_connection(io, service)
+                .with_upgrades()
+                .await;
         });
-        handshakes.push_back(handshake.abort_handle());
+        pending_conns.push_back(conn.abort_handle());
     }
 }
 
-// MP-08/MP-11: tungstenite's upgrade callback fixes the large `ErrorResponse` error type.
-#[allow(clippy::result_large_err)]
-async fn admit(
-    direct: &LocalBrowserDirect,
-    endpoint: &LocalBrowserEndpoint,
-    stream: TcpStream,
+async fn handle_http_request(
+    direct: Arc<LocalBrowserDirect>,
+    endpoint: LocalBrowserEndpoint,
+    sessions: Arc<Semaphore>,
     peer: SocketAddr,
-) -> Result<(LocalBrowserSocket, LocalBrowserGrant), &'static str> {
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
     if !peer.ip().is_loopback() {
-        return Err("local browser peer is not loopback");
+        refuse(peer, "local browser peer is not loopback");
+        return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
     }
-    let origin = direct
+    let expected_host = format!("127.0.0.1:{}", endpoint.port);
+    if let Err(reason) = check_loopback_host_and_proxy(&req, &expected_host) {
+        refuse(peer, reason);
+        return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
+    }
+    if is_websocket_upgrade_attempt(&req) {
+        return handle_websocket_upgrade(direct, endpoint, sessions, peer, req);
+    }
+    if let Some(local_ui_state) = direct.local_ui_state() {
+        return local_ui::handle_http(&direct, &local_ui_state, req).await;
+    }
+    refuse(peer, "local browser path is not admitted");
+    local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden")
+}
+
+fn check_loopback_host_and_proxy(
+    req: &Request<Incoming>,
+    expected_host: &str,
+) -> Result<(), &'static str> {
+    let headers = req.headers();
+    let mut hosts = headers.get_all(HOST).iter();
+    if hosts.next().and_then(|host| host.to_str().ok()) != Some(expected_host)
+        || hosts.next().is_some()
+    {
+        return Err("local browser host is not the literal loopback endpoint");
+    }
+    if FORWARDING_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return Err("local browser upgrade carried proxy headers");
+    }
+    Ok(())
+}
+
+fn is_websocket_upgrade_attempt(req: &Request<Incoming>) -> bool {
+    req.headers().contains_key(UPGRADE) || req.headers().contains_key("sec-websocket-key")
+}
+
+fn handle_websocket_upgrade(
+    direct: Arc<LocalBrowserDirect>,
+    endpoint: LocalBrowserEndpoint,
+    sessions: Arc<Semaphore>,
+    peer: SocketAddr,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if req.method() != Method::GET
+        || req.uri().path() != LOCAL_BROWSER_PATH
+        || req.uri().query().is_some()
+    {
+        refuse(peer, "local browser path is not admitted");
+        return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
+    }
+    let is_ws = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let has_connection_upgrade = req
+        .headers()
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    let Some(ws_key) = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        refuse(peer, "local browser upgrade failed");
+        return local_ui::plain_response(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key");
+    };
+    if !is_ws || !has_connection_upgrade {
+        refuse(peer, "local browser upgrade failed");
+        return local_ui::plain_response(StatusCode::BAD_REQUEST, "expected WebSocket upgrade");
+    }
+    let mut origins = req.headers().get_all(ORIGIN).iter();
+    let Some(origin) = origins.next().and_then(|v| v.to_str().ok()) else {
+        refuse(peer, "local browser origin is not admitted");
+        return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
+    };
+    if origins.next().is_some() {
+        refuse(peer, "local browser origin is duplicated");
+        return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
+    }
+    let origin = origin.to_owned();
+
+    let mode = if let Some(local_ui_state) = direct
+        .local_ui_state()
+        .filter(|state| state.origin() == origin)
+    {
+        let Some(session_cookie) = local_ui_state.validate_session_cookie(&req) else {
+            refuse(peer, "local ui session cookie missing or invalid");
+            return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
+        };
+        WsAdmissionMode::LocalUi {
+            state: local_ui_state,
+            session_cookie,
+            origin,
+        }
+    } else if direct
         .authority
         .borrow()
         .as_ref()
-        .map(|authority| authority.origin.clone())
-        .ok_or("kernel is not paired with a Cloud origin")?;
-    let expected_host = format!("127.0.0.1:{}", endpoint.port);
-    let mut config = WebSocketConfig::default();
-    // Match the relay carrier so oversized requests reach the common length-only
-    // refusal without closing the session. Abusive declared lengths still fail
-    // before reading bodies; authentication retains its smaller handshake bound.
-    config.max_message_size = Some(MAX_MESSAGE_BYTES);
-    config.max_frame_size = Some(MAX_MESSAGE_BYTES);
-    let mut upgrade_refusal = None;
-    let socket = tokio_tungstenite::accept_hdr_async_with_config(
-        stream,
-        |request: &Request, response: Response| match upgrade_policy(
-            request,
-            &expected_host,
-            &origin,
-        ) {
-            Ok(()) => Ok(response),
-            Err(reason) => {
-                upgrade_refusal = Some(reason);
-                let mut error = ErrorResponse::new(Some("Forbidden".to_string()));
-                *error.status_mut() = StatusCode::FORBIDDEN;
-                Err(error)
-            }
-        },
-        Some(config),
-    )
-    .await;
-    let mut socket = match socket {
-        Ok(socket) => socket,
-        Err(_) => return Err(upgrade_refusal.unwrap_or("local browser upgrade failed")),
+        .is_some_and(|authority| authority.origin == origin)
+    {
+        WsAdmissionMode::PairedOrigin { origin }
+    } else {
+        refuse(peer, "local browser origin is not admitted");
+        return local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden");
     };
-    let grant = handshake(direct, &endpoint.epoch, &mut socket, &origin, None).await?;
-    Ok((socket, grant))
+
+    let Ok(permit) = sessions.try_acquire_owned() else {
+        refuse(peer, "local browser endpoint is at capacity");
+        return local_ui::plain_response(StatusCode::SERVICE_UNAVAILABLE, "at capacity");
+    };
+
+    let accept_key = derive_accept_key(ws_key.as_bytes());
+    let on_upgrade = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let upgraded = match timeout(HANDSHAKE_DEADLINE, on_upgrade).await {
+            Ok(Ok(upgraded)) => upgraded,
+            Ok(Err(_)) => {
+                refuse(peer, "local browser upgrade failed");
+                drop(permit);
+                return;
+            }
+            Err(_) => {
+                refuse(peer, "local browser handshake timed out");
+                drop(permit);
+                return;
+            }
+        };
+        let mut config = WebSocketConfig::default();
+        // Match the relay carrier so oversized requests reach the common length-only
+        // refusal without closing the session. Abusive declared lengths still fail
+        // before reading bodies; authentication retains its smaller handshake bound.
+        config.max_message_size = Some(MAX_MESSAGE_BYTES);
+        config.max_frame_size = Some(MAX_MESSAGE_BYTES);
+        let mut socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        let admitted = timeout(HANDSHAKE_DEADLINE, async {
+            match mode {
+                WsAdmissionMode::LocalUi {
+                    state,
+                    session_cookie,
+                    origin,
+                } => {
+                    handshake_with_redeemer(
+                        &direct,
+                        &endpoint.epoch,
+                        &mut socket,
+                        &origin,
+                        None,
+                        |grant_id, thumbprint| {
+                            state.redeem_ws_nonce(&direct, grant_id, &session_cookie, thumbprint)
+                        },
+                    )
+                    .await
+                }
+                WsAdmissionMode::PairedOrigin { origin } => {
+                    handshake(&direct, &endpoint.epoch, &mut socket, &origin, None).await
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err("local browser handshake timed out"));
+        match admitted {
+            Ok(grant) => {
+                session::run(direct, socket, grant, None).await;
+            }
+            Err(reason) => refuse(peer, reason),
+        }
+        drop(permit);
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(UPGRADE, HeaderValue::from_static("websocket"))
+        .header(CONNECTION, HeaderValue::from_static("Upgrade"))
+        .header("sec-websocket-accept", accept_key)
+        .body(Full::new(Bytes::new()))
+        .expect("websocket upgrade response")
 }
 
 /// The grant/key handshake shared by every direct carrier: challenge, the
-/// browser's proof under its relay-bound key, then the kernel's proof. A
-/// carrier set up for one grant (a WebRTC offer) admits only that grant.
+/// browser's proof under its key, then the kernel's proof. A carrier set up
+/// for one grant (a WebRTC offer) admits only that grant.
 pub(super) async fn handshake<S, E>(
     direct: &LocalBrowserDirect,
     epoch: &str,
@@ -209,6 +393,35 @@ pub(super) async fn handshake<S, E>(
 ) -> Result<LocalBrowserGrant, &'static str>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
+{
+    handshake_with_redeemer(
+        direct,
+        epoch,
+        socket,
+        origin,
+        expected_grant,
+        |grant_id, thumbprint| {
+            let grant = direct.redeem_grant(grant_id, thumbprint)?;
+            if grant.authority.origin != origin {
+                return Err("local browser grant was issued for another origin");
+            }
+            Ok(grant)
+        },
+    )
+    .await
+}
+
+async fn handshake_with_redeemer<S, E, F>(
+    direct: &LocalBrowserDirect,
+    epoch: &str,
+    socket: &mut S,
+    origin: &str,
+    expected_grant: Option<&str>,
+    redeem: F,
+) -> Result<LocalBrowserGrant, &'static str>
+where
+    S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
+    F: FnOnce(&str, &str) -> Result<LocalBrowserGrant, &'static str>,
 {
     let kernel_id = direct.router.relay_daemon_id();
     let challenge = random_token();
@@ -229,6 +442,7 @@ where
         &challenge,
         origin,
         expected_grant,
+        redeem,
     )
     .await;
     match result {
@@ -251,39 +465,8 @@ where
     }
 }
 
-/// Exact literal loopback Host and path, exactly one paired Origin, and no
-/// proxy headers. `null`, absent, duplicate or look-alike Origins are refused.
-fn upgrade_policy(
-    request: &Request,
-    expected_host: &str,
-    origin: &str,
-) -> Result<(), &'static str> {
-    if request.uri().path() != LOCAL_BROWSER_PATH || request.uri().query().is_some() {
-        return Err("local browser path is not admitted");
-    }
-    let headers = request.headers();
-    let mut hosts = headers.get_all("host").iter();
-    if hosts.next().and_then(|host| host.to_str().ok()) != Some(expected_host)
-        || hosts.next().is_some()
-    {
-        return Err("local browser host is not the literal loopback endpoint");
-    }
-    let mut origins = headers.get_all("origin").iter();
-    if origins.next().and_then(|value| value.to_str().ok()) != Some(origin)
-        || origins.next().is_some()
-    {
-        return Err("local browser origin is not the paired Cloud origin");
-    }
-    if FORWARDING_HEADERS
-        .iter()
-        .any(|name| headers.contains_key(*name))
-    {
-        return Err("local browser upgrade carried proxy headers");
-    }
-    Ok(())
-}
-
-async fn verify_connect<S, E>(
+#[allow(clippy::too_many_arguments)]
+async fn verify_connect<S, E, F>(
     direct: &LocalBrowserDirect,
     epoch: &str,
     socket: &mut S,
@@ -291,9 +474,11 @@ async fn verify_connect<S, E>(
     challenge: &str,
     origin: &str,
     expected_grant: Option<&str>,
+    redeem: F,
 ) -> Result<(LocalBrowserGrant, EncryptedRelayPayload), &'static str>
 where
     S: Stream<Item = Result<Message, E>> + Unpin,
+    F: FnOnce(&str, &str) -> Result<LocalBrowserGrant, &'static str>,
 {
     let payload = loop {
         match socket.next().await {
@@ -324,10 +509,7 @@ where
     if expected_grant.is_some_and(|expected| expected != claimed.grant) {
         return Err("direct grant belongs to another connection");
     }
-    let grant = direct.redeem_grant(&claimed.grant, &thumbprint)?;
-    if grant.authority.origin != origin {
-        return Err("local browser grant was issued for another origin");
-    }
+    let grant = redeem(&claimed.grant, &thumbprint)?;
     let kernel_proof = serde_json::to_vec(&KernelProof {
         grant: &claimed.grant,
         challenge,
