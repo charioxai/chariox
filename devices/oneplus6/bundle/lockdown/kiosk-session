@@ -145,6 +145,7 @@ while :; do
 		${a11y_flag:+"$a11y_flag"} --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --password-store=basic \
 		--no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
 		--check-for-update-interval=31536000 --touch-events=enabled \
+		--disable-pinch --overscroll-history-navigation=0 \
 		--user-data-dir="$HOME/.local/share/chariox-kiosk/chromium" &
 	kiosk_pid=$!
 	wait "$kiosk_pid" || true
