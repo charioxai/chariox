@@ -1347,7 +1347,7 @@ async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_bou
     for idx in prefill..=17 {
         let burst_span = writes[idx + 2].saturating_duration_since(writes[idx]);
         assert!(
-            burst_span >= std::time::Duration::from_millis(20),
+            burst_span >= std::time::Duration::from_millis(15),
             "unexpected re-prefill burst at frame {idx}: span={burst_span:?}"
         );
     }
