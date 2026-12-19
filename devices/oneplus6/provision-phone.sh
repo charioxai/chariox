@@ -297,6 +297,7 @@ fi
 # OnePlus 6 (snd_soc_sdm845): keep HiFi__Mic1__source at 2048-frame quantum so browser WebRTC
 # capture cannot pull the mic down to 256 frames below the DSP wakeup interval (~61-65 ms),
 # without changing the global PipeWire quantum for idle audio or VoiceCall streams (row 1430).
+audio_restarted=0
 wp_mic_dst=/etc/wireplumber/wireplumber.conf.d/51-oneplus6-mic-quantum.conf
 if [[ -f $wp_mic_dst ]] && cmp -s "$here/audio/51-oneplus6-mic-quantum.conf" "$wp_mic_dst"; then
   ok "OnePlus 6 WirePlumber mic quantum rule up to date"
@@ -305,6 +306,7 @@ else
   if (( ! DRY )) && as_user systemctl --user is-active --quiet pipewire.service; then
     act "restart $U's PipeWire + WirePlumber stack" \
       as_user systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+    audio_restarted=1
   fi
 fi
 
@@ -338,6 +340,7 @@ if [[ -x $osd_bin ]] && cmp -s "$here/audio/chariox-volume-osd" "$osd_bin"; then
 else act "install $osd_bin" install -D -m 0755 "$here/audio/chariox-volume-osd" "$osd_bin"; ringd_changed=1; fi
 if [[ -f $ringd_unit ]] && cmp -s "$here/audio/chariox-ringd.service" "$ringd_unit"; then ok "chariox-ringd.service installed"
 else act "install $ringd_unit" install -D -m 0644 "$here/audio/chariox-ringd.service" "$ringd_unit"; ringd_changed=1; fi
+(( audio_restarted )) && ringd_changed=1
 if (( DRY )); then
   say "would: enable and start $U's chariox-ringd.service"
 else
@@ -585,7 +588,7 @@ if [[ -z $LOCKDOWN ]]; then
       }
       if pgrep -u "$U" -f -- "$profile" >/dev/null; then act "close the Chariox app window started outside chariox-app.service" close_stray_app; fi
       act "start chariox-app.service" as_user systemctl --user start chariox-app.service; app_started=1
-    elif (( app_changed )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
+    elif (( app_changed || audio_restarted )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
     else ok "chariox-app.service running"; fi
   else say "chariox-app.service starts with $U's next graphical session"; fi
   if [[ -n $AUTOLOGIN ]]; then
@@ -598,6 +601,9 @@ else
   (( HEADLESS )) && lockdown+=(--headless)
   (( DRY )) && lockdown+=(--dry-run)
   "${lockdown[@]}"
+  if (( audio_restarted && ! DRY )) && systemctl is-active --quiet chariox-kiosk.service; then
+    act "restart chariox-kiosk.service (reconnect audio)" systemctl restart chariox-kiosk.service
+  fi
 fi
 
 # --- 7. Checks ------------------------------------------------------------------------------

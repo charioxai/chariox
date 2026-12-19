@@ -506,6 +506,48 @@ class PhoneUpdate(unittest.TestCase):
         self.apply()
         self.assertEqual(self.system.actions, [])
 
+        # Failure at pipewire-reload itself (before ANY unit enters touched) still reconnects
+        # every previously active audio consumer (chariox-ringd + chariox-kiosk) during rollback.
+        rule_v3 = updated_rule + b"# v3\n"
+        rule_src.write_bytes(rule_v3)
+        self.manifest()
+        self.system.actions.clear()
+        self.system.failure = (None, "pipewire-reload")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(rule_dest.read_bytes(), updated_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+            ],
+        )
+
+        # Failure at chariox-ringd restart (before chariox-kiosk enters touched) still reconnects
+        # chariox-kiosk during rollback so Chromium's PulseAudio client does not stay dead.
+        self.system.actions.clear()
+        self.system.failure = ("chariox-ringd", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(rule_dest.read_bytes(), updated_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                ("chariox-ringd", "restart"),
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+            ],
+        )
+
     def test_pipewire_reload_restarts_pipewire_pulse_and_wireplumber_together(self):
         owner = update.pwd.getpwuid(update.os.getuid())
         seen = []

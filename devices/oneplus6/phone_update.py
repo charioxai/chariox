@@ -279,6 +279,8 @@ def apply(bundle, items, service, *, owner):
     units = list(dict.fromkeys(item.service for item in items))
     initial = {u: (service(u, "is-enabled"), service(u, "is-active")) for u in units}
     staged, expected, installed, touched = {}, {}, [], []
+    audio_consumers = []
+    pipewire_reloaded = False
     try:
         for item in items:
             if item.source == "app/chariox-app.service":
@@ -298,6 +300,10 @@ def apply(bundle, items, service, *, owner):
         if wireplumber_changed:
             # Restarting pipewire/pipewire-pulse disconnects Chromium's cached PulseAudio client,
             # so restart chariox-kiosk (or chariox-app) and chariox-ringd cleanly after pipewire-reload.
+            audio_consumers = [
+                u for u in ("chariox-ringd", "chariox-kiosk", "chariox-app")
+                if u in initial and initial[u][1]
+            ]
             changed.update({"chariox-ringd", "chariox-kiosk", "chariox-app"} & set(units))
         for item, tmp in staged.items():
             with as_owner(owner if item.user else None):
@@ -311,6 +317,7 @@ def apply(bundle, items, service, *, owner):
         if udev_changed:
             service(None, "udev-reload")
         if wireplumber_changed:
+            pipewire_reloaded = True
             service(None, "pipewire-reload")
         for unit in units:
             enabled, active = initial[unit]
@@ -357,14 +364,19 @@ def apply(bundle, items, service, *, owner):
             restore(service, None, "udev-reload")
         if any(item.source == "audio/51-oneplus6-mic-quantum.conf" for item in installed):
             restore(service, None, "pipewire-reload")
-        for unit in touched:
+        rollback_restarts = list(touched)
+        if pipewire_reloaded:
+            for unit in audio_consumers:
+                if unit not in rollback_restarts:
+                    rollback_restarts.append(unit)
+        for unit in rollback_restarts:
             if initial[unit][1]:
                 restore(service, unit, "restart")
         def check_restored(unit):
             if (service(unit, "is-enabled"), service(unit, "is-active")) != initial[unit]:
                 raise RuntimeError(f"Could not restore service state for {unit}")
 
-        for unit in touched:
+        for unit in rollback_restarts:
             restore(check_restored, unit)
         if failures:
             raise RuntimeError(f"Rollback incomplete: {failures}. Retained {list(staged.values())}") from error
