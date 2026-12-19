@@ -20,7 +20,7 @@ impl KernelRuntimeState {
         let enrollment = config.cloud_relay.as_ref().ok_or_else(|| {
             failure(
                 "vault_entry_copy_unauthorized",
-                "This kernel must be enrolled in Chariox Cloud before copying Vault entries.",
+                "This machine must be enrolled in Chariox Cloud before copying Vault entries.",
             )
         })?;
         let source_thumbprint =
@@ -38,7 +38,7 @@ impl KernelRuntimeState {
         {
             return Err(failure(
                 "vault_entry_copy_unauthorized",
-                "Only the owner of an enrolled kernel can copy a Vault entry to another kernel.",
+                "Only the owner of an enrolled machine can copy a Vault entry to another machine.",
             ));
         }
 
@@ -65,7 +65,7 @@ impl KernelRuntimeState {
         if !self.owned.relay_state.read().await.connected() {
             return Err(failure(
                 "vault_entry_copy_unavailable",
-                "This kernel is not connected to the relay; reconnect and try again.",
+                "This machine is not connected; reconnect and try again.",
             ));
         }
         let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
@@ -73,7 +73,7 @@ impl KernelRuntimeState {
             .map_err(|_| {
                 failure(
                     "vault_entry_copy_unavailable",
-                    "Relay peer discovery is unavailable; try again.",
+                    "Machine discovery is unavailable over the connection; try again.",
                 )
             })?;
         let peer = crate::transport::relay_discovery::get_live_kernel(
@@ -84,7 +84,7 @@ impl KernelRuntimeState {
         .map_err(|_| {
             failure(
                 "vault_entry_copy_unavailable",
-                "The target kernel is not currently reachable on the relay.",
+                "The target machine is not currently reachable over the connection.",
             )
         })?;
         if peer.public_key != enrolled.relay_public_key
@@ -94,7 +94,7 @@ impl KernelRuntimeState {
         {
             return Err(failure(
                 "vault_entry_copy_unauthorized",
-                "Target kernel identity did not match the owner's enrolled key.",
+                "Target machine identity did not match the owner's enrolled key.",
             ));
         }
         if !peer
@@ -104,7 +104,7 @@ impl KernelRuntimeState {
         {
             return Err(failure(
                 "vault_entry_copy_unsupported",
-                "The target kernel does not advertise Vault entry copy support; upgrade the target kernel before retrying.",
+                "The target machine does not support Vault entry copy; upgrade the target machine before retrying.",
             ));
         }
 
@@ -117,7 +117,7 @@ impl KernelRuntimeState {
             unlocked(&config).map_err(|_| {
                 failure(
                     "vault_entry_copy_vault_locked",
-                    "Unlock this kernel's Vault before copying an entry to another kernel.",
+                    "Unlock this machine's Vault before copying an entry to another machine.",
                 )
             })?;
             let source_config = config.clone();
@@ -155,7 +155,7 @@ impl KernelRuntimeState {
             .map_err(|_| {
                 failure(
                     "vault_entry_copy_unavailable",
-                    "Could not reach the target kernel to install the Vault entry copy.",
+                    "Could not reach the target machine to install the Vault entry copy.",
                 )
             })?;
 
@@ -176,7 +176,7 @@ impl KernelRuntimeState {
             }
             _ => Err(failure(
                 "vault_entry_copy_unsupported",
-                "The target kernel returned an unexpected response to the Vault entry copy.",
+                "The target machine returned an unexpected response to the Vault entry copy.",
             )),
         }
     }
@@ -196,7 +196,7 @@ impl KernelRuntimeState {
         let profile = config.cloud_relay.as_ref().ok_or_else(|| {
             failure(
                 "vault_entry_copy_unauthorized",
-                "Target kernel is not enrolled in Chariox Cloud.",
+                "Target machine is not enrolled in Chariox Cloud.",
             )
         })?;
         let target_thumbprint =
@@ -218,7 +218,7 @@ impl KernelRuntimeState {
         {
             return Err(failure(
                 "vault_entry_copy_unauthorized",
-                "Sender is not authorized to install a Vault entry copy on this kernel.",
+                "Sender is not authorized to install a Vault entry copy on this machine.",
             ));
         }
 
@@ -232,7 +232,7 @@ impl KernelRuntimeState {
         unlocked(&config).map_err(|_| {
             failure(
                 "vault_entry_copy_target_vault_locked",
-                "Unlock the target kernel's Vault before copying an entry to it.",
+                "Unlock the target machine's Vault before copying an entry to it.",
             )
         })?;
 
@@ -246,7 +246,7 @@ impl KernelRuntimeState {
         .map_err(|_| {
             failure(
                 "vault_entry_copy_failed",
-                "Failed to store copied Vault entry on target kernel.",
+                "Failed to store copied Vault entry on target machine.",
             )
         })??;
 
@@ -276,7 +276,7 @@ fn export_vault_entry_for_copy(
     let entry = registry.get(source_id)?.ok_or_else(|| {
         failure(
             "vault_entry_copy_not_found",
-            format!("Vault entry `{source_id}` was not found on the source kernel."),
+            format!("Vault entry `{source_id}` was not found on the source machine."),
         )
     })?;
     let vault_key = match &entry.source {
@@ -349,7 +349,7 @@ fn install_vault_entry_locally(
         return Err(failure(
             "vault_entry_copy_already_exists",
             format!(
-                "A Vault entry named `{}` already exists on the target kernel; pass replace=true to overwrite it.",
+                "A Vault entry named `{}` already exists on the target machine; pass replace=true to overwrite it.",
                 binding.target_credential_id
             ),
         ));
@@ -363,7 +363,7 @@ fn install_vault_entry_locally(
         return Err(failure(
             "vault_entry_copy_already_exists",
             format!(
-                "A Vault slot named `{}` already holds a secret on the target kernel; pass replace=true to overwrite it.",
+                "A Vault slot named `{}` already holds a secret on the target machine; pass replace=true to overwrite it.",
                 binding.target_credential_id
             ),
         ));
@@ -521,7 +521,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("not authorized"), "{err}");
+        assert!(
+            err.to_string().contains("not authorized")
+                && err.to_string().contains("this machine")
+                && !err.to_string().to_ascii_lowercase().contains("kernel"),
+            "{err}"
+        );
 
         // 2. Owner transfer installs secret + metadata; response never contains plaintext.
         let resp = state
@@ -571,7 +576,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(dup_err.to_string().contains("already exists"), "{dup_err}");
+        assert!(
+            dup_err.to_string().contains("already exists")
+                && dup_err.to_string().contains("target machine")
+                && !dup_err.to_string().to_ascii_lowercase().contains("kernel"),
+            "{dup_err}"
+        );
         assert_eq!(
             resolver
                 .vault_secret_for_owner_copy("oauth-client-google")
@@ -629,6 +639,15 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(locked_err.to_string().contains("Unlock"), "{locked_err}");
+        assert!(
+            locked_err
+                .to_string()
+                .contains("Unlock the target machine's Vault")
+                && !locked_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("kernel"),
+            "{locked_err}"
+        );
     }
 }

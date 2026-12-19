@@ -222,6 +222,13 @@ mod tests {
                 ),
             ]
         );
+        for (_, title, body) in &cards {
+            let lower = format!("{title} {body}").to_ascii_lowercase();
+            assert!(
+                !lower.contains("kernel") && !lower.contains("relay"),
+                "presence notice wording must stay in plain words: title={title:?} body={body:?}"
+            );
+        }
 
         // A card in the Inbox is not raised again; one whose state ended, or is past the
         // retention, goes.

@@ -270,14 +270,17 @@ mod tests {
         assert_eq!(projected.provider_harness, None);
         let durable_unknown = popup_copy(None, true, true, 0).1;
         assert!(
-            durable_unknown.contains("durable access")
-                && durable_unknown.contains("re-attach after restarts and reboots"),
+            durable_unknown.contains("durable access to this machine and your other machines")
+                && durable_unknown.contains("re-attach after restarts and reboots")
+                && !durable_unknown.to_ascii_lowercase().contains("kernel"),
             "{durable_unknown}"
         );
         let durable_claude = popup_copy(Some("claude"), true, true, 0).1;
         assert!(
-            durable_claude.starts_with("Claude Code (an external agent) wants durable access")
-                && durable_claude.contains("re-attach after restarts and reboots"),
+            durable_claude.starts_with(
+                "Claude Code (an external agent) wants durable access to this machine"
+            ) && durable_claude.contains("re-attach after restarts and reboots")
+                && !durable_claude.to_ascii_lowercase().contains("kernel"),
             "{durable_claude}"
         );
     }

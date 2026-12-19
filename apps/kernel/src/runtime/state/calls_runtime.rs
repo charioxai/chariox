@@ -1177,7 +1177,7 @@ impl KernelRuntimeState {
             }
             Err(error) => crate::logging::warn_with_fields(
                 "calls.watcher",
-                "ModemManager's calls could not be read",
+                "Phone calls could not be read on this machine",
                 serde_json::json!({ "error": error.to_string() }),
             ),
         }
@@ -1191,7 +1191,7 @@ impl KernelRuntimeState {
         if !(installed("mmcli") && installed("gdbus")) {
             crate::logging::info_with_fields(
                 "calls.watcher",
-                "no ModemManager tools on this machine; it has no phone calls",
+                "Phone calls are unavailable on this machine",
                 serde_json::json!({}),
             );
             return;
