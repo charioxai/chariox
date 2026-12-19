@@ -761,6 +761,8 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+#[cfg(test)]
+pub(crate) use assistants::arm_assistant_prewarm_prep_pause_for_test;
 pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;

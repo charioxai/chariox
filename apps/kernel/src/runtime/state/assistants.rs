@@ -348,48 +348,78 @@ impl KernelRuntimeState {
     }
 
     async fn run_assistant_provider_prewarm(&self, session_id: &str, agent_id: &str) {
-        let Some(request) = self.build_assistant_prewarm_launch_request(session_id, agent_id)
-        else {
+        const MAX_PROFILE_REBUILDS: usize = 3;
+        let mut started_launch = None;
+        for _ in 0..=MAX_PROFILE_REBUILDS {
+            let Some((request, prepared_profile)) =
+                self.build_assistant_prewarm_launch_request(session_id, agent_id)
+            else {
+                return;
+            };
+            let launch_request = match self
+                .prepare_provider_launch_request_if_vault_unlocked(request)
+                .await
+            {
+                Ok(request) => request,
+                Err(error) => {
+                    crate::logging::debug_with_fields(
+                        "daemon.provider",
+                        "skipping assistant provider pre-warm until credentials are available",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "reason": error.to_string(),
+                        }),
+                    );
+                    return;
+                }
+            };
+            #[cfg(test)]
+            pause_assistant_prewarm_after_prep(session_id, agent_id).await;
+            let start_outcome = self
+                .with_app_side_effect(|app| {
+                    self.start_assistant_prewarm_run(
+                        app,
+                        session_id,
+                        agent_id,
+                        &prepared_profile,
+                        launch_request,
+                    )
+                })
+                .await;
+            match start_outcome {
+                Ok(StartAssistantPrewarmOutcome::Started(started, delay_ms)) => {
+                    started_launch = Some((started, delay_ms));
+                    break;
+                }
+                Ok(StartAssistantPrewarmOutcome::StaleProfile) => {
+                    crate::logging::debug_with_fields(
+                        "daemon.provider",
+                        "rebuilding assistant provider pre-warm after profile changed during prep",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                        }),
+                    );
+                    continue;
+                }
+                Ok(StartAssistantPrewarmOutcome::Skipped) => return,
+                Err(error) => {
+                    crate::logging::debug_with_fields(
+                        "daemon.provider",
+                        "assistant provider pre-warm start skipped",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "reason": error.to_string(),
+                        }),
+                    );
+                    return;
+                }
+            }
+        }
+        let Some((started, runtime_init_delay_ms)) = started_launch else {
             return;
-        };
-        let launch_request = match self
-            .prepare_provider_launch_request_if_vault_unlocked(request)
-            .await
-        {
-            Ok(request) => request,
-            Err(error) => {
-                crate::logging::debug_with_fields(
-                    "daemon.provider",
-                    "skipping assistant provider pre-warm until credentials are available",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "reason": error.to_string(),
-                    }),
-                );
-                return;
-            }
-        };
-        let start_outcome = self
-            .with_app_side_effect(|app| {
-                self.start_assistant_prewarm_run(app, session_id, agent_id, launch_request)
-            })
-            .await;
-        let (started, runtime_init_delay_ms) = match start_outcome {
-            Ok(Some(started)) => started,
-            Ok(None) => return,
-            Err(error) => {
-                crate::logging::debug_with_fields(
-                    "daemon.provider",
-                    "assistant provider pre-warm start skipped",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "reason": error.to_string(),
-                    }),
-                );
-                return;
-            }
         };
 
         if runtime_init_delay_ms > 0 {
@@ -428,11 +458,40 @@ impl KernelRuntimeState {
         }
     }
 
+    fn assistant_prewarm_profile(
+        &self,
+        session: &RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+    ) -> AssistantPrewarmProfile {
+        let effective_config = self.owned.agent_store.effective_execution_config(
+            session,
+            agent,
+            &self.owned.session_store,
+        );
+        let directory = agent
+            .worktree_id()
+            .unwrap_or_else(|| session.worktree_id())
+            .to_owned();
+        AssistantPrewarmProfile {
+            provider: crate::provider::provider_id_for_launch(agent.provider()).to_owned(),
+            account_profile: agent.provider_account_profile().to_owned(),
+            model: agent.model().map(str::to_owned),
+            effort: agent.effort().map(str::to_owned),
+            service_tier: agent.service_tier().map(str::to_owned),
+            execution_mode: effective_config.mode,
+            permission_level: effective_config.permission_level,
+            working_directory: directory,
+        }
+    }
+
     fn build_assistant_prewarm_launch_request(
         &self,
         session_id: &str,
         agent_id: &str,
-    ) -> Option<crate::provider::LaunchProviderRequest> {
+    ) -> Option<(
+        crate::provider::LaunchProviderRequest,
+        AssistantPrewarmProfile,
+    )> {
         let session = self.owned.session_store.get_session(session_id).ok()?;
         if session.assistant().is_none() || session.status() == crate::session::SessionStatus::Ended
         {
@@ -454,35 +513,30 @@ impl KernelRuntimeState {
             return None;
         }
         let config = self.owned.config_projection.snapshot();
-        let provider = crate::provider::provider_id_for_launch(agent.provider());
-        let adapter_key = crate::provider::adapter_key_for_provider(provider);
-        let effective_config = self.owned.agent_store.effective_execution_config(
-            &session,
-            &agent,
-            &self.owned.session_store,
-        );
-        let directory = agent.worktree_id().unwrap_or_else(|| session.worktree_id());
+        let profile = self.assistant_prewarm_profile(&session, &agent);
+        let adapter_key = crate::provider::adapter_key_for_provider(&profile.provider);
         let request = crate::provider::LaunchProviderRequest::new(
             session_id,
             adapter_key,
-            provider,
-            agent.provider_account_profile(),
-            agent.model().unwrap_or("default"),
+            profile.provider.clone(),
+            profile.account_profile.clone(),
+            profile.model.as_deref().unwrap_or("default"),
         )
+        .with_assistant()
         .with_agent_id(agent.id().to_owned())
-        .with_variant(agent.effort().map(str::to_owned))
-        .with_service_tier(agent.service_tier().map(str::to_owned))
-        .with_execution_mode(effective_config.mode)
-        .with_permission_level(effective_config.permission_level)
+        .with_variant(profile.effort.clone())
+        .with_service_tier(profile.service_tier.clone())
+        .with_execution_mode(profile.execution_mode)
+        .with_permission_level(profile.permission_level)
         .with_workspace_live_sync_mode(
             crate::provider::provider_workspace_live_sync_mode_for_session(
-                provider,
+                &profile.provider,
                 &config,
                 Some(&session),
             ),
         )
-        .with_working_directory(PathBuf::from(directory));
-        Some(request)
+        .with_working_directory(PathBuf::from(&profile.working_directory));
+        Some((request, profile))
     }
 
     fn start_assistant_prewarm_run(
@@ -490,31 +544,35 @@ impl KernelRuntimeState {
         app: &mut DaemonApp,
         session_id: &str,
         agent_id: &str,
+        prepared_profile: &AssistantPrewarmProfile,
         launch_request: crate::provider::LaunchProviderRequest,
-    ) -> Result<Option<(crate::app::StartedProviderLaunch, u64)>, DaemonError> {
+    ) -> Result<StartAssistantPrewarmOutcome, DaemonError> {
         let Ok(session) = self.owned.session_store.get_session(session_id) else {
-            return Ok(None);
+            return Ok(StartAssistantPrewarmOutcome::Skipped);
         };
         if session.assistant().is_none() || session.status() == crate::session::SessionStatus::Ended
         {
-            return Ok(None);
+            return Ok(StartAssistantPrewarmOutcome::Skipped);
         }
         let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
-            return Ok(None);
+            return Ok(StartAssistantPrewarmOutcome::Skipped);
         };
         if agent.session_id() != session_id
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()
         {
-            return Ok(None);
+            return Ok(StartAssistantPrewarmOutcome::Skipped);
         }
         if self
             .owned
             .prompt_state_owner
             .has_any_active_prompt(&session)
         {
-            return Ok(None);
+            return Ok(StartAssistantPrewarmOutcome::Skipped);
+        }
+        if self.assistant_prewarm_profile(&session, &agent) != *prepared_profile {
+            return Ok(StartAssistantPrewarmOutcome::StaleProfile);
         }
         if let Some(existing) = self
             .owned
@@ -523,14 +581,16 @@ impl KernelRuntimeState {
         {
             match existing.state() {
                 crate::provider::ProviderRunState::Starting
-                | crate::provider::ProviderRunState::Running => return Ok(None),
+                | crate::provider::ProviderRunState::Running => {
+                    return Ok(StartAssistantPrewarmOutcome::Skipped);
+                }
                 crate::provider::ProviderRunState::Parked => {
                     let resumed = self
                         .owned
                         .provider_store
                         .resume_run_detached(existing.id())?;
                     self.owned.provider_run_projection.update(resumed);
-                    return Ok(None);
+                    return Ok(StartAssistantPrewarmOutcome::Skipped);
                 }
                 crate::provider::ProviderRunState::Ended => {}
             }
@@ -538,6 +598,33 @@ impl KernelRuntimeState {
         let config = self.owned.config_projection.snapshot();
         let started = self.owned.start_provider_launch(launch_request)?;
         let run = started.run.clone();
+        // Close the sub-microsecond window where a concurrent profile/config update ran before
+        // the new Starting run existed in provider_store to be marked stale.
+        let profile_changed_during_insert = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .zip(self.owned.agent_store.get_agent(agent_id).ok())
+            .is_some_and(|(latest_session, latest_agent)| {
+                self.assistant_prewarm_profile(&latest_session, &latest_agent) != *prepared_profile
+            });
+        if profile_changed_during_insert {
+            if let Ok(outcome) = self
+                .owned
+                .provider_store
+                .terminate_run_provider_only(run.session_id(), run.id())
+            {
+                let _ = self.owned.clear_active_provider_run_session_pointer(
+                    run.session_id(),
+                    outcome.run().id(),
+                );
+                self.owned
+                    .provider_run_projection
+                    .update(outcome.into_run());
+            }
+            return Ok(StartAssistantPrewarmOutcome::StaleProfile);
+        }
         if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
             if let Ok(previous_run) = self.owned.provider_store.get_run(previous_active_run_id) {
                 self.owned.provider_run_projection.update(previous_run);
@@ -564,7 +651,10 @@ impl KernelRuntimeState {
             }
         }
         self.owned.provider_run_projection.update(run);
-        Ok(Some((started, config.provider_runtime_init_delay_ms)))
+        Ok(StartAssistantPrewarmOutcome::Started(
+            started,
+            config.provider_runtime_init_delay_ms,
+        ))
     }
 
     fn assistant_prewarm_run_still_starting(
@@ -666,5 +756,68 @@ impl Drop for AssistantPrewarmClaim {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.agent_id);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssistantPrewarmProfile {
+    provider: String,
+    account_profile: String,
+    model: Option<String>,
+    effort: Option<String>,
+    service_tier: Option<String>,
+    execution_mode: crate::provider::AgentExecutionMode,
+    permission_level: crate::provider::AgentPermissionLevel,
+    working_directory: String,
+}
+
+enum StartAssistantPrewarmOutcome {
+    Started(crate::app::StartedProviderLaunch, u64),
+    StaleProfile,
+    Skipped,
+}
+
+#[cfg(test)]
+type PrewarmPrepPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+static PREWARM_PREP_PAUSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), PrewarmPrepPause>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Test hook: pauses the next background pre-warm for `(session_id, agent_id)` right after
+/// credential preparation and before launching, returning `(entered_rx, release_tx)`.
+#[cfg(test)]
+pub(crate) fn arm_assistant_prewarm_prep_pause_for_test(
+    session_id: &str,
+    agent_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    PREWARM_PREP_PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            (session_id.to_owned(), agent_id.to_owned()),
+            (entered_tx, release_rx),
+        );
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+async fn pause_assistant_prewarm_after_prep(session_id: &str, agent_id: &str) {
+    let pause = PREWARM_PREP_PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(session_id.to_owned(), agent_id.to_owned()));
+    if let Some((entered_tx, release_rx)) = pause {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
     }
 }

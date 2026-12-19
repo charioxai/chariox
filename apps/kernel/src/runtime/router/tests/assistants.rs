@@ -1220,6 +1220,10 @@ async fn assistant_prewarm_starts_provider_once_is_idempotent_and_reused_by_firs
         1,
         "repeated ensure_default and attach must not spawn duplicate provider runs"
     );
+    assert!(
+        runs_before_turn[0].is_assistant(),
+        "pre-warmed Assistant run must carry assistant identity for prompt instructions and UI tools"
+    );
 
     // Cold Turn 1 must reuse the exact pre-warmed provider run without spawning a second one.
     owner(
@@ -1538,5 +1542,130 @@ async fn ordinary_room_attach_does_not_prewarm_provider() {
     assert!(
         runs.is_empty(),
         "attaching to an ordinary Room must not pre-warm a provider run"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assistant_prewarm_revalidates_profile_after_credential_prep_and_does_not_revert_model() {
+    let home = crate::test_support::TestWorktree::new("assistant_prewarm_profile_revalidate");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    config.provider_process_idle_ttl_ms = 50;
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, initial_model) = CHOICES;
+
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": initial_model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected ensured default assistant")
+    };
+
+    // Wait for the initial pre-warm run, then retire it via idle TTL so the next attach starts a
+    // fresh background pre-warm with no live run yet.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let runs = session_runs(&app, &assistant.thread.session_id).await;
+            if runs
+                .iter()
+                .any(|r| r.state() == crate::provider::ProviderRunState::Running)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial pre-warm should reach Running");
+
+    let future_now = crate::session::unix_epoch_ms().saturating_add(500);
+    router
+        .runtime_state()
+        .reap_idle_provider_processes(future_now)
+        .await
+        .unwrap();
+
+    // Arm the pause right after background credential preparation so we can simulate a model
+    // change arriving while credential prep is blocked and before any new run is created.
+    let (entered_rx, release_tx) = crate::runtime::state::arm_assistant_prewarm_prep_pause_for_test(
+        &assistant.thread.session_id,
+        &assistant.thread.agent_id,
+    );
+
+    owner(
+        &router,
+        serde_json::json!({
+            "AttachToSession": {
+                "session_id": assistant.thread.session_id,
+                "client_id": "revalidate-client",
+                "capability_level": "FullTerminal",
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("background pre-warm should pause right after credential prep")
+        .expect("pause sender should signal");
+
+    // Change the Assistant's model while pre-warm is blocked after prep and no live run exists.
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "model": "updated-model",
+            }
+        }),
+    )
+    .await
+    .expect("updating Assistant model during blocked pre-warm prep must succeed");
+
+    let _ = release_tx.send(());
+
+    // Pre-warm must discard the stale preparation, rebuild on `updated-model`, and never revert
+    // the durable agent profile back to `default`.
+    let updated_run = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let runs = session_runs(&app, &assistant.thread.session_id).await;
+            if let Some(run) = runs
+                .into_iter()
+                .find(|r| r.state() == crate::provider::ProviderRunState::Running)
+            {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("rebuilt pre-warm run should reach Running");
+
+    assert!(
+        updated_run.is_assistant(),
+        "rebuilt pre-warmed run must retain assistant identity"
+    );
+    assert_eq!(
+        updated_run.model(),
+        "updated-model",
+        "pre-warm must launch the updated model instead of the stale pre-prep profile"
+    );
+    let current_agent = app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&assistant.thread.agent_id)
+        .expect("assistant agent should exist");
+    assert_eq!(
+        current_agent.model(),
+        Some("updated-model"),
+        "pre-warm completion must not revert the durable agent model"
     );
 }
