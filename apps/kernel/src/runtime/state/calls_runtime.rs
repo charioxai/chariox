@@ -833,6 +833,13 @@ impl KernelRuntimeState {
         self.owned.calls.modem_own_numbers()
     }
 
+    fn owner_profile_display_name(&self) -> Option<String> {
+        let config = self.owned.config_projection.snapshot();
+        config.cloud_relay.as_ref().and_then(|profile| {
+            crate::calls::context::sanitize_owner_display_name(&profile.account_slug)
+        })
+    }
+
     /// Resolves owner name, own numbers, matched peer, and bounded contacts summary for a call.
     /// Bounded in time so a cold or stalled Contacts bus never delays ringing or answering.
     pub(super) async fn resolve_call_context(
@@ -841,7 +848,9 @@ impl KernelRuntimeState {
     ) -> crate::calls::CallContext {
         let contacts = self.fetch_call_contacts().await;
         let own_numbers = self.modem_own_numbers();
+        let profile_owner_name = self.owner_profile_display_name();
         crate::calls::CallContext::from_contacts(&contacts, &own_numbers, peer_number)
+            .with_owner_name_fallback(profile_owner_name.as_deref())
     }
 
     /// The call agent, bound to a call with this instruction, or why it cannot take one now (a plain sentence).

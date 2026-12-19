@@ -67,6 +67,95 @@ fn trimmed_non_empty(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+const GENERIC_OWNER_SLUGS: &[&str] = &[
+    "account", "acct", "admin", "chariox", "default", "demo", "guest", "local", "mobian", "owner",
+    "personal", "phone", "root", "test", "user",
+];
+
+fn is_generic_owner_token(token: &str) -> bool {
+    GENERIC_OWNER_SLUGS.contains(&token.to_ascii_lowercase().as_str())
+}
+
+fn title_case_word(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().collect::<String>();
+            out.push_str(&chars.as_str().to_lowercase());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+/// Validates and normalizes an owner display name (from My Card or kernel owner profile)
+/// so live voice disclosures speak a clean human name (e.g. `"Miguel"`) and never leak
+/// emails, UUIDs, internal IDs, phone numbers, or generic account placeholders.
+pub fn sanitize_owner_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 60 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains('@')
+        || lower.contains("://")
+        || lower.starts_with("agent-")
+        || lower.starts_with("user_")
+        || lower.starts_with("usr_")
+        || lower.starts_with("acct_")
+        || lower.starts_with("owner_")
+        || lower.starts_with("client_")
+        || lower.starts_with("kernel_")
+        || trimmed.chars().any(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | '-' | '_' | '\'' | '.'))
+    {
+        return None;
+    }
+
+    let is_slug_like = !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.chars().any(|ch| ch.is_uppercase())
+        && (trimmed.contains('-')
+            || trimmed.contains('_')
+            || trimmed.chars().all(char::is_alphabetic));
+
+    let words: Vec<String> = if is_slug_like {
+        trimmed
+            .split(['-', '_'])
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        trimmed.split_whitespace().map(str::to_owned).collect()
+    };
+
+    if words.is_empty() || words.len() > 4 {
+        return None;
+    }
+    if words
+        .iter()
+        .any(|word| !word.chars().any(char::is_alphabetic) || is_generic_owner_token(word))
+    {
+        return None;
+    }
+
+    let formatted = if is_slug_like {
+        words
+            .iter()
+            .map(|word| title_case_word(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        words.join(" ")
+    };
+
+    (formatted.chars().count() >= 2).then_some(formatted)
+}
+
 fn push_unique_number(numbers: &mut Vec<String>, candidate: &str) {
     let Some(candidate) = trimmed_non_empty(candidate) else {
         return;
@@ -97,9 +186,8 @@ impl CallContext {
             })
         });
 
-        let owner_name = owner_contact
-            .and_then(|contact| trimmed_non_empty(&contact.name))
-            .map(str::to_owned);
+        let owner_name =
+            owner_contact.and_then(|contact| sanitize_owner_display_name(&contact.name));
 
         let mut owner_numbers = Vec::new();
         for own in modem_own_numbers {
@@ -191,6 +279,18 @@ impl CallContext {
         }
     }
 
+    /// Fills `owner_name` from a fallback profile display name when Contacts My Card did not
+    /// provide one. Invalid values (blank, emails, UUIDs, phone numbers, generic placeholders)
+    /// are ignored so callers fall back cleanly to `"the person I work for"`.
+    pub fn with_owner_name_fallback(mut self, fallback: Option<&str>) -> Self {
+        self.owner_name = self
+            .owner_name
+            .as_deref()
+            .and_then(sanitize_owner_display_name)
+            .or_else(|| fallback.and_then(sanitize_owner_display_name));
+        self
+    }
+
     /// Display name for the peer on `CallSnapshot.contact_name`, call cards, and notices.
     pub fn peer_display_name(&self) -> Option<&str> {
         match &self.party {
@@ -221,7 +321,7 @@ impl CallContext {
                     format!("Hello, this is {owner}'s automated assistant.")
                 }
                 CallDirection::Outgoing => {
-                    format!("Hello, this is {owner}'s automated assistant calling for {owner}.")
+                    format!("Hello, this is an automated assistant calling on behalf of {owner}.")
                 }
             },
             (None, _) => match direction {
@@ -578,5 +678,64 @@ mod tests {
         let ctx = CallContext::default();
         assert_eq!(ctx.disclosure(CallDirection::Incoming), DISCLOSURE_INCOMING);
         assert_eq!(ctx.disclosure(CallDirection::Outgoing), DISCLOSURE_OUTGOING);
+    }
+
+    #[test]
+    fn sanitize_owner_display_name_accepts_human_names_and_rejects_ids_emails_and_numbers() {
+        assert_eq!(
+            sanitize_owner_display_name("  Miguel  ").as_deref(),
+            Some("Miguel")
+        );
+        assert_eq!(
+            sanitize_owner_display_name("miguel").as_deref(),
+            Some("Miguel")
+        );
+        assert_eq!(
+            sanitize_owner_display_name("miguel-garcia").as_deref(),
+            Some("Miguel Garcia")
+        );
+        assert_eq!(
+            sanitize_owner_display_name("María José").as_deref(),
+            Some("María José")
+        );
+        for bad in [
+            "",
+            "   ",
+            "miguel@example.com",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "+15550199",
+            "15550199",
+            "agent-795369cf",
+            "user_abc",
+            "account",
+            "acct",
+            "personal-owner",
+            "mobian",
+        ] {
+            assert_eq!(
+                sanitize_owner_display_name(bad),
+                None,
+                "unsafe or generic owner name must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_profile_fallback_populates_behalf_of_disclosure_when_my_card_unset() {
+        let ctx = CallContext::from_contacts(&[], &[], Some("+15550199"))
+            .with_owner_name_fallback(Some("miguel"));
+        assert_eq!(ctx.owner_name.as_deref(), Some("Miguel"));
+        assert_eq!(
+            ctx.disclosure(CallDirection::Outgoing),
+            "Hello, this is an automated assistant calling on behalf of Miguel."
+        );
+
+        let fallback_blank = CallContext::from_contacts(&[], &[], Some("+15550199"))
+            .with_owner_name_fallback(Some("   "));
+        assert_eq!(fallback_blank.owner_name, None);
+        assert_eq!(
+            fallback_blank.disclosure(CallDirection::Outgoing),
+            DISCLOSURE_OUTGOING
+        );
     }
 }
