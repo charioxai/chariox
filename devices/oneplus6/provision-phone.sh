@@ -120,7 +120,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
          local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/kiosk-osk-gate lockdown/kiosk_wifi.py lockdown/cx-monogram.png autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
-         ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
+         ucm2/OnePlus/enchilada/VoiceCall.conf audio/51-oneplus6-mic-quantum.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
          lockdown/kiosk_proximity.py lockdown/kiosk_screen.py lockdown/kiosk_toplevel.py lockdown/squeekboard/us.yaml lockdown/squeekboard/email/us.yaml udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
@@ -291,6 +291,20 @@ if [[ $model == "OnePlus 6" ]]; then
       [ -f "$2.orig" ] || [ ! -f "$2" ] || cp -a "$2" "$2.orig"
       install -D -m 0644 "$1" "$2"
     ' _ "$here/ucm2/OnePlus/enchilada/VoiceCall.conf" "$ucm_dst"
+  fi
+fi
+
+# OnePlus 6 (snd_soc_sdm845): keep HiFi__Mic1__source at 2048-frame quantum so browser WebRTC
+# capture cannot pull the mic down to 256 frames below the DSP wakeup interval (~61-65 ms),
+# without changing the global PipeWire quantum for idle audio or VoiceCall streams (row 1430).
+wp_mic_dst=/etc/wireplumber/wireplumber.conf.d/51-oneplus6-mic-quantum.conf
+if [[ -f $wp_mic_dst ]] && cmp -s "$here/audio/51-oneplus6-mic-quantum.conf" "$wp_mic_dst"; then
+  ok "OnePlus 6 WirePlumber mic quantum rule up to date"
+else
+  act "install $wp_mic_dst" install -D -m 0644 "$here/audio/51-oneplus6-mic-quantum.conf" "$wp_mic_dst"
+  if (( ! DRY )) && as_user systemctl --user is-active --quiet pipewire.service; then
+    act "restart $U's PipeWire + WirePlumber stack" \
+      as_user systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
   fi
 fi
 

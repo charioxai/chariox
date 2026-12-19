@@ -444,6 +444,86 @@ class PhoneUpdate(unittest.TestCase):
             ],
         )
 
+    def test_wireplumber_mic_quantum_rule_ships_reloads_pipewire_and_rolls_back(self):
+        rule_template = PHONE / "bundle/audio/51-oneplus6-mic-quantum.conf"
+        rule_text = rule_template.read_text(encoding="utf-8")
+        self.assertIn('node.name = "alsa_input.platform-sound.HiFi__Mic1__source"', rule_text)
+        self.assertIn("node.force-quantum = 2048", rule_text)
+        self.assertIn("api.alsa.period-size = 2048", rule_text)
+        self.assertNotIn("Voice_Call", rule_text)
+
+        rule_src = self.bundle / "audio/51-oneplus6-mic-quantum.conf"
+        rule_src.parent.mkdir(parents=True, exist_ok=True)
+        initial_rule = rule_template.read_bytes()
+        rule_src.write_bytes(initial_rule)
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.manifest()
+        rule_dest = self.phone / "etc/wireplumber/wireplumber.conf.d/51-oneplus6-mic-quantum.conf"
+
+        self.apply()
+        self.assertEqual(rule_dest.read_bytes(), initial_rule)
+        self.assertEqual(rule_dest.stat().st_mode & 0o777, 0o644)
+        reload_idx = self.system.actions.index((None, "pipewire-reload"))
+        first_restart_idx = next(i for i, (_, act) in enumerate(self.system.actions) if act == "restart")
+        self.assertLess(reload_idx, first_restart_idx)
+
+        updated_rule = initial_rule + b"# verified update\n"
+        rule_src.write_bytes(updated_rule)
+        self.manifest()
+        self.system.actions.clear()
+        self.system.failure = ("chariox-kiosk", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(rule_dest.read_bytes(), initial_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+            ],
+        )
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(rule_dest.read_bytes(), updated_rule)
+        self.assertEqual(
+            self.system.actions,
+            [
+                (None, "daemon-reload"),
+                (None, "pipewire-reload"),
+                ("chariox-ringd", "restart"),
+                ("chariox-kiosk", "restart"),
+            ],
+        )
+
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [])
+
+    def test_pipewire_reload_restarts_pipewire_pulse_and_wireplumber_together(self):
+        owner = update.pwd.getpwuid(update.os.getuid())
+        seen = []
+
+        def run(args, **kw):
+            seen.append((args, kw.get("check")))
+            return update.subprocess.CompletedProcess(args, 0, "")
+
+        with patch.object(update.subprocess, "run", run):
+            update.service_manager(owner)(None, "pipewire-reload")
+        self.assertEqual(len(seen), 1)
+        args, checked = seen[0]
+        self.assertTrue(checked)
+        self.assertEqual(
+            args[-5:],
+            ["--user", "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"],
+        )
+
     def test_kiosk_screen_toplevel_and_squeekboard_layouts_install_and_roll_back(self):
         lockdown = self.bundle / "lockdown"
         (lockdown / "kiosk-start").write_text("import kiosk_screen\nimport kiosk_toplevel\n")
