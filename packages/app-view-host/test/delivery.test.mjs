@@ -110,3 +110,44 @@ test('bounded LRU copies bytes and evicts old entries', () => {
   cache.set('large', new Uint8Array(4));
   assert.equal(cache.get('large'), null);
 });
+
+test('verified cache hit skips redundant entry hashing while still enforcing signature checks and reporting cold progress', async () => {
+  const f = await fixture(), cache = new AppViewCache();
+  const coldEvents = [];
+  const first = await loadClientAppView({ ...f, cache, onProgress: event => coldEvents.push(event) });
+  await first.close();
+  assert.ok(coldEvents.some(e => e.stage === 'downloading' && e.loadedBytes === 0 && e.totalBytes === f.bytes.length));
+  assert.ok(coldEvents.some(e => e.stage === 'downloading' && e.loadedBytes === f.bytes.length));
+  assert.equal(coldEvents.at(-1)?.stage, 'verifying');
+
+  // Warm cache hit must NOT hash the large entry payload again (only the tiny signing subject).
+  const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const hashedSizes = [];
+  crypto.subtle.digest = (alg, data) => {
+    hashedSizes.push(data.byteLength);
+    return originalDigest(alg, data);
+  };
+  try {
+    f.requests.length = 0;
+    const warmEvents = [];
+    const warm = await loadClientAppView({ ...f, cache, onProgress: event => warmEvents.push(event) });
+    await warm.close();
+    assert.deepEqual(f.requests.map(row => Object.keys(row)[0]), ['Open', 'Check', 'Close']);
+    assert.ok(hashedSizes.every(size => size < f.bytes.length), `warm cache hit should not re-hash full entry bytes: ${hashedSizes}`);
+    assert.deepEqual(warmEvents, [{ stage: 'verifying', loadedBytes: f.bytes.length, totalBytes: f.bytes.length }]);
+  } finally {
+    crypto.subtle.digest = originalDigest;
+  }
+
+  // Tampered signature still fails closed even when entry bytes are cached.
+  const tampered = structuredClone(f.descriptor);
+  tampered.bundle.signature.value = base64(new Uint8Array(64));
+  await assert.rejects(loadClientAppView({
+    ...f,
+    cache,
+    rpc: async ({ ClientAppView: command }) => {
+      if (command.Open) return { ClientAppView: { Opened: tampered } };
+      return f.rpc({ ClientAppView: command });
+    },
+  }), /signature/);
+});
