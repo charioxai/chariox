@@ -53,6 +53,30 @@ extern "C" {
     #[cfg(test)]
     pub(super) fn cx_codec_v4l2m2m_encoder_available() -> i32;
     #[cfg(test)]
+    pub(super) fn cx_codec_test_eagain_code() -> i32;
+    #[cfg(test)]
+    pub(super) fn cx_codec_test_eio_code() -> i32;
+    #[cfg(test)]
+    pub(super) fn cx_codec_test_frame_pts(frame: *const c_void) -> i64;
+    #[cfg(test)]
+    pub(super) fn cx_codec_test_frame_is_key(frame: *const c_void) -> i32;
+    #[cfg(test)]
+    pub(super) fn cx_codec_test_fill_packet(
+        pkt: *mut c_void,
+        data: *const u8,
+        len: usize,
+        pts: i64,
+        key_flag: i32,
+    ) -> i32;
+    #[cfg(test)]
+    pub(super) fn cx_codec_test_attach_v4l2(
+        c: *mut c_void,
+        send_fn: unsafe extern "C" fn(*mut c_void, *const c_void) -> i32,
+        recv_fn: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+        ctx: *mut c_void,
+        protected_row: i32,
+    ) -> i32;
+    #[cfg(test)]
     pub(super) fn cx_capture_difference(
         raw: *const u8,
         previous: *const u8,

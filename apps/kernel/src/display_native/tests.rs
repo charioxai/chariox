@@ -1267,3 +1267,429 @@ fn mp08_v4l2m2m_hardware_backend_contract_and_fallback_diagnostics() {
         "stripe mode must not select whole-frame V4L2 M2M hardware"
     );
 }
+
+#[derive(Clone)]
+enum MockV4l2Packet {
+    Eagain,
+    Error(i32),
+    Data {
+        bytes: Vec<u8>,
+        pts: i64,
+        key_flag: bool,
+    },
+}
+
+struct MockV4l2Driver {
+    sent: Vec<(i64, bool)>,
+    responses: std::collections::VecDeque<MockV4l2Packet>,
+}
+
+unsafe extern "C" fn mock_v4l2_send(
+    ctx: *mut std::ffi::c_void,
+    frame: *const std::ffi::c_void,
+) -> i32 {
+    let driver = &mut *(ctx as *mut MockV4l2Driver);
+    let pts = ffi::cx_codec_test_frame_pts(frame);
+    let is_key = ffi::cx_codec_test_frame_is_key(frame) != 0;
+    driver.sent.push((pts, is_key));
+    0
+}
+
+unsafe extern "C" fn mock_v4l2_recv(ctx: *mut std::ffi::c_void, pkt: *mut std::ffi::c_void) -> i32 {
+    let driver = &mut *(ctx as *mut MockV4l2Driver);
+    match driver
+        .responses
+        .pop_front()
+        .unwrap_or(MockV4l2Packet::Eagain)
+    {
+        MockV4l2Packet::Eagain => ffi::cx_codec_test_eagain_code(),
+        MockV4l2Packet::Error(code) => code,
+        MockV4l2Packet::Data {
+            bytes,
+            pts,
+            key_flag,
+        } => {
+            if ffi::cx_codec_test_fill_packet(
+                pkt,
+                bytes.as_ptr(),
+                bytes.len(),
+                pts,
+                if key_flag { 1 } else { 0 },
+            ) < 0
+            {
+                ffi::cx_codec_test_eio_code()
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn split_annexb_nals(bitstream: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 < bitstream.len() {
+        if bitstream[i] == 0 && bitstream[i + 1] == 0 && bitstream[i + 2] == 1 {
+            starts.push((i, 3usize));
+            i += 3;
+        } else if i + 4 < bitstream.len()
+            && bitstream[i] == 0
+            && bitstream[i + 1] == 0
+            && bitstream[i + 2] == 0
+            && bitstream[i + 3] == 1
+        {
+            starts.push((i, 4usize));
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for idx in 0..starts.len() {
+        let (pos, sc) = starts[idx];
+        let end = starts
+            .get(idx + 1)
+            .map(|(p, _)| *p)
+            .unwrap_or(bitstream.len());
+        let nal_type = bitstream[pos + sc] & 0x1f;
+        out.push((nal_type, bitstream[pos..end].to_vec()));
+    }
+    out
+}
+
+fn make_solid_frame_with_black_box(w: usize, h: usize, bg: [u8; 4], box_rect: Rect) -> Vec<u8> {
+    let mut pixels = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let inside = (x as i32) >= box_rect.left
+                && (x as i32) < box_rect.right
+                && (y as i32) >= box_rect.top
+                && (y as i32) < box_rect.bottom;
+            let p = &mut pixels[(y * w + x) * 4..(y * w + x + 1) * 4];
+            if inside {
+                p.copy_from_slice(&[0, 0, 0, 255]);
+            } else {
+                p.copy_from_slice(&bg);
+            }
+        }
+    }
+    pixels
+}
+
+fn encode_reference_h264_stream(
+    w: usize,
+    h: usize,
+    frames: &[(&[u8], &[Rect])],
+) -> Vec<(Vec<u8>, bool)> {
+    let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    let mut out = Vec::new();
+    for (idx, (pixels, regions)) in frames.iter().enumerate() {
+        let mut results = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                pixels.as_ptr(),
+                if idx == 0 { 255 } else { 0 },
+                regions.as_ptr(),
+                regions.len(),
+                results.as_mut_ptr(),
+            )
+        };
+        assert_eq!(count, 1, "reference encode frame {idx} failed: {count}");
+        let r = results[0];
+        let bytes = unsafe { std::slice::from_raw_parts(r.bytes, r.length) }.to_vec();
+        out.push((bytes, r.key != 0));
+    }
+    out
+}
+
+#[test]
+fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_associates_frames() {
+    let (w, h) = (320usize, 240usize);
+    let r0 = Rect {
+        left: 16,
+        top: 16,
+        right: 64,
+        bottom: 64,
+    };
+    let r1 = Rect {
+        left: 160,
+        top: 112,
+        right: 208,
+        bottom: 160,
+    };
+    let r2 = Rect {
+        left: 80,
+        top: 144,
+        right: 128,
+        bottom: 192,
+    };
+    let f0 = make_solid_frame_with_black_box(w, h, [220, 220, 220, 255], r0);
+    let f1 = make_solid_frame_with_black_box(w, h, [200, 210, 230, 255], r1);
+    let f2 = make_solid_frame_with_black_box(w, h, [180, 220, 200, 255], r2);
+    let f3 = make_solid_frame_with_black_box(w, h, [190, 190, 210, 255], r2);
+
+    // Generate genuine decodable H.264 Annex B packets from the real bundled encoder,
+    // then split frame 0 into separate SPS/PPS header packet(s) and an IDR slice packet
+    // to match FFmpeg 7.1.6 V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE behavior.
+    let encoded = encode_reference_h264_stream(w, h, &[(&f0, &[r0]), (&f1, &[r1]), (&f2, &[r2])]);
+    assert!(encoded[0].1, "frame 0 must be a keyframe");
+    let nals0 = split_annexb_nals(&encoded[0].0);
+    let mut header_bytes = Vec::new();
+    let mut idr_bytes = Vec::new();
+    for (nal_type, bytes) in &nals0 {
+        if *nal_type == 7 || *nal_type == 8 || *nal_type == 6 || *nal_type == 9 {
+            header_bytes.extend_from_slice(bytes);
+        } else {
+            idr_bytes.extend_from_slice(bytes);
+        }
+    }
+    assert!(!header_bytes.is_empty(), "frame 0 must contain SPS/PPS");
+    assert!(!idr_bytes.is_empty(), "frame 0 must contain IDR slice");
+
+    // Scenario A: Frame 0 gets separate SPS/PPS followed by EAGAIN startup delay;
+    // Frame 1 receives Frame 0's IDR slice (even with key_flag=false — detected via NAL 5);
+    // Frames 2 & 3 receive Frames 1 & 2 deltas with their respective submitted-frame regions.
+    let mut driver = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::from([
+            // Call 0: driver emits header-only SPS/PPS, then EAGAIN before picture is ready.
+            MockV4l2Packet::Data {
+                bytes: header_bytes.clone(),
+                pts: 0,
+                key_flag: false,
+            },
+            MockV4l2Packet::Eagain,
+            // Call 1: driver emits Frame 0's IDR slice (pts=0); must be assembled with cached header
+            // and checked against Frame 0's mask r0 (NOT Frame 1's mask r1!).
+            MockV4l2Packet::Data {
+                bytes: idr_bytes.clone(),
+                pts: 0,
+                key_flag: false,
+            },
+            // Call 2: driver emits Frame 1's delta (pts=1), checked against r1.
+            MockV4l2Packet::Data {
+                bytes: encoded[1].0.clone(),
+                pts: 1,
+                key_flag: false,
+            },
+            // Call 3: driver emits Frame 2's delta (pts=2), checked against r2.
+            MockV4l2Packet::Data {
+                bytes: encoded[2].0.clone(),
+                pts: 2,
+                key_flag: false,
+            },
+        ]),
+    });
+
+    let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    let attached = unsafe {
+        ffi::cx_codec_test_attach_v4l2(
+            codec.0,
+            mock_v4l2_send,
+            mock_v4l2_recv,
+            (&mut *driver as *mut MockV4l2Driver).cast(),
+            1,
+        )
+    };
+    assert_eq!(attached, 0);
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+
+    let mut results = [RowResult::default(); 8];
+    // Call 0 -> EAGAIN warmup: 0 rows emitted, hardware stays active (no software fallback).
+    let n0 = unsafe { ffi::cx_codec_encode(codec.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) };
+    assert_eq!(n0, 0, "EAGAIN warmup must return 0 rows, not fail");
+    assert_eq!(
+        unsafe { ffi::cx_codec_hardware_backend(codec.0) },
+        2,
+        "EAGAIN must preserve native-v4l2m2m hardware backend"
+    );
+
+    // Call 1 -> submits frame 1 (non-key), receives assembled SPS+PPS+IDR for pts=0!
+    let n1 = unsafe { ffi::cx_codec_encode(codec.0, f1.as_ptr(), 0, &r1, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        n1, 1,
+        "assembled separate header + IDR must pass output_safe()"
+    );
+    assert_eq!(results[0].key, 1);
+    assert_eq!(results[0].sequence, 1);
+    assert_eq!(results[0].reference, 0);
+    assert_eq!(
+        results[0].length,
+        header_bytes.len() + idr_bytes.len(),
+        "output unit must prepend separate SPS/PPS onto IDR slice"
+    );
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+
+    // Call 2 -> receives delta pts=1, verified against r1.
+    let n2 = unsafe { ffi::cx_codec_encode(codec.0, f2.as_ptr(), 0, &r2, 1, results.as_mut_ptr()) };
+    assert_eq!(n2, 1);
+    assert_eq!(results[0].key, 0);
+    assert_eq!(results[0].sequence, 2);
+    assert_eq!(results[0].reference, 1);
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+
+    // Call 3 -> receives delta pts=2, verified against r2.
+    let n3 = unsafe { ffi::cx_codec_encode(codec.0, f3.as_ptr(), 0, &r2, 1, results.as_mut_ptr()) };
+    assert_eq!(n3, 1);
+    assert_eq!(results[0].key, 0);
+    assert_eq!(results[0].sequence, 3);
+    assert_eq!(results[0].reference, 2);
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+
+    // Verify submitted PTS/key sequence: only frame 0 requested an IDR even across EAGAIN!
+    assert_eq!(
+        driver.sent,
+        vec![(0, true), (1, false), (2, false), (3, false)]
+    );
+
+    // Scenario B: Same-call separate SPS packet + PPS packet + IDR packet (no EAGAIN).
+    let sps = nals0.iter().find(|(t, _)| *t == 7).unwrap().1.clone();
+    let pps = nals0.iter().find(|(t, _)| *t == 8).unwrap().1.clone();
+    let mut driver_b = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::from([
+            MockV4l2Packet::Data {
+                bytes: sps.clone(),
+                pts: 0,
+                key_flag: false,
+            },
+            MockV4l2Packet::Data {
+                bytes: pps.clone(),
+                pts: 0,
+                key_flag: false,
+            },
+            MockV4l2Packet::Data {
+                bytes: idr_bytes.clone(),
+                pts: 0,
+                key_flag: false,
+            },
+        ]),
+    });
+    let codec_b = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert_eq!(
+        unsafe {
+            ffi::cx_codec_test_attach_v4l2(
+                codec_b.0,
+                mock_v4l2_send,
+                mock_v4l2_recv,
+                (&mut *driver_b as *mut MockV4l2Driver).cast(),
+                1,
+            )
+        },
+        0
+    );
+    let nb =
+        unsafe { ffi::cx_codec_encode(codec_b.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        nb, 1,
+        "same-call SPS + PPS + IDR must assemble into 1 valid keyframe"
+    );
+    assert_eq!(results[0].key, 1);
+    assert_eq!(results[0].length, sps.len() + pps.len() + idr_bytes.len());
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_b.0) }, 2);
+
+    // Scenario C: Submitted-frame region association security check.
+    // Call 0 protects r0 (EAGAIN); Call 1 protects r1, and driver returns pts=0 decoded from f1
+    // (which is WHITE inside r0 and BLACK inside r1). Because pts=0 must be checked against
+    // Frame 0's mask r0 (NOT Frame 1's mask r1!), output_safe() must drop with -2!
+    let unsafe_for_r0 = encode_reference_h264_stream(w, h, &[(&f1, &[r1])]);
+    let mut driver_c = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::from([
+            MockV4l2Packet::Eagain,
+            MockV4l2Packet::Data {
+                bytes: unsafe_for_r0[0].0.clone(),
+                pts: 0,
+                key_flag: true,
+            },
+        ]),
+    });
+    let codec_c = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert_eq!(
+        unsafe {
+            ffi::cx_codec_test_attach_v4l2(
+                codec_c.0,
+                mock_v4l2_send,
+                mock_v4l2_recv,
+                (&mut *driver_c as *mut MockV4l2Driver).cast(),
+                1,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        unsafe { ffi::cx_codec_encode(codec_c.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) },
+        0
+    );
+    let nc =
+        unsafe { ffi::cx_codec_encode(codec_c.0, f1.as_ptr(), 0, &r1, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        nc, -2,
+        "pts=0 output violating Frame 0 mask r0 must be dropped even if Frame 1 mask r1 is black"
+    );
+
+    // Scenario D: Real hardware error (EIO) falls back cleanly to software and delivers a keyframe.
+    let eio = unsafe { ffi::cx_codec_test_eio_code() };
+    let mut driver_d = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::from([MockV4l2Packet::Error(eio)]),
+    });
+    let codec_d = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert_eq!(
+        unsafe {
+            ffi::cx_codec_test_attach_v4l2(
+                codec_d.0,
+                mock_v4l2_send,
+                mock_v4l2_recv,
+                (&mut *driver_d as *mut MockV4l2Driver).cast(),
+                1,
+            )
+        },
+        0
+    );
+    let nd =
+        unsafe { ffi::cx_codec_encode(codec_d.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        nd, 1,
+        "EIO must fall back cleanly to software and emit a frame"
+    );
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_d.0) }, 0);
+    assert_eq!(unsafe { ffi::cx_codec_backend(codec_d.0) }, 2);
+
+    // Scenario E: Persistent EAGAIN stall (8 frames with zero output) falls back cleanly to software.
+    let mut driver_e = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::new(), // always returns EAGAIN
+    });
+    let codec_e = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert_eq!(
+        unsafe {
+            ffi::cx_codec_test_attach_v4l2(
+                codec_e.0,
+                mock_v4l2_send,
+                mock_v4l2_recv,
+                (&mut *driver_e as *mut MockV4l2Driver).cast(),
+                1,
+            )
+        },
+        0
+    );
+    for i in 0..7 {
+        let n = unsafe {
+            ffi::cx_codec_encode(codec_e.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr())
+        };
+        assert_eq!(n, 0, "warmup frame {i} must stay on V4L2");
+        assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_e.0) }, 2);
+    }
+    let n_stall =
+        unsafe { ffi::cx_codec_encode(codec_e.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        n_stall, 1,
+        "8th stalled EAGAIN frame must fall back to software and emit a frame"
+    );
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_e.0) }, 0);
+    assert_eq!(unsafe { ffi::cx_codec_backend(codec_e.0) }, 2);
+}
