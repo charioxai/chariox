@@ -244,11 +244,100 @@ impl Pcm16Resampler {
     }
 }
 
-/// Gentle 2nd-order Butterworth high-pass filter (~210 Hz) for outbound cellular voice PCM.
-/// Trims boomy sub-200 Hz energy that overwhelms narrowband/wideband telephony codecs while
-/// leaving speech intelligibility (300 Hz–3.4 kHz) crisp and flat.
+/// Runtime-tunable parameters for [`TelephonyHighPass`], read once at call start from
+/// `CHARIOX_CALL_VOICE_*` environment variables with safe bounds (zero per-sample overhead).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelephonyVoiceShaperConfig {
+    /// 2nd-order Butterworth high-pass cutoff in Hz (`0.0` disables HPF).
+    pub hpf_hz: f64,
+    /// Broad RBJ peaking presence gain in dB (`0.0` disables bell).
+    pub bell_db: f64,
+    /// Peaking presence center frequency in Hz.
+    pub bell_hz: f64,
+    /// Peaking presence quality factor Q.
+    pub bell_q: f64,
+    /// Soft-knee peak limiter above `-1 dBFS` (`0.891 FS` -> `<= 0.99 FS`); `false` uses plain `i16` clamp.
+    pub limit: bool,
+}
+
+impl Default for TelephonyVoiceShaperConfig {
+    fn default() -> Self {
+        Self {
+            hpf_hz: TelephonyHighPass::DEFAULT_CUTOFF_HZ,
+            bell_db: TelephonyHighPass::DEFAULT_PRESENCE_GAIN_DB,
+            bell_hz: TelephonyHighPass::DEFAULT_PRESENCE_HZ,
+            bell_q: TelephonyHighPass::DEFAULT_PRESENCE_Q,
+            limit: true,
+        }
+    }
+}
+
+impl TelephonyVoiceShaperConfig {
+    pub const ENV_HPF_HZ: &'static str = "CHARIOX_CALL_VOICE_HPF_HZ";
+    pub const ENV_BELL_DB: &'static str = "CHARIOX_CALL_VOICE_BELL_DB";
+    pub const ENV_BELL_HZ: &'static str = "CHARIOX_CALL_VOICE_BELL_HZ";
+    pub const ENV_BELL_Q: &'static str = "CHARIOX_CALL_VOICE_BELL_Q";
+    pub const ENV_LIMIT: &'static str = "CHARIOX_CALL_VOICE_LIMIT";
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let parse_f64 = |key: &str, default: f64| -> f64 {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+        };
+        let raw_hpf = parse_f64(Self::ENV_HPF_HZ, defaults.hpf_hz);
+        let hpf_hz = if raw_hpf <= 0.0 {
+            0.0
+        } else {
+            raw_hpf.clamp(20.0, 3_000.0)
+        };
+        let raw_bell_db = parse_f64(Self::ENV_BELL_DB, defaults.bell_db);
+        let bell_db = if raw_bell_db.abs() < 0.01 {
+            0.0
+        } else {
+            raw_bell_db.clamp(-18.0, 18.0)
+        };
+        let bell_hz = parse_f64(Self::ENV_BELL_HZ, defaults.bell_hz).clamp(200.0, 6_000.0);
+        let bell_q = parse_f64(Self::ENV_BELL_Q, defaults.bell_q).clamp(0.2, 10.0);
+        let limit = match lookup(Self::ENV_LIMIT).as_deref().map(str::trim) {
+            Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => false,
+            Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+            _ => defaults.limit,
+        };
+        Self {
+            hpf_hz,
+            bell_db,
+            bell_hz,
+            bell_q,
+            limit,
+        }
+    }
+}
+
+/// Two-stage runtime-tunable telephony voice shaper + soft peak limiter for outbound cellular PCM:
+/// 1. 2nd-order Butterworth high-pass (default `210 Hz`, `0` disables) to trim sub-200 Hz boom.
+/// 2. Broad RBJ peaking presence bell (default `+6.0 dB @ 2400 Hz, Q=0.7`, `0` disables) to match
+///    clear telephony caller intelligibility without overshooting or boosting out-of-band noise.
+/// 3. Optional `tanh` soft-knee limiter only above `-1 dBFS` (`0.891 FS` -> `<= 0.99 FS`), leaving
+///    all normal speech strictly linear while preventing hard `i16` clipping on loud transients.
 #[derive(Debug, Clone)]
 pub struct TelephonyHighPass {
+    config: TelephonyVoiceShaperConfig,
+    hpf: Biquad,
+    presence: Biquad,
+}
+
+#[derive(Debug, Clone)]
+struct Biquad {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -258,25 +347,23 @@ pub struct TelephonyHighPass {
     z2: f64,
 }
 
-impl TelephonyHighPass {
-    pub const DEFAULT_CUTOFF_HZ: f64 = 210.0;
-
-    pub fn new(sample_rate_hz: u32) -> Self {
-        Self::with_cutoff(sample_rate_hz, Self::DEFAULT_CUTOFF_HZ)
+impl Biquad {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
     }
 
-    pub fn with_cutoff(sample_rate_hz: u32, cutoff_hz: f64) -> Self {
+    fn butterworth_high_pass(sample_rate_hz: u32, cutoff_hz: f64) -> Self {
         if sample_rate_hz == 0 || cutoff_hz <= 0.0 || cutoff_hz >= f64::from(sample_rate_hz) * 0.45
         {
-            return Self {
-                b0: 1.0,
-                b1: 0.0,
-                b2: 0.0,
-                a1: 0.0,
-                a2: 0.0,
-                z1: 0.0,
-                z2: 0.0,
-            };
+            return Self::identity();
         }
         let w0 = 2.0 * PI * cutoff_hz / f64::from(sample_rate_hz);
         let cos_w0 = w0.cos();
@@ -294,18 +381,102 @@ impl TelephonyHighPass {
         }
     }
 
-    pub fn reset(&mut self) {
+    fn peaking_eq(sample_rate_hz: u32, center_hz: f64, gain_db: f64, q: f64) -> Self {
+        if sample_rate_hz == 0
+            || gain_db.abs() < 0.01
+            || center_hz <= 0.0
+            || center_hz >= f64::from(sample_rate_hz) * 0.45
+            || q <= 0.0
+        {
+            return Self::identity();
+        }
+        let gain_amp = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * center_hz / f64::from(sample_rate_hz);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha / gain_amp;
+        Self {
+            b0: (1.0 + alpha * gain_amp) / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: (1.0 - alpha * gain_amp) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha / gain_amp) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
     }
 
+    #[inline]
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+impl TelephonyHighPass {
+    pub const DEFAULT_CUTOFF_HZ: f64 = 210.0;
+    pub const DEFAULT_PRESENCE_HZ: f64 = 2_400.0;
+    pub const DEFAULT_PRESENCE_GAIN_DB: f64 = 6.0;
+    pub const DEFAULT_PRESENCE_Q: f64 = 0.7;
+    /// `-1.0 dBFS` linear threshold (`10^(-1/20) = 0.89125...`): normal speech stays 100% linear.
+    const LIMITER_KNEE: f64 = 0.891_250_938 * 32_768.0;
+    const LIMITER_CEILING: f64 = 0.99 * 32_768.0;
+
+    pub fn new(sample_rate_hz: u32) -> Self {
+        Self::from_config(sample_rate_hz, TelephonyVoiceShaperConfig::from_env())
+    }
+
+    pub fn from_config(sample_rate_hz: u32, config: TelephonyVoiceShaperConfig) -> Self {
+        Self {
+            hpf: Biquad::butterworth_high_pass(sample_rate_hz, config.hpf_hz),
+            presence: Biquad::peaking_eq(
+                sample_rate_hz,
+                config.bell_hz,
+                config.bell_db,
+                config.bell_q,
+            ),
+            config,
+        }
+    }
+
+    pub fn config(&self) -> TelephonyVoiceShaperConfig {
+        self.config
+    }
+
+    pub fn reset(&mut self) {
+        self.hpf.reset();
+        self.presence.reset();
+    }
+
+    #[inline]
+    fn soft_limit(y: f64) -> f64 {
+        let abs = y.abs();
+        if abs <= Self::LIMITER_KNEE {
+            return y;
+        }
+        let span = Self::LIMITER_CEILING - Self::LIMITER_KNEE;
+        y.signum() * (Self::LIMITER_KNEE + span * ((abs - Self::LIMITER_KNEE) / span).tanh())
+    }
+
     /// Filters mono s16le PCM bytes in place (odd trailing byte untouched).
     pub fn process_in_place(&mut self, pcm_le: &mut [u8]) {
+        let limit = self.config.limit;
         for chunk in pcm_le.chunks_exact_mut(2) {
             let x = f64::from(i16::from_le_bytes([chunk[0], chunk[1]]));
-            let y = self.b0 * x + self.z1;
-            self.z1 = self.b1 * x - self.a1 * y + self.z2;
-            self.z2 = self.b2 * x - self.a2 * y;
+            let shaped = self.presence.step(self.hpf.step(x));
+            let y = if limit {
+                Self::soft_limit(shaped)
+            } else {
+                shaped
+            };
             let sample = y.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
             chunk.copy_from_slice(&sample.to_le_bytes());
         }
@@ -474,25 +645,93 @@ mod tests {
             );
         }
 
-        // Gentle ~210 Hz Butterworth high-pass trims 80 Hz boom while preserving 1 kHz speech.
-        let mut hpf = TelephonyHighPass::new(16_000);
-        let mut rumble = sine_pcm16(16_000, 80.0, 200, 16_000);
+        // Multi-tone 24k -> 16k telephony passband flatness proof (200 Hz .. 3.4 kHz).
+        for tone_hz in [
+            200.0_f64, 500.0, 1_000.0, 2_000.0, 2_500.0, 3_000.0, 3_400.0,
+        ] {
+            let input = sine_pcm16(24_000, tone_hz, 200, 12_000);
+            let output = resample_pcm16(&input, 24_000, 16_000);
+            let drift = (rms_dbfs(&output, 48) - rms_dbfs(&input, 64)).abs();
+            assert!(
+                drift < 0.25,
+                "24k->16k resampler drifted {drift:.3} dB at {tone_hz} Hz"
+            );
+        }
+
+        // Default shaper (210 Hz HPF + +6 dB @ 2.4 kHz Q=0.7 + -1 dBFS soft limiter):
+        // trims 80 Hz boom, boosts 2.4 kHz presence cleanly, stays linear below -1 dBFS,
+        // and soft-clamps hot boosted peaks <= 0.99 FS.
+        let mut eq = TelephonyHighPass::from_config(16_000, TelephonyVoiceShaperConfig::default());
+        let mut rumble = sine_pcm16(16_000, 80.0, 200, 12_000);
         let rumble_in = rms_dbfs(&rumble, 80);
-        hpf.process_in_place(&mut rumble);
+        eq.process_in_place(&mut rumble);
         let rumble_atten = rms_dbfs(&rumble, 200) - rumble_in;
         assert!(
             rumble_atten < -14.0,
             "80 Hz rumble must attenuate >14 dB, got {rumble_atten:.1} dB"
         );
 
-        hpf.reset();
-        let mut voice = sine_pcm16(16_000, 1_000.0, 200, 16_000);
-        let voice_in = rms_dbfs(&voice, 80);
-        hpf.process_in_place(&mut voice);
-        let voice_drift = (rms_dbfs(&voice, 200) - voice_in).abs();
+        eq.reset();
+        let mut presence = sine_pcm16(16_000, 2_400.0, 200, 6_000);
+        let presence_in = rms_dbfs(&presence, 80);
+        eq.process_in_place(&mut presence);
+        let presence_boost = rms_dbfs(&presence, 200) - presence_in;
         assert!(
-            voice_drift < 0.3,
-            "1 kHz speech must stay flat within 0.3 dB, got {voice_drift:.2} dB"
+            (4.8..=7.2).contains(&presence_boost),
+            "2.4 kHz presence band must boost +4.8..+7.2 dB, got {presence_boost:+.1} dB"
         );
+
+        // Hot 2.4 kHz transient stays strictly below hard clipping (<= 0.99 FS = 32440).
+        eq.reset();
+        let mut hot = sine_pcm16(16_000, 2_400.0, 100, 24_000);
+        eq.process_in_place(&mut hot);
+        let max_abs = hot
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| i16::from_le_bytes(*p).saturating_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_abs <= 32_450,
+            "soft limiter must clamp boosted peaks <= 0.99 FS, got peak={max_abs}"
+        );
+
+        // Runtime env parsing & disable/clamp behavior.
+        let bypass_cfg = TelephonyVoiceShaperConfig::from_lookup(|k| match k {
+            TelephonyVoiceShaperConfig::ENV_HPF_HZ => Some("0".to_string()),
+            TelephonyVoiceShaperConfig::ENV_BELL_DB => Some("0".to_string()),
+            TelephonyVoiceShaperConfig::ENV_BELL_HZ => Some("2200".to_string()),
+            TelephonyVoiceShaperConfig::ENV_BELL_Q => Some("0.8".to_string()),
+            TelephonyVoiceShaperConfig::ENV_LIMIT => Some("0".to_string()),
+            _ => None,
+        });
+        assert_eq!(bypass_cfg.hpf_hz, 0.0);
+        assert_eq!(bypass_cfg.bell_db, 0.0);
+        assert_eq!(bypass_cfg.bell_hz, 2_200.0);
+        assert_eq!(bypass_cfg.bell_q, 0.8);
+        assert!(!bypass_cfg.limit);
+        let mut bypass = TelephonyHighPass::from_config(16_000, bypass_cfg);
+        let original = sine_pcm16(16_000, 80.0, 40, 29_500);
+        let mut passthrough = original.clone();
+        bypass.process_in_place(&mut passthrough);
+        assert_eq!(
+            passthrough, original,
+            "HPF=0, BELL_DB=0, LIMIT=0 must be bit-exact passthrough"
+        );
+
+        let clamped_cfg = TelephonyVoiceShaperConfig::from_lookup(|k| match k {
+            TelephonyVoiceShaperConfig::ENV_HPF_HZ => Some("99999".to_string()),
+            TelephonyVoiceShaperConfig::ENV_BELL_DB => Some("42".to_string()),
+            TelephonyVoiceShaperConfig::ENV_BELL_HZ => Some("not-a-number".to_string()),
+            TelephonyVoiceShaperConfig::ENV_BELL_Q => Some("0.01".to_string()),
+            TelephonyVoiceShaperConfig::ENV_LIMIT => Some("1".to_string()),
+            _ => None,
+        });
+        assert_eq!(clamped_cfg.hpf_hz, 3_000.0);
+        assert_eq!(clamped_cfg.bell_db, 18.0);
+        assert_eq!(clamped_cfg.bell_hz, 2_400.0);
+        assert_eq!(clamped_cfg.bell_q, 0.2);
+        assert!(clamped_cfg.limit);
     }
 }
