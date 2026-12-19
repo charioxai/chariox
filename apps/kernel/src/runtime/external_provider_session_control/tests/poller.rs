@@ -954,3 +954,24 @@ fn the_observer_target_scan_does_not_wait_for_the_app_lock() {
         );
     });
 }
+
+#[test]
+fn attached_history_refresh_parks_2s_interval_when_no_responsive_targets_exist() {
+    let source = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/runtime/external_provider_session_control.rs"),
+    )
+    .expect("external_provider_session_control.rs should be readable");
+    let start = source
+        .find("pub(crate) async fn run_external_provider_session_discovery_poller")
+        .expect("discovery poller should exist");
+    let end = source[start..]
+        .find("#[derive(Debug, Clone)]\nstruct AttachedExternalObserverTarget")
+        .map(|offset| start + offset)
+        .expect("poller block should end before observer target");
+    let poller_source = &source[start..end];
+    assert!(
+        poller_source.contains("external_history_wake_notified"),
+        "2 s attached-history poller must park on Notify when no responsive targets exist"
+    );
+}

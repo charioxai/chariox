@@ -1527,10 +1527,10 @@ async fn wait_for_relay_room_list_change(
 mod tests {
     use super::{
         await_relay_subscription_watch_with_heartbeats, relay_subscription_caller_user_id,
-        relay_subscription_task_key, relay_subscription_task_matches,
-        remove_relay_subscription_task_by_relay_id, wait_for_relay_room_list_change,
-        RelaySubscriptionTask, RelaySubscriptionTasks, ROOM_LIST_SENTINEL_ID,
-        ROOM_LIST_SUBSCRIPTION_SCOPE,
+        relay_subscription_snapshot_reconciliation_interval, relay_subscription_task_key,
+        relay_subscription_task_matches, remove_relay_subscription_task_by_relay_id,
+        wait_for_relay_room_list_change, RelaySubscriptionTask, RelaySubscriptionTasks,
+        ROOM_LIST_SENTINEL_ID, ROOM_LIST_SUBSCRIPTION_SCOPE,
     };
 
     use std::collections::BTreeMap;
@@ -1776,5 +1776,14 @@ mod tests {
             "browser event-socket reconnects can reuse the relay subscription id with a fresh client keypair"
         );
         task.handle.abort();
+    }
+
+    #[test]
+    fn relay_subscription_snapshot_reconciliation_backs_off_to_30_seconds() {
+        assert_eq!(
+            relay_subscription_snapshot_reconciliation_interval(),
+            Duration::from_secs(30),
+            "quiet relay subscriptions should reconcile snapshots every 30 s, not every 2 s"
+        );
     }
 }

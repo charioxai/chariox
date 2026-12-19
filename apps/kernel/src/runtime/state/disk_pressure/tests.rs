@@ -634,3 +634,11 @@ async fn sustained_disk_pressure_with_zero_reclaim_does_not_hammer_storage_maint
         "sustained disk pressure with zero reclaimed bytes must not run storage maintenance on every 5s tick"
     );
 }
+
+#[test]
+fn disk_maintenance_idle_check_interval_is_at_least_30_seconds() {
+    assert!(
+        CHECK_EVERY >= Duration::from_secs(30),
+        "idle disk maintenance must not spawn_blocking every 5 s (got {CHECK_EVERY:?})"
+    );
+}
