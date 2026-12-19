@@ -26,6 +26,7 @@ mod live_wait_tests;
 mod start_failure_tests;
 pub(crate) mod start_failures;
 pub(crate) use deadline_clock::WorkerHeldDeadline;
+pub(in crate::durable_state) use deadlines::DeadlineClockState;
 pub(crate) use leased_processes::LeasedProcessMutation;
 #[cfg(test)]
 mod inbox_lookup_tests;
@@ -1535,6 +1536,8 @@ pub(super) fn execute(
     request: Request,
     faults: &faults::AgentFaults,
     followed: &outside::Followed,
+    deadline_clock: &DeadlineClockState,
+    event_writes: &super::DurableEventWriteTracker,
 ) -> bool {
     // MP-08 / MP-09 / MP-10 / MP-11 A12-S02: no objective or operation payload in diagnostics.
     let trace = match &request.operation {
@@ -1551,6 +1554,11 @@ pub(super) fn execute(
     let changes_targets = match &request.operation {
         Operation::Outside(mutation) => Some(mutation.changes_targets()),
         _ => None,
+    };
+    let (updates_deadline_presence, updates_deadline_beat) = match &request.operation {
+        Operation::SetDeadline { deadline, .. } => (true, deadline.is_some()),
+        Operation::BeatDeadlineClock { .. } | Operation::ResumeDeadlines { .. } => (false, true),
+        _ => (false, false),
     };
     let started = std::time::Instant::now();
     let mut uncertain = false;
@@ -1615,6 +1623,12 @@ pub(super) fn execute(
     // target change, and after an outside mutation nobody may be waiting for that failed.
     if changes_targets.is_some_and(|changes| changes || result.is_err()) {
         followed.changed();
+    }
+    if result.is_ok() && (updates_deadline_presence || updates_deadline_beat) {
+        deadline_clock.sync_after_commit(db, updates_deadline_presence, updates_deadline_beat);
+    }
+    if result.is_ok() {
+        event_writes.sync_from_connection(db);
     }
     let _ = request.response.send(result);
     uncertain

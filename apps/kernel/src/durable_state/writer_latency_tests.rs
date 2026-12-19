@@ -76,14 +76,19 @@ fn worker_progress_while_commit_is_held(force_blocked_worker: bool, typed: bool)
         entered.send(()).unwrap();
         stalled.recv().unwrap();
         match first {
-            DurableWriterRequest::Ordinary(first) => {
-                commit_durable_write_batch(&mut connection, vec![first], &observed)
-            }
+            DurableWriterRequest::Ordinary(first) => commit_durable_write_batch(
+                &mut connection,
+                vec![first],
+                &observed,
+                &Default::default(),
+            ),
             DurableWriterRequest::AgentLifecycle(request) => {
                 agent_lifecycle::execute(
                     &mut connection,
                     *request,
                     &agent_lifecycle::faults::AgentFaults::default(),
+                    &Default::default(),
+                    &Default::default(),
                     &Default::default(),
                 );
             }
@@ -218,7 +223,7 @@ fn a_prompt_commit_decodes_its_queue_once() {
     let health = DurableWriterHealth::default();
     let started = Instant::now();
     let ((), allocated) = crate::test_support::allocation::measure(|| {
-        commit_durable_write_batch(&mut connection, vec![request], &health)
+        commit_durable_write_batch(&mut connection, vec![request], &health, &Default::default())
     });
     received.recv().unwrap().unwrap();
     assert_eq!(health.committed_records.load(Ordering::Acquire), 1);

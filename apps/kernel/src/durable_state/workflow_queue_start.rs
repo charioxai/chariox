@@ -59,6 +59,7 @@ impl DurableKernelStateStore {
 pub(super) fn execute(
     connection: &mut Connection,
     request: WorkflowQueueStartRequest,
+    event_writes: &super::DurableEventWriteTracker,
 ) -> super::app_event_delivery::WriterDisposition {
     let result = apply(connection, &request.encoded);
     if let Err(WorkflowQueueStartError::Database(error)) = &result {
@@ -69,6 +70,9 @@ pub(super) fn execute(
     } else {
         super::app_event_delivery::WriterDisposition::Continue
     };
+    if result.is_ok() {
+        event_writes.sync_from_connection(connection);
+    }
     let _ = request.response.send(result);
     disposition
 }
