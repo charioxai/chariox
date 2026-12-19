@@ -1597,6 +1597,7 @@ async fn catalog_continuation_merges_original_notes_with_supplied_hidden_context
                 mcp_name: "chariox-runtime".into(),
                 previous_prompt: "Continue the request".into(),
                 reload_reason: ProviderReloadReason::RuntimeToolCatalog,
+                added_runtime_tools: std::collections::BTreeSet::new(),
             },
             None,
             instructions.clone(),

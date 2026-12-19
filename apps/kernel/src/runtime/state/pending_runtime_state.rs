@@ -14,6 +14,10 @@ pub(super) struct PendingMcpContinuation {
     pub(super) mcp_name: String,
     pub(super) previous_prompt: String,
     pub(super) reload_reason: super::ProviderReloadReason,
+    /// Normalized runtime tool names added when this continuation was armed.
+    /// Invoking any of them in the same turn proves the provider already
+    /// refreshed its catalog mid-turn, so replaying the prompt would duplicate work.
+    pub(super) added_runtime_tools: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]

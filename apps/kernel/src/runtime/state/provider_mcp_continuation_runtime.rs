@@ -52,10 +52,16 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         previous: &[(String, String, serde_json::Value)],
     ) {
-        if previous != self.runtime_catalog_signature_for_agent(agent).as_slice() {
+        let current = self.runtime_catalog_signature_for_agent(agent);
+        if previous != current.as_slice() {
             // Set the reload obligation before returning an already-granted
             // registration result; the asynchronous monitor may run later.
-            self.remember_runtime_catalog_continuation(agent, "runtime tool catalog");
+            let added = added_runtime_catalog_tools(previous, &current);
+            self.remember_runtime_catalog_continuation_with_tools(
+                agent,
+                "runtime tool catalog",
+                added,
+            );
         }
     }
 
@@ -133,10 +139,22 @@ impl KernelRuntimeState {
         already_loaded: bool,
         mut payload: serde_json::Value,
     ) -> crate::transport::runtime_tools::RuntimeToolResult {
-        self.runtime_catalog_registration_changed(agent, previous);
+        let current = self.runtime_catalog_signature_for_agent(agent);
+        let added_tools = added_runtime_catalog_tools(previous, &current);
+        if previous != current.as_slice() {
+            self.remember_runtime_catalog_continuation_with_tools(
+                agent,
+                "runtime tool catalog",
+                added_tools.clone(),
+            );
+        }
         let (effective, restart) = self.runtime_catalog_grant_effect(agent, already_loaded);
         if restart {
-            self.remember_runtime_catalog_continuation(agent, "runtime tool catalog");
+            self.remember_runtime_catalog_continuation_with_tools(
+                agent,
+                "runtime tool catalog",
+                added_tools,
+            );
         }
         payload["effective"] = effective.into();
         payload["requires_provider_restart"] = restart.into();
@@ -152,6 +170,19 @@ impl KernelRuntimeState {
         &self,
         agent: &crate::agent::AgentInstance,
         name: &str,
+    ) {
+        self.remember_runtime_catalog_continuation_with_tools(
+            agent,
+            name,
+            std::collections::BTreeSet::new(),
+        );
+    }
+
+    pub(super) fn remember_runtime_catalog_continuation_with_tools(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        name: &str,
+        added_runtime_tools: std::collections::BTreeSet<String>,
     ) {
         if !crate::provider::provider_runtime_catalog_requires_reload(agent.provider()) {
             return;
@@ -174,6 +205,7 @@ impl KernelRuntimeState {
             name,
             prompt.prompt(),
             ProviderReloadReason::RuntimeToolCatalog,
+            added_runtime_tools,
         );
     }
 
@@ -204,14 +236,31 @@ impl KernelRuntimeState {
             mcp_name,
             previous_prompt,
             reload_reason,
+            std::collections::BTreeSet::new(),
         );
     }
 
+    #[cfg(test)]
     pub(super) fn remember_pending_runtime_tools_continuation(
         &self,
         session_id: &str,
         agent_id: &str,
         previous_prompt: &str,
+    ) {
+        self.remember_pending_runtime_tools_continuation_with_tools(
+            session_id,
+            agent_id,
+            previous_prompt,
+            std::collections::BTreeSet::new(),
+        );
+    }
+
+    pub(super) fn remember_pending_runtime_tools_continuation_with_tools(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        previous_prompt: &str,
+        added_runtime_tools: std::collections::BTreeSet<String>,
     ) {
         self.remember_mcp_continuation_with_reason(
             session_id,
@@ -219,7 +268,89 @@ impl KernelRuntimeState {
             "chariox-runtime",
             previous_prompt,
             ProviderReloadReason::RuntimeToolCatalog,
+            added_runtime_tools,
         );
+    }
+
+    /// Row 1426: if a provider refreshes its MCP catalog mid-turn and already invokes
+    /// one of the newly loaded runtime tools during the same turn, the loader turn is
+    /// already carrying out the user's request directly. Clear the prompt-replay
+    /// continuation so turn settlement never replays the prompt and duplicates work.
+    pub(super) fn clear_satisfied_runtime_catalog_continuation_for_tool(
+        &self,
+        auth_token: &str,
+        tool_name: &str,
+    ) {
+        let key = runtime_tool_catalog_key(tool_name);
+        for run in self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+        {
+            let Some(agent_id) = run.agent_instance_id() else {
+                continue;
+            };
+            let session_id = run.session_id();
+            let active_prompt_id = self
+                .owned
+                .session_store
+                .get_session(session_id)
+                .ok()
+                .and_then(|session| {
+                    self.owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, agent_id)
+                        .map(|prompt| prompt.id().to_string())
+                });
+            let Some(active_prompt_id) = active_prompt_id else {
+                continue;
+            };
+            let removed = {
+                let mut pending = self.owned.pending_mcp_continuations.write();
+                let matches = pending.get(agent_id).is_some_and(|entry| {
+                    entry.session_id == session_id
+                        && entry.source_prompt_id.as_deref() == Some(active_prompt_id.as_str())
+                        && entry.added_runtime_tools.contains(&key)
+                });
+                if matches {
+                    pending.remove(agent_id)
+                } else {
+                    None
+                }
+            };
+            let Some(removed) = removed else {
+                continue;
+            };
+            match removed.reload_reason {
+                ProviderReloadReason::RuntimeToolCatalog => {
+                    let mut reloads = self.owned.pending_provider_reloads.write();
+                    if reloads.get(agent_id).is_some_and(|entry| {
+                        entry.session_id == session_id
+                            && matches!(entry.reason, ProviderReloadReason::RuntimeToolCatalog)
+                    }) {
+                        reloads.remove(agent_id);
+                    }
+                }
+                ProviderReloadReason::LaunchInputs(label)
+                | ProviderReloadReason::RuntimeToolCatalogAndLaunchInputs(label) => {
+                    self.remember_pending_provider_reload(
+                        session_id,
+                        agent_id,
+                        ProviderReloadReason::LaunchInputs(label),
+                    );
+                }
+            }
+            crate::logging::info_with_fields(
+                "daemon.provider",
+                "cleared pending runtime catalog continuation after mid-turn tool invocation",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": active_prompt_id,
+                    "tool": tool_name,
+                }),
+            );
+        }
     }
 
     fn remember_mcp_continuation_with_reason(
@@ -229,6 +360,7 @@ impl KernelRuntimeState {
         mcp_name: &str,
         previous_prompt: &str,
         reload_reason: ProviderReloadReason,
+        added_runtime_tools: std::collections::BTreeSet<String>,
     ) {
         let source_prompt_id = self
             .owned
@@ -244,8 +376,9 @@ impl KernelRuntimeState {
         let mut pending = self.owned.pending_mcp_continuations.write();
         if let Some(existing) = pending.get_mut(agent_id) {
             // The first continuation owns the interrupted turn. Later grants in
-            // that turn only widen the reload cause it carries.
+            // that turn only widen the reload cause and newly-added tools it tracks.
             existing.reload_reason = reload_reason.merge(&existing.reload_reason);
+            existing.added_runtime_tools.extend(added_runtime_tools);
         } else {
             pending.insert(
                 agent_id.to_string(),
@@ -256,6 +389,7 @@ impl KernelRuntimeState {
                     mcp_name: mcp_name.to_string(),
                     previous_prompt: previous_prompt.to_string(),
                     reload_reason,
+                    added_runtime_tools,
                 },
             );
         }
@@ -548,4 +682,24 @@ pub(super) fn catalog_continuation_context(mcp_name: &str) -> Result<String, Dae
 /// ordinary prompt is active.
 pub(crate) fn arms_catalog_reload(tool: &str) -> bool {
     tool != sudo::SUDO_TOOL
+}
+
+pub(in crate::runtime::state) fn runtime_tool_catalog_key(name: &str) -> String {
+    let stripped = name.strip_prefix("mcp__chariox__").unwrap_or(name);
+    stripped.replace('.', "_")
+}
+
+pub(in crate::runtime::state) fn added_runtime_catalog_tools(
+    previous: &[(String, String, serde_json::Value)],
+    current: &[(String, String, serde_json::Value)],
+) -> std::collections::BTreeSet<String> {
+    let previous_keys: std::collections::BTreeSet<String> = previous
+        .iter()
+        .map(|(name, _, _)| runtime_tool_catalog_key(name))
+        .collect();
+    current
+        .iter()
+        .map(|(name, _, _)| runtime_tool_catalog_key(name))
+        .filter(|key| !previous_keys.contains(key))
+        .collect()
 }
