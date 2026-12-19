@@ -630,6 +630,9 @@ impl CallService {
         let Some(tracked) = self.lock().calls.get(call_id).cloned() else {
             return;
         };
+        if !matches!(tracked.snapshot.handler, CallHandler::Agent { .. }) {
+            return;
+        }
         let pending = {
             let calls = self
                 .agent_calls
@@ -637,7 +640,7 @@ impl CallService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             calls
                 .get(call_id)
-                .filter(|call| call.voice.is_none())
+                .filter(|call| call.voice.is_none() && call.conversation.ended().is_none())
                 .map(|call| {
                     (
                         call.conversation.clone(),
@@ -662,11 +665,25 @@ impl CallService {
                 &context,
             )
             .await;
+        let still_agent_owned = || {
+            conversation.ended().is_none()
+                && matches!(
+                    self.open_call(call_id).map(|call| call.handler),
+                    Some(CallHandler::Agent { .. })
+                )
+        };
+        if !still_agent_owned() {
+            return;
+        }
         match self
             .open_voice(&tracked, &conversation, greeting, engine, &owner_id)
             .await
         {
             Ok(voice) => {
+                if !still_agent_owned() {
+                    let _ = tokio::task::spawn_blocking(move || voice.join()).await;
+                    return;
+                }
                 if let Some(call) = self
                     .agent_calls
                     .lock()
@@ -681,6 +698,9 @@ impl CallService {
                 }
             }
             Err(error) => {
+                if !still_agent_owned() {
+                    return;
+                }
                 crate::logging::warn_with_fields(
                     "calls.voice",
                     "an agent's call was answered but its voice did not start; hanging up",
@@ -816,15 +836,18 @@ impl CallService {
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (CallState::Active, CallHandler::Agent { .. }) => Ok(()),
-            (CallState::Active, _) => Err(refuse(
+            (
+                CallState::Active | CallState::Dialing | CallState::RingingOut,
+                CallHandler::Agent { .. },
+            ) => Ok(()),
+            (CallState::Active | CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
                 "call_not_agent",
                 "No agent is talking on this call.",
                 false,
             )),
             _ => Err(refuse(
                 "call_not_active",
-                "Only an active call can be taken over.",
+                "Only an active or outgoing call can be taken over.",
                 false,
             )),
         })?;
