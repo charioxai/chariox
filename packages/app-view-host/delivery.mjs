@@ -100,16 +100,60 @@ export async function loadClientAppView({ rpc, kernelOwner, installationId, cach
     if (bytes && (bytes.length !== expected.size || await digest(bytes) !== expected.digest)) { cache.delete(key); bytes = null; }
     if (!bytes) {
       bytes = new Uint8Array(expected.size);
-      let offset = 0;
+      let loadedBytes = 0;
+      const readOne = async (chunkOffset, chunkMax) => {
+        const { Chunk: chunk } = await send({ Read: { view_id: descriptor.view_id, offset: chunkOffset, max_bytes: chunkMax } });
+        const part = unbase64(chunk?.body_base64, chunkMax);
+        if (chunk.view_id !== descriptor.view_id || chunk.offset !== chunkOffset || !part.length
+            || chunkOffset + part.length > bytes.length || chunk.eof !== (chunkOffset + part.length === bytes.length)) {
+          throw new Error('Invalid App chunk sequence');
+        }
+        return part;
+      };
       reportProgress?.({ stage: 'downloading', loadedBytes: 0, totalBytes: expected.size });
-      while (offset < bytes.length) {
-        const max_bytes = Math.min(MAX_CHUNK_BYTES, bytes.length - offset);
-        const { Chunk: chunk } = await send({ Read: { view_id: descriptor.view_id, offset, max_bytes } });
-        const part = unbase64(chunk?.body_base64, max_bytes);
-        if (chunk.view_id !== descriptor.view_id || chunk.offset !== offset || !part.length
-            || offset + part.length > bytes.length || chunk.eof !== (offset + part.length === bytes.length)) throw new Error('Invalid App chunk sequence');
-        bytes.set(part, offset); offset += part.length;
-        reportProgress?.({ stage: 'downloading', loadedBytes: offset, totalBytes: expected.size });
+      // Read chunk 0 first so the kernel warms its per-delivery entry cache once before pipelining remaining chunks.
+      const firstMax = Math.min(MAX_CHUNK_BYTES, bytes.length);
+      const firstPart = await readOne(0, firstMax);
+      bytes.set(firstPart, 0);
+      loadedBytes += firstPart.length;
+      reportProgress?.({ stage: 'downloading', loadedBytes, totalBytes: expected.size });
+      if (loadedBytes < bytes.length) {
+        if (firstPart.length === MAX_CHUNK_BYTES) {
+          const queue = [];
+          for (let off = loadedBytes; off < bytes.length; off += MAX_CHUNK_BYTES) {
+            queue.push([off, Math.min(MAX_CHUNK_BYTES, bytes.length - off)]);
+          }
+          let cursor = 0;
+          let firstError = null;
+          const concurrency = Math.min(6, queue.length);
+          const worker = async () => {
+            while (!firstError && cursor < queue.length) {
+              const [chunkOffset, chunkLen] = queue[cursor++];
+              try {
+                const part = await readOne(chunkOffset, chunkLen);
+                if (part.length !== chunkLen) throw new Error('Invalid App chunk sequence');
+                bytes.set(part, chunkOffset);
+                loadedBytes += part.length;
+                if (!firstError) reportProgress?.({ stage: 'downloading', loadedBytes, totalBytes: expected.size });
+              } catch (err) {
+                if (!firstError) firstError = err;
+                return;
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: concurrency }, worker));
+          if (firstError) throw firstError;
+        } else {
+          let offset = loadedBytes;
+          while (offset < bytes.length) {
+            const max_bytes = Math.min(MAX_CHUNK_BYTES, bytes.length - offset);
+            const part = await readOne(offset, max_bytes);
+            bytes.set(part, offset);
+            offset += part.length;
+            loadedBytes = offset;
+            reportProgress?.({ stage: 'downloading', loadedBytes, totalBytes: expected.size });
+          }
+        }
       }
     }
     reportProgress?.({ stage: 'verifying', loadedBytes: bytes.length, totalBytes: expected.size });

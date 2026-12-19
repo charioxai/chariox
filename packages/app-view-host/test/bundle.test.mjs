@@ -163,3 +163,18 @@ test('renderAppDocument reuses the verified base64 payload from verifyView witho
     JSON.stringify = originalStringify;
   }
 });
+
+test('renderAppDocument deliverScriptViaPort keeps exact CSP script hash while omitting base64 app-source carrier', async () => {
+  const large = { ...source, script: '/*' + 's'.repeat(120_000) + '*/' };
+  const selfContained = await renderAppDocument(large);
+  const viaPort = await renderAppDocument(large, [], null, { deliverScriptViaPort: true });
+  assert.ok(!viaPort.includes('id="app-source"'), 'deliverScriptViaPort must omit base64 app-source blob');
+  assert.ok(viaPort.includes('<div id="root"></div>'), 'deliverScriptViaPort mounts the verified root element directly');
+  assert.ok(viaPort.includes('data:text/css;base64,'), 'deliverScriptViaPort embeds the stylesheet directly');
+  assert.ok(selfContained.length - viaPort.length >= 120_000, `expected script payload omitted from srcdoc (${viaPort.length} vs ${selfContained.length})`);
+  const selfHashes = [...selfContained.matchAll(/'sha256-[A-Za-z0-9+/=]+'/g)].map(m => m[0]);
+  const portHashes = [...viaPort.matchAll(/'sha256-[A-Za-z0-9+/=]+'/g)].map(m => m[0]);
+  assert.equal(portHashes.length, 2, 'CSP permits only bootstrap and the verified App script hash');
+  assert.equal(portHashes[0], selfHashes[0], 'bootstrap hash matches');
+  assert.equal(portHashes[1], selfHashes[2], 'verified App script hash matches');
+});
