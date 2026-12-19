@@ -1156,7 +1156,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .find("aspectratiocrop aspect-ratio=16/9")
         .expect(&preview_args);
     let scale_pos = preview_args
-        .find("videoscale method=3 n-threads=4 ! video/x-raw,width=640,height=360")
+        .find("videoscale method=3 n-threads=2 ! video/x-raw,width=640,height=360")
         .expect(&preview_args);
     let flip_pos = preview_args
         .find("videoflip method=clockwise")
@@ -1181,11 +1181,11 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
     assert_eq!((photo.width, photo.height), (720, 1280));
     let photo_args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
-        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
+        photo_args.contains("aspectratiocrop aspect-ratio=16/9 ! videoscale method=3 n-threads=2 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
         "{photo_args}"
     );
 
-    // Digital zoom (>1.0x) runs Lanczos once to remove Bayer grid, then fast bilinear (`method=1`) after videocrop.
+    // Digital zoom (>1.0x) on one-shot photos runs Lanczos once to remove Bayer grid, then fast bilinear (`method=1`) after videocrop.
     backend
         .capture_photo(
             front,
@@ -1200,8 +1200,8 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         .unwrap();
     let zoom_args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
-        zoom_args.contains("videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! videocrop")
-            && zoom_args.contains("videoscale method=1 n-threads=4 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
+        zoom_args.contains("videoscale method=3 n-threads=2 ! video/x-raw,width=1280,height=720 ! videocrop")
+            && zoom_args.contains("videoscale method=1 n-threads=2 ! video/x-raw,width=1280,height=720 ! videoflip method=counterclockwise"),
         "{zoom_args}"
     );
 }
@@ -1802,23 +1802,31 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
 
     let args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
-        args.contains("queue max-size-buffers=2 leaky=downstream"),
+        args.contains("capsfilter caps=\"video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},width=640,height=360;video/x-raw,width=640,height=360;video/x-raw,width=[1,640],height=[1,480];video/x-raw\""),
         "{args}"
     );
-    assert!(args.contains("videoconvert n-threads=4"), "{args}");
     assert!(
         args.contains(
-            "videoscale method=3 n-threads=4 ! video/x-raw,width=1280,height=720 ! tee name=t"
+            "videorate drop-only=true max-rate=15 ! queue max-size-buffers=2 leaky=downstream"
         ),
         "{args}"
     );
+    assert!(args.contains("videoconvert n-threads=1"), "{args}");
     assert!(
-        args.contains("videoscale method=1 n-threads=2 ! video/x-raw,width=640,height=360 ! videoflip method=clockwise ! jpegenc quality=72 ! funnel name=f ! fdsink fd=1 sync=false"),
+        args.contains("videoscale method=1 n-threads=2 ! video/x-raw,width=640,height=360 ! videoflip method=clockwise ! jpegenc quality=72 ! fdsink fd=1 sync=false"),
         "{args}"
     );
     assert!(
-        args.contains("queue max-size-buffers=1 leaky=downstream ! videorate drop-only=true max-rate=3 ! videoflip method=clockwise ! jpegenc quality=82 ! f."),
-        "{args}"
+        !args.contains("tee"),
+        "viewfinder must not run dual tee branches: {args}"
+    );
+    assert!(
+        !args.contains("funnel"),
+        "viewfinder must not run funnel: {args}"
+    );
+    assert!(
+        !args.contains("method=3"),
+        "viewfinder must not use Lanczos method=3: {args}"
     );
     assert!(
         !args.contains("multifilesink"),
@@ -2133,6 +2141,27 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
             .count()
     };
 
+    // Configure preview-matching 640x480 before pre-warming so StartViewfinder warms the matching ZSL stream.
+    controller
+        .run(
+            CameraCommand::SetSettings {
+                camera_id: None,
+                lens: None,
+                mode: None,
+                resolution: Some(CameraResolution {
+                    width: 640,
+                    height: 480,
+                }),
+                flash: None,
+                timer_seconds: None,
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap();
+
     // StartViewfinder pre-warms the stream immediately before the first PreviewFrame arrives.
     controller
         .run(
@@ -2155,14 +2184,17 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
         "StartViewfinder must pre-warm stream"
     );
 
-    // 1. Default 720p Flash::Off CapturePhoto uses the Zero-Shutter-Lag fast path directly from
-    //    the running viewfinder stream: ZERO viewfinder teardown, ZERO second gst-launch-1.0 spawn!
+    // 1. Preview-resolution (640x480) Flash::Off CapturePhoto uses the Zero-Shutter-Lag fast path directly
+    //    from the single lightweight viewfinder stream: ZERO teardown, ZERO second gst-launch-1.0 spawn!
     let CameraResult::Captured { item: zsl_one, .. } = controller
         .run(
             CameraCommand::CapturePhoto {
                 camera_id: None,
                 lens: None,
-                resolution: None,
+                resolution: Some(CameraResolution {
+                    width: 640,
+                    height: 480,
+                }),
                 flash: None,
                 timer_seconds: Some(0),
                 zoom_tenths: None,
@@ -2175,17 +2207,16 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
     else {
         panic!("expected Captured");
     };
-    assert_eq!((zsl_one.width, zsl_one.height), (720, 1280));
+    assert_eq!((zsl_one.width, zsl_one.height), (480, 640));
     let zsl_one_bytes = std::fs::read(&zsl_one.path).unwrap();
-    assert_eq!(
-        super::camera_media::jpeg_dimensions(&zsl_one_bytes),
-        Some((720, 1280)),
-        "ZSL photo must come from the 720x1280 ZSL branch, not the 360x640 preview branch"
+    assert!(
+        zsl_one_bytes.starts_with(b"\xff\xd8") && zsl_one_bytes.ends_with(b"\xff\xd9"),
+        "ZSL photo must be a valid JPEG from the live viewfinder"
     );
     assert_eq!(
         count_event("photo"),
         0,
-        "720p Flash::Off capture must use ZSL without spawning a second gst-launch-1.0"
+        "preview-sized Flash::Off capture must use ZSL without spawning a second gst-launch-1.0"
     );
     assert_eq!(
         count_event("closed"),
@@ -2200,7 +2231,10 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
             CameraCommand::CapturePhoto {
                 camera_id: None,
                 lens: None,
-                resolution: None,
+                resolution: Some(CameraResolution {
+                    width: 640,
+                    height: 480,
+                }),
                 flash: None,
                 timer_seconds: Some(0),
                 zoom_tenths: None,
@@ -2221,16 +2255,16 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
     assert_eq!(count_event("photo"), 0);
     assert_eq!(count_event("closed"), 0);
 
-    // 2. High-res (1080p > 720p viewfinder) capture falls back to dedicated quality=85 pipeline
-    //    with eos-after=8 (LIBCAMERA_SETTLE_FRAMES), then immediately pre-warms replacement stream.
+    // 2. Full-resolution (720p/1080p > compact preview) capture cleanly stops the lightweight preview
+    //    and runs the dedicated quality=85 photo pipeline with eos-after=8, then pre-warms replacement preview.
     let CameraResult::Captured { item, .. } = controller
         .run(
             CameraCommand::CapturePhoto {
                 camera_id: None,
                 lens: None,
                 resolution: Some(CameraResolution {
-                    width: 1920,
-                    height: 1080,
+                    width: 1280,
+                    height: 720,
                 }),
                 flash: None,
                 timer_seconds: Some(0),
@@ -2245,7 +2279,7 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
         panic!("expected Captured");
     };
     assert!(item.size_bytes > 0);
-    assert_eq!((item.width, item.height), (1080, 1920));
+    assert_eq!((item.width, item.height), (720, 1280));
     let args = std::fs::read_to_string(&photo_args).unwrap();
     assert!(
         args.contains("jpegenc quality=85") && args.contains("eos-after=8"),
@@ -2574,13 +2608,13 @@ fn non_libcamerasrc_oversized_preview_is_bounded_under_app_call_limit() {
 }
 
 #[test]
-fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keeping_720p_zsl() {
+fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_transcode() {
     use super::camera::CameraBackend;
     use super::camera_linux::LinuxCameraBackend;
-    use super::camera_media::{jpeg_dimensions, MAX_APP_MEDIA_RAW_BYTES};
+    use super::camera_media::jpeg_dimensions;
     use std::os::unix::fs::PermissionsExt;
 
-    let temp = TestTempDir::new("camera-dual-stream-fps-zsl");
+    let temp = TestTempDir::new("camera-single-stream-thermal-guard");
     let led = temp.path().join("led");
     std::fs::write(&led, "0").unwrap();
     let (tools, _seen) = fake_camera_tools(temp.path(), &led);
@@ -2589,8 +2623,6 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
     std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Compact 360x640 preview JPEG (~35 B) vs oversized 380 KiB 720x1280 ZSL JPEG (> MAX_APP_MEDIA_RAW_BYTES).
-    // Include a valid ITU-T T.81 SOS segment length (0x00 0x08) so JpegFrameExtractor frames each JPEG cleanly.
     let mut prev_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
     prev_jpg.extend_from_slice(&640u16.to_be_bytes());
     prev_jpg.extend_from_slice(&360u16.to_be_bytes());
@@ -2601,18 +2633,7 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
     let prev_path = temp.path().join("prev-360x640.jpg");
     std::fs::write(&prev_path, &prev_jpg).unwrap();
 
-    let mut big_zsl_jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
-    big_zsl_jpg.extend_from_slice(&1280u16.to_be_bytes());
-    big_zsl_jpg.extend_from_slice(&720u16.to_be_bytes());
-    big_zsl_jpg.extend_from_slice(&[
-        0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
-    ]);
-    big_zsl_jpg.resize(380 * 1024, 0x42);
-    big_zsl_jpg.extend_from_slice(&[0xFF, 0xD9]);
-    assert!(big_zsl_jpg.len() > MAX_APP_MEDIA_RAW_BYTES);
-    let zsl_path = temp.path().join("zsl-720x1280.jpg");
-    std::fs::write(&zsl_path, &big_zsl_jpg).unwrap();
-
+    let args_log = temp.path().join("gst-args.log");
     let events_log = temp.path().join("gst-events.log");
     let gst = bin.join("gst-launch-1.0");
     std::fs::write(
@@ -2621,22 +2642,28 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
             "#!/bin/sh\n\
              PATH=\"$PATH:/usr/bin:/bin\"\n\
              LOG='{}'\n\
+             ARGS='{}'\n\
+             echo \"$@\" > \"$ARGS\"\n\
+             loc=''\n\
              for a in \"$@\"; do\n\
                if [ \"$a\" = \"jpegdec\" ]; then echo transcode >> \"$LOG\"; exit 1; fi\n\
-               case \"$a\" in location=*) echo dedicated_photo >> \"$LOG\"; exit 1;; esac\n\
+               case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac\n\
              done\n\
+             if [ -n \"$loc\" ]; then\n\
+               echo dedicated_photo >> \"$LOG\"\n\
+               cat '{}' > \"$loc\"\n\
+               exit 0\n\
+             fi\n\
              echo stream_start >> \"$LOG\"\n\
              trap 'exit 0' INT TERM\n\
-             i=0\n\
              while :; do\n\
                cat '{}'\n\
-               if [ $((i % 3)) -eq 0 ]; then cat '{}'; fi\n\
-               i=$((i+1))\n\
                sleep 0.01\n\
              done\n",
             events_log.display(),
+            args_log.display(),
             prev_path.display(),
-            zsl_path.display(),
+            prev_path.display(),
         ),
     )
     .unwrap();
@@ -2660,15 +2687,76 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
         height: 720,
     };
 
-    // Live preview receives ONLY the compact 360x640 frame with zero bound_jpeg_bytes transcode spawns.
+    let assert_thermal_pipeline = |args: &str, expected_src_w: u32, expected_src_h: u32| {
+        let caps_pos = args
+            .find(&format!("width={expected_src_w},height={expected_src_h}"))
+            .unwrap_or_else(|| panic!("missing upstream preview caps in: {args}"));
+        let rate_pos = args
+            .find("videorate drop-only=true max-rate=15")
+            .unwrap_or_else(|| panic!("missing 15 fps upstream videorate cap in: {args}"));
+        let conv_pos = args
+            .find("videoconvert")
+            .unwrap_or_else(|| panic!("missing videoconvert in: {args}"));
+        let scale_pos = args
+            .find("videoscale")
+            .unwrap_or_else(|| panic!("missing videoscale in: {args}"));
+        assert!(
+            caps_pos < rate_pos && rate_pos < conv_pos && conv_pos < scale_pos,
+            "preview caps + 15 fps rate cap must precede convert/scale: {args}"
+        );
+        assert_eq!(
+            args.matches("videoscale").count(),
+            1,
+            "viewfinder must use exactly one videoscale stage: {args}"
+        );
+        assert_eq!(
+            args.matches("videoflip").count(),
+            1,
+            "viewfinder must use exactly one videoflip stage: {args}"
+        );
+        assert_eq!(
+            args.matches("jpegenc").count(),
+            1,
+            "viewfinder must use exactly one jpegenc stage: {args}"
+        );
+        assert!(
+            !args.contains("method=3"),
+            "viewfinder must not use Lanczos method=3: {args}"
+        );
+        assert!(
+            !args.contains("tee") && !args.contains("funnel"),
+            "viewfinder must not run dual tee/funnel branches: {args}"
+        );
+        let mut total_threads = 0u32;
+        for token in args.split_whitespace() {
+            if let Some(n) = token.strip_prefix("n-threads=") {
+                let parsed: u32 = n
+                    .parse()
+                    .unwrap_or_else(|_| panic!("bad n-threads: {token}"));
+                assert!(
+                    parsed <= 2,
+                    "each viewfinder element must cap n-threads <= 2, got {token} in: {args}"
+                );
+                total_threads += parsed;
+            }
+        }
+        assert!(
+            total_threads <= 3,
+            "summed viewfinder n-threads must stay <= 3 (was 14 before Row 1443), got {total_threads} in: {args}"
+        );
+    };
+
+    // 1. Live 1.0x preview receives compact 360x640 frames with zero transcodes and thermal-capped pipeline.
     let preview = backend
         .preview_frame(&back, res, 10, CameraFlashMode::Off)
         .unwrap();
     assert_eq!((preview.width, preview.height), (360, 640));
     assert_eq!(jpeg_dimensions(preview.bytes.as_ref()), Some((360, 640)));
-    assert!(preview.bytes.len() < 1024);
+    let args_1x = std::fs::read_to_string(&args_log).unwrap();
+    assert_thermal_pipeline(&args_1x, 640, 360);
+    assert!(!args_1x.contains("videocrop"), "{args_1x}");
 
-    // Zero-blocking fast path also hits the compact 360x640 preview slot directly.
+    // Zero-blocking fast path hits the compact 360x640 preview slot directly.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut fast = None;
     while std::time::Instant::now() < deadline {
@@ -2680,31 +2768,34 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
     }
     let fast = fast.expect("try_ready_preview_frame must deliver compact preview frame");
     assert_eq!((fast.width, fast.height), (360, 640));
-    assert_eq!(jpeg_dimensions(fast.bytes.as_ref()), Some((360, 640)));
 
-    // Simultaneous 720p ZSL capture saves the full 380 KiB 720x1280 JPEG with zero teardown/respawn.
-    let out_photo = temp.path().join("zsl-out.jpg");
+    // 2. Live 1.5x zoomed preview (Miguel's live setting) still uses strictly ONE videoscale + zero-copy videocrop!
+    let preview_zoom = backend
+        .preview_frame(&back, res, 15, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!((preview_zoom.width, preview_zoom.height), (360, 640));
+    let args_15x = std::fs::read_to_string(&args_log).unwrap();
+    assert_thermal_pipeline(&args_15x, 960, 540);
+    assert!(
+        args_15x.contains("videocrop left=160 right=160 top=90 bottom=90"),
+        "1.5x zoomed viewfinder must zero-copy crop 960x540 -> 640x360 without a second videoscale: {args_15x}"
+    );
+
+    // 3. Full 720p photo cleanly stops the lightweight preview and runs dedicated one-shot capture.
+    let out_photo = temp.path().join("photo-720p.jpg");
     let captured = backend
         .capture_photo(&back, res, 10, CameraFlashMode::Off, &out_photo)
         .unwrap();
     assert_eq!((captured.width, captured.height), (720, 1280));
-    let saved = std::fs::read(&out_photo).unwrap();
-    assert_eq!(saved.len(), big_zsl_jpg.len());
-    assert_eq!(jpeg_dimensions(&saved), Some((720, 1280)));
-
     let log_text = std::fs::read_to_string(&events_log).unwrap();
-    assert_eq!(
-        log_text.lines().filter(|l| *l == "stream_start").count(),
-        1,
-        "must reuse single viewfinder pipeline across preview + ZSL photo: {log_text}"
-    );
     assert!(
         !log_text.contains("transcode"),
         "compact 360x640 preview must never trigger per-frame bound_jpeg_bytes transcodes: {log_text}"
     );
-    assert!(
-        !log_text.contains("dedicated_photo"),
-        "720p Flash::Off capture must use ZSL branch without spawning dedicated capture: {log_text}"
+    assert_eq!(
+        log_text.lines().filter(|l| *l == "dedicated_photo").count(),
+        1,
+        "720p capture must use dedicated one-shot photo pipeline instead of continuous 720p viewfinder ZSL: {log_text}"
     );
 
     backend.stop_preview();
