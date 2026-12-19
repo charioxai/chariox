@@ -525,6 +525,43 @@ fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
     mark_frames_closed(&frames);
 }
 
+/// Accumulating-deadline preview frame pacer preserving fractional phase across sensor arrivals so
+/// 22 fps (`45 ms`) input encodes at ~16 fps and 15–16 fps input never drops frames due to encode time.
+struct PreviewPacer {
+    interval: Duration,
+    next_due: Option<Instant>,
+}
+
+impl PreviewPacer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_due: None,
+        }
+    }
+
+    fn should_encode(&mut self, arrived_at: Instant) -> bool {
+        match self.next_due {
+            None => {
+                self.next_due = Some(arrived_at + self.interval);
+                true
+            }
+            Some(due) if arrived_at < due => false,
+            Some(due) => {
+                let advanced = due + self.interval;
+                // Preserve bounded 1-interval credit under V4L2/pipe jitter so 15 fps +-5 ms never
+                // phase-locks to half rate; only snap forward after a real (>2-interval) stall.
+                self.next_due = Some(if arrived_at > advanced + self.interval {
+                    arrived_at + self.interval
+                } else {
+                    advanced.max(arrived_at)
+                });
+                true
+            }
+        }
+    }
+}
+
 fn pump_raw_rgb_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, cfg: IspPipelineConfig) {
     let frame_bytes = cfg.raw_frame_bytes();
     if frame_bytes == 0 {
@@ -535,15 +572,16 @@ fn pump_raw_rgb_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, cfg: Is
     let mut preview_rgb_scratch = Vec::new();
     let mut isp_state = IspTemporalState::default();
     let mut seen_frames = 0u64;
-    // Cap preview ISP/JPEG rate at ~16 fps so high-rate sensors (e.g. imx376 at 22+ fps) don't burn
-    // unnecessary CPU/thermal budget while still refreshing `latest_raw` for ZSL shutter taps.
+    // Cap preview ISP/JPEG rate at ~16 fps using an accumulating deadline anchored to frame arrival
+    // so 22 fps sensors hold ~16 fps (not 11 fps) while still refreshing `latest_raw` for ZSL shutter taps.
     const MIN_PREVIEW_INTERVAL: Duration = Duration::from_millis(62);
-    let mut last_preview_encoded: Option<Instant> = None;
+    let mut pacer = PreviewPacer::new(MIN_PREVIEW_INTERVAL);
     loop {
         let buf = Arc::make_mut(&mut spare_raw);
         if stdout.read_exact(buf).is_err() {
             break;
         }
+        let arrived_at = Instant::now();
         seen_frames = seen_frames.saturating_add(1);
         if seen_frames < u64::from(LIBCAMERA_SETTLE_FRAMES) {
             let (lock, _) = &*frames;
@@ -552,7 +590,7 @@ fn pump_raw_rgb_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, cfg: Is
             }
             continue;
         }
-        if last_preview_encoded.is_some_and(|at| at.elapsed() < MIN_PREVIEW_INTERVAL) {
+        if !pacer.should_encode(arrived_at) {
             let (lock, _) = &*frames;
             if let Ok(mut guard) = lock.lock() {
                 guard.total_frames = seen_frames;
@@ -573,7 +611,6 @@ fn pump_raw_rgb_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, cfg: Is
             &mut isp_state,
             &mut preview_rgb_scratch,
         ) {
-            last_preview_encoded = Some(Instant::now());
             let (lock, condvar) = &*frames;
             if let Ok(mut guard) = lock.lock() {
                 guard.total_frames = seen_frames;
@@ -778,5 +815,86 @@ mod tests {
             extractor.push(chunk, |f| got.push(f));
         }
         assert_eq!(got, vec![frame1, frame2]);
+    }
+
+    #[test]
+    fn preview_pacer_preserves_at_least_15_fps_on_22_fps_and_15_fps_cadences() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(62);
+
+        // 22 fps input (45.455 ms period over 10 s = 220 frames) must hold >= 15 fps (~16.1 fps),
+        // never halving to ~11 fps from encode-completion reset aliasing.
+        let mut pacer_22 = PreviewPacer::new(interval);
+        let encoded_22 = (0..220u64)
+            .filter(|&i| pacer_22.should_encode(base + Duration::from_micros(i * 45_455)))
+            .count();
+        assert!(
+            (150..=170).contains(&encoded_22),
+            "expected ~16 fps (150..=170 over 10 s) on 22 fps input, got {encoded_22}"
+        );
+
+        // 15.5 fps input (64.516 ms period over 10 s = 155 frames) must pass every frame through.
+        let mut pacer_15 = PreviewPacer::new(interval);
+        let encoded_15 = (0..155u64)
+            .filter(|&i| pacer_15.should_encode(base + Duration::from_micros(i * 64_516)))
+            .count();
+        assert_eq!(encoded_15, 155, "15.5 fps sensor should drop zero frames");
+
+        // 15 fps input (66.667 ms period) with alternating +-5 ms V4L2/pipe jitter must keep all 150 frames
+        // instead of phase-locking to ~8 fps across a discontinuous deadline snap.
+        let mut pacer_15_jitter = PreviewPacer::new(interval);
+        let encoded_15_jitter = (0..150u64)
+            .filter(|&i| {
+                let nom_us = i * 66_667;
+                let t_us = if i == 0 {
+                    0
+                } else if i % 2 == 1 {
+                    nom_us + 5_000
+                } else {
+                    nom_us - 5_000
+                };
+                pacer_15_jitter.should_encode(base + Duration::from_micros(t_us))
+            })
+            .count();
+        assert_eq!(
+            encoded_15_jitter, 150,
+            "15 fps +-5 ms jitter should keep all 150 frames, got {encoded_15_jitter}"
+        );
+
+        // 22 fps input with alternating +-15 ms jitter must still hold >= 15 fps over 10 s.
+        let mut pacer_22_jitter = PreviewPacer::new(interval);
+        let encoded_22_jitter = (0..220u64)
+            .filter(|&i| {
+                let nom_us = i * 45_455;
+                let t_us = if i == 0 {
+                    0
+                } else if i % 2 == 1 {
+                    nom_us + 15_000
+                } else {
+                    nom_us - 15_000
+                };
+                pacer_22_jitter.should_encode(base + Duration::from_micros(t_us))
+            })
+            .count();
+        assert!(
+            (150..=170).contains(&encoded_22_jitter),
+            "22 fps +-15 ms jitter should hold >= 15 fps (150..=170 over 10 s), got {encoded_22_jitter}"
+        );
+
+        // 30 fps input (33.333 ms period over 10 s = 300 frames) caps smoothly near ~16 fps.
+        let mut pacer_30 = PreviewPacer::new(interval);
+        let encoded_30 = (0..300u64)
+            .filter(|&i| pacer_30.should_encode(base + Duration::from_micros(i * 33_333)))
+            .count();
+        assert!(
+            (150..=170).contains(&encoded_30),
+            "expected ~16 fps on 30 fps input, got {encoded_30}"
+        );
+
+        // After a long stall (500 ms), resume cleanly without encoding a back-to-back burst.
+        let mut pacer_stall = PreviewPacer::new(interval);
+        assert!(pacer_stall.should_encode(base));
+        assert!(pacer_stall.should_encode(base + Duration::from_millis(500)));
+        assert!(!pacer_stall.should_encode(base + Duration::from_millis(520)));
     }
 }
