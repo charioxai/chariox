@@ -90,6 +90,8 @@ async function buildSelfContainedMailView(mailSrc, esbuild) {
   const bundledUi = await esbuild.build({
     entryPoints: [path.join(mailSrc, 'ui/app.mjs')],
     bundle: true,
+    minify: true,
+    legalComments: 'none',
     write: false,
     platform: 'browser',
     format: 'iife',
@@ -101,7 +103,12 @@ async function buildSelfContainedMailView(mailSrc, esbuild) {
   }
   const stylesCss = fs.readFileSync(path.join(mailSrc, 'ui/styles.css'), 'utf8');
   const phoneCss = fs.readFileSync(path.join(mailSrc, 'ui/phone.css'), 'utf8');
-  const style = `${stylesCss}\n${phoneCss}`;
+  const minifiedCss = await esbuild.transform(`${stylesCss}\n${phoneCss}`, {
+    loader: 'css',
+    minify: true,
+    legalComments: 'none',
+  });
+  const style = minifiedCss.code;
   const script =
     `(function(){var r=document.getElementById('mail-root');if(r){r.innerHTML=${JSON.stringify(bodyMarkup)};}})();\n` +
     uiJs;
@@ -131,6 +138,10 @@ async function buildBundleStage(stageDir) {
     entryPoints: [path.join(mailSrc, 'runtime/index.mjs')],
     outfile: path.join(stageDir, 'runtime/index.mjs'),
     bundle: true,
+    // Keep syntax/identifiers intact so V8's fast preparser skips giant
+    // iconv/encoding tables while stripping ~1.14 MB of whitespace & comments.
+    minifyWhitespace: true,
+    legalComments: 'none',
     platform: 'node',
     format: 'esm',
     target: 'node24',
