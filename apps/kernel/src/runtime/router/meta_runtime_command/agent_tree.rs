@@ -318,7 +318,7 @@ impl CommandRouter {
                         let trimmed = kernel.trim();
                         trimmed == config.daemon_id
                             || config
-                                .machine_name_for_tests
+                                .machine_name()
                                 .as_deref()
                                 .is_some_and(|name| name == trimmed)
                     };
