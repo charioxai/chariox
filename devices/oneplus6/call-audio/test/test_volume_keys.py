@@ -108,6 +108,29 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertNotIn("cset \"name='EAR PA Volume' 0\"", ucm)
         self.assertNotIn("cset \"name='RX0 Digital Volume' 58\"", ucm)
 
+    def test_exit_voice_call_restores_hifi_speaker_and_bottom_mic_hardware_gains(self):
+        recorded = []
+        orig_set = ringd.set_amixer_control
+        try:
+            ringd.set_amixer_control = lambda name, val: (recorded.append((name, val)) or True)
+            self.assertTrue(ringd.restore_hifi_hardware_volume())
+        finally:
+            ringd.set_amixer_control = orig_set
+        self.assertEqual(
+            recorded,
+            [
+                ("Speaker Volume", 5),
+                ("Digital Volume", 56),
+                ("ADC4 Volume", 20),
+                ("DEC7 Volume", 84),
+            ],
+            "exiting Voice Call must restore stock HiFi speaker and bottom-mic (ADC4/DEC7) gains",
+        )
+        with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
+            ucm = f.read()
+        self.assertIn("cset \"name='ADC4 Volume' 20\"", ucm)
+        self.assertIn("cset \"name='DEC7 Volume' 84\"", ucm)
+
     def test_row_1407_pactl_card_profile_tracks_speaker_when_callaudiod_stays_zero(self):
         self.assertEqual(
             ringd.parse_active_call_route_from_pactl_cards(

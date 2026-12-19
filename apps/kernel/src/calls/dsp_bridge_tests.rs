@@ -89,6 +89,7 @@ if [ "$reply" = "b true" ]; then
 		echo 0 > "$dir/source.muted"
 		;;
 	*"SelectMode u 0"*)
+		echo "HiFi" > "$dir/card.profile"
 		if [ -f "$dir/hifi.source.muted" ]; then
 			cp "$dir/hifi.source.muted" "$dir/source.muted"
 		fi
@@ -119,11 +120,16 @@ case "${1:-} ${2:-}" in
 	echo -e "\tActive Profile: $profile"
 	;;
 "list sources")
-    echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire"
-    if [ -f "$dir/wrong-card" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
-        echo -e "80\talsa_input.other.Voice_Call__Mic__source\tPipeWire"
-    elif [ ! -f "$dir/missing-source" ] || [ "$profile" = "Voice Call (Earpiece, Mic)" ]; then
-        echo -e "80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire"
+    if [ "$profile" = "HiFi" ] && [ -f "$dir/hifi-dual-mics" ]; then
+        echo -e "53\talsa_input.platform-sound.HiFi__Mic1__source\tPipeWire"
+        echo -e "73\talsa_input.platform-sound.HiFi__Mic2__source\tPipeWire"
+    else
+        echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire"
+        if [ -f "$dir/wrong-card" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+            echo -e "80\talsa_input.other.Voice_Call__Mic__source\tPipeWire"
+        elif [ ! -f "$dir/missing-source" ] || [ "$profile" = "Voice Call (Earpiece, Mic)" ]; then
+            echo -e "80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire"
+        fi
     fi
     ;;
 "list sinks")
@@ -154,6 +160,12 @@ case "${1:-} ${2:-}" in
 	if [ -f "$dir/reset-mic" ]; then
 		"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
 	fi
+	;;
+"get-default-source ")
+	cat "$dir/default.source" 2>/dev/null || echo "alsa_input.platform-sound.HiFi__Mic1__source"
+	;;
+"set-default-source "*)
+	printf '%s\n' "$2" > "$dir/default.source"
 	;;
 "get-source-mute @DEFAULT_SOURCE@")
 	muted=$(cat "$dir/source.muted" 2>/dev/null || echo 0)
@@ -1151,4 +1163,69 @@ async fn call_unmute_opens_persisted_pipewire_mute_and_refuses_clearly_if_still_
         "expected Microphone is muted error, got: {error}"
     );
     service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn call_hangup_switches_default_hifi_mic2_top_to_mic1_bottom_and_preserves_external_mic() {
+    // 1. Phone pinned to internal HiFi__Mic2__source (Top Mic) with HiFi__Mic1__source (Bottom
+    //    Mic) present: call hangup must restore HiFi__Mic1__source as the default speech mic.
+    let phone = Phone::new("calls-dsp-hifi-mic1-restore", PATCHED_CARD, "b true\n");
+    std::fs::write(phone.dir.path().join("hifi-dual-mics"), "").unwrap();
+    std::fs::write(
+        phone.dir.path().join("default.source"),
+        "alsa_input.platform-sound.HiFi__Mic2__source\n",
+    )
+    .unwrap();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    service.set_audio_route(&id, false, false).await.unwrap();
+    service.hangup(&id, person()).await.unwrap();
+    let default_after = std::fs::read_to_string(phone.dir.path().join("default.source"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        default_after, "alsa_input.platform-sound.HiFi__Mic1__source",
+        "hangup must switch internal Top Mic (Mic2) back to Bottom Mic (Mic1)"
+    );
+    assert!(
+        phone
+            .log("pactl.log")
+            .iter()
+            .any(|line| line == "set-default-source alsa_input.platform-sound.HiFi__Mic1__source"),
+        "expected pactl set-default-source to HiFi__Mic1__source: {:?}",
+        phone.log("pactl.log")
+    );
+
+    // 2. External Bluetooth/headset microphone must never be overridden on hangup.
+    let bt_phone = Phone::new("calls-dsp-hifi-bt-preserve", PATCHED_CARD, "b true\n");
+    std::fs::write(bt_phone.dir.path().join("hifi-dual-mics"), "").unwrap();
+    std::fs::write(
+        bt_phone.dir.path().join("default.source"),
+        "bluez_input.AA_BB_CC_DD_EE_FF.0\n",
+    )
+    .unwrap();
+    let (bt_service, bt_backend) = bt_phone.service();
+    let bt_id = answer_person(&bt_service, &bt_backend).await;
+    bt_service
+        .set_audio_route(&bt_id, false, false)
+        .await
+        .unwrap();
+    bt_service.hangup(&bt_id, person()).await.unwrap();
+    let bt_after = std::fs::read_to_string(bt_phone.dir.path().join("default.source"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        bt_after, "bluez_input.AA_BB_CC_DD_EE_FF.0",
+        "hangup must preserve external Bluetooth/headset default source"
+    );
+    assert!(
+        !bt_phone
+            .log("pactl.log")
+            .iter()
+            .any(|line| line.starts_with("set-default-source ")),
+        "must not override external default source: {:?}",
+        bt_phone.log("pactl.log")
+    );
 }
