@@ -6535,3 +6535,188 @@ test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab 
   assert.equal(promoted?.holders.has("visible-page-tab2"), true);
   assert.equal(promoted?.holders.has("visible-page-tab2-promoted"), true);
 }));
+
+test("audio_unsubscribe immediately marks the tab unwatched when the last viewer leaves while preserving the wire reply", () => using(async ({ host, sent, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/audio-only" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  const stopped = [];
+  host.tabGroups = {
+    startAudioCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopAudioCapture: async target => { stopped.push(target); },
+  };
+
+  let mediaPlaying = true;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      const paused = mediaPlaying ? 1 : 0;
+      mediaPlaying = false;
+      return { result: { value: paused } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const sub1 = await host.handle({ id: "a-sub-1", method: "host.browser", params: { op: "audio_subscribe", tab_id: tabId, generation: opened.generation } });
+  const sub2 = await host.handle({ id: "a-sub-2", method: "host.browser", params: { op: "audio_subscribe", tab_id: tabId, generation: opened.generation } });
+  assert.equal(sub1.ok, true);
+  assert.equal(sub2.ok, true);
+  assert.equal(host.isTabWatched(tabId), true);
+  assert.equal(host.tabUnwatchedAt.has(tabId), false);
+
+  // Removing the first of two viewers keeps the tab watched and does not start the unwatched clock.
+  const unsub1 = await host.handle({ id: "a-unsub-1", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub1.result.subscription_id } });
+  assert.equal(unsub1.ok, true);
+  assert.deepEqual(unsub1.result, { unsubscribed: true }, "wire reply shape must remain { unsubscribed }");
+  assert.equal(host.tabUnwatchedAt.has(tabId), false, "second audio viewer still protects the tab");
+
+  // Removing the last audio viewer immediately stamps tabUnwatchedAt before any idle poll runs.
+  const unsub2 = await host.handle({ id: "a-unsub-2", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub2.result.subscription_id } });
+  assert.equal(unsub2.ok, true);
+  assert.deepEqual(unsub2.result, { unsubscribed: true });
+  assert.deepEqual(stopped, [targetId]);
+  assert.equal(host.tabUnwatchedAt.has(tabId), true, "audio_unsubscribe must call noteTabUnwatched immediately");
+
+  // Re-unsubscribing an already-removed subscription returns { unsubscribed: false }.
+  const unsubAgain = await host.handle({ id: "a-unsub-3", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub2.result.subscription_id } });
+  assert.equal(unsubAgain.ok, true);
+  assert.deepEqual(unsubAgain.result, { unsubscribed: false });
+
+  // After unwatchedMediaPauseMs elapses, the very first pauseUnwatchedMedia() pass pauses and freezes the tab without an extra tick delay.
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.pauseUnwatchedMedia();
+  assert.equal(mediaPlaying, false, "first pauseUnwatchedMedia pass must pause media once grace elapses from audio_unsubscribe");
+  assert.equal(host.frozenTargets.has(targetId), true, "first pauseUnwatchedMedia pass must freeze the tab");
+
+  // If another viewer (mirror) still watches the tab, audio_unsubscribe must NOT mark it unwatched.
+  await host.wakeTarget(targetId);
+  host.mirror.streams.set("mirror-1", { tab_id: tabId });
+  const sub3 = await host.handle({ id: "a-sub-3", method: "host.browser", params: { op: "audio_subscribe", tab_id: tabId, generation: opened.generation } });
+  assert.equal(sub3.ok, true);
+  const unsub3 = await host.handle({ id: "a-unsub-4", method: "host.browser", params: { op: "audio_unsubscribe", subscription_id: sub3.result.subscription_id } });
+  assert.equal(unsub3.ok, true);
+  assert.deepEqual(unsub3.result, { unsubscribed: true });
+  assert.equal(host.tabUnwatchedAt.has(tabId), false, "live mirror viewer must keep tab protected after audio_unsubscribe");
+  host.mirror.streams.delete("mirror-1");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
+
+test("host.secret fill and capture wake a frozen background tab directly without waking stale requests", () => using(async ({ host, connection }) => {
+  const bgUrl = "https://example.test/login";
+  const bgOpen = await host.request({ op: "open", url: bgUrl });
+  const bgTab = bgOpen.tabs.find(t => t.tab_id === bgOpen.tab_id);
+  const bgTarget = host.tabs.get(bgTab.tab_id).target_id;
+
+  const fgOpen = await host.request({ op: "open", url: "https://example.test/foreground" });
+  const fgTarget = host.tabs.get(fgOpen.tab_id).target_id;
+  host.activeTarget = fgTarget;
+  host.frozen = null;
+
+  const order = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Page.setWebLifecycleState") {
+      order.push(["lifecycle", params.state, sessionId]);
+      return {};
+    }
+    return origSend(method, params, sessionId);
+  };
+  host.browser.performAction = async action => {
+    order.push(["performAction", action.target_id]);
+    return {};
+  };
+  host.browser.captureValue = async req => {
+    order.push(["captureValue", req.target_id]);
+    return "captured-secret-value";
+  };
+
+  const freezeBackground = () => {
+    host.frozenTargets.set(bgTarget, { connection, sessionId: "bg-session", targetId: bgTarget });
+    host.mediaPausedTargets.add(bgTarget);
+    host.tabUnwatchedAt.set(bgTab.tab_id, Date.now() - 10_000);
+  };
+
+  // 1. Stale host.secret fill must fail before waking the frozen background tab.
+  freezeBackground();
+  const staleFill = await host.handle({
+    id: "stale-fill",
+    method: "host.secret",
+    params: {
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: "stale-doc-id",
+      node_ref: "backend:10",
+      observed_by: "terminal:owner",
+      action: { kind: "fill", text: "fixture-secret", expected_document_url: bgUrl },
+    },
+  });
+  assert.equal(staleFill.ok, false);
+  assert.equal(host.frozenTargets.has(bgTarget), true, "stale host.secret must not wake a frozen background tab");
+  assert.deepEqual(order, []);
+
+  // 2. Valid host.secret fill wakes the frozen background tab before performAction runs.
+  const okFill = await host.handle({
+    id: "bg-fill",
+    method: "host.secret",
+    params: {
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: bgTab.document_id,
+      node_ref: "backend:10",
+      observed_by: "terminal:owner",
+      action: { kind: "fill", text: "fixture-secret", expected_document_url: bgUrl },
+    },
+  });
+  assert.equal(okFill.ok, true);
+  assert.deepEqual(order, [
+    ["lifecycle", "active", "bg-session"],
+    ["performAction", bgTarget],
+  ], "host.secret fill must wake frozen background target before performAction");
+  assert.equal(host.frozenTargets.has(bgTarget), false);
+  assert.equal(host.mediaPausedTargets.has(bgTarget), false);
+  assert.equal(host.tabUnwatchedAt.has(bgTab.tab_id), false);
+
+  // 3. Stale host.secret capture must fail before waking the frozen background tab.
+  order.length = 0;
+  freezeBackground();
+  const staleCapture = await host.handle({
+    id: "stale-capture",
+    method: "host.secret",
+    params: {
+      op: "capture",
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: "stale-doc-id",
+      node_ref: "backend:11",
+      expected_document_url: bgUrl,
+    },
+  });
+  assert.equal(staleCapture.ok, false);
+  assert.equal(host.frozenTargets.has(bgTarget), true, "stale captureSecret must not wake a frozen background tab");
+  assert.deepEqual(order, []);
+
+  // 4. Valid host.secret capture wakes the frozen background tab before captureValue runs.
+  const okCapture = await host.handle({
+    id: "bg-capture",
+    method: "host.secret",
+    params: {
+      op: "capture",
+      tab_id: bgTab.tab_id,
+      generation: fgOpen.generation,
+      document_id: bgTab.document_id,
+      node_ref: "backend:11",
+      expected_document_url: bgUrl,
+    },
+  });
+  assert.equal(okCapture.ok, true);
+  assert.equal(okCapture.result.value, "captured-secret-value");
+  assert.deepEqual(order, [
+    ["lifecycle", "active", "bg-session"],
+    ["captureValue", bgTarget],
+  ], "captureSecret must wake frozen background target before captureValue");
+  assert.equal(host.frozenTargets.has(bgTarget), false);
+  assert.equal(host.mediaPausedTargets.has(bgTarget), false);
+  assert.equal(host.tabUnwatchedAt.has(bgTab.tab_id), false);
+}));

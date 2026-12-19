@@ -193,7 +193,7 @@ export class BrowserAudioHub {
 
   async unsubscribe(subscription_id) {
     const entry = this.subscriptions.get(subscription_id);
-    if (!entry) return false;
+    if (!entry) return { unsubscribed: false, tab_id: null };
     entry.ended = true;
     entry.reason ??= "unsubscribed";
     entry.frames.length = 0;
@@ -207,7 +207,7 @@ export class BrowserAudioHub {
         await Promise.resolve(this.stopCapture?.(entry.target_id)).catch(() => {});
       }
     }
-    return true;
+    return { unsubscribed: true, tab_id: entry.tab_id };
   }
 
   retireTarget(target_id, reason = "tab_closed", { notifyStop = true } = {}) {
