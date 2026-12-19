@@ -3,7 +3,7 @@
 # keyboard: no phone shell, no consoles, no password login, and on a product phone no SSH. Recovery stays physical
 # (fastboot). provision-phone.sh --lockdown runs it; it is idempotent, and a second run changes nothing.
 #
-#   lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--page-scale N] [--allow-origin HOST]... [--headless] [--dry-run]
+#   lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--page-scale N] [--local-bootstrap URL] [--allow-origin HOST]... [--headless] [--dry-run]
 #   lockdown.sh --profile off --user NAME [--dry-run]
 #
 # product: passwords locked, sshd off and masked. dev: passwords locked, sshd with keys only (refused when no
@@ -25,8 +25,8 @@ network_files=$here/bundle/network
 # 2.16 lays the page out wider than the screen. 2 fits (540 logical pixels).
 # --page-scale zooms the page inside that window (Chromium --force-device-scale-factor): 1.25 on the OnePlus 6 lays the
 # app out 432 CSS pixels wide, like a phone, while the window stays the 540 logical pixels that fit.
-PROFILE=; U=; APP_URL=; SCALE=2; PAGE_SCALE=; HEADLESS=0; DRY=0; ALLOW=()
-usage() { echo "usage: lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--page-scale N] [--allow-origin HOST]... [--headless] [--dry-run] | --profile off --user NAME [--dry-run]" >&2; exit 2; }
+PROFILE=; U=; APP_URL=; SCALE=2; PAGE_SCALE=; LOCAL_BOOTSTRAP=; HEADLESS=0; DRY=0; ALLOW=()
+usage() { echo "usage: lockdown.sh --profile product|dev --user NAME --app-url URL [--scale N] [--page-scale N] [--local-bootstrap URL] [--allow-origin HOST]... [--headless] [--dry-run] | --profile off --user NAME [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE=${2:?}; shift 2 ;;
@@ -34,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --app-url) APP_URL=${2:?}; shift 2 ;;
     --scale) SCALE=${2:?}; shift 2 ;;
     --page-scale) PAGE_SCALE=${2:?}; shift 2 ;;
+    --local-bootstrap) LOCAL_BOOTSTRAP=${2:?}; shift 2 ;;
     --allow-origin) ALLOW+=("${2:?}"); shift 2 ;;
     --headless) HEADLESS=1; SCALE=1; shift ;;
     --dry-run) DRY=1; shift ;;
@@ -45,6 +46,16 @@ if [[ $PROFILE != off ]]; then
   [[ $APP_URL == https://?* ]] || { echo "lockdown.sh: --app-url https://... is required" >&2; exit 2; }
   [[ $SCALE =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "lockdown.sh: --scale must be a number" >&2; exit 2; }
   [[ -z $PAGE_SCALE || $PAGE_SCALE =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "lockdown.sh: --page-scale must be a number" >&2; exit 2; }
+  if [[ -n $LOCAL_BOOTSTRAP ]]; then
+    if command -v python3 >/dev/null && [[ -f $files/kiosk_bootstrap.py ]]; then
+      LOCAL_BOOTSTRAP=$(python3 "$files/kiosk_bootstrap.py" validate "$LOCAL_BOOTSTRAP" 2>/dev/null) || { echo "lockdown.sh: --local-bootstrap must be a loopback http(s):// URL without credentials" >&2; exit 2; }
+    elif [[ ! $LOCAL_BOOTSTRAP =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$ ]]; then
+      echo "lockdown.sh: --local-bootstrap must be a loopback http(s):// URL without credentials" >&2; exit 2
+    fi
+  fi
+  if [[ $APP_URL == *local_bootstrap=* ]] && command -v python3 >/dev/null && [[ -f $files/kiosk_bootstrap.py ]]; then
+    python3 "$files/kiosk_bootstrap.py" validate-app-url "$APP_URL" >/dev/null 2>&1 || { echo "lockdown.sh: local_bootstrap in --app-url must be a loopback http(s):// URL without credentials" >&2; exit 2; }
+  fi
   for a in "${ALLOW[@]}"; do [[ $a =~ ^[a-z0-9.-]+$ ]] || { echo "lockdown.sh: --allow-origin takes a host name (example.com)" >&2; exit 2; }; done
 fi
 # The kiosk opens the app with kiosk=1 (query, before any #fragment): the app then keeps links to other sites inside
@@ -90,7 +101,7 @@ booted() { [[ -d /run/systemd/system ]]; }
 [[ $(id -u) == 0 ]] || die "run as root"
 id "$U" >/dev/null 2>&1 || die "no user $U"
 HOME_=$(getent passwd "$U" | cut -d: -f6)
-for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start kiosk-osk-gate kiosk_screen.py kiosk_toplevel.py kiosk_wifi.py cx-monogram.png chariox-vt-guard.service vt-guard \
+for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start kiosk-osk-gate kiosk_bootstrap.py kiosk_screen.py kiosk_toplevel.py kiosk_wifi.py cx-monogram.png chariox-vt-guard.service vt-guard \
          phoc.ini chromium-policy.json sign-in-hosts logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
          kiosk_proximity.py squeekboard/us.yaml squeekboard/email/us.yaml \
          plymouth/chariox.plymouth plymouth/chariox.script; do
@@ -108,7 +119,7 @@ APP_LINKS=("$HOME_/.config/systemd/user/default.target.wants/chariox-app.service
 # Files only lockdown writes: off removes them.
 OWNED=(/etc/systemd/system/chariox-kiosk.service /etc/systemd/system/chariox-kiosk.service.d/headless.conf
        /etc/systemd/system/chariox-vt-guard.service /etc/pam.d/chariox-kiosk
-       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/kiosk-osk-gate /usr/local/libexec/chariox/kiosk_screen.py /usr/local/libexec/chariox/kiosk_toplevel.py /usr/local/libexec/chariox/kiosk_wifi.py /usr/local/libexec/chariox/vt-guard
+       /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/kiosk-osk-gate /usr/local/libexec/chariox/kiosk_bootstrap.py /usr/local/libexec/chariox/kiosk_screen.py /usr/local/libexec/chariox/kiosk_toplevel.py /usr/local/libexec/chariox/kiosk_wifi.py /usr/local/libexec/chariox/vt-guard
        /usr/local/share/chariox/squeekboard/keyboards/us.yaml /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml
        /etc/chariox/cx-monogram.png /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
        /usr/local/libexec/chariox/kiosk_proximity.py
@@ -209,13 +220,15 @@ apply() {
   put /usr/local/libexec/chariox/kiosk_wifi.py 644 "$(cat "$files/kiosk_wifi.py")"
   put /usr/local/libexec/chariox/kiosk-start 755 "$(cat "$files/kiosk-start")"
   put /usr/local/libexec/chariox/kiosk-osk-gate 755 "$(cat "$files/kiosk-osk-gate")"
+  put /usr/local/libexec/chariox/kiosk_bootstrap.py 644 "$(cat "$files/kiosk_bootstrap.py")"
   put /usr/local/libexec/chariox/kiosk_toplevel.py 644 "$(cat "$files/kiosk_toplevel.py")"
   put /usr/local/share/chariox/squeekboard/keyboards/us.yaml 644 "$(cat "$files/squeekboard/us.yaml")"
   put /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml 644 "$(cat "$files/squeekboard/email/us.yaml")"
   put /usr/local/libexec/chariox/vt-guard 755 "$(cat "$files/vt-guard")"
   put /etc/chariox/phoc.ini 644 "$(sed -e "s#@OUTPUT@#$output#g" -e "s#@SCALE@#$SCALE#g" "$files/phoc.ini")"
   put /etc/chariox/kiosk.env 644 "CHARIOX_KIOSK_URL=$KIOSK_URL${PAGE_SCALE:+
-CHARIOX_KIOSK_PAGE_SCALE=$PAGE_SCALE}"
+CHARIOX_KIOSK_PAGE_SCALE=$PAGE_SCALE}${LOCAL_BOOTSTRAP:+
+CHARIOX_KIOSK_LOCAL_BOOTSTRAP=$LOCAL_BOOTSTRAP}"
   # Ctrl+T, Home and a fresh window must all return to this installation's app. Keep sign-in and relay origins usable.
   local policy_path=/etc/chromium/policies/managed/chariox.json policy
   if (( DRY )) && ! command -v python3 >/dev/null; then
