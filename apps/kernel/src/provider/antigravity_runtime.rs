@@ -3707,11 +3707,11 @@ for line in sys.stdin:
             "expected ProviderPromptSteerRejected, got {steer_err:?}"
         );
 
-        // Even long after continuation-paused was written (>120 s), draining must keep the turn
-        // alive on the same child without erroring or settling it.
+        // Even past 10 minutes after continuation-paused was written (660 s > 600 s), draining
+        // must keep the turn alive on the same child without erroring or settling it.
         let status = Command::new("python3")
             .arg("-c")
-            .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-180.0; os.utime(p, (t, t))")
+            .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-660.0; os.utime(p, (t, t))")
             .arg(hook_root.join("continuation-paused"))
             .status()
             .expect("backdate continuation-paused");
@@ -3904,6 +3904,131 @@ for line in sys.stdin:
         assert!(
             done && out_text.contains("RSYNC_DONE_OK"),
             "got {out_text:?}"
+        );
+        drop(binding);
+    }
+
+    #[test]
+    fn row1421_provider_process_exit_mid_turn_settles_with_definitive_outcome_and_resumes() {
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1421-process-exit");
+        let script = dir.path().join("mock-acp-r1421-exit.py");
+        let trace_file = dir.path().join("trace.jsonl");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+TRACE = {trace:?}
+session_id = "ag-r1421-exit-sess-1"
+
+def log(event):
+    with open(TRACE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        log({{"method": method, "sessionId": params.get("sessionId")}})
+        if method == "session/resume" and params.get("sessionId"):
+            session_id = params["sessionId"]
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
+        if "CRASH_MID_TURN" in text:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "BEFORE_EXIT"}}}}}}}})
+            sys.stdout.flush()
+            os._exit(1)
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "RESUMED_AFTER_EXIT_OK"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            trace = trace_file.display().to_string()
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let first_pid = binding.state.child_pid();
+
+        let turn1 = PromptEnvelope::new("CRASH_MID_TURN", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut settled = None;
+        while Instant::now() < deadline {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.prompt_completed {
+                settled = Some(batch);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settled = settled.expect("provider process exit mid-turn must settle promptly");
+        assert!(
+            settled.terminal_failure.is_some(),
+            "provider process exit mid-turn must report terminal_failure"
+        );
+        let outcome = settled
+            .turn_outcome
+            .as_ref()
+            .expect("provider process exit mid-turn must carry a definitive TurnOutcome");
+        assert!(
+            matches!(
+                outcome.kind,
+                crate::provider::TurnOutcomeKind::ProviderCrashed
+                    | crate::provider::TurnOutcomeKind::StreamEnded
+            ) && outcome.retryable,
+            "unexpected turn outcome on mid-turn exit: {outcome:?}"
+        );
+        assert_eq!(
+            settled
+                .resolved_resume_state
+                .as_ref()
+                .and_then(ProviderResumeState::antigravity_session_id),
+            Some("ag-r1421-exit-sess-1"),
+            "session_id must be preserved for follow-up resume"
+        );
+
+        // Next prompt restarts a fresh child, resumes the preserved session, and finishes cleanly.
+        let turn2 = PromptEnvelope::new("FOLLOW_UP_AFTER_EXIT", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn2).expect("submit turn 2");
+        assert_ne!(binding.state.child_pid(), first_pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut out = String::new();
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    out.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(batch.terminal_failure.is_none());
+            if batch.prompt_completed {
+                done = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done && out.contains("RESUMED_AFTER_EXIT_OK"), "got: {out}");
+        let trace = fs::read_to_string(&trace_file).expect("read trace");
+        assert!(
+            trace.contains(r#""method": "session/resume", "sessionId": "ag-r1421-exit-sess-1""#),
+            "follow-up turn must resume preserved session_id: {trace}"
         );
         drop(binding);
     }
