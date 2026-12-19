@@ -27,8 +27,10 @@ const char *cx_codec_probe_report(void);
 int cx_codec_probe_status(void);
 int cx_codec_available(void);
 int cx_codec_vaapi_encoder_available(void);
+int cx_codec_v4l2m2m_encoder_available(void);
 struct Codec *cx_codec_open(int width, int height, int bitrate, int row_count, int reduced);
 int cx_codec_backend(struct Codec *c);
+int cx_codec_hardware_backend(struct Codec *c);
 const char *cx_codec_diagnostic(struct Codec *c);
 void cx_codec_close(struct Codec *c);
 void *__real_dlopen(const char *, int);
@@ -52,6 +54,7 @@ int main(void) {
     printf("status=%d\\n", status);
     printf("decoder=%s\\n", cx_codec_decoder_library());
     printf("vaapi_encoder=%d\\n", cx_codec_vaapi_encoder_available());
+    printf("v4l2m2m_encoder=%d\\n", cx_codec_v4l2m2m_encoder_available());
     printf("report=%s\\n", cx_codec_probe_report());
     if (ok && getenv("CHARIOX_PROBE_EXERCISE_OPEN")) {
         struct Codec *c = cx_codec_open(320, 240, 800000, 1, 0);
@@ -60,6 +63,7 @@ int main(void) {
             return 2;
         }
         printf("backend=%d\\n", cx_codec_backend(c));
+        printf("hw_backend=%d\\n", cx_codec_hardware_backend(c));
         printf("diagnostic=%s\\n", cx_codec_diagnostic(c));
         cx_codec_close(c);
     }
@@ -145,6 +149,7 @@ test('bundled FFmpeg and VAAPI libraries load strictly from the release layout a
     assert.equal(missingOpenh264.status, 1, missingOpenh264.stdout + missingOpenh264.stderr);
     assert.match(missingOpenh264.stdout, /^status=1$/m, `expected installable probe status=1:\n${missingOpenh264.stdout}`);
     assert.match(missingOpenh264.stdout, /^vaapi_encoder=1$/m, `expected bundled h264_vaapi encoder:\n${missingOpenh264.stdout}`);
+    assert.match(missingOpenh264.stdout, /^v4l2m2m_encoder=1$/m, `expected bundled h264_v4l2m2m encoder:\n${missingOpenh264.stdout}`);
     assert.doesNotMatch(missingOpenh264.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(missingOpenh264.stderr.includes(path.join(codecDir, 'libopenh264.so.8')), missingOpenh264.stderr);
     assert(missingOpenh264.stdout.includes(`decoder=${path.join(codecDir, 'libavcodec.so.61')} (61.`), missingOpenh264.stdout);
@@ -152,7 +157,7 @@ test('bundled FFmpeg and VAAPI libraries load strictly from the release layout a
     assert(missingOpenh264.stdout.includes(`va=${path.join(codecDir, 'libva.so.2')}`), missingOpenh264.stdout);
     assert(missingOpenh264.stdout.includes(`va_drm=${path.join(codecDir, 'libva-drm.so.2')}`), missingOpenh264.stdout);
     assert(missingOpenh264.stdout.includes(`drm=${path.join(codecDir, 'libdrm.so.2')}`), missingOpenh264.stdout);
-    assert(missingOpenh264.stdout.includes('hw=h264_vaapi'), missingOpenh264.stdout);
+    assert(missingOpenh264.stdout.includes('hw=h264_vaapi,h264_v4l2m2m'), missingOpenh264.stdout);
 
     // With x264 opt-in or OpenH264 provided, the probe succeeds, exposes h264_vaapi,
     // and cx_codec_open either opens VAAPI hardware (backend=1) or cleanly falls back (backend=2) with diagnostics.
@@ -169,14 +174,16 @@ test('bundled FFmpeg and VAAPI libraries load strictly from the release layout a
     assert.equal(run.status, 0, run.stdout + run.stderr);
     assert.match(run.stdout, /^status=0$/m, `expected ready probe status=0:\n${run.stdout}`);
     assert.match(run.stdout, /^vaapi_encoder=1$/m, run.stdout);
+    assert.match(run.stdout, /^v4l2m2m_encoder=1$/m, run.stdout);
     assert.match(run.stdout, /^backend=[12]$/m, `expected hardware(1) or fallback(2):\n${run.stdout}`);
+    assert.match(run.stdout, /^hw_backend=[012]$/m, run.stdout);
     assert.doesNotMatch(run.stderr, /FORBIDDEN_HOST_DLOPEN/);
     assert(run.stdout.includes(`decoder=${path.join(codecDir, 'libavcodec.so.61')} (61.`), run.stdout);
     assert(run.stdout.includes(`util=${path.join(codecDir, 'libavutil.so.59')} (59.`), run.stdout);
     assert(run.stdout.includes(`va=${path.join(codecDir, 'libva.so.2')}`), run.stdout);
     assert(run.stdout.includes(`va_drm=${path.join(codecDir, 'libva-drm.so.2')}`), run.stdout);
     assert(run.stdout.includes(`drm=${path.join(codecDir, 'libdrm.so.2')}`), run.stdout);
-    assert(run.stdout.includes('hw=h264_vaapi'), run.stdout);
+    assert(run.stdout.includes('hw=h264_vaapi,h264_v4l2m2m'), run.stdout);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

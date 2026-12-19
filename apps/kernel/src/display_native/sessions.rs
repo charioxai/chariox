@@ -454,7 +454,11 @@ impl Sessions {
         let backend = |codec: &Codec| {
             let kind = unsafe { ffi::cx_codec_backend(codec.0) };
             let backend = if kind == 1 {
-                "native-vaapi"
+                if unsafe { ffi::cx_codec_hardware_backend(codec.0) } == 2 {
+                    "native-v4l2m2m"
+                } else {
+                    "native-vaapi"
+                }
             } else if unsafe { ffi::cx_codec_openh264(codec.0) } == 1 {
                 "native-openh264"
             } else {

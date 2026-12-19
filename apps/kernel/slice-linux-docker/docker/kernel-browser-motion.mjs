@@ -115,7 +115,7 @@ export class MotionEncoder {
     continue;
    }
    if(this.encoder.hardwareFallback)this.timing('motion_hardware_fallback',performance.timeOrigin+this.now());
-   if(['vaapi','x264','openh264','vp8','vp9','webcodecs'].includes(this.encoder.backend))this.timing('motion_backend_'+this.encoder.backend,performance.timeOrigin+this.now());
+   if(['vaapi','v4l2m2m','x264','openh264','vp8','vp9','webcodecs'].includes(this.encoder.backend))this.timing('motion_backend_'+this.encoder.backend,performance.timeOrigin+this.now());
    if([1,2,4].includes(this.encoder.workers))this.timing('motion_workers_'+this.encoder.workers,performance.timeOrigin+this.now());
    if(encoded.packet)this.timing('motion_packet_native',performance.timeOrigin+this.now());
    if(encoded.reduced)this.timing('motion_reduced_contention',performance.timeOrigin+this.now());

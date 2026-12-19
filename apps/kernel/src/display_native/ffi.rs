@@ -51,6 +51,8 @@ extern "C" {
     pub(super) fn cx_codec_probe_report() -> *const std::ffi::c_char;
     pub(super) fn cx_codec_probe_status() -> i32;
     #[cfg(test)]
+    pub(super) fn cx_codec_v4l2m2m_encoder_available() -> i32;
+    #[cfg(test)]
     pub(super) fn cx_capture_difference(
         raw: *const u8,
         previous: *const u8,
@@ -159,6 +161,7 @@ extern "C" {
     );
     pub(super) fn cx_codec_diagnostic(c: *mut c_void) -> *const std::ffi::c_char;
     pub(super) fn cx_codec_backend(c: *mut c_void) -> i32;
+    pub(super) fn cx_codec_hardware_backend(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_openh264(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_refining(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_reduced(c: *mut c_void) -> i32;

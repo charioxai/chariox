@@ -1219,3 +1219,51 @@ fn mp11_held_readback_blocks_instead_of_spinning_on_damage() {
         "an unheld dirty readback still goes at once"
     );
 }
+
+#[test]
+fn mp08_v4l2m2m_hardware_backend_contract_and_fallback_diagnostics() {
+    let report = unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_probe_report()) }
+        .to_string_lossy()
+        .into_owned();
+    let v4l2_available = unsafe { ffi::cx_codec_v4l2m2m_encoder_available() };
+    assert!(
+        v4l2_available == 0 || v4l2_available == 1,
+        "unexpected v4l2m2m availability: {v4l2_available}"
+    );
+    assert_eq!(
+        report.contains("h264_v4l2m2m"),
+        v4l2_available == 1,
+        "probe report hw list must reflect h264_v4l2m2m availability: {report}"
+    );
+
+    let whole = Codec(unsafe { ffi::cx_codec_open(320, 240, 800_000, 1, 0) });
+    assert!(!whole.0.is_null());
+    let backend = unsafe { ffi::cx_codec_backend(whole.0) };
+    let hw_backend = unsafe { ffi::cx_codec_hardware_backend(whole.0) };
+    match backend {
+        1 => assert!(
+            hw_backend == 1 || hw_backend == 2,
+            "active hardware backend must report VAAPI (1) or V4L2 M2M (2), got {hw_backend}"
+        ),
+        2 => {
+            assert_eq!(hw_backend, 0, "fallback must report no active hardware");
+            let diagnostic = unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_diagnostic(whole.0)) }
+                .to_string_lossy();
+            assert!(
+                !diagnostic.is_empty(),
+                "fallback must preserve hardware probe diagnostics"
+            );
+        }
+        0 => assert_eq!(hw_backend, 0),
+        other => panic!("unexpected cx_codec_backend value: {other}"),
+    }
+
+    // V4L2 M2M is whole-frame only; stripe sessions never activate hw_backend == 2.
+    let stripes = Codec(unsafe { ffi::cx_codec_open(320, 240, 800_000, 8, 0) });
+    assert!(!stripes.0.is_null());
+    assert_ne!(
+        unsafe { ffi::cx_codec_hardware_backend(stripes.0) },
+        2,
+        "stripe mode must not select whole-frame V4L2 M2M hardware"
+    );
+}
