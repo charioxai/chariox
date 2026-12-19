@@ -51,6 +51,7 @@ pub(crate) mod network_tests;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
+mod phone_number;
 mod power;
 #[cfg(test)]
 mod power_tests;
@@ -82,7 +83,7 @@ pub(crate) use shell::{Shell, ShellAlert};
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
 pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
-    contacts::same_number(one, other)
+    phone_number::same_number(one, other)
 }
 
 #[derive(Debug, Clone)]

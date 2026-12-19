@@ -53,6 +53,7 @@ fn connect_now(socket: &Path) -> std::io::Result<UnixStream> {
         *slot = *byte as libc::c_char;
     }
     // SAFETY: plain socket(2); the result is checked before use.
+    #[cfg(target_os = "linux")]
     let fd = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -60,12 +61,26 @@ fn connect_now(socket: &Path) -> std::io::Result<UnixStream> {
             0,
         )
     };
+    // SAFETY: plain socket(2); non-Linux Unix targets set CLOEXEC and NONBLOCK via fcntl below.
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` is a new descriptor this function owns.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let length = std::mem::size_of::<libc::sa_family_t>() + bytes.len();
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fd` is a live descriptor owned by `owned`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len();
     // SAFETY: `address` is a valid sockaddr_un and `length` covers its family and path.
     let connected = unsafe {
         libc::connect(

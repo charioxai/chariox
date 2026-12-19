@@ -30,7 +30,13 @@ impl DeviceEnvironment {
 pub(crate) mod lock;
 #[path = "panel.rs"]
 mod panel;
+#[path = "phone_number.rs"]
+mod phone_number;
 pub(crate) use panel::{Followed, PanelWatch};
+
+pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
+    phone_number::same_number(one, other)
+}
 
 pub struct DeviceServices {
     lock: lock::LockController,
