@@ -91,9 +91,9 @@ enum Prepared {
     },
 }
 pub(super) struct EncodeJob {
-    codec: Codec,
+    pub(super) codec: Codec,
     regions: Vec<Rect>,
-    resets: u32,
+    pub(super) resets: u32,
     started: f64,
     unprotected: bool,
 }
@@ -468,9 +468,11 @@ impl Sessions {
         };
         let mut reply = backend(&codec);
         let reduced = unsafe { ffi::cx_codec_reduced(codec.0) } == 1;
+        let pending_hw = unsafe { ffi::cx_codec_pending_hardware(codec.0) } == 1;
         self.refine.store(
-            matches!(&outcome, EncodeOutcome::Rows(rows) if !rows.is_empty())
-                && unsafe { ffi::cx_codec_refining(codec.0) } == 1,
+            pending_hw
+                || (matches!(&outcome, EncodeOutcome::Rows(rows) if !rows.is_empty())
+                    && unsafe { ffi::cx_codec_refining(codec.0) } == 1),
             std::sync::atomic::Ordering::Relaxed,
         );
         let mut cpu = [0f64; 6];

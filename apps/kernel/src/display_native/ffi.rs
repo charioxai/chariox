@@ -188,6 +188,7 @@ extern "C" {
     pub(super) fn cx_codec_hardware_backend(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_openh264(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_refining(c: *mut c_void) -> i32;
+    pub(super) fn cx_codec_pending_hardware(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_reduced(c: *mut c_void) -> i32;
     pub(super) fn cx_codec_unprotected(c: *mut c_void, unprotected: i32);
     #[cfg(test)]

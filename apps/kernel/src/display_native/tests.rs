@@ -1433,7 +1433,11 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
     // Generate genuine decodable H.264 Annex B packets from the real bundled encoder,
     // then split frame 0 into separate SPS/PPS header packet(s) and an IDR slice packet
     // to match FFmpeg 7.1.6 V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE behavior.
-    let encoded = encode_reference_h264_stream(w, h, &[(&f0, &[r0]), (&f1, &[r1]), (&f2, &[r2])]);
+    let encoded = encode_reference_h264_stream(
+        w,
+        h,
+        &[(&f0, &[r0]), (&f1, &[r1]), (&f2, &[r2]), (&f3, &[r2])],
+    );
     assert!(encoded[0].1, "frame 0 must be a keyframe");
     let nals0 = split_annexb_nals(&encoded[0].0);
     let mut header_bytes = Vec::new();
@@ -1474,10 +1478,18 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
                 pts: 1,
                 key_flag: false,
             },
-            // Call 3: driver emits Frame 2's delta (pts=2), checked against r2.
+            // Call 3: driver emits Frame 2's delta (pts=2), checked against r2, leaving f3 pending.
             MockV4l2Packet::Data {
                 bytes: encoded[2].0.clone(),
                 pts: 2,
+                key_flag: false,
+            },
+            // Idle drain tick 1 (no new changed capture): driver still busy (EAGAIN).
+            MockV4l2Packet::Eagain,
+            // Idle drain tick 2 (no new changed capture): driver finishes f3 (pts=3).
+            MockV4l2Packet::Data {
+                bytes: encoded[3].0.clone(),
+                pts: 3,
                 key_flag: false,
             },
         ]),
@@ -1531,15 +1543,50 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
     assert_eq!(results[0].reference, 1);
     assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
 
-    // Call 3 -> receives delta pts=2, verified against r2.
+    // Call 3 -> receives delta pts=2, verified against r2; f3 (pts=3) remains pending!
     let n3 = unsafe { ffi::cx_codec_encode(codec.0, f3.as_ptr(), 0, &r2, 1, results.as_mut_ptr()) };
     assert_eq!(n3, 1);
     assert_eq!(results[0].key, 0);
     assert_eq!(results[0].sequence, 3);
     assert_eq!(results[0].reference, 2);
     assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+    assert_eq!(
+        unsafe { ffi::cx_codec_pending_hardware(codec.0) },
+        1,
+        "f3 must remain pending for idle drain after capture stops changing"
+    );
 
-    // Verify submitted PTS/key sequence: only frame 0 requested an IDR even across EAGAIN!
+    // Idle drain tick 1 (unchanged f3/r2): EAGAIN keeps hardware active without submitting a duplicate frame.
+    let n_idle_1 =
+        unsafe { ffi::cx_codec_encode(codec.0, f3.as_ptr(), 0, &r2, 1, results.as_mut_ptr()) };
+    assert_eq!(n_idle_1, 0, "idle drain EAGAIN must return 0 rows");
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+    assert_eq!(unsafe { ffi::cx_codec_pending_hardware(codec.0) }, 1);
+    assert_eq!(
+        driver.sent.len(),
+        4,
+        "idle drain must not re-submit duplicate input frames"
+    );
+
+    // Idle drain tick 2 (unchanged f3/r2): driver produces f3 (pts=3), checked against preserved r2,
+    // and cx_codec_pending_hardware clears to 0 once the queue is empty.
+    let n_idle_2 =
+        unsafe { ffi::cx_codec_encode(codec.0, f3.as_ptr(), 0, &r2, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        n_idle_2, 1,
+        "idle drain must deliver final pending picture with no subsequent changed capture"
+    );
+    assert_eq!(results[0].key, 0);
+    assert_eq!(results[0].sequence, 4);
+    assert_eq!(results[0].reference, 3);
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec.0) }, 2);
+    assert_eq!(
+        unsafe { ffi::cx_codec_pending_hardware(codec.0) },
+        0,
+        "pending_hardware must clear once final pending picture is drained"
+    );
+
+    // Verify submitted PTS/key sequence: only frame 0 requested an IDR, and idle drains sent 0 duplicates!
     assert_eq!(
         driver.sent,
         vec![(0, true), (1, false), (2, false), (3, false)]
@@ -1659,7 +1706,7 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
     assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_d.0) }, 0);
     assert_eq!(unsafe { ffi::cx_codec_backend(codec_d.0) }, 2);
 
-    // Scenario E: Persistent EAGAIN stall (8 frames with zero output) falls back cleanly to software.
+    // Scenario E: Persistent EAGAIN stall across 8 distinct changed frames falls back to software.
     let mut driver_e = Box::new(MockV4l2Driver {
         sent: Vec::new(),
         responses: std::collections::VecDeque::new(), // always returns EAGAIN
@@ -1677,19 +1724,186 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
         },
         0
     );
-    for i in 0..7 {
+    let mut distinct_frame = f0.clone();
+    let unmasked_px = (200 * w + 200) * 4;
+    for i in 0..7u8 {
+        distinct_frame[unmasked_px] = i.wrapping_mul(29).wrapping_add(1);
         let n = unsafe {
-            ffi::cx_codec_encode(codec_e.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr())
+            ffi::cx_codec_encode(
+                codec_e.0,
+                distinct_frame.as_ptr(),
+                0,
+                &r0,
+                1,
+                results.as_mut_ptr(),
+            )
         };
         assert_eq!(n, 0, "warmup frame {i} must stay on V4L2");
         assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_e.0) }, 2);
     }
-    let n_stall =
-        unsafe { ffi::cx_codec_encode(codec_e.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) };
+    distinct_frame[unmasked_px] = 250;
+    let n_stall = unsafe {
+        ffi::cx_codec_encode(
+            codec_e.0,
+            distinct_frame.as_ptr(),
+            0,
+            &r0,
+            1,
+            results.as_mut_ptr(),
+        )
+    };
     assert_eq!(
         n_stall, 1,
         "8th stalled EAGAIN frame must fall back to software and emit a frame"
     );
     assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_e.0) }, 0);
     assert_eq!(unsafe { ffi::cx_codec_backend(codec_e.0) }, 2);
+    assert_eq!(unsafe { ffi::cx_codec_pending_hardware(codec_e.0) }, 0);
+
+    // Scenario F: Bounded idle-drain timeout falls back cleanly to software if hardware never delivers.
+    let mut driver_f = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::new(), // always returns EAGAIN
+    });
+    let codec_f = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert_eq!(
+        unsafe {
+            ffi::cx_codec_test_attach_v4l2(
+                codec_f.0,
+                mock_v4l2_send,
+                mock_v4l2_recv,
+                (&mut *driver_f as *mut MockV4l2Driver).cast(),
+                1,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        unsafe { ffi::cx_codec_encode(codec_f.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(driver_f.sent.len(), 1);
+    for tick in 0..11 {
+        let n = unsafe {
+            ffi::cx_codec_encode(codec_f.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr())
+        };
+        assert_eq!(n, 0, "bounded idle drain tick {tick} must keep waiting");
+        assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_f.0) }, 2);
+        assert_eq!(unsafe { ffi::cx_codec_pending_hardware(codec_f.0) }, 1);
+        assert_eq!(driver_f.sent.len(), 1, "idle drain must not re-send input");
+    }
+    let n_timeout =
+        unsafe { ffi::cx_codec_encode(codec_f.0, f0.as_ptr(), 0, &r0, 1, results.as_mut_ptr()) };
+    assert_eq!(
+        n_timeout, 1,
+        "12th idle drain EAGAIN must fall back to software and deliver the frame"
+    );
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(codec_f.0) }, 0);
+    assert_eq!(unsafe { ffi::cx_codec_backend(codec_f.0) }, 2);
+    assert_eq!(unsafe { ffi::cx_codec_pending_hardware(codec_f.0) }, 0);
+}
+
+#[test]
+fn mp08_v4l2m2m_sessions_arms_idle_refine_on_eagain_and_clears_after_final_drain() {
+    use super::sessions::{Encode, Sessions};
+    use std::sync::atomic::Ordering;
+
+    let (w, h) = (320usize, 240usize);
+    let r0 = Rect {
+        left: 16,
+        top: 16,
+        right: 64,
+        bottom: 64,
+    };
+    let f0 = make_solid_frame_with_black_box(w, h, [220, 220, 220, 255], r0);
+    let encoded = encode_reference_h264_stream(w, h, &[(&f0, &[r0])]);
+
+    let mut driver = Box::new(MockV4l2Driver {
+        sent: Vec::new(),
+        responses: std::collections::VecDeque::from([
+            MockV4l2Packet::Eagain,
+            MockV4l2Packet::Data {
+                bytes: encoded[0].0.clone(),
+                pts: 0,
+                key_flag: true,
+            },
+        ]),
+    });
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "cx-v4l2-refine-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    struct CleanDir(std::path::PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = CleanDir(tmp_root.clone());
+
+    let mut sessions = Sessions::new(w as i32, h as i32, tmp_root.clone());
+    let req = |id: u64, serial: u64| -> Encode {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "encoder": "v4l2-idle-test",
+            "serial": serial,
+            "bitrate": 800_000,
+            "reset": false,
+            "regions": [{"x": 16, "y": 16, "width": 48, "height": 48}],
+            "stripes": false,
+            "reduced": false,
+            "unprotected": false,
+        }))
+        .unwrap()
+    };
+
+    // Seed session once so we can attach our deterministic V4L2 test ops on the real Codec,
+    // then run EAGAIN -> finish_encode (must arm sessions.refine!) -> idle drain -> finish_encode
+    // (must publish the completed packet and clear sessions.refine!).
+    let q1 = req(1, 1);
+    let mut job1 = sessions.begin_encode(&q1).unwrap();
+    assert_eq!(
+        unsafe {
+            ffi::cx_codec_test_attach_v4l2(
+                job1.codec.0,
+                mock_v4l2_send,
+                mock_v4l2_recv,
+                (&mut *driver as *mut MockV4l2Driver).cast(),
+                1,
+            )
+        },
+        0
+    );
+    job1.resets = 0;
+    let out1 = Sessions::run_encode(&job1, f0.as_ptr()).unwrap();
+    let reply1 = sessions.finish_encode(&q1, job1, out1).unwrap();
+    assert_eq!(reply1["backend"], "native-v4l2m2m");
+    assert_eq!(reply1["stripes"].as_array().unwrap().len(), 0);
+    assert!(
+        sessions.refine.load(Ordering::Relaxed),
+        "empty EAGAIN reply with pending V4L2 frame must arm worker idle refine"
+    );
+
+    // Idle drain tick (identical frame f0, no changed capture): dequeues pts=0 and clears refine!
+    let q2 = req(2, 2);
+    let job2 = sessions.begin_encode(&q2).unwrap();
+    let out2 = Sessions::run_encode(&job2, f0.as_ptr()).unwrap();
+    let reply2 = sessions.finish_encode(&q2, job2, out2).unwrap();
+    assert_eq!(reply2["backend"], "native-v4l2m2m");
+    assert_eq!(reply2["stripes"].as_array().unwrap().len(), 1);
+    assert_eq!(reply2["stripes"][0]["key"], true);
+    assert_eq!(reply2["stripes"][0]["sequence"], 1);
+    assert!(reply2["packet"]["name"].as_str().is_some());
+    assert!(
+        !sessions.refine.load(Ordering::Relaxed),
+        "worker idle refine must clear once the final pending V4L2 frame is drained"
+    );
+    assert_eq!(
+        driver.sent,
+        vec![(0, true)],
+        "idle drain must not submit duplicate frames"
+    );
 }
