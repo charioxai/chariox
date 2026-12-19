@@ -1599,6 +1599,7 @@ async fn catalog_continuation_merges_original_notes_with_supplied_hidden_context
                 reload_reason: ProviderReloadReason::RuntimeToolCatalog,
                 added_runtime_tools: std::collections::BTreeSet::new(),
                 armed_provider_tool_keys: std::collections::BTreeSet::new(),
+                armed_provider_output_chars: 0,
             },
             None,
             instructions.clone(),

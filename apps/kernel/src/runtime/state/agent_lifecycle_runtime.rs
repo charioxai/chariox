@@ -255,26 +255,24 @@ impl KernelRuntimeOwnedState {
             .any(|text| !text.trim().is_empty())
     }
 
-    /// True when the provider emitted a real visible answer for `prompt_id` (not empty
-    /// and not solely the brief "I will continue the request shortly" handoff line that
-    /// `runtime_catalog_loader_result` instructs cached-catalog providers to emit).
+    /// True when the provider emitted a real visible answer for `prompt_id` AFTER the
+    /// catalog loader armed its continuation (`armed_provider_output_chars`), excluding
+    /// pre-loader progress text and brief "continue shortly" reload handoff phrases.
     pub(super) fn entries_have_substantive_answer_for_prompt(
         entries: &[crate::history::SessionHistoryEntry],
         prompt_id: &str,
         answer_run: Option<&str>,
+        armed_provider_output_chars: usize,
     ) -> bool {
-        let outputs =
-            super::agent_task_projection::task_public_outputs(entries, prompt_id, answer_run);
-        let combined = outputs
-            .iter()
-            .map(|text| text.trim())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if combined.is_empty() {
+        let combined =
+            super::agent_task_projection::task_public_outputs(entries, prompt_id, answer_run)
+                .concat();
+        let post_loader: String = combined.chars().skip(armed_provider_output_chars).collect();
+        let trimmed = post_loader.trim();
+        if trimmed.is_empty() {
             return false;
         }
-        !super::provider_mcp_continuation_runtime::is_catalog_reload_handoff_placeholder(&combined)
+        !super::provider_mcp_continuation_runtime::is_catalog_reload_handoff_placeholder(trimmed)
     }
 
     pub(super) fn source_prompt_has_substantive_answer(
@@ -283,19 +281,25 @@ impl KernelRuntimeOwnedState {
         agent: &str,
         prompt_id: &str,
         answer_run: Option<&str>,
+        armed_provider_output_chars: usize,
     ) -> bool {
         self.operational_history_store
             .load_session_history_entries(room, Some(agent))
             .ok()
             .is_some_and(|entries| {
-                Self::entries_have_substantive_answer_for_prompt(&entries, prompt_id, answer_run)
+                Self::entries_have_substantive_answer_for_prompt(
+                    &entries,
+                    prompt_id,
+                    answer_run,
+                    armed_provider_output_chars,
+                )
             })
     }
 
     /// Row 1426: true when a turn that armed a catalog continuation did NOT end as an
     /// explicit waiting-for-reload handoff — either because it emitted a substantive
-    /// visible answer, OR because it executed any non-loader provider tool after the
-    /// loader armed (even if the turn emitted empty/no final text).
+    /// post-loader visible answer, OR because it executed any non-loader provider tool
+    /// after the loader armed (even if the turn emitted empty/no final text).
     pub(super) fn source_prompt_completed_without_reload_handoff(
         &self,
         room: &str,
@@ -303,8 +307,15 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
         answer_run: Option<&str>,
         armed_provider_tool_keys: &std::collections::BTreeSet<String>,
+        armed_provider_output_chars: usize,
     ) -> bool {
-        if self.source_prompt_has_substantive_answer(room, agent, prompt_id, answer_run) {
+        if self.source_prompt_has_substantive_answer(
+            room,
+            agent,
+            prompt_id,
+            answer_run,
+            armed_provider_output_chars,
+        ) {
             return true;
         }
         let Some(run_id) = answer_run else {
@@ -556,27 +567,33 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
         run: &str,
     ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-        let armed_provider_tool_keys = self
+        let armed = self
             .pending_mcp_continuations
             .write()
             .get(agent)
             .filter(|pending| {
                 pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
             })
-            .map(|pending| pending.armed_provider_tool_keys.clone());
-        let Some(armed_provider_tool_keys) = armed_provider_tool_keys else {
+            .map(|pending| {
+                (
+                    pending.armed_provider_tool_keys.clone(),
+                    pending.armed_provider_output_chars,
+                )
+            });
+        let Some((armed_provider_tool_keys, armed_provider_output_chars)) = armed else {
             return Ok(None);
         };
         // Row 1426: ONLY an explicit waiting-for-reload handoff may bind a replay
-        // continuation. Any turn that produced a substantive answer OR ran post-loader
-        // non-loader tools (even with empty/no final text) must settle cleanly and
-        // downgrade to an idle-only provider reload for future turns.
+        // continuation. Any turn that produced a substantive post-loader answer OR ran
+        // post-loader non-loader tools (even with empty/no final text) must settle
+        // cleanly and downgrade to an idle-only provider reload for future turns.
         if self.source_prompt_completed_without_reload_handoff(
             room,
             agent,
             prompt,
             Some(run),
             &armed_provider_tool_keys,
+            armed_provider_output_chars,
         ) {
             self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt);
             return Ok(None);

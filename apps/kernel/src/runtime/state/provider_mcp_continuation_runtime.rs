@@ -378,15 +378,14 @@ impl KernelRuntimeState {
                     .active_prompt_for_agent(&session, agent_id)
             })
             .map(|prompt| prompt.id().to_string());
+        let provider_run_id = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .map(|run| run.id().to_string());
         let armed_provider_tool_keys = source_prompt_id
             .as_deref()
-            .zip(
-                self.owned
-                    .provider_store
-                    .get_run_for_agent(session_id, agent_id)
-                    .map(|run| run.id().to_string())
-                    .as_deref(),
-            )
+            .zip(provider_run_id.as_deref())
             .and_then(|(prompt_id, run_id)| {
                 self.owned
                     .operational_history_store
@@ -401,15 +400,38 @@ impl KernelRuntimeState {
                     .collect::<std::collections::BTreeSet<_>>()
             })
             .unwrap_or_default();
+        let armed_provider_output_chars = source_prompt_id
+            .as_deref()
+            .zip(provider_run_id.as_deref())
+            .and_then(|(prompt_id, run_id)| {
+                self.owned
+                    .operational_history_store
+                    .load_session_history_entries(session_id, Some(agent_id))
+                    .ok()
+                    .map(|entries| {
+                        super::agent_task_projection::task_public_outputs(
+                            &entries,
+                            prompt_id,
+                            Some(run_id),
+                        )
+                        .concat()
+                        .chars()
+                        .count()
+                    })
+            })
+            .unwrap_or(0);
         let mut pending = self.owned.pending_mcp_continuations.write();
         if let Some(existing) = pending.get_mut(agent_id) {
             // The first continuation owns the interrupted turn. Later grants in
-            // that turn only widen the reload cause, newly-added tools, and pre-loader tool set.
+            // that turn only widen the reload cause, newly-added tools, and pre-loader cursors.
             existing.reload_reason = reload_reason.merge(&existing.reload_reason);
             existing.added_runtime_tools.extend(added_runtime_tools);
             existing
                 .armed_provider_tool_keys
                 .extend(armed_provider_tool_keys);
+            existing.armed_provider_output_chars = existing
+                .armed_provider_output_chars
+                .max(armed_provider_output_chars);
         } else {
             pending.insert(
                 agent_id.to_string(),
@@ -422,6 +444,7 @@ impl KernelRuntimeState {
                     reload_reason,
                     added_runtime_tools,
                     armed_provider_tool_keys,
+                    armed_provider_output_chars,
                 },
             );
         }
@@ -550,12 +573,14 @@ impl KernelRuntimeState {
                     source_prompt_id,
                     Some(answer_run),
                     &continuation.armed_provider_tool_keys,
+                    continuation.armed_provider_output_chars,
                 ) {
                     let has_answer = self.owned.source_prompt_has_substantive_answer(
                         &continuation.session_id,
                         &continuation.agent_id,
                         source_prompt_id,
                         Some(answer_run),
+                        continuation.armed_provider_output_chars,
                     );
                     if self.owned.config_projection.snapshot().room_agent_tools {
                         if let Some(task) = source_task {
@@ -796,7 +821,14 @@ pub(crate) fn arms_catalog_reload(tool: &str) -> bool {
 }
 
 pub(in crate::runtime::state) fn is_catalog_reload_handoff_placeholder(text: &str) -> bool {
-    let normalized = text.trim().to_ascii_lowercase().replace('\u{2019}', "'");
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 120 {
+        return false;
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace('\u{2019}', "'");
+    if normalized.contains(';') {
+        return false;
+    }
     let compact: String = normalized
         .chars()
         .map(|ch| {
@@ -808,22 +840,50 @@ pub(in crate::runtime::state) fn is_catalog_reload_handoff_placeholder(text: &st
         })
         .collect();
     let compact = compact.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() > 96 {
+    if compact.len() > 96 || compact.contains(" and ") {
         return false;
     }
-    matches!(
-        compact.as_str(),
-        "i'll continue the request shortly"
-            | "i will continue the request shortly"
-            | "i'll continue shortly"
-            | "i will continue shortly"
-            | "continuing the request shortly"
-            | "continuing shortly"
-            | "i'll continue with the request shortly"
-            | "i will continue with the request shortly"
-            | "i'll continue your request shortly"
-            | "i will continue your request shortly"
-    )
+    let starts_as_handoff = [
+        "i'll ",
+        "i will ",
+        "continuing ",
+        "resuming ",
+        "proceeding ",
+        "will continue",
+        "will resume",
+        "will proceed",
+        "one moment",
+        "just a moment",
+    ]
+    .iter()
+    .any(|prefix| compact.starts_with(prefix));
+    let has_continue_verb = [
+        "continue",
+        "continuing",
+        "resume",
+        "resuming",
+        "proceed",
+        "proceeding",
+        "follow up",
+        "pick this up",
+        "pick this back up",
+        "get right back",
+    ]
+    .iter()
+    .any(|verb| compact.contains(verb));
+    let has_short_wait_cue = [
+        "shortly",
+        "moment",
+        "momentarily",
+        "right away",
+        "in a second",
+        "in a sec",
+        "soon",
+        "right back",
+    ]
+    .iter()
+    .any(|cue| compact.contains(cue));
+    starts_as_handoff && has_continue_verb && has_short_wait_cue
 }
 
 pub(in crate::runtime::state) fn runtime_tool_catalog_key(name: &str) -> String {

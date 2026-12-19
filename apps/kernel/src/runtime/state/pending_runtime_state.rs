@@ -23,6 +23,10 @@ pub(super) struct PendingMcpContinuation {
     /// when the loader last armed this handoff. Any non-loader `ProviderTool` recorded
     /// afterward proves the turn kept executing work rather than stopping for a reload.
     pub(super) armed_provider_tool_keys: std::collections::BTreeSet<String>,
+    /// Character length of `source_prompt_id`'s public `ProviderOutput` already recorded
+    /// when the loader last armed this handoff, so pre-loader progress text (e.g.
+    /// "I'll open the page.") is not mistaken for a post-loader completed answer.
+    pub(super) armed_provider_output_chars: usize,
 }
 
 #[derive(Debug, Clone, Default)]

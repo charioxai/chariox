@@ -46,6 +46,7 @@ async fn catalog_reload_without_task_intent_projects_failure_without_replay() {
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         },
     );
     let result = runtime
@@ -152,6 +153,7 @@ async fn accepted_catalog_continuation_survives_source_provider_retirement() {
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         },
     );
     let scoped = runtime.with_room_provider_origin(Some(agent.id()), Some(run.id()));
@@ -536,6 +538,7 @@ async fn catalog_continuation_without_a_retained_intent_projects_failure() {
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         },
     );
     assert!(runtime
@@ -624,6 +627,7 @@ async fn taken_continuation_keeps_the_session_attached_through_the_relaunch() {
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         },
     );
     assert!(runtime
@@ -685,6 +689,7 @@ async fn failed_provider_refresh_tells_the_owner_instead_of_dropping_the_continu
             reload_reason: ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools: std::collections::BTreeSet::new(),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         },
     );
     assert!(runtime
@@ -1313,6 +1318,7 @@ async fn row1426_mid_turn_tool_use_downgrades_merged_launch_inputs_without_repla
                 "chariox_kernel_browser".to_string()
             ]),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         },
     );
 
@@ -2284,5 +2290,324 @@ async fn row1426_stop_hook_native_tool_only_empty_text_never_replays() {
         task.state,
         crate::durable_state::agent_lifecycle::ExecutionState::Done,
         "Stop-hook tool-only empty-text turn must settle cleanly as Done"
+    );
+}
+
+// Row 1426 r4 (Sol P2 functional): pre-loader progress text ("I'll open the page.")
+// followed by calling the loader and obeying its instruction with a paraphrased handoff
+// ("I will continue this request shortly.") must preserve the owed Turn 2 continuation.
+#[tokio::test]
+async fn row1426_progress_text_before_loader_plus_paraphrased_handoff_still_continues() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row1426-progress-plus-handoff");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    let auth_token = run
+        .runtime_mcp_auth_token()
+        .expect("provider run should carry a runtime MCP auth token")
+        .to_string();
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1426-owner-progress",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "open example.com in my browser",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("Turn 1 must start");
+    };
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let continuation_id = format!("task-catalog:{}", prompt.id());
+    let app = Arc::new(Mutex::new(app));
+    let mut runtime = owned_runtime_state(&app).await;
+    runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
+
+    // Agent emits progress text BEFORE calling the loader.
+    let progress = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        "I'll open the page for you.",
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &progress,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    let loaded = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+
+    // Agent obeys loader with a valid handoff paraphrase.
+    let handoff = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        "I will continue this request shortly.",
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            2,
+            &handoff,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    app.lock()
+        .await
+        .agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "dev-stub",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+
+    runtime
+        .settle_owned_provider_prompt(session.id(), run.id(), true, false, true)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sequence = runtime
+                .owned
+                .session_projection
+                .session_change_sequence(session.id());
+            if runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_prompt_for_agent(agent.id())
+                .is_some_and(|p| p.id() == continuation_id)
+            {
+                break;
+            }
+            runtime
+                .owned
+                .session_projection
+                .wait_for_session_change_after(session.id(), sequence)
+                .await;
+        }
+    })
+    .await
+    .expect("progress text before loader plus paraphrased handoff must still continue in Turn 2");
+}
+
+// Row 1426 r4 (Sol P2 functional): same pre-loader progress text + paraphrased handoff
+// preservation on the Claude Stop hook completion path.
+#[tokio::test]
+async fn row1426_stop_hook_progress_text_plus_handoff_still_continues() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row1426-stop-progress-handoff");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    let auth_token = run
+        .runtime_mcp_auth_token()
+        .expect("provider run should carry a runtime MCP auth token")
+        .to_string();
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1426-owner-stop-progress",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "open example.com in my browser",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("Turn 1 must start");
+    };
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let continuation_id = format!("task-catalog:{}", prompt.id());
+    let app = Arc::new(Mutex::new(app));
+    let mut runtime = owned_runtime_state(&app).await;
+    runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
+    let _hold_cont_poller = runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(agent.id());
+
+    let progress = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        "I'll open the page.",
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &progress,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    let loaded = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+
+    runtime
+        .owned
+        .ensure_agent_task(session.id(), agent.id(), &prompt, Some(run.id()))
+        .unwrap();
+    let handoff = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        "I'll resume your request in a moment.",
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::transcript(
+            2,
+            &handoff,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    app.lock()
+        .await
+        .agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "dev-stub",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    app.lock()
+        .await
+        .complete_active_prompt(session.id(), agent.id(), Some(run.id()))
+        .unwrap();
+    runtime
+        .run_pending_mcp_continuation_after_completion(session.id(), agent.id())
+        .await
+        .unwrap();
+
+    let active = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap()
+        .active_prompt_for_agent(agent.id())
+        .map(|p| p.id().to_string());
+    assert_eq!(
+        active.as_deref(),
+        Some(continuation_id.as_str()),
+        "Stop-hook path with pre-loader progress text plus paraphrased handoff must continue in Turn 2"
     );
 }

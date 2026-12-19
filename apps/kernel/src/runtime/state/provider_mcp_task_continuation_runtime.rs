@@ -261,6 +261,7 @@ impl KernelRuntimeState {
             reload_reason: reason,
             added_runtime_tools: std::collections::BTreeSet::new(),
             armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
         };
         let Some(request) = request else {
             self.report_lost_catalog_continuation(&continuation, task.provider_run_id.clone());
