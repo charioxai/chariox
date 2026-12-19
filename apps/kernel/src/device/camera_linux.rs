@@ -3,7 +3,7 @@
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
 use super::camera::{CameraBackend, CaptureOutput};
 use super::camera_colour::SensorColourProfile;
-use super::camera_viewfinder::{StreamFailure, StreamMode, ViewfinderStream};
+use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use serde_json::Value;
@@ -39,6 +39,14 @@ const VIEWFINDER_IDLE: Duration = Duration::from_secs(5);
 /// A viewfinder pipeline ends itself after this many pictures (about 4-5 minutes at 30 fps), so one that outlives
 /// the kernel cannot hold the camera for good; the next request starts a new one.
 const VIEWFINDER_MAX_PICTURES: u32 = 8000;
+/// Live viewfinder frame-rate cap applied upstream of pixel conversion and scaling so 30 fps sensors never burn
+/// CPU scaling and JPEG-encoding frames faster than the viewfinder displays them.
+pub(crate) const VIEWFINDER_MAX_FPS: u32 = 15;
+/// Software thread caps for GStreamer pixel transforms: keep viewfinder and one-shot captures thermally bounded
+/// on mobile SoCs instead of spawning wide multi-stage thread pools across big cores.
+const VIEWFINDER_CONVERT_THREADS: u32 = 1;
+const VIEWFINDER_SCALE_THREADS: u32 = 2;
+const CAPTURE_TRANSFORM_THREADS: u32 = 2;
 /// How long the camera list is reused (5 min). Built-in phone sensors do not hot-plug, and every `pw-dump` start
 /// makes libcamera configure streams and adds 300-600 ms to cold Camera open; capture failures call
 /// `expire_node_list()` to force an immediate refresh.
@@ -285,6 +293,16 @@ impl LinuxCameraBackend {
         zoom_tenths: u16,
     ) -> Command {
         let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
+        let preview_scale = oriented_resolution(node.device.rotation_degrees, plan.preview_res);
+        let source_target = preview_source_resolution(preview_scale, zoom_tenths);
+        // Single lightweight viewfinder stream (Row 1443):
+        // - Negotiate preview-sized native `jpegenc`-compatible frames directly on `libcamerasrc` so sensors that
+        //   advertise preview sizes (e.g. OnePlus 6 imx376/imx371 640x360, 960x540, 1280x720 in RGB/BGRx) skip
+        //   full-sensor debayering, conversion, and downscaling altogether.
+        // - Rate-limit to `VIEWFINDER_MAX_FPS` BEFORE `videoconvert` and `videoscale` so fallback sensors drop
+        //   excess frames at zero pixel cost.
+        // - Use one bilinear `videoscale` (`method=1`, `n-threads=2`) with a zero-copy `videocrop` for digital zoom
+        //   and one `videoflip` + `jpegenc` (no dual-branch `tee`/`funnel` or Lanczos `method=3` in live preview).
         let mut args = vec![
             "libcamerasrc".to_owned(),
             format!("camera-name={libcamera_name}"),
@@ -292,96 +310,35 @@ impl LinuxCameraBackend {
         args.extend(colour.source_properties().iter().cloned());
         args.extend([
             "!".into(),
+            "capsfilter".into(),
+            preview_source_caps(source_target),
+            "!".into(),
             "identity".into(),
             format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
+            "!".into(),
+            "videorate".into(),
+            "drop-only=true".into(),
+            format!("max-rate={VIEWFINDER_MAX_FPS}"),
             "!".into(),
             "queue".into(),
             "max-size-buffers=2".into(),
             "leaky=downstream".into(),
         ]);
-        if let Some(zsl_res) = plan.zsl_res.filter(|&zsl| zsl != plan.preview_res) {
-            // Dual-branch `tee` + `funnel` inside one `gst-launch-1.0` process:
-            // - Shared upstream runs the single Lanczos downscale (`method=3`) to photo resolution
-            //   to eliminate libcamera 0.4.0's 2-pixel Bayer moire checker pattern once.
-            // - Branch A (live viewfinder) scales down to `640x480`-capped portrait (`360x640`,
-            //   ~25-40 KB at quality=72) for >=15-25 fps streaming with zero per-frame transcodes.
-            // - Branch B (ZSL photo) rate-limits to 3 fps (`videorate drop-only=true max-rate=3`)
-            //   and encodes full `720x1280` at quality=82 so `capture_photo()` grabs a fresh photo
-            //   in ~100 ms with zero pipeline teardown and without backpressuring Branch A.
-            let preview_scale = oriented_resolution(node.device.rotation_degrees, plan.preview_res);
-            let flip = videoflip_args(node.device.rotation_degrees);
-            args.extend(build_base_transform_args(
-                node.device.rotation_degrees,
-                zsl_res,
-                zoom_tenths,
-                &colour,
-            ));
-            args.extend([
-                "!".into(),
-                "tee".into(),
-                "name=t".into(),
-                "t.".into(),
-                "!".into(),
-                "queue".into(),
-                "max-size-buffers=2".into(),
-                "leaky=downstream".into(),
-                "!".into(),
-                "videoscale".into(),
-                "method=1".into(),
-                "n-threads=2".into(),
-                "!".into(),
-                format!(
-                    "video/x-raw,width={},height={}",
-                    preview_scale.width, preview_scale.height
-                ),
-            ]);
-            args.extend(flip.iter().cloned());
-            args.extend([
-                "!".into(),
-                "jpegenc".into(),
-                "quality=72".into(),
-                "!".into(),
-                "funnel".into(),
-                "name=f".into(),
-                "!".into(),
-                "fdsink".into(),
-                "fd=1".into(),
-                "sync=false".into(),
-                "t.".into(),
-                "!".into(),
-                "queue".into(),
-                "max-size-buffers=1".into(),
-                "leaky=downstream".into(),
-                "!".into(),
-                "videorate".into(),
-                "drop-only=true".into(),
-                "max-rate=3".into(),
-            ]);
-            args.extend(flip);
-            args.extend([
-                "!".into(),
-                "jpegenc".into(),
-                "quality=82".into(),
-                "!".into(),
-                "f.".into(),
-            ]);
-        } else {
-            args.extend(build_transform_args(
-                node.device.rotation_degrees,
-                plan.preview_res,
-                zoom_tenths,
-                &colour,
-            ));
-            args.extend([
-                "!".into(),
-                "jpegenc".into(),
-                "quality=72".into(),
-                "!".into(),
-                "fdsink".into(),
-                "fd=1".into(),
-                "sync=false".into(),
-            ]);
-        }
+        args.extend(build_preview_transform_args(
+            node.device.rotation_degrees,
+            plan.preview_res,
+            zoom_tenths,
+            &colour,
+        ));
+        args.extend([
+            "!".into(),
+            "jpegenc".into(),
+            "quality=72".into(),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=false".into(),
+        ]);
         let mut cmd = self.command("gst-launch-1.0");
         colour.apply_to_command(&mut cmd);
         cmd.arg("-q").arg("-e").args(&args);
@@ -422,11 +379,10 @@ impl LinuxCameraBackend {
         zoom_tenths: u16,
     ) -> Result<CaptureOutput, DaemonError> {
         let key = plan.key(libcamera_name, zoom_tenths);
-        let mode = plan.stream_mode();
         let build_cmd = || self.build_stream_preview_cmd(node, libcamera_name, plan, zoom_tenths);
         match self
             .viewfinder
-            .latest_picture(&key, mode, build_cmd, self.preview_timeout)
+            .latest_picture(&key, build_cmd, self.preview_timeout)
         {
             Ok(bytes) => {
                 self.mark_delivered(&node.device.id);
@@ -659,7 +615,7 @@ impl CameraBackend for LinuxCameraBackend {
         };
         let plan = ViewfinderPlan::for_node(&node, resolution);
         let key = plan.key(name, zoom_tenths);
-        self.viewfinder.warm(&key, plan.stream_mode(), || {
+        self.viewfinder.warm(&key, || {
             self.build_stream_preview_cmd(&node, name, plan, zoom_tenths)
         });
     }
@@ -1081,40 +1037,27 @@ impl ViewfinderPlan {
     fn for_node(node: &LinuxCameraNode, requested: CameraResolution) -> Self {
         let rot = node.device.rotation_degrees;
         let preview_res = oriented_resolution(rot, preview_resolution(requested));
-        let zsl_res = zsl_resolution(requested).map(|res| oriented_resolution(rot, res));
+        let requested_oriented = oriented_resolution(rot, requested);
+        // Zero-Shutter-Lag reuses the single lightweight viewfinder stream only when the requested
+        // photo matches the preview size; higher photo resolutions (720p/1080p) stop preview cleanly
+        // on shutter and run the dedicated one-shot quality=85 photo pipeline.
+        let zsl_res = (requested_oriented == preview_res).then_some(preview_res);
         Self {
             preview_res,
             zsl_res,
         }
     }
 
-    fn stream_mode(&self) -> StreamMode {
-        match self.zsl_res {
-            Some(zsl) if zsl != self.preview_res => StreamMode::Dual {
-                preview_dims: (self.preview_res.width, self.preview_res.height),
-                zsl_dims: (zsl.width, zsl.height),
-            },
-            _ => StreamMode::Single,
-        }
-    }
-
     fn key(&self, libcamera_name: &str, zoom_tenths: u16) -> String {
-        match self.zsl_res {
-            Some(zsl) => format!(
-                "{libcamera_name}|{}x{}|{}x{}|{zoom_tenths}",
-                self.preview_res.width, self.preview_res.height, zsl.width, zsl.height
-            ),
-            None => format!(
-                "{libcamera_name}|{}x{}|none|{zoom_tenths}",
-                self.preview_res.width, self.preview_res.height
-            ),
-        }
+        format!(
+            "{libcamera_name}|{}x{}|{zoom_tenths}",
+            self.preview_res.width, self.preview_res.height
+        )
     }
 }
 
 /// Aspect-preserving live preview size within 640x480 with even dimensions, so a 16:9 selection previews
-/// as 640x360 (`360x640` portrait, ~25-40 KB at quality=72) for >=15-25 fps streaming with zero per-frame
-/// transcode stalls, while `zsl_resolution` supplies the paired 720p ZSL photo branch.
+/// as 640x360 (`360x640` portrait, ~25-40 KB at quality=72) at up to 15 fps with minimal CPU load.
 fn preview_resolution(resolution: CameraResolution) -> CameraResolution {
     let width = resolution.width.max(1);
     let height = resolution.height.max(1);
@@ -1133,16 +1076,43 @@ fn preview_resolution(resolution: CameraResolution) -> CameraResolution {
     }
 }
 
-/// Photo resolutions eligible for Zero-Shutter-Lag capture from the live viewfinder (`<= 1280x720`).
-/// Higher selections (e.g. `1080p`) keep a compact `640x480`-capped viewfinder and fall back to the
-/// dedicated `quality=85` photo pipeline on shutter.
-fn zsl_resolution(resolution: CameraResolution) -> Option<CameraResolution> {
-    let width = resolution.width.max(1);
-    let height = resolution.height.max(1);
-    (width <= 1280 && height <= 720).then_some(CameraResolution {
-        width: width.max(320),
-        height: height.max(240),
-    })
+/// Even-aligned pre-crop resolution in the sensor's native orientation for the live viewfinder.
+/// At 1.0x zoom this equals `preview_scale` (e.g. 640x360); at >1.0x zoom it scales up by `zoom_tenths / 10`
+/// (e.g. 960x540 at 1.5x, 1280x720 at 2.0x) so a single zero-copy `videocrop` yields `preview_scale` without a
+/// second `videoscale` stage.
+fn preview_source_resolution(
+    preview_scale: CameraResolution,
+    zoom_tenths: u16,
+) -> CameraResolution {
+    if zoom_tenths <= 10 {
+        return preview_scale;
+    }
+    let zoom = f64::from(zoom_tenths) / 10.0;
+    let pre_w =
+        (((f64::from(preview_scale.width) * zoom).round() as u32) & !1).max(preview_scale.width);
+    let pre_h =
+        (((f64::from(preview_scale.height) * zoom).round() as u32) & !1).max(preview_scale.height);
+    CameraResolution {
+        width: pre_w,
+        height: pre_h,
+    }
+}
+
+/// Ordered GStreamer `capsfilter` preference string placed immediately after `libcamerasrc`:
+/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format (zero-copy `videoconvert` + `videoscale`
+///    passthrough on sensors like OnePlus 6 `imx376`/`imx371` that advertise `640x360`, `960x540`, `1280x720`
+///    in `RGB`/`BGRx`).
+/// 2. Exact preview/pre-crop size in any raw format.
+/// 3. Bounded size within the preview/pre-crop envelope (e.g. 4:3-only sensors pick `640x480` instead of 4K).
+/// 4. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
+fn preview_source_caps(target: CameraResolution) -> String {
+    let cap_w = target.width.max(640);
+    let cap_h = target.height.max(480);
+    format!(
+        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h};video/x-raw,width={w},height={h};video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}];video/x-raw\"",
+        w = target.width,
+        h = target.height,
+    )
 }
 
 fn write_photo_atomic(output_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1200,6 +1170,59 @@ fn videoflip_args(rotation_degrees: u16) -> Vec<String> {
     }
 }
 
+fn build_preview_transform_args(
+    rotation_degrees: u16,
+    output_resolution: CameraResolution,
+    zoom_tenths: u16,
+    colour: &SensorColourProfile,
+) -> Vec<String> {
+    let preview_scale = oriented_resolution(rotation_degrees, output_resolution);
+    let source_target = preview_source_resolution(preview_scale, zoom_tenths);
+    let aspect_gcd = gcd_u32(preview_scale.width.max(1), preview_scale.height.max(1));
+    let aspect_w = preview_scale.width.max(1) / aspect_gcd;
+    let aspect_h = preview_scale.height.max(1) / aspect_gcd;
+    // Live viewfinder uses one bilinear scaler (`method=1`, `n-threads=2`) and a single-thread `videoconvert`
+    // (both act as zero-copy passthrough when `capsfilter` negotiates native preview size and format).
+    let mut args = vec![
+        "!".into(),
+        "videoconvert".into(),
+        format!("n-threads={VIEWFINDER_CONVERT_THREADS}"),
+        "!".into(),
+        "aspectratiocrop".into(),
+        format!("aspect-ratio={aspect_w}/{aspect_h}"),
+        "!".into(),
+        "videoscale".into(),
+        "method=1".into(),
+        format!("n-threads={VIEWFINDER_SCALE_THREADS}"),
+        "!".into(),
+        format!(
+            "video/x-raw,width={},height={}",
+            source_target.width, source_target.height
+        ),
+    ];
+    if zoom_tenths > 10 {
+        let diff_w = source_target.width.saturating_sub(preview_scale.width);
+        let diff_h = source_target.height.saturating_sub(preview_scale.height);
+        let crop_left = diff_w / 2;
+        let crop_right = diff_w - crop_left;
+        let crop_top = diff_h / 2;
+        let crop_bottom = diff_h - crop_top;
+        if diff_w > 0 || diff_h > 0 {
+            args.extend([
+                "!".into(),
+                "videocrop".into(),
+                format!("left={crop_left}"),
+                format!("right={crop_right}"),
+                format!("top={crop_top}"),
+                format!("bottom={crop_bottom}"),
+            ]);
+        }
+    }
+    args.extend(colour.transform_elements());
+    args.extend(videoflip_args(rotation_degrees));
+    args
+}
+
 fn build_base_transform_args(
     rotation_degrees: u16,
     output_resolution: CameraResolution,
@@ -1212,19 +1235,19 @@ fn build_base_transform_args(
     let aspect_gcd = gcd_u32(scale_res.width.max(1), scale_res.height.max(1));
     let aspect_w = scale_res.width.max(1) / aspect_gcd;
     let aspect_h = scale_res.height.max(1) / aspect_gcd;
-    // Lanczos (`method=3`) averages out libcamera 0.4.0's 2-pixel Bayer checker pattern (default bilinear turns it
-    // into moire stripes; measured on imx371: neighbour-diff 0.79 vs 29.06 for 4-tap).
+    // Lanczos (`method=3`) averages out libcamera 0.4.0's 2-pixel Bayer checker pattern on one-shot still photos
+    // (default bilinear turns it into moire stripes; measured on imx371: neighbour-diff 0.79 vs 29.06 for 4-tap).
     let mut args = vec![
         "!".into(),
         "videoconvert".into(),
-        "n-threads=4".into(),
+        format!("n-threads={CAPTURE_TRANSFORM_THREADS}"),
         "!".into(),
         "aspectratiocrop".into(),
         format!("aspect-ratio={aspect_w}/{aspect_h}"),
         "!".into(),
         "videoscale".into(),
         "method=3".into(),
-        "n-threads=4".into(),
+        format!("n-threads={CAPTURE_TRANSFORM_THREADS}"),
         "!".into(),
         format!(
             "video/x-raw,width={},height={}",
@@ -1247,7 +1270,7 @@ fn build_base_transform_args(
             "!".into(),
             "videoscale".into(),
             "method=1".into(),
-            "n-threads=4".into(),
+            format!("n-threads={CAPTURE_TRANSFORM_THREADS}"),
             "!".into(),
             format!(
                 "video/x-raw,width={},height={}",

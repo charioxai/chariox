@@ -14,22 +14,8 @@ use std::time::{Duration, Instant};
 
 /// Upper bound on a single viewfinder JPEG frame (2 MiB) so malformed stdout cannot grow memory unboundedly.
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum age of an already-settled viewfinder ZSL frame eligible for immediate Zero-Shutter-Lag capture
-/// (sized above 2x the 3 fps ZSL branch interval so live captures never falsely treat a fresh frame as stale).
+/// Maximum age of an already-settled viewfinder ZSL frame eligible for immediate Zero-Shutter-Lag capture.
 const ZSL_FRESHNESS_WINDOW: Duration = Duration::from_millis(750);
-
-/// How `pump_jpeg_stdout` routes complete JPEGs arriving over `fdsink fd=1`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamMode {
-    /// Single JPEG stream: every settled frame feeds both preview and (if resolution matches) ZSL.
-    Single,
-    /// Dual-branch `tee` + `funnel` stream: compact frames feed live preview (`360x640`), while full
-    /// photo-resolution frames (`720x1280`, gated by preview AE settle) feed ZSL capture.
-    Dual {
-        preview_dims: (u32, u32),
-        zsl_dims: (u32, u32),
-    },
-}
 
 #[derive(Default)]
 struct FrameSlot {
@@ -128,23 +114,17 @@ impl ViewfinderStream {
 
     /// Start the viewfinder pipeline for `key` in the background without waiting for `LIBCAMERA_SETTLE_FRAMES`,
     /// so sensor startup and auto-exposure settle overlap with UI/RPC work after Camera open or shutter capture.
-    pub(crate) fn warm(
-        &self,
-        key: &str,
-        mode: StreamMode,
-        build_command: impl FnOnce() -> Command,
-    ) {
+    pub(crate) fn warm(&self, key: &str, build_command: impl FnOnce() -> Command) {
         let Ok(mut slot) = self.slot.lock() else {
             return;
         };
-        let _ = self.ensure_session_locked(&mut slot, key, mode, build_command);
+        let _ = self.ensure_session_locked(&mut slot, key, build_command);
     }
 
     fn ensure_session_locked(
         &self,
         slot: &mut Option<Session>,
         key: &str,
-        mode: StreamMode,
         build_command: impl FnOnce() -> Command,
     ) -> Result<(), StreamFailure> {
         let running = slot
@@ -167,7 +147,6 @@ impl ViewfinderStream {
             let owner = spawn_session_owner(
                 cmd,
                 Arc::clone(&frames),
-                mode,
                 Arc::clone(&last_asked),
                 Arc::clone(&exited),
                 self.idle,
@@ -207,7 +186,6 @@ impl ViewfinderStream {
     pub(crate) fn latest_picture(
         &self,
         key: &str,
-        mode: StreamMode,
         build_command: impl FnOnce() -> Command,
         timeout: Duration,
     ) -> Result<Arc<Vec<u8>>, StreamFailure> {
@@ -216,7 +194,7 @@ impl ViewfinderStream {
                 .slot
                 .lock()
                 .map_err(|_| StreamFailure::Failed("viewfinder lock poisoned".into()))?;
-            self.ensure_session_locked(&mut slot, key, mode, build_command)?;
+            self.ensure_session_locked(&mut slot, key, build_command)?;
             let session = slot.as_mut().expect("the session was just started");
             touch_asked(&session.last_asked);
             (
@@ -429,7 +407,6 @@ fn configure_pdeathsig(cmd: &mut Command) {
 fn spawn_session_owner(
     mut cmd: Command,
     frames: SharedFrameBuffer,
-    mode: StreamMode,
     last_asked: Arc<Mutex<Instant>>,
     exited: Arc<AtomicBool>,
     idle: Duration,
@@ -455,7 +432,7 @@ fn spawn_session_owner(
                 let reader_frames = Arc::clone(&frames);
                 std::thread::Builder::new()
                     .name("camera-viewfinder-reader".into())
-                    .spawn(move || pump_jpeg_stdout(stdout, reader_frames, mode))
+                    .spawn(move || pump_jpeg_stdout(stdout, reader_frames))
                     .ok()
             });
             let mut already_exited = false;
@@ -490,7 +467,7 @@ fn spawn_session_owner(
         .map_err(|error| StreamFailure::Failed(error.to_string()))
 }
 
-fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, mode: StreamMode) {
+fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
     let mut extractor = JpegFrameExtractor::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -500,51 +477,15 @@ fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, mode: Stre
                 extractor.push(&chunk[..n], |jpeg| {
                     let (lock, condvar) = &*frames;
                     if let Ok(mut guard) = lock.lock() {
-                        match mode {
-                            StreamMode::Single => {
-                                guard.total_preview_frames =
-                                    guard.total_preview_frames.saturating_add(1);
-                                if guard.total_preview_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES)
-                                {
-                                    let arc = Arc::new(jpeg);
-                                    guard.preview_seq = guard.preview_seq.saturating_add(1);
-                                    guard.preview_bytes = Some(Arc::clone(&arc));
-                                    guard.zsl_seq = guard.zsl_seq.saturating_add(1);
-                                    guard.zsl_settled_at = Some(Instant::now());
-                                    guard.zsl_bytes = Some(arc);
-                                    condvar.notify_all();
-                                }
-                            }
-                            StreamMode::Dual {
-                                preview_dims,
-                                zsl_dims,
-                            } => {
-                                let is_zsl = super::camera_media::jpeg_dimensions(&jpeg)
-                                    .is_some_and(|(w, h)| {
-                                        (w, h) == zsl_dims
-                                            || w.max(h) > preview_dims.0.max(preview_dims.1)
-                                    });
-                                if is_zsl {
-                                    if guard.total_preview_frames
-                                        >= u64::from(LIBCAMERA_SETTLE_FRAMES)
-                                    {
-                                        guard.zsl_seq = guard.zsl_seq.saturating_add(1);
-                                        guard.zsl_settled_at = Some(Instant::now());
-                                        guard.zsl_bytes = Some(Arc::new(jpeg));
-                                        condvar.notify_all();
-                                    }
-                                } else {
-                                    guard.total_preview_frames =
-                                        guard.total_preview_frames.saturating_add(1);
-                                    if guard.total_preview_frames
-                                        >= u64::from(LIBCAMERA_SETTLE_FRAMES)
-                                    {
-                                        guard.preview_seq = guard.preview_seq.saturating_add(1);
-                                        guard.preview_bytes = Some(Arc::new(jpeg));
-                                        condvar.notify_all();
-                                    }
-                                }
-                            }
+                        guard.total_preview_frames = guard.total_preview_frames.saturating_add(1);
+                        if guard.total_preview_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES) {
+                            let arc = Arc::new(jpeg);
+                            guard.preview_seq = guard.preview_seq.saturating_add(1);
+                            guard.preview_bytes = Some(Arc::clone(&arc));
+                            guard.zsl_seq = guard.zsl_seq.saturating_add(1);
+                            guard.zsl_settled_at = Some(Instant::now());
+                            guard.zsl_bytes = Some(arc);
+                            condvar.notify_all();
                         }
                     }
                 });
