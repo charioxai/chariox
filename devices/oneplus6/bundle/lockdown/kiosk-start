@@ -144,6 +144,9 @@ def visible_document(app):
     return None
 
 
+_RETRY_BACKOFF_SECS = (2, 5, 10, 15)
+
+
 def _is_loopback_http_url(uri):
     parsed = urlsplit(uri)
     return (
@@ -153,6 +156,48 @@ def _is_loopback_http_url(uri):
         and parsed.username is None
         and parsed.password is None
     )
+
+
+def _retry_delay_secs(failures):
+    idx = max(0, min(failures - 1, len(_RETRY_BACKOFF_SECS) - 1))
+    return _RETRY_BACKOFF_SECS[idx]
+
+
+def _refresh_local_ui_url(current_url, *, home=None, runner=subprocess.run):
+    """Mint a fresh single-use local-UI ticket and port from the phone's kernel on retry."""
+    if not _is_loopback_http_url(current_url):
+        return current_url
+    base_home = home if home is not None else os.environ.get("HOME", "")
+    ticket_bin = None
+    for name in ("chariox-kernel", "chariox-cli"):
+        cand = os.path.join(base_home, ".local", "bin", name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            ticket_bin = cand
+            break
+    if not ticket_bin:
+        return current_url
+    parsed = urlsplit(current_url)
+    query = parse_qs(parsed.query)
+    cmd = [ticket_bin, "--local-ui-ticket", "--url", "--kiosk"]
+    inset = query.get("top_inset", [""])[0]
+    if inset.isdecimal():
+        cmd.extend(["--top-inset", inset])
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return current_url
+    if proc.returncode != 0:
+        return current_url
+    fresh = (proc.stdout or "").strip()
+    if not _is_loopback_http_url(fresh):
+        return current_url
+    if query.get("local_wifi") == ["1"] and "local_wifi=1" not in urlsplit(fresh).query:
+        if "#" in fresh:
+            head, frag = fresh.split("#", 1)
+            fresh = f"{head}&local_wifi=1#{frag}"
+        else:
+            fresh = f"{fresh}&local_wifi=1"
+    return fresh
 
 
 def loaded(pid):
@@ -313,6 +358,7 @@ def destination_ready(result):
 
 
 def start(command):
+    command = list(command)
     window, box = splash()
     proximity = Proximity()
     screen = ScreenGuard()
@@ -326,13 +372,32 @@ def start(command):
     else:
         watcher = ToplevelWatcher(url)
     next_try = ready_since = deadline = 0
+    retry_failures = 0
+    needs_ticket_refresh = False
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
+    def refresh_url_if_needed():
+        nonlocal url, needs_ticket_refresh
+        if not needs_ticket_refresh:
+            return
+        needs_ticket_refresh = False
+        if not _is_loopback_http_url(url):
+            return
+        fresh = _refresh_local_ui_url(url)
+        if fresh != url:
+            url = fresh
+            if len(command) > 1 and command[1].startswith("--app="):
+                command[1] = f"--app={fresh}"
+            if watcher is not None:
+                watcher.url = fresh
+
     def manual(_button):
-        nonlocal next_try, probe, browser
+        nonlocal next_try, probe, browser, retry_failures, needs_ticket_refresh
         stop(probe)
         stop(browser)
         browser = probe = None
+        retry_failures = 0
+        needs_ticket_refresh = True
         next_try = 0
 
     panel = None
@@ -346,8 +411,10 @@ def start(command):
             box.show_all()
 
     def joined():
-        nonlocal next_try
+        nonlocal next_try, retry_failures, needs_ticket_refresh
         leave()
+        retry_failures = 0
+        needs_ticket_refresh = True
         next_try = 0
 
     def show():
@@ -364,7 +431,7 @@ def start(command):
     gesture = wifi_gesture(window, show)
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch, retry_failures, needs_ticket_refresh
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
@@ -404,7 +471,9 @@ def start(command):
             if status is False or now >= deadline:
                 stop(browser)
                 browser = None
-                next_try = now + 2
+                retry_failures += 1
+                needs_ticket_refresh = True
+                next_try = now + _retry_delay_secs(retry_failures)
         elif probe:
             if probe.poll() is not None:
                 result = probe.stdout.read()
@@ -420,12 +489,15 @@ def start(command):
                     deadline = now + 30
                     ready_since = 0
                 else:
-                    next_try = now + 2
+                    retry_failures += 1
+                    needs_ticket_refresh = True
+                    next_try = now + _retry_delay_secs(retry_failures)
                 probe = None
         elif now >= next_try:
             # One bounded GET, no cookies or redirects. Only Chromium follows login
             # redirects, with its normal managed policy and persistent profile.
             # Allow plain HTTP strictly for literal 127.0.0.1 local-UI URLs (no credentials).
+            refresh_url_if_needed()
             probe_url = url.split("#", 1)[0]
             probe_proto = "=http" if _is_loopback_http_url(url) else "=https"
             probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", probe_proto,
