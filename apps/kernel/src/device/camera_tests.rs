@@ -843,7 +843,8 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
             Some(tools),
             Duration::from_secs(10),
         )
-        .with_flash_leds(Vec::new());
+        .with_flash_leds(Vec::new())
+        .with_raw_isp_override(None);
         let camera = backend
             .discover_cameras()
             .unwrap()
@@ -998,6 +999,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
         Duration::from_secs(10),
     )
     .with_flash_leds(Vec::new())
+    .with_raw_isp_override(None)
     .with_viewfinder_idle(Duration::from_millis(1000));
     let camera = backend
         .discover_cameras()
@@ -1239,6 +1241,7 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
         Duration::from_secs(10),
     )
     .with_flash_leds(Vec::new())
+    .with_raw_isp_override(None)
     .with_viewfinder_idle(Duration::from_secs(10))
     .with_preview_timeout(Duration::from_millis(350));
     let camera = backend
@@ -1317,6 +1320,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
         Duration::from_secs(10),
     )
     .with_flash_leds(Vec::new())
+    .with_raw_isp_override(None)
     .with_viewfinder_idle(Duration::from_secs(10));
     let cameras = backend.discover_cameras().unwrap();
     let back = cameras
@@ -1774,6 +1778,7 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         Duration::from_secs(10),
     )
     .with_flash_leds(Vec::new())
+    .with_raw_isp_override(None)
     .with_viewfinder_idle(Duration::from_secs(10));
     let cameras = backend.discover_cameras().unwrap();
     let back = cameras
@@ -2002,6 +2007,7 @@ fn viewfinder_fast_path_skips_pw_dump_while_streaming_and_delivers_ready_frame()
         Duration::from_secs(10),
     )
     .with_flash_leds(Vec::new())
+    .with_raw_isp_override(None)
     .with_viewfinder_idle(Duration::from_secs(10));
 
     let back = backend
@@ -2086,6 +2092,7 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
             Duration::from_secs(10),
         )
         .with_flash_leds(Vec::new())
+        .with_raw_isp_override(None)
         .with_viewfinder_idle(Duration::from_secs(10)),
     );
     let controller = Arc::new(CameraController::with_backend(
@@ -2540,4 +2547,124 @@ fn non_libcamerasrc_oversized_preview_is_bounded_under_app_call_limit() {
         log.contains("jpegdec") && log.contains("width=360,height=640"),
         "expected bound_jpeg_bytes transcode on oversized non-libcamerasrc preview: {log}"
     );
+}
+
+#[test]
+fn oneplus6_raw_rgb_isp_streams_quad_bayer_colour_ipa_yaml_and_zsl_photo() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_media::jpeg_dimensions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-oneplus6-raw-isp");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let write_tool = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0");
+
+    // Pre-generate one 32x24 raw RGB24 frame on disk so the mock gst-launch-1.0 streams exact raw frames fast.
+    let raw_frame = temp.path().join("frame32x24.rgb");
+    let mut bytes = Vec::with_capacity(32 * 24 * 3);
+    for _ in 0..(32 * 24) {
+        bytes.extend_from_slice(&[42, 54, 30]);
+    }
+    std::fs::write(&raw_frame, &bytes).unwrap();
+    let args_file = temp.path().join("isp-args.txt");
+    let env_file = temp.path().join("isp-env.txt");
+    write_tool(
+        "gst-launch-1.0",
+        &format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\necho \"$@\" > '{}'\nprintf '%s' \"$LIBCAMERA_IPA_CONFIG_PATH\" > '{}'\ntrap 'exit 0' INT TERM\ni=0\nwhile [ \"$i\" -lt 16 ]; do\n  cat '{}'\n  i=$((i+1))\n  sleep 0.01\ndone",
+            args_file.display(),
+            env_file.display(),
+            raw_frame.display(),
+        ),
+    );
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_secs(10))
+    .with_raw_isp_override(Some((32, 24)));
+
+    let cameras = backend.discover_cameras().unwrap();
+    let front = cameras
+        .iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
+        .unwrap();
+
+    // 1. Viewfinder streams native raw RGB -> Rust ISP -> capped lightweight 360x640 preview JPEG.
+    let preview = backend
+        .preview_frame(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    assert_eq!((preview.width, preview.height), (360, 640));
+    assert_eq!(jpeg_dimensions(&preview.bytes), Some((360, 640)));
+
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        args.contains("video/x-raw,format=RGB,width=32,height=24 ! fdsink fd=1 sync=false"),
+        "expected raw RGB stdout pipeline without GStreamer Lanczos/jpegenc: {args}"
+    );
+    assert!(!args.contains("videoscale"), "{args}");
+    assert!(!args.contains("jpegenc"), "{args}");
+
+    let ipa_env = std::fs::read_to_string(&env_file).unwrap();
+    assert!(
+        ipa_env.contains("chariox-camera-ipa/simple"),
+        "expected LIBCAMERA_IPA_CONFIG_PATH to include materialized simple/ IPA dir: {ipa_env}"
+    );
+
+    // 2. ZSL still photo reuses the live raw-ISP viewfinder without tearing it down, encoding full 720x1280 on shutter.
+    let zsl_path = temp.path().join("zsl-front.jpg");
+    let zsl = backend
+        .capture_photo(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &zsl_path,
+        )
+        .unwrap();
+    assert_eq!((zsl.width, zsl.height), (720, 1280));
+    let saved = std::fs::read(&zsl_path).unwrap();
+    assert_eq!(jpeg_dimensions(&saved), Some((720, 1280)));
+
+    // 3. Cold still capture (after stopping viewfinder) also runs full 720x1280 raw-RGB ISP cleanly.
+    backend.stop_preview();
+    let cold_path = temp.path().join("cold-front.jpg");
+    let cold = backend
+        .capture_photo(
+            front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &cold_path,
+        )
+        .unwrap();
+    assert_eq!((cold.width, cold.height), (720, 1280));
+    let saved_cold = std::fs::read(&cold_path).unwrap();
+    assert_eq!(jpeg_dimensions(&saved_cold), Some((720, 1280)));
 }

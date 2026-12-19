@@ -23,6 +23,7 @@ mod bluetooth;
 mod bluetooth_tests;
 pub(crate) mod camera;
 mod camera_colour;
+mod camera_isp;
 mod camera_linux;
 mod camera_media;
 mod camera_mock;
