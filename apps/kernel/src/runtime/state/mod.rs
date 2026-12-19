@@ -284,6 +284,7 @@ pub(crate) struct KernelRuntimeState {
     in_flight_reads: Arc<in_flight_reads::InFlightReads>,
     leased_agent_operations: leased_agent_operations::LeasedAgentOperations,
     detached_workflow_provider_launches: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    assistant_prewarm_claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// Recovery operations this kernel life dispatched. One from an earlier life has no provider
     /// behind it any more, so restart recovery may supersede it instead of waiting for it.
     restart_recovery_dispatched: Arc<std::sync::Mutex<BTreeSet<String>>>,
@@ -760,6 +761,8 @@ mod prompt_dispatch;
 #[cfg(unix)]
 mod prompt_reload_hold;
 mod resource_register;
+#[cfg(test)]
+pub(crate) use assistants::arm_assistant_prewarm_prep_pause_for_test;
 pub(crate) use assistants::DEFAULT_ASSISTANT;
 mod room_pin;
 mod session_activity_owned_state;
@@ -1392,6 +1395,7 @@ impl KernelRuntimeState {
             in_flight_reads: Default::default(),
             leased_agent_operations: leased_agent_operations::LeasedAgentOperations::default(),
             detached_workflow_provider_launches: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            assistant_prewarm_claims: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             restart_recovery_dispatched: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             unknown_peer_follows: Default::default(),
             peer_spawns_in_flight: Default::default(),

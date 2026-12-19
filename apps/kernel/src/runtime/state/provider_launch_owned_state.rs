@@ -316,6 +316,9 @@ impl KernelRuntimeOwnedState {
             .map(|agent| self.agent_moves.execution_session(&session, agent))
             .transpose()?
             .unwrap_or(session);
+        if session.assistant().is_some() {
+            request = request.with_assistant();
+        }
         let config = self.config_projection.snapshot();
         let agent = request
             .agent_id
