@@ -2,8 +2,11 @@
 //! Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
 use super::camera::{CameraBackend, CaptureOutput};
-use super::camera_colour::SensorColourProfile;
-use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
+use super::camera_colour::{RawIspSpec, SensorColourProfile};
+use super::camera_isp::{
+    preview_isp_dimensions, process_raw_rgb_photo_jpeg, IspPipelineConfig, IspTemporalState,
+};
+use super::camera_viewfinder::{StreamFailure, StreamMode, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use serde_json::Value;
@@ -82,6 +85,8 @@ pub(crate) struct LinuxCameraBackend {
     viewfinder: ViewfinderStream,
     /// Deadline for one viewfinder picture (startup or fresh frame after a mid-stream stall).
     preview_timeout: Duration,
+    #[cfg(test)]
+    raw_isp_override: Option<Option<(u32, u32)>>,
 }
 
 impl LinuxCameraBackend {
@@ -100,7 +105,15 @@ impl LinuxCameraBackend {
             libcamerasrc: std::sync::OnceLock::new(),
             viewfinder: ViewfinderStream::new(VIEWFINDER_IDLE),
             preview_timeout: PREVIEW_TIMEOUT,
+            #[cfg(test)]
+            raw_isp_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_raw_isp_override(mut self, override_size: Option<(u32, u32)>) -> Self {
+        self.raw_isp_override = Some(override_size);
+        self
     }
 
     #[cfg(test)]
@@ -288,14 +301,33 @@ impl LinuxCameraBackend {
         )
     }
 
+    fn resolve_raw_isp_spec(&self, colour: &SensorColourProfile) -> Option<RawIspSpec> {
+        let spec = colour.raw_isp?;
+        #[cfg(test)]
+        if let Some(ov) = self.raw_isp_override {
+            let (w, h) = ov?;
+            return Some(RawIspSpec {
+                src_width: w,
+                src_height: h,
+                ..spec
+            });
+        }
+        Some(spec)
+    }
+
     fn build_stream_preview_cmd(
         &self,
         node: &LinuxCameraNode,
         libcamera_name: &str,
         resolution: CameraResolution,
         zoom_tenths: u16,
-    ) -> Command {
-        let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
+    ) -> (Command, StreamMode) {
+        let runtime_dir = self.effective_runtime_dir();
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            Some(libcamera_name),
+            runtime_dir.as_deref(),
+        );
         let mut args = vec![
             "libcamerasrc".to_owned(),
             format!("camera-name={libcamera_name}"),
@@ -310,25 +342,55 @@ impl LinuxCameraBackend {
             "max-size-buffers=2".into(),
             "leaky=downstream".into(),
         ]);
-        args.extend(build_transform_args(
-            node.device.rotation_degrees,
-            resolution,
-            zoom_tenths,
-            &colour,
-        ));
-        args.extend([
-            "!".into(),
-            "jpegenc".into(),
-            "quality=78".into(),
-            "!".into(),
-            "fdsink".into(),
-            "fd=1".into(),
-            "sync=false".into(),
-        ]);
+        let mode = if let Some(spec) = self.resolve_raw_isp_spec(&colour) {
+            let (preview_width, preview_height) =
+                preview_isp_dimensions(resolution.width, resolution.height);
+            args.extend([
+                "!".into(),
+                format!(
+                    "video/x-raw,format=RGB,width={},height={}",
+                    spec.src_width, spec.src_height
+                ),
+                "!".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+                "sync=false".into(),
+            ]);
+            StreamMode::RawRgbIsp(IspPipelineConfig {
+                src_width: spec.src_width,
+                src_height: spec.src_height,
+                preview_width,
+                preview_height,
+                photo_width: resolution.width,
+                photo_height: resolution.height,
+                rotation_degrees: node.device.rotation_degrees,
+                zoom_tenths,
+                preview_jpeg_quality: 74,
+                photo_jpeg_quality: 85,
+                mode: spec.mode,
+            })
+        } else {
+            args.extend(build_transform_args(
+                node.device.rotation_degrees,
+                resolution,
+                zoom_tenths,
+                &colour,
+            ));
+            args.extend([
+                "!".into(),
+                "jpegenc".into(),
+                "quality=78".into(),
+                "!".into(),
+                "fdsink".into(),
+                "fd=1".into(),
+                "sync=false".into(),
+            ]);
+            StreamMode::Jpeg
+        };
         let mut cmd = self.command("gst-launch-1.0");
         colour.apply_to_command(&mut cmd);
         cmd.arg("-q").arg("-e").args(&args);
-        cmd
+        (cmd, mode)
     }
 
     /// A viewfinder picture from the session's `libcamerasrc` pipeline, streaming JPEGs over stdout (`fdsink fd=1`)
@@ -374,13 +436,15 @@ impl LinuxCameraBackend {
             Ok(bytes) => {
                 self.mark_delivered(&node.device.id);
                 let (bytes, out_res) = self.bound_preview_bytes(bytes, resolution);
+                let (out_w, out_h) = super::camera_media::jpeg_dimensions(bytes.as_ref())
+                    .unwrap_or((out_res.width, out_res.height));
                 let size_bytes = bytes.len() as u64;
                 Ok(CaptureOutput {
                     bytes,
                     size_bytes,
                     mime_type: "image/jpeg".into(),
-                    width: out_res.width,
-                    height: out_res.height,
+                    width: out_w,
+                    height: out_h,
                     duration_ms: None,
                 })
             }
@@ -432,6 +496,67 @@ impl LinuxCameraBackend {
             })
     }
 
+    fn run_raw_isp_photo(
+        &self,
+        node: &LinuxCameraNode,
+        libcamera_name: &str,
+        colour: &SensorColourProfile,
+        cfg: IspPipelineConfig,
+        output_path: &Path,
+        timeout: Duration,
+    ) -> Result<u64, DaemonError> {
+        let mut args = vec![
+            "libcamerasrc".to_owned(),
+            format!("camera-name={libcamera_name}"),
+        ];
+        args.extend(colour.source_properties().iter().cloned());
+        args.extend([
+            "!".into(),
+            "identity".into(),
+            format!("eos-after={LIBCAMERA_SETTLE_FRAMES}"),
+            "!".into(),
+            "queue".into(),
+            "max-size-buffers=2".into(),
+            "leaky=downstream".into(),
+            "!".into(),
+            format!(
+                "video/x-raw,format=RGB,width={},height={}",
+                cfg.src_width, cfg.src_height
+            ),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=false".into(),
+        ]);
+        let mut cmd = self.command("gst-launch-1.0");
+        colour.apply_to_command(&mut cmd);
+        cmd.arg("-q").arg("-e").args(&args);
+        let raw_frame = match run_command_last_raw_frame(cmd, cfg.raw_frame_bytes(), timeout) {
+            Ok(frame) => frame,
+            Err(detail) => {
+                let stalled = detail == TIMED_OUT;
+                if stalled {
+                    self.mark_stalled(&node.device.id);
+                }
+                self.expire_node_list();
+                return Err(capture_failure("photo", node, &detail, stalled));
+            }
+        };
+        let mut state = IspTemporalState::default();
+        let jpeg = process_raw_rgb_photo_jpeg(&raw_frame, &cfg, &mut state).ok_or_else(|| {
+            capture_failure(
+                "photo",
+                node,
+                "ISP failed to encode raw camera frame",
+                false,
+            )
+        })?;
+        write_photo_atomic(output_path, &jpeg)
+            .map_err(|error| capture_failure("photo", node, &error.to_string(), false))?;
+        self.mark_delivered(&node.device.id);
+        Ok(jpeg.len() as u64)
+    }
+
     fn run_gstreamer_photo(
         &self,
         node: &LinuxCameraNode,
@@ -440,7 +565,35 @@ impl LinuxCameraBackend {
         output_path: &Path,
         timeout: Duration,
     ) -> Result<u64, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let runtime_dir = self.effective_runtime_dir();
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            node.libcamera_name.as_deref(),
+            runtime_dir.as_deref(),
+        );
+        if self.libcamerasrc_installed() {
+            if let (Some(name), Some(spec)) = (
+                node.libcamera_name.as_deref(),
+                self.resolve_raw_isp_spec(&colour),
+            ) {
+                let (preview_width, preview_height) =
+                    preview_isp_dimensions(resolution.width, resolution.height);
+                let cfg = IspPipelineConfig {
+                    src_width: spec.src_width,
+                    src_height: spec.src_height,
+                    preview_width,
+                    preview_height,
+                    photo_width: resolution.width,
+                    photo_height: resolution.height,
+                    rotation_degrees: node.device.rotation_degrees,
+                    zoom_tenths,
+                    preview_jpeg_quality: 74,
+                    photo_jpeg_quality: 85,
+                    mode: spec.mode,
+                };
+                return self.run_raw_isp_photo(node, name, &colour, cfg, output_path, timeout);
+            }
+        }
         let mut args = build_source_args(node, 4, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
@@ -492,7 +645,12 @@ impl LinuxCameraBackend {
         duration_seconds: u8,
         output_path: &Path,
     ) -> Result<u64, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let runtime_dir = self.effective_runtime_dir();
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            node.libcamera_name.as_deref(),
+            runtime_dir.as_deref(),
+        );
         let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
         let mut args = build_source_args(node, frames, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
@@ -630,14 +788,16 @@ impl CameraBackend for LinuxCameraBackend {
         if bytes.len() > super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
             return None;
         }
+        let (out_w, out_h) = super::camera_media::jpeg_dimensions(bytes.as_ref())
+            .unwrap_or((preview_res.width, preview_res.height));
         self.mark_delivered(&node.device.id);
         let size_bytes = bytes.len() as u64;
         Some(CaptureOutput {
             bytes,
             size_bytes,
             mime_type: "image/jpeg".into(),
-            width: preview_res.width,
-            height: preview_res.height,
+            width: out_w,
+            height: out_h,
             duration_ms: None,
         })
     }
@@ -1317,4 +1477,77 @@ pub(crate) fn run_command_bounded(
         stdout,
         stderr,
     })
+}
+
+/// Stream fixed-size raw RGB frames from `cmd`'s stdout until EOF, retaining only the last complete
+/// frame in a single reusable buffer so cold still capture never holds multiple 26 MiB frames in RAM.
+fn run_command_last_raw_frame(
+    mut cmd: Command,
+    frame_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    use crate::runtime::bounded_process::BoundedChildExt;
+    use std::io::Read;
+
+    if frame_bytes == 0 {
+        return Err("Invalid empty raw camera frame size".to_owned());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("Could not start camera tool: {error}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_reader = std::thread::spawn(move || -> Option<Vec<u8>> {
+        let mut pipe = stdout_pipe.take()?;
+        let mut buf = vec![0u8; frame_bytes];
+        let mut last = vec![0u8; frame_bytes];
+        let mut got_any = false;
+        while pipe.read_exact(&mut buf).is_ok() {
+            std::mem::swap(&mut last, &mut buf);
+            got_any = true;
+        }
+        got_any.then_some(last)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    stop_gracefully(&mut child);
+                    break Err(TIMED_OUT.to_string());
+                }
+                let poll = if started.elapsed() < Duration::from_millis(200) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(25)
+                };
+                std::thread::sleep(poll);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.bounded_wait();
+                break Err(format!("Could not monitor camera tool: {error}"));
+            }
+        }
+    };
+
+    let last_frame = stdout_reader.join().ok().flatten();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let status = status?;
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&stderr).trim().to_owned());
+    }
+    last_frame.ok_or_else(|| "camera pipeline ended before emitting a complete raw frame".into())
 }

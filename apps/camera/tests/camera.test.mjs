@@ -54,6 +54,29 @@ test('apps/camera UI styles follow APP_THEME_CONTRACT (--chariox-* tokens and da
   }
 });
 
+test('apps/camera hides viewfinder <img> whenever no active frame is streaming', () => {
+  const html = fs.readFileSync(path.join(cameraDir, 'ui/index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(cameraDir, 'ui/styles.css'), 'utf8');
+  const js = fs.readFileSync(path.join(cameraDir, 'ui/app.mjs'), 'utf8');
+
+  assert.match(
+    html,
+    /<img[^>]*id="viewfinder-img"[^>]*class="[^"]*\bhidden\b[^"]*"/,
+    'viewfinder-img must start hidden before the first frame arrives',
+  );
+  assert.ok(
+    css.includes('.viewfinder-img:not([src])') &&
+      css.includes('.viewfinder-img[src=""]') &&
+      css.includes('.viewfinder-stage:has(.viewfinder-empty:not(.hidden)) .viewfinder-img'),
+    'styles.css must hide viewfinder-img when src is empty/missing or viewfinder-empty is shown',
+  );
+  assert.ok(
+    js.includes("el('viewfinder-img').classList.add('hidden')") &&
+      js.includes("el('viewfinder-img').removeAttribute('src')"),
+    'app.mjs error paths must hide viewfinder-img and clear src so no broken-image icon renders',
+  );
+});
+
 test('scripts/pack-builtin-camera.mjs bundles a self-contained App view stage', () => {
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-camera-stage-test-'));
   try {

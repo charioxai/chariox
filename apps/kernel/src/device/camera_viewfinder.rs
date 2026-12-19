@@ -4,6 +4,9 @@
 //! running and parsing its stdout JPEG stream into a 1-slot latest-frame `Condvar` buffer eliminates disk I/O, temp
 //! folders, and 50 ms polling sleeps while preserving serialized teardown, idle reaping, mid-stream stall detection,
 //! and Linux `PR_SET_PDEATHSIG(SIGINT)` orphan protection.
+use super::camera_isp::{
+    process_raw_rgb_photo_jpeg, process_raw_rgb_preview_jpeg, IspPipelineConfig, IspTemporalState,
+};
 use super::camera_linux::{stop_gracefully, LIBCAMERA_SETTLE_FRAMES};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -19,14 +22,16 @@ const ZSL_FRESHNESS_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct FrameSlot {
-    /// Total JPEGs parsed since stream start; frames 1..=LIBCAMERA_SETTLE_FRAMES are skipped.
+    /// Total frames parsed since stream start; frames 1..=LIBCAMERA_SETTLE_FRAMES are skipped.
     total_frames: u64,
-    /// Monotonic sequence number of the latest settled JPEG (`>= 1` once settled).
+    /// Monotonic sequence number of the latest settled frame (`>= 1` once settled).
     settled_seq: u64,
     /// Timestamp when the current `settled_seq` frame arrived.
     settled_at: Option<Instant>,
-    /// Latest settled JPEG bytes.
+    /// Latest settled preview JPEG bytes (fast <=360x640 on OnePlus 6 RawRgbIsp).
     bytes: Option<Arc<Vec<u8>>>,
+    /// Latest settled raw RGB buffer + ISP config/EMA state for on-demand full-resolution ZSL shutter.
+    latest_raw: Option<(Arc<Vec<u8>>, IspPipelineConfig, IspTemporalState)>,
     /// True once stdout reaches EOF or the session shuts down.
     closed: bool,
 }
@@ -54,6 +59,16 @@ impl Session {
             let _ = owner.join();
         }
     }
+}
+
+/// How the viewfinder child's stdout stream is framed and converted into JPEG bytes.
+#[derive(Debug, Clone)]
+pub(crate) enum StreamMode {
+    /// Standard camera: `gst-launch-1.0` emits complete JPEGs over stdout (`jpegenc ! fdsink fd=1`).
+    Jpeg,
+    /// Uncalibrated OnePlus 6 sensor: `gst-launch-1.0` streams native raw `RGB24` frames over stdout
+    /// (`video/x-raw,format=RGB,width=W,height=H ! fdsink fd=1`), processed in memory by `camera_isp`.
+    RawRgbIsp(IspPipelineConfig),
 }
 
 #[derive(Debug)]
@@ -110,7 +125,7 @@ impl ViewfinderStream {
 
     /// Start the viewfinder pipeline for `key` in the background without waiting for `LIBCAMERA_SETTLE_FRAMES`,
     /// so sensor startup and auto-exposure settle overlap with UI/RPC work after Camera open or shutter capture.
-    pub(crate) fn warm(&self, key: &str, build_command: impl FnOnce() -> Command) {
+    pub(crate) fn warm(&self, key: &str, build_command: impl FnOnce() -> (Command, StreamMode)) {
         let Ok(mut slot) = self.slot.lock() else {
             return;
         };
@@ -121,7 +136,7 @@ impl ViewfinderStream {
         &self,
         slot: &mut Option<Session>,
         key: &str,
-        build_command: impl FnOnce() -> Command,
+        build_command: impl FnOnce() -> (Command, StreamMode),
     ) -> Result<(), StreamFailure> {
         let running = slot
             .as_ref()
@@ -131,7 +146,7 @@ impl ViewfinderStream {
                 old.shut_down();
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mut cmd = build_command();
+            let (mut cmd, mode) = build_command();
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
             configure_pdeathsig(&mut cmd);
             let frames: SharedFrameBuffer =
@@ -141,7 +156,7 @@ impl ViewfinderStream {
             let (stop_tx, stop_rx) = mpsc::sync_channel(1);
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let owner = spawn_session_owner(
-                cmd,
+                (cmd, mode),
                 Arc::clone(&frames),
                 Arc::clone(&last_asked),
                 Arc::clone(&exited),
@@ -178,11 +193,11 @@ impl ViewfinderStream {
     }
 
     /// The newest settled JPEG frame newer than the last one delivered by this session, starting a session
-    /// (`build_command` returns the `gst-launch-1.0` command writing JPEGs to stdout) when none runs for `key`.
+    /// (`build_command` returns the `gst-launch-1.0` command and stdout stream mode) when none runs for `key`.
     pub(crate) fn latest_picture(
         &self,
         key: &str,
-        build_command: impl FnOnce() -> Command,
+        build_command: impl FnOnce() -> (Command, StreamMode),
         timeout: Duration,
     ) -> Result<Arc<Vec<u8>>, StreamFailure> {
         let (session_id, frames, last_asked, prev_seq) = {
@@ -292,7 +307,9 @@ impl ViewfinderStream {
         loop {
             touch_asked(&last_asked);
             if guard.settled_seq > min_seq {
-                if let Some(bytes) = guard.bytes.as_ref().map(Arc::clone) {
+                let raw_snapshot = guard.latest_raw.clone();
+                let preview_bytes = guard.bytes.as_ref().map(Arc::clone);
+                if raw_snapshot.is_some() || preview_bytes.is_some() {
                     let seq = guard.settled_seq;
                     drop(guard);
                     if let Ok(mut slot) = self.slot.lock() {
@@ -300,7 +317,21 @@ impl ViewfinderStream {
                             session.last_zsl_seq = seq;
                         }
                     }
-                    return Some(Ok(bytes));
+                    // On RawRgbIsp sessions, run full-resolution ISP + JPEG strictly on shutter tap,
+                    // never on every viewfinder frame, while reusing the live stream with zero teardown.
+                    if let Some((raw, cfg, mut isp_state)) = raw_snapshot {
+                        if let Some(full_jpeg) =
+                            process_raw_rgb_photo_jpeg(raw.as_ref(), &cfg, &mut isp_state)
+                        {
+                            return Some(Ok(Arc::new(full_jpeg)));
+                        }
+                    }
+                    if let Some(bytes) = preview_bytes {
+                        return Some(Ok(bytes));
+                    }
+                    return Some(Err(StreamFailure::Failed(
+                        "failed to encode captured camera frame".into(),
+                    )));
                 }
             }
             if guard.closed {
@@ -400,7 +431,7 @@ fn configure_pdeathsig(cmd: &mut Command) {
 /// Spawn a session-lived owner thread that spawns `cmd`, feeds its stdout JPEG stream into `frames`, monitors it
 /// for stop requests, idle timeout, or early exit, and owns `stop_gracefully`. Only this thread ever touches `Child`.
 fn spawn_session_owner(
-    mut cmd: Command,
+    (mut cmd, mode): (Command, StreamMode),
     frames: SharedFrameBuffer,
     last_asked: Arc<Mutex<Instant>>,
     exited: Arc<AtomicBool>,
@@ -427,7 +458,12 @@ fn spawn_session_owner(
                 let reader_frames = Arc::clone(&frames);
                 std::thread::Builder::new()
                     .name("camera-viewfinder-reader".into())
-                    .spawn(move || pump_jpeg_stdout(stdout, reader_frames))
+                    .spawn(move || match mode {
+                        StreamMode::Jpeg => pump_jpeg_stdout(stdout, reader_frames),
+                        StreamMode::RawRgbIsp(cfg) => {
+                            pump_raw_rgb_stdout(stdout, reader_frames, cfg)
+                        }
+                    })
                     .ok()
             });
             let mut already_exited = false;
@@ -462,6 +498,19 @@ fn spawn_session_owner(
         .map_err(|error| StreamFailure::Failed(error.to_string()))
 }
 
+fn publish_settled_jpeg(frames: &SharedFrameBuffer, jpeg: Vec<u8>) {
+    let (lock, condvar) = &**frames;
+    if let Ok(mut guard) = lock.lock() {
+        guard.total_frames = guard.total_frames.saturating_add(1);
+        if guard.total_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES) {
+            guard.settled_seq = guard.settled_seq.saturating_add(1);
+            guard.settled_at = Some(Instant::now());
+            guard.bytes = Some(Arc::new(jpeg));
+            condvar.notify_all();
+        }
+    }
+}
+
 fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
     let mut extractor = JpegFrameExtractor::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -469,18 +518,115 @@ fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
         match stdout.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                extractor.push(&chunk[..n], |jpeg| {
-                    let (lock, condvar) = &*frames;
-                    if let Ok(mut guard) = lock.lock() {
-                        guard.total_frames = guard.total_frames.saturating_add(1);
-                        if guard.total_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES) {
-                            guard.settled_seq = guard.settled_seq.saturating_add(1);
-                            guard.settled_at = Some(Instant::now());
-                            guard.bytes = Some(Arc::new(jpeg));
-                            condvar.notify_all();
-                        }
-                    }
+                extractor.push(&chunk[..n], |jpeg| publish_settled_jpeg(&frames, jpeg));
+            }
+        }
+    }
+    mark_frames_closed(&frames);
+}
+
+/// Accumulating-deadline preview frame pacer preserving fractional phase across sensor arrivals so
+/// 22 fps (`45 ms`) input encodes at ~16 fps and 15–16 fps input never drops frames due to encode time.
+struct PreviewPacer {
+    interval: Duration,
+    next_due: Option<Instant>,
+}
+
+impl PreviewPacer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_due: None,
+        }
+    }
+
+    fn should_encode(&mut self, arrived_at: Instant) -> bool {
+        match self.next_due {
+            None => {
+                self.next_due = Some(arrived_at + self.interval);
+                true
+            }
+            Some(due) if arrived_at < due => false,
+            Some(due) => {
+                let advanced = due + self.interval;
+                // Preserve bounded 1-interval credit under V4L2/pipe jitter so 15 fps +-5 ms never
+                // phase-locks to half rate; only snap forward after a real (>2-interval) stall.
+                self.next_due = Some(if arrived_at > advanced + self.interval {
+                    arrived_at + self.interval
+                } else {
+                    advanced.max(arrived_at)
                 });
+                true
+            }
+        }
+    }
+}
+
+fn pump_raw_rgb_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, cfg: IspPipelineConfig) {
+    let frame_bytes = cfg.raw_frame_bytes();
+    if frame_bytes == 0 {
+        mark_frames_closed(&frames);
+        return;
+    }
+    let mut spare_raw = Arc::new(vec![0u8; frame_bytes]);
+    let mut preview_rgb_scratch = Vec::new();
+    let mut isp_state = IspTemporalState::default();
+    let mut seen_frames = 0u64;
+    // Cap preview ISP/JPEG rate at ~16 fps using an accumulating deadline anchored to frame arrival
+    // so 22 fps sensors hold ~16 fps (not 11 fps) while still refreshing `latest_raw` for ZSL shutter taps.
+    const MIN_PREVIEW_INTERVAL: Duration = Duration::from_millis(62);
+    let mut pacer = PreviewPacer::new(MIN_PREVIEW_INTERVAL);
+    loop {
+        let buf = Arc::make_mut(&mut spare_raw);
+        if stdout.read_exact(buf).is_err() {
+            break;
+        }
+        let arrived_at = Instant::now();
+        seen_frames = seen_frames.saturating_add(1);
+        if seen_frames < u64::from(LIBCAMERA_SETTLE_FRAMES) {
+            let (lock, _) = &*frames;
+            if let Ok(mut guard) = lock.lock() {
+                guard.total_frames = seen_frames;
+            }
+            continue;
+        }
+        if !pacer.should_encode(arrived_at) {
+            let (lock, _) = &*frames;
+            if let Ok(mut guard) = lock.lock() {
+                guard.total_frames = seen_frames;
+                let prev =
+                    guard
+                        .latest_raw
+                        .replace((Arc::clone(&spare_raw), cfg, isp_state.clone()));
+                drop(guard);
+                if let Some((old_arc, _, _)) = prev {
+                    spare_raw = old_arc;
+                }
+            }
+            continue;
+        }
+        if let Some(jpeg) = process_raw_rgb_preview_jpeg(
+            spare_raw.as_ref(),
+            &cfg,
+            &mut isp_state,
+            &mut preview_rgb_scratch,
+        ) {
+            let (lock, condvar) = &*frames;
+            if let Ok(mut guard) = lock.lock() {
+                guard.total_frames = seen_frames;
+                guard.settled_seq = guard.settled_seq.saturating_add(1);
+                guard.settled_at = Some(Instant::now());
+                guard.bytes = Some(Arc::new(jpeg));
+                let prev =
+                    guard
+                        .latest_raw
+                        .replace((Arc::clone(&spare_raw), cfg, isp_state.clone()));
+                drop(guard);
+                // Recycle the previous raw buffer when no ZSL shutter holds it (zero steady-state alloc).
+                if let Some((old_arc, _, _)) = prev {
+                    spare_raw = old_arc;
+                }
+                condvar.notify_all();
             }
         }
     }
@@ -669,5 +815,86 @@ mod tests {
             extractor.push(chunk, |f| got.push(f));
         }
         assert_eq!(got, vec![frame1, frame2]);
+    }
+
+    #[test]
+    fn preview_pacer_preserves_at_least_15_fps_on_22_fps_and_15_fps_cadences() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(62);
+
+        // 22 fps input (45.455 ms period over 10 s = 220 frames) must hold >= 15 fps (~16.1 fps),
+        // never halving to ~11 fps from encode-completion reset aliasing.
+        let mut pacer_22 = PreviewPacer::new(interval);
+        let encoded_22 = (0..220u64)
+            .filter(|&i| pacer_22.should_encode(base + Duration::from_micros(i * 45_455)))
+            .count();
+        assert!(
+            (150..=170).contains(&encoded_22),
+            "expected ~16 fps (150..=170 over 10 s) on 22 fps input, got {encoded_22}"
+        );
+
+        // 15.5 fps input (64.516 ms period over 10 s = 155 frames) must pass every frame through.
+        let mut pacer_15 = PreviewPacer::new(interval);
+        let encoded_15 = (0..155u64)
+            .filter(|&i| pacer_15.should_encode(base + Duration::from_micros(i * 64_516)))
+            .count();
+        assert_eq!(encoded_15, 155, "15.5 fps sensor should drop zero frames");
+
+        // 15 fps input (66.667 ms period) with alternating +-5 ms V4L2/pipe jitter must keep all 150 frames
+        // instead of phase-locking to ~8 fps across a discontinuous deadline snap.
+        let mut pacer_15_jitter = PreviewPacer::new(interval);
+        let encoded_15_jitter = (0..150u64)
+            .filter(|&i| {
+                let nom_us = i * 66_667;
+                let t_us = if i == 0 {
+                    0
+                } else if i % 2 == 1 {
+                    nom_us + 5_000
+                } else {
+                    nom_us - 5_000
+                };
+                pacer_15_jitter.should_encode(base + Duration::from_micros(t_us))
+            })
+            .count();
+        assert_eq!(
+            encoded_15_jitter, 150,
+            "15 fps +-5 ms jitter should keep all 150 frames, got {encoded_15_jitter}"
+        );
+
+        // 22 fps input with alternating +-15 ms jitter must still hold >= 15 fps over 10 s.
+        let mut pacer_22_jitter = PreviewPacer::new(interval);
+        let encoded_22_jitter = (0..220u64)
+            .filter(|&i| {
+                let nom_us = i * 45_455;
+                let t_us = if i == 0 {
+                    0
+                } else if i % 2 == 1 {
+                    nom_us + 15_000
+                } else {
+                    nom_us - 15_000
+                };
+                pacer_22_jitter.should_encode(base + Duration::from_micros(t_us))
+            })
+            .count();
+        assert!(
+            (150..=170).contains(&encoded_22_jitter),
+            "22 fps +-15 ms jitter should hold >= 15 fps (150..=170 over 10 s), got {encoded_22_jitter}"
+        );
+
+        // 30 fps input (33.333 ms period over 10 s = 300 frames) caps smoothly near ~16 fps.
+        let mut pacer_30 = PreviewPacer::new(interval);
+        let encoded_30 = (0..300u64)
+            .filter(|&i| pacer_30.should_encode(base + Duration::from_micros(i * 33_333)))
+            .count();
+        assert!(
+            (150..=170).contains(&encoded_30),
+            "expected ~16 fps on 30 fps input, got {encoded_30}"
+        );
+
+        // After a long stall (500 ms), resume cleanly without encoding a back-to-back burst.
+        let mut pacer_stall = PreviewPacer::new(interval);
+        assert!(pacer_stall.should_encode(base));
+        assert!(pacer_stall.should_encode(base + Duration::from_millis(500)));
+        assert!(!pacer_stall.should_encode(base + Duration::from_millis(520)));
     }
 }
