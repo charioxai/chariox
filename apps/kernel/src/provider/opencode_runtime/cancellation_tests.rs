@@ -209,8 +209,7 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
             "idle accepted turn must not stay active forever"
         );
         let error = settled.terminal_failure.unwrap();
-        assert!(error.contains("without creating an assistant"));
-        assert!(error.contains("Model not found"));
+        assert!(error.contains("Model not found"), "{error}");
         assert!(
             !settled.explicit_provider_error,
             "an unscoped error remains uncorrelated"

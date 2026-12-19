@@ -1805,6 +1805,17 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
                 return Ok(outcome);
             }
+            // Record durable prompt settlement before clearing the active prompt so readers
+            // observing the prompt end via lock-free prompt state already see its settlement row.
+            self.record_projected_prompt_settlement(
+                session_id,
+                agent_id,
+                &active_prompt,
+                &projected_provider_run_id,
+                projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),
+                projected_termination.clone(),
+                projected_failure.clone(),
+            );
             // Completion is the worker's stop acknowledgement. Preserve the
             // home cancellation intent instead of turning that receipt into success.
             let completed = if intentionally_cancelled {
@@ -1819,15 +1830,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 self.app
                     .prompt_owner_complete_active_prompt_only(session_id, agent_id)?
             };
-            self.record_projected_prompt_settlement(
-                session_id,
-                agent_id,
-                &active_prompt,
-                &projected_provider_run_id,
-                projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),
-                projected_termination.clone(),
-                projected_failure.clone(),
-            );
             // A matching worker completion settles the same flow-control turn
             // started by native prompt projection. Clear it before publishing
             // the home snapshot, otherwise completed prompts remain WORKING.

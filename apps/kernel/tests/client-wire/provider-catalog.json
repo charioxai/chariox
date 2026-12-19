@@ -255,7 +255,7 @@
               }
             }
           },
-          "name": "Claude -p",
+          "name": "Claude",
           "remote_machine_aliases": []
         },
         {
@@ -511,7 +511,7 @@
               }
             }
           },
-          "name": "Claude headless",
+          "name": "Claude interactive",
           "remote_machine_aliases": []
         }
       ],

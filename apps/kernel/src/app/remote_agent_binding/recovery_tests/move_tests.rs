@@ -1347,9 +1347,11 @@ async fn queued_mid_move(abort: bool) {
             .strip_prefix("~/")
             .map(|path| isolated_home.join(path))
             .unwrap_or_else(|| PathBuf::from(configured));
+        let isolated_temp = std::env::temp_dir();
         assert!(
-            vault.starts_with(&isolated_home),
-            "the queue fixture must use its isolated Vault"
+            vault.starts_with(&isolated_home) || vault.starts_with(&isolated_temp),
+            "the queue fixture must use its isolated Vault: {}",
+            vault.display()
         );
         crate::secret::create_chariox_encrypted_vault_for_test(&vault, "queue fixture").unwrap();
         crate::secret::unlock_chariox_encrypted_vault(

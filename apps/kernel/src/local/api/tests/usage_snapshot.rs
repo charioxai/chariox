@@ -131,6 +131,7 @@ fn usage_snapshot_preserves_observed_windows_credits_and_account_ownership() {
         .unwrap();
     let mut expected = expected;
     expected["profile_id"] = serde_json::json!(profile.profile_id);
+    expected["management_url"] = serde_json::json!("https://chatgpt.com/codex/settings/usage");
     assert_eq!(serde_json::to_value(&account.usage).unwrap(), expected);
 }
 

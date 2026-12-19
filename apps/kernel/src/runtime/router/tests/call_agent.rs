@@ -3611,8 +3611,21 @@ fn call_agent_stall_handoff_uses_plain_words_and_no_duplicate_raw_notice() {
 
     // Decline takeover so we also verify the unanswered call summary uses plain words.
     rig.answer_card("call_hand_over", "decline");
-    rig.until("call ends after nobody takes it", || {
-        rig.open_calls().is_empty()
+    rig.until("call ends and records unanswered summary", || {
+        if !rig.open_calls().is_empty() {
+            return false;
+        }
+        let CallResult::History { calls } = rig.call(CallCommand::History {
+            before_ms: None,
+            limit: 5,
+        }) else {
+            return false;
+        };
+        calls
+            .into_iter()
+            .find(|call| call.call_id == ringing.call_id)
+            .and_then(|call| call.audit.summary)
+            .is_some()
     });
     let CallResult::History { calls } = rig.call(CallCommand::History {
         before_ms: None,

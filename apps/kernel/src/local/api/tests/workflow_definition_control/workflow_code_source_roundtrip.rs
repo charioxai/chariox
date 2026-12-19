@@ -29,8 +29,9 @@ impl WorkflowCodeRebuildActivityFixture {
             LocalDaemonResponse::SessionCreated { session, .. } => session,
             other => panic!("unexpected session response: {other:?}"),
         };
-        let source = format!(
-            r#"
+        let make_source = |enabled: bool| {
+            format!(
+                r#"
 workflow.define({{ alias: "rebuild_activity" }})
 const worker = workflow.node({{
   handle: "worker",
@@ -41,11 +42,13 @@ workflow.queue({{
   handle: "pending",
   alias: "default",
   priority: 0,
-  enabled: {source_queue_enabled}
+  enabled: {enabled}
 }})
 workflow.endpoint(worker, {{ handle: "entry", alias: "entry" }})
 "#
-        );
+            )
+        };
+        let source = make_source(source_queue_enabled);
         let applied = harness
             .dispatch(LocalDaemonRequest::ApplyWorkflowCode(
                 crate::local::ApplyWorkflowCodeRequest {
@@ -62,6 +65,79 @@ workflow.endpoint(worker, {{ handle: "entry", alias: "entry" }})
             LocalDaemonResponse::WorkflowCodeApplied { result, .. } => result.apply,
             other => panic!("unexpected workflow-code apply response: {other:?}"),
         };
+        harness
+            .dispatch(LocalDaemonRequest::UpdateWorkflowPromptQueue(
+                UpdateWorkflowPromptQueueRequest {
+                    session_id: session.id().to_string(),
+                    workflow_ref: Some(report.workflow_id.clone()),
+                    queue_ref: report.queue_ids["pending"].clone(),
+                    alias: None,
+                    priority: None,
+                    enabled: Some(false),
+                },
+            ))
+            .expect("activity fixture queue should disable before enqueue");
+        harness
+            .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+                InvokeWorkflowEndpointRequest {
+                    session_id: session.id().to_string(),
+                    workflow_ref: report.workflow_id.clone(),
+                    endpoint_ref: report.endpoint_ids["entry"].clone(),
+                    prompt: Some("preserve this queued prompt".to_string()),
+                    queue_ref: Some(report.queue_ids["pending"].clone()),
+                    publication_invocation: None,
+                },
+            ))
+            .expect("activity fixture prompt should enqueue while disabled");
+        if current_queue_enabled {
+            // Enable the non-empty queue without dispatching the queued prompt
+            // (UpdateWorkflowPromptQueue now starts eligible queued invocations).
+            let enable_artifact_name = format!("rebuild-activity-{label}-enable");
+            harness
+                .dispatch(LocalDaemonRequest::CreateWorkflowCodeArtifact(
+                    crate::local::CreateWorkflowCodeArtifactRequest {
+                        session_id: session.id().to_string(),
+                        name: enable_artifact_name.clone(),
+                        language: crate::workflow_code::WorkflowCodeLanguage::JavaScript,
+                        node_path: node_path.display().to_string(),
+                        source: make_source(true),
+                    },
+                ))
+                .expect("activity fixture enable artifact should create");
+            let enable_revision = harness.with_app(|app| {
+                app.sessions()
+                    .resolve_workflow_ref(session.id(), &report.workflow_id)
+                    .expect("activity fixture workflow should resolve")
+                    .revision()
+            });
+            harness
+                .dispatch(LocalDaemonRequest::BindWorkflowCodeSource(
+                    crate::local::BindWorkflowCodeSourceRequest {
+                        session_id: session.id().to_string(),
+                        workflow_ref: report.workflow_id.clone(),
+                        artifact_name: enable_artifact_name,
+                        origin: crate::session::WorkflowCodeSourceOrigin::Authored,
+                        expected_workflow_revision: Some(enable_revision),
+                    },
+                ))
+                .expect("activity fixture enable source should bind");
+            let rebuild_revision = harness.with_app(|app| {
+                app.sessions()
+                    .resolve_workflow_ref(session.id(), &report.workflow_id)
+                    .expect("activity fixture workflow should resolve")
+                    .revision()
+            });
+            harness
+                .dispatch(LocalDaemonRequest::RebuildWorkflowCodeSource(
+                    crate::local::RebuildWorkflowCodeSourceRequest {
+                        session_id: session.id().to_string(),
+                        workflow_ref: report.workflow_id.clone(),
+                        expected_workflow_revision: rebuild_revision,
+                        confirm: true,
+                    },
+                ))
+                .expect("activity fixture queue should enable via rebuild without dispatch");
+        }
         let artifact_name = format!("rebuild-activity-{label}");
         harness
             .dispatch(LocalDaemonRequest::CreateWorkflowCodeArtifact(
@@ -91,44 +167,6 @@ workflow.endpoint(worker, {{ handle: "entry", alias: "entry" }})
                 },
             ))
             .expect("activity fixture source should bind");
-        harness
-            .dispatch(LocalDaemonRequest::UpdateWorkflowPromptQueue(
-                UpdateWorkflowPromptQueueRequest {
-                    session_id: session.id().to_string(),
-                    workflow_ref: Some(report.workflow_id.clone()),
-                    queue_ref: report.queue_ids["pending"].clone(),
-                    alias: None,
-                    priority: None,
-                    enabled: Some(false),
-                },
-            ))
-            .expect("activity fixture queue should disable before enqueue");
-        harness
-            .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
-                InvokeWorkflowEndpointRequest {
-                    session_id: session.id().to_string(),
-                    workflow_ref: report.workflow_id.clone(),
-                    endpoint_ref: report.endpoint_ids["entry"].clone(),
-                    prompt: Some("preserve this queued prompt".to_string()),
-                    queue_ref: Some(report.queue_ids["pending"].clone()),
-                    publication_invocation: None,
-                },
-            ))
-            .expect("activity fixture prompt should enqueue while disabled");
-        if current_queue_enabled {
-            harness
-                .dispatch(LocalDaemonRequest::UpdateWorkflowPromptQueue(
-                    UpdateWorkflowPromptQueueRequest {
-                        session_id: session.id().to_string(),
-                        workflow_ref: Some(report.workflow_id.clone()),
-                        queue_ref: report.queue_ids["pending"].clone(),
-                        alias: None,
-                        priority: None,
-                        enabled: Some(true),
-                    },
-                ))
-                .expect("activity fixture queue should enable after enqueue");
-        }
         Some(Self {
             harness,
             _workspace: workspace,

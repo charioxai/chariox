@@ -128,12 +128,12 @@ impl LockController {
         self.lock_runtime().persisted.pin_configured()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn is_screen_blanked(&self) -> bool {
         self.lock_runtime().screen_blanked
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn auto_lock_secs(&self) -> Option<u64> {
         let guard = self.lock_runtime();
         guard
@@ -245,7 +245,7 @@ impl LockController {
 
     /// Engages Chariox's PIN lock immediately on a hardware power-button short press or logind
     /// `PrepareForSleep(true)` transition. No-op when no PIN is configured or already locked.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_power_or_sleep(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();

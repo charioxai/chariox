@@ -39,7 +39,18 @@ async fn areas_report_the_services_this_phone_runs() {
     let tools = temp.path().join("bin");
     std::fs::create_dir_all(&tools).unwrap();
     for tool in ["pw-dump", "wpctl"] {
-        std::fs::write(tools.join(tool), "").unwrap();
+        let path = tools.join(tool);
+        let body = if tool == "pw-dump" {
+            "#!/bin/sh\nprintf '[]\\n'\n"
+        } else {
+            ""
+        };
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        if tool == "pw-dump" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     let services = DeviceServices::new(DeviceEnvironment {

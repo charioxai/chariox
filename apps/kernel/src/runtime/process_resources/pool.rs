@@ -1523,7 +1523,7 @@ fn sysstat_headroom_gates_the_typed_runaway_stop() {
         } => {
             assert_eq!(pid, 3);
             assert_eq!(limit_bytes, 56 * 1024 * MIB);
-            assert!(notice.contains("under memory pressure"));
+            assert!(notice.contains("short of memory"), "{notice}");
         }
         _ => panic!("expected the typed memory stop command"),
     }

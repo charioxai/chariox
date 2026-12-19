@@ -737,7 +737,11 @@ impl KernelRuntimeOwnedState {
             && self
                 .provider_store
                 .get_run_for_agent(session_id, prompt.target_agent_id())
-                .is_none();
+                .is_none()
+            && self.provider_store.list_runs().iter().any(|run| {
+                run.session_id() == session_id
+                    && run.agent_instance_id() == Some(prompt.target_agent_id())
+            });
         let promote_at_limit = !paused
             && self
                 .prompt_state_owner

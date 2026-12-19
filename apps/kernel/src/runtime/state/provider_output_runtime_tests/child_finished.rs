@@ -1463,7 +1463,10 @@ async fn usage_limit_stop_is_readable_and_messages_wait_for_recovery() {
             .await
             .unwrap();
         assert!(sent.ok, "{:?}", sent.payload);
-        assert_eq!(sent.payload["status"], "queued");
+        assert_eq!(
+            sent.payload["status"],
+            if urgent { "undelivered" } else { "queued" }
+        );
         assert_eq!(sent.payload["held"], true);
         let sequence = sent.payload["sequence"].as_u64().unwrap();
         for state in [

@@ -1367,6 +1367,9 @@ fn opencode_go_probe_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoProbe 
         Ok("500") => return status_only(OpenCodeGoUsage::Unavailable),
         _ => {}
     }
+    if cfg!(test) {
+        return status_only(OpenCodeGoUsage::Unavailable);
+    }
     let response = crate::outbound_dial::agent_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -1425,6 +1428,9 @@ pub(crate) fn opencode_console_key_accepted_by_zen(key: &str) -> bool {
             Ok("401" | "500") => return false,
             _ => {}
         },
+    }
+    if cfg!(test) {
+        return false;
     }
     crate::outbound_dial::agent_builder()
         .timeout(std::time::Duration::from_secs(10))

@@ -447,6 +447,32 @@ impl RuntimeSecretService {
         {
             return Ok(std::borrow::Cow::Borrowed(&credential.injection));
         }
+        let bound_http_origin = match &binding.target {
+            crate::config::VaultUseTarget::Site { origin: bound }
+                if is_http_injection(&credential.injection) =>
+            {
+                Some(bound.as_str())
+            }
+            crate::config::VaultUseTarget::HttpHeader { origin: bound, .. } => Some(bound.as_str()),
+            _ => binding
+                .extra_targets
+                .iter()
+                .find_map(|target| match target {
+                    crate::config::VaultUseTarget::HttpHeader { origin: bound, .. } => {
+                        Some(bound.as_str())
+                    }
+                    _ => None,
+                }),
+        };
+        if let Some(bound) = bound_http_origin {
+            return Err(secret_error(
+                "credential_policy",
+                format!(
+                    "credential `{}` is bound to {bound}, requested {origin}; add an http_header use with `vault uses add` via chariox.room.run_command (see chariox.commands.docs) or create a separate entry for this destination",
+                    credential.id
+                ),
+            ));
+        }
         Err(secret_error(
             "credential_policy",
             VaultKind::refusal_for(credential, UserCredentialUse::Http).unwrap_or_else(|| {

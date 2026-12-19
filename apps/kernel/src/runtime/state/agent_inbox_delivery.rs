@@ -1106,6 +1106,10 @@ impl KernelRuntimeState {
                         work.clone(),
                     )
                     .await?;
+                } else if matches!(wake_disposition(event, tasks), WakeDisposition::Hold) {
+                    // A wake held for its blocked task's Resume (for example after a declined
+                    // Vault unlock) must stay pending so Resume retries its answer once.
+                    return Ok(false);
                 } else {
                     // Non-message wakes must not be marked `"failed"` when their prompt settled as
                     // Blocked/Cancelled: `"expired"` retires the automatic wake while preserving

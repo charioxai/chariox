@@ -3168,7 +3168,9 @@ fn a_watched_process_still_wakes_its_agent_after_a_hot_reload() {
 }
 
 async fn codex_tools(record: &Path, name: &str, body: Value) -> Value {
-    std::fs::write(record.join(format!("mcp-{name}")), body.to_string()).unwrap();
+    let tmp = record.join(format!("mcp-{name}.tmp"));
+    std::fs::write(&tmp, body.to_string()).unwrap();
+    std::fs::rename(&tmp, record.join(format!("mcp-{name}"))).unwrap();
     let out = record.join(format!("mcp-{name}.out"));
     let deadline = Instant::now() + Duration::from_secs(60);
     while !out.exists() {

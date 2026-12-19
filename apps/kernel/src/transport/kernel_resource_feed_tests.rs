@@ -2320,6 +2320,12 @@ mod device {
             .await
             .unwrap();
 
+        let state = kernel.router.runtime_state();
+        let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+            "private-modem",
+        ));
+        state.set_messages_backend(backend.clone());
+
         // The locked device screen follows device_area(lock) (its scrubbed Inbox and Messages
         // watches are row 1156's).
         let (phone_inbox, mut phone_events) = kernel.feed();
@@ -2334,11 +2340,6 @@ mod device {
         let (_, body) = next_change(&mut phone_events).await;
         assert_eq!(body["snapshot"]["data"]["result"]["lock"]["locked"], true);
 
-        let state = kernel.router.runtime_state();
-        let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
-            "private-modem",
-        ));
-        state.set_messages_backend(backend.clone());
         let peer = "PrivateSender";
         let item = backend.push_incoming(peer, "private text", 1_700_000_010_000);
         let incoming = state

@@ -889,8 +889,13 @@ fn quiet_watch_backs_off_sampling_interval_when_idle() {
         "watch must produce an initial sample"
     );
 
-    // Wait past the initial full-cadence startup window (8 * 250 ms + ramp).
-    std::thread::sleep(Duration::from_secs(3));
+    // Wait past the initial full-cadence startup window (8 * 250 ms + ramp to coarse cadence).
+    std::thread::sleep(Duration::from_secs(4));
+    let baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
     let mut seen_sampled_at = std::collections::BTreeSet::new();
     let measure_until = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < measure_until {
@@ -898,6 +903,7 @@ fn quiet_watch_backs_off_sampling_interval_when_idle() {
             .iter()
             .map(|sample| sample.sampled_at_ms)
             .max()
+            .filter(|&ts| ts > baseline)
         {
             seen_sampled_at.insert(sampled_at);
         }

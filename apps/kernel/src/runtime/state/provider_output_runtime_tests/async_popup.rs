@@ -2980,6 +2980,6 @@ async fn row1295_concurrent_question_cards_from_one_agent_stay_independent_and_d
         .expect_err("Critical Permission card must remain person_only");
     assert_eq!(
         crate::runtime::kernel_access::Refusal::of(&perm_err),
-        crate::runtime::kernel_access::Refusal::HumanOnly
+        crate::runtime::kernel_access::Refusal::PersonCard
     );
 }

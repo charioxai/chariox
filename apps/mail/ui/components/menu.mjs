@@ -46,7 +46,10 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
     }
     menuEl.classList.add('hidden');
     triggerEl.setAttribute('aria-expanded', 'false');
-    if (restoreFocus && typeof triggerEl.focus === 'function') {
+    const canFocus = globalThis.navigator?.userActivation
+      ? globalThis.navigator.userActivation.isActive
+      : true;
+    if (restoreFocus && canFocus && typeof triggerEl.focus === 'function') {
       triggerEl.focus();
     }
   }
@@ -68,7 +71,10 @@ export function createCharioxMenu({ triggerEl, menuEl, onSelect }) {
     }
     const items = getItems();
     const target = focusIndex < 0 ? items[items.length - 1] : items[focusIndex] ?? items[0];
-    target?.focus?.();
+    const canFocus = globalThis.navigator?.userActivation
+      ? globalThis.navigator.userActivation.isActive
+      : true;
+    if (canFocus) target?.focus?.();
   }
 
   function toggleMenu() {

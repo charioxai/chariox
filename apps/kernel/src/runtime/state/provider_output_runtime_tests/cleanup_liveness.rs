@@ -2291,6 +2291,14 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
         )
         .expect("stale C agent should spawn");
     let stale_c_id = stale_c.id().to_string();
+    // Row 1272 notifies the sender of a failed agent-message turn, so keep the unrelated healthy
+    // sibling separate from the agent that sends stale B's message.
+    let messenger = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("messenger"),
+        )
+        .expect("messenger agent should spawn");
+    let messenger_id = messenger.id().to_string();
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(
             session.id(),
@@ -2303,6 +2311,7 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
     let healthy_run = mixed_launch_provider(&mut app, &session_id, &healthy_agent_id, "healthy");
     let stale_b_run = mixed_launch_provider(&mut app, &session_id, &stale_b_id, "stale-b");
     let stale_c_run = mixed_launch_provider(&mut app, &session_id, &stale_c_id, "stale-c");
+    let messenger_run = mixed_launch_provider(&mut app, &session_id, &messenger_id, "messenger");
     let (healthy_active_prompt_id, healthy_queued_prompt_id) =
         mixed_submit_active_and_queued_prompts(
             &mut app,
@@ -2321,6 +2330,22 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
             "stale C active prompt\n",
             "stale C queued prompt\n",
         );
+    app.submit_prompt(
+        &session_id,
+        &attachment_id,
+        Some(&messenger_id),
+        "messenger active prompt\n",
+        Vec::new(),
+    )
+    .expect("messenger active prompt should submit");
+    let messenger_active_prompt_id = app
+        .sessions()
+        .get_session(&session_id)
+        .expect("session should exist")
+        .active_prompt_for_agent(&messenger_id)
+        .expect("messenger active prompt should be present")
+        .id()
+        .to_string();
 
     spawn_inert_pty_for_run(&mut app, stale_b_run.id());
     let app = Arc::new(Mutex::new(app));
@@ -2332,21 +2357,21 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
         Arc::clone(&app),
         4,
     );
-    let healthy_token = healthy_run
+    let messenger_token = messenger_run
         .runtime_mcp_auth_token()
-        .expect("healthy run should expose runtime MCP auth")
+        .expect("messenger run should expose runtime MCP auth")
         .to_string();
     let message_arguments = serde_json::json!({
         "agent": "@stale-b",
         "message": "kernel mixed liveness message",
         "idempotency_key": "kernel-mixed-01-message",
-        "origin_prompt_id": healthy_active_prompt_id,
+        "origin_prompt_id": messenger_active_prompt_id,
         "urgent": true,
     });
     let first_message = router
         .runtime_state()
         .dispatch_authenticated_runtime_tool_call(
-            &healthy_token,
+            &messenger_token,
             crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
             message_arguments.clone(),
         )
@@ -2378,7 +2403,7 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
     assert_eq!(b_inbox_after_first.len(), 1);
     let message = &b_inbox_after_first[0];
     assert_eq!(message.sequence, message_sequence);
-    assert_eq!(message.source_id, healthy_agent_id);
+    assert_eq!(message.source_id, messenger_id);
     assert_eq!(message.kind, "message");
     assert_eq!(message.state, "acknowledged");
     let message_prompt_id = message
@@ -2393,7 +2418,7 @@ async fn kernel_mixed_01_reconciles_two_stale_providers_without_touching_healthy
     let retried_message = router
         .runtime_state()
         .dispatch_authenticated_runtime_tool_call(
-            &healthy_token,
+            &messenger_token,
             crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
             message_arguments,
         )

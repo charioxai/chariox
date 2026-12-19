@@ -67,11 +67,15 @@ struct SyncSlot {
 #[derive(Default)]
 pub(crate) struct FolderSyncService {
     state_dir: OnceLock<PathBuf>,
-    bridge: OnceLock<Arc<dyn FolderSyncPeerBridge>>,
+    bridge: Mutex<Option<Arc<dyn FolderSyncPeerBridge>>>,
     slots: Mutex<BTreeMap<String, Arc<SyncSlot>>>,
 }
 
 impl FolderSyncService {
+    fn current_bridge(&self) -> Option<Arc<dyn FolderSyncPeerBridge>> {
+        self.bridge.lock().ok().and_then(|guard| guard.clone())
+    }
+
     /// Attaches the state directory and peer bridge, restoring every persisted synced folder and
     /// starting its background watcher/reconciler.
     pub(crate) fn attach(
@@ -80,7 +84,11 @@ impl FolderSyncService {
         bridge: Arc<dyn FolderSyncPeerBridge>,
     ) {
         let _ = self.state_dir.set(state_dir.clone());
-        let _ = self.bridge.set(bridge);
+        if let Ok(mut guard) = self.bridge.lock() {
+            if guard.is_none() {
+                *guard = Some(bridge);
+            }
+        }
         let restored = load_records(&state_dir);
         for record in restored {
             let sync_id = record.sync_id.clone();
@@ -90,9 +98,7 @@ impl FolderSyncService {
     }
 
     fn require_bridge(&self) -> Result<Arc<dyn FolderSyncPeerBridge>, String> {
-        self.bridge
-            .get()
-            .cloned()
+        self.current_bridge()
             .ok_or_else(|| "folder sync service is not initialized yet".to_owned())
     }
 
@@ -100,7 +106,7 @@ impl FolderSyncService {
         if let Some(dir) = self.state_dir.get() {
             save_record(dir, record)?;
         }
-        if let Some(bridge) = self.bridge.get() {
+        if let Some(bridge) = self.current_bridge() {
             bridge.notify_change();
         }
         Ok(())
@@ -267,7 +273,7 @@ impl FolderSyncService {
         if let Some(dir) = self.state_dir.get() {
             delete_record(dir, sync_id);
         }
-        if let Some(bridge) = self.bridge.get() {
+        if let Some(bridge) = self.current_bridge() {
             bridge.notify_change();
         }
         Ok(())
@@ -321,6 +327,11 @@ impl FolderSyncService {
                 handle.abort();
             }
         }
+        // Release the runtime bridge so the KernelRuntimeState -> FolderSyncService -> bridge
+        // cycle breaks on shutdown and durable state ownership is released cleanly.
+        if let Ok(mut guard) = self.bridge.lock() {
+            *guard = None;
+        }
     }
 
     fn get_slot(&self, sync_id: &str) -> Result<Arc<SyncSlot>, String> {
@@ -359,7 +370,7 @@ impl FolderSyncService {
         let worker_slot = Arc::clone(&slot);
         let mut stop_rx = slot.stop.subscribe();
         let handle = tokio::spawn(async move {
-            let Some(bridge) = service.bridge.get().cloned() else {
+            let Some(bridge) = service.current_bridge() else {
                 return;
             };
             let local_root = PathBuf::from(
