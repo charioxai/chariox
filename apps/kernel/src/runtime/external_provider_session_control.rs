@@ -200,14 +200,31 @@ pub(crate) async fn run_external_provider_session_discovery_poller(
         tokio::time::interval(EXTERNAL_PROVIDER_ATTACHED_HISTORY_REFRESH_INTERVAL);
     history_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     history_interval.tick().await;
+    let mut has_responsive_targets = true;
     loop {
-        let history_tick = tokio::select! {
-            _ = shutdown_rx.wait_for(|stopped| *stopped) => return,
-            _ = discovery_interval.tick() => false,
-            _ = history_interval.tick() => true,
+        let history_wake = runtime_state.external_history_wake_notified();
+        tokio::pin!(history_wake);
+        let history_tick = if has_responsive_targets {
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|stopped| *stopped) => return,
+                _ = discovery_interval.tick() => false,
+                _ = history_interval.tick() => true,
+                _ = &mut history_wake => true,
+            }
+        } else {
+            // Park the 2 s attached-history timer while no responsive targets exist;
+            // explicit external imports/attaches wake immediately and the 30 s discovery tick backstops.
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|stopped| *stopped) => return,
+                _ = discovery_interval.tick() => false,
+                _ = &mut history_wake => {
+                    history_interval.reset();
+                    true
+                }
+            }
         };
         let finished = if history_tick {
-            unless_shutdown(
+            match unless_shutdown(
                 &mut shutdown_rx,
                 refresh_attached_external_provider_histories_matching(
                     &app,
@@ -219,9 +236,15 @@ pub(crate) async fn run_external_provider_session_discovery_poller(
                 ),
             )
             .await
-            .is_some()
+            {
+                Some(had_targets) => {
+                    has_responsive_targets = had_targets;
+                    true
+                }
+                None => false,
+            }
         } else {
-            unless_shutdown(
+            let discovered = unless_shutdown(
                 &mut shutdown_rx,
                 refresh_external_provider_session_index(
                     &app,
@@ -231,7 +254,27 @@ pub(crate) async fn run_external_provider_session_discovery_poller(
                 ),
             )
             .await
-            .is_some()
+            .is_some();
+            if discovered && !has_responsive_targets {
+                if let Some(had_targets) = unless_shutdown(
+                    &mut shutdown_rx,
+                    refresh_attached_external_provider_histories_matching(
+                        &app,
+                        Some(&runtime_state),
+                        None,
+                        None,
+                        true,
+                        true,
+                    ),
+                )
+                .await
+                {
+                    has_responsive_targets = had_targets;
+                } else {
+                    return;
+                }
+            }
+            discovered
         };
         if !finished {
             return;

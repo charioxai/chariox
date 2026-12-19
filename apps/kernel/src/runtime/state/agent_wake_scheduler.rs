@@ -8,6 +8,12 @@ use crate::durable_state::agent_lifecycle::{AgentWake, Operation, Outcome, WakeE
 use std::sync::atomic::AtomicBool;
 
 const WAKE_TICK_MS: u64 = 1_000;
+/// Maximum sleep between scheduler passes when no timers, deadlines, active turns,
+/// pending interactions, or usage-limit stops are armed (30× fewer idle wakeups).
+const IDLE_WAKE_TICK_MS: u64 = 30_000;
+/// Heartbeat cap while timers are armed, staying strictly below `WAKE_FIRE_TOLERANCE_MS`
+/// so the lifecycle sweep's dead-man switch never false-alerts on long timers.
+const ARMED_WAKE_HEARTBEAT_CAP_MS: u64 = 10_000;
 /// Periodic crash-recovery orphan sweep cadence (also runs immediately on boot).
 const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum interval between `BeatDeadlineClock` durable fsyncs while a deadline is armed.
@@ -344,15 +350,60 @@ impl KernelRuntimeState {
                     self.notify_wake_owners(None, |_| report.clone());
                 }
             }
+            let wake_notified = self.owned.durable_state_store.wake_scheduler_notified();
+            tokio::pin!(wake_notified);
+            let sleep_for = self.next_wake_scheduler_sleep(crate::session::unix_epoch_ms(), paused);
             step.leave();
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(WAKE_TICK_MS)) => {},
+                _ = &mut wake_notified => {},
+                _ = tokio::time::sleep(sleep_for) => {},
                 result = maintenance.join_next() => {
                     tracing::warn!(?result, "disk maintenance stopped; restarting on the next tick");
                     tokio::time::sleep(Duration::from_millis(WAKE_TICK_MS)).await;
                 }
             }
         }
+    }
+
+    fn next_wake_scheduler_sleep(&self, now: u64, paused: bool) -> Duration {
+        if paused
+            || !self.active_turn_snapshot().is_empty()
+            || !self.owned.pending_interactions.write().is_empty()
+        {
+            return Duration::from_millis(WAKE_TICK_MS);
+        }
+        let mut wait_ms = IDLE_WAKE_TICK_MS;
+        let store = &self.owned.durable_state_store;
+        if let Ok(timers) = store.agent_armed_timers() {
+            if !timers.is_empty() {
+                wait_ms = wait_ms.min(ARMED_WAKE_HEARTBEAT_CAP_MS);
+                for timer in timers {
+                    if timer.verified_at_ms.is_none() {
+                        wait_ms = wait_ms.min(50);
+                    } else if let Some(due) = timer.next_due_ms {
+                        wait_ms = wait_ms.min(due.saturating_sub(now).max(50));
+                    }
+                }
+            }
+        }
+        if let Ok(deadlines) = store.agent_deadlines() {
+            if !deadlines.is_empty() {
+                wait_ms = wait_ms.min(DEADLINE_CLOCK_BEAT_INTERVAL_MS);
+                for deadline in deadlines {
+                    wait_ms = wait_ms.min(deadline.deadline_ms.saturating_sub(now).max(50));
+                }
+            }
+        }
+        for agent in self.owned.agent_store.list_agents() {
+            let Some(stop) = agent.usage_limit_stop() else {
+                continue;
+            };
+            wait_ms = wait_ms.min(ARMED_WAKE_HEARTBEAT_CAP_MS);
+            if let crate::agent::UsageLimitStopState::Armed { at_ms } = stop.state {
+                wait_ms = wait_ms.min(at_ms.saturating_sub(now).max(50));
+            }
+        }
+        Duration::from_millis(wait_ms)
     }
 
     /// Fires due wakes and (from the scheduler only) arms new ones.
@@ -1066,6 +1117,84 @@ mod idle_pacing_tests {
         assert!(
             monitor.deadline_clock_beat_due(12_500, true),
             "re-arming after an empty tick must beat immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_scheduler_parks_when_idle_and_wakes_immediately_when_timer_is_armed() {
+        crate::test_support::isolated_env_test!();
+        let state = crate::test_support::allocation::runtime_with_rooms(1);
+        let mut config = state.owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        state.owned.config_projection.update(config);
+        assert_eq!(
+            state.next_wake_scheduler_sleep(crate::session::unix_epoch_ms(), false),
+            Duration::from_millis(IDLE_WAKE_TICK_MS),
+            "completely idle scheduler must park for 30 s"
+        );
+        let task = tokio::spawn({
+            let state = state.clone();
+            async move { state.run_agent_wake_scheduler().await }
+        });
+        let wait_for_tick = || async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let tick = state
+                    .owned
+                    .agent_wakes
+                    .scheduler_tick_ms
+                    .load(Ordering::Acquire);
+                if tick > 0 {
+                    return tick;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "initial scheduler tick timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let first_tick = wait_for_tick().await;
+        tokio::time::sleep(Duration::from_millis(1_400)).await;
+        let idle_tick = state
+            .owned
+            .agent_wakes
+            .scheduler_tick_ms
+            .load(Ordering::Acquire);
+        assert_eq!(
+            idle_tick, first_tick,
+            "idle wake scheduler must park instead of waking every 1 s (first={first_tick}, after_idle={idle_tick})"
+        );
+
+        let now = crate::session::unix_epoch_ms();
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::SetDeadline {
+                room: "room-idle".into(),
+                agent: "agent-idle".into(),
+                deadline: Some(now + 60_000),
+            })
+            .expect("arm deadline should succeed");
+        let wake_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        let mut woke = false;
+        while std::time::Instant::now() < wake_deadline {
+            if state
+                .owned
+                .agent_wakes
+                .scheduler_tick_ms
+                .load(Ordering::Acquire)
+                > first_tick
+            {
+                woke = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert!(
+            woke,
+            "arming a durable deadline must wake the parked scheduler immediately via Notify"
         );
     }
 }

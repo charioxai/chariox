@@ -360,7 +360,7 @@ pub struct PromptStateOwner {
     prompt_state_writes: Arc<StdMutex<()>>,
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
     has_provider_launch_waiters: Arc<std::sync::atomic::AtomicBool>,
-    provider_launch_waiter_notify: Arc<tokio::sync::Notify>,
+    provider_launch_admission_notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -467,7 +467,7 @@ impl PromptStateOwner {
             changed || active
         };
         if should_wake {
-            self.provider_launch_waiter_notify.notify_waiters();
+            self.provider_launch_admission_notify.notify_waiters();
         }
     }
 
@@ -476,14 +476,14 @@ impl PromptStateOwner {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn provider_launch_waiter_notify(&self) -> &Arc<tokio::sync::Notify> {
-        &self.provider_launch_waiter_notify
+    pub(crate) fn provider_launch_admission_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.provider_launch_admission_notify.notified()
     }
 
     fn mark_provider_launch_waiters(&self) {
         self.has_provider_launch_waiters
             .store(true, std::sync::atomic::Ordering::Release);
-        self.provider_launch_waiter_notify.notify_waiters();
+        self.provider_launch_admission_notify.notify_waiters();
     }
 
     pub(crate) fn set_held_provider_turns_ready(&self, ready: bool) {

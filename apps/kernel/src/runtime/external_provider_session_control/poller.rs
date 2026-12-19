@@ -392,8 +392,8 @@ pub(super) async fn refresh_attached_external_provider_histories_matching(
     session_filter: Option<&str>,
     changed_transcripts_only: bool,
     responsive_targets_only: bool,
-) {
-    let targets =
+) -> bool {
+    let matched_targets =
         attached_external_observer_targets_for_runtime(app, runtime_state, responsive_targets_only)
             .await
             .into_iter()
@@ -403,8 +403,14 @@ pub(super) async fn refresh_attached_external_provider_histories_matching(
                     provider_filter,
                     session_filter,
                 ) && (!responsive_targets_only || target.needs_responsive_refresh)
-                    && (!changed_transcripts_only || {
-                        runtime_state.map_or_else(
+            })
+            .collect::<Vec<_>>();
+    let had_targets = !matched_targets.is_empty();
+    let targets = matched_targets
+        .into_iter()
+        .filter(|target| {
+            !changed_transcripts_only || {
+                runtime_state.map_or_else(
                     || {
                         crate::app::external_provider_session_transcript_needs_refresh(
                             &target.provider,
@@ -425,9 +431,9 @@ pub(super) async fn refresh_attached_external_provider_histories_matching(
                         )
                     },
                 )
-                    })
-            })
-            .collect::<Vec<_>>();
+            }
+        })
+        .collect::<Vec<_>>();
     for target in targets {
         let provider = target.provider.clone();
         let account_profile = target.account_profile.clone();
@@ -480,6 +486,7 @@ pub(super) async fn refresh_attached_external_provider_histories_matching(
         )
         .await;
     }
+    had_targets
 }
 
 pub(super) fn attached_external_observer_target_matches_refresh_filters(
@@ -622,7 +629,7 @@ async fn import_external_provider_session_for_runtime(
     account_owner_user_id: &str,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     if let Some(runtime_state) = runtime_state {
-        return runtime_state
+        let result = runtime_state
             .with_app_side_effect(|app| {
                 mark_attached_external_provider_sessions(app, Some(runtime_state), store);
                 import_external_provider_session(
@@ -635,6 +642,10 @@ async fn import_external_provider_session_for_runtime(
                 )
             })
             .await;
+        if result.is_ok() {
+            runtime_state.notify_external_history_poller();
+        }
+        return result;
     }
     let mut app = app
         .try_lock()
@@ -659,7 +670,7 @@ async fn import_external_provider_agent_for_runtime(
     account_owner_user_id: &str,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     if let Some(runtime_state) = runtime_state {
-        return runtime_state
+        let result = runtime_state
             .with_app_side_effect(|app| {
                 mark_attached_external_provider_sessions(app, Some(runtime_state), store);
                 import_external_provider_agent(
@@ -672,6 +683,10 @@ async fn import_external_provider_agent_for_runtime(
                 )
             })
             .await;
+        if result.is_ok() {
+            runtime_state.notify_external_history_poller();
+        }
+        return result;
     }
     let mut app = app
         .try_lock()

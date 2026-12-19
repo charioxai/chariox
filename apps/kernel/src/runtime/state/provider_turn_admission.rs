@@ -5,8 +5,8 @@ use crate::session::{PromptQueueItem, RuntimeSession};
 
 const PROVIDER_MEMORY_WAIT: &str = "provider_memory_wait";
 const HELD_TURN_MEMORY_STABILITY: Duration = Duration::from_secs(1);
-const ACTIVE_PROVIDER_ADMISSION_INTERVAL: Duration = Duration::from_millis(250);
-const IDLE_PROVIDER_ADMISSION_INTERVAL: Duration = Duration::from_secs(2);
+const ACTIVE_ADMISSION_INTERVAL: Duration = Duration::from_millis(250);
+const IDLE_PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) fn provider_memory_wait_error(message: String) -> DaemonError {
     DaemonError::RelayTransport {
@@ -71,111 +71,105 @@ impl KernelRuntimeState {
             .await;
     }
 
-    async fn run_provider_turn_admission_with(&self, mut sample_pressure: impl FnMut() -> bool) {
-        let mut next_worker_retry = tokio::time::Instant::now();
-        let mut memory_available_since = None;
-        let waiter_notify = self
-            .owned
-            .prompt_state_owner
-            .provider_launch_waiter_notify()
-            .clone();
-        loop {
-            let memory_short = sample_pressure();
-            let mut resume_local = true;
-            if self.owned.publication_activation.is_active() {
-                let now = tokio::time::Instant::now();
-                let retry_workers = now >= next_worker_retry;
-                if retry_workers {
-                    next_worker_retry = now + Duration::from_secs(1);
+    async fn run_provider_turn_admission_with(&self, sample_pressure: impl Fn() -> bool) {
+        let owner = &self.owned.prompt_state_owner;
+        let sample = async {
+            loop {
+                let notified = owner.provider_launch_admission_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let short = sample_pressure();
+                let is_idle = !short
+                    && !owner.has_provider_launch_waiters()
+                    && self.active_turn_snapshot().is_empty();
+                let wait = provider_admission_sample_interval(is_idle);
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                // A replacement can briefly release its old process memory while it
-                // rebuilds its state. Resume held turns only after headroom persists.
-                resume_local = if self
-                    .owned
-                    .prompt_state_owner
-                    .provider_launch_wait()
-                    .is_none()
-                {
-                    now.duration_since(*memory_available_since.get_or_insert(now))
-                        >= HELD_TURN_MEMORY_STABILITY
-                } else {
-                    memory_available_since = None;
-                    false
-                };
-                self.owned
-                    .prompt_state_owner
-                    .set_held_provider_turns_ready(resume_local);
-                for (session_id, agent_id) in
-                    self.owned.prompt_state_owner.provider_launch_waiters()
-                {
-                    let Ok(agent) = self.owned.agent_store.get_agent(&agent_id) else {
-                        continue;
+            }
+        };
+        let promote = async {
+            let mut next_worker_retry = tokio::time::Instant::now();
+            let mut memory_available_since = None;
+            loop {
+                let notified = owner.provider_launch_admission_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if owner.provider_launch_wait().is_none() && !owner.has_provider_launch_waiters() {
+                    memory_available_since = Some(tokio::time::Instant::now());
+                    owner.set_held_provider_turns_ready(true);
+                    // Park with zero wakeups while no turns wait for memory and memory is healthy.
+                    notified.await;
+                    continue;
+                }
+                if self.owned.publication_activation.is_active() {
+                    let now = tokio::time::Instant::now();
+                    let retry_workers = now >= next_worker_retry;
+                    if retry_workers {
+                        next_worker_retry = now + Duration::from_secs(1);
+                    }
+                    // A replacement can briefly release its old process memory while it
+                    // rebuilds its state. Resume held turns only after headroom persists.
+                    let mut resume_local = if owner.provider_launch_wait().is_none() {
+                        now.duration_since(*memory_available_since.get_or_insert(now))
+                            >= HELD_TURN_MEMORY_STABILITY
+                    } else {
+                        memory_available_since = None;
+                        false
                     };
-                    if agent.remote_execution().is_some() {
-                        if retry_workers {
-                            let state = self.clone();
-                            tokio::spawn(async move {
-                                if let Err(error) = state
-                                    .spawn_next_queued_remote_prompt(&session_id, &agent_id)
-                                    .await
-                                {
-                                    tracing::warn!(%error, %session_id, %agent_id, "Could not advance a remote turn waiting for memory");
-                                }
-                            });
-                        }
-                    } else if resume_local
-                        && !self
-                            .owned
-                            .prompt_state_owner
-                            .has_idle_queue_promotion(&session_id, &agent_id)
-                    {
-                        if sample_pressure() {
-                            memory_available_since = None;
-                            resume_local = false;
+                    owner.set_held_provider_turns_ready(resume_local);
+                    for (session_id, agent_id) in owner.provider_launch_waiters() {
+                        let Ok(agent) = self.owned.agent_store.get_agent(&agent_id) else {
                             continue;
-                        }
-                        // This Room can wait indefinitely on a Vault card. Its
-                        // promotion claim stays local to the detached task.
-                        if let Err(error) =
-                            self.spawn_idle_local_prompt_queue_promotion(&session_id, &agent_id)
+                        };
+                        if agent.remote_execution().is_some() {
+                            if retry_workers {
+                                let state = self.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = state
+                                        .spawn_next_queued_remote_prompt(&session_id, &agent_id)
+                                        .await
+                                    {
+                                        tracing::warn!(%error, %session_id, %agent_id, "Could not advance a remote turn waiting for memory");
+                                    }
+                                });
+                            }
+                        } else if resume_local
+                            && !owner.has_idle_queue_promotion(&session_id, &agent_id)
                         {
-                            tracing::warn!(%error, %session_id, %agent_id, "Could not advance a local turn waiting for memory");
+                            if sample_pressure() {
+                                memory_available_since = None;
+                                resume_local = false;
+                                continue;
+                            }
+                            // This Room can wait indefinitely on a Vault card. Its
+                            // promotion claim stays local to the detached task.
+                            if let Err(error) =
+                                self.spawn_idle_local_prompt_queue_promotion(&session_id, &agent_id)
+                            {
+                                tracing::warn!(%error, %session_id, %agent_id, "Could not advance a local turn waiting for memory");
+                            }
                         }
                     }
                 }
-            }
-            // Register the waiter notification before inspecting the flags so
-            // a waiter or memory wait added concurrently never misses a wake.
-            let notified = waiter_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let has_waiters = self.owned.prompt_state_owner.has_provider_launch_waiters();
-            let memory_wait_active = memory_short
-                || self
-                    .owned
-                    .prompt_state_owner
-                    .provider_launch_wait()
-                    .is_some();
-            let sleep_duration = if memory_wait_active
-                || has_waiters
-                || (self.owned.publication_activation.is_active() && !resume_local)
-            {
-                ACTIVE_PROVIDER_ADMISSION_INTERVAL
-            } else {
-                IDLE_PROVIDER_ADMISSION_INTERVAL
-            };
-            if sleep_duration == IDLE_PROVIDER_ADMISSION_INTERVAL {
                 tokio::select! {
-                    _ = tokio::time::sleep(sleep_duration) => {}
                     _ = &mut notified => {}
+                    _ = tokio::time::sleep(ACTIVE_ADMISSION_INTERVAL) => {}
                 }
-            } else {
-                tokio::time::sleep(sleep_duration).await;
             }
-        }
+        };
+        tokio::join!(sample, promote);
     }
 }
 
+fn provider_admission_sample_interval(is_idle: bool) -> Duration {
+    if is_idle {
+        IDLE_PRESSURE_SAMPLE_INTERVAL
+    } else {
+        ACTIVE_ADMISSION_INTERVAL
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,29 +418,23 @@ mod tests {
                     .await;
             });
 
-            // Pass the 1 s initial stability window so the loop enters steady idle.
+            // Initial sample runs immediately, then enters the 30 s idle wait.
             tokio::task::yield_now().await;
-            for _ in 0..8 {
-                tokio::time::advance(Duration::from_millis(250)).await;
-                tokio::task::yield_now().await;
-            }
             let baseline = samples.load(Ordering::SeqCst);
+            assert_eq!(baseline, 1);
 
-            // Over 10 s of idle with no waiters or pressure, the loop ticks every 2 s (5x), not 4 Hz (40x).
+            // Over 10 s of idle with no waiters or pressure, the loop stays parked (0 ticks, not 40x).
             for _ in 0..40 {
                 tokio::time::advance(Duration::from_millis(250)).await;
                 tokio::task::yield_now().await;
             }
             let idle_ticks = samples.load(Ordering::SeqCst) - baseline;
-            assert!(
-                (4..=6).contains(&idle_ticks),
-                "idle admission loop should tick at ~0.5 Hz instead of 4 Hz (observed {idle_ticks} ticks in 10 s)"
+            assert_eq!(
+                idle_ticks, 0,
+                "idle admission loop should wait 30 s instead of polling (observed {idle_ticks} ticks in 10 s)"
             );
 
-            // Advance one short step into the current 2 s idle sleep, then set a
-            // provider launch wait and verify it wakes immediately without waiting 2 s.
-            tokio::time::advance(Duration::from_millis(250)).await;
-            tokio::task::yield_now().await;
+            // Setting a provider launch wait wakes the parked loop immediately without waiting 30 s.
             let before_wake = samples.load(Ordering::SeqCst);
             runtime
                 .owned
@@ -464,5 +452,25 @@ mod tests {
         });
         drop(rt);
         drop(harness);
+    }
+
+    #[tokio::test]
+    async fn provider_turn_admission_parks_on_notify_when_idle_instead_of_250ms_polling() {
+        assert_eq!(
+            provider_admission_sample_interval(true),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            provider_admission_sample_interval(false),
+            Duration::from_millis(250)
+        );
+        let owner = crate::runtime::prompt_state::PromptStateOwner::default();
+        let notified = owner.provider_launch_admission_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        owner.set_provider_launch_wait(Some(WAIT.into()));
+        tokio::time::timeout(Duration::from_millis(100), &mut notified)
+            .await
+            .expect("setting provider_launch_wait must wake parked admission loops immediately");
     }
 }

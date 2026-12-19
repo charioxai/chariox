@@ -338,6 +338,14 @@ fn file_signature(path: &Path) -> Option<FileSignature> {
     }
 }
 
+fn next_watch_interval(current: Duration, changed: bool) -> Duration {
+    if changed {
+        ACTIVE_WATCH_INTERVAL
+    } else {
+        current.saturating_mul(2).min(MAX_IDLE_WATCH_INTERVAL)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ArtifactExternalChangeMonitor;
@@ -480,13 +488,5 @@ mod tests {
             super::next_watch_interval(d4, true),
             super::ACTIVE_WATCH_INTERVAL
         );
-    }
-}
-
-fn next_watch_interval(current: Duration, changed: bool) -> Duration {
-    if changed {
-        ACTIVE_WATCH_INTERVAL
-    } else {
-        current.saturating_mul(2).min(MAX_IDLE_WATCH_INTERVAL)
     }
 }
