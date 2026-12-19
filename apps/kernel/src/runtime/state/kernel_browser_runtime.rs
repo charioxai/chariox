@@ -300,6 +300,32 @@ impl KernelRuntimeState {
                 .kernel_browser_terminal_paste_secret(caller, credential_id, tab_id, generation)
                 .await;
         }
+        if let KernelBrowserCommand::Dialog {
+            ref tab_id,
+            generation,
+            ref document_id,
+            ref dialog_id,
+            action,
+            ref prompt_text,
+        } = command
+        {
+            if let Some(result) = self
+                .kernel_browser_try_answer_password_save(
+                    caller,
+                    &super::kernel_browser_password_save::PasswordSaveDialogRequest {
+                        tab_id: tab_id.clone(),
+                        generation,
+                        document_id: document_id.clone(),
+                        dialog_id: dialog_id.clone(),
+                        action,
+                        prompt_text: prompt_text.clone(),
+                    },
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+        }
         if let KernelBrowserCommand::Unsubscribe {
             subscription_id,
             generation,
