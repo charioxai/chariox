@@ -89,6 +89,7 @@ export default {
     mail_read: (input) => actions.mailRead(input),
     mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
     mail_draft: (input) => actions.mailDraft(input),
+    mail_open_compose: (input) => actions.mailOpenCompose(input),
     mail_draft_get: (input) => actions.mailDraftGet(input),
     mail_send: (input) => actions.mailSend(input),
     mail_move: (input) => actions.mailMove(input),

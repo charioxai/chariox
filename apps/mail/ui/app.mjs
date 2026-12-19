@@ -976,14 +976,31 @@ function advanceAfterRemoval(removedId) {
   }
 }
 
-async function openDraftById(draftId) {
-  if (!draftId) return;
+let lastAppliedAgentComposeKey = null;
+
+async function openDraftById(draftId, { title = null } = {}) {
+  if (!draftId) return false;
   try {
     const hydrated = await callBackend('mail_draft_get', { draftId });
-    composer.open(state, { restoreDraft: hydrated });
+    composer.open(state, { restoreDraft: hydrated, title });
+    return true;
   } catch (err) {
     showToast(err?.message || 'Draft is no longer available');
+    return false;
   }
+}
+
+async function applyAgentComposeDraft(draftId, draftVersion, { force = false } = {}) {
+  if (!draftId) {
+    composer.open(state, { mode: 'new' });
+    return;
+  }
+  const key = `${draftId}:${draftVersion ?? ''}`;
+  if (key === lastAppliedAgentComposeKey && (!force || (composer.isOpen() && composer.getActiveDraftId() === draftId))) {
+    return;
+  }
+  const opened = await openDraftById(draftId, { title: 'Compose' });
+  if (opened) lastAppliedAgentComposeKey = key;
 }
 
 async function openConversation(msg) {
@@ -1132,6 +1149,12 @@ async function refreshAll() {
     phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
+    if (view.activeComposeDraft?.draftId) {
+      await applyAgentComposeDraft(
+        view.activeComposeDraft.draftId,
+        view.activeComposeDraft.draftVersion,
+      );
+    }
     setStatus(manualSyncInFlight || hasSyncingAccount() ? 'Syncing…' : '');
   } catch (err) {
     setStatus(err?.message || 'Error');
@@ -1409,6 +1432,23 @@ async function startChangeFeedLoop() {
         // An agent's mail_open_add_account: show Add Account with the address filled in; the person signs in.
         const addAccount = Array.isArray(feed.changes) ? feed.changes.findLast((c) => c?.delta?.kind === 'open_add_account') : null;
         if (addAccount) settings.open(state, 'setup', { email: addAccount.delta.detail?.email ?? null });
+        // An agent's mail_draft / mail_open_compose / mail_send: visibly show or close Compose.
+        const composeDelta = Array.isArray(feed.changes)
+          ? feed.changes.findLast((c) => c?.delta?.kind === 'open_compose' || c?.delta?.kind === 'close_compose')
+          : null;
+        if (composeDelta?.delta?.kind === 'open_compose') {
+          await applyAgentComposeDraft(
+            composeDelta.delta.detail?.draftId ?? null,
+            composeDelta.delta.detail?.draftVersion ?? null,
+            { force: true },
+          );
+        } else if (composeDelta?.delta?.kind === 'close_compose') {
+          const closedId = composeDelta.delta.detail?.draftId ?? null;
+          if (!closedId || lastAppliedAgentComposeKey?.startsWith(`${closedId}:`)) {
+            lastAppliedAgentComposeKey = null;
+          }
+          composer.closeIfDraft(closedId);
+        }
       }
     } catch {
       await new Promise((r) => setTimeout(r, errorDelayMs));

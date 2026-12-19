@@ -170,14 +170,51 @@ import { mountAppView } from '/assets/app-view-host/client.mjs';
 const packed = ${JSON.stringify(packed)};
 const accounts = ${JSON.stringify(sampleAccounts)};
 const msg = ${JSON.stringify(sampleMsg)};
+let changeSeq = 1;
+const pendingChanges = [];
+let activeComposeDraft = null;
+let agentDraft = null;
+window.__emitAgentCompose = (draft) => {
+  agentDraft = draft;
+  activeComposeDraft = { draftId: draft.draftId, draftVersion: draft.draftVersion };
+  pendingChanges.push({
+    seq: ++changeSeq,
+    delta: { kind: 'open_compose', detail: { draftId: draft.draftId, draftVersion: draft.draftVersion } },
+  });
+};
+window.__emitCloseCompose = (draftId) => {
+  activeComposeDraft = null;
+  pendingChanges.push({
+    seq: ++changeSeq,
+    delta: { kind: 'close_compose', detail: { draftId } },
+  });
+};
 const view = mountAppView(document.getElementById('mount'), {
   hostUrl: '/assets/app-view-host/host.html',
   bundle: packed.bundle,
   trust: packed.trust,
   allowedOrigins: [],
-  call: async (method) => {
+  call: async (method, input) => {
     if (method === 'view_state') {
-      return { accounts, folders: [{ name: 'INBOX', role: 'inbox', unreadCount: 1, totalCount: 1, accountId: 'acc-1' }], messages: [msg], outboxPending: [], drafts: [], labels: ['Work'] };
+      return {
+        revision: changeSeq,
+        accounts,
+        folders: [{ name: 'INBOX', role: 'inbox', unreadCount: 1, totalCount: 1, accountId: 'acc-1' }],
+        messages: [msg],
+        outboxPending: [],
+        drafts: agentDraft ? [{ id: agentDraft.draftId, version: agentDraft.draftVersion, subject: agentDraft.subject }] : [],
+        labels: ['Work'],
+        activeComposeDraft,
+      };
+    }
+    if (method === 'view_changes') {
+      const since = Number(input?.since ?? 0);
+      const changes = pendingChanges.filter((c) => c.seq > since);
+      return { latest: changeSeq, dropped: false, changes };
+    }
+    if (method === 'mail_draft_get') {
+      if (agentDraft && input?.draftId === agentDraft.draftId) return agentDraft;
+      throw Object.assign(new Error('Draft not found'), { code: 'DRAFT_NOT_FOUND' });
     }
     if (method === 'mail_preferences') return { prefs: { theme: 'light', density: 'comfortable', previewLines: 2 }, remoteImageAllowlist: [], identities: [], accountAppearance: {} };
     if (method === 'mail_search') return { messages: [msg], total: 1 };
@@ -415,6 +452,76 @@ window.__viewReady = view.ready.then(() => 'mounted');
     })()`,
   }, appCtx.sessionId);
   assert.equal(compose.result.value, 'cmp-to-input', 'Compose with a user gesture focuses the recipient');
+
+  // Row 1384: when an agent calls mail_draft / mail_open_compose, Compose opens visibly with To/Subject/Body
+  // populated, and closes cleanly once mail_send finishes.
+  await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `window.__emitAgentCompose({
+      draftId: 'draft-agent-1384',
+      draftVersion: 1,
+      accountId: 'acc-1',
+      to: ['bob@example.com'],
+      cc: [],
+      bcc: [],
+      subject: 'Lunch tomorrow',
+      textBody: 'Want to grab lunch at 1pm?',
+      htmlBody: null,
+      stagedParts: [],
+    })`,
+  }, pageSession);
+
+  const agentComposeOpened = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const modal = document.getElementById('compose-modal');
+        const subj = document.getElementById('cmp-subject')?.value || '';
+        if (modal && !modal.classList.contains('hidden') && subj === 'Lunch tomorrow') {
+          return {
+            open: true,
+            title: document.getElementById('compose-title')?.textContent || '',
+            toChips: [...document.querySelectorAll('#cmp-to-wrap .addr-chip')].map((el) => el.firstChild?.textContent || el.textContent),
+            subject: subj,
+            body: document.getElementById('cmp-plain-body')?.value || '',
+          };
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return { open: false };
+    })()`,
+  }, appCtx.sessionId);
+  assert.deepEqual(agentComposeOpened.result.value, {
+    open: true,
+    title: 'Compose',
+    toChips: ['bob@example.com'],
+    subject: 'Lunch tomorrow',
+    body: 'Want to grab lunch at 1pm?',
+  }, 'agent draft must visibly open Mail Compose with To, Subject, and Body filled in');
+
+  await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `window.__emitCloseCompose('draft-agent-1384')`,
+  }, pageSession);
+
+  const agentComposeClosed = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const modal = document.getElementById('compose-modal');
+        if (modal && modal.classList.contains('hidden')) return true;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return false;
+    })()`,
+  }, appCtx.sessionId);
+  assert.equal(agentComposeClosed.result.value, true, 'close_compose after mail_send must close Mail Compose');
 
   // Verify in real Chromium that <style media="print"> does not hide screen text and that
   // lifted inline styles beat competing higher-specificity stylesheet rules (both normal and !important),

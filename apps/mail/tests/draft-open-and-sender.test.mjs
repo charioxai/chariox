@@ -733,3 +733,121 @@ test('Row 1382 (Sol P2 #2): draft search applies query and attachment filters be
   assert.equal(byAttachment.messages.length, 1, 'older draft with attachment must be found despite newer nonmatch with limit=1');
   assert.equal(byAttachment.messages[0].draftId, olderMatch.draftId);
 });
+
+test('Row 1384: agent mail_draft / mail_open_compose / mail_send_preview open Compose visibly and close it on send or discard', async (t) => {
+  const db = makeTempDb(t);
+  const actions = new MailActions({
+    db,
+    sync: {},
+    outbox: {
+      async enqueueAndSend(row) {
+        return { outboxId: row.id || 'out-1', sent: true, status: 'sent' };
+      },
+      async dispatchOutboxRow(outboxId) {
+        return { outboxId, sent: true, status: 'sent' };
+      },
+    },
+    dns: null,
+    fetchFn: null,
+    log: null,
+  });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+    vaultAccountLabel: 'alice-mail',
+    imap: { host: 'imap.example.com', port: 993, tls: true },
+    smtp: { host: 'smtp.example.com', port: 465, tls: true },
+  });
+
+  // 1. Agent calls mail_draft (openCompose defaults to true) -> emits open_compose + sets viewState().activeComposeDraft.
+  const drafted = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['bob@example.com'],
+    subject: 'Lunch tomorrow',
+    textBody: 'Want to grab lunch at 1pm?',
+  });
+  assert.deepEqual(actions.viewState().activeComposeDraft, {
+    draftId: drafted.draftId,
+    draftVersion: drafted.draftVersion,
+  });
+  const changesAfterDraft = actions.viewChanges({ since: 0 });
+  assert.ok(
+    changesAfterDraft.changes.some(
+      (c) =>
+        c.delta.kind === 'open_compose' &&
+        c.delta.detail.draftId === drafted.draftId &&
+        c.delta.detail.draftVersion === drafted.draftVersion,
+    ),
+    'mail_draft must emit open_compose for the Mail UI to visibly open Compose',
+  );
+
+  // 2. UI autosave with openCompose: false must NOT emit open_compose or replace activeComposeDraft.
+  const revBeforeSilent = changesAfterDraft.latest;
+  const silentDraft = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['carol@example.com'],
+    subject: 'User typing in composer',
+    textBody: 'Manual draft',
+    openCompose: false,
+  });
+  const silentChanges = actions.viewChanges({ since: revBeforeSilent });
+  assert.equal(
+    silentChanges.changes.some((c) => c.delta.kind === 'open_compose'),
+    false,
+    'UI autosave (openCompose: false) must not emit open_compose',
+  );
+  assert.equal(actions.viewState().activeComposeDraft.draftId, drafted.draftId);
+
+  // 3. mail_send_preview on a silent draft ensures it is visibly opened in Compose + returns plain rows with zero raw JSON fields.
+  const revBeforePreview = silentChanges.latest;
+  const preview = actions.mailSendPreview(silentDraft.sendSnapshot);
+  assert.deepEqual(
+    preview.rows.map((r) => r.label),
+    ['To', 'Subject', 'Text'],
+  );
+  const previewJson = JSON.stringify(preview);
+  for (const rawKey of ['identityId', 'messageDigest', 'hideUserAgent', 'hideTimezone']) {
+    assert.equal(previewJson.includes(rawKey), false, `preview must not leak raw field ${rawKey}`);
+  }
+  assert.deepEqual(actions.viewState().activeComposeDraft, {
+    draftId: silentDraft.draftId,
+    draftVersion: silentDraft.draftVersion,
+  });
+  assert.ok(
+    actions.viewChanges({ since: revBeforePreview }).changes.some(
+      (c) => c.delta.kind === 'open_compose' && c.delta.detail.draftId === silentDraft.draftId,
+    ),
+  );
+
+  // 4. mail_open_compose opens a saved draft explicitly and refuses an unknown draftId.
+  const opened = actions.mailOpenCompose({ draftId: drafted.draftId });
+  assert.deepEqual(opened, { ok: true, draftId: drafted.draftId, draftVersion: drafted.draftVersion });
+  assert.equal(actions.viewState().activeComposeDraft.draftId, drafted.draftId);
+  assert.throws(() => actions.mailOpenCompose({ draftId: 'draft-does-not-exist' }), /Draft not found/);
+
+  // 5. Completing mail_send clears activeComposeDraft and emits close_compose so Compose closes cleanly.
+  const revBeforeSend = actions.viewChanges({ since: 0 }).latest;
+  const sent = await actions.mailSend(drafted.sendSnapshot);
+  assert.equal(sent.sent, true);
+  assert.equal(actions.viewState().activeComposeDraft, null);
+  assert.ok(
+    actions.viewChanges({ since: revBeforeSend }).changes.some(
+      (c) => c.delta.kind === 'close_compose' && c.delta.detail.draftId === drafted.draftId,
+    ),
+    'mail_send must emit close_compose for the sent draft',
+  );
+
+  // 6. Discarding an active compose draft via mail_undo clears activeComposeDraft and emits close_compose.
+  actions.mailOpenCompose({ draftId: silentDraft.draftId });
+  const revBeforeUndo = actions.viewChanges({ since: 0 }).latest;
+  const undone = actions.mailUndo({ undoToken: `draft:${silentDraft.draftId}` });
+  assert.equal(undone.undone, true);
+  assert.equal(actions.viewState().activeComposeDraft, null);
+  assert.ok(
+    actions.viewChanges({ since: revBeforeUndo }).changes.some(
+      (c) => c.delta.kind === 'close_compose' && c.delta.detail.draftId === silentDraft.draftId,
+    ),
+    'discarding an active compose draft must emit close_compose',
+  );
+});

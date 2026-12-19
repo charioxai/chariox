@@ -567,6 +567,7 @@ export function createComposerController({
       ...(activeDraftId ? { draftId: activeDraftId } : {}),
       accountId: ident.accountId,
       identityId: ident.id,
+      openCompose: false,
       ...(ident.replyTo ? { replyTo: ident.replyTo } : {}),
       to: toField.getValues(),
       cc: ccField.getValues(),
@@ -661,7 +662,7 @@ export function createComposerController({
     );
   }
 
-  function open(state, { mode = 'new', message = null, restoreDraft = null } = {}) {
+  function open(state, { mode = 'new', message = null, restoreDraft = null, title = null } = {}) {
     populateIdentities(state);
     isOpen = true;
     dirty = false;
@@ -692,7 +693,7 @@ export function createComposerController({
           selectIdentity(identityMenuEl.children[matchedIndex]);
         }
       }
-      if (titleEl) titleEl.textContent = 'Restored Draft';
+      if (titleEl) titleEl.textContent = title || 'Draft';
       toField.setValues(restoreDraft.to ?? []);
       ccField.setValues(restoreDraft.cc ?? []);
       bccField.setValues(restoreDraft.bcc ?? []);
@@ -991,6 +992,13 @@ export function createComposerController({
   return {
     open,
     close,
+    closeIfDraft(draftId) {
+      if (!isOpen) return false;
+      if (draftId && activeDraftId !== draftId) return false;
+      close();
+      return true;
+    },
+    getActiveDraftId: () => activeDraftId,
     requestClose,
     discardDraft,
     saveDraft,
