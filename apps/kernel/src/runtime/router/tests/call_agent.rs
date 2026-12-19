@@ -3763,3 +3763,48 @@ fn call_agent_usage_limit_handoff_hides_raw_copied_account_id() {
     assert_no_internal_call_jargon("usage-limit transcript note", &note.text);
     assert_plain(&note.text);
 }
+
+#[test]
+fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_returns_it() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1425-hand-to-agent");
+    let ringing = rig.ring("+12025550146");
+
+    // Person answers first.
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Person,
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.handler, CallHandler::Person);
+
+    // Person hands the active call to the configured call agent mid-call.
+    let CallResult::Call { call: handed, .. } = rig.call(CallCommand::HandToAgent {
+        call_id: ringing.call_id.clone(),
+        instruction: "Ask for a callback number and take a message.".into(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert!(
+        matches!(handed.handler, CallHandler::Agent { ref agent_id, .. } if agent_id == &rig.agent_id),
+        "expected CallHandler::Agent for configured call agent, got {handed:?}"
+    );
+    assert_eq!(
+        handed.audio_owner,
+        Some(crate::local::CallAudioOwner::Agent)
+    );
+    rig.until("agent handoff disclosure spoken", || {
+        !rig.spoken().is_empty()
+    });
+
+    // Person takes the call back cleanly.
+    let CallResult::Call { call: taken, .. } = rig.call(CallCommand::TakeOver {
+        call_id: ringing.call_id.clone(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(taken.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+}

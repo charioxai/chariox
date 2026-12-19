@@ -74,6 +74,13 @@ pub enum CallCommand {
     TakeOver {
         call_id: String,
     },
+    /// The person hands an active person-handled call to the configured call agent mid-call:
+    /// the handset microphone is cut and the call agent's live voice (or cascade fallback) takes over (row 1425).
+    HandToAgent {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instruction: String,
+    },
     /// Attaches exclusive bidirectional call audio streaming to this client for an active call (row 1052).
     AttachAudio {
         call_id: String,

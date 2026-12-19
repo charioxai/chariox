@@ -808,6 +808,161 @@ impl CallService {
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
     }
 
+    /// The person hands an active person-handled call to the configured call agent mid-call:
+    /// the handset microphone is cut and the agent's live voice (or cascade fallback) takes over (row 1425).
+    pub async fn hand_to_agent(
+        &self,
+        call_id: &str,
+        binding: AgentBinding,
+        actor: CallActor,
+    ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
+        // Answer returns while the handset bridge starts; wait before reserving the action
+        // so the person can still hang up during startup and the bridge handle is settled.
+        self.audio_settled().await;
+        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
+            (CallState::Active, CallHandler::Person) => Ok(()),
+            (CallState::Active, CallHandler::Agent { .. } | CallHandler::AutoAnswer) => {
+                Err(refuse(
+                    "call_already_agent",
+                    "The assistant is already handling this call.",
+                    false,
+                ))
+            }
+            (CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
+                "call_not_active",
+                "Wait until the call connects before handing it to the assistant.",
+                false,
+            )),
+            _ => Err(refuse(
+                "call_not_active",
+                "Only an active call can be handed to the assistant.",
+                false,
+            )),
+        })?;
+        if let Err(error) = self.agent_busy() {
+            self.finish_action(call_id, None);
+            return Err(error);
+        }
+        let has_bridge = self
+            .lock()
+            .active_calls
+            .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
+            .and_then(|active| active.bridge.as_ref())
+            .is_some();
+        if !has_bridge {
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "calls_voice_unavailable",
+                "The call has no call audio on this phone.",
+                false,
+            ));
+        }
+        let plan = match self
+            .plan_call_voice(&binding.owner_id, &binding.live_voice)
+            .await
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.finish_action(call_id, None);
+                return Err(error);
+            }
+        };
+        // Detach any active remote client audio stream before the agent takes ownership of the line.
+        self.stop_remote_audio(call_id, "handed_to_agent");
+        let conversation = self.new_conversation(call_id, &binding, &plan);
+        let greeting = greeting(
+            tracked.snapshot.direction,
+            binding.opening.as_deref(),
+            &binding.context,
+        );
+        // Connect the live voice before cutting the handset mic so the caller hears no dead air on setup.
+        let (engine, voice_audit) = self
+            .start_engine(
+                call_id,
+                &conversation,
+                plan.clone(),
+                &greeting,
+                tracked.snapshot.direction,
+                &binding.owner_id,
+                &binding.context,
+            )
+            .await;
+        let bridge = Arc::clone(&self.bridge);
+        let modem_call_id = tracked.modem_call_id.clone();
+        let cut = tokio::task::spawn_blocking(move || bridge.hand_to_kernel_voice(&modem_call_id))
+            .await
+            .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
+            .and_then(|res| res);
+        if let Err(error) = cut {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "could not switch call audio from handset to assistant",
+                serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+            );
+            engine.close().await;
+            self.finish_action(call_id, None);
+            return Err(refuse(
+                "call_hand_to_agent_failed",
+                "Could not switch the call audio to the assistant; try again.",
+                true,
+            ));
+        }
+        let voice = match self
+            .open_voice(
+                &tracked,
+                &conversation,
+                greeting.clone(),
+                engine,
+                &binding.owner_id,
+            )
+            .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                // Restore the handset mic so the person can keep talking if the voice loop failed to open.
+                let bridge = Arc::clone(&self.bridge);
+                let modem_call_id = tracked.modem_call_id.clone();
+                let _ = tokio::task::spawn_blocking(move || bridge.hand_to_person(&modem_call_id))
+                    .await;
+                self.finish_action(call_id, None);
+                return Err(error);
+            }
+        };
+        conversation.note("The person handed the call to the assistant.");
+        let mut snapshot = tracked.snapshot;
+        snapshot.audit.handler_chosen_by = Some(actor);
+        snapshot.audit.disclosure_played = true;
+        bind(&mut snapshot, &binding);
+        voice_audit.apply(&mut snapshot);
+        self.prune_ended_agent_calls_for(&binding.session_id, &binding.agent_id);
+        self.agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                call_id.to_string(),
+                AgentCall {
+                    conversation: conversation.clone(),
+                    voice: Some(voice),
+                    greeting,
+                    voice_plan: plan,
+                    owner_id: binding.owner_id.clone(),
+                    context: binding.context.clone(),
+                    requester: None,
+                },
+            );
+        let Some(snapshot) = self.finish_action(call_id, Some(snapshot)) else {
+            conversation.end(ConversationEnd::CallEnded);
+            self.join_voice(call_id).await;
+            self.agent_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(call_id);
+            return Err(refuse("call_not_found", "The call ended.", false));
+        };
+        self.record_contact_lookup(call_id, snapshot.contact_name.as_deref());
+        Ok((snapshot, conversation))
+    }
+
     /// The person's guidance: to the agent talking on the call now, or kept for the agent that answers a ringing
     /// call. Never said to the caller; every piece goes into the audit row.
     pub fn instruct(&self, call_id: &str, text: &str) -> Result<CallSnapshot, DaemonError> {

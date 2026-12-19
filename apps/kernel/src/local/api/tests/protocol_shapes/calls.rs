@@ -45,11 +45,27 @@ fn call_requests_refuse_unknown_fields() {
         serde_json::json!({"Call": {"command": {"op": "set_policy", "policy": {"call_agent": {"session_id": "s", "agent_id": "a"}}}}}),
         serde_json::json!({"Call": {"command": {"op": "set_policy", "policy": {"call_agent": {"provider": "claude", "model": "m", "account_id": null, "session_id": "s"}}}}}),
         serde_json::json!({"Call": {"command": {"op": "set_audio_route", "call_id": "c", "muted": true}}}),
+        serde_json::json!({"Call": {"command": {"op": "hand_to_agent", "call_id": "c", "extra": 1}}}),
     ] {
         assert!(
             serde_json::from_value::<crate::local::LocalDaemonRequest>(request.clone()).is_err(),
             "{request}"
         );
+    }
+}
+
+#[test]
+fn call_hand_to_agent_1041_round_trip() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    for request in [
+        serde_json::json!({"Call": {"command": {"op": "hand_to_agent", "call_id": "call-1"}}}),
+        serde_json::json!({"Call": {"command": {"op": "hand_to_agent", "call_id": "call-1", "instruction": "Take a message."}}}),
+    ] {
+        let parsed: crate::local::LocalDaemonRequest =
+            serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), request);
     }
 }
 

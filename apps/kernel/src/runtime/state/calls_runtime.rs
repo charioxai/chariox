@@ -482,6 +482,28 @@ impl KernelRuntimeState {
                     calls.take_over_for_remote(&call_id, actor).await?
                 }
             }
+            CallCommand::HandToAgent {
+                call_id,
+                instruction,
+            } => {
+                let peer = calls.open_call(&call_id).and_then(|call| call.number);
+                let context = self.resolve_call_context(peer.as_deref()).await;
+                let binding = if instruction.trim().is_empty() {
+                    self.call_agent_binding(
+                        "The person just handed this active call to you mid-conversation. Briefly greet the caller, explain you are taking over, and help them or take a message.",
+                        Some("I'm taking over the call from here — how can I help?".to_string()),
+                        context,
+                    )
+                    .map_err(|reason| call_error("call_agent_unavailable", &reason))?
+                } else {
+                    self.person_call_agent_binding(&instruction, context)?
+                };
+                let (call, _) = calls
+                    .hand_to_agent(&call_id, binding.clone(), actor)
+                    .await?;
+                self.submit_call_prompt(&binding, &call).await?;
+                call
+            }
             CallCommand::AttachAudio { call_id } => {
                 let (attached, call) = calls.attach_remote_audio(&call_id).await?;
                 self.publish_calls(vec![call]).await;
