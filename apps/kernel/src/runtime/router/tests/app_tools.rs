@@ -723,3 +723,346 @@ fn check_app_call_turn_lifetime(status: crate::session::PromptStatus, revoke: bo
         "cancelled turn must terminate App call while MCP connection remains open: {result:?}"
     );
 }
+
+#[test]
+fn row_1333_gated_app_tool_refusal_names_local_action_for_app_view_invoke() {
+    use crate::durable_state::{
+        app_installation_staging::AppVerifiedInstallationMutation as Install,
+        app_publishers::AppPublisherMutation,
+        apps::{AppRegistryMutation, AppRegistryOutcome},
+    };
+    use chariox_app_package::{v2::APP_WORLD, TrustedPublisher};
+    use chariox_app_runtime::{
+        installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+        publisher_trust::TrustDecision,
+        release_store::{ReleaseStore, StageBudget},
+    };
+    use ed25519_dalek::SigningKey;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use wit_component::{dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding};
+    use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "chariox-row1333-app-mcp-{:016x}",
+        rand::random::<u64>()
+    )));
+    std::fs::create_dir(&scratch.0).unwrap();
+
+    let wit_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+    let mut resolve = Resolve::default();
+    resolve.push_dir(wit_root.join("wit")).unwrap();
+    let source = std::fs::read_to_string(wit_root.join("tests/fixtures/v1.wit")).unwrap();
+    let wit_pkg = resolve.push_str("probe.wit", &source).unwrap();
+    let world = resolve.select_world(&[wit_pkg], Some("probe")).unwrap();
+    let mut module = dummy_module(
+        &resolve,
+        world,
+        ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+    );
+    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false).unwrap();
+    let component = ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[91; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.chariox.mailtest".into(),
+        key_id: "mail-key".into(),
+        public_key: signing_key.verifying_key(),
+    };
+    let manifest: chariox_app_package::v2::Manifest = serde_json::from_value(json!({
+        "schema": "chariox.app.v2",
+        "appId": "com.chariox.mailtest.mail",
+        "version": "1.0.0",
+        "publisher": {"id": "com.chariox.mailtest", "keyId": "mail-key", "name": "Mail Test"},
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "world": APP_WORLD,
+        "requiredFeatures": ["wasm-component", "ui-actions"],
+        "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
+        "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
+        "ui": {"entry": "ui/index.html"},
+        "tools": "schemas/tools.json",
+        "uiActions": "schemas/ui-actions.json",
+        "capabilities": {}
+    }))
+    .unwrap();
+    let empty_obj = json!({"type": "object", "additionalProperties": false});
+    let send_input = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["to"],
+        "properties": {"to": {"type": "string"}}
+    });
+    let files = BTreeMap::from([
+        ("runtime/app.wasm".into(), component),
+        ("ui/index.html".into(), b"<!doctype html><title>Mail</title>".to_vec()),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&json!({
+                "tools": [
+                    {"name": "view_actions", "description": "List actions", "inputSchema": empty_obj, "outputSchema": {"type": "array"}},
+                    {"name": "view_state", "description": "Read state", "inputSchema": empty_obj, "outputSchema": {"type": "object"}},
+                    {"name": "mail_send_preview", "description": "Preview email", "inputSchema": send_input, "outputSchema": {"type": "object"}},
+                    {"name": "mail_send", "description": "Send an email", "inputSchema": send_input, "outputSchema": {"type": "object"}},
+                    {"name": "mail_archive", "description": "Archive a message", "inputSchema": empty_obj, "outputSchema": {"type": "object"}},
+                    {"name": "mail_list", "description": "List messages", "inputSchema": empty_obj, "outputSchema": {"type": "object"}}
+                ]
+            }))
+            .unwrap(),
+        ),
+        (
+            "schemas/ui-actions.json".into(),
+            serde_json::to_vec(&json!({
+                "uiActions": [
+                    {"name": "mail_send", "description": "Send an email", "inputSchema": send_input, "effect": "person_confirmed", "confirmationView": "mail_send_preview"},
+                    {"name": "mail_archive", "description": "Archive a message", "inputSchema": empty_obj, "effect": "approval", "approvalReason": "Archive message"},
+                    {"name": "mail_list", "description": "List messages", "inputSchema": empty_obj, "effect": "read"}
+                ]
+            }))
+            .unwrap(),
+        ),
+    ]);
+    let bytes = chariox_app_package::v2::pack_signed(&manifest, &files, &signing_key).unwrap();
+    let package = chariox_app_package::verify_app(
+        &bytes,
+        &VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher.clone()],
+        ),
+    )
+    .unwrap();
+
+    let (router, store, catalog, agent_id, token) = {
+        let _entered = runtime.enter();
+        let root = scratch.0.canonicalize().unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        let trust = store
+            .mutate_app_publisher(
+                "alice",
+                AppPublisherMutation::Decide {
+                    publisher: publisher.clone(),
+                    decision: TrustDecision::Trusted,
+                    now_ms: 1,
+                },
+            )
+            .unwrap();
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &package,
+                &bytes,
+                StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&package, &trust).unwrap();
+        let AppRegistryOutcome::Update(update) = store
+            .mutate_verified_app_installation(
+                "alice",
+                Install::CreateAndStage {
+                    installation_id: "mail".into(),
+                    candidate,
+                    now_ms: 2,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected staged mail installation");
+        };
+        for mutation in [
+            AppRegistryMutation::Decide {
+                token: update.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "approve-mail".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                },
+                now_ms: 3,
+            },
+            AppRegistryMutation::Quiesce {
+                token: update.token.clone(),
+                now_ms: 4,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: update.token.clone(),
+                now_ms: 5,
+            },
+        ] {
+            store.mutate_app_installation("alice", mutation).unwrap();
+        }
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                Install::Commit {
+                    token: update.token,
+                    now_ms: 6,
+                },
+            )
+            .unwrap();
+        let catalog = store.active_app_event_catalog("alice", "mail").unwrap();
+        let session = app
+            .sessions_mut()
+            .create_session(
+                CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+                    .with_owner_user_id("alice"),
+            )
+            .unwrap();
+        let agent = spawn_test_agent(&mut app, session.id(), "mail-caller", "dev-stub");
+        let run = launch_test_provider(
+            &mut app,
+            session.id(),
+            agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "mail-caller",
+        );
+        let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+        (router, store, catalog, agent.id().to_owned(), token)
+    };
+
+    let tool_name_for = |local: &str| -> String {
+        catalog
+            .app_catalog()
+            .tools()
+            .find(|tool| tool.local_name == local)
+            .unwrap_or_else(|| panic!("missing tool {local}"))
+            .name
+            .clone()
+    };
+    let mail_send_tool = tool_name_for("mail_send");
+    let mail_archive_tool = tool_name_for("mail_archive");
+    let mail_list_tool = tool_name_for("mail_list");
+    assert_ne!(mail_send_tool, "mail_send");
+
+    let fixture = Fixture::compile().unwrap();
+    let (process, observed) = fixture
+        .spawn_for_installation_blocking(Mode::ToolEcho, &package, "mail")
+        .unwrap();
+    let (starting, _control) = crate::runtime::app_worker::AppWorkerOwner::start_blocking(
+        process,
+        &package,
+        catalog.clone(),
+        Arc::new(RejectBroker),
+        PeerLimits::default(),
+        runtime.handle().clone(),
+    )
+    .unwrap();
+    let mut registered = starting
+        .await_registered_blocking(std::time::Duration::from_secs(3))
+        .unwrap();
+    let proof = store
+        .confirm_app_activation(
+            "alice",
+            registered.catalog().clone(),
+            registered.take_activation_budget().unwrap(),
+        )
+        .unwrap();
+    let (owner, handle) = registered.activate_blocking(proof).unwrap();
+    router
+        .runtime_state
+        .app_control()
+        .publish_app_worker("alice", handle)
+        .unwrap();
+    runtime
+        .block_on(router.runtime_state.grant_agent_extension(
+            &agent_id,
+            crate::extension::ExtensionGrant::app("mail"),
+            "alice",
+        ))
+        .unwrap();
+
+    // Direct call to person_confirmed `mail_send` tool must refuse with USE_APP_VIEW_INVOKE
+    // and name the local action `"mail_send"`, not the namespaced MCP tool name.
+    let send_err = runtime
+        .block_on(router.dispatch_authenticated_runtime_tool_call(
+            &token,
+            &mail_send_tool,
+            json!({"to": "person@example.com"}),
+        ))
+        .expect_err("direct call to person_confirmed mail_send must be refused");
+    let send_msg = match send_err {
+        DaemonError::LocalTransport {
+            operation: "app.tools",
+            message,
+        } => message,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    assert!(
+        send_msg.starts_with("USE_APP_VIEW_INVOKE:"),
+        "expected USE_APP_VIEW_INVOKE, got: {send_msg}"
+    );
+    assert!(
+        send_msg.contains(r#"call chariox.app_view_invoke with view "mail" and action "mail_send""#),
+        "refusal must name local action \"mail_send\", got: {send_msg}"
+    );
+    assert!(
+        !send_msg.contains(&format!(r#"action "{mail_send_tool}""#)),
+        "refusal must not name namespaced MCP tool as action: {send_msg}"
+    );
+    assert!(
+        chariox_app_package::v2::find_declared(catalog.app_catalog().ui_actions(), "mail_send")
+            .is_ok()
+    );
+    assert!(chariox_app_package::v2::find_declared(
+        catalog.app_catalog().ui_actions(),
+        &mail_send_tool
+    )
+    .is_err());
+
+    // Same for approval-gated `mail_archive`.
+    let archive_err = runtime
+        .block_on(router.dispatch_authenticated_runtime_tool_call(
+            &token,
+            &mail_archive_tool,
+            json!({}),
+        ))
+        .expect_err("direct call to approval-gated mail_archive must be refused");
+    let archive_msg = match archive_err {
+        DaemonError::LocalTransport {
+            operation: "app.tools",
+            message,
+        } => message,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    assert!(
+        archive_msg
+            .contains(r#"call chariox.app_view_invoke with view "mail" and action "mail_archive""#),
+        "refusal must name local action \"mail_archive\", got: {archive_msg}"
+    );
+    assert!(
+        !archive_msg.contains(&format!(r#"action "{mail_archive_tool}""#)),
+        "refusal must not name namespaced MCP tool as action: {archive_msg}"
+    );
+
+    // Ungated read action `mail_list` still runs directly through the worker.
+    let list_res = runtime
+        .block_on(router.dispatch_authenticated_runtime_tool_call(
+            &token,
+            &mail_list_tool,
+            json!({}),
+        ))
+        .expect("ungated read action mail_list should succeed");
+    assert!(list_res.ok);
+
+    owner.shutdown_blocking();
+    assert!(observed.was_reaped());
+}
