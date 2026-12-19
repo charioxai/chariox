@@ -307,3 +307,39 @@ test('preview loop transparently restarts viewfinder on camera_viewfinder_closed
   assert.equal(painted, 1, 'painted fresh live frame after restart');
   assert.equal(errors, 0, 'no error banner surfaced on transparent idle restart');
 });
+
+test('row 1433: Camera app.mjs stops previewLoop and calls camera_viewfinder_stop when document becomes hidden', () => {
+  const app = fs.readFileSync(path.join(cameraDir, 'ui/app.mjs'), 'utf8');
+  const idx = app.indexOf("document.addEventListener('visibilitychange'");
+  assert.ok(idx >= 0, 'visibilitychange listener present');
+  const block = app.slice(idx, idx + 700);
+  assert.match(block, /if\s*\(\s*document\.hidden\s*\)/, 'visibilitychange handles document.hidden === true');
+  assert.match(block, /previewLoop\.stop\(\)/, 'hiding Camera stops previewLoop immediately');
+  assert.match(block, /call\('camera_viewfinder_stop'/, 'hiding Camera releases hardware viewfinder immediately');
+  assert.match(block, /previewLoop\.start\(\)/, 'returning to Camera restarts previewLoop cleanly');
+});
+
+test('row 1433: Camera runtime idle sensor-release watchdog defaults to 60s and stops viewfinder with no frame consumer', async () => {
+  const { createViewfinderIdleWatchdog, VIEWFINDER_IDLE_TIMEOUT_MS } = await import(
+    pathToFileURL(path.join(cameraDir, 'runtime/index.mjs')).href + '?row1433-watchdog'
+  );
+  assert.equal(VIEWFINDER_IDLE_TIMEOUT_MS, 60_000, 'default idle sensor release timeout is 60s');
+  let stops = 0;
+  const watchdog = createViewfinderIdleWatchdog(() => { stops += 1; }, { timeoutMs: 40 });
+  watchdog.start();
+  assert.equal(watchdog.isActive(), true);
+  // Active frame consumer refreshes the deadline.
+  await new Promise((r) => setTimeout(r, 25));
+  watchdog.touch();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(stops, 0, 'active frame consumer keeps viewfinder open');
+  // Stopping frame reads triggers idle sensor release cleanly.
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(stops, 1, 'viewfinder idle watchdog releases sensor once no consumer polls');
+  assert.equal(watchdog.isActive(), false);
+  // Explicit cancel prevents firing.
+  watchdog.start();
+  watchdog.cancel();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(stops, 1, 'cancelled watchdog does not fire');
+});
