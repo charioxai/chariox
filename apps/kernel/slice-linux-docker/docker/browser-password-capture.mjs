@@ -13,7 +13,7 @@ const MAX_PASSWORD_BYTES = 16_384;
 const MAX_USERNAME_CHARS = 200;
 const MAX_LABEL_CHARS = 160;
 const MAX_PENDING_GLOBAL = 16;
-const MASKED_BULLETS = /[\u2022\u25CF\u2219\u00B7]/;
+const MASKED_PLACEHOLDER = /^[\u2022\u25CF\u2219\u00B7*]{4,}$/;
 
 function siteDisplay(origin) {
   try {
@@ -48,7 +48,7 @@ function formatSavePrompt(origin, username) {
 function validPassword(password) {
   if (typeof password !== 'string' || password.length === 0) return false;
   if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) return false;
-  if (MASKED_BULLETS.test(password) || (/^\*+$/.test(password) && password.length >= 4)) return false;
+  if (MASKED_PLACEHOLDER.test(password)) return false;
   return true;
 }
 

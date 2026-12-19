@@ -230,10 +230,10 @@ fn validate_password(value: &str) -> Result<(), DaemonError> {
             "The submitted password is empty or exceeds 16 KiB; nothing was stored.".into(),
         ));
     }
-    if value
-        .chars()
-        .any(|c| matches!(c, '\u{2022}' | '\u{25CF}' | '\u{2219}' | '\u{00B7}'))
-        || (value.len() >= 4 && value.chars().all(|c| c == '*'))
+    if value.chars().count() >= 4
+        && value
+            .chars()
+            .all(|c| matches!(c, '\u{2022}' | '\u{25CF}' | '\u{2219}' | '\u{00B7}' | '*'))
     {
         return Err(host_error(
             "The submitted password looks masked; nothing was stored.".into(),
@@ -346,6 +346,8 @@ mod tests {
         assert!(validate_password("********").is_err());
         assert!(validate_password(&"a".repeat(VALUE_LIMIT + 1)).is_err());
         assert!(validate_password("MyStrongPass!2026").is_ok());
+        assert!(validate_password("blue\u{00B7}river42!").is_ok());
+        assert!(validate_password("pass\u{2022}word99").is_ok());
 
         let secret = "MyStrongPass!2026";
         assert_eq!(
@@ -438,7 +440,12 @@ mod tests {
         let unlocked_service =
             crate::secret::RuntimeSecretService::with_vault_config(vec![], &vault_config).unwrap();
         unlocked_service
-            .upsert_vault_backed_credential_with_secret(&registry, credential, "S3cr3t!1414", false)
+            .upsert_vault_backed_credential_with_secret(
+                &registry,
+                credential,
+                "blue\u{00B7}river42!",
+                false,
+            )
             .unwrap();
 
         let stored = registry.get(&cred_id).unwrap().expect("stored credential");
@@ -462,7 +469,7 @@ mod tests {
             })
         );
 
-        // Fill check: exact origin matches and resolves secret; other origin/port is refused without echoing secret.
+        // Fill check: exact origin matches and resolves secret unchanged; other origin/port is refused without echoing secret.
         let reload = crate::secret::RuntimeSecretService::with_vault_config(
             crate::credential::load_user_credentials().unwrap(),
             &vault_config,
@@ -474,17 +481,20 @@ mod tests {
                 "https://accounts.example.com:8443/signin",
             )
             .unwrap();
-        assert_eq!(resolved, "S3cr3t!1414");
+        assert_eq!(resolved, "blue\u{00B7}river42!");
         let evil_err = reload
             .browser_secret_input_for_target_url(&cred_id, "https://evil.example.com/signin")
             .unwrap_err()
             .to_string();
-        assert!(!evil_err.contains("S3cr3t!1414"), "{evil_err}");
+        assert!(!evil_err.contains("blue\u{00B7}river42!"), "{evil_err}");
         let wrong_port_err = reload
             .browser_secret_input_for_target_url(&cred_id, "https://accounts.example.com/signin")
             .unwrap_err()
             .to_string();
-        assert!(!wrong_port_err.contains("S3cr3t!1414"), "{wrong_port_err}");
+        assert!(
+            !wrong_port_err.contains("blue\u{00B7}river42!"),
+            "{wrong_port_err}"
+        );
         let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
 
         match prev_home {

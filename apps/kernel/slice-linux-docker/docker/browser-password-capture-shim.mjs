@@ -12,24 +12,48 @@ export function installPasswordCaptureShim(bindingName) {
   const MAX_PASSWORD_CHARS = 4096;
   const MAX_USERNAME_CHARS = 200;
   const DEDUPE_MS = 800;
-  const MASKED_BULLETS = /[\u2022\u25CF\u2219\u00B7]/;
+  // Reject only all-mask placeholders (bullets or asterisks), never real passwords
+  // that happen to contain a middle dot or bullet character (e.g. "blue·river42!").
+  const MASKED_PLACEHOLDER = /^[\u2022\u25CF\u2219\u00B7*]{4,}$/;
+  const PASSWORD_AUTOCOMPLETE = /\b(?:current|new)-password\b/i;
   const USERNAME_HINT = /(?:user|email|mail|login|account|identifier|phone|handle|member)/i;
   const VISIBILITY_TOGGLE_HINT = /(?:show|hide|toggle|reveal|visibility|eye|unmask|mask)/i;
   const NON_SUBMIT_BUTTON_HINT = /(?:cancel|back|close|forgot|reset|clear|help|show|hide|toggle|reveal)/i;
+  const rememberedPasswords = new WeakSet();
   let lastPassword = '';
   let lastSentAt = 0;
 
-  const isPasswordInput = (el) =>
-    Boolean(el && el.tagName === 'INPUT' && !el.disabled && String(el.type || '').toLowerCase() === 'password');
+  const rememberIfPassword = (el) => {
+    if (!el || el.tagName !== 'INPUT') return;
+    const type = String(el.type || '').toLowerCase();
+    const ac = el.getAttribute?.('autocomplete') || '';
+    if (type === 'password' || PASSWORD_AUTOCOMPLETE.test(ac)) {
+      rememberedPasswords.add(el);
+    }
+  };
 
-  const isMaskedPlaceholder = (value) =>
-    MASKED_BULLETS.test(value) || (/^\*+$/.test(value) && value.length >= 4);
+  const scanPasswords = (root) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    for (const el of root.querySelectorAll('input')) rememberIfPassword(el);
+  };
+
+  const isPasswordInput = (el) => {
+    if (!el || el.tagName !== 'INPUT' || el.disabled) return false;
+    rememberIfPassword(el);
+    return (
+      String(el.type || '').toLowerCase() === 'password' ||
+      rememberedPasswords.has(el) ||
+      PASSWORD_AUTOCOMPLETE.test(el.getAttribute?.('autocomplete') || '')
+    );
+  };
+
+  const isMaskedPlaceholder = (value) => MASKED_PLACEHOLDER.test(value);
 
   const usablePassword = (value) =>
     typeof value === 'string' && value.length > 0 && value.length <= MAX_PASSWORD_CHARS && !isMaskedPlaceholder(value);
 
   const isCandidateUsernameInput = (el) => {
-    if (!el || el.tagName !== 'INPUT' || el.disabled) return false;
+    if (!el || el.tagName !== 'INPUT' || el.disabled || isPasswordInput(el)) return false;
     const type = String(el.type || 'text').toLowerCase();
     return type === 'text' || type === 'email' || type === 'tel' || type === '';
   };
@@ -58,17 +82,19 @@ export function installPasswordCaptureShim(bindingName) {
     let node = start.parentElement;
     for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
       if (node.tagName === 'FORM') return node;
-      if (node.querySelector && node.querySelector('input[type="password"]')) {
-        if (node.tagName === 'BODY' || node.tagName === 'HTML') return node;
-        const passwords = node.querySelectorAll('input[type="password"]');
-        if (passwords.length > 0 && passwords.length <= 4) return node;
+      if (node.querySelectorAll) {
+        const passwords = Array.from(node.querySelectorAll('input')).filter(isPasswordInput);
+        if (passwords.length > 0) {
+          if (node.tagName === 'BODY' || node.tagName === 'HTML') return node;
+          if (passwords.length <= 4) return node;
+        }
       }
     }
     return document.body || document.documentElement;
   };
 
   const pickPassword = (scope, preferred) => {
-    const all = Array.from(scope.querySelectorAll?.('input[type="password"]') ?? [])
+    const all = Array.from(scope.querySelectorAll?.('input') ?? [])
       .filter((el) => isPasswordInput(el) && usablePassword(el.value));
     if (all.length === 0) {
       return isPasswordInput(preferred) && usablePassword(preferred.value) ? preferred : null;
@@ -137,6 +163,36 @@ export function installPasswordCaptureShim(bindingName) {
     if (tag === 'BUTTON' && (type === '' || type === 'submit')) return true;
     return tag === 'BUTTON' || button.getAttribute?.('role') === 'button';
   };
+
+  scanPasswords(document);
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    try {
+      const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          if (mutation.type === 'attributes') {
+            rememberIfPassword(mutation.target);
+          } else if (mutation.type === 'childList') {
+            for (const node of mutation.addedNodes ?? []) {
+              rememberIfPassword(node);
+              scanPasswords(node);
+            }
+          }
+        }
+      });
+      observer.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ['type', 'autocomplete'],
+      });
+    } catch {
+      // Document may not expose an observable root yet.
+    }
+  }
+
+  for (const evt of ['focusin', 'input', 'change']) {
+    document.addEventListener(evt, (event) => rememberIfPassword(event?.target), true);
+  }
 
   document.addEventListener('submit', (event) => {
     const target = event?.target;
