@@ -1,0 +1,17 @@
+[Unit]
+Description=Chariox offline charger monitor
+DefaultDependencies=no
+After=sysinit.target systemd-udevd.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/chariox/chariox-charger
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=5s
+StandardOutput=journal
+StandardError=journal
+MemoryMax=32M
