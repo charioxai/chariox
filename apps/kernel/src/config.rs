@@ -730,6 +730,29 @@ impl UsageLimitResume {
     }
 }
 
+/// How the kernel exposes Chariox runtime tools to a provider run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLoadingMode {
+    /// Load tools upfront so the model can call them directly without a discovery round.
+    Upfront,
+    /// Keep tools deferred and load them on demand through tool search or `chariox.tools.find`.
+    OnDemand,
+}
+
+impl ToolLoadingMode {
+    pub(crate) fn parse(field: &'static str, value: &str) -> Result<Self, DaemonError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "upfront" => Ok(Self::Upfront),
+            "on_demand" => Ok(Self::OnDemand),
+            _ => Err(DaemonError::InvalidConfig {
+                field,
+                message: "value must be `upfront` or `on_demand`",
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserAgentsConfig {
     /// Off by default: the owner may allow agents to offload jobs and acquire machines without a decision each time,
@@ -744,6 +767,26 @@ pub struct UserAgentsConfig {
     /// Asks by default: the owner may let the kernel resume agents stopped by a usage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit_resume: Option<UsageLimitResume>,
+    /// Upfront by default: controls whether Assistant runs load everyday tools upfront
+    /// (`upfront`) or defer them for on-demand discovery (`on_demand`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_tool_loading: Option<ToolLoadingMode>,
+    /// On demand by default: controls whether Room agent runs load tools on demand
+    /// (`on_demand`) or load their full authorized catalog upfront (`upfront`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_agent_tool_loading: Option<ToolLoadingMode>,
+}
+
+impl UserAgentsConfig {
+    pub(crate) fn assistant_tool_loading_mode(&self) -> ToolLoadingMode {
+        self.assistant_tool_loading
+            .unwrap_or(ToolLoadingMode::Upfront)
+    }
+
+    pub(crate) fn room_agent_tool_loading_mode(&self) -> ToolLoadingMode {
+        self.room_agent_tool_loading
+            .unwrap_or(ToolLoadingMode::OnDemand)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

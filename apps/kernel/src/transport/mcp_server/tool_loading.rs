@@ -6,6 +6,7 @@
 //! name until the agent asks for it.
 use std::sync::OnceLock;
 
+use crate::config::{ToolLoadingMode, UserAgentsConfig};
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
 pub(super) const ALWAYS_LOAD_META_KEY: &str = "anthropic/alwaysLoad";
@@ -64,6 +65,10 @@ const CLAUDE_SUB_AGENT_SERVER_INSTRUCTIONS: &str = "Chariox runtime tools. Your 
 
 const CLAUDE_ASSISTANT_SERVER_INSTRUCTIONS: &str = "Chariox assistant tools: chariox.ui_invoke (call directly for app.open with \"messages\", \"phone\", \"browser\", \"files\", \"notifications\", \"contacts\", \"store\", or app.open_installed), chariox.list_extensions, chariox.request_extension, and chariox.load_kernel_browser are already loaded—call them directly without ToolSearch. Load any other Chariox tool (for example chariox.ui_catalog, chariox.messages.list_threads, chariox_kernel_request, chariox.events.inbox) with ToolSearch before use, by purpose or `select:mcp__chariox__chariox_<name with dots as underscores>`, several per call.";
 
+const CLAUDE_ASSISTANT_ON_DEMAND_SERVER_INSTRUCTIONS: &str = "Chariox assistant tools are loaded on demand. Load any Chariox tool (for example chariox.ui_invoke, chariox.list_extensions, chariox.request_extension, chariox.load_kernel_browser, chariox.messages.list_threads) with ToolSearch before use, by purpose or `select:mcp__chariox__chariox_<name with dots as underscores>`, several per call.";
+
+const CLAUDE_UPFRONT_SERVER_INSTRUCTIONS: &str = "Chariox runtime tools are loaded upfront for this Room agent; call any authorized Chariox tool directly without ToolSearch.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolLoadingRole {
     Agent,
@@ -89,12 +94,21 @@ impl ToolLoadingRole {
             Self::Assistant => "assistant",
         }
     }
+
+    pub(super) fn tool_loading_mode(self, agents: &UserAgentsConfig) -> ToolLoadingMode {
+        match self {
+            Self::Assistant => agents.assistant_tool_loading_mode(),
+            Self::Agent => agents.room_agent_tool_loading_mode(),
+            Self::SubAgent => ToolLoadingMode::OnDemand,
+        }
+    }
 }
 
 /// How one Claude Code run loads the runtime tools.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClaudeLoading {
     role: ToolLoadingRole,
+    mode: ToolLoadingMode,
 }
 
 impl ClaudeLoading {
@@ -104,26 +118,43 @@ impl ClaudeLoading {
         auth_token: &str,
     ) -> Option<Self> {
         let run = router.runtime_mcp_provider_run(auth_token)?;
-        (run.adapter_key() == "claude").then(|| Self {
-            role: ToolLoadingRole::for_run(&run),
-        })
+        let role = ToolLoadingRole::for_run(&run);
+        let mode = role.tool_loading_mode(&router.user_agents_config());
+        (run.adapter_key() == "claude").then_some(Self { role, mode })
     }
 
     pub(super) fn instructions(self) -> &'static str {
-        match self.role {
-            ToolLoadingRole::Agent => CLAUDE_SERVER_INSTRUCTIONS,
-            ToolLoadingRole::SubAgent => CLAUDE_SUB_AGENT_SERVER_INSTRUCTIONS,
-            ToolLoadingRole::Assistant => CLAUDE_ASSISTANT_SERVER_INSTRUCTIONS,
+        match (self.role, self.mode) {
+            (ToolLoadingRole::Agent, ToolLoadingMode::Upfront) => {
+                CLAUDE_UPFRONT_SERVER_INSTRUCTIONS
+            }
+            (ToolLoadingRole::Agent, ToolLoadingMode::OnDemand) => CLAUDE_SERVER_INSTRUCTIONS,
+            (ToolLoadingRole::SubAgent, _) => CLAUDE_SUB_AGENT_SERVER_INSTRUCTIONS,
+            (ToolLoadingRole::Assistant, ToolLoadingMode::Upfront) => {
+                CLAUDE_ASSISTANT_SERVER_INSTRUCTIONS
+            }
+            (ToolLoadingRole::Assistant, ToolLoadingMode::OnDemand) => {
+                CLAUDE_ASSISTANT_ON_DEMAND_SERVER_INSTRUCTIONS
+            }
         }
     }
 
     pub(super) fn loads_upfront(self, tool_name: &str) -> bool {
-        [
-            upfront_names("claude", self.role.as_str()),
-            upfront_names("claude", "workflow_turn"),
-        ]
-        .iter()
-        .any(|names| names.iter().any(|name| name == tool_name))
+        match (self.role, self.mode) {
+            (ToolLoadingRole::Agent, ToolLoadingMode::Upfront) => true,
+            (ToolLoadingRole::Assistant, ToolLoadingMode::OnDemand) => {
+                tool_name == "chariox.permission_prompt"
+                    || upfront_names("claude", "workflow_turn")
+                        .iter()
+                        .any(|name| name == tool_name)
+            }
+            _ => [
+                upfront_names("claude", self.role.as_str()),
+                upfront_names("claude", "workflow_turn"),
+            ]
+            .iter()
+            .any(|names| names.iter().any(|name| name == tool_name)),
+        }
     }
 }
 
@@ -143,12 +174,15 @@ mod tests {
                 ToolLoadingRole::SubAgent,
                 ToolLoadingRole::Assistant,
             ] {
-                assert!(
-                    ClaudeLoading { role }.loads_upfront(&spec.name),
-                    "{} is deferred for {:?}",
-                    spec.name,
-                    role
-                );
+                for mode in [ToolLoadingMode::Upfront, ToolLoadingMode::OnDemand] {
+                    assert!(
+                        ClaudeLoading { role, mode }.loads_upfront(&spec.name),
+                        "{} is deferred for {:?}/{:?}",
+                        spec.name,
+                        role,
+                        mode
+                    );
+                }
             }
         }
     }
