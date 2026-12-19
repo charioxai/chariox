@@ -1,13 +1,14 @@
 //! Stateful windowed-sinc PCM16 resampler for phone call audio (row 1335).
 //!
-//! Uses a 24-tap Blackman-windowed sinc low-pass FIR filter (12-sample half-width, ~0.5 ms
+//! Uses a 40-tap Blackman-windowed sinc low-pass FIR filter (20-sample half-width, ~0.83 ms
 //! lookahead at 24 kHz) with unity DC gain normalization per fractional phase. Preserves
 //! continuous filter history and fractional sample phase across streaming chunks so WebSocket
-//! audio deltas and 20 ms capture frames have no aliasing fold-back or boundary clicks.
+//! audio deltas and 20 ms capture frames have no aliasing fold-back or boundary clicks (including
+//! >65 dB stopband rejection on 3:1 `24 kHz -> 8 kHz` downsampling).
 
 use std::f64::consts::PI;
 
-const HALF_TAPS: usize = 12;
+const HALF_TAPS: usize = 20;
 const FULL_TAPS: usize = HALF_TAPS * 2;
 /// Number of precomputed fractional phases in the polyphase Blackman-windowed sinc FIR table.
 /// Linearly interpolating between adjacent phases gives >75 dB SNR with zero live trig calls.
