@@ -475,6 +475,7 @@ pub async fn run_live_voice(
             "bell_db": shaper_cfg.bell_db,
             "bell_hz": shaper_cfg.bell_hz,
             "bell_q": shaper_cfg.bell_q,
+            "gain_db": shaper_cfg.gain_db,
             "limit": shaper_cfg.limit,
         }),
     );
