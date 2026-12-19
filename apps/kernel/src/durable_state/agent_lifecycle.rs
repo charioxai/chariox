@@ -1979,6 +1979,7 @@ pub(super) fn execute(
     faults: &faults::AgentFaults,
     followed: &outside::Followed,
     deadline_clock: &DeadlineClockState,
+    event_writes: &super::DurableEventWriteTracker,
 ) -> bool {
     if let Some(gate) = &request.gate {
         if gate
@@ -2080,6 +2081,9 @@ pub(super) fn execute(
     }
     if result.is_ok() && (updates_deadline_presence || updates_deadline_beat) {
         deadline_clock.sync_after_commit(db, updates_deadline_presence, updates_deadline_beat);
+    }
+    if result.is_ok() {
+        event_writes.sync_from_connection(db);
     }
     let _ = request.response.send(result);
     uncertain
