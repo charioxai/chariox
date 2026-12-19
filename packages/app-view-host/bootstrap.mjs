@@ -285,10 +285,29 @@ export function bootstrap() {
   let port = null, next = 0, nextDraftSeq = 0;
   const CHANGE_POLL_MIN_MS = 1000;
   const CHANGE_POLL_MAX_MS = 5000;
+  const docTarget = typeof document !== 'undefined' && document ? document : null;
+  const docProto = typeof Document !== 'undefined' ? Document.prototype : (docTarget ? Object.getPrototypeOf(docTarget) : null);
+  const nativeHiddenDesc = (docProto && Object.getOwnPropertyDescriptor(docProto, 'hidden'))
+    || (docTarget ? Object.getOwnPropertyDescriptor(docTarget, 'hidden') : null);
+  const nativeVisibilityDesc = (docProto && Object.getOwnPropertyDescriptor(docProto, 'visibilityState'))
+    || (docTarget ? Object.getOwnPropertyDescriptor(docTarget, 'visibilityState') : null);
+  const isNativeHidden = () => {
+    if (!docTarget) return false;
+    if (nativeHiddenDesc?.get) return nativeHiddenDesc.get.call(docTarget) === true;
+    return nativeHiddenDesc ? nativeHiddenDesc.value === true : docTarget.hidden === true;
+  };
   let hostVisible = true;
   let quietPollMs = CHANGE_POLL_MIN_MS;
   const visibilityWaiters = new Set();
-  const isViewVisible = () => hostVisible && (typeof document === 'undefined' || document.hidden !== true);
+  const isViewVisible = () => hostVisible && !isNativeHidden();
+  // Mirror host-driven visibility (inactive Desk, minimized window, unfocused phone App, or locked screen)
+  // onto standard document.hidden / document.visibilityState so App preview loops and timers pause automatically.
+  if (docTarget && (nativeHiddenDesc || nativeVisibilityDesc)) {
+    try {
+      Object.defineProperty(docTarget, 'hidden', { configurable: true, get: () => !isViewVisible() });
+      Object.defineProperty(docTarget, 'visibilityState', { configurable: true, get: () => (isViewVisible() ? 'visible' : 'hidden') });
+    } catch { /* ignore if non-configurable in synthetic test DOMs */ }
+  }
   const wakeVisibilityWaiters = () => {
     for (const wake of [...visibilityWaiters]) wake();
   };
@@ -1043,9 +1062,13 @@ export function bootstrap() {
         if (typeof data.visible !== 'boolean') return;
         const wasVisible = isViewVisible();
         hostVisible = data.visible;
-        if (!wasVisible && isViewVisible()) {
+        const nowVisible = isViewVisible();
+        if (!wasVisible && nowVisible) {
           quietPollMs = CHANGE_POLL_MIN_MS;
           wakeVisibilityWaiters();
+        }
+        if (wasVisible !== nowVisible && docTarget && typeof docTarget.dispatchEvent === 'function' && typeof Event === 'function') {
+          try { docTarget.dispatchEvent(new Event('visibilitychange')); } catch {}
         }
       }
     };
