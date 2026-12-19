@@ -548,6 +548,7 @@ impl KernelRuntimeState {
     /// off, would never reach the cleanup that ends providers.
     pub(crate) async fn begin_shutdown(&self) {
         self.owned.provider_store.stop_launches_for_shutdown();
+        self.beat_deadline_clock_for_shutdown();
         self.finish_outside_waits_on_shutdown().await;
     }
 

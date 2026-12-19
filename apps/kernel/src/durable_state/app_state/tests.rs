@@ -982,3 +982,50 @@ fn failed_wake_settlement_after_cancellation_or_replacement_is_obsolete() {
     eprintln!("case failed_wake_settlement_after_replacement_is_obsolete");
     failed_wake_settlement_after_change(true);
 }
+
+#[tokio::test]
+async fn wait_for_app_wake_parks_without_polling_when_empty_and_wakes_on_schedule() {
+    use chariox_app_runtime::managed_state::{Wake, WakeChange};
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let catalog = catalog(&store);
+
+    let waiter = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store.wait_for_app_wake().await;
+        }
+    });
+
+    // Wait longer than the old 1_000 ms 1 Hz poll loop; an empty app_wakes
+    // table must park on app_wake_changed with zero periodic SQLite polls.
+    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    assert_eq!(
+        store.app_wake_poll_count(),
+        1,
+        "wait_for_app_wake must not poll SQLite periodically when no wakes are scheduled"
+    );
+    assert!(!waiter.is_finished());
+
+    let due_now = crate::session::unix_epoch_ms().saturating_sub(1);
+    store
+        .execute_app_state(
+            "alice",
+            Arc::clone(&catalog),
+            AppStateOperation::Schedule {
+                wakes: vec![WakeChange::Set(Wake {
+                    id: "wake-now".into(),
+                    due_at_ms: due_now,
+                    revision: "r1".into(),
+                })],
+                wakes_count_as_use: false,
+            },
+            budget(),
+        )
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        .await
+        .expect("wait_for_app_wake must wake immediately when a due wake commits")
+        .expect("waiter task should complete cleanly");
+}
