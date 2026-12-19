@@ -121,6 +121,7 @@ pub(crate) struct CommandRouter {
     request_metrics: crate::runtime::request_metrics::RequestMetrics,
     daemon_health_cache: crate::runtime::daemon_health_projection::DaemonHealthCache,
     provider_updates: Arc<crate::provider_updates::ProviderUpdates>,
+    local_ui_terminals: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
 #[cfg(test)]

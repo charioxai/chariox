@@ -567,12 +567,29 @@ fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Respons
         },
         _ => return plain_response(StatusCode::NOT_FOUND, "Not Found"),
     };
-    let bytes = match std::fs::read(&resolved) {
+    let raw_bytes = match std::fs::read(&resolved) {
         Ok(bytes) => bytes,
         Err(_) => return plain_response(StatusCode::NOT_FOUND, "Not Found"),
     };
     let content_type = content_type_for(&resolved);
-    let cache = if decoded.starts_with("/assets/") && !resolved.ends_with("build-identity.json") {
+    let rel = resolved.strip_prefix(&state.ui_root).ok();
+    let is_spa_index = rel == Some(Path::new("index.html"));
+    let is_iframe_host_html = content_type.starts_with("text/html")
+        && rel
+            .map(|p| {
+                p.starts_with(Path::new("assets/app-view-host"))
+                    || p.starts_with(Path::new("assets/visual-host"))
+            })
+            .unwrap_or(false);
+    let bytes = if is_spa_index {
+        stamp_local_ui_html_marker(raw_bytes)
+    } else {
+        raw_bytes
+    };
+    let cache = if decoded.starts_with("/assets/")
+        && !resolved.ends_with("build-identity.json")
+        && !content_type.starts_with("text/html")
+    {
         "public, max-age=31536000, immutable"
     } else {
         "no-store"
@@ -589,7 +606,12 @@ fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Respons
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
         .header("cross-origin-resource-policy", "same-origin");
-    if content_type.starts_with("text/html") {
+    if is_iframe_host_html {
+        // Sandboxed app-view and visual host iframes enforce their own strict
+        // `<meta http-equiv="Content-Security-Policy">`; allow same-origin framing
+        // without layering the shell's broader CSP directives onto them.
+        builder = builder.header("content-security-policy", "frame-ancestors 'self'");
+    } else if content_type.starts_with("text/html") {
         let csp = format!(
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{}; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'",
             state.port
@@ -597,6 +619,31 @@ fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Respons
         builder = builder.header("content-security-policy", csp);
     }
     builder.body(Full::new(body)).expect("static response")
+}
+
+fn stamp_local_ui_html_marker(bytes: Vec<u8>) -> Vec<u8> {
+    let html = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => return err.into_bytes(),
+    };
+    if html.contains("data-chariox-local-ui=") {
+        return html.into_bytes();
+    }
+    let lower = html.to_ascii_lowercase();
+    if let Some(pos) = lower.find("<html") {
+        let insert_at = pos + "<html".len();
+        if matches!(
+            html.as_bytes().get(insert_at).copied(),
+            Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+        ) {
+            let mut stamped = String::with_capacity(html.len() + 26);
+            stamped.push_str(&html[..insert_at]);
+            stamped.push_str(" data-chariox-local-ui=\"1\"");
+            stamped.push_str(&html[insert_at..]);
+            return stamped.into_bytes();
+        }
+    }
+    html.into_bytes()
 }
 
 fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {

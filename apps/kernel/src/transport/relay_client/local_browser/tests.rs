@@ -41,7 +41,7 @@ impl Drop for Scratch {
 
 pub(super) struct Browser {
     pub(super) private_key: String,
-    public_key: String,
+    pub(super) public_key: String,
 }
 
 impl Browser {
@@ -86,6 +86,14 @@ impl Kernel {
     pub(super) fn clear_cloud_pairing(&self) {
         let mut config = self.projection.snapshot();
         config.cloud_relay = None;
+        self.projection.update(config);
+        self.direct.refresh_authority();
+    }
+
+    pub(super) fn configure_self_hosted_relay(&self) {
+        let mut config = self.projection.snapshot();
+        config.cloud_relay = None;
+        config.relay_url = Some("ws://127.0.0.1:1/relay".into());
         self.projection.update(config);
         self.direct.refresh_authority();
     }
