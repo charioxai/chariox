@@ -1195,3 +1195,127 @@ async fn local_whisper_silence_gate_and_no_speech_probability_cutoff() {
         "local silence gate must short-circuit -55 dBFS room hiss before invoking engine"
     );
 }
+
+#[tokio::test]
+async fn remote_and_local_agc_lift_minus_32_dbfs_speech_despite_tap_click_and_dc_offset() {
+    // Model the live coffee-shop phone recording: ~3.1 s of quiet speech (-32.1 dBFS, sine
+    // amplitude 1150 => -32.1 dBFS RMS) plus a +400 DC offset and a 20 ms -1.0 dBFS finger-tap
+    // click at start (e.g. tapping the screen mic button). Under the old single-sample peak cap,
+    // safe_peak_gain = 0.891 / 0.891 = 1.0 collapsed AGC to +0 dB.
+    let mut pcm = pcm_tone(3_100, 1_150);
+    // Add a +400 sample DC offset across the recording.
+    for pair in pcm.as_chunks_mut::<2>().0 {
+        let s = i16::from_le_bytes(*pair).saturating_add(400);
+        *pair = s.to_le_bytes();
+    }
+    // Inject a 20 ms -1.0 dBFS tap click (amplitude 29_200) at 40..60 ms.
+    let click = pcm_tone(20, 29_200);
+    let click_offset = 40 * 32; // 40 ms at 16 kHz * 2 B
+    pcm[click_offset..click_offset + click.len()].copy_from_slice(&click);
+
+    // 1. Remote path (end-to-end DictationService -> OpenAI HTTP multipart WAV).
+    let (url, accepts, server) = scripted_keep_alive_server(vec![(
+        Duration::ZERO,
+        r#"{"text":"Dictation works cleanly at thirty-two dBFS."}"#.to_string(),
+    )]);
+    let key = vault_key(OWNER, DictationProvider::Openai).unwrap();
+    let (_dir, service, vault) = live_remote_service(
+        "remote-agc-32db-click",
+        url,
+        Some((&key, "synthetic-openai-key")),
+        true,
+    );
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+    append(&service, OWNER, "coffee-32db", 0, &pcm).await;
+    let DictationResult::Transcript { text, .. } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "coffee-32db".into(),
+                context: None,
+            },
+            Some(vault),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(text, "Dictation works cleanly at thirty-two dBFS.");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    let received = server.join().unwrap();
+    let body = &received[0].1;
+    let wav_pos = body.windows(4).position(|w| w == b"RIFF").unwrap();
+    let data_len =
+        u32::from_le_bytes(body[wav_pos + 40..wav_pos + 44].try_into().unwrap()) as usize;
+    let uploaded_pcm = &body[wav_pos + 44..wav_pos + 44 + data_len];
+
+    // Measure the spoken body (after the initial 100 ms click window): must be lifted near
+    // -17.5 dBFS (well above the old un-boosted -32.1 dBFS), with DC removed and zero hard clip.
+    let speech_body = &uploaded_pcm[100 * 32..];
+    let body_db = streaming::pcm16_rms_dbfs(speech_body);
+    assert!(
+        (-19.5..=-15.5).contains(&body_db),
+        "expected remote AGC to lift -32.1 dBFS speech body near -17.5 dBFS despite tap click, got {body_db:.2} dBFS"
+    );
+    let speech_samples: Vec<i16> = speech_body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
+        .collect();
+    let body_mean =
+        speech_samples.iter().map(|&s| f64::from(s)).sum::<f64>() / speech_samples.len() as f64;
+    assert!(
+        body_mean.abs() < 25.0,
+        "expected DC offset removed from speech body, got mean {body_mean:.1}"
+    );
+    let max_abs = uploaded_pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_abs <= 31_200,
+        "expected soft limiter to keep tap transient below -0.4 dBFS without hard clipping, got {max_abs}"
+    );
+
+    // 2. Local path (`audio::normalize_speech_pcm`) must likewise lift -32.1 dBFS speech + click.
+    let mut local_samples = audio::pcm16_to_f32(&pcm);
+    let gain_db = audio::normalize_speech_pcm(&mut local_samples);
+    assert!(
+        gain_db >= 12.0,
+        "expected local AGC to apply >= +12 dB gain despite tap click, got {gain_db:.2} dB"
+    );
+    let local_body = &local_samples[100 * 16..];
+    let local_rms = (local_body
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / local_body.len() as f64)
+        .sqrt();
+    let local_db = 20.0 * local_rms.log10();
+    assert!(
+        (-19.5..=-15.5).contains(&local_db),
+        "expected local AGC speech body near -17.5 dBFS, got {local_db:.2} dBFS"
+    );
+    let local_peak = local_samples
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        local_peak <= 0.95,
+        "expected local soft limiter peak <= 0.95, got {local_peak}"
+    );
+}
