@@ -116,6 +116,48 @@ impl SpeakerProfileSwitcher {
         Ok(parse_endpoint_names(&stdout))
     }
 
+    /// Reads the current default PipeWire/PulseAudio audio source name.
+    pub fn default_source(&self) -> Result<String, DaemonError> {
+        let stdout = self.run_pactl(
+            &["get-default-source"],
+            "default source inspection",
+            "calls_audio_mic_unverified",
+        )?;
+        Ok(stdout.trim().to_string())
+    }
+
+    /// Switches away from an internal secondary/top microphone (`HiFi__Mic2__source`) to its
+    /// sibling mouth-facing bottom microphone (`HiFi__Mic1__source`) on the same ALSA card when
+    /// returning to HiFi after a call. Retries briefly while WirePlumber settles the HiFi profile.
+    /// External headsets, Bluetooth, and USB mics are untouched.
+    pub fn restore_hifi_speech_source(&self) -> Result<Option<String>, DaemonError> {
+        for attempt in 0..SOURCE_MUTE_RESTORE_ATTEMPTS {
+            let current = self.default_source()?;
+            if current.contains(".Voice_Call__") {
+                if attempt + 1 < SOURCE_MUTE_RESTORE_ATTEMPTS {
+                    std::thread::sleep(VERIFY_STEP);
+                }
+                continue;
+            }
+            if !current.ends_with(".HiFi__Mic2__source") {
+                return Ok(None);
+            }
+            let sources = self.endpoints("sources")?;
+            if let Some(target) = preferred_hifi_speech_source(&current, &sources) {
+                self.run_pactl(
+                    &["set-default-source", &target],
+                    "selecting the HiFi bottom microphone",
+                    "calls_audio_mic_refused",
+                )?;
+                return Ok(Some(target));
+            }
+            if attempt + 1 < SOURCE_MUTE_RESTORE_ATTEMPTS {
+                std::thread::sleep(VERIFY_STEP);
+            }
+        }
+        Ok(None)
+    }
+
     /// Reads whether the default PipeWire/PulseAudio audio source is currently muted.
     pub fn default_source_muted(&self) -> Result<bool, DaemonError> {
         let stdout = self.run_pactl(
@@ -313,6 +355,22 @@ fn parse_endpoint_names(output: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
         .collect()
+}
+
+/// When the default PipeWire source is an internal ALSA secondary/top microphone
+/// (`alsa_input.<card>.HiFi__Mic2__source`) and the sibling mouth-facing bottom microphone
+/// (`alsa_input.<card>.HiFi__Mic1__source`) exists on the same card, returns `Mic1`.
+/// External Bluetooth/USB/headset sources are never overridden.
+pub fn preferred_hifi_speech_source(default_source: &str, sources: &[String]) -> Option<String> {
+    let prefix = default_source.strip_suffix(".HiFi__Mic2__source")?;
+    if !prefix.starts_with("alsa_input.") {
+        return None;
+    }
+    let candidate = format!("{prefix}.HiFi__Mic1__source");
+    sources
+        .iter()
+        .any(|name| name == &candidate)
+        .then_some(candidate)
 }
 
 /// Parses `pactl get-source-mute <source>` output (`Mute: yes` / `Mute: no`).
