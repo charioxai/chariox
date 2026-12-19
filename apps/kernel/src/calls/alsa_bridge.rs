@@ -365,9 +365,9 @@ fn kill_active_playback(active: Option<ActivePlayback>) {
     if let Some(mut active) = active {
         drop(active.stdin);
         terminate_and_reap(&mut active.child);
-        if let Some(reader) = active.stderr_reader.take() {
-            let _ = reader.join();
-        }
+        // Detach the stderr underrun-counter thread on forced stop so a grandchild or plugin
+        // helper holding stderr open can never stall barge-in (`StopImmediate`) past its budget.
+        drop(active.stderr_reader.take());
     }
 }
 
@@ -381,28 +381,32 @@ fn drain_active_playback(
         // and exits cleanly instead of sitting open to suffer idle-gap ALSA DMA XRUNs.
         drop(active.stdin);
         let deadline = Instant::now() + DRAIN_LIMIT;
-        loop {
+        let clean_exit = loop {
             if generation.load(Ordering::Acquire) != expected_gen {
                 terminate_and_reap(&mut active.child);
-                break;
+                break false;
             }
             match active.child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(_)) => break true,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         terminate_and_reap(&mut active.child);
-                        break;
+                        break false;
                     }
                     std::thread::sleep(DRAIN_POLL_INTERVAL);
                 }
                 Err(_) => {
                     terminate_and_reap(&mut active.child);
-                    break;
+                    break false;
                 }
             }
-        }
-        if let Some(reader) = active.stderr_reader.take() {
-            let _ = reader.join();
+        };
+        if clean_exit {
+            if let Some(reader) = active.stderr_reader.take() {
+                let _ = reader.join();
+            }
+        } else {
+            drop(active.stderr_reader.take());
         }
     }
 }

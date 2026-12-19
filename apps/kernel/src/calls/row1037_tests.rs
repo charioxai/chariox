@@ -1335,18 +1335,20 @@ async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_bou
     let writes = sink.writes.lock().unwrap().clone();
     assert_eq!(writes.len(), 20, "all 4 sentences (20 frames) must play");
 
-    // Only the opening tick pre-fills 3 frames (60 ms lead). Subsequent sentence boundaries must
-    // keep steady 20 ms pacing instead of resetting and bursting 3 frames (+40 ms bloat each).
+    // Only the opening tick pre-fills `PLAYBACK_PREFILL_FRAMES` (8 frames = 160 ms lead).
+    // Subsequent sentence boundaries must keep steady 20 ms pacing instead of resetting and
+    // re-prefilling, so the remaining 12 frames of a 400 ms (20-frame) reply span ~240 ms.
+    let prefill = super::playback_pacer::PLAYBACK_PREFILL_FRAMES;
     let total_span = writes[19].saturating_duration_since(writes[0]);
     assert!(
-        total_span >= std::time::Duration::from_millis(300),
-        "400 ms multi-sentence reply with 60 ms initial lead should span >=300 ms, got {total_span:?}"
+        total_span >= std::time::Duration::from_millis(200),
+        "400 ms multi-sentence reply with 160 ms initial lead should span >=200 ms, got {total_span:?}"
     );
-    for idx in 3..=17 {
+    for idx in prefill..=17 {
         let burst_span = writes[idx + 2].saturating_duration_since(writes[idx]);
         assert!(
             burst_span >= std::time::Duration::from_millis(20),
-            "unexpected 3-frame re-prefill burst at frame {idx}: span={burst_span:?}"
+            "unexpected re-prefill burst at frame {idx}: span={burst_span:?}"
         );
     }
 }
