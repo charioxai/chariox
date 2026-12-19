@@ -1486,3 +1486,39 @@ async fn pin_length_tracks_configured_length_and_clears_on_clear_pin() {
         .unwrap();
     assert_eq!(cleared.pin_length, None);
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn discover_power_key_devices_matches_pm8941_pwrkey_by_name_and_capability_bit() {
+    let temp = TestTempDir::new("device-lock-discover-pwrkey");
+    let sys_input = temp.path().join("sys-input");
+    let dev_input = temp.path().join("dev-input");
+    std::fs::create_dir_all(&dev_input).unwrap();
+
+    // event0: matched by pm8941_pwrkey name even without a readable capabilities/key file
+    std::fs::create_dir_all(sys_input.join("event0/device")).unwrap();
+    std::fs::write(sys_input.join("event0/device/name"), "pm8941_pwrkey\n").unwrap();
+    std::fs::write(dev_input.join("event0"), b"").unwrap();
+
+    // event1: matched by KEY_POWER (bit 116) capability mask
+    std::fs::create_dir_all(sys_input.join("event1/device/capabilities")).unwrap();
+    std::fs::write(sys_input.join("event1/device/name"), "gpio-keys\n").unwrap();
+    std::fs::write(
+        sys_input.join("event1/device/capabilities/key"),
+        "10000000000000 0\n",
+    )
+    .unwrap();
+    std::fs::write(dev_input.join("event1"), b"").unwrap();
+
+    // event2: unrelated touchscreen without KEY_POWER must not be returned
+    std::fs::create_dir_all(sys_input.join("event2/device/capabilities")).unwrap();
+    std::fs::write(sys_input.join("event2/device/name"), "s3320-touch\n").unwrap();
+    std::fs::write(sys_input.join("event2/device/capabilities/key"), "0 0\n").unwrap();
+    std::fs::write(dev_input.join("event2"), b"").unwrap();
+
+    let found = crate::device::lock::linux::discover_power_key_devices_in(&sys_input, &dev_input);
+    assert_eq!(
+        found,
+        vec![dev_input.join("event0"), dev_input.join("event1")]
+    );
+}

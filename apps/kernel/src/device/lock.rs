@@ -680,7 +680,7 @@ pub(crate) fn reconcile_auto_lock_deadline(
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) mod linux {
     use super::super::{
-        display, log_debug, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
+        display, log_debug, log_info, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
     };
     use super::LockController;
     use std::path::Path;
@@ -968,9 +968,12 @@ pub(super) mod linux {
         }
     }
 
-    fn discover_power_key_devices() -> Vec<std::path::PathBuf> {
+    pub(crate) fn discover_power_key_devices_in(
+        sys_input_dir: &Path,
+        dev_input_dir: &Path,
+    ) -> Vec<std::path::PathBuf> {
         let bits_per_word = std::mem::size_of::<libc::c_ulong>() * 8;
-        let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
+        let Ok(entries) = std::fs::read_dir(sys_input_dir) else {
             return Vec::new();
         };
         let mut paths = Vec::new();
@@ -982,12 +985,15 @@ pub(super) mod linux {
             if !name_str.starts_with("event") {
                 continue;
             }
-            let cap_path = entry.path().join("device/capabilities/key");
-            let Ok(cap_text) = std::fs::read_to_string(&cap_path) else {
-                continue;
-            };
-            if key_capabilities_has_power_key(&cap_text, bits_per_word) {
-                let dev_path = std::path::PathBuf::from("/dev/input").join(name_str);
+            let dev_name = std::fs::read_to_string(entry.path().join("device/name"))
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default();
+            let cap_text = std::fs::read_to_string(entry.path().join("device/capabilities/key"))
+                .unwrap_or_default();
+            if dev_name == "pm8941_pwrkey"
+                || key_capabilities_has_power_key(&cap_text, bits_per_word)
+            {
+                let dev_path = dev_input_dir.join(name_str);
                 if dev_path.exists() {
                     paths.push(dev_path);
                 }
@@ -995,6 +1001,10 @@ pub(super) mod linux {
         }
         paths.sort();
         paths
+    }
+
+    fn discover_power_key_devices() -> Vec<std::path::PathBuf> {
+        discover_power_key_devices_in(Path::new("/sys/class/input"), Path::new("/dev/input"))
     }
 
     async fn watch_power_key_device(
@@ -1067,7 +1077,7 @@ pub(super) mod linux {
                                     controller.is_screen_blanked(),
                                 );
                                 if should_lock && controller.lock_from_power_or_sleep().await {
-                                    log_debug(
+                                    log_info(
                                         "device locked by power button",
                                         serde_json::json!({ "device": path.display().to_string() }),
                                     );
@@ -1088,15 +1098,30 @@ pub(super) mod linux {
     async fn watch_power_key(
         controller: &LockController,
         tell: Tell,
-        retry_rx: tokio::sync::watch::Receiver<u64>,
+        mut retry_rx: tokio::sync::watch::Receiver<u64>,
     ) {
-        let devices = tokio::task::spawn_blocking(discover_power_key_devices)
-            .await
-            .unwrap_or_default();
-        if devices.is_empty() {
-            std::future::pending::<()>().await;
-            return;
-        }
+        const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+        const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+        let mut retry_delay = INITIAL_RETRY;
+        let devices = loop {
+            let found = tokio::task::spawn_blocking(discover_power_key_devices)
+                .await
+                .unwrap_or_default();
+            if !found.is_empty() {
+                break found;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(retry_delay) => {
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY);
+                }
+                changed = retry_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    retry_delay = INITIAL_RETRY;
+                }
+            }
+        };
         // Drive device watchers directly without detached spawns so aborting
         // watch_shell_lock on unfollow cancels every watcher and closes every fd.
         let _ = futures_util::future::join_all(devices.into_iter().map(|path| {

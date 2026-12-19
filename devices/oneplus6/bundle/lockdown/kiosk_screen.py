@@ -367,8 +367,14 @@ class ScreenController:
     def _complete_power_off(self):
         self._pending_power_off = False
         if not self.display_off:
+            if self._set_display_power(False) is False:
+                self.screen_off = False
+                if not self.locked and not self._lock_pending:
+                    self._hide_cover_now()
+                else:
+                    self._arm_idle(time.monotonic())
+                return
             self.display_off = True
-            self._set_display_power(False)
 
     def _hide_cover_now(self):
         self._cancel_release()
@@ -764,11 +770,12 @@ class ScreenGuard:
 
     def _set_display_power(self, on):
         if on:
-            self.output_power.set_power(True)
+            ok = self.output_power.set_power(True)
             write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
-        else:
-            write_screen_state_file(self.screen_state_path, True, pid=os.getpid())
-            self.output_power.set_power(False)
+            return ok
+        ok = self.output_power.set_power(False)
+        write_screen_state_file(self.screen_state_path, bool(ok), pid=os.getpid())
+        return ok
 
     def _sync_lock_file(self, *_):
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
@@ -833,9 +840,11 @@ class ScreenGuard:
                 buf,
             )
             self._input_watches[path] = (fd, source_id)
-        if missing_any and self._retry_attempts < 10:
-            self._retry_attempts += 1
+        if missing_any or not power_paths:
+            self._retry_attempts = min(self._retry_attempts + 1, 4)
             self._schedule_input_reattach()
+        else:
+            self._retry_attempts = 0
 
     def _schedule_input_reattach(self, *, reset_attempts=False):
         if reset_attempts:
@@ -843,13 +852,14 @@ class ScreenGuard:
         if self._retry_source is not None:
             return
         GLib = self._GLib
+        delay = min(15, 2 * (1 << max(0, self._retry_attempts - 1)))
 
         def retry():
             self._retry_source = None
             self._attach_input_devices()
             return False
 
-        self._retry_source = GLib.timeout_add_seconds(2, retry)
+        self._retry_source = GLib.timeout_add_seconds(delay, retry)
 
     def _detach_input(self, path, *, remove_source=True):
         entry = self._input_watches.pop(path, None)
