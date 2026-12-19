@@ -7,7 +7,10 @@
   (`CDC_IF TX7 MUX = ZERO` when muted, restored to its prior value on unmute / call end),
   because cellular call audio flows directly codec -> SLIMBUS_0_TX -> modem DSP bypassing PipeWire.
 - Handles hardware Volume keys (evdev "Volume keys"):
-  - Outside a call (AudioMode == 0): adjusts @DEFAULT_AUDIO_SINK@ (ringer/media) via wpctl and shows OSD.
+  - Outside a call and not ringing (AudioMode == 0): adjusts @DEFAULT_AUDIO_SINK@ (media) via wpctl and shows OSD.
+  - While ringing (AudioMode == 0, incoming ring active): adjusts separate persisted ringer volume
+    ("ringer" / "ringer_muted" in call-volume.json, quiet default 35%) on the live ringing sink
+    without changing saved media volume or call earpiece/speaker volume, and shows "Ringer volume" OSD.
   - During a call (AudioMode == 1): adjusts the active call route (earpiece or speaker) on both
     wpctl @DEFAULT_AUDIO_SINK@ (shared with Settings -> Sound) and ALSA hardware gain
     (RX0 Digital Volume / Digital Volume), persists call volume across calls, and shows OSD.
@@ -35,7 +38,9 @@ KEY_VOLUMEUP = 115
 INPUT_EVENT_STRUCT = struct.Struct("llHHi")
 
 DEFAULT_CALL_VOLUME_PCT = 50
+DEFAULT_RINGER_VOLUME_PCT = 35
 CALL_STEP_PCT = 10
+RINGER_STEP_PCT = 10
 MEDIA_STEP_PCT = 5
 CALL_VOLUME_STATE_PATH = os.path.expanduser("~/.config/chariox/call-volume.json")
 OSD_HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chariox-volume-osd")
@@ -189,6 +194,15 @@ def write_wpctl_volume(pct, unmute=False):
         )
     res = subprocess.run(
         ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct / 100.0:.2f}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def write_wpctl_mute(muted):
+    res = subprocess.run(
+        ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -594,13 +608,14 @@ class OsdClient:
 
 
 class CallVolumeController:
-    """Coordinates volume keys, persisted call volume, wpctl (Settings -> Sound), ALSA gain, and OSD."""
+    """Coordinates volume keys, persisted call/ringer volume, wpctl (Settings -> Sound), ALSA gain, and OSD."""
 
     def __init__(
         self,
         state_path=CALL_VOLUME_STATE_PATH,
         read_wpctl=read_wpctl_volume,
         write_wpctl=write_wpctl_volume,
+        write_wpctl_mute=write_wpctl_mute,
         apply_hw=apply_hardware_call_volume,
         restore_hifi_hw=restore_hifi_hardware_volume,
         read_card_route=read_active_call_route,
@@ -611,6 +626,7 @@ class CallVolumeController:
         self._state_path = state_path
         self._read_wpctl = read_wpctl
         self._write_wpctl = write_wpctl
+        self._write_wpctl_mute = write_wpctl_mute
         self._apply_hw = apply_hw
         self._restore_hifi_hw = restore_hifi_hw
         self._read_card_route = read_card_route
@@ -620,37 +636,125 @@ class CallVolumeController:
         self.audio_mode = 0
         self.speaker_state = 0
         self.card_route = None
-        self.call_volumes = self._load_state()
+        self.ringing = False
+        self.call_volumes, self.ringer_muted = self._load_state()
         self.pending_sync_at = None
+        self._saved_media = None
+        self._pending_media_restore = None
+        self._pending_media_restore_at = None
         self._last_wpctl_write_at = -10.0
         self._expected_call_pct = None
 
     def _load_state(self):
-        defaults = {"earpiece": DEFAULT_CALL_VOLUME_PCT, "speaker": DEFAULT_CALL_VOLUME_PCT}
+        defaults = {
+            "earpiece": DEFAULT_CALL_VOLUME_PCT,
+            "speaker": DEFAULT_CALL_VOLUME_PCT,
+            "ringer": DEFAULT_RINGER_VOLUME_PCT,
+        }
+        ringer_muted = False
         try:
             with open(self._state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                for key in ("earpiece", "speaker"):
+                for key in ("earpiece", "speaker", "ringer"):
                     val = data.get(key)
-                    if isinstance(val, (int, float)):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
                         defaults[key] = max(0, min(100, int(round(val))))
+                if isinstance(data.get("ringer_muted"), bool):
+                    ringer_muted = data["ringer_muted"]
         except (OSError, ValueError):
             pass
-        return defaults
+        return defaults, ringer_muted
+
+    def _reload_ringer_from_disk(self):
+        """Pick up ringer updates written to call-volume.json by Settings/kernel without clobbering call routes."""
+        try:
+            with open(self._state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        val = data.get("ringer")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            self.call_volumes["ringer"] = max(0, min(100, int(round(val))))
+        if isinstance(data.get("ringer_muted"), bool):
+            self.ringer_muted = data["ringer_muted"]
 
     def _save_state(self):
         parent = os.path.dirname(self._state_path)
+        payload = {
+            "earpiece": self.call_volumes["earpiece"],
+            "speaker": self.call_volumes["speaker"],
+            "ringer": self.call_volumes["ringer"],
+            "ringer_muted": bool(self.ringer_muted),
+        }
         try:
             if parent:
                 os.makedirs(parent, exist_ok=True)
             tmp = f"{self._state_path}.tmp.{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.call_volumes, f, sort_keys=True)
+                json.dump(payload, f, sort_keys=True)
                 f.write("\n")
             os.replace(tmp, self._state_path)
         except OSError as exc:
             self._log(f"chariox-ringd: failed to save call volume state: {exc}")
+
+    def _restore_media_sink(self, saved):
+        pct, muted = saved
+        if muted:
+            self._write_wpctl(pct, unmute=False)
+            self._write_wpctl_mute(True)
+        else:
+            self._write_wpctl(pct, unmute=True)
+
+    def _apply_ringer_sink(self):
+        pct = max(0, min(100, int(round(self.call_volumes["ringer"]))))
+        if self.ringer_muted or pct <= 0:
+            self._write_wpctl(0 if pct <= 0 else pct, unmute=False)
+            self._write_wpctl_mute(True)
+        else:
+            self._write_wpctl(pct, unmute=True)
+
+    def on_ringing_changed(self, ringing):
+        """Apply separate ringer volume while ringing and restore pre-ring media volume afterward."""
+        now_ringing = bool(ringing)
+        if now_ringing:
+            if self.audio_mode == 1 or self.ringing:
+                return
+            self.ringing = True
+            self._reload_ringer_from_disk()
+            if self._saved_media is None:
+                if self._pending_media_restore is not None:
+                    self._saved_media = self._pending_media_restore
+                    self._pending_media_restore = None
+                    self._pending_media_restore_at = None
+                else:
+                    cur_pct, cur_muted = self._read_wpctl()
+                    if cur_pct is not None:
+                        self._saved_media = (cur_pct, bool(cur_muted))
+            self._apply_ringer_sink()
+            eff = 0 if (self.ringer_muted or self.call_volumes["ringer"] <= 0) else self.call_volumes["ringer"]
+            self._log(f"chariox-ringd: applied ringer volume ({eff}%, muted={self.ringer_muted})")
+            return
+
+        if not self.ringing and self._saved_media is None:
+            return
+        self.ringing = False
+        if self._saved_media is None:
+            return
+        saved = self._saved_media
+        self._saved_media = None
+        if self.audio_mode == 1:
+            # Answered call already switched to Voice Call profile; restore HiFi media volume once the call ends.
+            self._pending_media_restore = saved
+            return
+        self._restore_media_sink(saved)
+        self._log(f"chariox-ringd: restored media volume ({saved[0]}%, muted={saved[1]})")
+
+    def next_pending_sync_at(self):
+        deadlines = [d for d in (self.pending_sync_at, self._pending_media_restore_at) if d is not None]
+        return min(deadlines) if deadlines else None
 
     def active_route(self):
         if self.card_route in ("earpiece", "speaker"):
@@ -681,6 +785,11 @@ class CallVolumeController:
         prev_mode = self.audio_mode
         self.audio_mode = new_mode
         if new_mode == 1 and prev_mode != 1:
+            if self._saved_media is not None:
+                self._pending_media_restore = self._saved_media
+                self._saved_media = None
+            self.ringing = False
+            self._pending_media_restore_at = None
             self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
@@ -694,6 +803,9 @@ class CallVolumeController:
             self._expected_call_pct = None
             if prev_mode == 1:
                 self._restore_hifi_hw()
+                if self._pending_media_restore is not None:
+                    self._restore_media_sink(self._pending_media_restore)
+                    self._pending_media_restore_at = self._clock() + 0.35
 
     def on_speaker_state(self, speaker_state):
         new_state = int(speaker_state)
@@ -723,15 +835,20 @@ class CallVolumeController:
         return detected
 
     def maybe_run_pending_sync(self):
-        if self.pending_sync_at is None:
-            return
-        if self._clock() < self.pending_sync_at:
-            return
-        self.pending_sync_at = None
-        if self.audio_mode == 1:
-            self._refresh_card_route()
-            route = self.active_route()
-            self._apply_call_pct(route, self.call_volumes[route], unmute=False, show_osd=False)
+        now = self._clock()
+        if self.pending_sync_at is not None and now >= self.pending_sync_at:
+            self.pending_sync_at = None
+            if self.audio_mode == 1:
+                self._refresh_card_route()
+                route = self.active_route()
+                self._apply_call_pct(route, self.call_volumes[route], unmute=False, show_osd=False)
+        if self._pending_media_restore_at is not None and now >= self._pending_media_restore_at:
+            self._pending_media_restore_at = None
+            if self.audio_mode == 0 and not self.ringing and self._pending_media_restore is not None:
+                saved = self._pending_media_restore
+                self._pending_media_restore = None
+                self._restore_media_sink(saved)
+                self._log(f"chariox-ringd: restored post-call media volume ({saved[0]}%, muted={saved[1]})")
 
     def handle_dbus_line(self, line):
         m_mode = _AUDIO_MODE_RE.search(line)
@@ -754,6 +871,20 @@ class CallVolumeController:
             self._log(f"chariox-ringd: {route} call volume -> {new_pct}%")
             return new_pct
 
+        if self.ringing:
+            cur = 0 if (self.ringer_muted and step > 0) else self.call_volumes["ringer"]
+            new_pct = max(0, min(100, cur + step * RINGER_STEP_PCT))
+            self.call_volumes["ringer"] = new_pct
+            self.ringer_muted = new_pct == 0
+            self._save_state()
+            self._apply_ringer_sink()
+            self._show_osd("Ringer volume", new_pct)
+            self._log(f"chariox-ringd: ringer volume -> {new_pct}% (muted={self.ringer_muted})")
+            return new_pct
+
+        # Manual media adjustment supersedes any pending post-call media restore.
+        self._pending_media_restore = None
+        self._pending_media_restore_at = None
         cur_pct, muted = self._read_wpctl()
         if cur_pct is None:
             cur_pct = DEFAULT_CALL_VOLUME_PCT
@@ -761,7 +892,7 @@ class CallVolumeController:
         new_pct = max(0, min(100, base + step * MEDIA_STEP_PCT))
         self._write_wpctl(new_pct, unmute=(step > 0))
         self._show_osd("Volume", new_pct)
-        self._log(f"chariox-ringd: media/ringer volume -> {new_pct}%")
+        self._log(f"chariox-ringd: media volume -> {new_pct}%")
         return new_pct
 
     def on_sink_change_event(self):
@@ -912,6 +1043,7 @@ def reconcile_modem_calls(
     is_gnome_calls_running=gnome_calls_running,
     start_ring_fn=start_ring,
     stop_ring_fn=stop_ring,
+    on_ringing_changed=None,
     log=None,
 ):
     """Sync ringtone process and CallAudioHealthScheduler against current ModemManager call state."""
@@ -919,12 +1051,24 @@ def reconcile_modem_calls(
     ringing, active_call = list_calls()
     if ringing and not active_call and audio_mode != 1:
         if (ring_proc is None or ring_proc.poll() is not None) and not is_gnome_calls_running():
-            ring_proc = start_ring_fn()
+            # Apply ringer volume BEFORE spawning fbcli so the first ringtone frame never blasts at media volume.
+            if on_ringing_changed is not None:
+                on_ringing_changed(True)
+            try:
+                ring_proc = start_ring_fn()
+            except Exception:
+                if on_ringing_changed is not None:
+                    on_ringing_changed(False)
+                raise
             emit(f"chariox-ringd: ringing started (fbcli pid={ring_proc.pid})")
     elif ring_proc is not None:
         stop_ring_fn(ring_proc)
         emit("chariox-ringd: ringing stopped")
         ring_proc = None
+        if on_ringing_changed is not None:
+            on_ringing_changed(False)
+    elif on_ringing_changed is not None:
+        on_ringing_changed(False)
 
     scheduler.on_modem_state(ringing, active_call, audio_mode)
     return ring_proc
@@ -1106,7 +1250,12 @@ def main():
             vol_ctrl.maybe_run_pending_sync()
             if need_modem_reconcile:
                 need_modem_reconcile = False
-                ring_proc = reconcile_modem_calls(ring_proc, vol_ctrl.audio_mode, scheduler)
+                ring_proc = reconcile_modem_calls(
+                    ring_proc,
+                    vol_ctrl.audio_mode,
+                    scheduler,
+                    on_ringing_changed=vol_ctrl.on_ringing_changed,
+                )
             scheduler.tick_timers(vol_ctrl.audio_mode, ring_proc is not None)
 
             retry_deadlines = (
@@ -1119,7 +1268,7 @@ def main():
                 scheduler,
                 ring_proc_active=ring_proc is not None,
                 audio_mode=vol_ctrl.audio_mode,
-                pending_sync_at=vol_ctrl.pending_sync_at,
+                pending_sync_at=vol_ctrl.next_pending_sync_at(),
                 retry_deadlines=retry_deadlines,
                 now=time.monotonic(),
             )
@@ -1207,10 +1356,16 @@ def main():
             vol_ctrl.maybe_run_pending_sync()
             if not check_ring:
                 continue
-            ring_proc = reconcile_modem_calls(ring_proc, vol_ctrl.audio_mode, scheduler)
+            ring_proc = reconcile_modem_calls(
+                ring_proc,
+                vol_ctrl.audio_mode,
+                scheduler,
+                on_ringing_changed=vol_ctrl.on_ringing_changed,
+            )
     finally:
         mic_sync.restore_if_saved("daemon exit")
         stop_ring(ring_proc)
+        vol_ctrl.on_ringing_changed(False)
         osd.close()
         if key_fd is not None:
             try:

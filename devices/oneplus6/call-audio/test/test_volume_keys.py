@@ -37,6 +37,7 @@ class VolumeKeysTest(unittest.TestCase):
         self.hw_calls = []
         self.hifi_restores = 0
         self.wpctl_writes = []
+        self.wpctl_mutes = []
         self.osd_calls = []
         self.card_route = None
         self.now = 100.0
@@ -55,6 +56,11 @@ class VolumeKeysTest(unittest.TestCase):
             self.wpctl_writes.append((pct, unmute))
             return True
 
+        def write_wpctl_mute(muted):
+            self.wpctl_muted = bool(muted)
+            self.wpctl_mutes.append(bool(muted))
+            return True
+
         def apply_hw(route, pct):
             self.hw_calls.append((route, pct))
             return True
@@ -70,6 +76,7 @@ class VolumeKeysTest(unittest.TestCase):
             state_path=self.state_path,
             read_wpctl=read_wpctl,
             write_wpctl=write_wpctl,
+            write_wpctl_mute=write_wpctl_mute,
             apply_hw=apply_hw,
             restore_hifi_hw=restore_hifi_hw,
             read_card_route=lambda: self.card_route,
@@ -192,7 +199,7 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(self.hifi_restores, 1)
         with open(self.state_path, "r", encoding="utf-8") as f:
             saved = json.load(f)
-        self.assertEqual(saved, {"earpiece": 30, "speaker": 60})
+        self.assertEqual(saved, {"earpiece": 30, "ringer": 35, "ringer_muted": False, "speaker": 60})
 
         ctrl2 = self.make_ctrl()
         ctrl2.handle_dbus_line("{'AudioMode': <uint32 1>}")
@@ -215,6 +222,249 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(ctrl.on_sink_change_event(), 80)
         self.assertEqual(self.hw_calls[-1], ("earpiece", 80))
         self.assertEqual(ctrl.call_volumes["earpiece"], 80)
+
+    def test_row_1437_separate_ringer_volume_keys_and_media_restore_on_missed_call(self):
+        # Existing phone state with Miguel's quiet earpiece (30) and speaker (80), no ringer key yet.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 80}, f)
+
+        ctrl = self.make_ctrl()
+        self.assertEqual(ctrl.call_volumes["earpiece"], 30)
+        self.assertEqual(ctrl.call_volumes["speaker"], 80)
+        self.assertEqual(ctrl.call_volumes["ringer"], 35)
+        self.assertFalse(ctrl.ringer_muted)
+
+        # User has media at 75% unmuted before incoming call rings.
+        self.wpctl_pct = 75
+        self.wpctl_muted = False
+        ctrl.on_ringing_changed(True)
+        self.assertTrue(ctrl.ringing)
+        self.assertEqual(self.wpctl_pct, 35)
+        self.assertFalse(self.wpctl_muted)
+
+        # Pressing Volume Down while ringing adjusts ringer only (35 -> 25 -> 15 -> 5 -> 0 muted),
+        # shows "Ringer volume" OSD, persists to call-volume.json, and NEVER touches earpiece/speaker/media.
+        self.assertEqual(ctrl.on_volume_key(-1), 25)
+        self.assertEqual(self.osd_calls[-1], ("Ringer volume", 25))
+        self.assertEqual(self.wpctl_pct, 25)
+        self.assertEqual(ctrl.call_volumes["earpiece"], 30)
+        self.assertEqual(ctrl.call_volumes["speaker"], 80)
+
+        self.assertEqual(ctrl.on_volume_key(-1), 15)
+        self.assertEqual(ctrl.on_volume_key(-1), 5)
+        self.assertEqual(ctrl.on_volume_key(-1), 0)
+        self.assertTrue(ctrl.ringer_muted)
+        self.assertTrue(self.wpctl_muted)
+        self.assertEqual(self.osd_calls[-1], ("Ringer volume", 0))
+
+        # Pressing Volume Up from muted 0% unmutes to 10%.
+        self.assertEqual(ctrl.on_volume_key(1), 10)
+        self.assertFalse(ctrl.ringer_muted)
+        self.assertFalse(self.wpctl_muted)
+        self.assertEqual(self.wpctl_pct, 10)
+
+        # Call ends without being answered -> pre-ring media volume (75% unmuted) is restored cleanly.
+        ctrl.on_ringing_changed(False)
+        self.assertFalse(ctrl.ringing)
+        self.assertEqual(self.wpctl_pct, 75)
+        self.assertFalse(self.wpctl_muted)
+
+        # Persisted state keeps earpiece=30, speaker=80, ringer=10.
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved, {"earpiece": 30, "ringer": 10, "ringer_muted": False, "speaker": 80})
+
+    def test_row_1437_answered_call_defers_media_restore_until_call_ends_without_clobbering_earpiece(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 80, "ringer": 25, "ringer_muted": False}, f)
+
+        ctrl = self.make_ctrl()
+        # Media was muted at 60% before call arrived.
+        self.wpctl_pct = 60
+        self.wpctl_muted = True
+        ctrl.on_ringing_changed(True)
+        # Ringer unmutes to ring at 25%.
+        self.assertEqual(self.wpctl_pct, 25)
+        self.assertFalse(self.wpctl_muted)
+
+        # Call is answered -> AudioMode flips 0 -> 1 BEFORE on_ringing_changed(False).
+        ctrl.on_audio_mode(1)
+        self.assertFalse(ctrl.ringing)
+        self.assertEqual(self.hw_calls[-1], ("earpiece", 30))
+        self.assertEqual(self.wpctl_pct, 30)
+        # Ringing stops while in active call: MUST NOT overwrite earpiece (30) with media (60)!
+        ctrl.on_ringing_changed(False)
+        self.assertEqual(self.wpctl_pct, 30)
+
+        # Call ends (AudioMode 1 -> 0) -> restores original media state (60%, muted=True).
+        ctrl.on_audio_mode(0)
+        self.assertEqual(self.wpctl_pct, 60)
+        self.assertTrue(self.wpctl_muted)
+        self.assertIsNotNone(ctrl.next_pending_sync_at())
+        self.now += 0.5
+        ctrl.maybe_run_pending_sync()
+        self.assertEqual(self.wpctl_pct, 60)
+        self.assertTrue(self.wpctl_muted)
+        self.assertIsNone(ctrl.next_pending_sync_at())
+
+    def test_row_1437_reloads_external_ringer_change_before_next_ring_and_orders_before_fbcli(self):
+        ctrl = self.make_ctrl()
+        # Simulate Settings/kernel writing a quieter ringer level on disk.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 80, "ringer": 20, "ringer_muted": False}, f)
+
+        order = []
+
+        class FakeProc:
+            pid = 4321
+
+            def poll(self):
+                return None
+
+        class FakeScheduler:
+            def on_modem_state(self, *_args):
+                pass
+
+        def on_ringing(state):
+            order.append(("ringer_cb", state))
+            ctrl.on_ringing_changed(state)
+
+        def fake_start():
+            order.append(("fbcli_start", self.wpctl_pct))
+            return FakeProc()
+
+        def fake_stop(_proc):
+            order.append(("fbcli_stop", self.wpctl_pct))
+
+        self.wpctl_pct = 80
+        proc = ringd.reconcile_modem_calls(
+            None,
+            0,
+            FakeScheduler(),
+            list_calls=lambda: (True, False),
+            is_gnome_calls_running=lambda: False,
+            start_ring_fn=fake_start,
+            stop_ring_fn=fake_stop,
+            on_ringing_changed=on_ringing,
+            log=lambda _m: None,
+        )
+        self.assertIsNotNone(proc)
+        # Ringer volume (20%) MUST be applied BEFORE fbcli starts.
+        self.assertEqual(order, [("ringer_cb", True), ("fbcli_start", 20)])
+
+        # Stopping ring stops fbcli FIRST, then restores media volume (80%).
+        order.clear()
+        proc2 = ringd.reconcile_modem_calls(
+            proc,
+            0,
+            FakeScheduler(),
+            list_calls=lambda: (False, False),
+            is_gnome_calls_running=lambda: False,
+            start_ring_fn=fake_start,
+            stop_ring_fn=fake_stop,
+            on_ringing_changed=on_ringing,
+            log=lambda _m: None,
+        )
+        self.assertIsNone(proc2)
+        self.assertEqual(order, [("fbcli_stop", 20), ("ringer_cb", False)])
+        self.assertEqual(self.wpctl_pct, 80)
+
+    def test_row_1437_edge_cases_muted_ringer_start_failure_rapid_recalls_and_manual_override(self):
+        # 1. Muted ringer on disk mutes sink while ringing and restores unmuted media afterwards.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 80, "ringer": 35, "ringer_muted": True}, f)
+        ctrl = self.make_ctrl()
+        self.wpctl_pct = 70
+        self.wpctl_muted = False
+        ctrl.on_ringing_changed(True)
+        self.assertTrue(self.wpctl_muted)
+        ctrl.on_ringing_changed(False)
+        self.assertEqual(self.wpctl_pct, 70)
+        self.assertFalse(self.wpctl_muted)
+
+        # 2. If fbcli fails to start, media volume is restored and ctrl.ringing resets to False.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 80, "ringer": 25, "ringer_muted": False}, f)
+        self.wpctl_pct = 75
+        self.wpctl_muted = False
+
+        class FakeScheduler:
+            def on_modem_state(self, *_args):
+                pass
+
+        with self.assertRaises(OSError):
+            ringd.reconcile_modem_calls(
+                None,
+                0,
+                FakeScheduler(),
+                list_calls=lambda: (True, False),
+                is_gnome_calls_running=lambda: False,
+                start_ring_fn=lambda: (_ for _ in ()).throw(OSError("fbcli missing")),
+                on_ringing_changed=ctrl.on_ringing_changed,
+                log=lambda _m: None,
+            )
+        self.assertFalse(ctrl.ringing)
+        self.assertEqual(self.wpctl_pct, 75)
+        self.assertFalse(self.wpctl_muted)
+
+        # 3. Back-to-back call arriving during the 0.35s post-call media restore window preserves original media (75%).
+        ctrl.on_ringing_changed(True)
+        ctrl.on_audio_mode(1)
+        ctrl.on_ringing_changed(False)
+        ctrl.on_audio_mode(0)
+        self.assertIsNotNone(ctrl.next_pending_sync_at())
+        # Second call arrives immediately before +0.35s fires:
+        self.wpctl_pct = 15  # simulate WirePlumber transiently clobbering sink
+        ctrl.on_ringing_changed(True)
+        self.assertEqual(self.wpctl_pct, 25)
+        ctrl.on_ringing_changed(False)
+        self.assertEqual(self.wpctl_pct, 75)
+
+        # 4. Manual idle volume key during the 0.35s post-call restore window supersedes the delayed restore.
+        ctrl.on_ringing_changed(True)
+        ctrl.on_audio_mode(1)
+        ctrl.on_ringing_changed(False)
+        ctrl.on_audio_mode(0)
+        self.assertIsNotNone(ctrl.next_pending_sync_at())
+        self.wpctl_pct = 50
+        self.assertEqual(ctrl.on_volume_key(-1), 45)
+        self.assertIsNone(ctrl.next_pending_sync_at())
+        self.now += 0.5
+        ctrl.maybe_run_pending_sync()
+        self.assertEqual(self.wpctl_pct, 45)
+
+        # 5. Repeated reconcile while still ringing keeps ringing active and never restores media mid-ring.
+        class AliveProc:
+            pid = 999
+
+            def poll(self):
+                return None
+
+        self.wpctl_pct = 80
+        proc = ringd.reconcile_modem_calls(
+            None,
+            0,
+            FakeScheduler(),
+            list_calls=lambda: (True, False),
+            is_gnome_calls_running=lambda: False,
+            start_ring_fn=lambda: AliveProc(),
+            on_ringing_changed=ctrl.on_ringing_changed,
+            log=lambda _m: None,
+        )
+        self.assertEqual(self.wpctl_pct, 25)
+        proc_again = ringd.reconcile_modem_calls(
+            proc,
+            0,
+            FakeScheduler(),
+            list_calls=lambda: (True, False),
+            is_gnome_calls_running=lambda: False,
+            start_ring_fn=lambda: AliveProc(),
+            on_ringing_changed=ctrl.on_ringing_changed,
+            log=lambda _m: None,
+        )
+        self.assertIs(proc_again, proc)
+        self.assertTrue(ctrl.ringing)
+        self.assertEqual(self.wpctl_pct, 25)
 
     def test_osd_command_line_parsing(self):
         self.assertEqual(osd_mod.parse_command_line("Call volume\t60\n"), ("Call volume", 60))
