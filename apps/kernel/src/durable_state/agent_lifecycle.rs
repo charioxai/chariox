@@ -1537,6 +1537,7 @@ pub(super) fn execute(
     faults: &faults::AgentFaults,
     followed: &outside::Followed,
     deadline_clock: &DeadlineClockState,
+    event_writes: &super::DurableEventWriteTracker,
 ) -> bool {
     // MP-08 / MP-09 / MP-10 / MP-11 A12-S02: no objective or operation payload in diagnostics.
     let trace = match &request.operation {
@@ -1625,6 +1626,9 @@ pub(super) fn execute(
     }
     if result.is_ok() && (updates_deadline_presence || updates_deadline_beat) {
         deadline_clock.sync_after_commit(db, updates_deadline_presence, updates_deadline_beat);
+    }
+    if result.is_ok() {
+        event_writes.sync_from_connection(db);
     }
     let _ = request.response.send(result);
     uncertain

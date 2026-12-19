@@ -115,7 +115,7 @@ pub(crate) mod workflow_runtime;
 pub(crate) const QUIESCENCE_STATE_SNAPSHOT_KIND: &str = "managed_kernel.quiescence.changed";
 
 #[derive(Debug, Default)]
-struct DurableEventWriteTracker {
+pub(super) struct DurableEventWriteTracker {
     latest_sequence: AtomicU64,
     written: tokio::sync::Notify,
 }
@@ -141,7 +141,7 @@ impl DurableEventWriteTracker {
         }
     }
 
-    fn sync_from_connection(&self, connection: &Connection) {
+    pub(super) fn sync_from_connection(&self, connection: &Connection) {
         if let Ok(sequence) = connection.query_row(
             "SELECT COALESCE(MAX(sequence), 0) FROM durable_state_events",
             [],
@@ -2125,12 +2125,12 @@ fn run_durable_writer_with(
                     &agent_faults,
                     &outside_followed,
                     &deadline_clock,
+                    &event_writes,
                 ) {
                     health.fatal.store(true, Ordering::Release);
                     health.stopped_uncertain.store(true, Ordering::Release);
                     break;
                 }
-                event_writes.sync_from_connection(&connection);
                 continue;
             }
             DurableWriterRequest::StorageMaintenance(request) => {
@@ -2188,16 +2188,15 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::WorkflowGate(request) => {
-                if workflow_gate::execute(&mut connection, *request) {
+                if workflow_gate::execute(&mut connection, *request, &event_writes) {
                     health.stop_uncertain("workflow_gate");
                     break;
                 }
-                event_writes.sync_from_connection(&connection);
                 continue;
             }
             DurableWriterRequest::AppEventQueue(request) => {
                 if matches!(
-                    app_event_delivery::execute(&mut connection, *request),
+                    app_event_delivery::execute(&mut connection, *request, &event_writes),
                     app_event_delivery::WriterDisposition::Stop
                 ) {
                     health.stop_uncertain("app_event_queue");
@@ -2210,7 +2209,7 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::WorkflowQueueStart(request) => {
                 if matches!(
-                    workflow_queue_start::execute(&mut connection, *request),
+                    workflow_queue_start::execute(&mut connection, *request, &event_writes),
                     app_event_delivery::WriterDisposition::Stop
                 ) {
                     health.stop_uncertain("workflow_queue_start");
