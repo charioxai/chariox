@@ -186,7 +186,9 @@ const INTERVAL: Duration = Duration::from_millis(250);
 /// Consecutive quiet ticks at full cadence before an idle watcher backs off.
 const IDLE_BACKOFF_TICKS: u8 = 8;
 /// Slowest cadence for a steady workload with no pressure, holds, or disk writes.
-const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum exponential shift (2^6 * 250ms = 16s, clamped to `IDLE_MAX_INTERVAL`).
+const IDLE_MAX_BACKOFF_SHIFT: u8 = 6;
 /// Per-process RSS change below which a tick counts as steady.
 const IDLE_RESIDENT_DELTA: u64 = MIB;
 /// Per-command written-bytes change below which a tick counts as steady.
@@ -196,7 +198,7 @@ fn watch_interval(quiet_ticks: u8) -> Duration {
     if quiet_ticks < IDLE_BACKOFF_TICKS {
         return INTERVAL;
     }
-    let shift = u32::from((quiet_ticks - IDLE_BACKOFF_TICKS + 1).min(3));
+    let shift = u32::from((quiet_ticks - IDLE_BACKOFF_TICKS + 1).min(IDLE_MAX_BACKOFF_SHIFT));
     INTERVAL
         .saturating_mul(1u32 << shift)
         .min(IDLE_MAX_INTERVAL)
@@ -978,7 +980,12 @@ impl PreparedDomain {
         let worker = std::thread::Builder::new()
             .name("chariox-process-resources".into())
             .spawn(move || 'watch: loop {
-                let (ended, tick_interval) = match tree.sample() {
+                let sample_result = if quiet_ticks >= IDLE_BACKOFF_TICKS {
+                    tree.sample_idle()
+                } else {
+                    tree.sample()
+                };
+                let (ended, tick_interval) = match sample_result {
                     Ok(samples) => {
                 // A job that left soon after its parent may not be observed yet;
                 // its cgroup still holds it, and ending the watch would kill it.
@@ -1195,7 +1202,7 @@ impl PreparedDomain {
                         if tick_steady && holds_idle && !self.pool.is_busy_for_idle_backoff() {
                             quiet_ticks = quiet_ticks
                                 .saturating_add(1)
-                                .min(IDLE_BACKOFF_TICKS + 3);
+                                .min(IDLE_BACKOFF_TICKS + IDLE_MAX_BACKOFF_SHIFT);
                         } else {
                             quiet_ticks = 0;
                         }

@@ -85,6 +85,9 @@ pub struct ClaudeRuntimeState {
     pub(super) tool_transcript: super::tool_transcript::ClaudeToolTranscript,
     pub(super) completed_text_blocks: BTreeSet<String>,
     pub(super) exit_reported: bool,
+    /// True after the idle reaper intentionally stopped the resident CLI process
+    /// so the next prompt respawns it seamlessly with `--resume`.
+    pub(super) process_parked: bool,
     // Set when this program adopted a turn from the previous one (hot reload).
     pub(super) adopted_turn: Option<AdoptedTurn>,
     /// How much of the prompt hook's event file the kernel has already read.
@@ -128,6 +131,7 @@ impl std::fmt::Debug for ClaudeRuntimeState {
             )
             .field("completed_text_blocks", &self.completed_text_blocks)
             .field("exit_reported", &self.exit_reported)
+            .field("process_parked", &self.process_parked)
             .finish()
     }
 }
@@ -174,6 +178,10 @@ impl ClaudeRuntimeState {
     /// No prompt was ever written to this run's process.
     pub(crate) fn took_no_turn(&self) -> bool {
         self.next_turn_number == 1
+    }
+
+    pub(crate) fn is_process_parked(&self) -> bool {
+        self.process_parked
     }
 }
 

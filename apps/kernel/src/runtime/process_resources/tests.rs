@@ -915,3 +915,66 @@ fn quiet_watch_backs_off_sampling_interval_when_idle() {
         seen_sampled_at
     );
 }
+
+#[test]
+fn idle_watch_interval_backs_off_to_fifteen_seconds() {
+    for quiet in 0..IDLE_BACKOFF_TICKS {
+        assert_eq!(
+            watch_interval(quiet),
+            INTERVAL,
+            "quiet tick {quiet} must remain at full 250ms cadence"
+        );
+    }
+    assert_eq!(
+        watch_interval(IDLE_BACKOFF_TICKS),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        watch_interval(IDLE_BACKOFF_TICKS + 1),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        watch_interval(IDLE_BACKOFF_TICKS + 2),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        watch_interval(IDLE_BACKOFF_TICKS + 3),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        watch_interval(IDLE_BACKOFF_TICKS + 4),
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        watch_interval(IDLE_BACKOFF_TICKS + 5),
+        Duration::from_secs(15)
+    );
+    assert_eq!(watch_interval(IDLE_BACKOFF_TICKS + 5), IDLE_MAX_INTERVAL);
+    assert_eq!(watch_interval(u8::MAX), IDLE_MAX_INTERVAL);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_proc_cache_shares_stat_reads_across_idle_watchers() {
+    let pid = std::process::id();
+    sampling::reset_idle_proc_cache_for_test();
+
+    let first = sampling::sample_cached_pids_for_test(&[pid], Duration::from_secs(5))
+        .expect("initial cached read should succeed");
+    assert_eq!(first, 1);
+    assert_eq!(sampling::idle_stat_reads_for_test(), 1);
+
+    // A second idle watcher sampling the same PID within the cache window
+    // reuses the shared /proc read instead of re-opening /proc/<pid>/stat.
+    let second = sampling::sample_cached_pids_for_test(&[pid], Duration::from_secs(5))
+        .expect("second cached read should hit cache");
+    assert_eq!(second, 1);
+    assert_eq!(sampling::idle_stat_reads_for_test(), 1);
+
+    // Once the cache window expires, a fresh /proc read runs.
+    std::thread::sleep(Duration::from_millis(25));
+    let refreshed = sampling::sample_cached_pids_for_test(&[pid], Duration::from_millis(10))
+        .expect("expired cache read should refresh");
+    assert_eq!(refreshed, 1);
+    assert_eq!(sampling::idle_stat_reads_for_test(), 2);
+}
