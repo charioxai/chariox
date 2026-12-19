@@ -5150,4 +5150,19 @@ test('Row 1319: Mirror2 holds focus-only click deltas on both initial drain and 
   const p4 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 200 }, 'scope'));
   assert.equal(p4.ops.some(op => op.op === 'text' && op.text === 'sync'), true);
   assert.equal(waitCalls.length, 0);
+
+  // 4. An early non-op wake (e.g. press hold ending after click refreshed clickedAt) continues holding
+  //    for the remaining pressed window so the 1-frame overlay still lands in the same packet.
+  queue.push(
+    { ...base, focused: 'n1', pressed: 12 }, // initial drain during pointerdown press hold
+    { ...base, focused: 'n1', ops: [], pressed: 38 }, // early wake after click refreshed CLICK_HOLD_MS
+    { ...base, focused: 'n1', ops: [{ op: 'children', id: 'n1', children: ['n2'], nodes: [] }], pressed: 0 }, // overlay lands
+  );
+  waitCalls.length = 0;
+  const p5 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 4, wait_ms: 200 }, 'scope'));
+  assert.equal(p5.focused, 'n1');
+  assert.equal(p5.ops.some(op => op.op === 'children'), true);
+  assert.equal(waitCalls.length, 2);
+  assert.match(waitCalls[0], /\.waitDrain\(12\b/);
+  assert.match(waitCalls[1], /\.waitDrain\(38\b/);
 });
