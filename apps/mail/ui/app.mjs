@@ -980,18 +980,27 @@ let lastAppliedAgentComposeKey = null;
 
 async function openDraftById(draftId, { title = null } = {}) {
   if (!draftId) return false;
+  let hydrated;
   try {
-    const hydrated = await callBackend('mail_draft_get', { draftId });
-    composer.open(state, { restoreDraft: hydrated, title });
-    return true;
+    hydrated = await callBackend('mail_draft_get', { draftId });
   } catch (err) {
     showToast(err?.message || 'Draft is no longer available');
     return false;
   }
+  if (composer.isOpen()) {
+    const preserved = await composer.requestClose();
+    if (!preserved) return false;
+  }
+  composer.open(state, { restoreDraft: hydrated, title });
+  return true;
 }
 
 async function applyAgentComposeDraft(draftId, draftVersion, { force = false } = {}) {
   if (!draftId) {
+    if (composer.isOpen()) {
+      const preserved = await composer.requestClose();
+      if (!preserved) return;
+    }
     composer.open(state, { mode: 'new' });
     return;
   }
@@ -1110,7 +1119,7 @@ async function refreshMessages() {
   messageList.render(state);
 }
 
-async function refreshAll() {
+async function refreshAll({ skipAgentCompose = false } = {}) {
   setStatus('Loading…');
   try {
     const [view, prefRes] = await Promise.all([
@@ -1149,7 +1158,7 @@ async function refreshAll() {
     phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
-    if (view.activeComposeDraft?.draftId) {
+    if (!skipAgentCompose && view.activeComposeDraft?.draftId) {
       await applyAgentComposeDraft(
         view.activeComposeDraft.draftId,
         view.activeComposeDraft.draftVersion,
@@ -1428,14 +1437,14 @@ async function startChangeFeedLoop() {
       errorDelayMs = CHANGE_FEED_ERROR_MIN_MS;
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         state.revision = feed.latest ?? state.revision;
-        await refreshAll();
+        const composeDelta = Array.isArray(feed.changes)
+          ? feed.changes.findLast((c) => c?.delta?.kind === 'open_compose' || c?.delta?.kind === 'close_compose')
+          : null;
+        await refreshAll({ skipAgentCompose: Boolean(composeDelta) });
         // An agent's mail_open_add_account: show Add Account with the address filled in; the person signs in.
         const addAccount = Array.isArray(feed.changes) ? feed.changes.findLast((c) => c?.delta?.kind === 'open_add_account') : null;
         if (addAccount) settings.open(state, 'setup', { email: addAccount.delta.detail?.email ?? null });
         // An agent's mail_draft / mail_open_compose / mail_send: visibly show or close Compose.
-        const composeDelta = Array.isArray(feed.changes)
-          ? feed.changes.findLast((c) => c?.delta?.kind === 'open_compose' || c?.delta?.kind === 'close_compose')
-          : null;
         if (composeDelta?.delta?.kind === 'open_compose') {
           await applyAgentComposeDraft(
             composeDelta.delta.detail?.draftId ?? null,

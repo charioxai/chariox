@@ -174,6 +174,8 @@ let changeSeq = 1;
 const pendingChanges = [];
 let activeComposeDraft = null;
 let agentDraft = null;
+window.__savedDraftCalls = [];
+window.__failNextDraftSave = false;
 window.__emitAgentCompose = (draft) => {
   agentDraft = draft;
   activeComposeDraft = { draftId: draft.draftId, draftVersion: draft.draftVersion };
@@ -211,6 +213,13 @@ const view = mountAppView(document.getElementById('mount'), {
       const since = Number(input?.since ?? 0);
       const changes = pendingChanges.filter((c) => c.seq > since);
       return { latest: changeSeq, dropped: false, changes };
+    }
+    if (method === 'mail_draft') {
+      if (window.__failNextDraftSave) {
+        throw new Error('disk full');
+      }
+      window.__savedDraftCalls.push(input);
+      return { draftId: input?.draftId || 'draft-user-saved', draftVersion: 1 };
     }
     if (method === 'mail_draft_get') {
       if (agentDraft && input?.draftId === agentDraft.draftId) return agentDraft;
@@ -522,6 +531,133 @@ window.__viewReady = view.ready.then(() => 'mounted');
     })()`,
   }, appCtx.sessionId);
   assert.equal(agentComposeClosed.result.value, true, 'close_compose after mail_send must close Mail Compose');
+
+  // Row 1384 (Sol P2): dirty Compose edits (even with no To recipient) must be saved before an
+  // incoming agent draft replaces Compose, and must stay open untouched if saving fails.
+  await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    returnByValue: true,
+    expression: `(() => {
+      document.getElementById('btn-compose').click();
+      const subj = document.getElementById('cmp-subject');
+      const body = document.getElementById('cmp-plain-body');
+      subj.value = 'My unsaved note';
+      subj.dispatchEvent(new Event('input', { bubbles: true }));
+      body.value = 'Do not lose this text with no recipient';
+      body.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`,
+  }, appCtx.sessionId);
+
+  // First, make mail_draft save fail and send an incoming agent draft: user's dirty Compose must stay open!
+  await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      window.__failNextDraftSave = true;
+      window.__emitAgentCompose({
+        draftId: 'draft-agent-1384-b',
+        draftVersion: 1,
+        accountId: 'acc-1',
+        to: ['carol@example.com'],
+        cc: [],
+        bcc: [],
+        subject: 'Agent draft B',
+        textBody: 'Should wait until user draft saves',
+        htmlBody: null,
+        stagedParts: [],
+      });
+    })()`,
+  }, pageSession);
+
+  const keptOnSaveError = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const status = document.getElementById('compose-autosave')?.textContent || '';
+        if (status.includes('Could not save draft')) {
+          return {
+            open: !document.getElementById('compose-modal').classList.contains('hidden'),
+            subject: document.getElementById('cmp-subject')?.value || '',
+            body: document.getElementById('cmp-plain-body')?.value || '',
+            status,
+          };
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return { open: false, subject: '', body: '', status: document.getElementById('compose-autosave')?.textContent || '' };
+    })()`,
+  }, appCtx.sessionId);
+  assert.equal(keptOnSaveError.result.value.open, true, 'Compose must stay open when saving dirty edits fails');
+  assert.equal(keptOnSaveError.result.value.subject, 'My unsaved note');
+  assert.equal(keptOnSaveError.result.value.body, 'Do not lose this text with no recipient');
+
+  // Now let saving succeed and send an updated agent draft: user's dirty draft is saved with
+  // openCompose: false before Compose switches to the incoming agent draft.
+  await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      window.__failNextDraftSave = false;
+      window.__emitAgentCompose({
+        draftId: 'draft-agent-1384-b',
+        draftVersion: 2,
+        accountId: 'acc-1',
+        to: ['carol@example.com'],
+        cc: [],
+        bcc: [],
+        subject: 'Agent draft B v2',
+        textBody: 'Now safe to display',
+        htmlBody: null,
+        stagedParts: [],
+      });
+    })()`,
+  }, pageSession);
+
+  const switchedAfterSave = await browserCdp.send('Runtime.evaluate', {
+    contextId: appCtx.contextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const subj = document.getElementById('cmp-subject')?.value || '';
+        if (subj === 'Agent draft B v2') {
+          return {
+            open: !document.getElementById('compose-modal').classList.contains('hidden'),
+            subject: subj,
+            body: document.getElementById('cmp-plain-body')?.value || '',
+          };
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return { open: false };
+    })()`,
+  }, appCtx.sessionId);
+  assert.deepEqual(switchedAfterSave.result.value, {
+    open: true,
+    subject: 'Agent draft B v2',
+    body: 'Now safe to display',
+  });
+
+  const savedCalls = await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: 'window.__savedDraftCalls',
+  }, pageSession);
+  assert.ok(
+    savedCalls.result.value.some(
+      (call) =>
+        call.subject === 'My unsaved note' &&
+        call.textBody === 'Do not lose this text with no recipient' &&
+        call.openCompose === false,
+    ),
+    `expected dirty Compose edits to be saved with openCompose:false before switching, got: ${JSON.stringify(savedCalls.result.value)}`,
+  );
+
+  await browserCdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `window.__emitCloseCompose('draft-agent-1384-b')`,
+  }, pageSession);
 
   // Verify in real Chromium that <style media="print"> does not hide screen text and that
   // lifted inline styles beat competing higher-specificity stylesheet rules (both normal and !important),
