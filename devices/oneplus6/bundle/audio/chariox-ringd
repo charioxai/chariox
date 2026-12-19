@@ -872,13 +872,20 @@ class CallVolumeController:
             return new_pct
 
         if self.ringing:
-            cur = 0 if (self.ringer_muted and step > 0) else self.call_volumes["ringer"]
-            new_pct = max(0, min(100, cur + step * RINGER_STEP_PCT))
-            self.call_volumes["ringer"] = new_pct
-            self.ringer_muted = new_pct == 0
+            if step > 0:
+                cur = 0 if self.ringer_muted else self.call_volumes["ringer"]
+                new_pct = max(0, min(100, cur + RINGER_STEP_PCT))
+                self.call_volumes["ringer"] = new_pct
+                self.ringer_muted = new_pct == 0
+            else:
+                cur = self.call_volumes["ringer"]
+                new_pct = max(0, min(100, cur - RINGER_STEP_PCT))
+                self.call_volumes["ringer"] = new_pct
+                # Preserve an existing mute when lowering; only Volume Up unmutes.
+                self.ringer_muted = self.ringer_muted or new_pct == 0
             self._save_state()
             self._apply_ringer_sink()
-            self._show_osd("Ringer volume", new_pct)
+            self._show_osd("Ringer volume", 0 if self.ringer_muted else new_pct)
             self._log(f"chariox-ringd: ringer volume -> {new_pct}% (muted={self.ringer_muted})")
             return new_pct
 

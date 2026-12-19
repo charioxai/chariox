@@ -466,6 +466,40 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertTrue(ctrl.ringing)
         self.assertEqual(self.wpctl_pct, 25)
 
+    def test_muted_nonzero_ringer_volume_down_preserves_mute_and_volume_up_unmutes(self):
+        # Persisted muted ringer with nonzero volume: Volume Down must keep it silent; only Volume Up unmutes.
+        with open(self.state_path, "w") as f:
+            json.dump({"earpiece": 30, "speaker": 80, "ringer": 35, "ringer_muted": True}, f)
+        self.wpctl_pct = 70
+        self.wpctl_muted = False
+        ctrl = self.make_ctrl()
+        ctrl.on_ringing_changed(True)
+        self.assertTrue(self.wpctl_muted)
+
+        # Pressing Volume Down lowers stored ringer (35 -> 25) while keeping ringer_muted=True and sink muted.
+        self.assertEqual(ctrl.on_volume_key(-1), 25)
+        self.assertTrue(ctrl.ringer_muted)
+        self.assertTrue(self.wpctl_muted)
+        self.assertEqual(self.osd_calls[-1], ("Ringer volume", 0))
+        with open(self.state_path) as f:
+            saved = json.load(f)
+        self.assertEqual(saved, {"earpiece": 30, "speaker": 80, "ringer": 25, "ringer_muted": True})
+
+        # Pressing Volume Up unmutes from 0 -> 10% and makes the sink audible.
+        self.assertEqual(ctrl.on_volume_key(+1), 10)
+        self.assertFalse(ctrl.ringer_muted)
+        self.assertFalse(self.wpctl_muted)
+        self.assertEqual(self.wpctl_pct, 10)
+        self.assertEqual(self.osd_calls[-1], ("Ringer volume", 10))
+        with open(self.state_path) as f:
+            saved_up = json.load(f)
+        self.assertEqual(saved_up, {"earpiece": 30, "speaker": 80, "ringer": 10, "ringer_muted": False})
+
+        # Ringing ends -> original media volume and unmuted state restored cleanly.
+        ctrl.on_ringing_changed(False)
+        self.assertEqual(self.wpctl_pct, 70)
+        self.assertFalse(self.wpctl_muted)
+
     def test_osd_command_line_parsing(self):
         self.assertEqual(osd_mod.parse_command_line("Call volume\t60\n"), ("Call volume", 60))
         self.assertEqual(osd_mod.parse_command_line("Volume\t120"), ("Volume", 100))
