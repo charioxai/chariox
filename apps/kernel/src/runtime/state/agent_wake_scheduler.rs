@@ -352,6 +352,7 @@ impl KernelRuntimeState {
             }
             let wake_notified = self.owned.durable_state_store.wake_scheduler_notified();
             tokio::pin!(wake_notified);
+            wake_notified.as_mut().enable();
             let sleep_for = self.next_wake_scheduler_sleep(crate::session::unix_epoch_ms(), paused);
             step.leave();
             tokio::select! {
@@ -365,10 +366,40 @@ impl KernelRuntimeState {
         }
     }
 
+    fn has_timed_or_watched_pending_interaction(&self) -> bool {
+        let pending = self.owned.pending_interactions.write();
+        if pending.is_empty() {
+            return false;
+        }
+        let mut rooms_to_check = BTreeSet::new();
+        for interaction in pending.values() {
+            if interaction.async_task_id.is_some()
+                || interaction.kernel_operation_deadline.is_some()
+            {
+                return true;
+            }
+            if interaction.belongs_to(&self.owned.session_store) {
+                rooms_to_check.insert(interaction.session_id.clone());
+            }
+        }
+        drop(pending);
+        rooms_to_check.into_iter().any(|room| {
+            self.owned
+                .session_store
+                .get_session(&room)
+                .is_ok_and(|session| {
+                    session
+                        .active_interactions()
+                        .iter()
+                        .any(|card| card.view().is_some())
+                })
+        })
+    }
+
     fn next_wake_scheduler_sleep(&self, now: u64, paused: bool) -> Duration {
         if paused
             || !self.active_turn_snapshot().is_empty()
-            || !self.owned.pending_interactions.write().is_empty()
+            || self.has_timed_or_watched_pending_interaction()
         {
             return Duration::from_millis(WAKE_TICK_MS);
         }
@@ -381,16 +412,36 @@ impl KernelRuntimeState {
                     if timer.verified_at_ms.is_none() {
                         wait_ms = wait_ms.min(50);
                     } else if let Some(due) = timer.next_due_ms {
-                        wait_ms = wait_ms.min(due.saturating_sub(now).max(50));
+                        if due > now {
+                            wait_ms = wait_ms.min((due - now).max(50));
+                        } else {
+                            // Still scheduled and due after the tick pass (e.g., backpressured): retry at 1 s.
+                            wait_ms = wait_ms.min(WAKE_TICK_MS);
+                        }
                     }
                 }
             }
         }
         if let Ok(deadlines) = store.agent_deadlines() {
-            if !deadlines.is_empty() {
-                wait_ms = wait_ms.min(DEADLINE_CLOCK_BEAT_INTERVAL_MS);
-                for deadline in deadlines {
-                    wait_ms = wait_ms.min(deadline.deadline_ms.saturating_sub(now).max(50));
+            for deadline in deadlines {
+                if deadline.state == crate::local::AgentDeadlineState::Armed {
+                    wait_ms = wait_ms.min(DEADLINE_CLOCK_BEAT_INTERVAL_MS);
+                    if deadline.deadline_ms > now {
+                        wait_ms = wait_ms.min((deadline.deadline_ms - now).max(50));
+                    } else {
+                        // Still armed and due after the tick pass: retry at the normal 1 s cadence.
+                        wait_ms = wait_ms.min(WAKE_TICK_MS);
+                    }
+                    continue;
+                }
+                // Completed Reached rows remain persisted in SQLite; exclude them from pacing
+                // while keeping the 1 s retry cadence for unfinished cleanup.
+                let cleanup_pending = deadline.stopped_at_ms.is_none()
+                    || self
+                        .agent_work_remains(&deadline.session_id, &deadline.agent_id)
+                        .unwrap_or(true);
+                if cleanup_pending {
+                    wait_ms = wait_ms.min(WAKE_TICK_MS);
                 }
             }
         }
@@ -400,7 +451,11 @@ impl KernelRuntimeState {
             };
             wait_ms = wait_ms.min(ARMED_WAKE_HEARTBEAT_CAP_MS);
             if let crate::agent::UsageLimitStopState::Armed { at_ms } = stop.state {
-                wait_ms = wait_ms.min(at_ms.saturating_sub(now).max(50));
+                if at_ms > now {
+                    wait_ms = wait_ms.min((at_ms - now).max(50));
+                } else {
+                    wait_ms = wait_ms.min(WAKE_TICK_MS);
+                }
             }
         }
         Duration::from_millis(wait_ms)
@@ -1195,6 +1250,141 @@ mod idle_pacing_tests {
         assert!(
             woke,
             "arming a durable deadline must wake the parked scheduler immediately via Notify"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_deadline_returns_wake_scheduler_to_idle_pacing() {
+        crate::test_support::isolated_env_test!();
+        let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests())
+            .expect("the kernel should boot");
+        let (session, agent) = {
+            let mut sessions = crate::app::KernelSessionService::new(&mut app);
+            let (session, _) = sessions
+                .create_session(crate::session::CreateSessionRequest::new(
+                    "workspace",
+                    "worktree",
+                ))
+                .expect("the Room should be created");
+            let agent = sessions
+                .spawn_agent(crate::agent::CreateAgentRequest::new(
+                    session.id(),
+                    "dev-stub",
+                ))
+                .expect("the agent should spawn");
+            (session, agent)
+        };
+        let state = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            1,
+        )
+        .runtime_state();
+        let mut config = state.owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        state.owned.config_projection.update(config);
+
+        let now = crate::session::unix_epoch_ms();
+        let deadline_ms = now + 150;
+        state
+            .set_agent_deadline(
+                session.owner_user_id(),
+                crate::local::SetAgentDeadlineRequest {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                    deadline_ms: Some(deadline_ms),
+                },
+            )
+            .await
+            .expect("arming real deadline should succeed");
+        assert!(
+            state.next_wake_scheduler_sleep(now, false) <= Duration::from_millis(150),
+            "armed future deadline must pace to fire on time"
+        );
+
+        // Reach the deadline without completing cleanup yet: unfinished cleanup must keep the
+        // 1 s retry cadence instead of either spinning at 50 ms or parking for 30 s.
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::ReachDeadline {
+                room: session.id().to_string(),
+                agent: agent.id().to_string(),
+                now: deadline_ms + 1,
+                stopped: false,
+            })
+            .expect("reaching deadline should succeed");
+        assert_eq!(
+            state.next_wake_scheduler_sleep(deadline_ms + 1, false),
+            Duration::from_millis(WAKE_TICK_MS),
+            "unfinished deadline cleanup must retry at the 1 s cadence"
+        );
+
+        // Wait for wall-clock expiry, then run real deadline cleanup so the persisted Reached row
+        // records stopped_at_ms.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let after_expiry = crate::session::unix_epoch_ms().max(deadline_ms + 10);
+        state
+            .tick_agent_deadlines(after_expiry)
+            .await
+            .expect("real deadline cleanup should succeed");
+        let persisted = state
+            .owned
+            .durable_state_store
+            .agent_deadline(session.id(), agent.id())
+            .expect("deadline lookup should succeed")
+            .expect("completed deadline row remains persisted");
+        assert_eq!(persisted.state, crate::local::AgentDeadlineState::Reached);
+        assert!(
+            persisted.stopped_at_ms.is_some(),
+            "cleanup must record stopped_at_ms"
+        );
+
+        assert_eq!(
+            state.next_wake_scheduler_sleep(after_expiry + 10, false),
+            Duration::from_millis(IDLE_WAKE_TICK_MS),
+            "completed Reached deadline must not prevent the wake scheduler from returning to 30 s idle pacing"
+        );
+
+        // Confirm the live scheduler task settles and stays parked with the completed deadline row
+        // still persisted in SQLite.
+        let task = tokio::spawn({
+            let state = state.clone();
+            async move { state.run_agent_wake_scheduler().await }
+        });
+        let boot_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if state
+                .owned
+                .agent_wakes
+                .scheduler_tick_ms
+                .load(Ordering::Acquire)
+                > 0
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < boot_deadline,
+                "initial scheduler tick timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Allow one pass to consume any stored Notify permit from ReachDeadline above.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let settled_tick = state
+            .owned
+            .agent_wakes
+            .scheduler_tick_ms
+            .load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let after_idle_tick = state
+            .owned
+            .agent_wakes
+            .scheduler_tick_ms
+            .load(Ordering::Acquire);
+        task.abort();
+        assert_eq!(
+            after_idle_tick, settled_tick,
+            "live wake scheduler must stay parked after a completed deadline (settled={settled_tick}, after_idle={after_idle_tick})"
         );
     }
 }
