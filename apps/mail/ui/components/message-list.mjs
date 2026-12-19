@@ -135,6 +135,10 @@ export function sortMessageItems(items = [], sortBy = 'date', sortDir = 'desc') 
   });
 }
 
+/** Number of visible rows painted synchronously on initial render before chunked rAF hydration. */
+export const INITIAL_VISIBLE_ROWS = 25;
+const HYDRATION_BATCH_SIZE = 40;
+
 export function createMessageListView({
   searchInputEl,
   searchServerToggleEl,
@@ -153,9 +157,25 @@ export function createMessageListView({
   listEl,
   statusEl,
   callbacks,
+  scheduleFrame = typeof globalThis.requestAnimationFrame === 'function'
+    ? (cb) => globalThis.requestAnimationFrame(cb)
+    : null,
+  cancelFrame = typeof globalThis.cancelAnimationFrame === 'function'
+    ? (id) => globalThis.cancelAnimationFrame(id)
+    : null,
 }) {
   let searchDebounce = null;
   let currentSortDir = 'desc';
+  let renderSeq = 0;
+  let pendingFrameId = null;
+
+  function cancelPendingHydration() {
+    renderSeq += 1;
+    if (pendingFrameId !== null && cancelFrame) {
+      cancelFrame(pendingFrameId);
+    }
+    pendingFrameId = null;
+  }
 
   function emitSearchUpdate() {
     const parsed = parseSearchQuery(searchInputEl?.value || '');
@@ -324,6 +344,9 @@ export function createMessageListView({
     }
 
     if (!listEl) return;
+    cancelPendingHydration();
+    const seq = renderSeq;
+
     if (items.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'list-empty';
@@ -363,137 +386,166 @@ export function createMessageListView({
     const dateMode = state.uiPrefs.dateFormat || 'contextual';
     const showAccountChip = (state.accounts?.length ?? 0) > 1;
     const isSentFolder = String(state.selectedFolder || '').toLowerCase() === 'sent';
+    const selectedMessageId = state.selectedMessage?.id ?? null;
+    const selectedThreadId = state.selectedThreadId ?? null;
+    const selectedIds = new Set(state.selectedIds);
 
-    listEl.replaceChildren(
-      ...items.map((m) => {
-        const li = document.createElement('li');
-        const rowIds = Array.isArray(m.threadMessageIds) && m.threadMessageIds.length > 0
-          ? m.threadMessageIds
-          : [m.id];
-        const isCurrent = state.selectedMessage?.id === m.id || state.selectedThreadId === m.threadId;
-        const isChecked = rowIds.every((id) => state.selectedIds.has(id));
-        li.className = `msg-row${m.unread ? ' unread' : ''}${isCurrent ? ' selected' : ''}${isChecked ? ' checked' : ''}`;
-        li.dataset.messageId = m.id;
-        li.dataset.threadId = m.threadId || '';
-        li.setAttribute('role', 'option');
-        li.setAttribute('aria-selected', String(isCurrent));
+    function buildRow(m) {
+      const li = document.createElement('li');
+      const rowIds = Array.isArray(m.threadMessageIds) && m.threadMessageIds.length > 0
+        ? m.threadMessageIds
+        : [m.id];
+      const isCurrent = selectedMessageId === m.id || (selectedThreadId !== null && selectedThreadId === m.threadId);
+      const isChecked = rowIds.every((id) => selectedIds.has(id));
+      li.className = `msg-row${m.unread ? ' unread' : ''}${isCurrent ? ' selected' : ''}${isChecked ? ' checked' : ''}`;
+      li.dataset.messageId = m.id;
+      li.dataset.threadId = m.threadId || '';
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(isCurrent));
 
-        // Col 1: Checkbox + unread dot
-        const selectCol = document.createElement('div');
-        selectCol.className = 'msg-select-col';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = isChecked;
-        cb.setAttribute('aria-label', `Select ${m.subject || 'message'}`);
-        cb.addEventListener('click', (ev) => {
+      // Col 1: Checkbox + unread dot
+      const selectCol = document.createElement('div');
+      selectCol.className = 'msg-select-col';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = isChecked;
+      cb.setAttribute('aria-label', `Select ${m.subject || 'message'}`);
+      cb.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        callbacks.onToggleSelect(rowIds, cb.checked);
+      });
+      const dot = document.createElement('span');
+      dot.className = `unread-dot${m.unread ? '' : ' read'}`;
+      dot.title = m.unread ? 'Unread' : 'Read';
+      selectCol.append(cb, dot);
+
+      // Col 2: Sender avatar monogram
+      const correspondent = isSentFolder && m.to?.[0]
+        ? `To: ${m.to[0].name || m.to[0].address}`
+        : m.from?.name || m.from?.address || '(unknown)';
+      const avatar = document.createElement('span');
+      avatar.className = 'account-avatar';
+      avatar.textContent = getMonogram(correspondent);
+
+      // Col 3: Content
+      const main = document.createElement('div');
+      main.className = 'msg-main';
+
+      const top = document.createElement('div');
+      top.className = 'msg-top-line';
+
+      if (showAccountChip) {
+        const acc = accountsById.get(m.accountId);
+        const chip = document.createElement('span');
+        chip.className = 'account-chip';
+        chip.style.background = acc?.color || colorForString(m.accountId);
+        chip.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
+        top.append(chip);
+      }
+
+      const sender = document.createElement('span');
+      sender.className = 'msg-sender';
+      sender.textContent = correspondent;
+      top.append(sender);
+
+      if (m.threadCount > 1) {
+        const cnt = document.createElement('span');
+        cnt.className = 'msg-thread-count';
+        cnt.textContent = String(m.threadCount);
+        cnt.title = `${m.threadCount} messages in thread`;
+        top.append(cnt);
+      }
+
+      const date = document.createElement('span');
+      date.className = 'msg-date';
+      date.textContent = formatTimestamp(m.dateMs, dateMode);
+      top.append(date);
+
+      const subjLine = document.createElement('div');
+      subjLine.className = 'msg-subject-line';
+
+      const subj = document.createElement('span');
+      subj.className = 'msg-subject';
+      subj.textContent = m.subject || '(no subject)';
+
+      const indicators = document.createElement('span');
+      indicators.className = 'msg-indicators';
+      if (m.hasAttachments) {
+        const att = document.createElement('span');
+        att.title = 'Has attachment';
+        att.textContent = '📎';
+        att.style.fontSize = '11px';
+        indicators.append(att);
+      }
+      if (!m.isLocalDraft) {
+        const star = document.createElement('button');
+        star.type = 'button';
+        star.className = `star-btn${m.starred ? ' starred' : ''}`;
+        star.textContent = m.starred ? '★' : '☆';
+        star.title = m.starred ? 'Unstar' : 'Star';
+        star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
+        star.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          callbacks.onToggleSelect(rowIds, cb.checked);
+          callbacks.onToggleStar(m.id, !m.starred);
         });
-        const dot = document.createElement('span');
-        dot.className = `unread-dot${m.unread ? '' : ' read'}`;
-        dot.title = m.unread ? 'Unread' : 'Read';
-        selectCol.append(cb, dot);
+        indicators.append(star);
+      }
 
-        // Col 2: Sender avatar monogram
-        const correspondent = isSentFolder && m.to?.[0]
-          ? `To: ${m.to[0].name || m.to[0].address}`
-          : m.from?.name || m.from?.address || '(unknown)';
-        const avatar = document.createElement('span');
-        avatar.className = 'account-avatar';
-        avatar.textContent = getMonogram(correspondent);
+      subjLine.append(subj, indicators);
 
-        // Col 3: Content
-        const main = document.createElement('div');
-        main.className = 'msg-main';
+      const snippet = document.createElement('div');
+      snippet.className = 'msg-snippet';
+      snippet.textContent = m.snippet || '';
 
-        const top = document.createElement('div');
-        top.className = 'msg-top-line';
+      main.append(top, subjLine, snippet);
 
-        if (showAccountChip) {
-          const acc = accountsById.get(m.accountId);
-          const chip = document.createElement('span');
-          chip.className = 'account-chip';
-          chip.style.background = acc?.color || colorForString(m.accountId);
-          chip.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
-          top.append(chip);
+      if (Array.isArray(m.labels) && m.labels.length > 0) {
+        const labelsRow = document.createElement('div');
+        labelsRow.className = 'msg-labels';
+        for (const lbl of m.labels.slice(0, 4)) {
+          const tag = document.createElement('span');
+          tag.className = 'label-tag';
+          tag.textContent = lbl;
+          labelsRow.append(tag);
         }
+        main.append(labelsRow);
+      }
 
-        const sender = document.createElement('span');
-        sender.className = 'msg-sender';
-        sender.textContent = correspondent;
-        top.append(sender);
+      li.append(selectCol, avatar, main);
+      li.addEventListener('click', () => callbacks.onOpenMessage(m));
+      return li;
+    }
 
-        if (m.threadCount > 1) {
-          const cnt = document.createElement('span');
-          cnt.className = 'msg-thread-count';
-          cnt.textContent = String(m.threadCount);
-          cnt.title = `${m.threadCount} messages in thread`;
-          top.append(cnt);
-        }
+    if (items.length <= INITIAL_VISIBLE_ROWS || !scheduleFrame) {
+      listEl.replaceChildren(...items.map(buildRow));
+      return;
+    }
 
-        const date = document.createElement('span');
-        date.className = 'msg-date';
-        date.textContent = formatTimestamp(m.dateMs, dateMode);
-        top.append(date);
-
-        const subjLine = document.createElement('div');
-        subjLine.className = 'msg-subject-line';
-
-        const subj = document.createElement('span');
-        subj.className = 'msg-subject';
-        subj.textContent = m.subject || '(no subject)';
-
-        const indicators = document.createElement('span');
-        indicators.className = 'msg-indicators';
-        if (m.hasAttachments) {
-          const att = document.createElement('span');
-          att.title = 'Has attachment';
-          att.textContent = '📎';
-          att.style.fontSize = '11px';
-          indicators.append(att);
-        }
-        if (!m.isLocalDraft) {
-          const star = document.createElement('button');
-          star.type = 'button';
-          star.className = `star-btn${m.starred ? ' starred' : ''}`;
-          star.textContent = m.starred ? '★' : '☆';
-          star.title = m.starred ? 'Unstar' : 'Star';
-          star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
-          star.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            callbacks.onToggleStar(m.id, !m.starred);
-          });
-          indicators.append(star);
-        }
-
-        subjLine.append(subj, indicators);
-
-        const snippet = document.createElement('div');
-        snippet.className = 'msg-snippet';
-        snippet.textContent = m.snippet || '';
-
-        main.append(top, subjLine, snippet);
-
-        if (Array.isArray(m.labels) && m.labels.length > 0) {
-          const labelsRow = document.createElement('div');
-          labelsRow.className = 'msg-labels';
-          for (const lbl of m.labels.slice(0, 4)) {
-            const tag = document.createElement('span');
-            tag.className = 'label-tag';
-            tag.textContent = lbl;
-            labelsRow.append(tag);
-          }
-          main.append(labelsRow);
-        }
-
-        li.append(selectCol, avatar, main);
-        li.addEventListener('click', () => callbacks.onOpenMessage(m));
-        return li;
-      }),
-    );
+    // Two-stage first paint: commit the visible rows immediately, then hydrate
+    // off-screen rows in bounded rAF chunks guarded by renderSeq.
+    listEl.replaceChildren(...items.slice(0, INITIAL_VISIBLE_ROWS).map(buildRow));
+    let cursor = INITIAL_VISIBLE_ROWS;
+    const hydrateNext = () => {
+      pendingFrameId = null;
+      if (seq !== renderSeq) return;
+      const end = Math.min(cursor + HYDRATION_BATCH_SIZE, items.length);
+      const batch = [];
+      for (let i = cursor; i < end; i += 1) {
+        batch.push(buildRow(items[i]));
+      }
+      if (batch.length > 0) {
+        listEl.append(...batch);
+      }
+      cursor = end;
+      if (cursor < items.length) {
+        pendingFrameId = scheduleFrame(hydrateNext);
+      }
+    };
+    pendingFrameId = scheduleFrame(hydrateNext);
   }
 
   function clearSelectionUi() {
+    cancelPendingHydration();
     bulkToolbarEl?.classList.add('hidden');
     if (bulkSelectAllEl) bulkSelectAllEl.checked = false;
   }
