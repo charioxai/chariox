@@ -36,6 +36,33 @@ export function partitionSelectionByDraft(messages = [], selectedIds = []) {
   return { draftIds, messageIds };
 }
 
+export function applyFolderSwitch({
+  state,
+  folderKey,
+  accountId,
+  unifiedInbox,
+  setMobilePane,
+  closeDrawer,
+  rail,
+  messageList,
+  refreshMessages,
+}) {
+  if (typeof unifiedInbox === 'boolean') {
+    state.unifiedInbox = unifiedInbox;
+  }
+  if (accountId !== undefined) {
+    if (accountId) state.unifiedInbox = false;
+    state.selectedAccountId = accountId;
+  }
+  state.selectedFolder = folderKey;
+  state.selectedIds.clear();
+  setMobilePane?.('list');
+  closeDrawer?.();
+  rail?.render?.(state);
+  messageList?.clearSelectionUi?.();
+  return refreshMessages();
+}
+
 export function groupMessagesByThread(messages = [], threaded = true) {
   if (!threaded) {
     return messages.map((m) => ({
@@ -414,5 +441,10 @@ export function createMessageListView({
     );
   }
 
-  return { render };
+  function clearSelectionUi() {
+    bulkToolbarEl?.classList.add('hidden');
+    if (bulkSelectAllEl) bulkSelectAllEl.checked = false;
+  }
+
+  return { render, clearSelectionUi };
 }

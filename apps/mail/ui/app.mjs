@@ -7,6 +7,7 @@
 import { createComposerController } from './components/composer.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import {
+  applyFolderSwitch,
   createMessageListView,
   groupMessagesByThread,
   partitionSelectionByDraft,
@@ -376,26 +377,29 @@ const rail = createRailView({
   unifiedToggleBtnEl: el('btn-unified-inbox'),
   callbacks: {
     onSelectAccount(accountId) {
-      state.unifiedInbox = false;
-      state.selectedAccountId = accountId;
-      state.selectedFolder = 'inbox';
-      state.selectedIds.clear();
-      setMobilePane('list');
-      closeDrawer();
-      renderAll();
-      void refreshMessages();
+      void applyFolderSwitch({
+        state,
+        folderKey: 'inbox',
+        accountId,
+        unifiedInbox: false,
+        setMobilePane,
+        closeDrawer,
+        rail,
+        messageList,
+        refreshMessages,
+      });
     },
     onSelectFolder(folderKey, accountId) {
-      if (accountId) {
-        state.unifiedInbox = false;
-        state.selectedAccountId = accountId;
-      }
-      state.selectedFolder = folderKey;
-      state.selectedIds.clear();
-      setMobilePane('list');
-      closeDrawer();
-      renderAll();
-      void refreshMessages();
+      void applyFolderSwitch({
+        state,
+        folderKey,
+        ...(accountId ? { accountId } : {}),
+        setMobilePane,
+        closeDrawer,
+        rail,
+        messageList,
+        refreshMessages,
+      });
     },
     onFolderFilterChange() {
       rail.render(state);
@@ -1013,7 +1017,10 @@ async function openConversation(msg) {
   }
 }
 
+let refreshMessagesSeq = 0;
+
 async function refreshMessages() {
+  const seq = ++refreshMessagesSeq;
   const f = state.searchFilters;
   const input = { limit: 150 };
   const effectiveAccount = f.accountId || (!state.unifiedInbox ? state.selectedAccountId : null);
@@ -1031,6 +1038,7 @@ async function refreshMessages() {
   if (f.hasAttachment || state.quickFilter === 'attachments') input.hasAttachment = true;
 
   const res = await callBackend('mail_search', input);
+  if (seq !== refreshMessagesSeq) return;
   state.messages = res.messages ?? [];
   if (state.selectedMessage) {
     const fresh = state.messages.find((m) => m.id === state.selectedMessage.id);
@@ -1106,14 +1114,17 @@ function renderAll() {
 
 // ---- Global Buttons & Modals Wiring ----
 el('btn-unified-inbox')?.addEventListener('click', () => {
-  state.unifiedInbox = true;
-  state.selectedAccountId = null;
-  state.selectedFolder = 'inbox';
-  state.selectedIds.clear();
-  setMobilePane('list');
-  closeDrawer();
-  renderAll();
-  void refreshMessages();
+  void applyFolderSwitch({
+    state,
+    folderKey: 'inbox',
+    accountId: null,
+    unifiedInbox: true,
+    setMobilePane,
+    closeDrawer,
+    rail,
+    messageList,
+    refreshMessages,
+  });
 });
 
 el('btn-sync')?.addEventListener('click', () => void triggerSync());
