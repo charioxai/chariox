@@ -489,6 +489,76 @@ impl KernelRuntimeState {
         if state.owned.agent_store.get_agent(agent_id)?.archived() {
             return Ok(());
         }
+        // Row 1426: a reload continuation must NEVER replay a prompt whose turn already
+        // produced a substantive answer (whatever tools it used — even if it never called
+        // the newly loaded tool). Settle any still-Working task (Stop hook path) and
+        // downgrade to an idle-only provider reload so the new tools apply to later turns.
+        if let Some(source_prompt_id) = continuation.source_prompt_id.as_deref() {
+            let source_task = self
+                .owned
+                .durable_state_store
+                .agent_turn_task(
+                    &continuation.session_id,
+                    &continuation.agent_id,
+                    source_prompt_id,
+                )
+                .ok()
+                .flatten();
+            let answer_run = self
+                .owned
+                .provider_store
+                .get_run_for_agent(&continuation.session_id, &continuation.agent_id)
+                .map(|run| run.id().to_string())
+                .or_else(|| source_task.as_ref().and_then(|t| t.provider_run_id.clone()));
+            if let Some(answer_run) = answer_run.as_deref() {
+                if self.owned.source_prompt_has_substantive_answer(
+                    &continuation.session_id,
+                    &continuation.agent_id,
+                    source_prompt_id,
+                    Some(answer_run),
+                ) {
+                    if self.owned.config_projection.snapshot().room_agent_tools {
+                        if let Some(task) = source_task {
+                            if task.state
+                                == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                                && task.pending_prompt_id.is_none()
+                            {
+                                let run_id = task
+                                    .provider_run_id
+                                    .clone()
+                                    .unwrap_or_else(|| answer_run.to_string());
+                                let _ = self.owned.durable_state_store.agent_lifecycle(
+                                    crate::durable_state::agent_lifecycle::Operation::Settle {
+                                        room: continuation.session_id.clone(),
+                                        agent: continuation.agent_id.clone(),
+                                        prompt: source_prompt_id.to_string(),
+                                        run: run_id,
+                                        has_answer: true,
+                                        cancelled: false,
+                                        now: crate::session::unix_epoch_ms(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    self.remember_pending_provider_reload(
+                        &continuation.session_id,
+                        &continuation.agent_id,
+                        continuation.reload_reason,
+                    );
+                    crate::logging::info_with_fields(
+                        "daemon.provider",
+                        "skipped catalog continuation replay for turn with substantive answer",
+                        serde_json::json!({
+                            "session_id": continuation.session_id,
+                            "agent_id": continuation.agent_id,
+                            "prompt_id": source_prompt_id,
+                        }),
+                    );
+                    return Ok(());
+                }
+            }
+        }
         let previous_provider_run_id = self
             .owned
             .provider_store
@@ -682,6 +752,37 @@ pub(super) fn catalog_continuation_context(mcp_name: &str) -> Result<String, Dae
 /// ordinary prompt is active.
 pub(crate) fn arms_catalog_reload(tool: &str) -> bool {
     tool != sudo::SUDO_TOOL
+}
+
+pub(in crate::runtime::state) fn is_catalog_reload_handoff_placeholder(text: &str) -> bool {
+    let normalized = text.trim().to_ascii_lowercase().replace('\u{2019}', "'");
+    let compact: String = normalized
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '\'' {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let compact = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() > 96 {
+        return false;
+    }
+    matches!(
+        compact.as_str(),
+        "i'll continue the request shortly"
+            | "i will continue the request shortly"
+            | "i'll continue shortly"
+            | "i will continue shortly"
+            | "continuing the request shortly"
+            | "continuing shortly"
+            | "i'll continue with the request shortly"
+            | "i will continue with the request shortly"
+            | "i'll continue your request shortly"
+            | "i will continue your request shortly"
+    )
 }
 
 pub(in crate::runtime::state) fn runtime_tool_catalog_key(name: &str) -> String {

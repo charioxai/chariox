@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, W
 
 use tokio::sync::oneshot;
 mod pollers;
+pub(super) use pollers::PendingPoller;
 use pollers::PendingPollers;
 
 #[derive(Debug, Clone)]
