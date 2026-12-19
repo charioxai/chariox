@@ -431,7 +431,7 @@ pub fn load_policy(dir: &Path) -> Result<CallPolicy, DaemonError> {
             ));
         }
     };
-    let invalid = |error: serde_json::Error| {
+    let parsed: CallPolicy = serde_json::from_slice(&bytes).map_err(|error| {
         super::refuse(
             "calls_policy_invalid",
             format!(
@@ -440,10 +440,7 @@ pub fn load_policy(dir: &Path) -> Result<CallPolicy, DaemonError> {
             ),
             false,
         )
-    };
-    let mut stored: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
-    drop_retired_call_agent_fields(&mut stored);
-    let parsed: CallPolicy = serde_json::from_value(stored).map_err(invalid)?;
+    })?;
     parsed.validate_and_normalize().map_err(|error| {
         super::refuse(
             "calls_policy_invalid",
@@ -451,26 +448,6 @@ pub fn load_policy(dir: &Path) -> Result<CallPolicy, DaemonError> {
             false,
         )
     })
-}
-
-/// One-time read of a phone policy saved by Landing 20, whose call agent still carried its own voice fields (the live
-/// voice is now the person's setting). Owner exception to the no-legacy rule so the OnePlus keeps its call rules
-/// (row 1053): exactly these four fields are dropped, anything else unknown still fails; the next save writes the
-/// policy without them. Delete with Landing 22.
-fn drop_retired_call_agent_fields(stored: &mut serde_json::Value) {
-    if let Some(agent) = stored
-        .get_mut("call_agent")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for retired in [
-            "voice_engine",
-            "duplex_provider",
-            "voice",
-            "require_matching_agent_provider",
-        ] {
-            agent.remove(retired);
-        }
-    }
 }
 
 pub fn save_policy(dir: &Path, policy: &CallPolicy) -> Result<CallPolicy, DaemonError> {
