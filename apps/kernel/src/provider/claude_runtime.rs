@@ -210,6 +210,7 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
             tool_transcript: Default::default(),
             completed_text_blocks: Default::default(),
             exit_reported: false,
+            process_parked: false,
             adopted_turn: None,
             hook_events_offset: 0,
         },
@@ -262,10 +263,15 @@ fn install_claude_mcp_config_argument(
 }
 
 const RESTART_FOR_SELECTION_CHANGE: &str = "claude_restart_for_selection_change";
+const RESTART_FROM_IDLE_PARK: &str = "claude_restart_from_idle_park";
 
 /// A restart that cannot start the Claude process fails before the prompt is written.
 pub(crate) fn failed_to_start_before_prompt(error: &DaemonError) -> bool {
-    matches!(error, DaemonError::LocalTransport { operation, .. } if *operation == RESTART_FOR_SELECTION_CHANGE)
+    matches!(
+        error,
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == RESTART_FOR_SELECTION_CHANGE || *operation == RESTART_FROM_IDLE_PARK
+    )
 }
 
 pub(crate) fn submit_claude_prompt(
@@ -292,12 +298,13 @@ pub(crate) fn submit_claude_prompt(
         state.output.release();
         return Ok(());
     }
-    if claude_runtime_child_exited(state) {
+    if state.process_parked {
+        restart_claude_runtime(run, state, RESTART_FROM_IDLE_PARK)?;
+    } else if claude_runtime_child_exited(state) {
         return Err(DaemonError::IdleProviderProcessExited {
             provider_run_id: run.id().to_string(),
         });
-    }
-    if claude_runtime_selection_changed(run, state) {
+    } else if claude_runtime_selection_changed(run, state) {
         restart_claude_runtime(run, state, RESTART_FOR_SELECTION_CHANGE)?;
     }
     write_claude_hidden_context(run.id(), state, envelope)?;
@@ -364,6 +371,9 @@ pub(crate) fn abort_claude_turn(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
 ) -> Result<(), DaemonError> {
+    if state.process_parked {
+        return Ok(());
+    }
     interrupt_claude_turn(run, state)?;
     restart_claude_runtime(run, state, "claude_restart_after_abort")
 }
@@ -373,9 +383,37 @@ pub(crate) fn end_claude_runtime(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
 ) -> Result<(), DaemonError> {
+    if state.process_parked {
+        return Ok(());
+    }
     interrupt_claude_turn(run, state)?;
     stop_claude_process(run, state);
     Ok(())
+}
+
+/// Stops an idle Claude CLI process to reclaim its RAM, CPU, and resource
+/// watcher thread while preserving conversation state for seamless `--resume`
+/// on the next turn. Returns `true` only when a live idle process was parked.
+pub(crate) fn park_idle_claude_process(
+    run: &RuntimeProviderRun,
+    state: &mut ClaudeRuntimeState,
+) -> bool {
+    if state.process_parked
+        || state.active_turn_id.is_some()
+        || state.adopted_turn.is_some()
+        || state.compaction_started_at_ms.is_some()
+        || state.own_turn
+        || state.background_notification_pending
+        || state.tool_transcript.has_pending_tools()
+        || state.tool_transcript.has_background_calls()
+        || !state.pending_cancelled_output.is_empty()
+        || !state.unsent_chunks.is_empty()
+    {
+        return false;
+    }
+    stop_claude_process(run, state);
+    state.process_parked = true;
+    true
 }
 
 pub(crate) fn drain_claude_events(
@@ -383,6 +421,9 @@ pub(crate) fn drain_claude_events(
     state: &mut ClaudeRuntimeState,
 ) -> Result<ProviderPromptSignalBatch, DaemonError> {
     state.run_context = run.clone();
+    if state.process_parked {
+        return Ok(ProviderPromptSignalBatch::default());
+    }
     if !state.pending_cancelled_output.is_empty() {
         return Ok(state.pending_cancelled_output.remove(0));
     }
@@ -744,7 +785,7 @@ fn claude_env_remove(run: &RuntimeProviderRun) -> Vec<String> {
 /// Whether the process ended while no turn ran. Polling it reaps an ended
 /// process, so it never lingers as a zombie.
 pub(crate) fn claude_runtime_child_exited(state: &mut ClaudeRuntimeState) -> bool {
-    if state.active_turn_id.is_some() {
+    if state.process_parked || state.active_turn_id.is_some() {
         return false;
     }
     match state.child.try_wait() {
@@ -803,6 +844,9 @@ pub(crate) fn take_closing_compaction_chunks(
 
 /// Ends the current process; the jobs its tools detached stay the agent's.
 fn stop_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) {
+    if state.process_parked {
+        return;
+    }
     settle_running_compaction(run.id(), state);
     let identity = state
         .process_identity
@@ -893,6 +937,7 @@ fn restart_claude_runtime(
     state.emitted_text_by_block.clear();
     state.completed_text_blocks.clear();
     state.exit_reported = false;
+    state.process_parked = false;
     state.tool_transcript.clear();
     // The replaced process took its background commands with it.
     state
@@ -1081,6 +1126,7 @@ mod tests {
                 tool_transcript: Default::default(),
                 completed_text_blocks: Default::default(),
                 exit_reported: false,
+                process_parked: false,
                 adopted_turn: None,
                 hook_events_offset: 0,
             },

@@ -372,7 +372,10 @@ impl ClaudeHandover {
 pub(super) fn hand_over(
     mut state: ClaudeRuntimeState,
 ) -> Result<ClaudeHandover, Box<ClaudeRuntimeState>> {
-    if state.active_turn_id.is_none() || !matches!(state.child.try_wait(), Ok(None)) {
+    if state.process_parked
+        || state.active_turn_id.is_none()
+        || !matches!(state.child.try_wait(), Ok(None))
+    {
         return Err(Box::new(state));
     }
     let (Some((stdout, mut stdout_unread)), Some((stderr, mut stderr_unread))) =
