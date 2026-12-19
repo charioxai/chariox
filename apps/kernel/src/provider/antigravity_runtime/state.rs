@@ -15,16 +15,6 @@ use crate::usage_accounting::Usage as AccountingUsage;
 
 use super::process::{stop_child, AntigravityChild, AntigravityOutput};
 use super::steer_hooks::AntigravitySteerChannel;
-use super::watchdog::AntigravityTurnWatchdog;
-
-#[derive(Debug, Clone)]
-pub(super) struct ActiveAntigravityPromptRetry {
-    pub(super) prompt_blocks: Vec<Value>,
-    pub(super) session_append_context: String,
-    pub(super) session_append_hash: Option<String>,
-    pub(super) hidden_base: Option<String>,
-    pub(super) pending_hidden_base: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AntigravityRunSelection {
@@ -84,15 +74,12 @@ pub struct AntigravityRuntimeState {
     pub(super) active_execution_mode: AgentExecutionMode,
     pub(super) active_permission_level: AgentPermissionLevel,
     pub(super) active_prompt_request_id: Option<u64>,
-    pub(super) active_prompt_retry: Option<ActiveAntigravityPromptRetry>,
     pub(super) active_tool_ids: BTreeSet<String>,
     pub(super) turn_emitted_assistant_output: bool,
     /// `agy acp` reports a turn's backend error (an account verification check, a used-up
     /// quota) as one `\n⚠ <message>\n` text chunk and then a plain `end_turn`. Holds that
     /// message while it is the turn's last output, so the turn fails with it.
     pub(super) turn_error_banner: Option<String>,
-    pub(super) turn_watchdog: AntigravityTurnWatchdog,
-    pub(super) steer_rejected_while_paused_at: Option<std::time::Instant>,
     pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) stdout_closed: bool,

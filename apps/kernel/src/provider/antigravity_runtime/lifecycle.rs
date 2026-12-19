@@ -11,8 +11,8 @@ use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::antigravity::antigravity_acp_mcp_servers;
 use crate::provider::{
     ProviderAssistantCompletion, ProviderCredentialEnvironment, ProviderNativeInteractionBridge,
-    ProviderPromptChunk, ProviderPromptSignalBatch, ProviderResumeState, ProviderSpawnGate,
-    RuntimeProviderRun, TurnOutcome, TurnOutcomeKind,
+    ProviderPromptSignalBatch, ProviderResumeState, ProviderSpawnGate, RuntimeProviderRun,
+    TurnOutcome, TurnOutcomeKind,
 };
 use crate::session::unix_epoch_ms;
 use crate::terminal::TerminalOutputKind;
@@ -26,24 +26,26 @@ use super::protocol::{
     normalize_antigravity_model, normalize_antigravity_variant, send_notification, send_request,
     supports_system_prompt_append,
 };
-use super::state::{
-    ActiveAntigravityPromptRetry, AntigravityRunSelection, AntigravityRuntimeBinding,
-    AntigravityRuntimeState,
-};
+use super::state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
 use super::steer_hooks::{
     strip_antigravity_steer_hook_args, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
-};
-use super::watchdog::{
-    antigravity_active_tool_stall_timeout, antigravity_idle_settle_grace,
-    antigravity_turn_stall_timeout, antigravity_unclaimed_steer_timeout,
-    AntigravityTurnStallAction, AntigravityTurnWatchdog,
 };
 
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
 const ANTIGRAVITY_SESSION_TIMEOUT: Duration = Duration::from_secs(45);
 const ANTIGRAVITY_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(5);
 const ANTIGRAVITY_EVENT_DRAIN_MAX_MESSAGES: usize = 256;
+
+fn antigravity_idle_settle_grace() -> Duration {
+    std::env::var("CHARIOX_ANTIGRAVITY_IDLE_SETTLE_GRACE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE)
+}
 
 #[cfg(test)]
 pub(crate) fn initialize_antigravity_runtime(
@@ -187,12 +189,9 @@ fn initialize_antigravity_runtime_inner(
         active_execution_mode: run.execution_mode(),
         active_permission_level: run.permission_level(),
         active_prompt_request_id: None,
-        active_prompt_retry: None,
         active_tool_ids: BTreeSet::new(),
         turn_emitted_assistant_output: false,
         turn_error_banner: None,
-        turn_watchdog: AntigravityTurnWatchdog::default(),
-        steer_rejected_while_paused_at: None,
         cancel_requested_at: None,
         result_number: 1,
         stdout_closed: false,
@@ -226,7 +225,6 @@ pub(crate) fn submit_antigravity_prompt(
         state.adopted_turn = false;
         #[cfg(unix)]
         state.output.release();
-        state.turn_watchdog.begin(Instant::now());
         state.active_execution_mode = run.execution_mode();
         state.active_permission_level = run.permission_level();
         return Ok(());
@@ -304,26 +302,18 @@ pub(crate) fn submit_antigravity_prompt(
         "session/prompt",
         json!({
             "sessionId": session_id,
-            "prompt": prompt_blocks.clone(),
+            "prompt": prompt_blocks,
         }),
     )?;
     let pending_hidden_base =
         (!hidden_base.is_empty() && !base_already_delivered).then(|| hidden_base.to_string());
-    state.pending_hidden_base = pending_hidden_base.clone();
+    state.pending_hidden_base = pending_hidden_base;
     state.active_prompt_request_id = Some(request_id);
-    state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
-        prompt_blocks,
-        session_append_context: session_append_context.to_string(),
-        session_append_hash,
-        hidden_base: (!hidden_base.is_empty()).then(|| hidden_base.to_string()),
-        pending_hidden_base,
-    });
     state.active_tool_ids.clear();
     state.active_prompt_accounting = None;
     state.active_prompt_model_usage.clear();
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
-    state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
     state.tool_calls.clear();
@@ -569,7 +559,7 @@ pub(crate) fn drain_antigravity_events(
                 batch.prompt_completed = true;
             }
         } else if state.active_prompt_request_id.is_some() {
-            apply_antigravity_turn_stall_policy(run, state, &mut batch);
+            reconcile_antigravity_turn_lifecycle(run, state, &mut batch);
         }
     }
 
@@ -1087,7 +1077,12 @@ fn wait_for_response(
     }
 }
 
-pub(super) fn apply_antigravity_turn_stall_policy(
+/// Reconciles explicit Antigravity `Stop` hook signals without policing quiet turns.
+///
+/// While the Antigravity ACP child process is alive, elapsed silence alone never errors,
+/// restarts, or settles the active turn (Chariox's global non-fatal liveness indicator surfaces
+/// prolonged quiet turns to the person/parent without killing running work).
+pub(super) fn reconcile_antigravity_turn_lifecycle(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
     batch: &mut ProviderPromptSignalBatch,
@@ -1096,15 +1091,11 @@ pub(super) fn apply_antigravity_turn_stall_policy(
         return;
     }
     if crate::provider::claude_runtime::claude_runtime_tool_wait_pending(run.id()) {
-        // Antigravity emits nothing while it waits on a Chariox runtime MCP tool call
-        // (including owner popups and event yields); that is not a turn stall.
-        state.turn_watchdog.record_runtime_message(Instant::now());
         return;
     }
     // A final idle `Stop` (`fullyIdle: true`, `continuationActive !== true`) proves
-    // Antigravity has nothing running. If ACP still withholds the JSON-RPC `session/prompt`
-    // response beyond the idle-settle grace, settle the turn immediately (even if a tool
-    // terminal update was missed) so queued prompts can continue.
+    // Antigravity itself finished the turn. If ACP still withholds the JSON-RPC `session/prompt`
+    // response beyond the idle-settle grace, settle the turn so queued prompts can continue.
     if let Some(idle_age) = state
         .steer_channel
         .as_ref()
@@ -1115,138 +1106,17 @@ pub(super) fn apply_antigravity_turn_stall_policy(
             return;
         }
     }
-    // Non-final Stop (`continuation-paused`) proves model generation ended (`NO_TOOL_CALL`) and
-    // only an internal Antigravity background task/timer keeps `session/prompt` open. Reconcile
-    // any still-open active tools even when the model emitted zero text before stopping.
-    let continuation_paused_age = state
+    // Non-final `Stop` (`continuation-paused`) proves model generation paused while an internal
+    // Antigravity background task/timer keeps `session/prompt` open. Reconcile any still-open
+    // active tools non-fatally and keep the turn alive.
+    if state
         .steer_channel
         .as_ref()
-        .and_then(AntigravitySteerChannel::continuation_paused_age);
-    if let Some(paused_age) = continuation_paused_age {
+        .and_then(AntigravitySteerChannel::continuation_paused_age)
+        .is_some()
+    {
         reconcile_superseded_active_tools(state, batch);
-        if settle_paused_continuation_with_unclaimed_steers(run, state, batch, paused_age) {
-            return;
-        }
     }
-    // A reported native tool owns work while it runs silently, up to the hard active-tool silence
-    // ceiling so a synchronously hung command or dropped terminal `tool_call_update` can never
-    // wedge the turn in limbo forever.
-    if !state.active_tool_ids.is_empty() {
-        let tool_timeout = antigravity_active_tool_stall_timeout();
-        if state.turn_watchdog.action(Instant::now(), tool_timeout)
-            != AntigravityTurnStallAction::Wait
-        {
-            let unclaimed = state
-                .steer_channel
-                .as_ref()
-                .map(AntigravitySteerChannel::take_unclaimed_steers)
-                .unwrap_or_default();
-            let reason = format!(
-                "Antigravity native tool emitted no runtime events for {} s without completing; the turn was settled so queued messages can continue",
-                tool_timeout.as_secs().max(1)
-            );
-            settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
-        }
-        return;
-    }
-    let stall_timeout = antigravity_turn_stall_timeout();
-    match state.turn_watchdog.action(Instant::now(), stall_timeout) {
-        AntigravityTurnStallAction::Wait => {}
-        AntigravityTurnStallAction::Restart if state.active_prompt_retry.is_some() => {
-            if let Err(error) = retry_stalled_antigravity_turn(run, state, batch) {
-                let unclaimed = state
-                    .steer_channel
-                    .as_ref()
-                    .map(AntigravitySteerChannel::take_unclaimed_steers)
-                    .unwrap_or_default();
-                crate::logging::warn_with_fields(
-                    "daemon.provider.antigravity",
-                    "Antigravity stopped responding before acknowledging the turn and its bounded restart failed",
-                    serde_json::json!({
-                        "provider_run_id": run.id(),
-                        "error": error.to_string(),
-                    }),
-                );
-                let reason =
-                    "Antigravity stopped responding and could not be restarted, so this request was stopped."
-                        .to_string();
-                settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
-            }
-        }
-        AntigravityTurnStallAction::Restart | AntigravityTurnStallAction::Fail => {
-            let unclaimed = state
-                .steer_channel
-                .as_ref()
-                .map(AntigravitySteerChannel::take_unclaimed_steers)
-                .unwrap_or_default();
-            crate::logging::warn_with_fields(
-                "daemon.provider.antigravity",
-                "Antigravity stopped emitting runtime events without completing the active turn",
-                serde_json::json!({
-                    "provider_run_id": run.id(),
-                    "stall_timeout_secs": stall_timeout.as_secs().max(1),
-                }),
-            );
-            let reason = "Antigravity stopped responding, so this request was stopped.".to_string();
-            settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
-        }
-    }
-}
-
-fn retry_stalled_antigravity_turn(
-    run: &RuntimeProviderRun,
-    state: &mut AntigravityRuntimeState,
-    batch: &mut ProviderPromptSignalBatch,
-) -> Result<(), DaemonError> {
-    let retry = state
-        .active_prompt_retry
-        .clone()
-        .ok_or_else(|| DaemonError::ProviderProtocol {
-            provider_run_id: run.id().to_string(),
-            operation: "antigravity_stalled_turn_retry",
-            message: "active Antigravity turn did not retain its prompt blocks".to_string(),
-        })?;
-    restart_antigravity_child(run, state)?;
-    ensure_antigravity_session_ready(
-        run,
-        state,
-        &retry.session_append_context,
-        retry.session_append_hash.as_deref(),
-        retry.hidden_base.as_deref(),
-    )?;
-    sync_antigravity_session_config(run, state)?;
-    let session_id = state
-        .session_id
-        .clone()
-        .ok_or_else(|| DaemonError::ProviderProtocol {
-            provider_run_id: run.id().to_string(),
-            operation: "antigravity_stalled_turn_retry",
-            message: "Antigravity ACP session was unavailable after restart".to_string(),
-        })?;
-    let request_id = send_request(
-        state,
-        "session/prompt",
-        json!({
-            "sessionId": session_id,
-            "prompt": retry.prompt_blocks.clone(),
-        }),
-    )?;
-    if state.delivered_hidden_base.as_deref() != retry.hidden_base.as_deref() {
-        state.pending_hidden_base = retry.pending_hidden_base.clone();
-    }
-    state.active_prompt_request_id = Some(request_id);
-    state.active_prompt_retry = Some(retry);
-    state.active_tool_ids.clear();
-    state.turn_emitted_assistant_output = false;
-    state.turn_error_banner = None;
-    state.turn_watchdog.record_restart(Instant::now());
-    batch.chunks.push(ProviderPromptChunk {
-        kind: TerminalOutputKind::ProviderStatus,
-        merge_key: Some(crate::provider::PROVIDER_CONNECTION_RETRY_MERGE_KEY.to_string()),
-        bytes: crate::provider::provider_retry_status("Antigravity", Some("not responding"))
-            .into_bytes(),
-    });
-    Ok(())
 }
 
 fn settle_idle_stopped_antigravity_turn(
@@ -1294,66 +1164,6 @@ fn settle_idle_stopped_antigravity_turn(
     settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
 }
 
-/// While paused on a background continuation (`Stop` with `fullyIdle: false` /
-/// `continuationActive: true`), `PreInvocation`/`PostInvocation`/`Stop` hooks do not fire, so a
-/// steering message cannot be claimed. Once pause age, silence, and either a waiting rejected
-/// steer or an unclaimed `pending/*.json` steer all pass `antigravity_unclaimed_steer_timeout()`,
-/// settle the stalled turn so the hung background task is retired and queued messages proceed.
-fn settle_paused_continuation_with_unclaimed_steers(
-    run: &RuntimeProviderRun,
-    state: &mut AntigravityRuntimeState,
-    batch: &mut ProviderPromptSignalBatch,
-    paused_age: Duration,
-) -> bool {
-    let steer_timeout = antigravity_unclaimed_steer_timeout();
-    let pending_steer_age = state
-        .steer_channel
-        .as_ref()
-        .and_then(AntigravitySteerChannel::oldest_pending_steer_age);
-    let rejected_steer_age = state.steer_rejected_while_paused_at.map(|at| at.elapsed());
-    let waiting_steer_age = match (pending_steer_age, rejected_steer_age) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    let Some(steer_age) = waiting_steer_age else {
-        return false;
-    };
-    if steer_age < steer_timeout
-        || paused_age < steer_timeout
-        || !state
-            .turn_watchdog
-            .silent_for(Instant::now())
-            .is_some_and(|silent| silent >= steer_timeout)
-    {
-        return false;
-    }
-    let unclaimed = state
-        .steer_channel
-        .as_ref()
-        .map(AntigravitySteerChannel::take_unclaimed_steers)
-        .unwrap_or_default();
-    if unclaimed.is_empty() && rejected_steer_age.is_none_or(|age| age < steer_timeout) {
-        // A waking hook claimed the pending steer between our age check and drain; do not retire.
-        return false;
-    }
-    let reason = if unclaimed.is_empty() {
-        format!(
-            "Antigravity remained paused on a background continuation for {:.1} s while a steering message waited for delivery; the turn was settled so queued messages can continue",
-            paused_age.as_secs_f64(),
-        )
-    } else {
-        format!(
-            "Antigravity remained paused on a background continuation for {:.1} s with {} unclaimed steering message(s); the turn was settled so queued messages can continue",
-            paused_age.as_secs_f64(),
-            unclaimed.len(),
-        )
-    };
-    settle_stalled_antigravity_turn(run, state, batch, reason, unclaimed.len());
-    true
-}
-
 fn settle_stalled_antigravity_turn(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
@@ -1393,7 +1203,6 @@ fn preserve_antigravity_resume_state(
 
 fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_request_id = None;
-    state.active_prompt_retry = None;
     state.pending_hidden_base = None;
     state.active_tool_ids.clear();
     state.active_prompt_accounting = None;
@@ -1401,9 +1210,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
     state.cancel_requested_at = None;
-    state.steer_rejected_while_paused_at = None;
     state.tool_calls.clear();
-    state.turn_watchdog.settle();
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
@@ -1496,13 +1303,7 @@ fn submit_antigravity_steer(
         .steer_not_submitted(true));
     };
 
-    let result = channel.enqueue_steer(run.id(), envelope);
-    if result.is_err() && channel.continuation_paused_age().is_some() {
-        state
-            .steer_rejected_while_paused_at
-            .get_or_insert_with(Instant::now);
-    }
-    result
+    channel.enqueue_steer(run.id(), envelope)
 }
 
 fn restart_antigravity_child(
@@ -1545,12 +1346,10 @@ fn restart_antigravity_child(
     state.adopted_turn = false;
     state.buffered_messages.clear();
     state.active_prompt_request_id = None;
-    state.active_prompt_retry = None;
     state.active_tool_ids.clear();
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
     state.cancel_requested_at = None;
-    state.steer_rejected_while_paused_at = None;
     state.stdout_closed = false;
     state.tool_calls.clear();
     state.exit_reported = false;
