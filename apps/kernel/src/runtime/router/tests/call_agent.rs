@@ -2891,7 +2891,14 @@ fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() 
         .unwrap();
     assert!(
         matches!(call.handler, CallHandler::Agent { ref agent_id, ref instruction, .. }
-        if *agent_id == rig.agent_id && instruction.contains("Ask for the opening hours."))
+        if *agent_id == rig.agent_id && instruction == "Ask for the opening hours."),
+        "stored CallHandler instruction must be the plain human goal without internal routing boilerplate: {:?}",
+        call.handler
+    );
+    assert_eq!(
+        call.audit.instruction.as_deref(),
+        Some("Ask for the opening hours."),
+        "stored CallSnapshot.audit.instruction must keep only the plain human goal"
     );
     assert_eq!(
         call.audit.handler_chosen_by,
