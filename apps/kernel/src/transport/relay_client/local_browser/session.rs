@@ -22,6 +22,8 @@ pub(super) async fn run<S, E>(
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
 {
     let local_ui = grant.local_ui;
+    let _local_ui_admission =
+        local_ui.then(|| direct.router.admit_local_ui_terminal(&grant.thumbprint));
     let mut identity = grant.identity.clone();
     let lease_id = grant.lease_id.clone();
     let mut lease = direct.activate_lease(&lease_id, &grant);

@@ -72,9 +72,11 @@ def test_local_ui_preferred_when_bundle_present():
 
 def test_kiosk_start_loopback_probe_policy():
     source = KIOSK_START.read_text()
-    assert 'parsed_url.hostname == "127.0.0.1"' in source
-    assert 'probe_proto = "=http" if is_loopback_http else "=https"' in source
+    assert 'def _is_loopback_http_url(uri):' in source
+    assert 'parsed.hostname == "127.0.0.1"' in source
+    assert 'probe_proto = "=http" if _is_loopback_http_url(url) else "=https"' in source
     assert 'probe_url = url.split("#", 1)[0]' in source
+    assert 'if (uri.startswith("https://") or _is_loopback_http_url(uri)) and interactive(page):' in source
 
     def is_loopback_http(url: str) -> bool:
         p = urlsplit(url)

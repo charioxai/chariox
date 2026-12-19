@@ -144,6 +144,17 @@ def visible_document(app):
     return None
 
 
+def _is_loopback_http_url(uri):
+    parsed = urlsplit(uri)
+    return (
+        parsed.scheme == "http"
+        and parsed.hostname == "127.0.0.1"
+        and parsed.port is not None
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
 def loaded(pid):
     # Inspect only the visible top-level document in this browser. The address bar can
     # retain the requested HTTPS URL even when the actual document is chrome-error://.
@@ -156,7 +167,7 @@ def loaded(pid):
                 uri = page.get_document_attribute_value("URI") or ""
                 if uri.startswith("chrome-error:"):
                     return False
-                if uri.startswith("https://") and interactive(page):
+                if (uri.startswith("https://") or _is_loopback_http_url(uri)) and interactive(page):
                     return True
     return None
 
@@ -175,8 +186,13 @@ def wifi_requested(source, pid, origin):
         page = page.get_parent()
     if not page or page != visible_document(source.get_application()):
         return False
-    current = urlsplit(page.get_document_attribute_value("URI") or "")
-    return current.scheme == origin.scheme == "https" and current.netloc == origin.netloc
+    page_uri = page.get_document_attribute_value("URI") or ""
+    current = urlsplit(page_uri)
+    return (
+        current.scheme == origin.scheme
+        and (current.scheme == "https" or _is_loopback_http_url(page_uri))
+        and current.netloc == origin.netloc
+    )
 
 
 def watch_wifi(pid, url, covers):
@@ -410,16 +426,8 @@ def start(command):
             # One bounded GET, no cookies or redirects. Only Chromium follows login
             # redirects, with its normal managed policy and persistent profile.
             # Allow plain HTTP strictly for literal 127.0.0.1 local-UI URLs (no credentials).
-            parsed_url = urlsplit(url)
-            is_loopback_http = (
-                parsed_url.scheme == "http"
-                and parsed_url.hostname == "127.0.0.1"
-                and parsed_url.port is not None
-                and parsed_url.username is None
-                and parsed_url.password is None
-            )
             probe_url = url.split("#", 1)[0]
-            probe_proto = "=http" if is_loopback_http else "=https"
+            probe_proto = "=http" if _is_loopback_http_url(url) else "=https"
             probe = subprocess.Popen(["curl", "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", probe_proto,
                                       "--max-time", "5", "--output", "/dev/null", "--write-out",
                                       "%{http_code} %{size_download} %{content_type}", "--", probe_url], stdout=subprocess.PIPE)

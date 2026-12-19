@@ -2,6 +2,29 @@ use super::CommandRouter;
 use crate::error::DaemonError;
 use crate::runtime::native_interaction_bridge::forward_relay_native_interaction;
 use crate::runtime::relay_peer_runtime_executor as relay_peer_runtime;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// RAII admission for an authenticated Mode A local-UI WebSocket keypair.
+/// Keeps requests and event subscriptions admitted even when a self-hosted relay
+/// requires paired terminal keys, and revokes the ephemeral admission on drop.
+pub(crate) struct LocalUiTerminalAdmission {
+    table: Arc<Mutex<HashMap<String, usize>>>,
+    thumbprint: String,
+}
+
+impl Drop for LocalUiTerminalAdmission {
+    fn drop(&mut self) {
+        let mut table = self.table.lock().expect("local ui terminals poisoned");
+        if let Some(count) = table.get_mut(&self.thumbprint) {
+            if *count <= 1 {
+                table.remove(&self.thumbprint);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
 
 impl CommandRouter {
     pub(crate) async fn relay_agent_move(
@@ -297,16 +320,52 @@ impl CommandRouter {
         self.config_projection.local_owner_user_id()
     }
 
+    pub(crate) fn admit_local_ui_terminal(&self, thumbprint: &str) -> LocalUiTerminalAdmission {
+        let mut table = self
+            .local_ui_terminals
+            .lock()
+            .expect("local ui terminals poisoned");
+        *table.entry(thumbprint.to_owned()).or_insert(0) += 1;
+        LocalUiTerminalAdmission {
+            table: Arc::clone(&self.local_ui_terminals),
+            thumbprint: thumbprint.to_owned(),
+        }
+    }
+
     pub(crate) fn admit_self_host_terminal(
         &self,
         public_key: &str,
         client_id: Option<&str>,
     ) -> Result<Option<crate::config::PersistedClientPairing>, DaemonError> {
-        crate::runtime::self_host_terminal_grants::admit(
-            &self.config_projection.snapshot(),
-            public_key,
-            client_id,
-        )
+        let config = self.config_projection.snapshot();
+        match crate::runtime::self_host_terminal_grants::admit(&config, public_key, client_id) {
+            Ok(grant) => Ok(grant),
+            Err(error) => {
+                let thumbprint =
+                    crate::runtime::terminal_pairings::public_key_thumbprint(public_key);
+                let expected_id = format!("local-ui:{thumbprint}");
+                let id_matches = client_id.is_none_or(|id| id == expected_id);
+                let admitted_locally = id_matches
+                    && self
+                        .local_ui_terminals
+                        .lock()
+                        .expect("local ui terminals poisoned")
+                        .contains_key(&thumbprint);
+                if admitted_locally && crate::runtime::self_host_terminal_grants::required(&config)
+                {
+                    Ok(Some(crate::config::PersistedClientPairing {
+                        client_id: expected_id,
+                        alias: Some("This device".to_owned()),
+                        terminal_type: "web".to_owned(),
+                        public_key_thumbprint: thumbprint,
+                        paired_at_ms: 0,
+                        revoked: false,
+                    }))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
     /// Admission of an event stream (and of every event on it): a terminal that is paired
     /// here, and a gateway key the owner has not revoked. Revoking a gateway ends its
