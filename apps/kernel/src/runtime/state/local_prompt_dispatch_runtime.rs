@@ -4850,6 +4850,269 @@ pub(in crate::runtime::state) mod tests {
         );
     }
 
+    /// An idle Claude CLI process that exceeds `provider_process_idle_ttl_ms`
+    /// parks cleanly via `park_run_provider_only` (even while a client is
+    /// attached), terminates the resident OS process, survives subsequent sweeps
+    /// without losing its session ID, and respawns with `--resume` on the next
+    /// prompt.
+    #[tokio::test]
+    async fn the_process_sweep_parks_idle_claude_cli_after_ttl_and_resumes_seamlessly_on_next_turn()
+    {
+        let root = crate::test_support::TestTempDir::new("claude-idle-park-resume");
+        let mut config = DaemonConfig::for_tests();
+        config.provider_process_idle_ttl_ms = 60_000;
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+        let (session_id, agent_id, attachment_id) = {
+            let mut app = app.lock().await;
+            let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    root.path().display().to_string(),
+                    "worktree-park",
+                ))
+                .unwrap();
+            let attachment = crate::app::KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    "kiosk-attached-client",
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .unwrap();
+            (
+                session.id().to_string(),
+                agent.id().to_string(),
+                attachment.id().to_string(),
+            )
+        };
+        let runtime = owned_runtime_state(&app).await;
+        let pid_log = root.path().join("pids.log");
+        let args_log = root.path().join("args.log");
+        let script = format!(
+            "echo $$ >> '{}'; printf '%s\\n' \"$*\" >> '{}'; exec cat >/dev/null",
+            pid_log.display(),
+            args_log.display()
+        );
+        let run = start_fixture_claude_run(
+            &runtime,
+            root.path(),
+            &session_id,
+            &agent_id,
+            "idle-park-run",
+            &script,
+            Some("claude-sess-park-resume"),
+        );
+        runtime
+            .owned
+            .session_store
+            .set_active_provider_run(&session_id, Some(run.id().to_string()))
+            .unwrap();
+        let pid1 = wait_for_pid(&pid_log);
+        assert!(is_zombie_or_running(pid1), "fixture child must be alive");
+
+        // Before TTL elapses: the process must remain running.
+        let before_ttl = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(30_000))
+            .await
+            .unwrap();
+        assert_eq!(before_ttl.idle_runs_parked, 0);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert!(is_zombie_or_running(pid1));
+
+        // After TTL elapses: idle Claude CLI parks cleanly and OS child exits.
+        let after_ttl = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(60_001))
+            .await
+            .unwrap();
+        assert_eq!(after_ttl.idle_runs_parked, 1);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Parked
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id(),
+            None
+        );
+        for _ in 0..50 {
+            if !is_zombie_or_running(pid1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !is_zombie_or_running(pid1),
+            "parked Claude CLI process {pid1} must be terminated and reaped"
+        );
+
+        // Subsequent sweep is idempotent and never falsely ends the parked run.
+        let second_sweep = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(120_000))
+            .await
+            .unwrap();
+        assert_eq!(second_sweep.idle_runs_parked, 0);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Parked
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .agent_store
+                .get_agent(&agent_id)
+                .unwrap()
+                .provider_resume_state()
+                .provider_session_id("claude"),
+            Some("claude-sess-park-resume")
+        );
+
+        // Next prompt resumes the parked run seamlessly and spawns a fresh child
+        // with `--resume claude-sess-park-resume`.
+        let resumed = runtime
+            .owned
+            .resume_provider_run_for_session(&session_id, run.id())
+            .unwrap();
+        assert_eq!(resumed.state(), crate::provider::ProviderRunState::Running);
+        let prompt = PromptQueueItem::new(
+            "prompt-after-park",
+            &attachment_id,
+            &agent_id,
+            "continue our conversation",
+            PromptStatus::Queued,
+        );
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt_with_queue_policy(
+                &runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap(),
+                prompt,
+                false,
+                true,
+            )
+            .unwrap();
+        runtime
+            .enqueue_prompt_dispatch(&dispatch(
+                &session_id,
+                &agent_id,
+                &attachment_id,
+                run.id(),
+                "prompt-after-park",
+                "continue our conversation",
+                None,
+                false,
+            ))
+            .await
+            .unwrap();
+
+        let mut pids = Vec::new();
+        for _ in 0..100 {
+            pids = std::fs::read_to_string(&pid_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect();
+            if pids.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            pids.len() >= 2,
+            "resumed prompt must spawn a fresh Claude process; pids={pids:?}"
+        );
+        let pid2 = pids[1];
+        assert_ne!(pid2, pid1);
+        let args = std::fs::read_to_string(&args_log).unwrap_or_default();
+        let resumed_line = args.lines().nth(1).unwrap_or_default();
+        assert!(
+            resumed_line.contains("--resume claude-sess-park-resume"),
+            "resumed Claude CLI must carry --resume session id, got: {resumed_line:?}"
+        );
+
+        // Clean up the resumed fixture child before TestTempDir drops.
+        let _ = runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(&session_id, run.id());
+        runtime.owned.provider_store.clear_runtime(run.id());
+        for _ in 0..50 {
+            if !is_zombie_or_running(pid2) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A Claude CLI process whose session currently has an active prompt must
+    /// never be parked by the idle reaper, even if `now_ms` is past TTL.
+    #[tokio::test]
+    async fn the_process_sweep_does_not_park_claude_cli_while_prompt_is_active() {
+        let (root, runtime, session_id, agent_id, _attachment_id, _prompt_id, _) =
+            runtime_with_active_prompt_and_history(Some("active work")).await;
+        let pid_file = root.path().join("active-no-park.pid");
+        let run = start_fixture_claude_run(
+            &runtime,
+            root.path(),
+            &session_id,
+            &agent_id,
+            "active-no-park-run",
+            &format!("echo $$ > '{}'; exec cat >/dev/null", pid_file.display()),
+            Some("claude-sess-active"),
+        );
+        let pid = wait_for_pid(&pid_file);
+        let summary = runtime
+            .reap_idle_provider_processes(run.last_activity_at_ms().saturating_add(600_000))
+            .await
+            .unwrap();
+        assert_eq!(summary.idle_runs_parked, 0);
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert!(is_zombie_or_running(pid));
+
+        let _ = runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(&session_id, run.id());
+        runtime.owned.provider_store.clear_runtime(run.id());
+        for _ in 0..50 {
+            if !is_zombie_or_running(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// A prompt dispatched to a run whose Claude process died while idle moves
     /// to a fresh run before any handoff is prepared, so the agent's history is
     /// read once, for the run that takes the prompt.

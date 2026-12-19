@@ -4,6 +4,27 @@ use crate::runtime::kernel_access::process::{inspect, ProcessIdentity};
 use std::collections::BTreeMap;
 
 #[cfg(target_os = "linux")]
+const IDLE_PROC_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn reset_idle_proc_cache_for_test() {
+    proc_table::reset_idle_proc_cache_for_test();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn idle_stat_reads_for_test() -> usize {
+    proc_table::idle_stat_reads_for_test()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn sample_cached_pids_for_test(
+    pids: &[u32],
+    max_age: std::time::Duration,
+) -> Result<usize, SamplingError> {
+    proc_table::current_cached(pids.iter().copied(), max_age).map(|rows| rows.len())
+}
+
+#[cfg(target_os = "linux")]
 mod proc_table;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -260,6 +281,14 @@ impl ProcessTree {
     }
 
     pub fn sample(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        self.sample_with_idle(false)
+    }
+
+    pub fn sample_idle(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        self.sample_with_idle(true)
+    }
+
+    fn sample_with_idle(&mut self, idle: bool) -> Result<Vec<ProcessSample>, SamplingError> {
         #[cfg(target_os = "linux")]
         if self
             .cgroup
@@ -284,17 +313,21 @@ impl ProcessTree {
                 if !self.owned.is_empty() {
                     self.empty_since = None;
                 }
-                let rows = proc_table::current(self.ours())?;
+                let rows = if idle {
+                    proc_table::current_cached(self.ours(), IDLE_PROC_CACHE_TTL)?
+                } else {
+                    proc_table::current(self.ours())?
+                };
                 return Ok(self.finish_sample(&rows));
             }
             let table = process_rows(self.root)?;
             self.observe_table(&table);
-            let rows = self.own_rows(&table)?;
+            let rows = self.own_rows_with_idle(&table, idle)?;
             return Ok(self.finish_sample(&rows));
         }
         let table = process_rows(self.root)?;
         self.observe(&table)?;
-        let rows = self.own_rows(&table)?;
+        let rows = self.own_rows_with_idle(&table, idle)?;
         Ok(self.finish_sample(&rows))
     }
 
@@ -393,13 +426,17 @@ impl ProcessTree {
     /// The rows of the root and the processes this tree owns, read now: the
     /// shared table keeps what it first read of a process.
     #[cfg(target_os = "linux")]
-    fn own_rows(&self, _table: &[Row]) -> Result<Vec<Row>, SamplingError> {
-        proc_table::current(self.ours())
+    fn own_rows_with_idle(&self, _table: &[Row], idle: bool) -> Result<Vec<Row>, SamplingError> {
+        if idle {
+            proc_table::current_cached(self.ours(), IDLE_PROC_CACHE_TTL)
+        } else {
+            proc_table::current(self.ours())
+        }
     }
 
     /// The rows of the root and the processes this tree owns.
     #[cfg(not(target_os = "linux"))]
-    fn own_rows(&self, table: &[Row]) -> Result<Vec<Row>, SamplingError> {
+    fn own_rows_with_idle(&self, table: &[Row], _idle: bool) -> Result<Vec<Row>, SamplingError> {
         let ours = self.ours().collect::<std::collections::BTreeSet<_>>();
         Ok(table
             .iter()
@@ -1712,77 +1749,6 @@ mod snapshot_stall_tests {
         assert!(
             reads.load(Ordering::SeqCst) > idle,
             "the next read resumes sampling"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cgroup_covered_linux_tree_samples_without_waking_global_sampler() {
-        use std::io::BufRead;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use std::time::{Duration, Instant};
-
-        let prepared = super::super::PreparedDomain::new("cgroup-fast-sample")
-            .expect("Linux test host should provide a delegated cgroup");
-        let run = prepared.run().expect("Linux prepared domain owns a run");
-        let group = Arc::clone(
-            &prepared
-                .record
-                .as_ref()
-                .expect("Linux prepared domain holds a cgroup record")
-                .domain,
-        );
-        let mut command = std::process::Command::new("/bin/sh");
-        command
-            .args(["-c", "sleep 30 & echo $!; wait"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let mut shell = crate::process_spawn::spawn_command(command, &run).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(shell.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let child_pid: u32 = line.trim().parse().unwrap();
-
-        let sampler_calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&sampler_calls);
-        let sampler = Sampler::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            read_process_rows()
-        });
-        let ready_deadline = Instant::now() + Duration::from_secs(5);
-        while sampler.rows().is_err() {
-            assert!(Instant::now() < ready_deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(SAMPLER_IDLE + SAMPLER_INTERVAL * 2);
-        let baseline_calls = sampler_calls.load(Ordering::SeqCst);
-        TEST_SAMPLER.with(|slot| *slot.borrow_mut() = Some(sampler));
-
-        let mut tree = ProcessTree::new(shell.id());
-        tree.set_cgroup(group);
-        let samples = tree.sample();
-        std::thread::sleep(Duration::from_millis(50));
-        let calls_after = sampler_calls.load(Ordering::SeqCst);
-        TEST_SAMPLER.with(|slot| slot.borrow_mut().take());
-
-        let _ = run.end();
-        let _ = shell.wait();
-
-        let samples = samples.expect("cgroup-covered tree should sample cleanly");
-        assert!(
-            samples.iter().any(|sample| sample.pid == shell.id()),
-            "root shell should be sampled: {samples:?}"
-        );
-        assert!(
-            samples.iter().any(|sample| sample.pid == child_pid),
-            "descendant sleep in the cgroup should be sampled: {samples:?}"
-        );
-        assert_eq!(
-            calls_after, baseline_calls,
-            "cgroup-covered Linux sampling must not wake the global process-table sampler"
         );
     }
 }

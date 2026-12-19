@@ -94,6 +94,96 @@ pub(super) fn current(pids: impl IntoIterator<Item = u32>) -> Result<Vec<Row>, S
     Ok(rows)
 }
 
+/// Shared short-TTL cache of `/proc/uptime` and `/proc/<pid>/stat` rows so
+/// multiple idle watchers waking close together share one `/proc` walk.
+struct IdleProcCache {
+    clock: Option<(std::time::Instant, Clock)>,
+    rows: HashMap<u32, (std::time::Instant, Option<Row>)>,
+}
+
+impl IdleProcCache {
+    fn new() -> Self {
+        Self {
+            clock: None,
+            rows: HashMap::new(),
+        }
+    }
+}
+
+fn idle_proc_cache() -> &'static std::sync::Mutex<IdleProcCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<IdleProcCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(IdleProcCache::new()))
+}
+
+#[cfg(test)]
+static IDLE_STAT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(in crate::runtime::process_resources) fn reset_idle_proc_cache_for_test() {
+    let mut cache = idle_proc_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.clock = None;
+    cache.rows.clear();
+    IDLE_STAT_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(in crate::runtime::process_resources) fn idle_stat_reads_for_test() -> usize {
+    IDLE_STAT_READS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Reads `pids` reusing cached `/proc` rows sampled within `max_age` by another
+/// idle watcher, refreshing stale or uncached entries in place.
+pub(super) fn current_cached(
+    pids: impl IntoIterator<Item = u32>,
+    max_age: std::time::Duration,
+) -> Result<Vec<Row>, SamplingError> {
+    let pids = pids.into_iter().collect::<Vec<_>>();
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = std::time::Instant::now();
+    let mut cache = idle_proc_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .rows
+        .retain(|_, (at, _)| now.saturating_duration_since(*at) < max_age);
+
+    let mut rows = Vec::with_capacity(pids.len());
+    let mut missing = Vec::new();
+    for pid in pids {
+        if let Some((at, cached)) = cache.rows.get(&pid) {
+            if now.saturating_duration_since(*at) < max_age {
+                if let Some(row) = cached {
+                    rows.push(row.clone());
+                }
+                continue;
+            }
+        }
+        missing.push(pid);
+    }
+    if missing.is_empty() {
+        return Ok(rows);
+    }
+    let clock = match &cache.clock {
+        Some((at, clock)) if now.saturating_duration_since(*at) < max_age => *clock,
+        _ => {
+            let fresh = Clock::now()?;
+            cache.clock = Some((now, fresh));
+            fresh
+        }
+    };
+    for pid in missing {
+        #[cfg(test)]
+        IDLE_STAT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entry = clock.read(pid)?.map(|(row, _)| row);
+        if let Some(row) = entry.as_ref() {
+            rows.push(row.clone());
+        }
+        cache.rows.insert(pid, (now, entry));
+    }
+    Ok(rows)
+}
+
+#[derive(Clone, Copy)]
 struct Clock {
     hertz: u64,
     page: u64,
@@ -102,22 +192,33 @@ struct Clock {
     sampled_at_ms: u64,
 }
 
+fn system_clock_params() -> Result<(u64, u64), SamplingError> {
+    static PARAMS: std::sync::OnceLock<Result<(u64, u64), String>> = std::sync::OnceLock::new();
+    PARAMS
+        .get_or_init(|| {
+            // SAFETY: sysconf only reads immutable system configuration.
+            let (hertz, page) = unsafe {
+                (
+                    libc::sysconf(libc::_SC_CLK_TCK),
+                    libc::sysconf(libc::_SC_PAGESIZE),
+                )
+            };
+            match (u64::try_from(hertz), u64::try_from(page)) {
+                (Ok(hertz @ 1..), Ok(page @ 1..)) => Ok((hertz, page)),
+                _ => Err(
+                    "process resource monitor cannot read the clock tick or page size of this system"
+                        .into(),
+                ),
+            }
+        })
+        .clone()
+        .map_err(SamplingError::Unusable)
+}
+
 impl Clock {
     fn now() -> Result<Self, SamplingError> {
         let sampled_at_ms = crate::session::unix_epoch_ms();
-        // SAFETY: sysconf only reads system configuration.
-        let (hertz, page) = unsafe {
-            (
-                libc::sysconf(libc::_SC_CLK_TCK),
-                libc::sysconf(libc::_SC_PAGESIZE),
-            )
-        };
-        let (Ok(hertz @ 1..), Ok(page @ 1..)) = (u64::try_from(hertz), u64::try_from(page)) else {
-            return Err(SamplingError::Unusable(
-                "process resource monitor cannot read the clock tick or page size of this system"
-                    .into(),
-            ));
-        };
+        let (hertz, page) = system_clock_params()?;
         let now = std::fs::read_to_string("/proc/uptime")
             .map_err(unreadable)?
             .split_whitespace()
