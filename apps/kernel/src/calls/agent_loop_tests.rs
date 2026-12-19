@@ -1169,7 +1169,15 @@ async fn row1083_short_noise_burst_under_minimum_utterance_duration_is_dropped_b
 
 #[test]
 fn row1083_agc_lifts_quiet_speech_without_clipping_and_leaves_loud_speech_unchanged() {
-    let mut quiet = vec![0.008_f32; 1600]; // ~-42 dBFS
+    // Zero-mean alternating AC waveforms have exact AC RMS equal to their amplitude (unlike a
+    // constant DC vector, which DC-removing speech AGC intentionally does not amplify).
+    let ac_wave = |amp: f32| -> Vec<f32> {
+        (0..1600)
+            .map(|i| if i % 2 == 0 { amp } else { -amp })
+            .collect()
+    };
+
+    let mut quiet = ac_wave(0.008_f32); // ~-42 dBFS AC RMS
     let gain_db = normalize_call_pcm(&mut quiet);
     assert!(
         gain_db > 15.0 && gain_db <= 18.1,
@@ -1177,11 +1185,14 @@ fn row1083_agc_lifts_quiet_speech_without_clipping_and_leaves_loud_speech_unchan
     );
     assert!(quiet.iter().all(|s| s.abs() <= 0.90));
 
-    let mut loud = vec![0.25_f32; 1600]; // -12 dBFS
+    let mut loud = ac_wave(0.25_f32); // -12 dBFS AC RMS
     assert_eq!(normalize_call_pcm(&mut loud), 0.0);
 
-    let mut near_silence = vec![0.0002_f32; 1600]; // -74 dBFS
+    let mut near_silence = ac_wave(0.0002_f32); // -74 dBFS AC RMS
     assert_eq!(normalize_call_pcm(&mut near_silence), 0.0);
+
+    let mut pure_dc = vec![0.008_f32; 1600]; // constant DC bias must not be amplified
+    assert_eq!(normalize_call_pcm(&mut pure_dc), 0.0);
 }
 
 #[tokio::test]
