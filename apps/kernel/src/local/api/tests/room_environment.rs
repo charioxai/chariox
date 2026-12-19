@@ -1241,7 +1241,11 @@ fn running_computer_input_cancels_the_physical_helper_and_resets_before_takeover
         )
         .expect("Room should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
     harness
@@ -1552,7 +1556,11 @@ fn queued_human_pointer_click_promotes_after_agent_action_finishes_outside_room_
         )
         .expect("Room should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
     harness
@@ -1734,7 +1742,11 @@ fn room_environment_reconciles_human_and_agent_presence() {
         ))
         .expect("Room should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
     let started = harness

@@ -10,7 +10,11 @@ fn agent_deadline_public_dispatch_sets_reads_and_rejects_wrong_room() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected room"),
     };
     let (room, agent) = create();
@@ -54,7 +58,11 @@ fn agent_deadline_public_dispatch_extends_clears_and_shortens() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected room"),
     };
     let set = |deadline: serde_json::Value| {

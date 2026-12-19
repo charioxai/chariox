@@ -184,11 +184,27 @@ impl KernelRuntimeState {
                 super::peer_rooms::PeerControl::Steer,
             );
         }
+        // Row 1291: reading the agent roster of another Room of the same owner (used by
+        // `chariox agent delete --session <room>` and cross-room inspection) stays open to
+        // the owner's agents and refused to guests or other owners.
+        if let LocalDaemonRequest::ListAgents(r) = request {
+            if r.session_id != actor.session_id() {
+                let source = self.owned.session_store.get_session(actor.session_id())?;
+                let destination = self.owned.session_store.get_session(&r.session_id)?;
+                if self.drives_as_room_guest(&source, &actor)
+                    || !self.same_owner(source.owner_user_id(), destination.owner_user_id())
+                {
+                    return Err(denied("target is outside the caller room"));
+                }
+            }
+            return Ok(());
+        }
         // Row 405: a request aimed at one of the owner's agents in another room is judged by
         // the peer check below, like one in the caller's room.
         let cross_room_target = match request {
             LocalDaemonRequest::DestroyAgent(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::DeleteFinishedAgents(r) => r.session_id != actor.session_id(),
+            LocalDaemonRequest::ListDescendants(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::AliasAgent(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::UpdateAgentConfig(r) => r.session_id != actor.session_id(),
             LocalDaemonRequest::UpdateAgentProfile(r) => r.session_id != actor.session_id(),
@@ -322,8 +338,24 @@ impl KernelRuntimeState {
                 ));
             }
         }
+        // Row 1291: the Room agent that created another Room owns cleanup of agents in that
+        // Room (such as removing its default idle agent), even if that Room's defaults carry
+        // higher permissions than the creator.
+        let launcher_delete_owner = target.session_id() != actor.session_id()
+            && matches!(
+                request,
+                LocalDaemonRequest::DestroyAgent(_)
+                    | LocalDaemonRequest::DeleteFinishedAgents(_)
+                    | LocalDaemonRequest::ListDescendants(_)
+            )
+            && self
+                .owned
+                .session_store
+                .get_session(room)
+                .is_ok_and(|destination| destination.created_by_agent_id() == Some(actor.id()));
         if !own_settings
             && !own_deadline_read
+            && !launcher_delete_owner
             && !self.owned.agent_store.is_ancestor(actor.id(), &target)
         {
             let is_settings_change = matches!(

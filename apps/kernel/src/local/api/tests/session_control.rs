@@ -349,7 +349,11 @@ fn archived_room_refuses_a_late_attach_and_keeps_its_agent() {
         ))
         .expect("session should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
     let attach = || {
@@ -640,7 +644,11 @@ fn local_request_api_supports_session_attach_and_end() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
 
@@ -780,7 +788,11 @@ fn session_attach_clears_a_projected_leased_run_for_an_unfocused_agent() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     harness
@@ -905,7 +917,11 @@ fn local_request_api_resolves_and_deletes_sessions_by_ref() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let workspace_id = session.workspace_id().to_string();
@@ -964,7 +980,11 @@ fn deleting_session_removes_agents_but_keeps_saved_provider_conversations() {
             ))
             .unwrap()
         {
-            LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+            LocalDaemonResponse::SessionCreated {
+                session,
+                agent: Some(agent),
+                ..
+            } => (session, agent),
             other => panic!("unexpected response {other:?}"),
         };
         let store = harness.with_app(|app| app.external_provider_session_index_store());
@@ -1144,7 +1164,11 @@ fn local_request_api_spawns_and_focuses_agents() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
 
@@ -1472,7 +1496,11 @@ fn same_agent_profile_update_keeps_active_provider_run() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     assert_eq!(agent.provider(), "codex");
@@ -1545,7 +1573,11 @@ fn detaching_one_attachment_keeps_the_session_open_for_others() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
 
@@ -1618,7 +1650,11 @@ fn attaching_the_same_client_replaces_its_stale_attachment() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
 
@@ -1929,7 +1965,12 @@ fn spawn_and_create_session_store_the_account_default_model_and_variant() {
                 }),
         ))
         .unwrap();
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = created else {
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = created
+    else {
         panic!("unexpected response: {created:?}");
     };
     assert_eq!(agent.model(), Some("gpt-6.1-sol"));

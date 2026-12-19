@@ -240,11 +240,12 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "agent delete",
         aliases: &["agent delete", "agent destroy", "agent remove"],
-        usage: "agent delete <agent-ref> [--finished [--dry-run]] [--room <room>]",
+        usage: "agent delete <agent-ref> [--finished [--dry-run]] [--room <room> [--kernel <kernel>|--machine <machine>]]",
         examples: &[
             "agent delete code-reviewer",
             "agent delete worker-root --finished",
             "agent delete worker-root --finished --dry-run",
+            "agent delete agent-1 --room room-7 --kernel studio",
         ],
         tags: &["agent", "delete", "remove", "orchestration"],
         intents: &["delete an agent", "remove a worker", "clean up an agent"],
@@ -253,7 +254,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "owned agents only",
         routed: true,
-        description: "Delete a sub-agent below you. Add `--room <room>` for a sub-agent in another Room on this kernel. If your spawned child is already deleted (for example it was removed with its own parent), succeeds with already_deleted, deleted_at_ms and the reason. A finished child is never removed for you: handling its child_finished receipt keeps it, and only this command deletes it. For any other agent of your owner in your own Room (an ended agent of a finished run, a peer, a grandchild) plain `agent delete <agent>` is the owner's own Delete: it deletes that agent and every agent below it, running or not, and lists everything that went and flags the running agents, so check what runs before you delete. Add `--finished` to delete only finished agents of the subtree under an atomic cross-Room fence while keeping running, queued, blocked, or unsettled descendants and their ancestor chain with reasons; add `--dry-run` with `--finished` to preview without deleting. It refuses another owner's agent, yourself and an agent above you.",
+        description: "Delete a sub-agent below you. Add `--room <room>` for an agent in another Room on this kernel, and `--kernel <kernel>` or `--machine <machine>` with `--room` for an agent in a Room on another kernel of your owner. If your spawned child is already deleted (for example it was removed with its own parent), succeeds with already_deleted, deleted_at_ms and the reason. A finished child is never removed for you: handling its child_finished receipt keeps it, and only this command deletes it. For any other agent of your owner in your own Room (an ended agent of a finished run, a peer, a grandchild) plain `agent delete <agent>` is the owner's own Delete: it deletes that agent and every agent below it, running or not, and lists everything that went and flags the running agents, so check what runs before you delete. Add `--finished` to delete only finished agents of the subtree under an atomic cross-Room fence while keeping running, queued, blocked, or unsettled descendants and their ancestor chain with reasons; add `--dry-run` with `--finished` to preview without deleting. It refuses another owner's agent, yourself and an agent above you.",
     },
     MetaCommandDoc {
         name: "agent hide",

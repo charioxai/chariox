@@ -16,7 +16,11 @@ fn completing_a_prompt_settles_its_kernel_task() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         other => panic!("unexpected response: {other:?}"),
     };
     harness.launch_workflow_test_provider(session.id(), agent.id());

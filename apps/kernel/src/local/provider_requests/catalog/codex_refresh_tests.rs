@@ -583,11 +583,16 @@ fn update_agent_profile_refreshes_stale_catalog_and_accepts_upgraded_cli_model()
             }
         };
         let worktree = crate::test_support::TestWorktree::new("codex-update-profile-wt");
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = dispatch(
-            crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
-        )
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = dispatch(crate::local::LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
         .await
-        .unwrap() else {
+        .unwrap()
+        else {
             panic!("expected SessionCreated");
         };
 

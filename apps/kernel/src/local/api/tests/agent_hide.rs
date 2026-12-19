@@ -110,7 +110,11 @@ fn hide_agent_never_stops_its_run_or_queue_and_comes_back_when_the_work_is_done(
 fn hide_agent_on_an_idle_agent_stays_until_it_is_unhidden_and_checks_ownership() {
     let worktree = crate::test_support::TestWorktree::new("agent-hide-idle");
     let h = LocalRouterTestHarness::new();
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = h
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = h
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))
@@ -150,7 +154,11 @@ fn hide_agent_protocol_shape_and_hash() {
 fn hidden_agent_is_flagged_in_the_public_snapshot() {
     let worktree = crate::test_support::TestWorktree::new("agent-hide-public");
     let h = LocalRouterTestHarness::new();
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = h
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = h
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))

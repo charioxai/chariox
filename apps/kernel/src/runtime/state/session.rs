@@ -239,6 +239,7 @@ impl KernelRuntimeOwnedState {
             }),
         );
         let setup = request.setup.clone();
+        let no_default_agent = request.no_default_agent;
         let mut session =
             SessionStateOwner::new(self.session_store.clone()).create_session(request)?;
         crate::logging::info_with_fields(
@@ -248,33 +249,39 @@ impl KernelRuntimeOwnedState {
                 "session_id": session.id(),
                 "workspace_id": session.workspace_id(),
                 "worktree_id": session.worktree_id(),
+                "no_default_agent": no_default_agent,
             }),
         );
-        let agent_request =
-            agent_request_from_session_defaults(&session, Some(session.owner_user_id()))
-                .with_worktree(session.worktree_id());
-        let session_snapshot = self.session_store.get_session(session.id())?;
-        let agent = self
-            .agent_store
-            .create_agent_for_session(agent_request, &session_snapshot)?;
-        crate::logging::info_with_fields(
-            "daemon.kernel_session",
-            "create session default agent stored",
-            serde_json::json!({
-                "session_id": session.id(),
-                "agent_id": agent.id(),
-            }),
-        );
-        self.grant_project_registrations(session_snapshot.project_id(), agent.id());
-        self.session_store
-            .write()
-            .set_focused_agent(session.id(), Some(agent.id().to_string()))?;
+        let agent = if no_default_agent {
+            None
+        } else {
+            let agent_request =
+                agent_request_from_session_defaults(&session, Some(session.owner_user_id()))
+                    .with_worktree(session.worktree_id());
+            let session_snapshot = self.session_store.get_session(session.id())?;
+            let agent = self
+                .agent_store
+                .create_agent_for_session(agent_request, &session_snapshot)?;
+            crate::logging::info_with_fields(
+                "daemon.kernel_session",
+                "create session default agent stored",
+                serde_json::json!({
+                    "session_id": session.id(),
+                    "agent_id": agent.id(),
+                }),
+            );
+            self.grant_project_registrations(session_snapshot.project_id(), agent.id());
+            self.session_store
+                .write()
+                .set_focused_agent(session.id(), Some(agent.id().to_string()))?;
+            Some(agent)
+        };
         session = self.session_store.get_session(session.id())?;
         let agents = self.agent_store.get_session_agents(session.id());
         session.set_agents(agents);
         // Registered before the first projection: no client sees the Room, or can prompt it,
         // without its setup.
-        if let Some(setup) = &setup {
+        if let (Some(setup), Some(agent)) = (&setup, &agent) {
             self.room_setup.begin(session.id(), agent.id(), setup)?;
         }
         session = self.update_session_projection(session);

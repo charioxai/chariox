@@ -188,7 +188,11 @@ mod tests {
     #[test]
     fn existing_provider_backlog_puts_people_first_when_memory_becomes_short() {
         let harness = LocalRouterTestHarness::new();
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = harness
             .dispatch(LocalDaemonRequest::CreateSession(
                 harness.fixture_session_request("provider-existing-backlog"),
             ))
@@ -309,7 +313,11 @@ mod tests {
     #[test]
     fn provider_turn_admission_holds_cold_local_turns_and_preserves_person_priority() {
         let harness = LocalRouterTestHarness::new();
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = harness
             .dispatch(LocalDaemonRequest::CreateSession(
                 harness
                     .fixture_session_request("provider-turn-admission")

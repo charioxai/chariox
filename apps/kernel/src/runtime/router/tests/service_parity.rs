@@ -752,9 +752,11 @@ async fn notifications_mute_stays_in_the_callers_room() {
         .await
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
-            (session.id().to_owned(), agent.id().to_owned())
-        }
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session.id().to_owned(), agent.id().to_owned()),
         other => panic!("unexpected {other:?}"),
     };
     assert_ne!(other_room, f.session_id);

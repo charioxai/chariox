@@ -14,9 +14,11 @@ fn prompt_control_receipts_fit_the_wire_budget() {
         ))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
-            (session.id().to_owned(), agent.id().to_owned())
-        }
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session.id().to_owned(), agent.id().to_owned()),
         other => panic!("expected a Room, got {other:?}"),
     };
     harness.launch_workflow_test_provider(&session_id, &agent_id);

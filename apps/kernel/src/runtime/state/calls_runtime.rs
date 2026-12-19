@@ -1011,7 +1011,9 @@ impl KernelRuntimeState {
                     "This phone could not set up a Room for the call agent. Try again in Phone settings.",
                 )
             };
-            let LocalDaemonResponse::SessionCreated { agent, .. } = self
+            let LocalDaemonResponse::SessionCreated {
+                agent: Some(agent), ..
+            } = self
                 .create_session_response(request)
                 .await
                 .map_err(room_error)?

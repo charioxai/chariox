@@ -4,7 +4,7 @@ use super::result::meta_command_error;
 use super::*;
 use crate::session::{CreateSessionRequest, SessionAgentDefaults, SessionProjectSelection};
 
-const CREATE_USAGE: &str = "usage: room create [--name <name>] [--project <project-id>] [--provider <provider> [--model <model>] [--effort <effort>] [--account-profile <profile>]]";
+const CREATE_USAGE: &str = "usage: room create [--name <name>] [--project <project-id>] [--no-default-agent] [--provider <provider> [--model <model>] [--effort <effort>] [--account-profile <profile>]]";
 const DELETE_USAGE: &str = "usage: room delete <room-id>";
 
 /// The request for a Room command; `home` is the Room the caller runs in, whose directory the new Room shares.
@@ -42,6 +42,10 @@ fn create_request(
     let (mut provider, mut model, mut effort, mut account_profile) = (None, None, None, None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
+        if flag == "--no-default-agent" {
+            request.no_default_agent = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| meta_command_error(format!("`{flag}` needs a value; {CREATE_USAGE}")))?

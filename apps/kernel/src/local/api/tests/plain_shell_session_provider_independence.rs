@@ -235,7 +235,11 @@ fn starting_default_agent_on_unauthenticated_account_names_agent_default_and_acc
     set_config(&harness, "providers.default", "opencode");
     set_config(&harness, "providers.model", "opencode-go/kimi");
 
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = harness
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))
@@ -515,7 +519,11 @@ fn default_agent_without_agent_defaults_lazily_resolves_catalog_model_and_effort
     });
     set_config(&harness, "providers.default", "claude");
 
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = harness
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))
@@ -620,7 +628,11 @@ fn default_opencode_agent_without_configured_model_lazily_resolves_go_default_an
         opencode_go_catalog(),
     );
 
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = harness
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))
@@ -712,7 +724,7 @@ fn create_session_with_blank_or_default_agent_selection_placeholders_stays_provi
                 permission_level: None,
             });
 
-    let LocalDaemonResponse::SessionCreated { agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated { agent: Some(agent), .. } = harness
         .dispatch(LocalDaemonRequest::CreateSession(request))
         .expect("blank and \"default\" placeholders must not trigger eager provider catalog or auth checks")
     else {
@@ -765,7 +777,11 @@ fn workflow_invoke_on_default_agent_lazily_resolves_catalog_model_and_effort() {
     });
     set_config(&harness, "providers.default", "claude");
 
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = harness
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))
@@ -889,7 +905,11 @@ fn workflow_invoke_on_default_opencode_agent_without_configured_model_lazily_res
         opencode_go_catalog(),
     );
 
-    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = harness
         .dispatch(LocalDaemonRequest::CreateSession(
             worktree.session_request(),
         ))
