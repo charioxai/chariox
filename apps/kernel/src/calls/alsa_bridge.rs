@@ -560,7 +560,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         })?;
         if self
             .queued_writes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                 (queued < WRITER_QUEUE_CAPACITY).then_some(queued + 1)
             })
             .is_err()

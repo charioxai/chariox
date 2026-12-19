@@ -465,6 +465,19 @@ pub async fn run_live_voice(
     let mut uplink_resampler = Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
     let mut downlink_resampler: Option<Pcm16Resampler> = None;
     let mut outbound_hpf = TelephonyHighPass::new(DEFAULT_CALL_SAMPLE_RATE_HZ);
+    let shaper_cfg = outbound_hpf.config();
+    crate::logging::info_with_fields(
+        "calls.audio.shaper",
+        "call voice shaper resolved",
+        serde_json::json!({
+            "call_id": conversation.call_id,
+            "hpf_hz": shaper_cfg.hpf_hz,
+            "bell_db": shaper_cfg.bell_db,
+            "bell_hz": shaper_cfg.bell_hz,
+            "bell_q": shaper_cfg.bell_q,
+            "limit": shaper_cfg.limit,
+        }),
+    );
     let mut uplink_dropped_frames = 0u64;
     // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
     let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
