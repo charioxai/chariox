@@ -6,13 +6,13 @@ use crate::local::{KernelConnectionClass, LocalDaemonRequest};
 use crate::runtime::command::KernelCommand;
 
 mod wording {
-    pub(super) const LOCK: &str = "Only the owner of this kernel can lock its Vault.";
+    pub(super) const LOCK: &str = "Only the owner of this machine can lock its Vault.";
     pub(super) const ENROLL: &str =
         "Only a person at a Chariox client or an agent of the owner can sign in a provider account.";
     pub(super) const CHANGE: &str =
-        "Only the owner of this kernel or its agents can change what the Vault stores.";
+        "Only the owner of this machine or its agents can change what the Vault stores.";
     pub(super) const MENU: &str =
-        "Only the owner of this kernel or its agents can open the Vault menu.";
+        "Only the owner of this machine or its agents can open the Vault menu.";
 }
 
 /// What the request changes, and so who may ask.
@@ -40,7 +40,7 @@ fn who_may(request: &LocalDaemonRequest) -> Option<(Who, &'static str, &'static 
         LocalDaemonRequest::OwnerVault(_) | LocalDaemonRequest::CopyVaultEntryToKernel(_) => (
             Who::Owner,
             "vault_owner_only",
-            "Only the owner of this kernel can open or copy its Vault values.",
+            "Only the owner of this machine can open or copy its Vault values.",
         ),
         LocalDaemonRequest::SetProjectEnvironmentSecret(_) => {
             (Who::Owner, "vault_change_owner_only", wording::CHANGE)

@@ -321,7 +321,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     RelayPeerResponse::VaultEntryCopyFailed {
                         code: "vault_entry_copy_unauthorized".to_string(),
                         message:
-                            "Sender is not authorized to install a Vault entry copy on this kernel."
+                            "Sender is not authorized to install a Vault entry copy on this machine."
                                 .to_string(),
                     },
                 );
