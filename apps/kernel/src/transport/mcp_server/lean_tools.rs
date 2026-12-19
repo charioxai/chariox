@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use super::tool_loading::upfront_names;
+use super::tool_loading::{upfront_names, ToolLoadingRole};
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
 pub(super) const FIND_TOOL: &str = "chariox.tools.find";
@@ -16,7 +16,7 @@ const FIND_LIMIT: usize = 8;
 #[derive(Debug, Clone)]
 pub(super) struct LeanListing {
     provider: String,
-    sub_agent: bool,
+    role: ToolLoadingRole,
     loads: LeanLoads,
 }
 
@@ -89,17 +89,14 @@ impl LeanListing {
         }
         let lean = Self {
             provider: provider.to_owned(),
-            sub_agent: run.is_sub_agent(),
+            role: ToolLoadingRole::for_run(&run),
             loads: router.lean_loads().clone(),
         };
         (!lean.upfront().is_empty()).then_some(lean)
     }
 
     fn upfront(&self) -> &'static [String] {
-        upfront_names(
-            &self.provider,
-            if self.sub_agent { "sub_agent" } else { "agent" },
-        )
+        upfront_names(&self.provider, self.role.as_str())
     }
 
     fn lists(&self, token: &str, name: &str) -> bool {
@@ -358,7 +355,7 @@ mod tests {
 
         let lean = LeanListing {
             provider: "antigravity".to_owned(),
-            sub_agent: false,
+            role: ToolLoadingRole::Agent,
             loads: LeanLoads::default(),
         };
         let found = lean.find(
@@ -415,7 +412,7 @@ mod tests {
         );
         let lean = LeanListing {
             provider: "antigravity".to_owned(),
-            sub_agent: false,
+            role: ToolLoadingRole::Agent,
             loads: LeanLoads::default(),
         };
 
@@ -490,7 +487,7 @@ mod tests {
         let catalog = vec![spec("chariox.request_popup")];
         let lean = LeanListing {
             provider: "opencode".to_owned(),
-            sub_agent: false,
+            role: ToolLoadingRole::Agent,
             loads: LeanLoads::default(),
         };
         let found = lean.find(

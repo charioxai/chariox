@@ -747,3 +747,185 @@ async fn archived_rooms_command_adds_no_tool_to_any_provider_catalog() {
         assert!(listed.is_empty(), "{provider}: {listed:?}");
     }
 }
+
+fn assistant_router(
+    provider: &str,
+    model: &str,
+    token: &str,
+) -> (crate::test_support::TestTempDir, Arc<CommandRouter>) {
+    let dir = crate::test_support::TestTempDir::new("assistant-tool-loading");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            CreateSessionRequest::new(dir.path().to_string_lossy(), dir.path().to_string_lossy())
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    execution_mode: Some(crate::provider::AgentExecutionMode::Build),
+                    permission_level: Some(crate::provider::AgentPermissionLevel::Required),
+                    ..Default::default()
+                }),
+        )
+        .expect("session should be created");
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        provider,
+        provider,
+        "default",
+        model,
+    )
+    .with_agent_id(agent.id())
+    .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+    .with_execution_mode(crate::provider::AgentExecutionMode::Build)
+    .with_permission_level(crate::provider::AgentPermissionLevel::Required)
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        "http://127.0.0.1:1/mcp",
+        token,
+    ))
+    .with_assistant();
+    insert_run_for_request(&mut app, "provider-run-assistant-tool-loading", &request);
+    (
+        dir,
+        Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            8,
+        )),
+    )
+}
+
+/// An Assistant gets its everyday consumer tools (`chariox.ui_invoke`, `chariox.list_extensions`,
+/// `chariox.request_extension`, `chariox.load_kernel_browser`) loaded upfront on Claude so "Open
+/// Messages" runs without a ToolSearch hop, while Room-agent orchestration and hardware-gated SMS
+/// tools stay deferred.
+#[tokio::test]
+async fn claude_assistant_loads_ui_invoke_and_app_tools_upfront_without_tool_search() {
+    let token = "claude-assistant-upfront-token";
+    let (_dir, router) = assistant_router("claude", "sonnet", token);
+    let (initialize, tools) = listing(&router, token).await;
+    let mut upfront: Vec<&str> = tools
+        .iter()
+        .filter(|tool| always_load(tool))
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    upfront.sort_unstable();
+
+    let listed: std::collections::HashSet<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    let mut expected: Vec<String> = core_tools("assistant")
+        .into_iter()
+        .filter(|name| listed.contains(name.as_str()))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(upfront, expected);
+    for required in [
+        "chariox.ui_invoke",
+        "chariox.list_extensions",
+        "chariox.request_extension",
+        "chariox.load_kernel_browser",
+        "chariox.permission_prompt",
+    ] {
+        assert!(
+            upfront.contains(&required),
+            "Claude Assistant must load `{required}` upfront without ToolSearch; got {upfront:?}"
+        );
+    }
+    for room_only in [
+        "chariox.agents.run",
+        "chariox.events.inbox",
+        "chariox.events.ack",
+    ] {
+        assert!(
+            !upfront.contains(&room_only),
+            "Claude Assistant should defer Room-agent tool `{room_only}`; got {upfront:?}"
+        );
+        assert!(
+            listed.contains(room_only),
+            "deferred tool `{room_only}` must remain discoverable via ToolSearch"
+        );
+    }
+
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("Claude Assistant must receive assistant server instructions");
+    assert!(instructions.contains("chariox.ui_invoke"), "{instructions}");
+    assert!(instructions.contains("ToolSearch"), "{instructions}");
+    assert!(
+        !instructions.contains("chariox.agents.run"),
+        "Assistant server instructions must not advertise Room-agent delegation upfront: {instructions}"
+    );
+    assert!(instructions.len() <= 1_000, "{} bytes", instructions.len());
+
+    // Invoking `chariox.ui_invoke` directly for "Open Messages" passes MCP dispatch, action lookup
+    // (`app.open`), and input schema validation (`{"app": "messages"}`) without any prior
+    // ToolSearch round-trip (reaching the `no_active_turn` guard on this promptless fixture).
+    let open_messages = call_text(
+        &router,
+        token,
+        "chariox.ui_invoke",
+        serde_json::json!({"action": "app.open", "input": {"app": "messages"}}),
+    )
+    .await;
+    assert!(
+        open_messages.contains("no_active_turn")
+            && !open_messages.contains("invalid_input")
+            && !open_messages.contains("unknown_action"),
+        "direct chariox.ui_invoke(app.open, messages) should dispatch and validate without ToolSearch: {open_messages}"
+    );
+}
+
+/// Lean providers (Antigravity and OpenCode) expose the Assistant upfront profile directly in
+/// `tools/list` so "Open Messages" runs without a `chariox.tools.find` hop, while staying lean.
+#[tokio::test]
+async fn antigravity_and_opencode_assistants_start_with_ui_invoke_without_tools_find() {
+    let (_, full) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
+
+    for (provider, model, wire_underscores) in [
+        ("opencode", OPENCODE, false),
+        ("antigravity", ANTIGRAVITY, true),
+    ] {
+        let token = format!("{provider}-assistant-upfront-token");
+        let (_dir, router) = assistant_router(provider, model, &token);
+        let (_, start) = listing(&router, &token).await;
+        let names = listed_names(&start);
+        let encode = |name: &str| {
+            if wire_underscores {
+                name.replace('.', "_")
+            } else {
+                name.to_owned()
+            }
+        };
+        for required in [
+            "chariox.ui_invoke",
+            "chariox.list_extensions",
+            "chariox.request_extension",
+            "chariox.load_kernel_browser",
+            "chariox.tools.find",
+        ] {
+            let expected_name = encode(required);
+            assert!(
+                names.contains(&expected_name),
+                "{provider} Assistant must list `{expected_name}` upfront; got {names:?}"
+            );
+        }
+        for room_only in [
+            "chariox.agents.run",
+            "chariox.events.inbox",
+            "chariox.events.ack",
+        ] {
+            let excluded_name = encode(room_only);
+            assert!(
+                !names.contains(&excluded_name),
+                "{provider} Assistant must defer Room-agent tool `{excluded_name}`; got {names:?}"
+            );
+        }
+        assert!(
+            bytes(&start) * 10 < bytes(&full),
+            "{provider} Assistant upfront listing must stay lean: {} of {}",
+            bytes(&start),
+            bytes(&full)
+        );
+    }
+}
