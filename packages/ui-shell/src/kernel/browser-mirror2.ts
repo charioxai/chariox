@@ -414,6 +414,7 @@ export class BrowserMirror2Renderer {
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
+  private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
   private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle))
   private scrollPendingForDoc(): boolean {
@@ -1752,6 +1753,26 @@ export class BrowserMirror2Renderer {
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
   }
+  private clearAtRestAnchor(): void {
+    if (this.atRestAnchor) { clearTimeout(this.atRestAnchor.timer); this.atRestAnchor = null }
+  }
+  private holdAtRestAnchor(base: [number, number]): void {
+    this.clearAtRestAnchor()
+    const timer = setTimeout(() => {
+      if (!this.atRestAnchor || this.atRestAnchor.timer !== timer) return
+      this.atRestAnchor = null
+      if (this.disposed || !this.doc || this.targetScrolling(this.doc) || !this.lastKernelRootScroll) return
+      const view = this.frame.contentWindow
+      if (!view) return
+      const [kx, ky] = this.lastKernelRootScroll
+      if (Math.abs(view.scrollX - kx) >= 1 || Math.abs(view.scrollY - ky) >= 1) {
+        const prev = this.applying; this.applying = true
+        try { scrollInstantly(view, kx, ky); this.applied.set(this.doc, [view.scrollX, view.scrollY]) }
+        finally { this.applying = prev }
+      }
+    }, 180)
+    this.atRestAnchor = { base: [base[0], base[1]], timer }
+  }
   private wheelOwner(hitTarget: Element | null, doc: Document, dx: number, dy: number): Element | null {
     const view = doc.defaultView
     if (!hitTarget || !view) return null
@@ -2425,7 +2446,7 @@ export class BrowserMirror2Renderer {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
     this.deferred.delete(target); if (target.nodeType === 9) this.deferred.delete((target as Document).documentElement)
-    if (target === this.doc) this.deferredRoot = null
+    if (target === this.doc) { this.deferredRoot = null; this.clearAtRestAnchor() }
     const at = performance.now()
     this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
@@ -3199,8 +3220,10 @@ export class BrowserMirror2Renderer {
       if (viewport !== this.gutterViewport) { this.gutterViewport = viewport; this.gutterStale = true }
       if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
-      const hasLayoutOps = !packet.reset && (complete.length > 0 || (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text'))
-      const scrollAnchors = hasLayoutOps && !this.navigation.holding ? this.pickScrollAnchors(this.doc) : []
+      const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
+      const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
+      const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
+      const scrollAnchors = !this.navigation.holding && (this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) { this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true }
@@ -3217,7 +3240,7 @@ export class BrowserMirror2Renderer {
       // The viewer owns scroll while it scrolls; the kernel's positions (the latest per
       // scroller, kept while deferred) apply on reset or once the viewer settles.
       mark('apply_state')
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.wheel.cancel() }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
@@ -3254,13 +3277,19 @@ export class BrowserMirror2Renderer {
         }
         if (force || !this.targetScrolling(this.doc)) {
           this.deferredRoot = null
+          if (force || rootScroll || kernelRootChanged) this.clearAtRestAnchor()
+          const holdBase = this.atRestAnchor?.base
+          const holdActive = !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
           if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
-            // Keep at-rest viewport content anchored in the same frame as an above-the-fold layout delta
-            // while Blink's deferred scroll reconciliation confirms the new offset on the next packet.
+            this.holdAtRestAnchor([packet.scroll[0]!, packet.scroll[1]!])
+          } else if (holdActive) {
+            // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
+            // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
           } else if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
         } else {
+          this.clearAtRestAnchor()
           if (applyScrollAnchor(true)) this.deferredRoot = null
           else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
             this.deferredRoot = [position[0]!, position[1]!]
@@ -3544,7 +3573,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.disposed = true; this.clearDeferredScrollFlush(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.disposed = true; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)

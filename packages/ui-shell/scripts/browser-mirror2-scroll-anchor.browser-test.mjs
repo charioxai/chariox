@@ -104,7 +104,8 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
     await r.apply({ ...base('d3', [150, 0]), base_sequence: 1, sequence: 2, reset: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
     const atTopAfter = { x: Math.round(win3.scrollX), y: Math.round(win3.scrollY) }
 
-    // 4. At-rest (not actively scrolling): above-the-fold expansion with unchanged kernel scroll anchors in the same frame without echoing scroll_to.
+    // 4. At-rest (not actively scrolling): above-the-fold expansion with unchanged kernel scroll anchors in the same frame,
+    //    survives an interleaved non-shifting packet without snapping back, and confirms cleanly when Blink's scroll arrives.
     await r.apply({ ...base('d4', [0, 1200]), base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: mkNodes() })
     await waitPainted()
     const win4 = r.frame.contentWindow, doc4 = r.frame.contentDocument
@@ -112,10 +113,31 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
     const sentBeforeRest = sent.length
     await r.apply({ ...base('d4', [0, 1200]), base_sequence: 1, sequence: 2, reset: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
     await wait(10)
-    const restAfter = { y: Math.round(win4.scrollY), top: Math.round(doc4.getElementById('p14').getBoundingClientRect().top), beforeTop: restBeforeTop, extraInputs: sent.length - sentBeforeRest }
+    const restSeq2 = { y: Math.round(win4.scrollY), top: Math.round(doc4.getElementById('p14').getBoundingClientRect().top) }
+    await r.apply({ ...base('d4', [0, 1200]), base_sequence: 2, sequence: 3, reset: false, ops: [{ op: 'attr', id: 'n8', name: 'data-loaded', value: '1' }] })
+    const restSeq3 = { y: Math.round(win4.scrollY), top: Math.round(doc4.getElementById('p14').getBoundingClientRect().top) }
+    await r.apply({ ...base('d4', [0, 1450]), base_sequence: 3, sequence: 4, reset: false, ops: [] })
+    const restSeq4 = { y: Math.round(win4.scrollY), top: Math.round(doc4.getElementById('p14').getBoundingClientRect().top) }
+    const restAfter = { seq2: restSeq2, seq3: restSeq3, seq4: restSeq4, beforeTop: restBeforeTop, extraInputs: sent.length - sentBeforeRest }
+
+    // 5. At-rest speculative anchor reconciles back to kernel scroll if Blink never confirms within the bounded window.
+    await r.apply({ ...base('d5', [0, 1200]), base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: mkNodes() })
+    await waitPainted()
+    const win5 = r.frame.contentWindow
+    await r.apply({ ...base('d5', [0, 1200]), base_sequence: 1, sequence: 2, reset: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
+    const unconfirmedImmediateY = Math.round(win5.scrollY)
+    await wait(240)
+    const unconfirmedReconciledY = Math.round(win5.scrollY)
+
+    // 6. Progressive continuation (snapshot_complete: false) at rest must NOT trigger speculative scroll anchoring.
+    await r.apply({ ...base('d6', [0, 1200]), base_sequence: null, sequence: 1, reset: true, snapshot_complete: false, root: 'n1', page_wheel: false, nodes: mkNodes() })
+    await waitPainted()
+    const win6 = r.frame.contentWindow
+    await r.apply({ ...base('d6', [0, 1200]), base_sequence: 1, sequence: 2, reset: false, snapshot_complete: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
+    const continuationY = Math.round(win6.scrollY)
 
     r.close()
-    return { beforeTop, afterExpand, afterCollapse, afterAcc, optAfter, atTopAfter, restAfter }
+    return { beforeTop, afterExpand, afterCollapse, afterAcc, optAfter, atTopAfter, restAfter, unconfirmedImmediateY, unconfirmedReconciledY, continuationY }
   })
 
   assert.equal(out.afterExpand.y, 1570, 'viewer anchors scrollY by +250px during cooldown')
@@ -129,7 +151,14 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
   assert.equal(out.optAfter.y, 1320, 'html overflow-anchor: none opt-out does not anchor')
   assert.equal(out.optAfter.top, out.optAfter.beforeTop + 250, 'opt-out lets content shift like native Chrome')
   assert.equal(out.atTopAfter.y, 0, 'scrollY === 0 with scrollX > 0 does not vertically anchor')
-  assert.equal(out.restAfter.y, 1450, 'at-rest above-the-fold expansion anchors scrollY in the same frame')
-  assert.equal(out.restAfter.top, out.restAfter.beforeTop, 'at-rest visible paragraph stays stationary before Blink scroll reconcile arrives')
+  assert.equal(out.restAfter.seq2.y, 1450, 'at-rest above-the-fold expansion anchors scrollY in the same frame')
+  assert.equal(out.restAfter.seq2.top, out.restAfter.beforeTop, 'at-rest visible paragraph stays stationary on seq 2')
+  assert.equal(out.restAfter.seq3.y, 1450, 'interleaved non-shifting packet must not snap back before Blink reconcile arrives')
+  assert.equal(out.restAfter.seq3.top, out.restAfter.beforeTop, 'visible paragraph stays stationary across interleaved packet')
+  assert.equal(out.restAfter.seq4.y, 1450, 'Blink reconciled scroll packet settles seamlessly at 1450')
+  assert.equal(out.restAfter.seq4.top, out.restAfter.beforeTop)
   assert.equal(out.restAfter.extraInputs, 0, 'at-rest anchoring does not echo scroll_to back to kernel')
+  assert.equal(out.unconfirmedImmediateY, 1450, 'speculative at-rest anchor initially holds 1450')
+  assert.equal(out.unconfirmedReconciledY, 1200, 'unconfirmed speculative at-rest anchor reconciles back to kernel scroll after bounded timeout')
+  assert.equal(out.continuationY, 1200, 'progressive continuation chunks at rest do not trigger speculative anchoring')
 })
