@@ -2,6 +2,8 @@
 // Real-time browser microphone PCM streamer for P2 Listen (streaming partials + conversation barge-in).
 // Downsamples live AudioContext input to 16 kHz mono signed 16-bit LE PCM without waiting for MediaRecorder stop.
 import {
+  DICTATION_MAX_AUDIO_BYTES,
+  DICTATION_MAX_DURATION_SECONDS,
   DictationRecorderError,
   type DictationFailure,
   type DictationRecording,
@@ -10,7 +12,8 @@ import {
 import { STREAMING_SAMPLE_RATE_HZ } from "@chariox/terminal-domain/dictation/streaming-dictation"
 import type { BrowserDictationEnvironment, BrowserDictationRecorder } from "./browser-dictation.js"
 
-const maxSeconds = 120
+const maxSeconds = DICTATION_MAX_DURATION_SECONDS
+const maxPcmBytes = DICTATION_MAX_AUDIO_BYTES
 const preferredTypes = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"]
 const batchTimesliceMs = 250
 /** Hold back 100 ms (5 Opus 20 ms frames) during progressive prefix uploads so splice boundaries are bit-exact. */
@@ -250,6 +253,10 @@ function downsampleAudioBufferToPcm16(buffer: AudioBuffer): Uint8Array {
   return downsampleFloat32ToPcm16(mixed, buffer.sampleRate)
 }
 
+const clampPcmToLimit = (pcm: Uint8Array): Uint8Array => (
+  pcm.byteLength > maxPcmBytes ? pcm.subarray(0, maxPcmBytes) : pcm
+)
+
 async function toKernelPcm(
   recording: Blob,
   env: Required<Pick<BrowserDictationEnvironment, "AudioContext" | "OfflineAudioContext">>,
@@ -264,9 +271,8 @@ async function toKernelPcm(
       const decoder = new env.OfflineAudioContext(1, 1, STREAMING_SAMPLE_RATE_HZ) as unknown as Pick<AudioContext, "decodeAudioData">
       // Pass a copy when fallback decoding is allowed because Web Audio decodeAudioData detaches its ArrayBuffer even on rejection.
       const decoded = await decode(decoder, options.fastOnly ? bytes : bytes.slice(0))
-      if (decoded.duration > maxSeconds) throw new DictationRecorderError("tooLong")
       if (typeof decoded.getChannelData === "function" && typeof decoded.sampleRate === "number" && decoded.sampleRate > 0) {
-        return downsampleAudioBufferToPcm16(decoded)
+        return clampPcmToLimit(downsampleAudioBufferToPcm16(decoded))
       }
     } catch (error) {
       if (error instanceof DictationRecorderError || options.fastOnly) throw error
@@ -279,11 +285,11 @@ async function toKernelPcm(
   const context = new env.AudioContext()
   try {
     const decoded = await decode(context, bytes)
-    if (decoded.duration > maxSeconds) throw new DictationRecorderError("tooLong")
     if (typeof decoded.getChannelData === "function" && typeof decoded.sampleRate === "number" && decoded.sampleRate > 0) {
-      return downsampleAudioBufferToPcm16(decoded)
+      return clampPcmToLimit(downsampleAudioBufferToPcm16(decoded))
     }
-    const offline = new env.OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * STREAMING_SAMPLE_RATE_HZ)), STREAMING_SAMPLE_RATE_HZ)
+    const clampedSeconds = Math.min(decoded.duration, maxSeconds)
+    const offline = new env.OfflineAudioContext(1, Math.max(1, Math.ceil(clampedSeconds * STREAMING_SAMPLE_RATE_HZ)), STREAMING_SAMPLE_RATE_HZ)
     const source = offline.createBufferSource()
     source.buffer = decoded
     source.connect(offline.destination)
@@ -294,7 +300,7 @@ async function toKernelPcm(
       const clamped = Math.max(-1, Math.min(1, samples[index]!))
       pcm.setInt16(index * 2, Math.round(clamped * 32767), true)
     }
-    return new Uint8Array(pcm.buffer)
+    return clampPcmToLimit(new Uint8Array(pcm.buffer))
   } finally {
     void context.close().catch(() => {})
   }
@@ -380,7 +386,7 @@ export async function beginBrowserBatchDictation(
     void toKernelPcm(prefix, { AudioContext, OfflineAudioContext }, { fastOnly: true })
       .then(pcm => {
         if (stopped || !onPcm) return
-        const safeEnd = Math.max(0, pcm.byteLength - progressiveTailMarginBytes) & ~1
+        const safeEnd = Math.min(maxPcmBytes, Math.max(0, pcm.byteLength - progressiveTailMarginBytes) & ~1)
         if (safeEnd - emittedBytes >= progressiveMinStepBytes) {
           const chunk = pcm.subarray(emittedBytes, safeEnd)
           emittedBytes = safeEnd

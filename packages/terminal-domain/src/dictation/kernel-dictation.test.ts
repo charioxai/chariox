@@ -46,7 +46,7 @@ test("a recording is uploaded in order in bounded chunks and then transcribed", 
 test("kernel refusals become the failure the Prompt bar explains", async () => {
   const refuse = (message: string) => startKernelDictation(() => dictationLink(() => { throw new Error(message) }).link)
   await assert.rejects(refuse("kernel error (code=dictation_model_missing retryable=false)").transcribe(kernel, new Uint8Array(4)), (error: DictationServiceError) => error.failure === "modelNeeded")
-  await assert.rejects(refuse("kernel error (code=dictation_audio_too_long retryable=false)").transcribe(kernel, new Uint8Array(4)), (error: DictationServiceError) => error.failure === "transcriptionFailed")
+  await assert.rejects(refuse("kernel error (code=dictation_audio_too_long retryable=false)").transcribe(kernel, new Uint8Array(4)), (error: DictationServiceError) => error.failure === "tooLong")
   await assert.rejects(refuse("unknown variant `Dictation`, expected one of").status(kernel), (error: DictationServiceError) => error.failure === "kernelOutdated")
   await assert.rejects(refuse("request timed out").status(kernel), (error: DictationServiceError) => error.failure === "kernelUnreachable")
 })

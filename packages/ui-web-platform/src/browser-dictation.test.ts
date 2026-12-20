@@ -65,11 +65,25 @@ test("the microphone failures map to the explanations the Prompt bar shows", asy
   }
 })
 
-test("a recording longer than the kernel accepts is refused instead of cut", async () => {
+test("row 1422: a recording longer than the two-minute kernel cap is clamped cleanly instead of discarding speech", async () => {
   FakeRecorder.types = []
-  const { env } = environment({ seconds: 121 })
+  const { env, offlineArguments } = environment({ seconds: 121 })
   const recording = await browserDictationRecorder(env)!.begin()
-  await assert.rejects(recording.stop(), (error: DictationRecorderError) => error.failure === "tooLong")
+  const pcm = await recording.stop()
+  assert.ok(pcm.byteLength > 0, "captured audio is preserved instead of refused")
+  assert.deepEqual(offlineArguments, [[1, 120 * 16_000, 16_000]], "offline render clamps to two minutes")
+
+  // Fast decodeAudioData + direct downsampling path also clamps >120 s buffers cleanly to exact 2:00 PCM.
+  const longSamples = new Float32Array(121 * 16_000)
+  longSamples.fill(0.25)
+  class FastOffline {
+    async decodeAudioData() {
+      return { duration: 121, numberOfChannels: 1, sampleRate: 16_000, getChannelData: () => longSamples }
+    }
+  }
+  const fastRecording = await browserDictationRecorder({ ...env, OfflineAudioContext: FastOffline as never })!.begin()
+  const fastPcm = await fastRecording.stop()
+  assert.equal(fastPcm.byteLength, 120 * 16_000 * 2, "direct decode path clamps to exact 120 s (3,840,000 bytes)")
 })
 
 test("aborting stops the recorder and releases the microphone without a result", async () => {

@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+/** Maximum single dictation recording length accepted by the kernel (120 s at 16 kHz mono s16le). */
+export const DICTATION_MAX_DURATION_SECONDS = 120
+export const DICTATION_MAX_AUDIO_BYTES = DICTATION_MAX_DURATION_SECONDS * 16_000 * 2
+
 export type DictationFailure =
   | "denied" | "microphoneUnavailable" | "micMuted" | "noKernel" | "kernelUnreachable" | "kernelOutdated" | "modelNeeded"
   | "noKey" | "roomNeeded" | "vaultLocked" | "badKey" | "quota" | "network" | "serviceChanged"
   | "noSpeech" | "tooLong" | "transcriptionFailed" | "aborted" | "stopped"
+
+export type DictationNotice =
+  | Exclude<DictationFailure, "aborted" | "modelNeeded">
+  | "unsupported" | "startFailed" | "stopFailed" | "limitReached" | "limitReachedNoSpeech"
 
 export interface DictationCapture {
   start(): void
@@ -15,6 +23,8 @@ export interface DictationPort {
     readonly onWords: (words: string) => void
     readonly onError: (error: DictationFailure) => void
     readonly onEnd: () => void
+    readonly onStopping?: () => void
+    readonly onNotice?: (notice: DictationNotice) => void
   }): { readonly kind: "unsupported" } | { readonly kind: "ready"; readonly capture: DictationCapture }
 }
 
@@ -45,7 +55,6 @@ export class DictationRecorderError extends Error {
   }
 }
 
-type DictationNotice = Exclude<DictationFailure, "aborted" | "modelNeeded"> | "unsupported" | "startFailed" | "stopFailed"
 const messages: Record<DictationNotice, string> = {
   roomNeeded: "Open a Room on this machine to unlock its Vault, then try dictation again.",
   vaultLocked: "Unlock your machine’s Vault, then try dictation again.",
@@ -62,7 +71,9 @@ const messages: Record<DictationNotice, string> = {
   kernelOutdated: "This machine is too old for dictation. Update it, then try again.",
   noSpeech: "No speech was heard. Try the microphone again and speak clearly.",
   transcriptionFailed: "Your machine could not transcribe that recording. Try the microphone again.",
-  tooLong: "That recording was longer than two minutes. Dictate in shorter parts.",
+  tooLong: "That recording reached the two-minute limit. Dictate in shorter parts.",
+  limitReached: "Stopped at the two-minute limit and transcribed what you said.",
+  limitReachedNoSpeech: "Stopped at the two-minute limit. No speech was heard.",
   stopped: "Dictation stopped. Try the microphone again.",
   unsupported: "This browser cannot record audio for dictation. Update it, or use your system's dictation in the Prompt field.",
   startFailed: "Dictation could not start. Check your microphone and browser settings, then try again.",
