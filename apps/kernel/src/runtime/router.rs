@@ -34,6 +34,7 @@ mod dispatch;
 pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
 pub(crate) use kernel_access::is_human_frontend_request;
+pub(crate) mod local_ui_state;
 mod managed_context_bridge;
 mod pane_feed;
 pub(crate) mod person_doc;
@@ -131,6 +132,7 @@ mod tests {
     mod app_notification_access;
     mod attachment_detach_owner;
     mod history_trace_owner;
+    mod local_ui_state;
     mod metaagent_task_owner;
     mod native_interaction_owner;
     mod person_assets;

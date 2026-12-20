@@ -1082,6 +1082,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
         LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
         LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",
+        LocalDaemonRequest::ReadLocalUiState(_) => "local_ui_state.read",
+        LocalDaemonRequest::SaveLocalUiState(_) => "local_ui_state.save",
         LocalDaemonRequest::ListNotificationSubscriptions(_) => "notification_subscriptions.list",
         LocalDaemonRequest::UpdateNotificationSubscription(_) => {
             "notification_subscriptions.update"

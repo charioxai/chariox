@@ -455,6 +455,8 @@ response_policies! {
         PaneFeed,
         PersonInbox,
         PersonDocSynced,
+        LocalUiStateSnapshot,
+        LocalUiStateSaved,
         PersonAssetChunk,
         PersonAssetWritten,
         NotificationSubscriptions,

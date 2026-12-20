@@ -34,6 +34,8 @@ impl CommandRouter {
             LocalDaemonRequest::SyncPersonDoc(_)
                 | LocalDaemonRequest::ReadPersonAsset(_)
                 | LocalDaemonRequest::WritePersonAsset(_)
+                | LocalDaemonRequest::ReadLocalUiState(_)
+                | LocalDaemonRequest::SaveLocalUiState(_)
         ) {
             return Err(super::person_doc::not_owner());
         }

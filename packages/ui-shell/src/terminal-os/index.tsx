@@ -116,6 +116,7 @@ import { useDeviceAutoLock, useEnforcedDeviceLock } from "./data/use-lock-enforc
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
+import { useLocalUiContinuity } from "./data/use-local-ui-continuity.js"
 import { useShortcuts } from "./use-shortcuts.js"
 import { KeyPlatformContext, browserKeyPlatform, useKeyPlatform } from "./key-platform.js"
 import { useOptionalProviderUsage } from "./use-usage-reference.js"
@@ -289,6 +290,16 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [rawSelectedMachine.select, change])
   const selectedMachine = useMemo(() => ({ kernel: rawSelectedMachine.kernel, select: selectMachine, handset }), [rawSelectedMachine.kernel, selectMachine, handset])
   const selectedUpdateKernel = selectedMachine.kernel?.id ?? null
+  const continuityKernelId = localKernelId ?? (compact ? selectedUpdateKernel : null)
+  useLocalUiContinuity({
+    kernelId: continuityKernelId,
+    identity,
+    navigator,
+    storage,
+    session,
+    hostWindow: host.ownerDocument.defaultView,
+    hostDocument: host.ownerDocument,
+  })
   useLayoutEffect(() => {
     if (change && selectedUpdateKernel) change(current => switchShellMachine(current, selectedUpdateKernel))
   }, [change, selectedUpdateKernel])

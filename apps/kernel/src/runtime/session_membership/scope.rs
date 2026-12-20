@@ -997,6 +997,8 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::SyncPersonDoc(_)
         | LocalDaemonRequest::ReadPersonAsset(_)
         | LocalDaemonRequest::WritePersonAsset(_)
+        | LocalDaemonRequest::ReadLocalUiState(_)
+        | LocalDaemonRequest::SaveLocalUiState(_)
         | LocalDaemonRequest::SetInboxCardState(_)
         | LocalDaemonRequest::SetInboxMute(_)
         | LocalDaemonRequest::SetAppNotificationRule(_)

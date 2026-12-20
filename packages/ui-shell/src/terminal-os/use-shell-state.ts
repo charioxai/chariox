@@ -15,10 +15,11 @@ export type ShellSession =
       readonly status: "ready"
       readonly principal: ShellPrincipal
       readonly state: ShellState
+      readonly restoredFromStorage?: boolean
       readonly change: (update: (state: ShellState) => ShellState) => void
     }
 
-type Loaded = { readonly principal: ShellPrincipal; readonly state: ShellState; readonly edits: number }
+type Loaded = { readonly principal: ShellPrincipal; readonly state: ShellState; readonly restoredFromStorage: boolean; readonly edits: number }
 
 export function useShellState(identity: Pick<Identity, "principal" | "lastPrincipal">, storage: ClientStorage, remember = true): ShellSession {
   const [loaded, setLoaded] = useState<Loaded | { readonly failure: true } | null>(null)
@@ -35,7 +36,7 @@ export function useShellState(identity: Pick<Identity, "principal" | "lastPrinci
         principalRef.current = principal
         if (restore.kind === "unreadable") reportUiError("shell-state.restore", restore.reason)
         if (restore.kind === "foreign") reportUiError("shell-state.restore", "The saved Desks belong to another person")
-        setLoaded({ principal, state: restore.state, edits: 0 })
+        setLoaded({ principal, state: restore.state, restoredFromStorage: restore.kind === "restored", edits: 0 })
       },
       (error: unknown) => {
         if (!current) return
@@ -78,6 +79,6 @@ export function useShellState(identity: Pick<Identity, "principal" | "lastPrinci
   return useMemo<ShellSession>(() => {
     if (loaded === null) return { status: "loading", preview }
     if ("failure" in loaded) return { status: "failed", retry }
-    return { status: "ready", principal: loaded.principal, state: loaded.state, change }
+    return { status: "ready", principal: loaded.principal, state: loaded.state, restoredFromStorage: loaded.restoredFromStorage, change }
   }, [loaded, preview, retry, change])
 }

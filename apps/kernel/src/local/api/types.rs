@@ -43,6 +43,7 @@ mod kernel_computer;
 mod kernel_files;
 mod kernel_gateway;
 mod kernel_resources;
+mod local_ui_state;
 mod machine_acquire;
 mod managed_context;
 mod messages;
@@ -119,6 +120,7 @@ pub use kernel_computer::*;
 pub use kernel_files::*;
 pub use kernel_gateway::*;
 pub use kernel_resources::*;
+pub use local_ui_state::*;
 pub use machine_acquire::*;
 pub use managed_context::*;
 pub use messages::*;
@@ -898,4 +900,6 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
+/// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;

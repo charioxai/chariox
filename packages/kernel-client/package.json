@@ -125,7 +125,8 @@
     "./room-terminal-types": "./dist/kernel-types-room-terminal.js",
     "./notifications": "./dist/notifications.js",
     "./device": "./dist/kernel-types-device.js",
-    "./lock": "./dist/kernel-types-lock.js"
+    "./lock": "./dist/kernel-types-lock.js",
+    "./local-ui-state": "./dist/local-ui-state.js"
   },
   "types": "./dist/index.d.ts",
   "scripts": {

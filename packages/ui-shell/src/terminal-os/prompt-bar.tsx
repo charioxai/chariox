@@ -4,6 +4,7 @@ import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWavefor
 import { createWorktreeValue, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
+import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/use-local-ui-continuity.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
@@ -544,7 +545,10 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const historyDraft = useRef("")
   const persist = (key: string, draft: PromptDraft) => {
     const result = savePromptDraft(storage, principal, key, draft, [...restored.current.get(key) ?? []])
-    if (result.saved) restored.current.delete(key)
+    if (result.saved) {
+      restored.current.delete(key)
+      notifyPromptDraftChanged(principal, key, draft)
+    }
     if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
     return result.saved
   }
@@ -568,6 +572,22 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     redraw(value => value + 1)
     return saved
   }
+  useEffect(() => {
+    return subscribeHydratedPromptDrafts((hydratedPrincipal, draftIds) => {
+      if (hydratedPrincipal !== principal) return
+      let changed = false
+      for (const draftId of draftIds) {
+        const existing = drafts.current.get(draftId)
+        if (existing && (existing.text.length > 0 || existing.attachments.length > 0)) continue
+        const hydrated = readPromptDraft(storage, principal, draftId)
+        if (!hydrated.text && hydrated.attachments.length === 0) continue
+        drafts.current.set(draftId, hydrated)
+        draftEdits.current.set(draftId, (draftEdits.current.get(draftId) ?? 0) + 1)
+        changed = true
+      }
+      if (changed) redraw(value => value + 1)
+    })
+  }, [storage, principal])
   const recoverDraft = (key: string) => {
     if (!recovering.size) return
     const current = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)

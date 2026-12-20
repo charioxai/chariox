@@ -344,6 +344,8 @@ pub enum LocalDaemonRequest {
     SyncPersonDoc(SyncPersonDocRequest),
     ReadPersonAsset(ReadPersonAssetRequest),
     WritePersonAsset(WritePersonAssetRequest),
+    ReadLocalUiState(ReadLocalUiStateRequest),
+    SaveLocalUiState(SaveLocalUiStateRequest),
     SetInboxCardState(SetInboxCardStateRequest),
     SetInboxMute(SetInboxMuteRequest),
     SetAppNotificationRule(SetAppNotificationRuleRequest),

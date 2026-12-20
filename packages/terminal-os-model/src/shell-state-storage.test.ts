@@ -8,7 +8,7 @@ import { tileLeaves } from "./desktop-tiling.js"
 import { makeArrangementDraft, selectArrangement } from "./desk-arrangement.js"
 import { arrangeWindowTabs } from "./tab-arrangement.js"
 import { floatWindow } from "./window-arrangement.js"
-import { activeDesk, addDesk, addWindowTab, initialShellState, openWindow, switchDesk, type ShellState } from "./shell-state.js"
+import { activeDesk, addDesk, addWindowTab, applyLocalUiDesks, initialShellState, openWindow, switchDesk, type ShellState } from "./shell-state.js"
 import { decodeShellState, encodeShellState, loadShellState, saveShellState, shellStateStorageName, shellStateStorageKey } from "./shell-state-storage.js"
 
 function memoryStorage(initial: Record<string, string> = {}): ClientStorage & { values: Record<string, string> } {
@@ -231,4 +231,14 @@ test("a search hit waiting to be revealed is stored without its line of conversa
   saveShellState(storage, "person-2", queued)
   assert.ok(!Object.values(storage.values).some(value => value.includes("the secret plan")), "nor from a pop-out's queue")
   assert.ok(Object.values(storage.values).some(value => value.includes("\"q1\"")), "while the request itself is kept")
+})
+
+test("Row 1439: applyLocalUiDesks restores Desk order and selection while preserving existing windows", () => {
+  const initial = openWindow(initialShellState(), { id: "", title: "Mail", kind: "app-view", kernelId: "phone-a", installationId: "inst-mail", appId: "chariox.mail" })
+  const restored = applyLocalUiDesks(initial, [{ id: "desk-1" }, { id: "desk-2" }], "desk-2")
+  assert.equal(restored.activeDeskId, "desk-2")
+  assert.deepEqual(restored.desks.map(d => d.id), ["desk-1", "desk-2"])
+  assert.equal(restored.desks[0]!.windows.length, 1, "existing Desk 1 windows are preserved")
+  assert.equal(applyLocalUiDesks(restored, [{ id: "desk-1" }, { id: "desk-2" }], "desk-2"), restored)
+  assert.equal(applyLocalUiDesks(restored, [{ id: "desk-1" }], "desk-9"), restored)
 })

@@ -45,6 +45,33 @@ export function activeDesk(state: ShellState): Desk {
   return desk
 }
 
+/**
+ * Restores Desk order and selection from machine-local kernel continuity state without discarding
+ * any windows already present on matching Desks. Returns `state` unchanged when already equal.
+ */
+export function applyLocalUiDesks(
+  state: ShellState,
+  desks: readonly { readonly id: string }[],
+  activeDeskId: string,
+): ShellState {
+  if (desks.length === 0) return state
+  const seen = new Set<string>()
+  const uniqueIds: string[] = []
+  for (const entry of desks) {
+    if (!entry.id || seen.has(entry.id)) continue
+    seen.add(entry.id)
+    uniqueIds.push(entry.id)
+  }
+  if (uniqueIds.length === 0 || !seen.has(activeDeskId)) return state
+  const existingById = new Map(state.desks.map(desk => [desk.id as string, desk]))
+  const nextDesks = uniqueIds.map(id => existingById.get(id) ?? emptyDesk(id)) as [Desk, ...Desk[]]
+  const unchanged = state.activeDeskId === activeDeskId
+    && state.desks.length === nextDesks.length
+    && state.desks.every((desk, index) => desk.id === nextDesks[index]!.id)
+  if (unchanged) return state
+  return { version: 1, desks: nextDesks, activeDeskId: activeDeskId as DeskId }
+}
+
 /** Desk names follow the Desk's position, so deleting one renumbers the rest. */
 export function deskName(state: ShellState, desk: Desk): string {
   return `Desk ${Math.max(0, state.desks.indexOf(desk)) + 1}`

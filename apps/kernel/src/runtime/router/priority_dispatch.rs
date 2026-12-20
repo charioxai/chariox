@@ -645,6 +645,12 @@ impl CommandRouter {
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
             }
+            LocalDaemonRequest::ReadLocalUiState(_) => {
+                boxed_handler(|| async move { self.read_local_ui_state(&command) })
+            }
+            LocalDaemonRequest::SaveLocalUiState(request) => {
+                boxed_handler(|| async move { self.save_local_ui_state(&command, request) })
+            }
             LocalDaemonRequest::ReadPersonAsset(request) => {
                 boxed_handler(|| async move { self.read_person_asset(&command, request).await })
             }
