@@ -147,7 +147,7 @@
       "title": "External agent access",
       "durable_scope_harness": "allowing it to re-attach after restarts and reboots until revoked",
       "durable_scope_executable": "allowing this executable to re-attach after restarts and reboots until revoked",
-      "durable_body": "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?",
+      "durable_body": "{who} wants durable access to all your machines, {scope}. Allow?",
       "target_machine_label": "Target machine",
       "origin_machine_label": "Origin machine",
       "details_label": "Details",
