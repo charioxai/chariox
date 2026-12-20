@@ -23,6 +23,8 @@ export interface StoreInstallTracker {
   readonly kernelId: KernelId
   readonly requestId: string
   readonly label: string
+  /** Real download/install progress in [0, 1], or null while indeterminate before the first real progress update arrives. */
+  readonly progress: number | null
 }
 
 export interface StoreActionError {
@@ -78,6 +80,30 @@ export function plainStoreErrorMessage(err: unknown, mode: "read" | "install"): 
   return mode === "install"
     ? "Couldn't start the install right now. Try again in a moment."
     : "The Store isn't reachable right now. Try again in a moment."
+}
+
+const clampProgress = (value: number): number => Math.max(0, Math.min(1, value))
+const finiteNumber = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null)
+
+/** Derive real download/install progress in [0, 1] from kernel bytes or lifecycle phase; null when indeterminate. */
+export function readStoreInstallProgress(operation: unknown): number | null {
+  if (!operation || typeof operation !== "object") return null
+  const op = operation as Record<string, unknown>
+  const received = finiteNumber(op.downloaded_bytes ?? op.received_bytes ?? op.downloadedBytes ?? op.receivedBytes)
+  const total = finiteNumber(op.total_bytes ?? op.package_bytes ?? op.totalBytes ?? op.packageBytes)
+  if (received !== null && total !== null && received >= 0 && total > 0) {
+    return clampProgress(received / total)
+  }
+  const explicit = finiteNumber(op.progress)
+  if (explicit !== null) return clampProgress(explicit)
+  switch (op.phase) {
+    case "preparing": return 0.25
+    case "awaiting_approval": return 0.45
+    case "queued": return 0.65
+    case "starting": return 0.85
+    case "committed": return 1
+    default: return null
+  }
 }
 
 function phaseLabel(phase: string): string {
@@ -272,7 +298,7 @@ export function useAppStore(
     if (!targetKernelId || installing) return
     clearPoll()
     const requestId = `store-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
-    setInstalling({ appId: app.appId, kernelId: targetKernelId, requestId, label: "Downloading package…" })
+    setInstalling({ appId: app.appId, kernelId: targetKernelId, requestId, label: "Installing", progress: null })
     setActionErrorByScope(null)
     try {
       const op = await installStoreApp(req => navigator.requestKernel(targetKernelId, req), {
@@ -280,14 +306,20 @@ export function useAppStore(
         version: app.version,
         requestId,
       })
-      setInstalling({ appId: app.appId, kernelId: targetKernelId, requestId: op.requestId, label: phaseLabel(op.phase) })
+      setInstalling({
+        appId: app.appId,
+        kernelId: targetKernelId,
+        requestId: op.requestId,
+        label: phaseLabel(op.phase),
+        progress: readStoreInstallProgress(op),
+      })
 
       let attempts = 0
       const poll = async () => {
         attempts += 1
         try {
           const statusRes = await navigator.requestKernel(targetKernelId, getAppInstallOperationRequest(op.requestId))
-          const rawOp = (statusRes as { AppInstallOperationStatus?: { operation?: { phase?: string } } })?.AppInstallOperationStatus?.operation
+          const rawOp = (statusRes as { AppInstallOperationStatus?: { operation?: Record<string, unknown> } })?.AppInstallOperationStatus?.operation
           const progress = readAppInstallOperation(statusRes, op.requestId)
           if (progress.state === "done") {
             clearPoll()
@@ -308,8 +340,21 @@ export function useAppStore(
             }
             return
           }
-          if (rawOp?.phase) {
-            setInstalling(prev => (prev && prev.requestId === op.requestId ? { ...prev, label: phaseLabel(rawOp.phase!) } : prev))
+          const nextRatio = readStoreInstallProgress(rawOp)
+          const nextPhase = typeof rawOp?.phase === "string" ? phaseLabel(rawOp.phase) : null
+          if (nextRatio !== null || nextPhase !== null) {
+            setInstalling(prev => {
+              if (!prev || prev.requestId !== op.requestId) return prev
+              const mergedProgress = nextRatio === null
+                ? prev.progress
+                : prev.progress === null
+                  ? nextRatio
+                  : Math.max(prev.progress, nextRatio)
+              const mergedLabel = nextPhase ?? prev.label
+              return mergedProgress === prev.progress && mergedLabel === prev.label
+                ? prev
+                : { ...prev, label: mergedLabel, progress: mergedProgress }
+            })
           }
         } catch {
           // Keep waiting while kernel prepares or awaits owner approval.

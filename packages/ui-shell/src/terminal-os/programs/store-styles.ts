@@ -355,13 +355,50 @@ const STORE_CSS = `
   gap: var(--density-gap);
   justify-items: center;
 }
-.store-progress-banner {
-  margin-bottom: calc(var(--density-gap) * 1.5);
-  padding: var(--density-gap) calc(var(--density-gap) * 1.5);
-  border-radius: var(--density-radius);
-  border: var(--rule);
-  border-color: var(--accent);
-  background: var(--surface-selected);
+.store-install-progress {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--px) * 36);
+  height: calc(var(--px) * 36);
+  flex: none;
+}
+.store-window[data-compact="true"] .store-install-progress {
+  width: var(--touch-target);
+  height: var(--touch-target);
+}
+.store-progress-ring {
+  width: calc(var(--px) * 28);
+  height: calc(var(--px) * 28);
+  display: block;
+  transform: rotate(-90deg);
+}
+.store-progress-ring[data-indeterminate="true"] {
+  animation: store-progress-spin calc(var(--ms) * 900) linear infinite;
+}
+.store-progress-track {
+  fill: none;
+  stroke: var(--surface-selected);
+  stroke-width: calc(var(--px) * 3);
+}
+.store-progress-fill {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: calc(var(--px) * 3);
+  stroke-linecap: round;
+  transition: stroke-dashoffset calc(var(--ms) * 220) ease;
+}
+@keyframes store-progress-spin {
+  from { transform: rotate(-90deg); }
+  to { transform: rotate(270deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .store-progress-ring[data-indeterminate="true"] {
+    animation: none;
+  }
+  .store-progress-fill {
+    transition: none;
+  }
 }
 .store-card-error {
   display: block;
