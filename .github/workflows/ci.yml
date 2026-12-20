@@ -225,16 +225,32 @@ jobs:
       - name: Verify source revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Add swap for the kernel test build
-        # MP-08/MP-10: rustc peaks near 18 GiB resident while compiling the
-        # chariox-kernel test crate, more than the hosted runner's RAM; the
-        # unswapped runner killed the build with SIGTERM (exit 143).
+      - name: Add swap and ephemeral target dir for the kernel build
+        # MP-08/MP-10/L21: compiling chariox-kernel --lib --tests peaks near 33-36 GiB
+        # resident (over 16 GiB RAM + 24 GiB swap headroom), and workspace+integration
+        # writes ~17 GiB to target/ (near root / free space). Size /mnt swap up to 32 GiB
+        # while reserving >= 25 GiB on /mnt for CARGO_TARGET_DIR so root / stays free.
         run: |
-          sudo fallocate -l 24G /mnt/chariox-swap
+          mnt_avail_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
+          target_reserve_gib=25
+          swap_gib=24
+          if [ "$mnt_avail_gib" -ge $((32 + target_reserve_gib)) ]; then
+            swap_gib=32
+          elif [ "$mnt_avail_gib" -gt $((24 + target_reserve_gib)) ]; then
+            swap_gib=$((mnt_avail_gib - target_reserve_gib))
+          fi
+          sudo fallocate -l "${swap_gib}G" /mnt/chariox-swap
           sudo chmod 600 /mnt/chariox-swap
           sudo mkswap /mnt/chariox-swap
           sudo swapon /mnt/chariox-swap
+          mnt_post_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
+          if [ "$mnt_post_gib" -ge "$target_reserve_gib" ]; then
+            sudo mkdir -p /mnt/chariox-target
+            sudo chown "$(id -u):$(id -g)" /mnt/chariox-target
+            echo "CARGO_TARGET_DIR=/mnt/chariox-target" >> "$GITHUB_ENV"
+          fi
           free -h
+          df -h / /mnt
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -347,10 +363,13 @@ jobs:
       - name: Test kernel library shard
         if: matrix.suite == 'kernel'
         # The kernel contains provider processes in a cgroup of its own.
+        # Cap cargo jobs to 2 during the kernel lib compile so parallel LLVM codegen
+        # stays ~2.4 GiB lower in peak RSS (35.57 -> 33.17 GiB) on 16 GiB hosted runners.
         run: scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
         env:
           TEST_SHARD: ${{ matrix.shard }}
           RUST_MIN_STACK: 16777216
+          CARGO_BUILD_JOBS: '2'
 
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}
