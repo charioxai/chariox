@@ -114,3 +114,38 @@ test('reply preview names the organizer and response before sending', async (t) 
   assert.deepEqual(tools.calendar_inbox().events, []);
   assert.equal(tools.view_state().undo, null);
 });
+
+test('long guest lists are reviewed in full for invites, updates and cancellation', async (t) => {
+  const { tools, event, writes, preview } = await connected(t);
+  const guests = Array.from({ length: 32 }, (_, i) => 'calendar.announcements.team' + i + '@example.org');
+  const input = { calendarId: event.calendarId, title: 'Review', startMs, endMs, guests };
+  const addresses = (rows, label) =>
+    rows.filter((r) => r.label === label).flatMap((r) => r.value.split(', '));
+  const recipients = addresses(preview('calendar_invite', input), 'Guests');
+  assert.deepEqual(recipients, guests);
+  assert.equal(writes.length, 0);
+  const meeting = await tools.calendar_invite(input);
+  assert.deepEqual(
+    JSON.parse(writes[0].body).attendees.map((a) => a.email),
+    recipients,
+  );
+  const update = { ...identity(meeting), guests: [...guests.slice(1), 'new@example.org'] };
+  const rows = preview('calendar_update_meeting', update);
+  assert.deepEqual(addresses(rows, 'Added'), ['new@example.org']);
+  assert.deepEqual(addresses(rows, 'Removed'), [guests[0]]);
+  assert.deepEqual(addresses(rows, 'Guests'), guests.slice(1));
+  assert.ok(rows.findIndex((r) => r.label === 'Added') < rows.findIndex((r) => r.label === 'Guests'));
+  assert.deepEqual(addresses(preview('calendar_cancel_meeting', identity(meeting)), 'Guests'), guests);
+  assert.equal(writes.length, 1);
+});
+
+test('a guest list too large to review cannot issue a partial confirmation', async (t) => {
+  const { event, writes, preview } = await connected(t);
+  const guests = Array.from(
+    { length: 32 },
+    (_, i) => 'person' + i + '@' + 'department.'.repeat(18) + 'example.org',
+  );
+  const input = { calendarId: event.calendarId, title: 'Review', startMs, endMs, guests };
+  assert.throws(() => preview('calendar_invite', input), /review.*Calendar/i);
+  assert.equal(writes.length, 0);
+});

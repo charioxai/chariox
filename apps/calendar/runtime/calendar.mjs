@@ -18,20 +18,19 @@ function visible({ remoteId, source, ...event }) {
 }
 
 // Confirmation cards allow twelve rows of 400 characters. Keep addresses whole.
-function recipients(label, addresses) {
-  const rows = [];
-  for (const [index, address] of addresses.entries()) {
+function addRecipients(rows, label, addresses) {
+  for (const address of addresses) {
     const current = rows.at(-1);
-    if (current && current.value.length + address.length + 2 <= 380) {
+    if (current?.label === label && current.value.length + address.length + 2 <= 400) {
       current.value += ', ' + address;
-    } else if (rows.length === 3 || address.length > 380) {
-      const count = addresses.length - index;
-      if (current) current.value += ' … +' + count + ' more';
-      else rows.push({ label, value: count + ' addresses' });
-      break;
-    } else rows.push({ label, value: address });
+    } else {
+      if (rows.length >= 12 || address.length > 400)
+        throw Error(
+          'Too many recipients for this confirmation. Review the full guest list and send in Calendar.',
+        );
+      rows.push({ label, value: address });
+    }
   }
-  return rows;
 }
 
 export function createCalendar({ file, schedule, notifications, remote, now = Date.now, warn = () => {} }) {
@@ -152,7 +151,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
         Event: e.title,
         When: new Date(e.startMs).toISOString() + ' – ' + new Date(e.endMs).toISOString(),
-        Organizer: e.organizer,
+        Organizer: action === 'respond' && e.organizer,
         Response: action === 'respond' && e.response,
       };
       const rows = [];
@@ -166,15 +165,27 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         }
       }
       addFields(fields);
-      rows.push(...recipients('Guests', e.guests));
-      if (old)
-        rows.push(
-          ...recipients(
-            'Removed',
-            old.guests.filter((g) => !e.guests.includes(g)),
-          ),
+      if (action === 'edit') {
+        addRecipients(
+          rows,
+          'Added',
+          e.guests.filter((g) => !old.guests.includes(g)),
         );
+        addRecipients(
+          rows,
+          'Removed',
+          old.guests.filter((g) => !e.guests.includes(g)),
+        );
+        addRecipients(
+          rows,
+          'Guests',
+          e.guests.filter((g) => old.guests.includes(g)),
+        );
+      } else if (action !== 'respond' || !e.organizer) {
+        addRecipients(rows, 'Guests', e.guests);
+      }
       addFields({
+        Organizer: action !== 'respond' && e.organizer,
         Location: e.location,
         Notes: e.notes,
         Availability: e.free ? 'Free' : 'Busy',
