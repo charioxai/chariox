@@ -236,15 +236,43 @@ def _identity_matches(
     return True
 
 
+ENDED_CALL_STATES = frozenset({"ended", "missed", "declined", "failed", "terminated"})
+
+
+def _snapshot_is_ended(snap: dict[str, Any]) -> bool:
+    if snap.get("ended_at_ms") is not None:
+        return True
+    state = snap.get("state")
+    if isinstance(state, dict):
+        phase = str(state.get("phase") or "").strip().lower()
+        return phase in ENDED_CALL_STATES
+    if isinstance(state, str):
+        return state.strip().lower() in ENDED_CALL_STATES
+    return False
+
+
+def _snapshot_ended_before_start(snap: dict[str, Any], start_ms: int) -> bool:
+    ended_at = snap.get("ended_at_ms")
+    if ended_at is None:
+        return False
+    try:
+        return int(ended_at) < start_ms - 1_000
+    except (ValueError, TypeError):
+        return False
+
+
 def find_kernel_call_id(
     start_ms: int,
     end_ms: int,
     *,
     call_info: dict[str, Any] | None = None,
+    require_active: bool = False,
+    exclude_call_ids: frozenset[str] | set[str] = frozenset(),
     db_path: Path = KERNEL_DB_PATH,
     logs_dir: Path = DAEMON_LOGS_DIR,
 ) -> str | None:
     _ = end_ms
+    excluded_ids: set[str] = {str(cid) for cid in exclude_call_ids}
     if db_path.exists():
         conn = None
         try:
@@ -256,12 +284,22 @@ def find_kernel_call_id(
             ).fetchall()
             best_db: tuple[int, str] | None = None
             for cid, ts, snap_raw in rows:
+                cid_str = str(cid)
                 try:
                     snap = json.loads(snap_raw) if snap_raw else {}
                 except (json.JSONDecodeError, TypeError):
                     snap = {}
                 if not isinstance(snap, dict):
                     snap = {}
+                # Never associate a new recording with a call that already ended before it,
+                # nor freeze an already-ended row while the current call is still active.
+                if _snapshot_ended_before_start(snap, start_ms) or (
+                    require_active and _snapshot_is_ended(snap)
+                ):
+                    excluded_ids.add(cid_str)
+                    continue
+                if cid_str in excluded_ids:
+                    continue
                 if not _identity_matches(
                     call_info,
                     direction=snap.get("direction"),
@@ -273,7 +311,7 @@ def find_kernel_call_id(
                 ref_ms = int(snap.get("answered_at_ms") or ts)
                 delta = abs(ref_ms - start_ms)
                 if delta < 60_000 and (best_db is None or delta < best_db[0]):
-                    best_db = (delta, str(cid))
+                    best_db = (delta, cid_str)
             if best_db is not None:
                 return best_db[1]
         except (sqlite3.Error, OSError, ValueError):
@@ -300,7 +338,7 @@ def find_kernel_call_id(
                     continue
                 d = json.loads(ln)
                 cid = d.get("call_id")
-                if not cid:
+                if not cid or str(cid) in excluded_ids:
                     continue
                 ts = int(d.get("timestamp_ms", 0))
                 if not (start_ms - 30_000 <= ts <= start_ms + 10_000):
@@ -474,6 +512,7 @@ class CallRecorderController:
         self.profile_settle_s = profile_settle_s
         self.post_end_settle_s = post_end_settle_s
         self.active_rec: dict[str, Any] | None = None
+        self.claimed_call_ids: set[str] = set()
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.recordings_dir, 0o700)
@@ -549,6 +588,8 @@ class CallRecorderController:
             start_ms,
             start_ms,
             call_info=current,
+            require_active=True,
+            exclude_call_ids=self.claimed_call_ids,
             db_path=self.db_path,
             logs_dir=self.logs_dir,
         )
@@ -600,9 +641,13 @@ class CallRecorderController:
                 rec["start_ms"],
                 end_ms,
                 call_info=rec["mm"],
+                require_active=False,
+                exclude_call_ids=self.claimed_call_ids,
                 db_path=self.db_path,
                 logs_dir=self.logs_dir,
             )
+        if resolved_kcid is not None:
+            self.claimed_call_ids.add(resolved_kcid)
         kcid = resolved_kcid or rec["initial_call_id"]
         daemon_lines = extract_daemon_call_lines(
             rec["start_ms"], end_ms, resolved_kcid, logs_dir=self.logs_dir

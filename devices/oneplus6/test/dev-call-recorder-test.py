@@ -303,6 +303,107 @@ class TestDevCallRecorderDBus(unittest.TestCase):
             self.assertEqual(sidecar_log["kernel_call_id"], "call-log-a")
             self.assertEqual([ln["call_id"] for ln in sidecar_log["calls_audio_lines"]], ["call-log-a"])
 
+    def test_quick_redial_does_not_freeze_previous_ended_call_id(self) -> None:
+        """Row 1434 r2 review P2: when Call A to 555-0100 just ended and quick redial
+        Call B to the same number goes active before Call B is persisted, Call B must
+        not freeze Call A's ID and must resolve Call B once persisted."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rec_dir = td_path / "recs"
+            db_path = td_path / "kernel.db"
+            logs_dir = td_path / "logs"
+            logs_dir.mkdir()
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE durable_calls (call_id TEXT PRIMARY KEY NOT NULL, started_at_ms INTEGER NOT NULL, snapshot_json TEXT NOT NULL)"
+            )
+            now_ms = int(rec_mod.utc_now().timestamp() * 1000)
+
+            def insert_call(
+                cid: str,
+                started_ms: int,
+                state: dict[str, str],
+                *,
+                answered_ms: int | None = None,
+                ended_ms: int | None = None,
+            ) -> None:
+                snap = {
+                    "call_id": cid,
+                    "direction": "outgoing",
+                    "number": "555-0100",
+                    "state": state,
+                    "started_at_ms": started_ms,
+                    "answered_at_ms": answered_ms,
+                    "ended_at_ms": ended_ms,
+                }
+                conn.execute(
+                    "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json) VALUES (?, ?, ?)",
+                    (cid, started_ms, json.dumps(snap)),
+                )
+                conn.commit()
+
+            # Call A ended 5 seconds ago, same number and direction as quick redial Call B.
+            insert_call(
+                "call-prev-a",
+                now_ms - 15_000,
+                {"phase": "ended", "reason": "hung_up"},
+                answered_ms=now_ms - 14_000,
+                ended_ms=now_ms - 5_000,
+            )
+            log_file = logs_dir / "20261220-daemon-1.ndjson"
+            log_file.write_text(
+                json.dumps({"timestamp_ms": now_ms - 14_000, "component": "calls.audio", "call_id": "call-prev-a", "msg": "old-a"}) + "\n",
+                encoding="utf-8",
+            )
+
+            calls_db = {
+                "/org/freedesktop/ModemManager1/Call/40": {
+                    "mm_path": "/org/freedesktop/ModemManager1/Call/40",
+                    "mm_id": "40",
+                    "direction": "outgoing",
+                    "number": "555-0100",
+                    "state": rec_mod.MM_CALL_STATE_ACTIVE,
+                }
+            }
+            ctrl = rec_mod.CallRecorderController(
+                recordings_dir=rec_dir,
+                db_path=db_path,
+                logs_dir=logs_dir,
+                fetch_call_info=lambda p: calls_db.get(p),
+                snapshot_fn=lambda: {"utc": "2026-12-20T14:10:00Z"},
+                pick_sources_fn=lambda _s: ("dl", "ul"),
+                start_rec_fn=lambda s, w: (w.write_bytes(b"1234"), f"p:{s}")[1],
+                stop_rec_fn=lambda _p: None,
+                profile_settle_s=0.0,
+                post_end_settle_s=0.0,
+            )
+
+            # Call B goes active BEFORE kernel persists call-curr-b.
+            ctrl.on_call_added("/org/freedesktop/ModemManager1/Call/40")
+            self.assertIsNone(ctrl.active_rec["resolved_call_id"])
+
+            # Kernel persists Call B and writes Call B's audio log before Call B ends.
+            insert_call(
+                "call-curr-b",
+                now_ms - 200,
+                {"phase": "ended", "reason": "hung_up"},
+                answered_ms=now_ms,
+                ended_ms=now_ms + 2_000,
+            )
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({"timestamp_ms": now_ms + 500, "component": "calls.audio", "call_id": "call-curr-b", "msg": "live-b"}) + "\n"
+                )
+            ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/40", 4, 7)
+
+            jsons = list(rec_dir.glob("*.json"))
+            self.assertEqual(len(jsons), 1)
+            sidecar = json.loads(jsons[0].read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["kernel_call_id"], "call-curr-b")
+            self.assertEqual([ln["call_id"] for ln in sidecar["calls_audio_lines"]], ["call-curr-b"])
+            conn.close()
+
     def test_real_dbus_session_signal_delivery_and_zero_idle_cpu(self) -> None:
         """Spins up a private D-Bus daemon via dbus-run-session, mocks
         org.freedesktop.ModemManager1 with 28 terminated calls, emits real
