@@ -335,11 +335,6 @@ form label > * {
 #summary {
   overflow-wrap: anywhere;
 }
-#summary a {
-  color: var(--chariox-accent, var(--cal-0));
-  text-decoration: underline;
-  overflow-wrap: anywhere;
-}
 #responses {
   justify-content: space-evenly;
 }

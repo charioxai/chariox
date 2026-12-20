@@ -376,7 +376,7 @@ test(
         }).events;
         assert.equal(saved.title, 'Updated');
         assert.equal(saved.startMs, Date.parse(date + 'T01:15-05:00'));
-        assert.equal(saved.endMs, Date.parse(date + 'T02:00-05:00'));
+        assert.equal(saved.endMs, Date.parse(date + 'T02:15-05:00'));
       }
       await page.close();
     }
@@ -890,7 +890,7 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   await page.addScriptTag({ content: source.script });
   await page.locator('#grid.month').waitFor();
 
-  // Detail sheet shows travel time, alerts, Free, and safe https link
+  // Detail sheet shows travel time, alerts, Free, and plain selectable URL (no blocked anchor inside allow-scripts sandbox)
   await page.locator('#agenda .event', { hasText: 'Client Sync' }).click();
   await page.locator('#detail').waitFor({ state: 'visible' });
   const summaryText = await page.locator('#summary').innerText();
@@ -898,10 +898,8 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   assert.match(summaryText, /15 minutes before/);
   assert.match(summaryText, /1 hour before/);
   assert.match(summaryText, /Free/);
-  const link = page.locator('#summary a');
-  assert.equal(await link.count(), 1);
-  assert.equal(await link.getAttribute('href'), 'https://meet.example.org/sync');
-  assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+  assert.match(summaryText, /https:\/\/meet\.example\.org\/sync/);
+  assert.equal(await page.locator('#summary a').count(), 0);
 
   // Edit Client Sync (45 min): changing Start from 09:00 to 14:00 auto-shifts End to 14:45
   await page.click('#edit');
@@ -917,12 +915,20 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   assert.equal(moved.startMs, Date.UTC(2030, 0, 2, 14, 0));
   assert.equal(moved.endMs, Date.UTC(2030, 0, 2, 14, 45));
 
-  // All-day duration preservation: 2-day event moved +3 days preserves 2-day span
+  // New timed draft: moving Start earlier (09:00-10:00 -> 08:00) preserves 1-hour duration (-> 09:00)
   await page.click('#add');
-  await page.fill('#title', 'Retreat');
+  await page.fill('#title', 'Early Standup');
+  await page.fill('#start', '2030-01-10T09:00');
+  await page.fill('#end', '2030-01-10T10:00');
+  await page.fill('#start', '2030-01-10T08:00');
+  assert.equal(await page.inputValue('#end'), '2030-01-10T09:00');
+
+  // All-day draft duration preservation: moving earlier AND later preserves 2-day span
   await page.check('#allDay');
   await page.fill('#start', '2030-01-10');
   await page.fill('#end', '2030-01-12');
+  await page.fill('#start', '2030-01-08');
+  assert.equal(await page.inputValue('#end'), '2030-01-10');
   await page.fill('#start', '2030-01-13');
   assert.equal(await page.inputValue('#end'), '2030-01-15');
   await page.click('#cancel');

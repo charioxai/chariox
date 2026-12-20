@@ -7,15 +7,6 @@ for (const zone of zones) el('zone').add(new Option(zone.replaceAll('_', ' '), z
 for (const option of el('reminder').options) el('second').add(option.cloneNode(true));
 
 let durationMs = 3600000;
-function safeHttpUrl(value) {
-  if (!value) return null;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
-  } catch {
-    return null;
-  }
-}
 function alertLabel(minutes) {
   if (minutes == null || minutes < 0) return '';
   if (minutes === 0) return 'At start';
@@ -71,13 +62,10 @@ export function eventSheet(invoke, refresh) {
   function shiftEnd() {
     const startMs = parseField('start');
     if (!Number.isFinite(startMs) || durationMs <= 0) return;
-    const endMs = parseField('end');
-    if (editing || !Number.isFinite(endMs) || startMs >= endMs) {
-      const nextEnd = startMs + durationMs;
-      el('end').value = formatField(nextEnd);
-      original.end = nextEnd;
-    }
+    const nextEnd = startMs + durationMs;
+    el('end').value = formatField(nextEnd);
     original.start = startMs;
+    original.end = nextEnd;
   }
   function trackDuration() {
     const startMs = parseField('start');
@@ -177,26 +165,12 @@ export function eventSheet(invoke, refresh) {
       event.repeat,
       event.readOnly && 'Change this recurring event in its source calendar.',
       laterSeries && 'Edit the first event to change this series.',
+      event.url,
       event.notes,
     ]) {
       if (!text) continue;
       const line = document.createElement(summary.children.length ? 'p' : 'h2');
       line.textContent = text;
-      summary.append(line);
-    }
-    if (event.url) {
-      const line = document.createElement('p');
-      const safe = safeHttpUrl(event.url);
-      if (safe) {
-        const anchor = document.createElement('a');
-        anchor.href = safe;
-        anchor.target = '_blank';
-        anchor.rel = 'noopener noreferrer';
-        anchor.textContent = event.url;
-        line.append(anchor);
-      } else {
-        line.textContent = event.url;
-      }
       summary.append(line);
     }
     el('responses').hidden = !event.invited || event.readOnly || calendar?.readOnly;
