@@ -197,13 +197,54 @@ def pick_voice_sources(snap: dict[str, Any]) -> tuple[str, str]:
     return downlink, uplink
 
 
+def _normalize_number(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "unknown":
+        return None
+    normalized = re.sub(r"[\s().-]+", "", text)
+    return normalized or None
+
+
+def _identity_matches(
+    call_info: dict[str, Any] | None,
+    *,
+    direction: Any = None,
+    number: Any = None,
+    has_number: bool = False,
+    mm_path: Any = None,
+) -> bool:
+    if not call_info:
+        return True
+    want_path = call_info.get("mm_path")
+    if mm_path and want_path and str(mm_path) != str(want_path):
+        return False
+    want_dir = str(call_info.get("direction") or "").strip().lower()
+    got_dir = str(direction or "").strip().lower()
+    if (
+        want_dir in ("incoming", "outgoing")
+        and got_dir in ("incoming", "outgoing")
+        and got_dir != want_dir
+    ):
+        return False
+    if has_number:
+        want_num = _normalize_number(call_info.get("number"))
+        got_num = _normalize_number(number)
+        if want_num != got_num:
+            return False
+    return True
+
+
 def find_kernel_call_id(
     start_ms: int,
     end_ms: int,
     *,
+    call_info: dict[str, Any] | None = None,
     db_path: Path = KERNEL_DB_PATH,
     logs_dir: Path = DAEMON_LOGS_DIR,
 ) -> str | None:
+    _ = end_ms
     if db_path.exists():
         conn = None
         try:
@@ -211,11 +252,30 @@ def find_kernel_call_id(
                 f"file:{db_path}?mode=ro", uri=True, timeout=1.0
             )
             rows = conn.execute(
-                "SELECT call_id, started_at_ms FROM durable_calls ORDER BY started_at_ms DESC LIMIT 5"
+                "SELECT call_id, started_at_ms, snapshot_json FROM durable_calls ORDER BY started_at_ms DESC LIMIT 20"
             ).fetchall()
-            for cid, ts in rows:
-                if abs(int(ts) - start_ms) < 60_000:
-                    return str(cid)
+            best_db: tuple[int, str] | None = None
+            for cid, ts, snap_raw in rows:
+                try:
+                    snap = json.loads(snap_raw) if snap_raw else {}
+                except (json.JSONDecodeError, TypeError):
+                    snap = {}
+                if not isinstance(snap, dict):
+                    snap = {}
+                if not _identity_matches(
+                    call_info,
+                    direction=snap.get("direction"),
+                    number=snap.get("number"),
+                    has_number="number" in snap,
+                    mm_path=snap.get("mm_call_path") or snap.get("mm_path"),
+                ):
+                    continue
+                ref_ms = int(snap.get("answered_at_ms") or ts)
+                delta = abs(ref_ms - start_ms)
+                if delta < 60_000 and (best_db is None or delta < best_db[0]):
+                    best_db = (delta, str(cid))
+            if best_db is not None:
+                return best_db[1]
         except (sqlite3.Error, OSError, ValueError):
             pass
         finally:
@@ -233,13 +293,37 @@ def find_kernel_call_id(
     if logs:
         try:
             lines = logs[0].read_text(errors="replace").splitlines()[-400:]
-            for ln in reversed(lines):
+            best_log: tuple[int, int, str] | None = None
+            want_path = call_info.get("mm_path") if call_info else None
+            for ln in lines:
                 if '"call_id"' not in ln:
                     continue
                 d = json.loads(ln)
+                cid = d.get("call_id")
+                if not cid:
+                    continue
                 ts = int(d.get("timestamp_ms", 0))
-                if start_ms - 30_000 <= ts <= end_ms + 10_000 and d.get("call_id"):
-                    return str(d["call_id"])
+                if not (start_ms - 30_000 <= ts <= start_ms + 10_000):
+                    continue
+                entry_path = (
+                    d.get("mm_call_path")
+                    or d.get("mm_path")
+                    or d.get("call_path")
+                )
+                if not _identity_matches(
+                    call_info,
+                    direction=d.get("direction"),
+                    number=d.get("number"),
+                    has_number="number" in d,
+                    mm_path=entry_path,
+                ):
+                    continue
+                path_rank = 0 if (want_path and entry_path == want_path) else 1
+                cand = (path_rank, abs(ts - start_ms), str(cid))
+                if best_log is None or cand[:2] < best_log[:2]:
+                    best_log = cand
+            if best_log is not None:
+                return best_log[2]
         except (OSError, json.JSONDecodeError, ValueError, TypeError):
             pass
     return None
@@ -461,15 +545,14 @@ class CallRecorderController:
         snap_start = self.snapshot_fn()
         dl_src, ul_src = self.pick_sources_fn(snap_start)
         slug = utc_slug(start_dt)
-        kcid = (
-            find_kernel_call_id(
-                start_ms,
-                start_ms,
-                db_path=self.db_path,
-                logs_dir=self.logs_dir,
-            )
-            or f"mm-call-{current['mm_id']}"
+        resolved_kcid = find_kernel_call_id(
+            start_ms,
+            start_ms,
+            call_info=current,
+            db_path=self.db_path,
+            logs_dir=self.logs_dir,
         )
+        kcid = resolved_kcid or f"mm-call-{current['mm_id']}"
         safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", kcid)
         direction = re.sub(r"[^A-Za-z0-9_-]+", "_", current["direction"])
         stem = f"{slug}__{safe_cid}__{direction}"
@@ -482,6 +565,7 @@ class CallRecorderController:
             "start_dt": start_dt,
             "start_ms": start_ms,
             "stem": stem,
+            "resolved_call_id": resolved_kcid,
             "initial_call_id": kcid,
             "snap_start": snap_start,
             "dl_src": dl_src,
@@ -508,17 +592,20 @@ class CallRecorderController:
         self.stop_rec_fn(rec["ul_proc"])
         if self.post_end_settle_s > 0:
             time.sleep(self.post_end_settle_s)
-        kcid = (
-            find_kernel_call_id(
+        # Preserve an already-correlated kernel call ID; only retry correlation if
+        # start ran before the kernel persisted the call row.
+        resolved_kcid = rec["resolved_call_id"]
+        if resolved_kcid is None:
+            resolved_kcid = find_kernel_call_id(
                 rec["start_ms"],
                 end_ms,
+                call_info=rec["mm"],
                 db_path=self.db_path,
                 logs_dir=self.logs_dir,
             )
-            or rec["initial_call_id"]
-        )
+        kcid = resolved_kcid or rec["initial_call_id"]
         daemon_lines = extract_daemon_call_lines(
-            rec["start_ms"], end_ms, kcid, logs_dir=self.logs_dir
+            rec["start_ms"], end_ms, resolved_kcid, logs_dir=self.logs_dir
         )
         dl_wav: Path = rec["dl_wav"]
         ul_wav: Path = rec["ul_wav"]
