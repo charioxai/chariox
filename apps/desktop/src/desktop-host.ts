@@ -13,6 +13,7 @@ import { chmodSync, closeSync, constants as fsConstants, ftruncateSync, openSync
 import { chmod, link, mkdir, open, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { connect as connectNetSocket, createServer as createNetServer, type Server as NetServer, type Socket as NetSocket } from "node:net"
 import { basename, extname, join, resolve } from "node:path"
+import type { Duplex } from "node:stream"
 
 import {
   defaultDesktopDataDir,
@@ -737,6 +738,8 @@ export interface DesktopHostOptions {
   readonly onRequest?: (record: DesktopLoopbackRequestRecord) => void
   /** Optional OS Open With files passed on startup (`--open-with` + `--open-with-app`). */
   readonly openWith?: DesktopOpenWithStartup
+  /** Optional upstream socket connector for the authenticated `wss://` relay bridge (used by tests). */
+  readonly connectRelayBridgeSocket?: (target: URL) => Duplex
 }
 
 export interface DesktopHostDeps {
@@ -803,6 +806,7 @@ export async function startDesktopHost(options: DesktopHostOptions, deps?: Deskt
       containment,
       ...(options.localKernel ? { localKernel: options.localKernel } : {}),
       ...(options.onRequest ? { onRequest: options.onRequest } : {}),
+      ...(options.connectRelayBridgeSocket ? { connectRelayBridgeSocket: options.connectRelayBridgeSocket } : {}),
       onNonceConsumed,
     }
 

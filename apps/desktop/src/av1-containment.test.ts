@@ -6,7 +6,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { createSocket } from "node:dgram"
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from "node:http"
-import type { AddressInfo } from "node:net"
+import { createConnection, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test, { type TestContext } from "node:test"
@@ -727,6 +727,7 @@ async function startEncryptedRelayStub(options: {
   readonly initialAdmittedPublicKey: string | null
   readonly allowPairing: boolean
   readonly visibleReplyText: string
+  readonly advertisedRelayUrl?: string
 }) {
   const relayCrypto = await import(import.meta.resolve("@chariox/kernel-transport/relay-crypto")) as {
     createRelayKeypair(): Promise<{ readonly privateKey: CryptoKey; readonly publicKeyBase64: string }>
@@ -903,7 +904,7 @@ async function startEncryptedRelayStub(options: {
               pairing: {
                 public_key_thumbprint: body.public_key_thumbprint ?? "thumbprint",
                 target_daemon_id: options.daemonId,
-                relay_url: `ws://127.0.0.1:${boundPort}`,
+                relay_url: options.advertisedRelayUrl ?? `ws://127.0.0.1:${boundPort}`,
               },
             },
           })
@@ -1294,4 +1295,115 @@ test("Chariox Desktop pairs through the unseeded UI, restores remembered Rooms o
     relayRun2.requests.some(r => (r.name === "AttachSessionView" || r.name === "GetSessionState") && r.clientPublicKey === admittedKey1),
     "restarted Desktop must reopen the Room and render live Room-specific transcript content using the same admitted identity without re-pairing",
   )
+})
+
+test("Chariox Desktop pairs first-time with a named remote wss:// relay through the trusted-host bridge while Chromium keeps strict loopback-only AV1 resolver", async t => {
+  const executablePath = await resolveTestChromiumExecutable()
+  if (!executablePath) {
+    t.skip("No local Chromium/Chrome executable found")
+    return
+  }
+
+  const defer = createLifoCleanup(t)
+  const dataDir = await mkdtemp(join(tmpdir(), "desktop-remote-pair-"))
+  defer(async () => { await rm(dataDir, { recursive: true, force: true }) })
+
+  const roomId = "room-remote-wss-1"
+  const roomAlias = "Remote WSS Paired Room"
+  const daemonId = "desktop-remote-kernel-1"
+  const visibleReply = "DESKTOP-REMOTE-WSS-BRIDGE-VISIBLE"
+  const namedRemoteUrl = "wss://remote-relay.chariox.test/v1/relay"
+  const remoteRelay = await startEncryptedRelayStub({
+    port: 0,
+    daemonId,
+    roomId,
+    roomAlias,
+    initialAdmittedPublicKey: null,
+    allowPairing: true,
+    visibleReplyText: visibleReply,
+    advertisedRelayUrl: namedRemoteUrl,
+  })
+  defer(async () => { await remoteRelay.close() })
+
+  const remoteRelayPort = new URL(remoteRelay.relayUrl).port
+  const bridgedTargets: string[] = []
+  const pairingLink = `chariox-terminal-pair-v1.${Buffer.from(JSON.stringify({
+    relay_url: namedRemoteUrl,
+    relay_token: "desktop-remote-pair-token",
+    target_daemon_id: daemonId,
+    terminal_id: "desktop-remote-terminal-1",
+  })).toString("base64url")}`
+
+  // Launch default Desktop host with ZERO allowedRelayHosts so Chromium runs strict loopback-only AV1 resolver.
+  const desktop = await connectProductionDesktopHost({
+    webDistRoot: builtWebDist,
+    dataDir,
+    chromiumExecutablePath: executablePath,
+    extraChromiumArgs: ["--window-size=1280,800"],
+    connectRelayBridgeSocket: target => {
+      bridgedTargets.push(target.href)
+      assert.equal(target.hostname, "remote-relay.chariox.test")
+      return createConnection({ host: "127.0.0.1", port: Number(remoteRelayPort) })
+    },
+  })
+  defer(async () => { await desktop.close() })
+
+  assert.ok(
+    desktop.host.browser.args.includes("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]"),
+    "default Desktop Chromium must enforce strict loopback-only AV1 resolver",
+  )
+
+  const page = desktop.page
+  const pageErrors: string[] = []
+  page.on("pageerror", err => pageErrors.push(err.message))
+  await page.waitForFunction(
+    () => document.documentElement.dataset.routeShell === "terminal" && document.querySelector("[data-action='add-this-machine']") !== null,
+    null,
+    { timeout: 20_000 },
+  )
+  const attestation = await page.evaluate(() => (globalThis as unknown as Record<string, unknown>).__charioxDesktopHost)
+  assert.deepEqual(attestation, {
+    kind: "chariox-desktop",
+    containment: "av1-restricted-chromium",
+    loopbackPort: desktop.host.loopback.port,
+    controlPlane: "local",
+  })
+
+  const pageLogs: string[] = []
+  page.on("console", msg => pageLogs.push(`[${msg.type()}] ${msg.text()}`))
+  await page.click("[data-action='add-this-machine']")
+  await page.waitForSelector("#pairing-link", { timeout: 5000 })
+  await page.fill("#pairing-link", pairingLink)
+  await page.click("form.settings-add-kernel button[type='submit']")
+
+  const agentAlias = "reviewer"
+  try {
+    await page.waitForFunction(
+      ([expectedAlias, expectedAgent]) => {
+        const panel = document.querySelector("[data-agents-panel]")?.textContent ?? ""
+        return panel.includes(expectedAlias) || panel.includes(expectedAgent)
+      },
+      [roomAlias, agentAlias] as const,
+      { timeout: 10_000 },
+    )
+  } catch (error) {
+    const bodyText = await page.evaluate(() => document.body.innerText).catch(() => "")
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}\n`
+      + `bridgedTargets=${JSON.stringify(bridgedTargets)}\n`
+      + `admitted=${String(remoteRelay.admittedPublicKey)}\n`
+      + `requests=${JSON.stringify(remoteRelay.requests)}\n`
+      + `pageLogs=${pageLogs.join(" | ")}\n`
+      + `bodyText=${bodyText.slice(0, 600)}`,
+    )
+  }
+  await page.locator("[data-agents-panel] .agents-row", { hasText: agentAlias }).first().click()
+  await page.waitForFunction(
+    expectedText => (document.body.innerText ?? "").includes(expectedText),
+    visibleReply,
+    { timeout: 10_000 },
+  )
+  assert.ok(bridgedTargets.some(url => url.startsWith(namedRemoteUrl)), `expected remote wss:// relay to connect via trusted-host bridge, got: ${JSON.stringify(bridgedTargets)}`)
+  assert.ok(remoteRelay.admittedPublicKey, "named remote wss:// relay must complete pairing admission")
+  assert.deepEqual(pageErrors, [])
 })
