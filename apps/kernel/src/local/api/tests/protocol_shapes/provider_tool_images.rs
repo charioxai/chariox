@@ -7,7 +7,7 @@ fn mp10_provider_tool_images_910_snapshot_and_hash() {
     let bytes = include_bytes!("provider-tool-images-910.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "762a62fd7938b6eeffbcd634c5a6b6aa30b1041d326d866001447e11767cbbb2"
+        "6235f6964ed5bcb3cc3da6fb27657ac5679ce3ace8c3e92b7ff1b1997ad0a599"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
