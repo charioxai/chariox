@@ -2793,15 +2793,82 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
         "1.5x zoomed viewfinder must zero-copy crop 960x540 -> 640x360 without a second videoscale: {args_15x}"
     );
 
-    // 2b. High 3.0x zoom must still clamp upstream source caps <= 1280x960 (1280x720 for 16:9) with one videoscale.
-    let _preview_zoom_3x = backend
+    // 2b. High 3.0x zoom must still clamp upstream source caps <= 1280x960 (1280x720 for 16:9) with one videoscale
+    //     and report actual post-crop, post-rotation dimensions (240x426, NOT inflated 360x640).
+    let preview_zoom_3x = backend
         .preview_frame(&back, res, 30, CameraFlashMode::Off)
         .unwrap();
+    assert_eq!(
+        (preview_zoom_3x.width, preview_zoom_3x.height),
+        (240, 426),
+        "3.0x clamped viewfinder must report actual post-crop/post-rotation preview dimensions"
+    );
     let args_30x = std::fs::read_to_string(&args_log).unwrap();
     assert_thermal_pipeline(&args_30x, 1280, 720);
     assert!(
         args_30x.contains("videocrop left=427 right=427 top=240 bottom=240"),
         "3.0x zoomed viewfinder must stay clamped at 1280x720 and crop cleanly without a second videoscale: {args_30x}"
+    );
+
+    // 2c. Clamped 3.0x VGA (640x480) preview reports actual 320x426 dimensions AND excludes itself from ZSL so
+    //     taking a zoomed VGA photo stops preview and runs the dedicated full-resolution 480x640 capture path.
+    let vga = CameraResolution {
+        width: 640,
+        height: 480,
+    };
+    let vga_zoom_3x = backend
+        .preview_frame(&back, vga, 30, CameraFlashMode::Off)
+        .unwrap();
+    assert_eq!(
+        (vga_zoom_3x.width, vga_zoom_3x.height),
+        (320, 426),
+        "3.0x zoomed VGA viewfinder must report actual 320x426 dimensions after 1280x960 clamp + crop"
+    );
+    let fast_vga_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut fast_vga_3x = None;
+    while std::time::Instant::now() < fast_vga_deadline {
+        if let Some(frame) = backend.try_ready_preview_frame(&back, vga, 30, CameraFlashMode::Off) {
+            fast_vga_3x = Some(frame);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let fast_vga_3x = fast_vga_3x.expect("try_ready_preview_frame must deliver 3.0x VGA frame");
+    assert_eq!(
+        (fast_vga_3x.width, fast_vga_3x.height),
+        (320, 426),
+        "try_ready_preview_frame must also report actual 320x426 dimensions at 3.0x zoom"
+    );
+    let vga_30x_args = std::fs::read_to_string(&args_log).unwrap();
+    assert_thermal_pipeline(&vga_30x_args, 1280, 960);
+    assert!(
+        vga_30x_args.contains("videocrop left=427 right=427 top=320 bottom=320"),
+        "3.0x zoomed VGA viewfinder must crop 1280x960 -> 426x320: {vga_30x_args}"
+    );
+    let out_vga_3x = temp.path().join("photo-vga-3x.jpg");
+    let captured_vga_3x = backend
+        .capture_photo(&back, vga, 30, CameraFlashMode::Off, &out_vga_3x)
+        .unwrap();
+    assert_eq!(
+        (captured_vga_3x.width, captured_vga_3x.height),
+        (480, 640),
+        "3.0x zoomed VGA photo must preserve full selected 480x640 dimensions"
+    );
+    let log_after_vga_3x = std::fs::read_to_string(&events_log).unwrap();
+    assert_eq!(
+        log_after_vga_3x
+            .lines()
+            .filter(|l| *l == "dedicated_photo")
+            .count(),
+        1,
+        "clamped 3.0x VGA viewfinder must bypass ZSL and run dedicated full-res capture: {log_after_vga_3x}"
+    );
+    let dedicated_vga_args = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        dedicated_vga_args.contains("video/x-raw,width=640,height=480")
+            && dedicated_vga_args.contains("videocrop")
+            && dedicated_vga_args.contains("jpegenc quality=85"),
+        "dedicated 3.0x VGA capture must run full-res quality=85 pipeline: {dedicated_vga_args}"
     );
 
     // 3. Full 720p photo cleanly stops the lightweight preview and runs dedicated one-shot capture.
@@ -2817,8 +2884,8 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
     );
     assert_eq!(
         log_text.lines().filter(|l| *l == "dedicated_photo").count(),
-        1,
-        "720p capture must use dedicated one-shot photo pipeline instead of continuous 720p viewfinder ZSL: {log_text}"
+        2,
+        "both clamped 3.0x VGA capture and 720p capture must use dedicated one-shot photo pipeline: {log_text}"
     );
 
     backend.stop_preview();
