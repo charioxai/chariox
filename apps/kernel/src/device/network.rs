@@ -451,16 +451,32 @@ impl<'a> Wifi<'a> {
         let wireless = self.wireless(&device).await?;
         // NetworkManager names the access point as soon as a join starts; the network is joined
         // only once the device is activated.
-        let joined = if device.state().await.map_err(refused)? == DEVICE_ACTIVATED {
+        let active = if device.state().await.map_err(refused)? == DEVICE_ACTIVATED {
             Some(wireless.active_access_point().await.map_err(refused)?)
         } else {
             None
         };
         let saved = self.saved().await?;
-        let in_range = self.in_range(&wireless).await?;
-        let joined = joined
-            .and_then(|joined| in_range.iter().find(|ap| ap.path == joined))
-            .map(|ap| ap.ssid.clone());
+        let mut in_range = self.in_range(&wireless).await?;
+        let joined = match active {
+            // "/" while NetworkManager is between access points: nothing is joined this instant.
+            Some(active) if active.as_str() == "/" => None,
+            Some(active) => match in_range.iter().find(|ap| ap.path == active) {
+                Some(ap) => Some(ap.ssid.clone()),
+                // After a roam to another access point of the same network NetworkManager can name
+                // one it does not list among the scanned ones. Read that one, so the joined network
+                // stays joined (row 1483).
+                None => match self.access_point(active).await? {
+                    Some(ap) => {
+                        let ssid = ap.ssid.clone();
+                        in_range.push(ap);
+                        Some(ssid)
+                    }
+                    None => None,
+                },
+            },
+            None => None,
+        };
         let mut networks: Vec<WifiNetwork> = strongest(in_range)
             .into_iter()
             .map(|ap| WifiNetwork {
@@ -834,35 +850,38 @@ impl<'a> Wifi<'a> {
     async fn in_range(&self, wireless: &WirelessProxy<'a>) -> Result<Vec<InRange>, DaemonError> {
         let mut found = Vec::new();
         for path in wireless.get_all_access_points().await.map_err(refused)? {
-            let ap = match properties(self.bus, SERVICE, &path, ACCESS_POINT).await {
-                Ok(ap) => ap,
-                // Out of range since NetworkManager listed it.
-                Err(error) if vanished(&error) => continue,
-                Err(error) => return Err(refused(error)),
-            };
-            let Some(ssid) = ap.get("Ssid").and_then(network_name) else {
-                continue;
-            };
-            let flags = |name: &str| {
-                ap.get(name)
-                    .and_then(|flags| flags.downcast_ref::<u32>().ok())
-                    .unwrap_or(0)
-            };
-            found.push(InRange {
-                key_management: KeyManagement::of(
-                    flags("Flags"),
-                    flags("WpaFlags"),
-                    flags("RsnFlags"),
-                ),
-                strength: ap
-                    .get("Strength")
-                    .and_then(|strength| strength.downcast_ref::<u8>().ok())
-                    .unwrap_or(0),
-                ssid,
-                path,
-            });
+            if let Some(ap) = self.access_point(path).await? {
+                found.push(ap);
+            }
         }
         Ok(found)
+    }
+
+    /// One access point with a network name; `None` when it is out of range since NetworkManager
+    /// named it, or hides its name.
+    async fn access_point(&self, path: OwnedObjectPath) -> Result<Option<InRange>, DaemonError> {
+        let ap = match properties(self.bus, SERVICE, &path, ACCESS_POINT).await {
+            Ok(ap) => ap,
+            Err(error) if vanished(&error) => return Ok(None),
+            Err(error) => return Err(refused(error)),
+        };
+        let Some(ssid) = ap.get("Ssid").and_then(network_name) else {
+            return Ok(None);
+        };
+        let flags = |name: &str| {
+            ap.get(name)
+                .and_then(|flags| flags.downcast_ref::<u32>().ok())
+                .unwrap_or(0)
+        };
+        Ok(Some(InRange {
+            key_management: KeyManagement::of(flags("Flags"), flags("WpaFlags"), flags("RsnFlags")),
+            strength: ap
+                .get("Strength")
+                .and_then(|strength| strength.downcast_ref::<u8>().ok())
+                .unwrap_or(0),
+            ssid,
+            path,
+        }))
     }
 
     async fn saved(&self) -> Result<Vec<Saved>, DaemonError> {
