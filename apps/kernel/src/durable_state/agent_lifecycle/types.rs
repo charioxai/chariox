@@ -732,6 +732,15 @@ pub(crate) enum Operation {
         value: Option<String>,
         now: u64,
     },
+    /// Row 1477: schedule a bounded retry of a `/goal` continuation turn after a retryable provider error.
+    RetryGoalContinuation {
+        task: String,
+        prompt: String,
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+        now: u64,
+    },
     Begin {
         owner: String,
         room: String,

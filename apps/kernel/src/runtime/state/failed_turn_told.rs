@@ -9,6 +9,9 @@ use crate::provider::TurnOutcome;
 
 /// The inbox kind a sender gets when the turn its message started failed.
 pub(super) const MESSAGE_TURN_FAILED: &str = "message_turn_failed";
+/// Row 1477: grace period before escalating a parent/coordinator-notified turn failure to the
+/// person's Inbox if nobody acts (2 minutes; overridable in tests).
+pub(super) const DEFAULT_PARENT_FAILURE_ESCALATION_GRACE_MS: u64 = 120_000;
 
 impl KernelRuntimeState {
     /// Why the turn stopped, in the words the Room and every told party read.
@@ -24,6 +27,10 @@ impl KernelRuntimeState {
 
     /// Tells whoever waits on the failed turn `prompt` of `task`. `changed` is false for a retried
     /// settlement: the senders' events are idempotent per turn, the Inbox notice is written once.
+    ///
+    /// Row 1477: failure/stopped notices go to the agent's parent or coordinator FIRST, and reach
+    /// the person's Inbox ONLY if nobody acts within the escalation grace window (or immediately
+    /// when no parent/coordinator exists on this kernel).
     pub(super) async fn tell_failed_turn(
         &self,
         task: &AgentTaskExecution,
@@ -37,18 +44,42 @@ impl KernelRuntimeState {
             Err(DaemonError::AgentNotFound { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let has_parent = agent
+        let active_call_failed = self
+            .owned
+            .calls
+            .active_agent_call_of(&task.room_id, &task.agent_id)
+            .is_some_and(|(_, conversation)| conversation.has_agent_failed());
+        let name = self.agent_notice_name(&task.agent_id);
+        let failed_at_ms = crate::session::unix_epoch_ms();
+        let parent = agent
             .parent_agent_id()
             .and_then(|parent| self.owned.agent_store.get_agent(parent).ok())
-            .is_some_and(|parent| !parent.archived());
-        if has_parent {
+            .filter(|parent| !parent.archived());
+        if let Some(parent) = parent {
+            if changed && task.state != ExecutionState::Blocked && !active_call_failed {
+                self.spawn_parent_failure_person_escalation(
+                    task.clone(),
+                    prompt.id().to_owned(),
+                    name,
+                    reason.to_owned(),
+                    vec![(parent.session_id().to_owned(), parent.id().to_owned())],
+                    failed_at_ms,
+                );
+            }
             return Ok(());
         }
-        let name = self.agent_notice_name(&task.agent_id);
         let mut told = false;
+        let mut notified_agents: Vec<(String, String)> = Vec::new();
         let occurrence = format!("turn-failed-{}", prompt.id());
-        for (room, sender, sequences) in self.turn_starters(task, prompt.id())? {
+        let mut recipients = self.turn_starters(task, prompt.id())?;
+        if recipients.is_empty() {
+            if let Some(coordinator) = self.recent_coordinator_for_agent(task, &agent)? {
+                recipients.push(coordinator);
+            }
+        }
+        for (room, sender, sequences) in recipients {
             told = true;
+            notified_agents.push((room.clone(), sender.clone()));
             // Told already: a settlement that runs again tells nobody twice.
             if self
                 .owned
@@ -93,15 +124,167 @@ impl KernelRuntimeState {
         }
         // A blocked task's owner card already asks the person, and an active call's failure
         // already hands the call over with its own plain-word Inbox notice.
-        let active_call_failed = self
-            .owned
-            .calls
-            .active_agent_call_of(&task.room_id, &task.agent_id)
-            .is_some_and(|(_, conversation)| conversation.has_agent_failed());
-        if !told && changed && task.state != ExecutionState::Blocked && !active_call_failed {
-            self.notify_owner_of_failed_turn(task, prompt.id(), &name, reason)?;
+        if changed && task.state != ExecutionState::Blocked && !active_call_failed {
+            if told {
+                self.spawn_parent_failure_person_escalation(
+                    task.clone(),
+                    prompt.id().to_owned(),
+                    name,
+                    reason.to_owned(),
+                    notified_agents,
+                    failed_at_ms,
+                );
+            } else {
+                self.notify_owner_of_failed_turn(task, prompt.id(), &name, reason)?;
+            }
         }
         Ok(())
+    }
+
+    /// Finds the most recent live, same-owner coordinator agent on this kernel that sent a message
+    /// to `agent` (for root lane agents whose failed turn was triggered by a wake or goal rather
+    /// than directly by the coordinator's message).
+    fn recent_coordinator_for_agent(
+        &self,
+        task: &AgentTaskExecution,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<Option<(String, String, Vec<u64>)>, DaemonError> {
+        let events =
+            self.owned
+                .durable_state_store
+                .agent_inbox_recent(&task.room_id, &task.agent_id, 64)?;
+        for event in events {
+            if event.kind != "message"
+                || !event.payload["sender_kernel_id"].is_null()
+                || event.source_id == task.agent_id
+            {
+                continue;
+            }
+            let room = event.payload["sender_room_id"]
+                .as_str()
+                .unwrap_or(&event.room_id)
+                .to_owned();
+            let live = self.owned.session_store.get_session(&room).is_ok()
+                && self
+                    .owned
+                    .agent_store
+                    .get_agent(&event.source_id)
+                    .is_ok_and(|sender| {
+                        !sender.archived()
+                            && sender.session_id() == room
+                            && sender.owner_user_id() == agent.owner_user_id()
+                    });
+            if live {
+                return Ok(Some((room, event.source_id, vec![event.sequence])));
+            }
+        }
+        Ok(None)
+    }
+
+    fn spawn_parent_failure_person_escalation(
+        &self,
+        task: AgentTaskExecution,
+        failed_prompt_id: String,
+        name: String,
+        reason: String,
+        notified_agents: Vec<(String, String)>,
+        failed_at_ms: u64,
+    ) {
+        let grace_ms = self
+            .owned
+            .parent_failure_escalation_grace_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let state = self.clone();
+        tokio::spawn(async move {
+            if grace_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(grace_ms)).await;
+            }
+            if state.anyone_acted_after_turn_failure(
+                &task,
+                &failed_prompt_id,
+                failed_at_ms,
+                &notified_agents,
+            ) {
+                return;
+            }
+            let _ = state.notify_owner_of_failed_turn(&task, &failed_prompt_id, &name, &reason);
+        });
+    }
+
+    fn anyone_acted_after_turn_failure(
+        &self,
+        task: &AgentTaskExecution,
+        failed_prompt_id: &str,
+        failed_at_ms: u64,
+        notified_agents: &[(String, String)],
+    ) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(&task.agent_id) else {
+            return true;
+        };
+        if agent.archived() {
+            return true;
+        }
+        let Ok(session) = self.owned.session_store.get_session(&task.room_id) else {
+            return true;
+        };
+        if session.status() == crate::session::SessionStatus::Ended {
+            return true;
+        }
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &task.agent_id)
+            .is_some()
+            || session
+                .queued_prompts_for_agent(&task.agent_id)
+                .is_some_and(|queue| !queue.is_empty())
+        {
+            return true;
+        }
+        // Check if any newer task or turn ran on this agent after the failed prompt.
+        if let Ok(tasks) = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&task.room_id), Some(&task.agent_id))
+        {
+            if tasks.iter().any(|candidate| {
+                candidate.prompt_id != failed_prompt_id
+                    && (candidate.last_progress_at_ms > failed_at_ms
+                        || candidate.state == ExecutionState::Working)
+            }) {
+                return true;
+            }
+        }
+        // Check if any notified parent/coordinator acknowledged the failure receipt.
+        let occurrence = format!("turn-failed-{failed_prompt_id}");
+        for (room, notified) in notified_agents {
+            if let Ok(events) =
+                self.owned
+                    .durable_state_store
+                    .agent_inbox_occurrence(room, notified, &occurrence)
+            {
+                if events.iter().any(|event| {
+                    event.source_id == task.agent_id
+                        && matches!(event.state.as_str(), "handled" | "acked")
+                }) {
+                    return true;
+                }
+            }
+            if let Ok(events) = self
+                .owned
+                .durable_state_store
+                .agent_inbox_recent(room, notified, 32)
+            {
+                if events.iter().any(|event| {
+                    event.source_id == task.agent_id
+                        && event.kind == "child_finished"
+                        && matches!(event.state.as_str(), "handled" | "acked")
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The agents on this kernel whose messages the turn's prompt delivered, with the sequences of

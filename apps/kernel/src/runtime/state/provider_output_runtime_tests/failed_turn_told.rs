@@ -290,3 +290,138 @@ async fn row1272_d_a_persons_turn_that_stalls_reaches_the_owners_inbox() {
         .iter()
         .any(|notice| notice.contains(&format!("stopped: {STALL_REASON}"))));
 }
+
+/// Row 1477 (Miguel 19:02Z): when a provider stops responding (`TurnOutcomeKind::StreamEnded`),
+/// the kernel retries the same request with backoff BEFORE showing a `"stopped, send again"` notice.
+#[tokio::test]
+async fn row1477_unresponsive_provider_retries_same_request_with_backoff_before_stopped_notice() {
+    let team = family("row1477-unresponsive-retry", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(40, std::sync::atomic::Ordering::Relaxed);
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    let initial = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, lead)
+        .expect("the lead's turn runs");
+    let original_id = initial.id().to_owned();
+    let original_text = initial.prompt().to_owned();
+
+    let unresponsive = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::StreamEnded,
+        true,
+        "Antigravity stopped responding, so this request was stopped.",
+    );
+    fail_turn(runtime, room, lead, &original_id, unresponsive).await;
+
+    assert!(
+        owner_notices(runtime, room).is_empty(),
+        "must not emit a person 'stopped' notice before automatic retry backoff runs"
+    );
+    assert!(
+        runtime
+            .session_notices_for_test(room)
+            .iter()
+            .all(|notice| !notice.contains("send it again")),
+        "must not emit a 'send it again' notice before automatic retry backoff runs"
+    );
+
+    // Wait for the bounded backoff retry to re-submit the exact same request.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut retried = None;
+    while std::time::Instant::now() < deadline {
+        let current_session = runtime.owned.session_store.get_session(room).unwrap();
+        if let Some(active) = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&current_session, lead)
+        {
+            if active.id() != original_id {
+                retried = Some(active.prompt().to_owned());
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        retried.as_deref(),
+        Some(original_text.as_str()),
+        "kernel must automatically retry the exact same request after provider stops responding"
+    );
+}
+
+/// Row 1477 (Miguel 19:02Z): failure/stopped notices go to the agent's parent/coordinator FIRST,
+/// and escalate to the person's Inbox ONLY if nobody acts within the grace window.
+#[tokio::test]
+async fn row1477_parent_coordinator_first_notice_escalates_to_person_only_if_nobody_acts() {
+    // Sub-case A: parent is notified first; nobody acts -> escalates to person Inbox after grace.
+    let team_escalate = team_with("row1477-parent-escalate", None, true).await;
+    team_escalate
+        .runtime
+        .owned
+        .parent_failure_escalation_grace_ms
+        .store(80, std::sync::atomic::Ordering::Relaxed);
+    fail_turn(
+        &team_escalate.runtime,
+        &team_escalate.room,
+        &team_escalate.child,
+        team_escalate.child_prompt.id(),
+        stall(),
+    )
+    .await;
+    assert_eq!(
+        super::child_finished::child_finished(&team_escalate).len(),
+        1,
+        "parent receives child_finished immediately"
+    );
+    assert!(
+        owner_notices(&team_escalate.runtime, &team_escalate.room).is_empty(),
+        "person Inbox stays quiet immediately while parent has the grace window to act"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let escalated = owner_notices(&team_escalate.runtime, &team_escalate.room);
+    assert_eq!(
+        escalated.len(),
+        1,
+        "person Inbox receives escalated notice once nobody acts within the grace window: {escalated:?}"
+    );
+
+    // Sub-case B: parent is notified first and acts (acknowledges receipt) -> person Inbox stays empty.
+    let team_handled = team_with("row1477-parent-handles", None, true).await;
+    team_handled
+        .runtime
+        .owned
+        .parent_failure_escalation_grace_ms
+        .store(120, std::sync::atomic::Ordering::Relaxed);
+    fail_turn(
+        &team_handled.runtime,
+        &team_handled.room,
+        &team_handled.child,
+        team_handled.child_prompt.id(),
+        stall(),
+    )
+    .await;
+    let finished = super::child_finished::child_finished(&team_handled);
+    assert_eq!(finished.len(), 1);
+    team_handled
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Ack {
+            room: team_handled.room.clone(),
+            agent: team_handled.parent.clone(),
+            sequence: finished[0].sequence,
+            handled: true,
+            now: crate::session::unix_epoch_ms(),
+            reader: None,
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        owner_notices(&team_handled.runtime, &team_handled.room).is_empty(),
+        "person Inbox must NOT be notified when the parent already handled the failure"
+    );
+}

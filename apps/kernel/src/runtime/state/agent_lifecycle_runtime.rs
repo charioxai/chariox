@@ -1723,14 +1723,32 @@ impl KernelRuntimeState {
             .await
             {
                 // Admission may already have advanced the durable turn to the continuation.
-                let prompt = self
+                let latest = self
                     .owned
                     .durable_state_store
                     .agent_task(&task.task_id)?
-                    .map_or_else(|| task.prompt_id.clone(), |t| t.prompt_id);
-                self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {e}; reconcile before owner resume")})?;
-                // No continuation follows: the agent's turn ended here.
-                turn_ended = true;
+                    .unwrap_or_else(|| task.clone());
+                let prompt = latest.prompt_id.clone();
+                let safe_error =
+                    crate::secret_redaction::redact_secrets(&e.to_string()).into_owned();
+                if let Ok(Some((retrying, delay_ms))) = self
+                    .owned
+                    .try_schedule_goal_continuation_retry(&latest, &prompt, &safe_error)
+                {
+                    self.publish_task_change(&latest.room_id);
+                    self.spawn_goal_continuation_retry(
+                        retrying,
+                        source.source_attachment_id().to_string(),
+                        delay_ms,
+                    );
+                } else {
+                    self.owned.clear_goal_continuation_retries(&task.task_id);
+                    self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {safe_error}; reconcile before owner resume")})?;
+                    // No continuation follows: the agent's turn ended here.
+                    turn_ended = true;
+                }
+            } else {
+                self.owned.clear_goal_continuation_retries(&task.task_id);
             }
         }
         if turn_ended {

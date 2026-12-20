@@ -32,6 +32,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
   { name: "agent parent", brief: "Move an agent under another parent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "PARENT|none"], summary: "move an agent of the owner's Room, with its sub-agents, history and context, under another agent of the Room, as the owner's own move in the agent tree; `none` makes it a Room agent. The agent keeps its id and moves from the old parent's tree to the new parent's; the owner's agents still control each other as peers, so this changes the tree, not who may steer it. A cycle and an agent of another Room are refused" },
   { name: "agent resume", brief: "Resume an agent paused by a usage limit or waiting blocked", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or waiting blocked (its row says which, and what it waits for); `agent resume cancel AGENT` instead leaves it paused or cancels its wait" },
+  { name: "goal", brief: "Inspect or control a durable /goal (status|resume|edit|cancel|pause|interval)", flags: [KERNEL, SESSION, { name: "--objective", value: "TEXT" }, SOCKET], args: ["[ACTION]", "[AGENT]", "[VALUE]"], summary: "inspect or control a durable /goal without typing raw ids: `goal status [AGENT]`, `goal resume [AGENT]`, `goal edit [AGENT] <OBJECTIVE>` (or `--objective TEXT`), `goal cancel [AGENT]`, `goal pause [AGENT]`, `goal interval [AGENT] <1-60>`" },
   {
     name: "agent message",
     brief: "Message one agent, a list, descendants, or a Room",
@@ -323,6 +324,7 @@ function hasBriefGuideEntry(spec: CommandSpec): boolean {
     || spec.name.startsWith("events ")
     || spec.name.startsWith("assistant ")
     || spec.name.startsWith("notifications ")
+    || spec.name === "goal"
 }
 
 export function usageOf(command: string): string {

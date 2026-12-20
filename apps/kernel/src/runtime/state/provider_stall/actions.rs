@@ -273,7 +273,7 @@ impl KernelRuntimeState {
         self.spawn_agent(request).await
     }
 
-    async fn retry_stalled_prompt(
+    pub(in crate::runtime::state) async fn retry_stalled_prompt(
         &self,
         agent: &AgentInstance,
         original: &PromptQueueItem,

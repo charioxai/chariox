@@ -477,6 +477,51 @@ fn continue_work(t: &mut AgentTaskExecution, reason: &str) -> bool {
     true
 }
 
+/// Row 1477: keep a `/goal` task `Working` and allocate a fresh continuation prompt id after a
+/// retryable provider error so the runtime can retry with bounded backoff before blocking.
+pub(super) fn retry_continuation(
+    tx: &Transaction<'_>,
+    task: String,
+    prompt: String,
+    attempt: u32,
+    max_attempts: u32,
+    reason: String,
+    now: u64,
+) -> Result<Outcome, DaemonError> {
+    let mut t = load(tx, &task)?;
+    let matches_turn =
+        t.prompt_id == prompt || t.pending_prompt_id.as_deref() == Some(prompt.as_str());
+    if !matches_turn
+        || t.state != ExecutionState::Working
+        || t.goal.as_ref().is_none_or(|g| g.paused)
+    {
+        return Err(error("goal continuation is no longer active for retry"));
+    }
+    let retry_reason = format!(
+        "Retrying goal continuation ({attempt}/{max_attempts}) after transient provider error: {reason}"
+    );
+    continue_work(&mut t, &retry_reason);
+    t.provider_run_id = None;
+    t.last_progress_at_ms = now;
+    t.revision += 1;
+    audit::audit(
+        tx,
+        "goal.continuation_retry",
+        &prompt,
+        serde_json::json!({
+            "task_id": t.task_id,
+            "goal_id": t.goal.as_ref().map(|g| &g.id),
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "pending_prompt_id": t.pending_prompt_id,
+            "reason": reason,
+            "task_revision": t.revision,
+        }),
+    )?;
+    save(tx, &t)?;
+    Ok(Outcome::Task(t))
+}
+
 /// The check of `prompt` while it is still pending and its service bound has run out.
 fn expired_check<'a>(
     t: &'a AgentTaskExecution,

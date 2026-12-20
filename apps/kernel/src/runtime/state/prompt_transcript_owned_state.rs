@@ -1619,10 +1619,29 @@ impl KernelRuntimeOwnedState {
             session_id,
             &crate::prompt_transcript::render_prompt_transcript(prompt, attachments),
         );
-        let metadata = self
-            .room_secret_observations
-            .scrub(session_id, metadata)
-            .unwrap_or_default();
+        let metadata = match self.room_secret_observations.scrub(session_id, metadata) {
+            Ok(scrubbed) => scrubbed,
+            Err(_) => {
+                // Preserve structural steering keys even when secret scrubbing fails so steered prompts
+                // never split into top-level 0s turns in outline projection.
+                let mut fallback = std::collections::BTreeMap::new();
+                fallback.insert(
+                    "merge_key".to_string(),
+                    serde_json::Value::String(crate::history::steering_prompt_merge_key(prompt_id)),
+                );
+                fallback.insert(
+                    "source_attachment_id".to_string(),
+                    serde_json::Value::String(source_attachment_id.to_string()),
+                );
+                if prompt_origin != crate::session::PromptOrigin::Chariox {
+                    fallback.insert(
+                        "prompt_origin".to_string(),
+                        serde_json::to_value(prompt_origin).unwrap_or(serde_json::Value::Null),
+                    );
+                }
+                fallback
+            }
+        };
         let event = self.operational_history_store.append_operational_event(
             crate::history::HistoryEventKind::UserPrompt,
             Some(crate::history::HistoryEventRole::User),

@@ -28,6 +28,7 @@ mod agent_peer;
 mod agent_tree;
 mod agents_run;
 mod dispatch;
+mod goal;
 mod kernel_identity;
 mod own_schedule;
 mod provider_accounts;
