@@ -30,7 +30,8 @@ test("package-runtime-release defaults to x86_64-unknown-linux-gnu, supports aar
   const artifactFlags = [
     "kernel", "bootstrap", "enrollment-observer", "bootstrap-unit",
     "app-package", "worker", "node-worker", "relay",
-    "avcodec", "avutil", "ffmpeg-license", "ffmpeg-notice",
+    "avcodec", "avutil", "libva", "libva-drm", "libdrm",
+    "ffmpeg-license", "vaapi-license", "ffmpeg-notice",
   ]
   const builtinAppsDir = join(root, "builtin-apps")
   await mkdir(builtinAppsDir)
