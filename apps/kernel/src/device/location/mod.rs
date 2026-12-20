@@ -16,7 +16,7 @@ mod tests;
 
 const SWITCH: &str = "location-enabled.json";
 const PAGE: usize = 100;
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Settings {
     enabled: bool,
     allow_agents: bool,
@@ -48,6 +48,9 @@ pub(super) struct Controller {
 
 #[derive(Default)]
 struct State {
+    // Read once. A failed save must never restore a permission from disk.
+    settings: Option<Settings>,
+    storage_issue: Option<String>,
     active: Option<Active>,
     run: Option<Run>,
     issue: Option<String>,
@@ -116,7 +119,8 @@ impl Run {
 }
 
 impl State {
-    fn status(&self, settings: &Settings) -> LocationResult {
+    fn status(&self) -> LocationResult {
+        let settings = self.settings.unwrap_or_default();
         let active = self.active.as_ref();
         LocationResult {
             enabled: settings.enabled,
@@ -125,7 +129,7 @@ impl State {
             tracking: active.is_some_and(|a| a.interval.is_some()),
             actor: active.map(|a| a.agent.clone().unwrap_or_else(|| "You".into())),
             interval_s: active.and_then(|a| a.interval),
-            issue: self.issue.clone(),
+            issue: self.storage_issue.clone().or_else(|| self.issue.clone()),
             ..Default::default()
         }
     }
@@ -151,31 +155,53 @@ impl DeviceServices {
     ) -> Result<DeviceResult, DaemonError> {
         let ctl = &self.location;
         let mut state = ctl.state.lock().await;
-        let mut settings: Settings = self.setting(SWITCH).await?;
+        if state.settings.is_none() && !matches!(cmd, LocationCommand::Stop {}) {
+            match self.setting(SWITCH).await {
+                Ok(settings) => state.settings = Some(settings),
+                Err(_) => {
+                    state.settings = Some(Settings::default());
+                    state.storage_issue = Some(
+                        "Could not read Location settings. Both switches are off. Check storage and save again.".into()
+                    );
+                }
+            }
+        }
+        let mut settings = state.settings.unwrap_or_default();
+        let mut saved = Ok(());
         match cmd {
-            LocationCommand::Status {} => return Ok(result(state.status(&settings))),
-            LocationCommand::SetEnabled { .. } | LocationCommand::SetAgents { .. } => {
+            LocationCommand::Status {} => return Ok(result(state.status())),
+            LocationCommand::SetEnabled { enabled: on }
+            | LocationCommand::SetAgents { allowed: on } => {
                 if agent.is_some() {
                     return Err(error("Only the person can change Location settings."));
                 }
-                if let LocationCommand::SetAgents { allowed } = cmd {
-                    settings.allow_agents = allowed;
-                } else if let LocationCommand::SetEnabled { enabled } = cmd {
-                    settings.enabled = enabled;
+                if matches!(cmd, LocationCommand::SetAgents { .. }) {
+                    settings.allow_agents = on;
+                } else {
+                    settings.enabled = on;
                 }
-                self.save_setting(SWITCH, &settings).await?;
-                if !settings.enabled {
-                    state.run = None;
-                    state.issue = None;
-                }
-                if let Some(active) = &mut state.active {
-                    if !settings.enabled || (active.agent.is_some() && !settings.allow_agents) {
-                        active.stopping = true;
-                        ctl.cancel.send_replace(());
-                    } else {
-                        ctl.changed.send_modify(|v| *v += 1);
-                        return Ok(result(state.status(&settings)));
+                // Deny and wake sampling before any I/O. Grants require a successful save.
+                if !on {
+                    state.settings = Some(settings);
+                    if !settings.enabled {
+                        state.run = None;
+                        state.issue = None;
                     }
+                    if let Some(active) = &mut state.active {
+                        if !settings.enabled || active.agent.is_some() {
+                            active.stopping = true;
+                            ctl.cancel.send_replace(());
+                        }
+                    }
+                }
+                saved = self.save_setting(SWITCH, &settings).await;
+                if saved.is_ok() {
+                    state.settings = Some(settings);
+                    state.storage_issue = None;
+                } else {
+                    state.storage_issue = Some(
+                        "Location settings were not saved. Check storage and retry before restarting.".into()
+                    );
                 }
             }
             _ if agent.is_some() && !settings.allow_agents => {
@@ -189,7 +215,7 @@ impl DeviceServices {
                 ))
             }
             LocationCommand::Track { .. } | LocationCommand::Summary {} => {
-                let mut out = state.status(&settings);
+                let mut out = state.status();
                 let run = state
                     .run
                     .as_ref()
@@ -215,7 +241,7 @@ impl DeviceServices {
                         && !a.stopping
                         && a.interval.is_some()
                     {
-                        let mut out = state.status(&settings);
+                        let mut out = state.status();
                         let last = state
                             .run
                             .as_ref()
@@ -265,31 +291,29 @@ impl DeviceServices {
                         .await
                         .map_err(|_| error("Location was interrupted. Try again."))??;
                     let state = ctl.state.lock().await;
-                    settings = self.setting(SWITCH).await?;
+                    let settings = state.settings.unwrap_or_default();
                     if !settings.enabled || (agent.is_some() && !settings.allow_agents) {
                         return Err(error("Location is off."));
                     }
-                    let mut out = state.status(&settings);
+                    let mut out = state.status();
                     out.points.push(fix);
                     return Ok(result(out));
                 }
-                return Ok(result(state.status(&settings)));
+                return Ok(result(state.status()));
             }
         }
         ctl.changed.send_modify(|v| *v += 1);
         let mut changes = ctl.subscribe();
-        while state.active.is_some() {
+        while state.active.as_ref().is_some_and(|a| a.stopping) {
             drop(state);
             changes
                 .changed()
                 .await
                 .map_err(|_| error("Location service stopped."))?;
             state = ctl.state.lock().await;
-            if state.active.as_ref().is_some_and(|a| !a.stopping) {
-                break;
-            }
         }
-        Ok(result(state.status(&self.setting(SWITCH).await?)))
+        saved?;
+        Ok(result(state.status()))
     }
 }
 
@@ -335,16 +359,33 @@ impl Sampling {
             Err(msg) => Err(error(&msg)),
         });
     }
+    async fn record(&self, point: LocationPoint) -> Result<bool, String> {
+        let mut state = self.state.lock().await;
+        // An Off request can acquire this lock while a fix is in flight.
+        if state.active.as_ref().is_none_or(|a| a.stopping)
+            || self.stop.has_changed().unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        if let Some(run) = state.run.as_mut() {
+            if run.points.len() >= 86400 {
+                return Err("Track full. Read the log and start a new run.".into());
+            }
+            run.push(point);
+        }
+        Ok(true)
+    }
+
     async fn collect(&mut self) -> Result<Option<LocationPoint>, String> {
         let bus = self
             .env
             .connect(Bus::System, Duration::from_secs(5))
             .await
             .map_err(|_| "Cannot reach the system location service.".to_owned())?;
-        if self.stop.has_changed().unwrap_or(true) {
-            return Ok(None);
-        }
         loop {
+            if self.stop.has_changed().unwrap_or(true) {
+                return Ok(None);
+            }
             let mut source = source::Source::open(&bus).await?;
             let res = self.sample(&bus, &mut source).await;
             source.close().await?;
@@ -421,12 +462,8 @@ impl Sampling {
                 if self.interval.is_none() {
                     return Ok(Sample::Finished(Some(point)));
                 }
-                let mut state = self.state.lock().await;
-                if let Some(run) = state.run.as_mut() {
-                    if run.points.len() >= 86400 {
-                        return Err("Track full. Read the log and start a new run.".into());
-                    }
-                    run.push(point);
+                if !self.record(point).await? {
+                    return Ok(Sample::Finished(None));
                 }
                 last_fix = tokio::time::Instant::now();
                 if interval >= 60 {

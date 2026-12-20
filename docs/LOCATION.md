@@ -7,6 +7,8 @@ Open **Settings → Location** or Control Center. Both switches start off.
 
 The location pin is visible during a fix or run. Settings shows who started the request, the effective interval and a Stop button. Stop keeps the track available until a new run, device Location off or kernel restart. One run fits in memory, up to 86,400 points.
 
+The controls and pin stay available if the receiver disconnects during a run. Stop works even when the kernel cannot read the settings file. Switching access off takes effect immediately in memory. If saving fails, Settings reports the failure. Repair storage and save the desired settings before restarting because the previous saved permissions may return on restart. If the file cannot be read at startup, both permissions start off.
+
 ## Ask an Assistant
 
 “Track my run every five seconds. Tell me when GPS gets a fix. Use the summary for distance and pace. Keep coordinates private.”
