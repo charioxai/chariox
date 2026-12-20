@@ -2684,9 +2684,22 @@ export class BrowserMirror2Renderer {
     const url = key ? this.resources.get(key) ?? null : null
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
-      const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1), srcset = url && density !== 1 ? `${url} ${density}x` : null
-      if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
-      if (!srcset && (url || key)) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
+      const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1)
+      if (url && Number.isFinite(density) && density > 0 && density !== 1) {
+        // Width descriptors (`w` + `sizes`) omit `src` from HTML srcset candidate selection, so keeping `src`
+        // satisfies `:not([src])` / `[src=""]` selectors (e.g. wired.com) while preserving exact density at any DPR.
+        const w = Math.min(1e7, Math.max(1, Math.round(10000 * density)))
+        element.setAttribute('sizes', '10000px')
+        element.setAttribute('srcset', `${url} ${w}w`)
+        element.setAttribute('src', url)
+      } else {
+        const hadSrcset = element.hasAttribute('srcset')
+        element.removeAttribute('srcset')
+        element.removeAttribute('sizes')
+        // Re-setting the same `src` URL after removing `srcset` keeps Blink's cached candidate density unless cleared first.
+        if (hadSrcset && url) element.removeAttribute('src')
+        if (url || key) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
+      }
     }
     else if (element.localName === 'use') { const file = url && key ? this.sprite(key) : null; if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href') }
     else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else element.removeAttribute('href') }
