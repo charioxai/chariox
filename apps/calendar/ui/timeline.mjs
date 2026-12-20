@@ -1,3 +1,4 @@
+import { dragEvents } from './drag.mjs';
 const minute = 60000;
 const nextDay = (day) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
 
@@ -61,7 +62,7 @@ export function allDaySpans(days) {
 function dayHours(day) {
   const hours = new Map();
   const end = +nextDay(day);
-  for (let ms = +day; ms < end; ) {
+  for (let ms = +day; ms < end;) {
     const date = new Date(ms);
     const key = date.getHours() * 2;
     const until = Math.min(end, ms + (60 - date.getMinutes()) * minute);
@@ -95,7 +96,7 @@ function zone(date) {
   return zoneLabel.formatToParts(date).find((part) => part.type === 'timeZoneName').value;
 }
 
-export function timeline(grid, days, { element, dateLabel, eventRow, add, now = null }) {
+export function timeline(grid, days, { element, dateLabel, eventRow, add, now = null, drag = null }) {
   const allDay = element('div', '', 'all-day');
   const hours = element('div', '', 'hours');
   const axis = element('div', '', 'axis');
@@ -126,7 +127,8 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
       allDay.append(row);
     }
   }
-  for (const { date, entries, hours: plan } of columns) {
+  const attach = drag && dragEvents(hours, drag);
+  for (const [index, { date, entries, hours: plan }] of columns.entries()) {
     const slots = element('div', '', 'slots');
     const dayLabel = dateLabel(date);
     for (const key of keys) {
@@ -143,8 +145,12 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
       date,
       entries.filter((e) => !e.allDay),
     )) {
-      for (const { top, bottom } of segments(keys, plan, start, end)) {
+      const parts = segments(keys, plan, start, end);
+      // Only an event that starts and ends on this day can be dragged as one block.
+      const whole = parts.length === 1 && event.startMs >= +date && event.endMs <= +nextDay(date);
+      for (const { top, bottom } of parts) {
         const row = eventRow(event);
+        if (whole && attach && drag.movable(event)) attach(row, event, index);
         row.style.top = (top / (keys.length * 60)) * 100 + '%';
         row.style.height = ((bottom - top) / (keys.length * 60)) * 100 + '%';
         row.style.left = (column / columns) * 100 + '%';

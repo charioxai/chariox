@@ -143,6 +143,30 @@ function monthGrid(days, events) {
     grid.append(button);
   }
 }
+// A series asks which occurrences to change, so it stays in the editor.
+function movable(entry) {
+  const calendar = calendars.find((c) => c.id === entry.calendarId);
+  return (
+    calendar && !calendar.readOnly && !entry.readOnly && !entry.invited && !entry.seriesId && !entry.repeat
+  );
+}
+async function reschedule(entry, { startMs, endMs }) {
+  const meeting = entry.guests?.length;
+  let failure = null;
+  try {
+    await invoke(meeting ? 'update_meeting' : 'edit', {
+      id: entry.id,
+      revision: entry.revision,
+      startMs,
+      endMs,
+    });
+  } catch (error) {
+    failure = error;
+  }
+  // Redraw first: a declined or stale move snaps back, and the reason stays visible.
+  await render().catch(showError);
+  if (failure) showError(failure);
+}
 function schedule(days, events, scroll) {
   const strip = element('div', '', 'strip');
   for (const d of days) {
@@ -155,7 +179,18 @@ function schedule(days, events, scroll) {
     date,
     entries: onDay(date, events),
   }));
-  const hours = timeline(grid, columns, { element, dateLabel, eventRow, add, now: new Date() });
+  const hours = timeline(grid, columns, {
+    element,
+    dateLabel,
+    eventRow,
+    add,
+    now: new Date(),
+    drag: {
+      movable,
+      label: ({ startMs, endMs }) => clock(startMs) + ' – ' + clock(endMs),
+      commit: reschedule,
+    },
+  });
   const focus =
     hours.querySelector('.now-line') ?? hours.querySelector('.event') ?? hours.querySelector('.axis').children[8];
   hours.scrollTop = scroll ?? Math.max(0, focus.offsetTop - 80);
