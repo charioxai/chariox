@@ -128,6 +128,14 @@ type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]
 // The kernel's still for a canvas proven clear (kernel-browser-mirror2.mjs CLEAR_STILL: a 1x1 transparent PNG).
 const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
 const PENDING_IMAGE = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%220%22 height=%220%22/%3E'
+const INTRINSIC_IMAGE_SIZE = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/
+function pendingImageUrl(intrinsic?: string): string {
+  const match = intrinsic ? INTRINSIC_IMAGE_SIZE.exec(intrinsic) : null
+  if (!match) return PENDING_IMAGE
+  const width = Number(match[1]), height = Number(match[2])
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0.001 || height < 0.001 || width > 65536 || height > 65536) return PENDING_IMAGE
+  return `data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22${width}%22 height=%22${height}%22 viewBox=%220 0 ${width} ${height}%22/%3E`
+}
 
 /** What a reply put on the wire: its deflated body and the base64 of the resources and tiles beside it. */
 function wireBytes(packet: Mirror2WirePacket): number {
@@ -2678,15 +2686,17 @@ export class BrowserMirror2Renderer {
     }
     return url || null
   }
-  // An image with a source but no bytes here yet (in flight, or a lazy image the page has not loaded) shows an empty
-  // image of no intrinsic size, laid out like the kernel's pending image: without a src Chromium draws its alt text.
+  // An image with a source but no bytes here yet uses the source's decoded CSS intrinsic size (`chariox-intrinsic`)
+  // when already loaded on the source, or 0x0 (`PENDING_IMAGE`) while genuinely pending or broken on the source:
+  // without a src Chromium draws its alt text.
   private image(id: string, element: Element, key: string | null): void {
     const url = key ? this.resources.get(key) ?? null : null
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
-      const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1), srcset = url && density !== 1 ? `${url} ${density}x` : null
+      const attrs = this.records.get(id)?.attrs
+      const density = Number(attrs?.['chariox-density'] ?? 1), srcset = url && density !== 1 ? `${url} ${density}x` : null
       if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
-      if (!srcset && (url || key)) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
+      if (!srcset && (url || key)) element.setAttribute('src', url ?? pendingImageUrl(attrs?.['chariox-intrinsic'])); else element.removeAttribute('src')
     }
     else if (element.localName === 'use') { const file = url && key ? this.sprite(key) : null; if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href') }
     else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else element.removeAttribute('href') }
@@ -3347,6 +3357,7 @@ export class BrowserMirror2Renderer {
         if (op.name === 'style' && element === element.ownerDocument.documentElement) (element as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important')
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
+        if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
         break
       }
       case 'text': node.textContent = op.text; this.records.get(op.id)!.text = op.text; break

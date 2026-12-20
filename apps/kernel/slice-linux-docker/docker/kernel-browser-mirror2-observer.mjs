@@ -271,7 +271,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const SHADOW_HOSTS = new Set('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span'.split(' '));
     const SVG_TAGS = new Set('svg g path circle ellipse rect line polyline polygon text tspan textPath use defs symbol clipPath mask marker pattern linearGradient radialGradient stop title desc a image switch view filter feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence style'.split(' '));
     const MATH_TAGS = new Set('math mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mspace mstyle mpadded mphantom menclose semantics annotation merror'.split(' '));
-    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-wheel'.split(' '));
+    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-intrinsic chariox-wheel'.split(' '));
     // Attribute denylist (audit 2026-10-10): every other attribute travels. Names the UA renders or
     // exposes keep values up to 64 KB; any other value up to 1 KB. Credential-like names never travel.
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
@@ -606,7 +606,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
-        listen('load', event => { const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'img') dirty.attrs.set(target, new Set(['src'])); else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
+        const markImage = target => { if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set()); dirty.attrs.get(target).add('src'); };
+        listen('load', event => { const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'img') markImage(target); else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
+        listen('error', event => { const target = event.target; if (target?.localName === 'img') { markImage(target); wake(); } });
       }
     };
     let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
@@ -616,7 +618,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -819,13 +821,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // loading the same SVG stack with another (or empty) fragment exposes the first
     // cached request's fragment in `currentSrc` even though Blink paints the element's own.
     const stripFragment = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
+    // When the chosen candidate is already decoded on the source, travel its CSS intrinsic size as inert
+    // `chariox-intrinsic` so the viewer reserves the same box while resource bytes are in transit, while
+    // genuinely pending or broken source images keep no intrinsic size until decoded.
+    const intrinsicFormat = (width, height) => {
+      if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return null;
+      const w = Math.round(width * 1000) / 1000, h = Math.round(height * 1000) / 1000;
+      return w > 0 && h > 0 ? `${w}x${h}` : null;
+    };
     // Blink's pick, as for image-set(): the lowest density at or above the screen's, else the highest.
     // The page's own candidate (and its density) travels until the viewer's has loaded.
     const imageChoice = node => {
       const candidates = imageCandidates(node), rawOwn = node.currentSrc || node.src;
+      const ownIntrinsic = (url, scale = 1) => url && node.complete ? intrinsicFormat(node.naturalWidth * scale, node.naturalHeight * scale) : null;
       if (!candidates) {
         const url = node.currentSrc && node.src && stripFragment(node.currentSrc) === stripFragment(node.src) ? node.src : rawOwn;
-        return { url, density: 1 };
+        return { url, density: 1, intrinsic: ownIntrinsic(url) };
       }
       const resolve = entry => { try { return new URL(entry.url, node.baseURI).href; } catch { return null; } };
       let own = rawOwn, used = own && candidates.find(entry => resolve(entry) === own);
@@ -838,17 +849,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           own = resolve(used) ?? own;
         }
       }
-      const current = { url: own, density: used?.density ?? 1 };
+      const current = { url: own, density: used?.density ?? 1, intrinsic: ownIntrinsic(own) };
       const target = viewerDensity || node.ownerDocument.defaultView.devicePixelRatio;
       if (target === node.ownerDocument.defaultView.devicePixelRatio) return current;
       const sorted = candidates.sort((a, b) => a.density - b.density);
       const pick = sorted.find(entry => entry.density >= target) ?? sorted.at(-1), url = resolve(pick);
-      if (!url || url === own) return url ? { url: own, density: pick.density } : current;
-      return node.complete && node.naturalWidth > 0 && viewerLoaded(node, url) ? pick : current;
+      if (!url || url === own) return url ? { url: own, density: pick.density, intrinsic: ownIntrinsic(own, current.density / pick.density) } : current;
+      if (node.complete && node.naturalWidth > 0 && viewerLoaded(node, url)) {
+        const img = viewerLoads.get(node)?.image;
+        return { ...pick, intrinsic: img?.complete ? intrinsicFormat(img.naturalWidth / pick.density, img.naturalHeight / pick.density) : null };
+      }
+      return current;
     };
-    // The `chariox-density` value each image record last sent.
-    const densityOf = new Map();
+    // The `chariox-density` and `chariox-intrinsic` values each image record last sent.
+    const densityOf = new Map(), intrinsicOf = new Map();
     const densityOp = (id, attrs, ops) => { const value = attrs['chariox-density'] ?? null; if (value === (densityOf.get(id) ?? null)) return; if (value) densityOf.set(id, value); else densityOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-density', value }); };
+    const intrinsicOp = (id, attrs, ops) => { const value = attrs['chariox-intrinsic'] ?? null; if (value === (intrinsicOf.get(id) ?? null)) return; if (value) intrinsicOf.set(id, value); else intrinsicOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-intrinsic', value }); };
     // Web Animations API (`element.animate()`) applies in Blink's animation cascade without writing to the DOM
     // `style` attribute or stylesheets; mirror in-effect JS Animation properties onto `attrs.style` while leaving
     // CSSAnimation and CSSTransition to the viewer's own stylesheet engine.
@@ -1003,7 +1019,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const src = valueNames.has('src') ? node.getAttribute('src') : null;
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
-      if (html && node.localName === 'img') { const { density } = imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); }
+      if (html && node.localName === 'img') { const { density, intrinsic } = imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; }
       if (html && node.localName === 'input' && !INPUT_TYPES.has((attrs.type ?? 'text').toLowerCase())) attrs.type = 'text';
       const waapi = waapiByNode.get(node);
       if (waapi) attrs.style = `${attrs.style ? `${attrs.style.replace(/;+$/, '')};` : ''}${waapi}`;
@@ -1137,6 +1153,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       if (ns === HTML && tag === 'img' && imageSource(node)) { const key = resource(imageSource(node), base, 'image'); if (key) { record.res = key; resOf.set(id, key); } }
       if (record.attrs['chariox-density']) densityOf.set(id, record.attrs['chariox-density']);
+      if (record.attrs['chariox-intrinsic']) intrinsicOf.set(id, record.attrs['chariox-intrinsic']);
       if (ns === SVG && (tag === 'image' || tag === 'use')) { const key = tag === 'image' ? svgImageKey(node) : spriteKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && formControl(node)) record.form = formRecord(node);
       if (stateful(node)) stateRecord(node, record);
@@ -1459,7 +1476,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
       ids = new WeakMap(); serial = 0;
-      reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
+      reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       collectWaapi(true);
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
@@ -1494,9 +1511,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (node.nodeType === 3) { if (node.data !== old.data) ops.push({ op: 'text', id: oldId, text: node.data }); }
       else {
         const before = attributes(old, old.baseURI), after = attributes(node, node.baseURI);
-        for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density') ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
+        for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density' && name !== 'chariox-intrinsic') ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
         if (before.style !== after.style) { const w = waapiByNode.get(node); if (w) sentWaapi.set(oldId, w); else sentWaapi.delete(oldId); }
-        if (node.localName === 'img') { densityOp(oldId, after, ops); imageOp(node, oldId, ops); }
+        if (node.localName === 'img') { densityOp(oldId, after, ops); intrinsicOp(oldId, after, ops); imageOp(node, oldId, ops); }
         if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(oldId); sentStates.delete(oldId); }
         if (node.scrollLeft || node.scrollTop) ops.push({ op: 'scroll', id: oldId, scroll: [node.scrollLeft, node.scrollTop] });
       }
@@ -1598,7 +1615,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // Pages re-set the same type on every render (github.com): that keeps the viewer's node (and its focus/caret).
         if ((node.localName === 'input' && names.has('type') || node.localName === 'select' && names.has('multiple')) && controlShape(node) !== controlShapes.get(id)) { dirty.replace.add(node); continue; }
         const attrs = attributes(node, node.baseURI);
-        if (image) densityOp(id, attrs, ops);
+        if (image) { densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); }
         for (const name of names) {
           if (name === 'href' || name === 'xlink:href') {
             // An SVG image's external URL travels as a resource key (the viewer sets href to the bytes); a

@@ -4359,3 +4359,58 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken omit it, and replacement/error/srcset stay consistent', () => {
+  const rectSvg = (w, h, fill) => ({ type: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="#${fill}"/></svg>` });
+  return mirrored(
+    `<img id="loaded" src="/a.svg"><img id="broken" src="/missing.svg" chariox-intrinsic="888x888"><img id="retina" srcset="/one.svg 1x, /two.svg 2x" src="/one.svg"><div style="height:6000px"></div><img id="pending" loading="lazy" src="/slow.svg" chariox-intrinsic="999x999">`,
+    async ({ next, evaluate }) => {
+      const snap = await next();
+      const byId = new Map(rows(snap.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r]));
+      const state = new Map([...byId.entries()].map(([domId, rec]) => [domId, { id: rec.id, res: rec.res ?? null, intrinsic: rec.attrs['chariox-intrinsic'] ?? null, density: rec.attrs['chariox-density'] ?? null }]));
+      const byNode = new Map([...state.values()].map(s => [s.id, s]));
+      const apply = packet => {
+        for (const op of packet.ops ?? []) {
+          const entry = byNode.get(op.id);
+          if (!entry) continue;
+          if (op.op === 'res') entry.res = op.res;
+          if (op.op === 'attr' && op.name === 'chariox-intrinsic') entry.intrinsic = op.value;
+          if (op.op === 'attr' && op.name === 'chariox-density') entry.density = op.value;
+        }
+      };
+      const waitFor = async pred => {
+        for (let i = 0; i < 20 && !pred(); i++) apply(await next(300));
+        assert.ok(pred(), 'expected image state transition');
+      };
+
+      assert.equal(state.get('loaded').intrinsic, '240x160', 'decoded image carries intrinsic size');
+      assert.equal(state.get('pending').intrinsic, null, 'source-pending lazy image omits intrinsic size and strips spoofed value');
+      assert.equal(state.get('broken').intrinsic, null, 'broken 404 image omits intrinsic size and strips spoofed value');
+
+      // DPR 2 viewer swaps to 2x candidate (400x240 -> 200x120 CSS px); scrolling lazy image into view decodes it.
+      await waitFor(() => state.get('retina').density === '2');
+      assert.equal(state.get('retina').intrinsic, '200x120', '2x srcset candidate divides physical size by density');
+      await evaluate("document.getElementById('pending').scrollIntoView(); true");
+      await waitFor(() => state.get('pending').intrinsic === '300x180');
+
+      // Replace loaded image with another decoded image, then with a 404 broken image, then removeAttribute('src').
+      await evaluate("document.getElementById('loaded').src = '/b.svg'; true");
+      await waitFor(() => state.get('loaded').intrinsic === '400x200');
+      const resB = state.get('loaded').res;
+      await evaluate("document.getElementById('loaded').src = '/missing2.svg'; true");
+      await waitFor(() => state.get('loaded').intrinsic === null && state.get('loaded').res !== resB);
+      await evaluate("document.getElementById('loaded').src = '/a.svg'; true");
+      await waitFor(() => state.get('loaded').intrinsic === '240x160');
+      await evaluate("document.getElementById('loaded').removeAttribute('src'); true");
+      await waitFor(() => state.get('loaded').intrinsic === null && state.get('loaded').res === null);
+    },
+    {
+      '/a.svg': rectSvg(240, 160, '179378'),
+      '/b.svg': rectSvg(400, 200, 'c86420'),
+      '/slow.svg': rectSvg(300, 180, '2060a8'),
+      '/one.svg': rectSvg(200, 100, '2255aa'),
+      '/two.svg': rectSvg(400, 240, 'aa2255'),
+    },
+    { device_scale_factor: 2 },
+  );
+});

@@ -3633,6 +3633,7 @@ test('hover/cosmetic attribute churn does not refuse click or scroll while seman
       { op: 'attr', id: 'n2', name: 'aria-describedby', value: 'tip1' },
       { op: 'attr', id: 'n2', name: 'data-state', value: 'open' },
       { op: 'attr', id: 'n2', name: 'chariox-density', value: '2' },
+      { op: 'attr', id: 'n2', name: 'chariox-intrinsic', value: '768x768' },
       { op: 'attr', id: 'n6', name: 'id', value: 'vid2' },
       { op: 'attr', id: 'n6', name: 'class', value: 'playing' },
     ],
@@ -5074,4 +5075,98 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     service.clear();
     clearInterval(service.expiry);
   }
+});
+
+test('MP-08/MP-10/MP-11: observer strips untrusted chariox-intrinsic, emits decoded intrinsic size, and clears pending/broken/morphed images', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const mk = (tag, attrs = {}, extra = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      baseURI: 'https://example.test/', childNodes: [], firstChild: null, firstElementChild: null,
+      textContent: '', isConnected: true, scrollLeft: 0, scrollTop: 0, style: { cssText: '' },
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute(n) { return map.has(n) ? map.get(n) : null; },
+      hasAttribute(n) { return map.has(n); },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }),
+      matches: () => false, closest: () => null,
+      ...extra,
+    };
+    el._map = map;
+    return el;
+  };
+  const decoded = mk('img', { id: 'decoded', src: '/ok.png' }, { complete: true, naturalWidth: 768, naturalHeight: 768, currentSrc: 'https://example.test/ok.png', src: 'https://example.test/ok.png' });
+  const pending = mk('img', { id: 'pending', src: '/slow.png', 'chariox-intrinsic': '999x999' }, { complete: false, naturalWidth: 0, naturalHeight: 0, currentSrc: '', src: 'https://example.test/slow.png' });
+  const broken = mk('img', { id: 'broken', src: '/404.png', 'chariox-intrinsic': '500x500' }, { complete: true, naturalWidth: 0, naturalHeight: 0, currentSrc: '', src: 'https://example.test/404.png' });
+  const body = mk('body'); body.childNodes = [decoded, pending, broken]; body.firstChild = decoded; body.firstElementChild = decoded;
+  const html = mk('html'); html.childNodes = [body]; html.firstChild = body; html.firstElementChild = body;
+  for (const n of [decoded, pending, broken]) n.parentNode = body;
+  body.parentNode = html;
+  const listeners = new Map();
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, decoded, pending, broken],
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, decoded, pending, broken]) n.ownerDocument = doc;
+  let mutCb = null;
+  const win = {
+    document: doc,
+    MutationObserver: class { constructor(cb) { mutCb = cb; } observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const byId = id => snap.nodes.find(n => n.attrs?.id === id);
+  const decRec = byId('decoded'), pendRec = byId('pending'), brkRec = byId('broken');
+  assert.equal(decRec.attrs['chariox-intrinsic'], '768x768', 'decoded image carries intrinsic size');
+  assert.equal(pendRec.attrs['chariox-intrinsic'], undefined, 'pending image omits intrinsic size and strips spoofed value');
+  assert.equal(brkRec.attrs['chariox-intrinsic'], undefined, 'broken image omits intrinsic size and strips spoofed value');
+
+  // Pending image finishes loading -> capture-phase load event emits chariox-intrinsic.
+  pending.complete = true; pending.naturalWidth = 300; pending.naturalHeight = 180; pending.currentSrc = 'https://example.test/slow.png';
+  for (const fn of listeners.get('load') ?? []) fn({ target: pending });
+  const loadDelta = obs.drain();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(loadDelta.ops.filter(o => o.id === pendRec.id && o.name === 'chariox-intrinsic'))),
+    [{ op: 'attr', id: pendRec.id, name: 'chariox-intrinsic', value: '300x180' }],
+    'load event emits decoded intrinsic size',
+  );
+
+  // Loaded image errors after src swap -> capture-phase error event clears chariox-intrinsic and updates res.
+  decoded.complete = true; decoded.naturalWidth = 0; decoded.naturalHeight = 0; decoded.currentSrc = ''; decoded.src = 'https://example.test/missing.png'; decoded._map.set('src', '/missing.png');
+  for (const fn of listeners.get('error') ?? []) fn({ target: decoded });
+  const errDelta = obs.drain();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(errDelta.ops.filter(o => o.id === decRec.id && o.name === 'chariox-intrinsic'))),
+    [{ op: 'attr', id: decRec.id, name: 'chariox-intrinsic', value: null }],
+    'error event clears stale intrinsic size',
+  );
+  assert.ok(errDelta.ops.some(o => o.op === 'res' && o.id === decRec.id), 'error event updates image res key');
+
+  // DOM morph replacing pending (now 300x180) with a new pending <img> clears chariox-intrinsic on the morphed id.
+  pending.isConnected = false;
+  const fresh = mk('img', { id: 'pending', src: '/fresh.png' }, { complete: false, naturalWidth: 0, naturalHeight: 0, currentSrc: '', src: 'https://example.test/fresh.png' });
+  fresh.parentNode = body; fresh.ownerDocument = doc;
+  body.childNodes = [decoded, fresh, broken];
+  mutCb([{ type: 'childList', target: body, addedNodes: [fresh], removedNodes: [pending] }]);
+  const morphDelta = obs.drain();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(morphDelta.ops.filter(o => o.id === pendRec.id && o.name === 'chariox-intrinsic'))),
+    [{ op: 'attr', id: pendRec.id, name: 'chariox-intrinsic', value: null }],
+    'morphing a loaded img into a pending img clears chariox-intrinsic',
+  );
+  obs.dispose();
 });

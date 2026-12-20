@@ -38,7 +38,7 @@ const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
 // or Chariox updating `chariox-density`) do not change a click target's semantic action; any layout,
 // visibility, or occlusion change they cause is still fenced by live point() + hitCheck().
 const POINTER_COSMETIC_ATTR = name =>
-  name === 'title' || name === 'class' || name === 'style' || name === 'chariox-density' ||
+  name === 'title' || name === 'class' || name === 'style' || name === 'chariox-density' || name === 'chariox-intrinsic' ||
   (name.startsWith('aria-') && name !== 'aria-label') || name.startsWith('data-');
 // MP-08/MP-10: packet age does not establish loss on a shaped link. Only an
 // explicit viewer recovery credit resends history, preserving its original bytes.
