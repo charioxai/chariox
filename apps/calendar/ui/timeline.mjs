@@ -92,7 +92,8 @@ function segments(keys, hours, start, end) {
 }
 
 // One column's rows as times: the row a time falls in, and the time a row position names. A row for an hour
-// this day does not have (a clock change elsewhere in the week) names no time.
+// this day does not have (a clock change elsewhere in the week) names no time. An end is drawn at the bottom of
+// the row it closes, so where a gap follows, it sits above the gap rather than at the next row's top.
 function clockOf(keys, plan) {
   const rows = keys.flatMap((key, index) => {
     const hour = plan.get(key);
@@ -112,6 +113,10 @@ function clockOf(keys, plan) {
     },
     rowMinuteOf(ms) {
       const row = rows.find(({ from, to }) => ms >= from && ms < to) ?? rows.find(({ to }) => ms === to);
+      return row ? at(row, ms) : null;
+    },
+    endMinuteOf(ms) {
+      const row = rows.find(({ from, to }) => ms > from && ms <= to) ?? rows.find(({ from }) => ms === from);
       return row ? at(row, ms) : null;
     },
   };

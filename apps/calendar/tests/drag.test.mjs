@@ -386,6 +386,26 @@ test("Week drags go through each day's own hours across a clock change", { skip:
     document.querySelector('.slots .event small')?.textContent.includes('3:30'),
   );
   assert.deepEqual(await saved(), [est(1), edt(3, 30)]);
+
+  // An event ending at the change itself (01:00-03:00 is one hour) ends above the gap row: half a row up from that
+  // edge is 01:30, not a position inside the missing 02:00.
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Late Shift',
+    startMs: est(1),
+    endMs: edt(3),
+  });
+  const late = async () => {
+    const { events } = await app.tools.calendar_events({ startMs: est(0), endMs: edt(12) });
+    const [shift] = events.filter((e) => e.title === 'Late Shift');
+    return [shift.startMs, shift.endMs];
+  };
+  await page.click('[data-mode=day]');
+  await page.click('[data-mode=week]');
+  await page.locator('#grid.week').waitFor();
+  await mouseDrag(page, row(page, 'Late Shift'), 0, -hour / 2, { handle: true });
+  for (let n = 0; n < 30 && (await late())[1] === edt(3); n++) await page.waitForTimeout(100);
+  assert.deepEqual(await late(), [est(1), est(1, 30)]);
 });
 
 test('Week drags land on the second 01:00 when the clock falls back', { skip: !stage }, async (t) => {

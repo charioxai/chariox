@@ -57,7 +57,7 @@ export function dragEvents(hours, { label, commit, clocks }) {
     const detail = row.querySelector('small');
     const text = detail?.textContent;
     const top = clocks[dayIndex].rowMinuteOf(event.startMs);
-    const bottom = clocks[dayIndex].rowMinuteOf(event.endMs);
+    const bottom = clocks[dayIndex].endMinuteOf(event.endMs);
     let gesture = null;
 
     function update(e) {
@@ -73,7 +73,7 @@ export function dragEvents(hours, { label, commit, clocks }) {
           startMs: event.startMs,
           endMs: Math.max(event.startMs + quarter * minute, snap(end)),
         };
-        row.style.height = (clocks[dayIndex].rowMinuteOf(gesture.times.endMs) - top) * perMinute + 'px';
+        row.style.height = (clocks[dayIndex].endMinuteOf(gesture.times.endMs) - top) * perMinute + 'px';
       } else {
         const all = columns();
         const target = Math.max(
