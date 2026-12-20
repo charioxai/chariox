@@ -543,17 +543,42 @@ impl KernelRuntimeState {
                     event.text = state.owned.room_secret_observations
                         .scrub_text_or_withhold(room.id(), &event.text);
                 }
-                if events.is_empty() && args.turn_ref.is_some() {
+                // Public history normalizes a provider-native turn ID to the kernel prompt.
+                let settlement_turn_id = events.first()
+                    .and_then(|event| event.turn_id.as_deref())
+                    .or(turn_ref.as_deref());
+                let settlement = match settlement_turn_id {
+                    Some(turn_id) => state
+                        .owned
+                        .operational_history_store
+                        .load_prompt_settlement_event(room.id(), target.id(), turn_id)?,
+                    None if events.is_empty() && args.turns_back.unwrap_or(0) == 0 => state
+                        .owned
+                        .operational_history_store
+                        .load_latest_agent_settlement_event(room.id(), target.id())?,
+                    None => None,
+                };
+                let error_outcome = settlement
+                    .and_then(|event| state.public_turn_failure(room.id(), &event));
+                if events.is_empty() && args.turn_ref.is_some() && error_outcome.is_none() {
                     return Ok(RuntimeToolResult {
                         ok: false,
                         payload: serde_json::json!({"error":"Public history turn is unavailable; pass a prompt id, a turn id or a chariox.history.search hit's event_ref"}),
                     });
                 }
                 events.reverse();
-                Ok(RuntimeToolResult {
-                    ok: true,
-                    payload: serde_json::json!({"agent_id":target.id(),"events":events,"redaction_version":crate::history::public_history::PUBLIC_HISTORY_VERSION}),
-                })
+                let mut payload = serde_json::json!({
+                    "agent_id": target.id(),
+                    "events": events,
+                    "redaction_version": crate::history::public_history::PUBLIC_HISTORY_VERSION,
+                });
+                if let Some(outcome) = error_outcome {
+                    if !outcome.reason.trim().is_empty() {
+                        payload["failure_reason"] = serde_json::json!(outcome.reason);
+                    }
+                    payload["outcome"] = serde_json::json!(outcome);
+                }
+                Ok(RuntimeToolResult { ok: true, payload })
             })
             .await
             .map_err(|_| history_failed("history turn did not complete"))?

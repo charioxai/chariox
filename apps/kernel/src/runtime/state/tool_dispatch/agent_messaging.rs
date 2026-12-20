@@ -95,6 +95,18 @@ impl KernelRuntimeState {
         );
         let mut description =
             session_agent_description(session, requester, agent, effective, activity, state);
+        // A restart drops the live turn cache. Prefer the recorded settlement in both cases.
+        if let Some(reason) = failure.as_ref().and_then(|failure| failure.reason()) {
+            description["failure_reason"] = reason.into();
+        } else if let Some(reason) = description.get_mut("failure_reason") {
+            if let Some(text) = reason.as_str() {
+                *reason = self
+                    .owned
+                    .room_secret_observations
+                    .scrub_text_or_withhold(session.id(), text)
+                    .into();
+            }
+        }
         description["failure"] = serde_json::json!(failure);
         Ok(description)
     }

@@ -313,24 +313,90 @@ impl KernelRuntimeState {
             .durable_state_store
             .agent_tasks(Some(target.id()), None)?;
         let activity = self.agent_activity_status_for_session(&target);
-        let agents = target.agents().iter().filter(|agent| agent.parent_agent_id().is_none() && agent.visible_in_freeform()).map(|agent| {
-            let mut projected = agent.clone();
-            crate::runtime::projection::apply_runtime_activity_to_agent(
-                &mut projected,
-                activity.get(agent.id()),
-            );
-            let active_prompt_id = target
-                .active_prompt_for_agent(agent.id())
-                .map(|prompt| prompt.id());
-            let task = select_agent_work_for_room_listing(&tasks, agent.id(), active_prompt_id)
-                .map(|task| serde_json::json!({"work_id":task.task_id,"prompt_id":task.prompt_id,"state":crate::durable_state::agent_lifecycle::work_state(&task.state)}));
-            serde_json::json!({
-                "id":projected.id(),"agent_ref":projected.agent_ref(),"alias":projected.alias(),
-                "state":projected.state(),"is_processing":projected.is_processing(),
-                "active_prompt_id":active_prompt_id,
-                "work": task,
+        let agents = target
+            .agents()
+            .iter()
+            .filter(|agent| agent.parent_agent_id().is_none() && agent.visible_in_freeform())
+            .map(|agent| -> Result<serde_json::Value, DaemonError> {
+                let mut projected = agent.clone();
+                crate::runtime::projection::apply_runtime_activity_to_agent(
+                    &mut projected,
+                    activity.get(agent.id()),
+                );
+                let active_prompt_id = target
+                    .active_prompt_for_agent(agent.id())
+                    .map(|prompt| prompt.id());
+                let deadline = self
+                    .owned
+                    .durable_state_store
+                    .agent_deadline(target.id(), agent.id())?;
+                let (_, failure) = self.agent_inspection_status(
+                    &projected,
+                    activity.get(agent.id()),
+                    deadline.as_ref(),
+                )?;
+                let is_error =
+                    projected.state() == crate::agent::AgentState::Error || failure.is_some();
+                let selected_task = select_agent_work_for_room_listing_with_error(
+                    &tasks,
+                    agent.id(),
+                    active_prompt_id,
+                    is_error,
+                );
+                use crate::durable_state::agent_lifecycle::ExecutionState;
+                let work_reason = selected_task
+                    .filter(|task| {
+                        matches!(
+                            task.state,
+                            ExecutionState::Cancelled | ExecutionState::Blocked
+                        ) && !task.reason.trim().is_empty()
+                    })
+                    .map(|task| {
+                        let public = crate::terminal::public_task_failure_reason(&task.reason);
+                        self.owned
+                            .room_secret_observations
+                            .scrub_text_or_withhold(target.id(), &public)
+                    })
+                    .filter(|reason| !reason.trim().is_empty());
+                let task = selected_task.map(|task| {
+                    let mut work = serde_json::json!({
+                        "work_id": task.task_id,
+                        "prompt_id": task.prompt_id,
+                        "state": crate::durable_state::agent_lifecycle::work_state(&task.state),
+                    });
+                    if let Some(reason) = &work_reason {
+                        work["reason"] = serde_json::json!(reason);
+                    }
+                    work
+                });
+                let failure_reason = failure
+                    .as_ref()
+                    .and_then(|failure| failure.reason())
+                    .or_else(|| {
+                        if is_error {
+                            work_reason.as_deref()
+                        } else {
+                            None
+                        }
+                    });
+                let mut row = serde_json::json!({
+                    "id": projected.id(),
+                    "agent_ref": projected.agent_ref(),
+                    "alias": projected.alias(),
+                    "state": projected.state(),
+                    "is_processing": projected.is_processing(),
+                    "active_prompt_id": active_prompt_id,
+                    "work": task,
+                });
+                if let Some(reason) = failure_reason {
+                    row["failure_reason"] = serde_json::json!(reason);
+                }
+                if let Some(failure) = failure {
+                    row["failure"] = serde_json::json!(failure);
+                }
+                Ok(row)
             })
-        }).collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(serde_json::json!({"room_id":target.id(),"agents":agents}))
     }
 
@@ -483,6 +549,36 @@ fn card_findings(
 }
 
 /// Picks the work row `owner_room_agents` reports for `agent_id`: the task matching the currently
+/// active prompt first, then (when the agent is in error with no active prompt) the newest failed
+/// or blocked task so a stale earlier `Working` row cannot hide why the agent stopped, then any
+/// live non-terminal task (`Working`/`Waiting`/`Blocked`), and finally the newest terminal task by
+/// `last_progress_at_ms`.
+fn select_agent_work_for_room_listing_with_error<'a>(
+    tasks: &'a [crate::durable_state::agent_lifecycle::AgentTaskExecution],
+    agent_id: &str,
+    active_prompt_id: Option<&str>,
+    is_error: bool,
+) -> Option<&'a crate::durable_state::agent_lifecycle::AgentTaskExecution> {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    if active_prompt_id.is_none() && is_error {
+        if let Some(failed) = tasks
+            .iter()
+            .filter(|task| {
+                task.agent_id == agent_id
+                    && matches!(
+                        task.state,
+                        ExecutionState::Cancelled | ExecutionState::Blocked
+                    )
+            })
+            .max_by_key(|task| task.last_progress_at_ms)
+        {
+            return Some(failed);
+        }
+    }
+    select_agent_work_for_room_listing(tasks, agent_id, active_prompt_id)
+}
+
+/// Picks the work row `owner_room_agents` reports for `agent_id`: the task matching the currently
 /// active prompt first, then any live non-terminal task (`Working`/`Waiting`/`Blocked`), and only
 /// then the newest terminal task by `last_progress_at_ms`. Prevents an older completed task whose
 /// follow-up bumped `last_progress_at_ms` from hiding an active running turn.
@@ -628,5 +724,49 @@ mod card_findings_tests {
         let selected_live =
             select_agent_work_for_room_listing(&tasks, "agent-glass", None).expect("live task");
         assert_eq!(selected_live.task_id, "agent-event-agent-glass-388511");
+    }
+
+    #[test]
+    fn row1438_owner_room_agents_prefers_failed_task_when_agent_is_in_error_with_no_active_prompt()
+    {
+        use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState};
+        let make_task = |id: &str, state: ExecutionState, reason: &str, progress_ms: u64| {
+            let mut task: AgentTaskExecution = serde_json::from_value(json!({
+                "task_id": id,
+                "room_id": "room-1",
+                "owner_user_id": "owner-1",
+                "agent_id": "agent-uiplane",
+                "prompt_id": id,
+                "provider_run_id": null,
+                "revision": 1,
+                "blocked_revision": 0,
+                "state": state,
+                "reason": reason,
+                "obligations": [],
+                "wait": null,
+                "last_progress_at_ms": progress_ms,
+                "correction_used": false,
+                "pending_prompt_id": null
+            }))
+            .expect("task deserializes");
+            task.state = state;
+            task
+        };
+
+        let stale_working = make_task("prompt-old", ExecutionState::Working, "", 1_000);
+        let failed = make_task(
+            "prompt-failed",
+            ExecutionState::Cancelled,
+            "Antigravity stopped emitting runtime events for 120 s",
+            2_000,
+        );
+        let tasks = vec![stale_working, failed];
+
+        let selected =
+            select_agent_work_for_room_listing_with_error(&tasks, "agent-uiplane", None, true)
+                .expect("should select failed task");
+        assert_eq!(selected.task_id, "prompt-failed");
+        assert_eq!(selected.state, ExecutionState::Cancelled);
+        assert!(selected.reason.contains("Antigravity stopped emitting"));
     }
 }
