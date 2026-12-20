@@ -2,9 +2,21 @@
   font-family: var(--chariox-ui-font, system-ui);
   color: var(--chariox-ink);
   background: var(--chariox-paper);
+  --cal-0: var(--chariox-status-unread, #2563eb);
+  --cal-1: #0d9488;
+  --cal-2: #d97706;
+  --cal-3: #9333ea;
+  --cal-4: #e11d48;
+  --cal-5: #16a34a;
 }
 :root[data-chariox-theme='dark'] {
   color-scheme: dark;
+  --cal-0: var(--chariox-status-unread, #60a5fa);
+  --cal-1: #2dd4bf;
+  --cal-2: #fbbf24;
+  --cal-3: #c084fc;
+  --cal-4: #fb7185;
+  --cal-5: #4ade80;
 }
 * {
   box-sizing: border-box;
@@ -208,6 +220,7 @@ h1 {
 }
 .date span {
   background: var(--chariox-surface-selected);
+  border-left: 3px solid var(--cal-color, var(--cal-0));
   font-size: 12px;
   width: 100%;
   padding: 3px 6px;
@@ -229,12 +242,24 @@ h2 {
 .event {
   display: block;
   width: 100%;
-  border-left: 3px solid var(--chariox-status-unread);
+  border-left: 3px solid var(--cal-color, var(--cal-0));
   padding: 9px 12px;
   text-align: left;
   margin-bottom: 12px;
   overflow-wrap: anywhere;
   background: var(--chariox-panel);
+}
+.cal-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--cal-color, var(--cal-0));
+  flex-shrink: 0;
 }
 .event small {
   display: block;

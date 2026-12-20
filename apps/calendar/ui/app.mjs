@@ -27,6 +27,10 @@ const sheet = eventSheet(invoke, async (event) => {
   await render();
 });
 const visible = () => calendars.filter((c) => !c.hidden);
+function calendarColor(calendarId) {
+  const index = calendars.findIndex((c) => c.id === calendarId);
+  return 'var(--cal-' + (index >= 0 ? index % 6 : 0) + ')';
+}
 function element(tag, text, cls) {
   const item = document.createElement(tag);
   item.textContent = text;
@@ -58,6 +62,7 @@ function add(start) {
 }
 function eventRow(entry) {
   const row = element('button', entry.title, 'event');
+  row.style.setProperty('--cal-color', calendarColor(entry.calendarId));
   const times = entry.allDay ? 'All day' : clock(entry.startMs) + ' – ' + clock(entry.endMs);
   row.append(
     element('small', [times, entry.location, entry.invited && entry.response].filter(Boolean).join(' · ')),
@@ -115,7 +120,11 @@ function monthGrid(days, events) {
   for (const d of days) {
     const button = dateButton(d);
     button.classList.toggle('outside', d.getMonth() !== selected.getMonth());
-    for (const entry of onDay(d, events).slice(0, 2)) button.append(element('span', entry.title));
+    for (const entry of onDay(d, events).slice(0, 2)) {
+      const chip = element('span', entry.title);
+      chip.style.setProperty('--cal-color', calendarColor(entry.calendarId));
+      button.append(chip);
+    }
     grid.append(button);
   }
 }
@@ -247,12 +256,17 @@ function renderChoices() {
     }
     choices.append(heading);
     for (const c of group) {
-      const label = element('label', c.name);
+      const label = element('label', '');
+      const name = element('span', '', 'cal-name');
+      const swatch = element('span', '', 'swatch');
+      swatch.setAttribute('aria-hidden', 'true');
+      swatch.style.setProperty('--cal-color', calendarColor(c.id));
+      name.append(swatch, document.createTextNode(c.name));
       const box = element('input', '');
       box.type = 'checkbox';
       box.checked = !c.hidden;
       box.onchange = () => setVisibility([c], box.checked);
-      label.append(box);
+      label.append(name, box);
       choices.append(label);
     }
   }
@@ -325,16 +339,56 @@ async function runSearch() {
   }
 }
 el('search').onclick = () => {
+  ++searchSeq;
   searchInput.value = '';
   searchResults.replaceChildren();
   searchStatus.textContent = '';
   searchDialog.showModal();
   searchInput.focus();
 };
+searchDialog.addEventListener('close', () => {
+  ++searchSeq;
+});
 el('searchClose').onclick = () => searchDialog.close();
 searchInput.oninput = () => {
   runSearch();
 };
+const viewModes = ['year', 'month', 'week', 'day', 'list'];
+document.addEventListener('keydown', (event) => {
+  if (event.isComposing || document.querySelector('dialog[open]')) return;
+  if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+  const mod = event.metaKey || event.ctrlKey;
+  const lower = event.key.toLowerCase();
+  if ((mod && lower === 'k') || (!mod && !event.altKey && event.key === '/')) {
+    event.preventDefault();
+    el('search').click();
+    return;
+  }
+  if (mod && !event.shiftKey && lower === 'z') {
+    if (!el('undo').hidden) {
+      event.preventDefault();
+      el('undo').click();
+    }
+    return;
+  }
+  if (mod || event.altKey) return;
+  if (lower === 't') {
+    event.preventDefault();
+    el('today').click();
+  } else if (lower === 'n') {
+    event.preventDefault();
+    el('add').click();
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    move(-1);
+  } else if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    move(1);
+  } else if (event.key >= '1' && event.key <= '5') {
+    event.preventDefault();
+    openDate(selected, viewModes[Number(event.key) - 1]);
+  }
+});
 el('previous').onclick = () => move(-1);
 el('next').onclick = () => move(1);
 el('back').onclick = () => openDate(selected, mode === 'month' ? 'year' : 'month');

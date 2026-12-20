@@ -678,3 +678,121 @@ test('packaged view supports Search navigation, Day/Week current-time line, and 
   assert.match(await page.locator('#period').innerText(), /Mar 18/);
   await page.close();
 });
+
+test('packaged view color-codes calendars and supports desktop keyboard shortcuts', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 10, 0);
+  const remote = {
+    async sync(store) {
+      store.replace(
+        { id: 'work', account: 'Work', name: 'Work', readOnly: false },
+        {
+          full: true,
+          cursor: 'c1',
+          events: [
+            {
+              id: 'work-1',
+              calendarId: 'work',
+              remoteId: 'work-1',
+              revision: 'v1',
+              title: 'Work Standup',
+              startMs: Date.UTC(2030, 0, 2, 11, 0),
+              endMs: Date.UTC(2030, 0, 2, 11, 30),
+              location: '',
+              notes: '',
+              guests: [],
+              reminderMinutes: -1,
+            },
+          ],
+        },
+      );
+    },
+  };
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Personal Errand',
+    startMs: Date.UTC(2030, 0, 2, 13, 0),
+    endMs: Date.UTC(2030, 0, 2, 14, 0),
+  });
+
+  const page = await browser.newPage({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 1280, height: 800 },
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // Distinct calendar colors on Personal vs Work events in Agenda
+  const personalColor = await page
+    .locator('#agenda .event', { hasText: 'Personal Errand' })
+    .evaluate((el) => getComputedStyle(el).borderLeftColor);
+  const workColor = await page
+    .locator('#agenda .event', { hasText: 'Work Standup' })
+    .evaluate((el) => getComputedStyle(el).borderLeftColor);
+  assert.notEqual(personalColor, workColor);
+
+  // Calendar swatches appear in the Calendars drawer
+  await page.click('#calendars');
+  assert.equal(await page.locator('#choices .swatch').count(), 2);
+  await page.click('#done');
+
+  // Keyboard shortcuts: 4 -> Day, 3 -> Week, ArrowRight -> next week, t -> Today, / -> Search
+  await page.keyboard.press('4');
+  await page.locator('#grid.day').waitFor();
+  await page.keyboard.press('3');
+  await page.locator('#grid.week').waitFor();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('t');
+  await page.keyboard.press('2');
+  await page.locator('#grid.month').waitFor();
+  await page.keyboard.press('/');
+  await page.locator('#searchDialog').waitFor({ state: 'visible' });
+  await page.keyboard.type('Standup');
+  await page.locator('#searchResults .event', { hasText: 'Work Standup' }).waitFor();
+  await page.click('#searchClose');
+
+  // Keyboard 'n' opens New Event editor; typing 't' in title does NOT trigger Today shortcut
+  await page.keyboard.press('n');
+  await page.locator('#editor').waitFor({ state: 'visible' });
+  await page.keyboard.type('Tea');
+  assert.equal(await page.inputValue('#title'), 'Tea');
+  await page.click('#cancel');
+
+  // Ctrl+Z triggers Undo when visible
+  await page.locator('#undo').waitFor({ state: 'visible' });
+  await page.keyboard.press('Control+z');
+  await page.locator('#undo').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#agenda .event', { hasText: 'Personal Errand' }).count(), 0);
+  await page.close();
+});
