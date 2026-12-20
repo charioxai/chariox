@@ -766,6 +766,46 @@ for (const device_scale_factor of [1, 2]) test(`MP-10: the still of a closed roo
   assert.equal(await evaluate("window.clicked === 1"), true, "a click on the still reaches the closed content");
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 1449 (figma.com): visible cross-origin child frames must deliver their images ahead of off-screen main-doc
+// NEAR_PX images and off-screen carousel child frames.
+test("Row 1449: in-viewport cross-origin child iframe images materialize ahead of off-screen images and off-screen iframes", () => {
+  const bigSvg = (fill, pad) => `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="${fill}"/><!--${pad.repeat(110000)}--></svg>`;
+  const smallSvg = fill => `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="${fill}"/></svg>`;
+  const docHtml = `<style>body{margin:0;width:3000px;height:2000px}</style>
+    <img src="/off1.svg" style="position:absolute;left:0;top:1050px;width:200px;height:200px">
+    <img src="/off2.svg" style="position:absolute;left:220px;top:1050px;width:200px;height:200px">
+    <iframe src="http://localhost:PORT/off-frame" style="position:absolute;left:2200px;top:10px;width:300px;height:300px;border:0"></iframe>
+    <iframe src="http://localhost:PORT/vis-frame" style="position:absolute;left:20px;top:20px;width:300px;height:300px;border:0"></iframe>`;
+  return mirrored(docHtml, async ({ next, host, subscription_id }) => {
+    await settle(600);
+    const stream = host.mirror.streams.get(subscription_id);
+    let visSlot = null, visResKey = null, firstImgPkt = null;
+    for (let i = 0; i < 6 && !firstImgPkt; i++) {
+      const p = await next(1000);
+      if (!visSlot) {
+        for (const [slot, entry] of stream.frameSlots) {
+          if (entry.child?.frame?.url?.includes('/vis-frame')) visSlot = slot;
+        }
+      }
+      for (const [k, e] of stream.resources) {
+        if (e.slot === visSlot && e.kind === 'image') visResKey = k;
+      }
+      if ((p.resources ?? []).some(r => r.mime_type?.startsWith('image/'))) firstImgPkt = p;
+    }
+    assert(visSlot && visResKey, "visible cross-origin iframe image resource registered");
+    assert(firstImgPkt, "received first image packet");
+    const delivered = (firstImgPkt.resources ?? []).find(r => r.key === visResKey);
+    assert(delivered, `visible child iframe image (${visResKey}) must arrive in the very first image packet, got ${JSON.stringify((firstImgPkt.resources ?? []).map(r => r.key))}`);
+  }, {
+    "/off1.svg": { type: "image/svg+xml", body: bigSvg("#111111", "a") },
+    "/off2.svg": { type: "image/svg+xml", body: bigSvg("#222222", "b") },
+    "/off-frame": { type: "text/html", body: '<!doctype html><body style="margin:0"><img src="/off-frame.svg" width="200" height="200"></body>' },
+    "/off-frame.svg": { type: "image/svg+xml", body: bigSvg("#333333", "c") },
+    "/vis-frame": { type: "text/html", body: '<!doctype html><body style="margin:0"><img src="/vis-frame.svg" width="120" height="120"></body>' },
+    "/vis-frame.svg": { type: "image/svg+xml", body: smallSvg("#11aa44") },
+  }, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" });
+});
+
 test("MP-08/MP-10/MP-11: user keys follow a page-created editor before its mirror packet arrives", () => mirrored(
   '<input id="a"><p id="x">page</p>', async ({ next, evaluate, input }) => {
     const snapshot = await next();

@@ -5075,3 +5075,65 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: materialize() prioritizes in-viewport child-frame images ahead of off-screen main-doc and off-screen child-frame images', async () => {
+  const pngBytes = size => {
+    const header = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+    return Buffer.concat([header, Buffer.alloc(Math.max(0, size - header.length), 0x41)]);
+  };
+  const bodies = new Map([
+    ['https://example.test/main-vp.png', pngBytes(12000)],
+    ['https://example.test/main-offscreen-1.png', pngBytes(120000)],
+    ['https://example.test/main-offscreen-2.png', pngBytes(120000)],
+    ['https://example.test/frame-offscreen.png', pngBytes(30000)],
+    ['https://example.test/frame-visible-small.png', pngBytes(15000)],
+    ['https://example.test/frame-visible-large.png', pngBytes(18000)],
+  ]);
+  const mirror = new Mirror2({
+    host: {
+      browser: { responseBodies: { async read(_world, url) { return bodies.get(url) ?? null; } } },
+    },
+  });
+  const main = { ref: 'main', connection: { send: async () => ({}) }, sessionId: 's0', frame: { id: 'top', loaderId: 'd0' } };
+  const c1 = { ref: 'c1', connection: { send: async () => ({}) }, sessionId: 's1', frame: { id: 'f1', loaderId: 'd1' } };
+  const c2 = { ref: 'c2', connection: { send: async () => ({}) }, sessionId: 's2', frame: { id: 'f2', loaderId: 'd2' } };
+  const c3 = { ref: 'c3', connection: { send: async () => ({}) }, sessionId: 's3', frame: { id: 'f3', loaderId: 'd3' } };
+  mirror.evaluate = async (world, expr) => {
+    if (expr.includes('.loadedCount()')) return 1;
+    if (expr.includes('.frameAreas(')) return { n10: 0, n20: 40000, n30: 120000 };
+    if (expr.includes('.nearImages(0)')) return { near: [['r1', 100, 100]], all: ['r1', 'r2', 'r3'] };
+    if (expr.includes('.nearImages(')) return { near: [['r1', 100, 100], ['r2', 400, 400], ['r3', 400, 400]], all: ['r1', 'r2', 'r3'] };
+    return [];
+  };
+  const frameSlots = new Map([
+    [1, { slot: 1, owner: 'n10', hostSlot: 0, child: c1 }], // off-screen carousel iframe (earlier DOM order!)
+    [2, { slot: 2, owner: 'n20', hostSlot: 0, child: c2 }], // visible smaller hero iframe
+    [3, { slot: 3, owner: 'n30', hostSlot: 0, child: c3 }], // visible larger hero iframe
+  ]);
+  const stream = {
+    issued: 1, movedAt: 0, pageScroll: '0,0', scrollEpoch: 0, loadedCount: 1,
+    frameSlots, frames: new Map([['n10', frameSlots.get(1)], ['n20', frameSlots.get(2)], ['n30', frameSlots.get(3)]]),
+    resources: new Map([
+      ['r2', { key: 'r2', slot: 0, kind: 'image', url: 'https://example.test/main-offscreen-1.png', state: 'new', tries: 0, sent: false }],
+      ['r3', { key: 'r3', slot: 0, kind: 'image', url: 'https://example.test/main-offscreen-2.png', state: 'new', tries: 0, sent: false }],
+      ['r1', { key: 'r1', slot: 0, kind: 'image', url: 'https://example.test/main-vp.png', state: 'new', tries: 0, sent: false }],
+      ['r1000001', { key: 'r1000001', slot: 1, kind: 'image', url: 'https://example.test/frame-offscreen.png', state: 'new', tries: 0, sent: false }],
+      ['r2000001', { key: 'r2000001', slot: 2, kind: 'image', url: 'https://example.test/frame-visible-small.png', state: 'new', tries: 0, sent: false }],
+      ['r3000001', { key: 'r3000001', slot: 3, kind: 'image', url: 'https://example.test/frame-visible-large.png', state: 'new', tries: 0, sent: false }],
+    ]),
+  };
+  const pkt1 = await mirror.materialize(main, stream, null, 1);
+  const keys1 = pkt1.map(r => r.key);
+  assert.deepEqual(
+    keys1.slice(0, 3),
+    ['r1', 'r3000001', 'r2000001'],
+    `expected in-viewport main image + largest/smaller visible child frames before off-screen images, got ${JSON.stringify(keys1)}`,
+  );
+  assert.equal(stream.resources.get('r3000001').sent, true, 'largest visible child frame delivered whole in pkt 1');
+  assert.equal(stream.resources.get('r2000001').sent, true, 'second visible child frame delivered whole in pkt 1');
+  // Subsequent packet drains off-screen main and off-screen child frame cleanly.
+  const pkt2 = await mirror.materialize(main, stream, null, 1);
+  const pkt3 = await mirror.materialize(main, stream, null, 1);
+  const allDelivered = new Set([...keys1, ...pkt2.map(r => r.key), ...pkt3.map(r => r.key)]);
+  assert.equal(allDelivered.has('r1000001'), true, 'off-screen child frame still drains on later packet');
+});

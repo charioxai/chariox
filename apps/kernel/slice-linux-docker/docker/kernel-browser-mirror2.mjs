@@ -1303,6 +1303,25 @@ export class Mirror2 {
   // A URL a stylesheet merely mentions waits until the page loads it.
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
+  async visibleFrameSlots(main, stream, slots) {
+    const rootOf = new Map(), owners = new Set();
+    for (const slot of slots) {
+      let entry = stream.frameSlots?.get(slot), depth = 0;
+      while (entry?.hostSlot && depth++ < 16) entry = stream.frameSlots.get(entry.hostSlot);
+      if (!entry || entry.hostSlot || !entry.owner) continue;
+      rootOf.set(slot, entry.owner);
+      owners.add(entry.owner);
+    }
+    if (!owners.size) return new Map();
+    const raw = await this.evaluate(main, `${main.ref}.frameAreas(${JSON.stringify([...owners])})`).catch(() => null);
+    const out = new Map();
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [slot, owner] of rootOf) {
+      const area = Number(raw[owner]);
+      if (Number.isFinite(area) && area > 0) out.set(slot, area);
+    }
+    return out;
+  }
   async materialize(main, stream, kind, drained) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
     let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
@@ -1310,15 +1329,38 @@ export class Mirror2 {
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
     const out = [];
+    const dueFor = (slot, pass) => [...stream.resources.values()].filter(entry =>
+      (entry.slot ?? 0) === slot && (pass ? entry.kind === pass : entry.kind !== 'font') &&
+      (entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts));
+    const runSlot = async (slot, pass, viewportOnly = false) => {
+      const remaining = this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
+      if (remaining <= 0) return false;
+      const world = worlds.get(slot);
+      if (!world) return true;
+      const due = dueFor(slot, pass);
+      if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream, viewportOnly));
+      return this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0) > 0;
+    };
     // All document fonts precede images, including a child document's fonts
     // when main-document images alone would consume the whole packet budget.
     for (const pass of kind ? [kind] : ['font', null]) {
-     for (const [slot, world] of worlds) {
-      const remaining = this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
-      if (remaining <= 0) return out;
-      const due = [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && (pass ? entry.kind === pass : entry.kind !== 'font') && (entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts));
-      if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream));
-     }
+      if (pass === null && worlds.size > 1) {
+        const childSlots = [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, null).length > 0);
+        if (childSlots.length) {
+          const areas = await this.visibleFrameSlots(main, stream, childSlots);
+          const visible = childSlots.filter(slot => (areas.get(slot) ?? 0) > 0).sort((a, b) => (areas.get(b) - areas.get(a)) || (a - b));
+          if (visible.length) {
+            const offscreen = childSlots.filter(slot => !(areas.get(slot) > 0));
+            // In-viewport main images and in-viewport child frames precede off-screen NEAR_PX main images and off-screen carousel frames.
+            if (!await runSlot(0, null, true)) return out;
+            for (const slot of visible) if (!await runSlot(slot, null, false)) return out;
+            if (!await runSlot(0, null, false)) return out;
+            for (const slot of offscreen) if (!await runSlot(slot, null, false)) return out;
+            continue;
+          }
+        }
+      }
+      for (const slot of worlds.keys()) if (!await runSlot(slot, pass, false)) return out;
     }
     return out;
   }
@@ -1347,22 +1389,24 @@ export class Mirror2 {
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
-  async materializeWorld(world, due, slot, budget, stream) {
+  async materializeWorld(world, due, slot, budget, stream, viewportOnly = false) {
     // Top-document element images: near the view first; the rest wait.
     const fontsFirst = (a, b) => Number(b.kind === 'font') - Number(a.kind === 'font');
     due = [...due].sort(fontsFirst);
     let near = null, moving = false, stamp = null;
+    const stampKey = viewportOnly ? 'vpNearStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
       // an idle long poll does not walk the page's images twice a second.
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
-      if (stamp === stream.nearStamp) return [];
-      const view = await this.evaluate(world, `${world.ref}.nearImages(${NEAR_PX})`);
+      const margin = viewportOnly ? 0 : NEAR_PX;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${margin}`;
+      if (stamp === stream[stampKey]) return [];
+      const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       near = new Map(view.near.map(([key, width, height]) => [key, [width, height]])); const elements = new Set(view.all);
-      due = due.filter(entry => !elements.has(entry.key) || near.has(entry.key)).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
+      due = due.filter(entry => viewportOnly ? (entry.kind === 'font' || near.has(entry.key)) : (!elements.has(entry.key) || near.has(entry.key))).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
-    if (!due.length) { if (stamp) stream.nearStamp = stamp; return []; }
+    if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }
     // A completed response already proves the exact frame/document fetched
     // its bytes. Ask the renderer only on the existing fallback cache miss.
     let loaded;
