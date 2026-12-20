@@ -576,13 +576,30 @@ export function orderedModelVariants(variants: string[]): string[] {
 
 const modelWords: Readonly<Record<string, string>> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", qwen: "Qwen", kimi: "Kimi", claude: "Claude", gemini: "Gemini" }
 
-/** A model id in the words a person uses: claude-haiku-5-5 is "Haiku 5.5", gpt-0-demo is "GPT-0 Demo", opencode-go/deepseek-v4.1-flash is "DeepSeek V4.1 Flash". */
+function formatModelWord(word: string): string {
+  const lower = word.toLowerCase()
+  return modelWords[lower] ?? (/^v?\d/i.test(word) ? word.toUpperCase() : `${word[0]!.toUpperCase()}${word.slice(1)}`)
+}
+
+/** A model id in the words a person uses: claude-haiku-5-5 is "Haiku 5.5", claude-fable-5 is "Fable 5", gpt-0-demo is "GPT-0 Demo", opencode-go/deepseek-v4.1-flash is "DeepSeek V4.1 Flash". */
 export function modelDisplayName(modelId: string): string {
   const leaf = modelId.trim().split("/").at(-1) ?? ""
-  const claude = /^claude-([a-z]+)-(\d+)-(\d+)(?:-\d{8})?$/.exec(leaf)
-  if (claude) return `${claude[1]![0]!.toUpperCase()}${claude[1]!.slice(1)} ${claude[2]}.${claude[3]}`
+  const claude = /^claude-([a-z]+)-(\d{1,3})(?:[.-](\d{1,3}))?(?:-\d{8})?(?:-([a-z][a-z0-9-]*))?$/i.exec(leaf)
+  if (claude) {
+    const family = `${claude[1]![0]!.toUpperCase()}${claude[1]!.slice(1).toLowerCase()}`
+    const version = claude[3] ? `${claude[2]}.${claude[3]}` : claude[2]!
+    const suffix = claude[4] ? ` ${claude[4].split("-").filter(Boolean).map(formatModelWord).join(" ")}` : ""
+    return `${family} ${version}${suffix}`
+  }
+  const legacyClaude = /^claude-(\d{1,3})(?:[.-](\d{1,3}))?-([a-z]+)(?:-\d{8})?(?:-([a-z][a-z0-9-]*))?$/i.exec(leaf)
+  if (legacyClaude) {
+    const family = `${legacyClaude[3]![0]!.toUpperCase()}${legacyClaude[3]!.slice(1).toLowerCase()}`
+    const version = legacyClaude[2] ? `${legacyClaude[1]}.${legacyClaude[2]}` : legacyClaude[1]!
+    const suffix = legacyClaude[4] ? ` ${legacyClaude[4].split("-").filter(Boolean).map(formatModelWord).join(" ")}` : ""
+    return `${family} ${version}${suffix}`
+  }
   const words = leaf.split("-").filter(Boolean)
   if (!words.length) return modelId
-  return words.map(word => modelWords[word] ?? (/^v?\d/.test(word) ? word.toUpperCase() : `${word[0]!.toUpperCase()}${word.slice(1)}`))
+  return words.map(formatModelWord)
     .reduce((text, word, index) => index === 0 ? word : /^\d/.test(word) && /^[A-Z]+$/.test(text.split(" ").at(-1)!) ? `${text}-${word}` : `${text} ${word}`, "")
 }
