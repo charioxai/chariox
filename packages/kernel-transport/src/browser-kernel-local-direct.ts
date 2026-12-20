@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { acceptDirectRenewal, renewDirect, type DirectRenewal } from "./browser-kernel-direct-renew.js"
+import type { BrowserLeaseCredentials } from "./local-lease.js"
 import { requestLocalBrowserAuthorization, LocalDirectSecurityError } from "./browser-kernel-local-relay-request.js"
 import {
   directSpeedDemotionCooldownMs,
@@ -84,6 +86,7 @@ export type OpenLocalSocketInput = Omit<OpenBrowserKernelWebSocketInput, "relayU
 type LocalLease = {
   readonly socket: WebSocket
   readonly grant: LocalDirectGrant
+  readonly signedRenewal: boolean
   readonly input: OpenLocalSocketInput
   readonly keypair: RelayKeypair
   sequence: number
@@ -93,7 +96,7 @@ type LocalLease = {
 
 type KernelLease = {
   readonly keeper: LocalBrowserLeaseKeeper<LocalLease>
-  token: { readonly relayToken: Promise<string>; readonly requestedAtMs: number } | null
+  token: { readonly credentials: Promise<BrowserLeaseCredentials>; readonly requestedAtMs: number } | null
 }
 
 type KernelState = {
@@ -121,8 +124,8 @@ export class BrowserKernelLocalDirect {
 
   constructor(private readonly deps: {
     readonly bindingKeypair: (targetRef?: string | null) => Promise<RelayKeypair>
-    /** A 30-second Cloud relay token for local lease admission and renewal. */
-    readonly requestLease?: (target: RelayTarget) => Promise<{ readonly relayToken: string }>
+    /** The admission token and, for configured issuers, a signed renewal. */
+    readonly requestLease?: (target: RelayTarget) => Promise<BrowserLeaseCredentials>
     readonly storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null
     readonly origin?: () => string
     readonly userAgent?: () => string
@@ -135,7 +138,7 @@ export class BrowserKernelLocalDirect {
     readonly pageVisible?: () => boolean
   }) {}
 
-  /** A hidden page keeps no direct carrier (each lease renewal costs a relay connection); Direct only keeps it regardless. */
+  /** A hidden page releases automatic direct carriers. Direct only keeps them. */
   wantsDirect(kernelRef: string): boolean {
     return this.directOnly(kernelRef) || (this.deps.pageVisible ?? (() => globalThis.document?.visibilityState !== "hidden"))()
   }
@@ -235,7 +238,7 @@ export class BrowserKernelLocalDirect {
     const openSocket = this.deps.openRelaySocket ?? openBrowserKernelWebSocket
     try {
       const keypair = await this.deps.bindingKeypair(kernelRef)
-      const relayToken = this.deps.requestLease ? await this.leaseToken(kernelRef, input.target) : input.relayToken
+      const relayToken = this.deps.requestLease ? (await this.leaseCredentials(kernelRef, input.target)).relayToken : input.relayToken
       for (const relayUrl of input.relayUrls) {
         let socket: WebSocket | null = null
         let daemonPublicKey: string | null = null
@@ -332,6 +335,7 @@ export class BrowserKernelLocalDirect {
             this.cooldown(state)
           },
           setTimeout: this.deps.setTimeout,
+          clearTimeout: this.deps.clearTimeout,
         }),
       }
       this.leases.set(kernelRef, lease)
@@ -340,20 +344,33 @@ export class BrowserKernelLocalDirect {
   }
 
   /** One Cloud lease token serves every lane, client and renewal of a kernel. */
-  private leaseToken(kernelRef: string, target: RelayTarget): Promise<string> {
+  private leaseCredentials(kernelRef: string, target: RelayTarget): Promise<BrowserLeaseCredentials> {
     const lease = this.lease(kernelRef)
     if (!lease.token || lease.token.requestedAtMs + leaseTokenReuseMs < this.nowMs()) {
-      const token = { relayToken: this.deps.requestLease!(target).then((reply) => reply.relayToken), requestedAtMs: this.nowMs() }
-      token.relayToken.catch(() => { if (lease.token === token) lease.token = null })
+      const token = { credentials: this.deps.requestLease!(target), requestedAtMs: this.nowMs() }
+      token.credentials.catch(() => { if (lease.token === token) lease.token = null })
       lease.token = token
     }
-    return lease.token.relayToken
+    return lease.token.credentials
   }
 
-  /** Renews a kernel's leases over one relay lane; returns those the kernel refused. */
+  /** A signed lease travels on each open channel. Return only the sockets that failed. */
   private async renewLeases(kernelRef: string, leases: readonly LocalLease[]): Promise<readonly LocalLease[]> {
+    const { relayToken, directLease } = await this.leaseCredentials(kernelRef, leases[0]!.input.target)
+    // Renewal mode belongs to the admission. Losing the issuer cannot
+    // authorize switching a signed session back to the relay.
+    if (directLease !== undefined) {
+      const accepted = await Promise.all(leases.map(lease => lease.signedRenewal && renewDirect(lease, directLease)))
+      return leases.filter((_, index) => !accepted[index])
+    }
+    const unsigned = leases.filter(lease => !lease.signedRenewal)
+    if (!unsigned.length) return leases
+    const refused = await this.renewViaRelay(unsigned, relayToken)
+    return leases.filter(lease => lease.signedRenewal || refused.includes(lease))
+  }
+
+  private async renewViaRelay(leases: readonly LocalLease[], relayToken: string): Promise<readonly LocalLease[]> {
     const { input, keypair } = leases[0]!
-    const relayToken = await this.leaseToken(kernelRef, input.target)
     // Every attempt, including each relay failover, spends its sequence: a
     // retry after a lost response must not look like a replay whether or not
     // the kernel applied it.
@@ -393,7 +410,7 @@ export class BrowserKernelLocalDirect {
       // and prove direct in parallel. Direct-only and active local epochs ignore this.
       input.onDiscoveryPending?.()
       const keypair = await this.deps.bindingKeypair(kernelRef)
-      const relayToken = await this.leaseToken(kernelRef, input.target)
+      const { relayToken, directLease } = await this.leaseCredentials(kernelRef, input.target)
       offer = await (this.deps.createDataChannelOffer ?? createDataChannelOffer)(resolveRelayIceServers(input.relayUrls, input.iceServers))
       const grant = await this.mintGrant({ ...input, relayToken }, keypair, offer.sdp)
       input.signal?.throwIfAborted()
@@ -402,7 +419,7 @@ export class BrowserKernelLocalDirect {
       const socket = await this.adoptCarrier(input, keypair, grant, state, new DataChannelSocket(offer.peer, offer.channel) as unknown as WebSocket)
       if (!socket) { offer.peer.close(); return null }
       if (input.signal?.aborted) { socket.close(); return null }
-      this.lease(kernelRef).keeper.add({ socket, grant, input, keypair, sequence: 1, expiresAtMs: grant.expiresAtMs, lifetimeMs: grant.lifetimeMs })
+      this.lease(kernelRef).keeper.add({ socket, grant, input, keypair, signedRenewal: directLease !== undefined, sequence: 1, expiresAtMs: grant.expiresAtMs, lifetimeMs: grant.lifetimeMs })
       state.cooldownMs = 0
       state.proven = true
       this.setStatus(state, "local")
@@ -519,7 +536,11 @@ export class BrowserKernelLocalDirect {
             onMessage: (data, receivedAt) => {
               // A kernel close frame retires the epoch and aborts this signal
               // before the WebSocket close event. Record recovery first.
-              const close = input.signal?.aborted ? null : parseFrame<RelayCloseFrame>(data)
+              const close = input.signal?.aborted ? null : parseFrame<RelayCloseFrame | DirectRenewal>(data)
+              if (close?.kind === "direct_renewed") {
+                acceptDirectRenewal(socket, close)
+                return
+              }
               if (close?.kind === "close") {
                 if (close.kernel_reload === true) state.kernelReloadUntilMs = this.nowMs() + kernelReloadWindowMs
                 else this.cooldown(state)

@@ -1087,3 +1087,59 @@ test("hiding the page during grant minting drops the direct offer without coolin
   assert.equal(h.direct.retryDelayMs("daemon-1"), 0)
   assert.equal(h.peers[0]?.closed, true)
 })
+
+test("signed browser renewal travels on the open channel and a new lane keeps its shorter deadline", async () => {
+  const h = await Harness.create({ requestLease: async () => ({ relayToken: "lease-token", directLease: "signed-proof" }) })
+  const received: unknown[] = []
+  const open = h.open({ localDaemonProtocolVersion: 1044, onMessage: frame => received.push(frame) })
+  await h.answerGrant()
+  const channel = await h.answerHandshake()
+  const first = await open
+  assert.ok(first)
+  h.runTimer(leaseRenewalDelayMs)
+  await waitFor(() => channel.frames().length === 2 || h.relaySockets.length > 1)
+  assert.equal(h.relaySockets.length, 1, "renewal must leave the relay disconnected")
+  assert.deepEqual(channel.frames()[1], { kind: "direct_renew", proof: "signed-proof", sequence: 1 })
+  channel.receive({ kind: "direct_renewed", next_sequence: 2, expires_at_ms: h.now + 300_000, expires_in_ms: 300_000 })
+  await waitFor(() => h.timers.some(timer => timer.delayMs === 290_000))
+  assert.deepEqual(received, [])
+  const other = h.open({ localDaemonProtocolVersion: 1044 })
+  await h.answerGrant()
+  await h.answerHandshake({ channelIndex: 1 })
+  const second = await other
+  assert.ok(second)
+  assert.deepEqual(h.timers.map(timer => timer.delayMs), [leaseRenewalDelayMs])
+  first.close()
+  second.close()
+})
+
+test("a signed renewal with the wrong acknowledgement retires only its channel", async () => {
+  const h = await Harness.create({ requestLease: async () => ({ relayToken: "lease-token", directLease: "signed-proof" }) })
+  const open = h.open({ localDaemonProtocolVersion: 1044 })
+  await h.answerGrant()
+  const channel = await h.answerHandshake()
+  const socket = await open
+  assert.ok(socket)
+  h.runTimer(leaseRenewalDelayMs)
+  await waitFor(() => channel.frames().length === 2)
+  channel.receive({ kind: "direct_renewed", next_sequence: 3, expires_at_ms: h.now + 300_000, expires_in_ms: 300_000 })
+  await waitFor(() => socket.readyState !== WebSocket.OPEN)
+  assert.equal(h.relaySockets.length, 1)
+})
+
+test("losing signed renewal authority closes the screen without sending a relay request", async () => {
+  let signed = true
+  const h = await Harness.create({
+    requestLease: async () => ({ relayToken: "lease-token", ...(signed ? { directLease: "signed-proof" } : {}) }),
+  })
+  const open = h.open({ localDaemonProtocolVersion: 1044 })
+  await h.answerGrant()
+  await h.answerHandshake()
+  const socket = await open
+  assert.ok(socket)
+  signed = false
+  h.runTimer(leaseRenewalDelayMs)
+  await waitFor(() => socket.readyState !== WebSocket.OPEN || h.relaySockets.length > 1)
+  assert.equal(h.relaySockets.length, 1)
+  assert.notEqual(socket.readyState, WebSocket.OPEN)
+})
