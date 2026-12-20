@@ -461,3 +461,64 @@ async fn unreadable_initial_settings_and_unsaved_grants_stay_off() {
     };
     assert!(!location.enabled && !location.allow_agents && location.issue.is_none());
 }
+
+#[tokio::test]
+async fn retrying_off_persists_both_denials_across_restart_without_granting_access() {
+    use LocationCommand::*;
+    for device_off in [false, true] {
+        let dir = TestTempDir::new("location-retry-off");
+        let bus = crate::device::test_bus::PrivateBus::start(dir.path(), "system");
+        let (_modem, flags) = serve(&bus, None).await;
+        let service = enabled_service(&bus, dir.path()).await;
+        live_run(&service).await;
+        let tmp = service
+            .environment
+            .settings_dir
+            .join(format!("{SWITCH}.tmp"));
+        let deny = if device_off {
+            SetEnabled { enabled: false }
+        } else {
+            SetAgents { allowed: false }
+        };
+        let agent = Some("Assistant".to_owned());
+        tokio::fs::create_dir(&tmp).await.unwrap();
+        assert!(service.location_for(deny.clone(), None).await.is_err());
+        assert_eq!(flags.load(Ordering::SeqCst), 1);
+        assert!(service
+            .location_for(Track { offset: 0 }, agent.clone())
+            .await
+            .is_err());
+        tokio::fs::remove_dir(&tmp).await.unwrap();
+        let DeviceResult::Location { location } = service.location_for(deny, None).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(location.issue.is_none() && !location.in_use);
+        assert!(location.points.is_empty() && location.track.is_none());
+        assert_eq!(location.enabled, !device_off);
+        assert_eq!(location.allow_agents, device_off);
+        assert!(service
+            .location_for(Track { offset: 0 }, agent.clone())
+            .await
+            .is_err());
+        assert_eq!(
+            service.location_for(Summary {}, None).await.is_ok(),
+            !device_off
+        );
+        drop(service);
+        let restarted = DeviceServices::new(bus.environment(dir.path()));
+        let DeviceResult::Location { location } =
+            restarted.location_for(Status {}, None).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(location.enabled, !device_off);
+        assert_eq!(location.allow_agents, device_off);
+        assert!(location.issue.is_none() && !location.in_use);
+        assert!(restarted
+            .location_for(Start { interval_s: 1 }, agent)
+            .await
+            .is_err());
+        assert_eq!(flags.load(Ordering::SeqCst), 1);
+    }
+}
