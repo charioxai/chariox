@@ -2,7 +2,7 @@
 import { kernelAccessRequester, type KernelAccessRequester } from "./kernel-access-requester.js"
 import { appInstallFromWire, type AppInstallPrompt } from "./app-install.js"
 export const multidomainMinimumProtocol = 443
-import { kernelAccessRequesterMinimumProtocolVersion, kernelAccessTermMinimumProtocolVersion, kernelAccessMinimumProtocolVersion, kernelScopedAccessMinimumProtocolVersion, kernelSudoMinimumProtocolVersion, supportsKernelAccessProtocol } from "./kernel-access-protocol.js"
+import { kernelAccessRequesterMinimumProtocolVersion, kernelAccessTermMinimumProtocolVersion, kernelAccessMinimumProtocolVersion, kernelScopedAccessMinimumProtocolVersion, kernelSudoMinimumProtocolVersion, supportsKernelAccessProtocol } from "@chariox/kernel-transport/kernel-access-protocol"
 /** The wire feed was introduced at mapped KA protocol403; this client needs412.
  * Every passkey prompt is a kernel-owned pending
  * interaction, projected as a popup to every terminal connected as its owner,

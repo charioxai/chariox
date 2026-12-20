@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { SessionHistoryOutlineTurn, SessionHistoryOutlineTurnDelta, SessionHistoryPageEntry } from "./history-requests.js"
+import type { SessionHistoryOutlineTurn, SessionHistoryOutlineTurnDelta, SessionHistoryPageEntry } from "@chariox/kernel-transport/session-history-requests"
 
 function sameArray<T>(previous: readonly T[] | undefined, next: readonly T[]): previous is readonly T[] {
   if (!Array.isArray(previous) || previous.length !== next.length) return false

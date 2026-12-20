@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { RoomBrowserBinding, RoomEnvironmentSnapshot } from "@chariox/terminal-domain"
+import type { RoomBrowserBinding } from "./room-display-types.js"
+import type { RoomEnvironmentSnapshot } from "./room-environment-requests.js"
 import { RoomBrowserControl, RoomBrowserPage } from "./room-browser-page.js"
 
 test("RoomBrowserControl and RoomBrowserPage avoid JSON.stringify and double tab/owner scans", () => {

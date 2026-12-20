@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import type { KernelResourceWatch, KernelResourceRefusal } from "@chariox/kernel-transport/kernel-resource-types"
+export type { KernelResourceWatch, KernelResourceRefusal } from "@chariox/kernel-transport/kernel-resource-types"
 // The domain layer reaches kernels only through these ports. The browser
-// implements them over the relay transport in apps/web/src/kernel/; a desktop
-// app or a direct connection implements the same contract.
+// uses the shared transport. Desktop and direct connections use the same contract.
 
 /** The kernel's own stable identity, not the relay target that reaches it. */
 export type KernelId = string & { readonly __brand: "KernelId" }
@@ -88,21 +89,6 @@ export async function detachFromSession(link: KernelLink, attachmentId: string, 
   } catch (error) {
     if ((error as { readonly code?: unknown }).code !== attachmentNotFound) throw error
   }
-}
-
-/** One resource a window shows on the kernel resource feed, with the revision of the copy this client holds. */
-export interface KernelResourceWatch {
-  readonly resource: string
-  readonly params: Readonly<Record<string, unknown>>
-  readonly known_revision: string | null
-}
-
-/** A watch the kernel will not answer (unknown resource, bad params, or one the caller may not read). */
-export interface KernelResourceRefusal {
-  readonly resource: string
-  readonly params: unknown
-  readonly code: string
-  readonly message: string
 }
 
 /** The session id the kernel resource feed's transport notes carry. */

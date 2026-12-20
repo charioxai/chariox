@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import type { RoomBrowserBinding, RoomBrowserRegion, RoomEnvironmentSnapshot } from "@chariox/terminal-domain"
+import type { RoomBrowserBinding, RoomBrowserRegion } from "./room-display-types.js"
+import type { RoomEnvironmentSnapshot } from "./room-environment-requests.js"
 
 /** Native content bounds are desktop physical pixels; the crop remains document CSS pixels. */
 export type RoomBrowserPresentation = {
@@ -47,7 +48,7 @@ export function readRoomBrowserPresentation(response:unknown,binding:RoomBrowser
 }
 
 /** Pointer input starts in document CSS; only the fresh admitted measurement maps it onto the Room desktop. */
-export function roomBrowserAction(input:import("@chariox/kernel-client/kernel-browser").KernelBrowserInput,presentation:RoomBrowserPresentation,environment:RoomEnvironmentSnapshot):import("@chariox/terminal-domain").RoomEnvironmentHumanAction {
+export function roomBrowserAction(input:import("@chariox/kernel-client/kernel-browser").KernelBrowserInput,presentation:RoomBrowserPresentation,environment:RoomEnvironmentSnapshot):import("./room-environment-requests.js").RoomEnvironmentHumanAction {
   if(input.kind==="text")return{kind:"keyboard_text",text:input.text}
   if(input.kind==="key"){
     const modifiers=input.modifiers??0

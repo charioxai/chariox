@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import type { ResponsibleTarget } from "@chariox/kernel-transport/workflow-requests"
+export type { ResponsibleTarget } from "@chariox/kernel-transport/workflow-requests"
 // Who a workflow's runs need: the person, or one agent. The kernel owns the field; the web reads it from the Room's
 // workflow summary and changes it only with `SetWorkflowResponsible`.
 import { isRecord, text } from "../data/sanitize.js"
@@ -6,11 +8,6 @@ import { isRecord, text } from "../data/sanitize.js"
 export type WorkflowResponsible =
   | { readonly kind: "person" }
   | { readonly kind: "agent"; readonly kernel_id: string; readonly room_id: string; readonly agent_id: string; readonly label: string }
-
-/** What a person picks: the kernel fills in the label. */
-export type ResponsibleTarget =
-  | { readonly kind: "person" }
-  | { readonly kind: "agent"; readonly kernel_id: string; readonly room_id: string; readonly agent_id: string }
 
 /** The kernel set the responsible back to the person because the agent or its machine is gone for good. */
 export interface ResponsibleNotice {

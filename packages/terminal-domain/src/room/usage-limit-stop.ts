@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+export type { UsageLimitAction } from "@chariox/kernel-transport/agent-configuration"
 // An agent a provider usage limit stopped, as the kernel keeps it on the agent record (`usage_limit_stop`).
 import { providerAccountAdmissionBlocked, providerAccountProfilesForProvider } from "../launch/account-options.js"
 import type { ProviderAccountProfile } from "../provider-accounts/types.js"
@@ -18,13 +19,6 @@ export interface RoomUsageLimit {
   readonly resumesAtMs: number | null
   readonly decision: { readonly state: "asking" } | { readonly state: "armed"; readonly atMs: number } | { readonly state: "declined" }
 }
-
-/** The decision a person sends for a stop (`UpdateAgentConfig.usage_limit`). */
-export type UsageLimitAction =
-  | { readonly action: "resume_when_back" }
-  | { readonly action: "not_now" }
-  | { readonly action: "cancel" }
-  | { readonly action: "continue_on"; readonly account_profile: string }
 
 const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
 const text = (value: unknown): string => typeof value === "string" ? value : ""

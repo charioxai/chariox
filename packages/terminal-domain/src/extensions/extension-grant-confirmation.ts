@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ExtensionKind } from "../requests/extension-requests.js"
+import type { ExtensionKind } from "@chariox/kernel-transport/extension-requests"
 
 export type ExtensionGrantConfirmation = {
   readonly kind: ExtensionKind

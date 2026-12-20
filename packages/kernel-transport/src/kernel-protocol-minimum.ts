@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The oldest kernel this web can open a machine on, and what a kernel older than that looks like to the link.
 
 /** Protocol 1023 names the Room's agent work as work (`ListFinishedRoomWork` answers `FinishedRoomWork`, `agent_work` rows carry

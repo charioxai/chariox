@@ -6,7 +6,7 @@ import type { KernelSocketLane } from "./browser-kernel-request-correlation.js"
 import type { OpenBrowserKernelWebSocketInput } from "./browser-kernel-socket-connector.js"
 import { BrowserKernelSocketLifecycle } from "./browser-kernel-socket-lifecycle.js"
 import { BrowserKernelRenewalDeniedError } from "./browser-kernel-bootstrap-state.js"
-import { clearKernelTargetAway, isKernelTargetAway } from "@chariox/terminal-domain"
+import { clearKernelTargetAway, isKernelTargetAway } from "./kernel-target-away.js"
 import { KernelTargetPresence } from "./browser-kernel-target-presence.js"
 
 test("socket lifecycle refreshes bootstrap and opens lane sockets", async () => {

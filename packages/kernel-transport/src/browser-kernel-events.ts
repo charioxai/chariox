@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { KernelEventContext } from "./browser-kernel-subscriptions.js"
 import type { KernelSocketLane } from "./browser-kernel-request-correlation.js"
-import type { SliceRecord } from "@chariox/terminal-domain"
+import type { SliceRecord } from "./slice-requests.js"
 import type { ProviderAccountSummary, ProviderCatalog, RuntimeProject, RuntimeSessionSummary, InventorySnapshot } from "./runtime-types.js"
 
 export type KernelEvent =
   | { readonly event: "kernel_browser_frame"; readonly subscription_id: string; readonly frame: Record<string, unknown> }
-  | {readonly event:"skills_changed";readonly session_id:string;readonly change:import("@chariox/terminal-domain").SkillCatalogEvent}
+  | {readonly event:"skills_changed";readonly session_id:string;readonly change:import("@chariox/kernel-client/kernel-types-skills-v2").SkillCatalogEvent}
   | { readonly event: "terminal_output"; readonly records: readonly Record<string, unknown>[] }
   | { readonly event: "runtime_notices"; readonly notices: readonly Record<string, unknown>[] }
   | { readonly event: "assistant_message_completed"; readonly [key: string]: unknown }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { RoomBrowserRegion, RoomEnvironmentSnapshot } from "@chariox/terminal-domain"
+import type { RoomBrowserRegion } from "./room-display-types.js"
+import type { RoomEnvironmentSnapshot } from "./room-environment-requests.js"
 import { readRoomBrowserPresentation, roomBrowserAction } from "./room-browser-presentation.js"
 
 test("readRoomBrowserPresentation and roomBrowserAction avoid find/every/join array allocations", () => {

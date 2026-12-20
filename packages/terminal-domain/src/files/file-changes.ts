@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { kernelResourcesSentinel, type KernelLink } from "../platform/kernel-link.js"
-import { retryDelayAfter, withRetryJitter } from "../platform/retry-delays.js"
+import { retryDelayAfter, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { parseStat, statRequest } from "./requests.js"
 
 /** A link that is still connecting, ready or winning its own connection back; any other state is final for that link. */

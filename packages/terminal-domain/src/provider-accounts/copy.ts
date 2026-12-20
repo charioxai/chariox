@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copying a provider login from another of the person's kernels, and unlocking this kernel's Vault first when the copy needs it.
-import { getCredentialVaultStatusRequest } from "../requests/extension-requests.js"
+import { getCredentialVaultStatusRequest } from "@chariox/kernel-transport/extension-requests"
 import { parseVaultUnlockOptions, type VaultUnlockDuration, type VaultUnlockOptions, type VaultUnlockSurface } from "../vault/unlock-duration.js"
 import type { ProviderAccountRequestPort } from "./types.js"
 

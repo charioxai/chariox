@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { requestableAgentAlias } from "@chariox/terminal-domain"
+import { requestableAgentAlias } from "./agent-spawn.js"
 
-export { requestableAgentAlias, spawnAgentRequest } from "@chariox/terminal-domain"
+export { requestableAgentAlias, spawnAgentRequest } from "./agent-spawn.js"
 export type SpawnAgentBatchItem = {
   readonly provider?: string | null
   readonly accountProfile?: string | null
@@ -114,7 +114,7 @@ export function aliasSessionRequest(sessionId: string, alias: string) {
   }
 }
 
-export { updateAgentConfigRequest, updateAgentProfileRequest } from "@chariox/terminal-domain"
+export { updateAgentConfigRequest, updateAgentProfileRequest } from "./agent-configuration.js"
 
 export type AgentSubstituteAction =
   | {
@@ -165,7 +165,7 @@ export function focusAgentRequest(sessionId: string, agentId: string) {
   }
 }
 
-export { acknowledgeAgentOutputSeenRequest } from "@chariox/terminal-domain"
+export { acknowledgeAgentOutputSeenRequest } from "./agent-output.js"
 
 export function listMetaagentEventsRequest(
   sessionId: string,

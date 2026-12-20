@@ -2,7 +2,7 @@
 import type {
   AgentExtensionGrant,
   ExtensionKind,
-} from "../requests/extension-requests.js"
+} from "@chariox/kernel-transport/extension-requests"
 
 export function readAgentExtensionGrants(agent: unknown): AgentExtensionGrant[] {
   if (!agent || typeof agent !== "object") {

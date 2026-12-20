@@ -2,7 +2,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {readRoomBrowserPresentation} from "./room-browser-presentation.js"
-import type {RoomBrowserRegion,RoomEnvironmentSnapshot} from "@chariox/terminal-domain"
+import type { RoomBrowserRegion } from "./room-display-types.js"
+import type { RoomEnvironmentSnapshot } from "./room-environment-requests.js"
 const binding={session_id:"room",environment_id:"environment"}
 const region={tab_id:"tab",generation:5,document_id:"browser-doc",viewport_width:1280,viewport_height:800} as RoomBrowserRegion
 const environment={...binding,runtime_generation:7,viewport:{revision:0,desktop_pixel_width:1600,desktop_pixel_height:1200},tabs:[{tab_id:"tab",document_revision:9}]} as unknown as RoomEnvironmentSnapshot

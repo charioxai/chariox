@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { KernelNeedsUpdate, type KernelResourceRefusal, type KernelResourceWatch } from "@chariox/terminal-domain"
+import { KernelNeedsUpdate } from "./kernel-protocol-minimum.js"
+import type { KernelResourceRefusal, KernelResourceWatch } from "./kernel-resource-types.js"
 import { relayRequestProgressGraceMs } from "./browser-relay-frame-transport.js"
 import { KernelCatalogReads, isKernelCatalogRead, captureKernelCatalogRead } from './kernel-catalog-reads.js'
 import { requireProjectUxProtocol } from "./project-ux-protocol.js"
@@ -11,7 +12,7 @@ import { kernelAccessMinimumProtocolVersion, kernelAccessRequestMinimum, require
 import { BrowserKernelDisplayEvents } from "./browser-kernel-display-events.js"
 import { BrowserKernelDisplayTransport } from "./browser-kernel-display-transport.js"
 import type { RoomTerminalTarget } from "@chariox/kernel-client/room-terminal"
-import type { RoomTerminalFollow, RoomTerminalStreamHandlers } from "@chariox/terminal-domain"
+import type { RoomTerminalFollow, RoomTerminalStreamHandlers } from "./room-terminal-stream.js"
 import { BrowserKernelRoomTerminalStreams, roomTerminalStreamProtocolVersion } from "./browser-kernel-room-terminal-streams.js"
 import {
   BrowserKernelBootstrapState,

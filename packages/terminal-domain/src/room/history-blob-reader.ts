@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelLink } from "../platform/kernel-link.js"
-import { getSessionHistoryBlobContentRequest, getSessionHistoryBlobContentsRequest, type SessionHistoryBlobContent, type SessionHistoryOutlineBlob } from "./history-requests.js"
+import { getSessionHistoryBlobContentRequest, getSessionHistoryBlobContentsRequest, type SessionHistoryBlobContent, type SessionHistoryOutlineBlob } from "@chariox/kernel-transport/session-history-requests"
 import { parseSessionHistoryBlobContentResponse } from "./history.js"
 
 type Read = { readonly blobId: string; readonly estimatedBytes: number; readonly resolve: (blob: SessionHistoryBlobContent) => void; readonly reject: (error: unknown) => void }
