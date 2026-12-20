@@ -7,7 +7,7 @@ import {
   isValidRoomEnvironmentKeyboardKey,
   projectRoomEnvironment,
 } from "./environment-store.js"
-import { parseRoomEnvironmentStateResponse } from "../requests/room-environment-requests.js"
+import { parseRoomEnvironmentStateResponse } from "@chariox/kernel-transport/room-environment-requests"
 
 test("Room Environment store exposes explicit loading, unsupported, and unavailable states", () => {
   const store = new RoomEnvironmentStore()

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
 
 /** A page of output the kernel pushed on a Room terminal's stream: the bytes after the view's offset, and the terminal's summary when it changed. */

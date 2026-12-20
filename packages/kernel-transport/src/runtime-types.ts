@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import type { SliceDevelopmentSelection } from "@chariox/terminal-domain"
-import type { ProviderAccountProfile, ProviderCatalog } from "@chariox/terminal-domain"
+import type { SliceDevelopmentSelection } from "./slice-requests.js"
+import type { ProviderAccountProfile, ProviderCatalog } from "./provider-types.js"
 
-export type {   ProviderAccountProfile, ProviderCatalog,   }
-
+export type { ProviderAccountProfile, ProviderCatalog }
 
 export type ProviderAccountSummary = {
   readonly provider: string

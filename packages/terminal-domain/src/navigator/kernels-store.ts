@@ -4,7 +4,7 @@
 // Kernels are independent; one kernel's state never depends on another's.
 import type { KernelEntry, KernelPresence } from "../control-plane/control-plane.js"
 import type { KernelId, KernelLinkStatus, RelayTokenIssuer } from "../platform/kernel-link.js"
-import { webMinimumKernelProtocol } from "../platform/kernel-protocol-minimum.js"
+import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
 import { machineKernelMembership, machinePresence, onlineMachineIds, type ListedMachinePresence, type MachinesState } from "./machines-store.js"
 export { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"

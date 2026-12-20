@@ -41,7 +41,7 @@ import {
   parseRoomEnvironmentUpdatedResponse,
   roomBrowserBarMinimumProtocolVersion,
   setRoomBrowserBarRequest,
-} from "../requests/room-environment-requests.js"
+} from "@chariox/kernel-transport/room-environment-requests"
 
 test("Web reads the kernel-bound Room slice and its resource inventory", () => {
   assert.equal(roomEnvironmentResourceInventoryMinimumProtocolVersion, 330)

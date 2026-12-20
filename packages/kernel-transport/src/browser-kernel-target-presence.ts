@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { isKernelTargetAwayMessage } from "./browser-kernel-errors.js"
-import { clearKernelTargetAway, markKernelTargetAway } from "@chariox/terminal-domain"
+import { clearKernelTargetAway, markKernelTargetAway } from "./kernel-target-away.js"
 import { PacedQuestion } from "./browser-kernel-target-pacing.js"
 
 // The Cloud learns a kernel left only a moment after the relay does; an "online"

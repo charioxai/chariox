@@ -5,7 +5,7 @@ import { join } from "node:path"
 import test from "node:test"
 
 import type { KernelId } from "../platform/kernel-link.js"
-import { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "../platform/kernel-protocol-minimum.js"
+import { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import { publicSnapshotMinimumProtocolVersion } from "../inventory/public-snapshot.js"
 import { finishedRoomWorkResource } from "../data/resources.js"
 import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachinePresence, applyRemoteProtocols, connectivityLabel, defaultKernel, kernelChoices, kernelIsShown, listedKernelIds, listedKernels, noKernels, shownKernelIds } from "./kernels-store.js"

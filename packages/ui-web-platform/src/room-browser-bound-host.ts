@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { getSliceDisplayEndpointRequest, type KernelId, type RoomBrowserBinding } from "@chariox/terminal-domain"
-import { getRoomEnvironmentSliceRequest, parseRoomEnvironmentSliceResponse } from "@chariox/terminal-domain/room-environment"
+import { getRoomEnvironmentSliceRequest, parseRoomEnvironmentSliceResponse } from "@chariox/kernel-transport/room-environment-requests"
 import { RoomBrowserPage, RoomBrowserControl } from "@chariox/kernel-transport/room-browser-page"
 import type { BrowserRoomDisplayEndpoint, BrowserRoomDisplaySession, BrowserRoomDisplaySessionState } from "@chariox/kernel-transport/browser-room-display-client"
 import type { browserKernelLinks } from "./browser-kernel-links.js"

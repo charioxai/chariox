@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { readTurnOutcome } from "./turn-outcome.js"
-import type { SessionHistoryOutline, SessionHistoryOutlineAgent, SessionHistoryOutlineTurn, SessionHistoryOutlineBlob, SessionHistoryOutlineCursor, SessionHistoryBlobContent } from "./history-requests.js"
+import type { SessionHistoryOutline, SessionHistoryOutlineAgent, SessionHistoryOutlineTurn, SessionHistoryOutlineBlob, SessionHistoryOutlineCursor, SessionHistoryBlobContent } from "@chariox/kernel-transport/session-history-requests"
 import { restoreHistoryOutlineTurns } from "./history-outline-delta.js"
 import { expandHistoryPageSequences } from "./history-page-sequences.js"
 

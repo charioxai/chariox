@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Skills v2 requests and shapes, mirrored from the pinned OSS kernel client (packages/kernel-client kernel-types-skills-v2.ts, ipc-skills-v2-requests.ts).
-import type { PromptAttachmentPart } from "./prompt-requests.js"
+import type { PromptAttachmentPart } from "@chariox/kernel-transport/prompt-requests"
 
 /** What the kernel answers a submitted prompt with: the queue item the Room shows. */
 type SubmittedSkillPrompt = { id: string } & Record<string, unknown>

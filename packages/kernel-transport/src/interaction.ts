@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /** The approve answer's `custom_reply` for an access grant that ends with its agent (protocol 614). */
 export const UNTIL_AGENT_EXITS = "until_exit"
 export type AccessLifetime = number | typeof UNTIL_AGENT_EXITS

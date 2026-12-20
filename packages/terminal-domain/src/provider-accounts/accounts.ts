@@ -2,7 +2,7 @@
 import { registeredProviders } from "../launch/provider-catalog.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { ProviderAccountIdentity, ProviderAccountProfile, ProviderAccountRequestPort, ProviderAccountPort, ProviderAccountsGroup, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
-import { listProviderAccountProfilesRequest, removeProviderAccountProfileRequest, renameProviderAccountProfileRequest, setDefaultProviderAccountProfileRequest, startProviderLoginRequest, getProviderLoginStatusRequest, sendProviderLoginInputRequest, sendProviderLoginVaultEntryRequest, cancelProviderLoginRequest } from "./requests.js"
+import { listProviderAccountProfilesRequest, removeProviderAccountProfileRequest, renameProviderAccountProfileRequest, setDefaultProviderAccountProfileRequest, startProviderLoginRequest, getProviderLoginStatusRequest, sendProviderLoginInputRequest, sendProviderLoginVaultEntryRequest, cancelProviderLoginRequest } from "@chariox/kernel-transport/provider-account-requests"
 
 /** Providers the existing account editor can add or sign in to: the ones the kernel lists. */
 export function providerAccountProviders(): readonly { readonly id: string; readonly label: string }[] {

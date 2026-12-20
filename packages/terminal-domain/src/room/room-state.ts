@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
+export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 import { readTurnOutcome, turnOutcomeFailed, type TurnOutcome } from "./turn-outcome.js"
 import { agentStatusState, type AgentStatus } from "../agent-status.js"
@@ -176,11 +178,6 @@ export interface RoomInteraction {
   /** Structured sudo presentation carried by the kernel on `sudo_task_approval` cards. */
   readonly sudoRequest?: SudoRequestPresentation
 }
-/** A card's browser authority, supplied by the home kernel; never selected by the viewer. */
-export interface RoomBrowserBinding {
-  readonly session_id: string
-  readonly environment_id: string
-}
 function readBrowserTabId(raw:Record<string,unknown>):string {
   const view=record(raw.view)
   // A selected Room view, including a malformed one, can never inherit an unscoped handoff target.
@@ -190,17 +187,6 @@ function readRoomBrowserBinding(value: unknown): RoomBrowserBinding | undefined 
   const binding = record(record(value)?.room_browser)
   if (!binding || ![binding.session_id, binding.environment_id].every(value => typeof value === "string" && value.length > 0 && value.trim() === value)) return undefined
   return { session_id: binding.session_id as string, environment_id: binding.environment_id as string }
-}
-/** The kernel resolves and follows this region in the Tab's CSS viewport. */
-export interface RoomBrowserRegion {
-  readonly tab_id: string
-  readonly ref: string
-  readonly generation: number
-  readonly document_id: string
-  readonly origin: string
-  readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
-  readonly viewport_width: number
-  readonly viewport_height: number
 }
 function readRoomBrowserRegion(value: unknown): RoomBrowserRegion | undefined {
   const view = record(value)

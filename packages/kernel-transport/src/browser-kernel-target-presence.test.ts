@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { isKernelTargetAway } from "@chariox/terminal-domain"
+import { isKernelTargetAway } from "./kernel-target-away.js"
 import { KernelTargetPresence } from "./browser-kernel-target-presence.js"
 import { PacedQuestion } from "./browser-kernel-target-pacing.js"
 

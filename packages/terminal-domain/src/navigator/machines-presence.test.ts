@@ -6,7 +6,7 @@ import { applyMachines, expireCarried, machinePresence, machineReconnectingWindo
 import { KernelRefusal } from "../platform/kernel-link.js"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, settle } from "./test-support.js"
-import { webMinimumKernelProtocol } from "../platform/kernel-protocol-minimum.js"
+import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 
 /** A listed machine runs the kernel of the same name (machine `m-a` runs kernel `a`). */
 const machine = (id: string, presence: "online" | "reconnecting" = "online") => ({ machine_id: id, display_name: `${id} name`, presence, kernels: [{ kernel_id: id.replace(/^m-/, "") }] })

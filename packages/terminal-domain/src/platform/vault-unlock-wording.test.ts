@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { type KernelId, type ProviderAccountPort } from "@chariox/terminal-domain"
-import { KernelVaultModel } from "@chariox/terminal-domain/provider-accounts"
-import { ProviderAccountCopyModel } from "@chariox/terminal-domain/dist/provider-accounts/copy-model.js"
+import { type KernelId, type ProviderAccountPort } from "../index.js"
+import { KernelVaultModel } from "../provider-accounts/index.js"
+import { ProviderAccountCopyModel } from "../provider-accounts/copy-model.js"
 
-import { BrowserKernelRequestError } from "./browser-kernel-errors.js"
+import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 
 const offer = { source_kernel_id: "mac", source_machine_id: "m", source_label: "Studio Mac", source_key_thumbprint: "t", target_kernel_id: "home", provider: "claude", account_profile: "work", label: "Work" }
 

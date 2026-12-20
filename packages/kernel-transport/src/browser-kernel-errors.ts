@@ -62,7 +62,7 @@ const localTransportErrorPattern = /\blocal_transport_error\b/i
 const managedProviderIsolationOperationPattern =
   /\blocal transport\s+[`'"]?managed_provider_isolation[`'"]?\s+failed\b/i
 
-import { isKernelTargetAwayMessage } from "@chariox/terminal-domain"
+import { isKernelTargetAwayMessage } from "./kernel-target-away.js"
 
 export { isKernelTargetAwayMessage }
 

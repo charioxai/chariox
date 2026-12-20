@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
+export { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
 // A kernel service's own refusal is relayed as "relay transport `<service>` failed with code `<code>` (retryable=…): <sentence>".
 const transportWrapper = /(?:(?:kernel|local) transport `[^`]*` failed:|relay transport `[^`]*` failed with code `[^`]*` \(retryable=(?:true|false)\):)\s*/gi
 const wrapped = /(?:kernel|local) transport `[^`]*` failed:|relay transport `[^`]*` failed with code `[^`]*` \(retryable=(?:true|false)\):|\(code=[^)]*\)\s*$/i
@@ -26,11 +28,6 @@ export function plainKernelFailure(message: string): string {
 export function isKernelAwayMessage(message: string): boolean {
   const unwrapped = message.replace(transportWrapper, "").replace(/\s*\(code=[^)]*\)\s*$/i, "").trim()
   return /^Reconnecting to the (?:kernel|machine)(?:…|\.\.\.)?$/i.test(unwrapped) || isKernelTargetAwayMessage(message) || /websocket (?:closed|error)/i.test(message)
-}
-
-/** The relay or Cloud says the kernel target is away (restarting), not that a request failed. */
-export function isKernelTargetAwayMessage(message: string): boolean {
-  return /target daemon (?:is not connected|disconnected)|code=target_(?:not_connected|disconnected)|Selected relay kernel target is (?:not online|stale|draining)|No fresh online relay kernel target|No local relay kernel target matches the requested daemon id or alias/i.test(message)
 }
 
 // What marks a message as machine text: a snake_case code, a file position, a transport or controller name, a process outcome, braces or a stack.

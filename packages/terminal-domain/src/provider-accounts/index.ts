@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export * from "./types.js"
-export * from "./requests.js"
+export * from "@chariox/kernel-transport/provider-account-requests"
 export * from "./enrollment.js"
 export * from "./accounts.js"
 export * from "./failure.js"

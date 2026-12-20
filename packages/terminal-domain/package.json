@@ -111,10 +111,6 @@
       "types": "./dist/vault/index.d.ts",
       "import": "./dist/vault/index.js"
     },
-    "./room-environment": {
-      "types": "./dist/requests/room-environment-requests.d.ts",
-      "import": "./dist/requests/room-environment-requests.js"
-    },
     "./environment": {
       "types": "./dist/environment/index.d.ts",
       "import": "./dist/environment/index.js"
@@ -128,7 +124,8 @@
   },
   "dependencies": {
     "@chariox/tool-display": "workspace:*",
-    "@chariox/kernel-client": "workspace:*"
+    "@chariox/kernel-client": "workspace:*",
+    "@chariox/kernel-transport": "workspace:*"
   },
   "license": "AGPL-3.0-only"
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { RoomEnvironmentSnapshot } from "../requests/room-environment-requests.js"
+import type { RoomEnvironmentSnapshot } from "@chariox/kernel-transport/room-environment-requests"
 
 /** Input queued before a navigation, viewport change or restart stays there. */
 export class RoomScreenInputQueue {
