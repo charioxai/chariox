@@ -12,6 +12,7 @@ export const MAX_AUDIO_SUBSCRIPTIONS = 8;
 export const MAX_BUFFERED_AUDIO_FRAMES = 64;
 export const MAX_AUDIO_BATCH_FRAMES = 16;
 export const MAX_AUDIO_WAIT_MS = 10_000;
+export const AUDIO_SUBSCRIPTION_IDLE_MS = 30_000;
 const MAX_FRAME_BASE64_BYTES = 16_384;
 
 function validAudioFrame(event) {
@@ -40,9 +41,13 @@ function validAudioFrame(event) {
 }
 
 export class BrowserAudioHub {
-  constructor({ startCapture, stopCapture } = {}) {
+  constructor({ startCapture, stopCapture, idleTimeoutMs = AUDIO_SUBSCRIPTION_IDLE_MS, now = () => Date.now() } = {}) {
     this.startCapture = startCapture;
     this.stopCapture = stopCapture;
+    this.idleTimeoutMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
+      ? Number(idleTimeoutMs)
+      : AUDIO_SUBSCRIPTION_IDLE_MS;
+    this.now = typeof now === "function" ? now : () => Date.now();
     this.subscriptions = new Map(); // subscription_id -> entry
     this.byTarget = new Map(); // target_id -> { ids: Set<string>, starting: Promise|null, meta: object|null }
   }
@@ -87,6 +92,7 @@ export class BrowserAudioHub {
       ended: false,
       reason: null,
       waiters: new Set(),
+      lastActivityAt: this.now(),
     };
     this.subscriptions.set(subscription_id, entry);
     group.ids.add(subscription_id);
@@ -158,6 +164,7 @@ export class BrowserAudioHub {
     if (!entry) {
       throw new UserDomainRefusal("stale_reference", "audio_subscription_closed");
     }
+    entry.lastActivityAt = this.now();
     const waitMs = Math.min(Math.max(Number.isFinite(Number(wait_ms)) ? Math.floor(Number(wait_ms)) : 0, 0), MAX_AUDIO_WAIT_MS);
     if (entry.frames.length === 0 && !entry.ended && waitMs > 0) {
       await new Promise((resolve, reject) => {
@@ -181,6 +188,7 @@ export class BrowserAudioHub {
       });
     }
     const frames = entry.frames.splice(0, MAX_AUDIO_BATCH_FRAMES);
+    entry.lastActivityAt = this.now();
     const dropped = entry.dropped;
     entry.dropped = 0;
     const ended = entry.ended && entry.frames.length === 0;
@@ -233,6 +241,23 @@ export class BrowserAudioHub {
       entry.reason ??= reason;
       this.wake(entry);
     }
+  }
+
+  async reapIdle(now = this.now()) {
+    const staleIds = [];
+    for (const [id, entry] of this.subscriptions) {
+      if (entry.ended || entry.waiters.size > 0) continue;
+      if (now - entry.lastActivityAt >= this.idleTimeoutMs) {
+        staleIds.push(id);
+      }
+    }
+    for (const id of staleIds) {
+      const entry = this.subscriptions.get(id);
+      if (!entry || entry.ended || entry.waiters.size > 0) continue;
+      entry.reason ??= "idle_timeout";
+      await this.unsubscribe(id);
+    }
+    return staleIds.length;
   }
 
   wake(entry) {

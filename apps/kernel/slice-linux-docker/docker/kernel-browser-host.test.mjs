@@ -15,7 +15,7 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { BACKGROUND_FREEZE_MS, KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -34,7 +34,7 @@ test('MP-08 / MP-11: Chromium temporary sockets use the held private directory t
   for (const pid of [0, 1, -1, NaN]) assert.throws(() => chromiumTemporaryEnvironment(environment, 5, pid));
 });
 
-function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs } = {}) {
+function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs, backgroundFreezeMs } = {}) {
   fixture.popups = [];
   const pages = new Map();
   let next = 0;
@@ -84,7 +84,7 @@ function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownI
     clearViewport: async target => connection.send('Emulation.clearDeviceMetricsOverride', {}, `session-${target}`),
     inputCapture: { hold: async()=>async()=>{}, run: async (_connection, _session, operation) => operation() },
   });
-  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), browserFactory: realCdp
+  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), ...(backgroundFreezeMs ? { backgroundFreezeMs } : {}), browserFactory: realCdp
     ? () => new BrowserCdpClient({ connectionFactory: async () => connection }) : browserFactory }), chromium, handlers, sent, pages, connection };
 }
 
@@ -6423,6 +6423,72 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
   assert.equal(mediaPlaying, false, "delayed autoplay started after initial check is paused on later pass");
   assert.equal(host.frozenTargets.has(targetId), true, "delayed autoplay tab freezes once paused");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
+
+test("Row 1484: non-active unwatched background tabs freeze after backgroundFreezeMs even without playing media or while another tab is watched, and wake cleanly on focus", () => using(async ({ host, sent, connection }) => {
+  assert.equal(BACKGROUND_FREEZE_MS, 30_000);
+  const bg = await host.request({ op: "open", url: "https://bg.example/feed" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/active" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+      sent.push({ method, params, sessionId });
+      return { result: { value: 0 } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Viewer is watching fg ONLY; bg is hidden/unwatched and has NO active video (paused=0).
+  host.mirror.streams.set("viewer-fg", { tab_id: fg.tab_id });
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), false, "first tick starts background idle grace");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
+
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), true, "idle background tab freezes even with 0 active media and another tab watched");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
+
+  // Already-frozen background tab is not poked again by subsequent pauseUnwatchedMedia ticks.
+  const evalsBefore = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  await host.pauseUnwatchedMedia();
+  const evalsAfter = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  assert.equal(evalsAfter, evalsBefore, "already-frozen background tab is not woken by media checks");
+
+  // Focusing/subscribing to the frozen background tab wakes it immediately.
+  await host.wakeTarget(bgTarget);
+  assert.equal(host.frozenTargets.has(bgTarget), false, "wakeTarget unfreezes background tab cleanly");
+  const lifecycle = sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
+  assert.deepEqual(lifecycle, ["frozen", "active"]);
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
+
+test("Row 1484: stale audio subscription is reaped on idle tick so active tab can freeze", () => using(async ({ host, sent }) => {
+  const shown = await host.request({ op: "open", url: "https://example.com/audio" });
+  const targetId = host.tabs.get(shown.tab_id).target_id;
+  host.activeTarget = targetId;
+  let now = 10_000;
+  host.audio.now = () => now;
+  host.audio.idleTimeoutMs = 50;
+  host.audio.startCapture = async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+  const stopped = [];
+  host.audio.stopCapture = async target => { stopped.push(target); };
+
+  await host.audio.subscribe({ tab_id: shown.tab_id, target_id: targetId, generation: host.generation });
+  assert.equal(host.watched(), true);
+
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetId), false, "fresh audio subscription still counts as watched");
+
+  now += 100;
+  await host.freezeIdleShown();
+  assert.deepEqual(stopped, [targetId], "stale audio subscription is reaped and capture stopped");
+  assert.equal(host.audio.size, 0);
+  assert.equal(host.frozenTargets.has(targetId), true, "active tab freezes once stale audio subscription is reaped");
+}, { shownIdleMs: 50, unwatchedMediaPauseMs: 50_000, backgroundFreezeMs: 50_000 }));
 
 test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab in Chrome's main window (slot 0) so reconcile never snaps active_tab_id back to a background tab", () => using(async ({ host }) => {
   await host.request({ op: "start" });

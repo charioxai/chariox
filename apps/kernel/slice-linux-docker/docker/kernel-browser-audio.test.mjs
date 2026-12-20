@@ -1,7 +1,7 @@
 // Row 1347: per-tab remote browser audio hub, host wiring, launch allowlist, and policy exemption tests.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BrowserAudioHub, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
+import { AUDIO_SUBSCRIPTION_IDLE_MS, BrowserAudioHub, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
 import { scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { launchArguments } from "./kernel-browser-process.mjs";
 import { admitComputerMutation, EXTENSIONS_REFUSED } from "./kernel-browser-policy.mjs";
@@ -135,4 +135,33 @@ test("Row 1347: admitComputerMutation exempts only the kernel's pinned audio off
     new RegExp(EXTENSIONS_REFUSED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
     "foreign extension background_page must stay fenced",
   );
+});
+
+test("Row 1484: BrowserAudioHub reaps unpolled stale subscriptions so tabCapture/AudioService stop burning CPU after viewer disconnect", async () => {
+  assert.equal(AUDIO_SUBSCRIPTION_IDLE_MS, 30_000);
+  let clock = 1_000;
+  const stopped = [];
+  const hub = new BrowserAudioHub({
+    startCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopCapture: async target => { stopped.push(target); },
+    idleTimeoutMs: 5_000,
+    now: () => clock,
+  });
+
+  const sub = await hub.subscribe({ tab_id: "tab-1", target_id: "target-stale", generation: 1 });
+  assert.equal(hub.size, 1);
+
+  // Active poll resets activity clock and keeps subscription alive.
+  clock = 4_000;
+  await hub.next({ subscription_id: sub.subscription_id, wait_ms: 0 });
+  clock = 8_000;
+  assert.equal(await hub.reapIdle(), 0);
+  assert.equal(hub.size, 1);
+  assert.deepEqual(stopped, []);
+
+  // Once idle past idleTimeoutMs with no waiter, reapIdle retires subscription and stops capture.
+  clock = 9_500;
+  assert.equal(await hub.reapIdle(), 1);
+  assert.equal(hub.size, 0);
+  assert.deepEqual(stopped, ["target-stale"]);
 });
