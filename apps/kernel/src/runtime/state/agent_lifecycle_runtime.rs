@@ -1725,8 +1725,12 @@ impl KernelRuntimeState {
         }
         let public_answer = self.owned.public_agent_task_answer_after(&task, failure)?;
         if task.state == ExecutionState::Cancelled {
-            Box::pin(self.cancel_agent_task_resources_answering(&task, public_answer.clone()))
-                .await?;
+            Box::pin(self.cancel_agent_task_resources_answering(
+                &task,
+                public_answer.clone(),
+                failure,
+            ))
+            .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
         let publishes_own = !correction

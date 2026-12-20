@@ -403,7 +403,7 @@ impl KernelRuntimeState {
         root: &AgentTaskExecution,
     ) -> Result<(), DaemonError> {
         let answer = self.owned.public_agent_task_answer(root)?;
-        self.cancel_agent_task_resources_answering(root, answer)
+        self.cancel_agent_task_resources_answering(root, answer, None)
             .await
     }
 
@@ -413,6 +413,7 @@ impl KernelRuntimeState {
         &self,
         root: &AgentTaskExecution,
         root_answer: Option<serde_json::Value>,
+        root_failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
         let mut pending = vec![root.clone()];
         let mut seen = BTreeSet::new();
@@ -709,11 +710,15 @@ impl KernelRuntimeState {
             {
                 let is_root = task.task_id == root.task_id;
                 let recovered = self.owned.recover_background_answer_outcome(&task)?;
-                let source_answer = is_root.then(|| root_answer.clone()).flatten().or_else(|| {
-                    recovered
-                        .as_ref()
-                        .map(|outcome| serde_json::json!({ "outcome": outcome }))
-                });
+                let failure = if is_root {
+                    root_failure.or(recovered.as_ref())
+                } else {
+                    recovered.as_ref()
+                };
+                let source_answer = is_root
+                    .then(|| root_answer.clone())
+                    .flatten()
+                    .or_else(|| failure.map(|outcome| serde_json::json!({ "outcome": outcome })));
                 let terminal = Operation::SourceOutcome {
                     now: crate::session::unix_epoch_ms(),
                     public_answer: source_answer,
@@ -728,7 +733,7 @@ impl KernelRuntimeState {
                 if is_root {
                     self.publish_to_parent_once(
                         &task,
-                        recovered.as_ref(),
+                        failure,
                         root_answer.as_ref(),
                         Some(terminal),
                     )
