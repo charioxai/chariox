@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1041,
+  "local_protocol": 1048,
   "peer_protocol": 464,
   "abort": {
     "MoveAgentToLocal": {

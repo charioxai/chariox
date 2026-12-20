@@ -11,6 +11,10 @@ current release and the previous release (636 and 629), plus the new target
 discontinued and re-provisioned when that simplifies the code, regardless of
 whether an older protocol shipped.
 
+### Kernel per-subsystem CPU attribution (local1048)
+
+`DaemonHealth.projection.process` (`KernelProcessHealthSnapshot`) adds an optional `cpu` field (`KernelCpuAttributionSnapshot`: `cpu_percent_x10`, `window_ms`, `total_cpu_ms`, `thread_count`, `tokio_worker_threads`, and `subsystems` entries for `provider_runs`, `mcp`, `history`, `relay`, `pollers`, `durable`, and `other`), also returned in the owner-agent `kernel status` command response. Minimum-client decision: because `cpu` is additive and optional (`serde(default, skip_serializing_if = "Option::is_none")`), existing web and CLI clients ignore it safely and do not require raising their minimum kernel protocol version.
+
 ### Machine resource protection (local1006 / peer445)
 
 `UserConfig.config.kernel.resource_protection` and the corresponding

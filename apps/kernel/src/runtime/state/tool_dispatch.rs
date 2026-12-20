@@ -456,9 +456,10 @@ impl KernelRuntimeState {
             .map(|run| run.session_id().to_string())
             .collect::<std::collections::BTreeSet<_>>();
         // MD-4: do not inline every provider/tool future into transport callers.
-        let dispatched = Box::pin(
+        let dispatched = Box::pin(crate::runtime::cpu_attribution::instrument_future(
+            crate::runtime::cpu_attribution::CpuSubsystem::Mcp,
             self.dispatch_authenticated_runtime_tool_call_inner(auth_token, tool_name, arguments),
-        )
+        ))
         .await;
         let dispatched = self
             .open_working_questions_after(auth_token, dispatched)

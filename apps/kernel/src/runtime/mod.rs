@@ -108,6 +108,7 @@ pub(crate) mod computer_input_action;
 pub(crate) mod computer_input_execution;
 pub mod containment;
 pub(crate) mod control_plane;
+pub mod cpu_attribution;
 pub(crate) mod credential_enrollment_control;
 pub(crate) mod daemon_health_projection;
 pub(crate) mod debug_bundle_control;

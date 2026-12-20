@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1041,
+  "local_protocol": 1048,
   "peer_protocol": 464,
   "allocation": "mirror unreleased539/147 additive, coordinator2026-10-16T04:55Z",
   "max_failures": 128,

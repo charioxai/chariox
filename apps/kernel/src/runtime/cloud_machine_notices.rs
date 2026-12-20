@@ -61,7 +61,12 @@ impl KernelRuntimeState {
     pub(crate) async fn run_cloud_machine_notices(&self) {
         let mut failures = 0u32;
         loop {
-            match self.read_cloud_machines().await {
+            match crate::runtime::cpu_attribution::instrument_future(
+                crate::runtime::cpu_attribution::CpuSubsystem::Pollers,
+                self.read_cloud_machines(),
+            )
+            .await
+            {
                 Ok(Watch::Poll) => {
                     failures = 0;
                     self.wait_or_machine_request(READ_INTERVAL).await;
