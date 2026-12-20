@@ -802,3 +802,29 @@ test("explicit lane close after carrier handoff cancels pending handoff retry wh
   assert.equal(lifecycle.isOpen("inventory_event"), false)
   await lifecycle.closeDetachedSockets(retired)
 })
+
+test("expired TURN settings cannot open a relay before direct screen signalling", async () => {
+  let relayAttempts = 0
+  const screen = Object.assign(new EventTarget(), { readyState: WebSocket.OPEN }) as unknown as WebSocket
+  const lifecycle = new BrowserKernelSocketLifecycle({
+    refreshBootstrap: async () => {},
+    relayUrl: () => "wss://relay.example.test",
+    relayToken: () => "fresh-tok",
+    localDaemonProtocolVersion: () => 1045,
+    requireRelayTarget: () => ({ daemon_id: "kernel-1" }),
+    safeRelayTarget: () => ({ daemon_id: "kernel-1" }),
+    logTransport: () => {},
+    onMessage: () => {},
+    onClosed: () => {},
+    directAllowed: () => true,
+    openLocalSocket: async (input) => {
+      assert.deepEqual(input.iceServers, [])
+      input.onConnected(screen, "kernel-pk")
+      return screen
+    },
+    openSocket: async () => { relayAttempts++; throw new Error("relay unreachable") },
+  })
+  Object.assign(lifecycle, { relayIceServers: [{ urls: ["turn:relay.example.test:3478"], expires_at_ms: 1 }] })
+  assert.equal(await lifecycle.ensure("control"), screen)
+  assert.equal(relayAttempts, 0)
+})

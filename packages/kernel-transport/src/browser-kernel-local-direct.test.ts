@@ -487,6 +487,7 @@ class Harness {
   readonly timers: { readonly callback: () => void; readonly delayMs: number }[] = []
   connectedKey: string | null = null
   readonly relaySockets: FakeSocket[] = []
+  readonly iceAttempts: RTCIceServer[][] = []
   readonly peers: FakePeer[] = []
   readonly channels: FakeChannel[] = []
   private answeredRelay: FakeSocket | null = null
@@ -518,7 +519,8 @@ class Harness {
         input.onConnected(socket as unknown as WebSocket, kernel.publicKeyBase64)
         return socket as unknown as WebSocket
       },
-      createDataChannelOffer: async () => {
+      createDataChannelOffer: async (servers) => {
+        this.iceAttempts.push([...servers])
         const peer = new FakePeer()
         const channel = new FakeChannel()
         this.peers.push(peer)
@@ -1077,13 +1079,185 @@ test("hiding the page or revoking consent mid-handshake drops the direct socket 
   assert.equal(h.peers[0]?.closed, true)
 })
 
-test("hiding the page during grant minting drops the direct offer without cooling down", async () => {
+test("hiding the page before grant minting creates no peer or relay request", async () => {
   let visible = true
   const h = await Harness.create({ pageVisible: () => visible })
   const opening = h.open()
   visible = false
+  assert.equal(await opening, null)
+  assert.equal(h.direct.retryDelayMs("daemon-1"), 0)
+  assert.equal(h.peers.length, 0)
+  assert.equal(h.relaySockets.length, 0)
+})
+
+test("hiding the page during grant minting drops the direct offer without cooling down", async () => {
+  let visible = true
+  const h = await Harness.create({ pageVisible: () => visible })
+  const opening = h.open()
+  await waitFor(() => h.relaySockets[0]?.sent.length === 1)
+  visible = false
   await h.answerGrant()
   assert.equal(await opening, null)
   assert.equal(h.direct.retryDelayMs("daemon-1"), 0)
+  assert.equal(h.peers[0]?.closed, true)
+})
+
+test("signed browser renewal travels on the open channel and a new lane keeps its shorter deadline", async () => {
+  const h = await Harness.create({ requestLease: async () => ({ relayToken: "lease-token", directLease: "signed-proof" }) })
+  const received: unknown[] = []
+  const open = h.open({ localDaemonProtocolVersion: 1044, onMessage: frame => received.push(frame) })
+  await h.answerGrant()
+  const channel = await h.answerHandshake()
+  const first = await open
+  assert.ok(first)
+  h.runTimer(leaseRenewalDelayMs)
+  await waitFor(() => channel.frames().length === 2 || h.relaySockets.length > 1)
+  assert.equal(h.relaySockets.length, 1, "renewal must leave the relay disconnected")
+  assert.deepEqual(channel.frames()[1], { kind: "direct_renew", proof: "signed-proof", sequence: 1 })
+  channel.receive({ kind: "direct_renewed", next_sequence: 2, expires_at_ms: h.now + 300_000, expires_in_ms: 300_000 })
+  await waitFor(() => h.timers.some(timer => timer.delayMs === 290_000))
+  assert.deepEqual(received, [])
+  const other = h.open({ localDaemonProtocolVersion: 1044 })
+  await h.answerGrant()
+  await h.answerHandshake({ channelIndex: 1 })
+  const second = await other
+  assert.ok(second)
+  assert.deepEqual(h.timers.map(timer => timer.delayMs), [leaseRenewalDelayMs])
+  first.close()
+  second.close()
+})
+
+test("a signed renewal with the wrong acknowledgement retires only its channel", async () => {
+  const h = await Harness.create({ requestLease: async () => ({ relayToken: "lease-token", directLease: "signed-proof" }) })
+  const open = h.open({ localDaemonProtocolVersion: 1044 })
+  await h.answerGrant()
+  const channel = await h.answerHandshake()
+  const socket = await open
+  assert.ok(socket)
+  h.runTimer(leaseRenewalDelayMs)
+  await waitFor(() => channel.frames().length === 2)
+  channel.receive({ kind: "direct_renewed", next_sequence: 3, expires_at_ms: h.now + 300_000, expires_in_ms: 300_000 })
+  await waitFor(() => socket.readyState !== WebSocket.OPEN)
+  assert.equal(h.relaySockets.length, 1)
+})
+
+test("losing signed renewal authority closes the screen without sending a relay request", async () => {
+  let signed = true
+  const h = await Harness.create({
+    requestLease: async () => ({ relayToken: "lease-token", ...(signed ? { directLease: "signed-proof" } : {}) }),
+  })
+  const open = h.open({ localDaemonProtocolVersion: 1044 })
+  await h.answerGrant()
+  await h.answerHandshake()
+  const socket = await open
+  assert.ok(socket)
+  signed = false
+  h.runTimer(leaseRenewalDelayMs)
+  await waitFor(() => socket.readyState !== WebSocket.OPEN || h.relaySockets.length > 1)
+  assert.equal(h.relaySockets.length, 1)
+  assert.notEqual(socket.readyState, WebSocket.OPEN)
+})
+
+async function screenHarness(t: import("node:test").TestContext) {
+  const h: Harness = await Harness.create({
+    requestLease: async () => ({
+      relayToken: "lease-token", directLease: "renewal",
+      directSignal: { url: "https://desk.example/direct/v1/signal", publicKey: h.kernel.publicKeyBase64, admission: "screen-admission", network: "lan" as const },
+    }),
+  })
+  const phases: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://desk.example/direct/v1/signal")
+    assert.equal(init.credentials, "omit")
+    assert.equal(init.redirect, "error")
+    const envelope = JSON.parse(String(init.body))
+    assert.equal(envelope.sender_public_key, h.binding.publicKeyBase64)
+    const request = JSON.parse(await decryptRelayPayload(h.kernel.privateKey, envelope))
+    phases.push(request.ice)
+    assert.deepEqual(request, { ice: request.ice, kind: "screen_offer_v1", target: "daemon-1", admission: "screen-admission", offer: "v=0 offer" })
+    return Response.json(await encryptRelayPayloadWithKeypair(h.binding.publicKeyBase64, h.kernel, JSON.stringify({
+      kind: "screen_answer_v1", offer_nonce: envelope.nonce, LocalBrowserConnectIssued: {
+        answer: "v=0 answer", grant: "grant-1", kernel_id: "daemon-1", endpoint_epoch: "epoch-1",
+        expires_at_ms: Date.now() + 30_000, expires_in_ms: 30_000,
+      },
+    })))
+  })
+  return { h, phases }
+}
+
+test("an authorized screen starts on the LAN without any relay traffic", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  let yielded = false
+  const opening = h.open({ localDaemonProtocolVersion: 1045, onDiscoveryPending: () => { yielded = true } })
+  await waitFor(() => h.peers[0]?.remote != null || h.relaySockets.length > 0)
+  assert.equal(h.relaySockets.length, 0)
+  assert.deepEqual(phases, ["host"])
+  assert.deepEqual(h.iceAttempts, [[]])
+  await h.answerHandshake()
+  const socket = await opening
+  assert.ok(socket)
+  assert.equal(h.connectedKey, h.kernel.publicKeyBase64)
+  assert.equal(yielded, false)
+  assert.equal(h.relaySockets.length, 0)
+  socket.close()
+})
+
+test("an insecure signalling URL cannot receive a sealed offer", async (t) => {
+  const h: Harness = await Harness.create({
+    requestLease: async () => ({
+      relayToken: "lease-token", directLease: "renewal",
+      directSignal: { url: "http://192.0.2.1/direct/v1/signal", publicKey: h.kernel.publicKeyBase64, admission: "screen-admission", network: "lan" as const },
+    }),
+  })
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request") })
+  assert.equal(await h.open({ localDaemonProtocolVersion: 1045 }), null)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(h.direct.status("daemon-1"), "blocked")
+  assert.equal(h.relaySockets.length, 0)
+  assert.equal(h.peers[0]?.closed, true)
+})
+
+test("failed host and STUN paths advance to TURN before relay, retiring each peer", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  const opening = h.open({
+    localDaemonProtocolVersion: 1045,
+    iceServers: [{ urls: ["stun:relay.example:3478", "turn:relay.example:3478"], username: "test", credential: "test" }],
+  })
+  for (const index of [0, 1]) {
+    await waitFor(() => h.peers[index]?.remote != null)
+    h.peers[index]!.fail()
+  }
+  await h.answerHandshake({ channelIndex: 2 })
+  const socket = await opening
+  assert.ok(socket)
+  assert.deepEqual(phases, ["host", "stun", "turn"])
+  assert.deepEqual(h.iceAttempts, [
+    [], [{ urls: "stun:relay.example:3478" }],
+    [{ urls: "turn:relay.example:3478", username: "test", credential: "test" }],
+  ])
+  assert.deepEqual(h.peers.map(peer => peer.closed), [true, true, false])
+  assert.equal(h.relaySockets.length, 0)
+  socket.close()
+})
+
+test("failed admission never advances to another ICE attempt", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  const opening = h.open({ localDaemonProtocolVersion: 1045 })
+  await h.answerHandshake({ kernelId: "different" })
+  assert.equal(await opening, null)
+  assert.deepEqual(phases, ["host"])
+  assert.equal(h.direct.status("daemon-1"), "blocked")
+  assert.equal(h.peers[0]?.closed, true)
+})
+
+test("retiring a lane during direct signalling prevents any late connection", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  const controller = new AbortController()
+  const opening = h.open({ localDaemonProtocolVersion: 1045, signal: controller.signal })
+  await waitFor(() => h.peers[0]?.remote != null)
+  controller.abort()
+  assert.equal(await opening, null)
+  assert.deepEqual(phases, ["host"])
+  assert.equal(h.connectedKey, null)
   assert.equal(h.peers[0]?.closed, true)
 })

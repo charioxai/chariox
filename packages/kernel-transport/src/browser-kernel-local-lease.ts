@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { LocalDirectSecurityError } from "./browser-kernel-local-relay-request.js"
 
-/**
- * a local socket cannot keep itself alive without relay renewal. Each renewal opens a relay connection, so it is done
- * this long before the kernel's grant (30 s) ends, not on a fixed short interval (T1b: a tab made about 13 relay connections a minute).
- */
+/** Leave room for issuer and transport retries before the grant expires. */
 export const localLeaseRenewalMarginMs = 10_000
 /**
  * The kernel's grant lifetime (OSS local_browser.rs GRANT_TTL_MS). A grant's end is written in the server's clock, which a browser's may
@@ -18,7 +15,7 @@ export const localLeaseGrantMs = 30_000
  * never more than the 30 s maximum ahead, as Landing 12.1 does, so a grant its identity shortened still renews in time (c#794 review).
  */
 const endOf = (lease: LocalBrowserLease, arrivedAtMs: number) => typeof lease.lifetimeMs === "number" && Number.isFinite(lease.lifetimeMs) && lease.lifetimeMs > 0
-  ? arrivedAtMs + Math.min(lease.lifetimeMs, localLeaseGrantMs)
+  ? arrivedAtMs + Math.min(lease.lifetimeMs, 300_000)
   : Math.min(arrivedAtMs + localLeaseGrantMs, lease.expiresAtMs)
 /** Transient failures retry within the existing kernel-issued lease. */
 export const localLeaseRetryDelayMs = 1_000
@@ -28,11 +25,7 @@ type Timer = ReturnType<typeof setTimeout> | number
 /** `lifetimeMs`: how long the kernel said the current grant lasts from its answer (c#794 review: it can be under 30 s); absent from older kernels. */
 export type LocalBrowserLease = { readonly socket: WebSocket; expiresAtMs: number; lifetimeMs?: number }
 
-/**
- * renews every local socket of one kernel together, so a tab
- * spends one Cloud lease token and one relay connection per interval however
- * many lanes and clients use the local carrier.
- */
+/** All lanes for a machine share one issuer request per renewal interval. */
 export class LocalBrowserLeaseKeeper<T extends LocalBrowserLease> {
   private readonly leases = new Set<T>()
   /**
@@ -42,6 +35,8 @@ export class LocalBrowserLeaseKeeper<T extends LocalBrowserLease> {
    */
   private readonly ends = new Map<T, number>()
   private active = false
+  private timer?: Timer
+  private scheduledAt = 0
 
   constructor(private readonly deps: {
     /** Renews the batch and returns the leases the kernel refused. */
@@ -51,6 +46,7 @@ export class LocalBrowserLeaseKeeper<T extends LocalBrowserLease> {
     readonly visible?: () => boolean
     readonly nowMs?: () => number
     readonly onFailure: () => void
+    readonly clearTimeout?: (handle: Timer) => void
     readonly setTimeout?: (callback: () => void, delayMs: number) => Timer
   }) {}
 
@@ -58,7 +54,16 @@ export class LocalBrowserLeaseKeeper<T extends LocalBrowserLease> {
     this.leases.add(lease)
     this.ends.set(lease, endOf(lease, this.nowMs()))
     lease.socket.addEventListener("close", () => { this.leases.delete(lease); this.ends.delete(lease) }, { once: true })
+    // A new 30-second admission can join a batch with five minutes left.
     if (!this.active) this.schedule(this.renewalDelay())
+    else if (this.timer !== undefined && this.end(lease) - localLeaseRenewalMarginMs < this.scheduledAt) {
+      const delay = this.renewalDelay()
+      if (this.nowMs() + delay < this.scheduledAt) {
+        const cancel = this.deps.clearTimeout ?? clearTimeout
+        cancel(this.timer)
+        this.schedule(delay)
+      }
+    }
   }
 
   /** When `lease` ends on this page's clock. */
@@ -76,7 +81,11 @@ export class LocalBrowserLeaseKeeper<T extends LocalBrowserLease> {
 
   private schedule(delayMs: number): void {
     this.active = true
-    ;(this.deps.setTimeout ?? setTimeout)(() => { void this.renew() }, delayMs)
+    this.scheduledAt = this.nowMs() + delayMs
+    this.timer = (this.deps.setTimeout ?? setTimeout)(() => {
+      this.timer = undefined
+      void this.renew()
+    }, delayMs)
   }
 
   private async renew(): Promise<void> {
