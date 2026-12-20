@@ -1,0 +1,278 @@
+import { eventSheet } from './sheet.mjs';
+const el = (id) => document.getElementById(id);
+const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
+const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const plus = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const same = (d, v) => +day(v) === +day(d);
+const format = (d, options) => d.toLocaleDateString(undefined, options);
+const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const dateLabel = (d) => format(d, { weekday: 'long', month: 'short', day: 'numeric' });
+const grid = el('grid'),
+  panel = el('panel');
+let selected = day(new Date()),
+  mode = 'month',
+  calendars = [],
+  sequence = 0;
+let hidden = new Set();
+try {
+  hidden = new Set(JSON.parse(localStorage.getItem('calendar.hidden') || '[]'));
+} catch {
+  /* Opaque App frame. */
+}
+const sheet = eventSheet(invoke, async (ms) => {
+  if (ms) selected = day(new Date(ms));
+  await render();
+});
+const visible = () => calendars.filter((c) => !hidden.has(c.id));
+function element(tag, text, cls) {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+}
+function showError(error) {
+  (panel.open ? el('feedback') : el('status')).textContent =
+    error.message || 'Unable to update Calendar. Try again.';
+}
+function openDate(date, view = mode) {
+  selected = day(date);
+  mode = view;
+  render().catch(showError);
+}
+function move(step) {
+  if (mode === 'year') return openDate(new Date(selected.getFullYear() + step, selected.getMonth(), 1));
+  if (mode !== 'month') return openDate(plus(selected, step * { day: 1, week: 7, list: 31 }[mode]));
+  const last = new Date(selected.getFullYear(), selected.getMonth() + step + 1, 0);
+  last.setDate(Math.min(selected.getDate(), last.getDate()));
+  openDate(last);
+}
+function add(hour) {
+  const start = day(selected);
+  start.setHours(hour ?? (same(selected, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9));
+  sheet.editor(start, visible().some((c) => !c.readOnly) ? visible() : calendars);
+}
+function eventRow(entry) {
+  const row = element('button', entry.title, 'event');
+  const times = entry.allDay ? 'All day' : clock(entry.startMs) + ' – ' + clock(entry.endMs);
+  row.append(
+    element('small', [times, entry.location, entry.invited && entry.response].filter(Boolean).join(' · ')),
+  );
+  row.onclick = () => {
+    panel.close();
+    sheet.show(entry, calendars);
+  };
+  return row;
+}
+function onDay(d, events) {
+  return events.filter((e) => e.endMs > +d && e.startMs < +plus(d, 1));
+}
+function agenda(container, days, events, showEmpty = false) {
+  for (const d of days) {
+    const entries = onDay(d, events);
+    if (!entries.length && !showEmpty) continue;
+    container.append(element('h2', dateLabel(d)));
+    if (!entries.length) container.append(element('p', 'No events'));
+    for (const entry of entries) container.append(eventRow(entry));
+  }
+}
+function yearGrid() {
+  for (let i = 0; i < 12; i++) {
+    const date = new Date(selected.getFullYear(), i, 1);
+    const button = element('button', '', 'mini');
+    button.append(element('strong', format(date, { month: 'long' })));
+    button.onclick = () => openDate(date, 'month');
+    for (let d = date; d.getMonth() === i; d = plus(d, 1)) {
+      const label = element('span', d.getDate());
+      if (d.getDate() === 1) label.style.gridColumn = String(((d.getDay() + 6) % 7) + 1);
+      if (same(d, new Date())) label.className = 'current';
+      button.append(label);
+    }
+    grid.append(button);
+  }
+}
+function dayGrid(events) {
+  const entries = onDay(selected, events);
+  for (const e of entries.filter((e) => e.allDay)) grid.append(eventRow(e));
+  for (let h = 0; h < 24; h++) {
+    const hour = element('div', '', 'hour');
+    const start = element('button', String(h).padStart(2, '0') + ':00');
+    start.onclick = () => add(h);
+    const column = element('div', '');
+    for (const entry of entries.filter(
+      (e) => !e.allDay && new Date(Math.max(e.startMs, +selected)).getHours() === h,
+    ))
+      column.append(eventRow(entry));
+    hour.append(start, column);
+    grid.append(hour);
+  }
+}
+function monthGrid(days, events) {
+  for (const d of days.slice(0, 7)) grid.append(element('div', format(d, { weekday: 'short' }), 'weekday'));
+  for (const d of days) {
+    const button = element('button', '', 'date');
+    button.append(element('b', d.getDate()));
+    button.classList.toggle('outside', d.getMonth() !== selected.getMonth());
+    button.setAttribute('aria-label', dateLabel(d));
+    button.setAttribute('aria-pressed', String(same(d, selected)));
+    if (same(d, new Date())) button.setAttribute('aria-current', 'date');
+    for (const entry of onDay(d, events).slice(0, mode === 'week' ? 12 : 2))
+      button.append(element('span', entry.title));
+    button.onclick = () => openDate(d, 'day');
+    grid.append(button);
+  }
+}
+async function render() {
+  const current = ++sequence;
+  const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
+  const begin = ['month', 'week'].includes(mode) ? plus(first, -((first.getDay() + 6) % 7)) : first;
+  const count = { day: 1, week: 7, month: 42, year: 1, list: 31 }[mode];
+  const days = Array.from({ length: count }, (_, i) => plus(begin, i));
+  const [list, result] = await Promise.all([
+    invoke('list'),
+    invoke('events', {
+      startMs: +begin,
+      endMs: Math.max(+plus(begin, count), +plus(selected, 8)),
+    }),
+  ]);
+  if (current !== sequence) return;
+  calendars = list.calendars;
+  const events = result.events.filter((e) => !hidden.has(e.calendarId));
+  el('back').textContent =
+    mode === 'year'
+      ? 'Calendar'
+      : mode === 'month'
+        ? '‹ ' + selected.getFullYear()
+        : '‹ ' + format(selected, { month: 'short' });
+  el('back').disabled = mode === 'year';
+  for (const button of document.querySelectorAll('[data-mode]'))
+    button.setAttribute('aria-pressed', String(mode === button.dataset.mode));
+  el('period').textContent =
+    mode === 'year'
+      ? selected.getFullYear()
+      : mode === 'day'
+        ? dateLabel(selected)
+        : format(selected, { month: 'long', year: 'numeric' });
+  grid.replaceChildren();
+  grid.className = mode;
+  if (mode === 'year') yearGrid();
+  else if (mode === 'day') dayGrid(events);
+  else if (mode === 'list') {
+    agenda(grid, days, events);
+    if (!grid.children.length) grid.append(element('p', 'No events in the next 31 days'));
+  } else monthGrid(days, events);
+  const pane = el('agenda');
+  pane.replaceChildren();
+  agenda(pane, [selected], events, true);
+  agenda(
+    pane,
+    Array.from({ length: 7 }, (_, i) => plus(selected, i + 1)),
+    events,
+  );
+  el('status').textContent = '';
+  if (mode === 'day') {
+    const focus = grid.querySelector('.event') || grid.children[8];
+    document.querySelector('.dates').scrollTop = Math.max(0, focus.offsetTop - 170);
+  }
+}
+function calendarList() {
+  const choices = el('choices');
+  choices.replaceChildren();
+  const accounts = new Set(calendars.map((c) => c.account));
+  for (const account of accounts) {
+    choices.append(element('h2', account || 'On this device'));
+    for (const c of calendars.filter((item) => item.account === account)) {
+      const label = element('label', c.name);
+      const box = element('input', '');
+      box.type = 'checkbox';
+      box.checked = !hidden.has(c.id);
+      box.onchange = () => {
+        if (box.checked) hidden.delete(c.id);
+        else hidden.add(c.id);
+        try {
+          localStorage.setItem('calendar.hidden', JSON.stringify([...hidden]));
+        } catch {
+          /* Keep this view's selection. */
+        }
+        render().catch(showError);
+      };
+      label.append(box);
+      choices.append(label);
+    }
+  }
+  el('feedback').textContent = '';
+  el('sync').hidden = false;
+  if (!panel.open) panel.showModal();
+}
+el('calendars').onclick = calendarList;
+el('inbox').onclick = async () => {
+  try {
+    const { events } = await invoke('inbox');
+    el('choices').replaceChildren(...events.map(eventRow));
+    el('feedback').textContent = events.length ? '' : 'No invitations';
+    el('sync').hidden = true;
+    panel.showModal();
+  } catch (error) {
+    showError(error);
+  }
+};
+el('done').onclick = () => panel.close();
+el('sync').onclick = async () => {
+  el('sync').disabled = true;
+  try {
+    await invoke('sync');
+    await render();
+    if (panel.open) calendarList();
+    if (calendars.length === 1)
+      el('feedback').textContent = 'Choose “Also connect Calendar” when signing in to Mail.';
+  } catch (error) {
+    showError(error);
+  } finally {
+    el('sync').disabled = false;
+  }
+};
+el('add').onclick = () => add();
+el('previous').onclick = () => move(-1);
+el('next').onclick = () => move(1);
+el('back').onclick = () => openDate(selected, mode === 'month' ? 'year' : 'month');
+el('today').onclick = () => openDate(new Date(), mode === 'year' ? 'month' : mode);
+for (const button of document.querySelectorAll('[data-mode]'))
+  button.onclick = () => openDate(selected, button.dataset.mode);
+for (const dialog of document.querySelectorAll('dialog'))
+  dialog.onclick = (e) => {
+    if (e.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right)
+      dialog.close();
+  };
+const dates = document.querySelector('.dates');
+let touch;
+dates.addEventListener(
+  'touchstart',
+  (e) => {
+    touch = e.touches.length === 1 ? e.touches[0] : null;
+  },
+  { passive: true },
+);
+dates.addEventListener('touchend', (e) => {
+  if (!touch) return;
+  const target = e.changedTouches[0],
+    dx = target.clientX - touch.clientX;
+  if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(target.clientY - touch.clientY)) move(dx > 0 ? -1 : 1);
+  touch = null;
+});
+window.chariox.onNavigate?.(({ params }) => {
+  if (params?.startMs) openDate(new Date(params.startMs), 'day');
+});
+async function follow() {
+  let revision = 0;
+  while (window.chariox.changes) {
+    try {
+      const feed = await window.chariox.changes(revision, 25000);
+      if (feed.latest !== revision || feed.dropped) await render();
+      revision = feed.latest;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
+  }
+}
+render().then(follow).catch(showError);

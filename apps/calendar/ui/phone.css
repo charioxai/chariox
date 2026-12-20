@@ -1,0 +1,91 @@
+@media (max-width: 720px) {
+  main {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  }
+  main > header,
+  main > footer {
+    padding: 4px 8px;
+  }
+  main > footer {
+    grid-row: 5;
+  }
+  #status {
+    grid-row: 4;
+  }
+  nav button {
+    min-width: 0;
+    padding: 5px 10px;
+  }
+  nav [data-mode='year'],
+  nav [data-mode='day'],
+  nav [data-mode='month'] {
+    display: none;
+  }
+  .dates {
+    padding: 4px 12px;
+    max-height: 58dvh;
+  }
+  .period {
+    margin: 0 0 6px;
+  }
+  #grid {
+    grid-template-rows: 24px;
+    grid-auto-rows: 44px;
+  }
+  #grid.year {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 6px;
+  }
+  .mini {
+    padding: 0;
+    font-size: 10px;
+  }
+  .mini strong {
+    font-size: 12px;
+  }
+  .date {
+    padding: 2px;
+    gap: 2px;
+    border-top: 0;
+  }
+  .date span {
+    font-size: 0;
+    padding: 0;
+    width: 5px;
+    height: 5px;
+    background: var(--chariox-status-unread);
+  }
+  .date span ~ span {
+    display: none;
+  }
+  aside {
+    padding: 0 16px 16px;
+    border: 0;
+    border-top: 1px solid var(--chariox-line);
+  }
+  main:has(#grid:is(.day, .list, .year)) .dates {
+    grid-row: 2/4;
+    max-height: none;
+  }
+  main:has(#grid:is(.day, .list, .year)) aside {
+    display: none;
+  }
+  h2 {
+    margin-top: 8px;
+  }
+  dialog {
+    width: 100%;
+    max-height: 94dvh;
+    margin: auto 0 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  form label {
+    font-size: 13px;
+  }
+  input,
+  form select {
+    padding: 8px 6px;
+  }
+}

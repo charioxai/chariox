@@ -1,0 +1,158 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createCalendar } from '../runtime/calendar.mjs';
+
+const startMs = Date.UTC(2030, 3, 5, 12);
+const endMs = startMs + 3600000;
+const input = { calendarId: 'local', title: 'Planning', startMs, endMs, reminderMinutes: 10 };
+function open(t) {
+  let now = startMs - 3600000;
+  const notices = [],
+    wakes = [];
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => now,
+    schedule: { set: (w) => wakes.push(w), cancel() {} },
+    notifications: { raise: (item) => notices.push(item), clear() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  return {
+    ...app,
+    notices,
+    wakes,
+    advance: (ms) => {
+      now += ms;
+    },
+  };
+}
+
+test('person preview, create, overlap, move, stale conflict and delete', async (t) => {
+  const { tools } = open(t);
+  const actions = tools.view_actions();
+  for (const name of ['create', 'edit', 'delete', 'respond']) {
+    const action = actions.find((a) => a.name === 'calendar_' + name);
+    assert.equal(action.effect, 'person_confirmed');
+    assert.equal(typeof tools[action.confirmationView], 'function');
+  }
+  assert.match(JSON.stringify(tools.calendar_create_preview(input)), /Planning/);
+  const first = await tools.calendar_create(input);
+  assert.deepEqual(tools.calendar_events({ startMs, endMs }).events, [first]);
+  assert.deepEqual(tools.calendar_availability({ startMs: endMs, endMs: endMs + 1 }).busy, []);
+  const moved = await tools.calendar_edit({
+    ...input,
+    id: first.id,
+    revision: first.revision,
+    startMs: endMs,
+    endMs: endMs + 1,
+  });
+  await assert.rejects(tools.calendar_delete(first), /changed/);
+  assert.equal(tools.calendar_events({ startMs, endMs }).events.length, 0);
+  await tools.calendar_delete(moved);
+  assert.equal(tools.view_changes({ since: 0 }).latest, 3);
+});
+
+test('reminders survive early wakes, deduplicate and respect cancellation', async (t) => {
+  const { tools, advance, wakes, wake, notices } = open(t);
+  await tools.calendar_create(input);
+  const removed = await tools.calendar_create(input);
+  await tools.calendar_delete(removed);
+  assert.equal(wakes.at(-1).dueAtMs, startMs - 600000);
+  await wake({ id: 'reminders' });
+  assert.equal(notices.length, 0);
+  advance(3000000);
+  await wake({ id: 'reminders' });
+  await wake({ id: 'reminders' });
+  assert.equal(notices.length, 1);
+});
+
+test('invalid range and unsendable local invitation never create an event', async (t) => {
+  const { tools } = open(t);
+  await assert.rejects(tools.calendar_create({ ...input, endMs: startMs }), /end/i);
+  await assert.rejects(tools.calendar_create({ ...input, guests: ['test@example.org'] }), /connected/i);
+  assert.deepEqual(tools.calendar_events({ startMs, endMs }).events, []);
+});
+
+test('local weekly series keeps wall time across DST, clears future occurrences and both alerts', async (t) => {
+  const { tools, advance, notices, wake } = open(t);
+  const event = await tools.calendar_create({
+    ...input,
+    repeat: 'WEEKLY',
+    until: '2030-04-20',
+    timeZone: 'Europe/London',
+    secondReminderMinutes: 30,
+  });
+  const span = { startMs, endMs: endMs + 20 * 86400000 };
+  assert.equal(tools.calendar_events(span).events.length, 3);
+  advance(1800000);
+  await wake({ id: 'reminders' });
+  assert.equal(notices.length, 1);
+  advance(1200000);
+  await wake({ id: 'reminders' });
+  assert.equal(notices.length, 2);
+  await tools.calendar_delete(event);
+  assert.deepEqual(tools.calendar_events(span).events, []);
+  const before = Date.parse('2030-03-24T11:00Z');
+  await tools.calendar_create({
+    ...input,
+    startMs: before,
+    endMs: before + 3600000,
+    repeat: 'WEEKLY',
+    until: '2030-03-31',
+    timeZone: 'Europe/London',
+  });
+  const dates = tools.calendar_events({ startMs: before, endMs }).events;
+  assert.equal(dates[1].startMs, Date.parse('2030-03-31T10:00Z'));
+});
+
+test('availability includes travel and omits free events', async (t) => {
+  const { tools } = open(t);
+  await tools.calendar_create({ ...input, travelMinutes: 30 });
+  await tools.calendar_create({ ...input, free: true });
+  assert.deepEqual(tools.calendar_availability({ startMs: startMs - 3600000, endMs: startMs }).busy, [
+    { startMs: startMs - 1800000, endMs: startMs },
+  ]);
+  assert.equal(tools.calendar_availability({ startMs, endMs }).busy.length, 1);
+});
+
+test('restart keeps cached events and catches up a missed reminder only once', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const folder = mkdtempSync(join(tmpdir(), 'calendar-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  let current = startMs - 3600000;
+  const raised = [];
+  const boot = () =>
+    createCalendar({
+      file: join(folder, 'data.sqlite'),
+      now: () => current,
+      schedule: { set() {}, cancel() {} },
+      notifications: { raise: (card) => raised.push(card) },
+    });
+  const first = boot();
+  await first.tools.calendar_create(input);
+  await first.lifecycle.shutdown();
+  current = startMs;
+  for (let i = 0; i < 2; i++) {
+    const app = boot();
+    await app.lifecycle.startup();
+    assert.equal(app.tools.calendar_events({ startMs, endMs }).events.length, 1);
+    await app.lifecycle.shutdown();
+  }
+  assert.equal(raised.length, 1);
+});
+
+test('agent confirmation uses compact plain rows including multiline notes', (t) => {
+  const { tools } = open(t);
+  const { rows } = tools.calendar_create_preview({
+    ...input,
+    location: 'Room',
+    repeat: 'DAILY',
+    until: '2030-04-20',
+    notes: 'one\ntwo',
+    url: 'https://example.org/',
+    travelMinutes: 10,
+  });
+  assert.ok(rows.length <= 12);
+  assert.equal(rows.find((r) => r.label === 'Notes').value, 'one two');
+});

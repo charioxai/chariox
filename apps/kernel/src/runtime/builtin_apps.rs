@@ -61,6 +61,7 @@ async fn execute_builtin_upload_step(
 /// System Apps shipped by Chariox that cannot be uninstalled by clients or agents.
 pub(crate) const SYSTEM_APP_IDS: &[&str] = &[
     "com.chariox.mail",
+    "com.chariox.calendar",
     "com.chariox.contacts",
     "com.chariox.phone",
     "com.chariox.camera",

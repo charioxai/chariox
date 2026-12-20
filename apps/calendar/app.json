@@ -1,0 +1,58 @@
+{
+  "schema": "chariox.app.v2",
+  "appId": "com.chariox.calendar",
+  "version": "0.1.0",
+  "displayName": "Calendar",
+  "icon": "ui/icon.svg",
+  "publisher": {
+    "id": "com.chariox",
+    "keyId": "builtin-1",
+    "name": "Chariox"
+  },
+  "appContractVersion": 2,
+  "resourcePolicy": "chariox.app.resources.v1",
+  "brokerContract": "1.2.0",
+  "requiredFeatures": [
+    "node-v8",
+    "ui-actions",
+    "directed-events",
+    "tcp-tls"
+  ],
+  "runtime": {
+    "engine": "node",
+    "entry": "runtime/index.mjs"
+  },
+  "build": {
+    "language": "javascript",
+    "toolchain": "node-lts@24",
+    "sdkVersion": "0.1.0"
+  },
+  "ui": {
+    "entry": "ui/index.html"
+  },
+  "tools": "schemas/tools.json",
+  "events": "schemas/events.json",
+  "uiActions": "schemas/ui-actions.json",
+  "capabilities": {
+    "tcp": {
+      "allowedPorts": [
+        443
+      ],
+      "allowDynamicHosts": true,
+      "requireTls": true
+    }
+  },
+  "idempotentTools": [
+    "calendar_availability",
+    "calendar_create_preview",
+    "calendar_delete_preview",
+    "calendar_edit_preview",
+    "calendar_events",
+    "calendar_inbox",
+    "calendar_list",
+    "calendar_respond_preview",
+    "view_actions",
+    "view_changes",
+    "view_state"
+  ]
+}

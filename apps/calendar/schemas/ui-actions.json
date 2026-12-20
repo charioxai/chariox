@@ -1,0 +1,337 @@
+{
+  "uiActions": [
+    {
+      "name": "calendar_list",
+      "description": "List calendars",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "effect": "read"
+    },
+    {
+      "name": "calendar_events",
+      "description": "List overlapping events in Unix milliseconds",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "calendarId": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "startMs",
+          "endMs"
+        ]
+      },
+      "effect": "read"
+    },
+    {
+      "name": "calendar_availability",
+      "description": "List busy intervals in Unix milliseconds",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "calendarId": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "startMs",
+          "endMs"
+        ]
+      },
+      "effect": "read"
+    },
+    {
+      "name": "calendar_sync",
+      "description": "Sync connected calendars",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "effect": "write"
+    },
+    {
+      "name": "calendar_create",
+      "description": "Create event and invite guests",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 254
+            },
+            "maxItems": 32
+          },
+          "reminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          },
+          "free": {
+            "type": "boolean"
+          },
+          "allDay": {
+            "type": "boolean"
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "repeat": {
+            "type": "string",
+            "enum": [
+              "",
+              "DAILY",
+              "WEEKLY",
+              "MONTHLY",
+              "YEARLY"
+            ]
+          },
+          "until": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "travelMinutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          },
+          "secondReminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          }
+        },
+        "required": [
+          "calendarId",
+          "title",
+          "startMs",
+          "endMs"
+        ]
+      },
+      "effect": "person_confirmed",
+      "confirmationView": "calendar_create_preview"
+    },
+    {
+      "name": "calendar_edit",
+      "description": "Edit or move event",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "calendarId": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 254
+            },
+            "maxItems": 32
+          },
+          "reminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          },
+          "free": {
+            "type": "boolean"
+          },
+          "allDay": {
+            "type": "boolean"
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "repeat": {
+            "type": "string",
+            "enum": [
+              "",
+              "DAILY",
+              "WEEKLY",
+              "MONTHLY",
+              "YEARLY"
+            ]
+          },
+          "until": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "travelMinutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          },
+          "secondReminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ]
+      },
+      "effect": "person_confirmed",
+      "confirmationView": "calendar_edit_preview"
+    },
+    {
+      "name": "calendar_delete",
+      "description": "Cancel event",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ]
+      },
+      "effect": "person_confirmed",
+      "confirmationView": "calendar_delete_preview"
+    },
+    {
+      "name": "calendar_respond",
+      "description": "Reply to invitation",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "response": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "tentative",
+              "declined"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "response"
+        ]
+      },
+      "effect": "person_confirmed",
+      "confirmationView": "calendar_respond_preview"
+    },
+    {
+      "name": "calendar_inbox",
+      "description": "List pending invitations",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "effect": "read"
+    }
+  ]
+}

@@ -82,7 +82,13 @@ export default {
     mail_accounts: () => actions.mailAccounts(),
     mail_account_register: (input) => actions.mailAccountRegister(input),
     mail_open_add_account: (input) => actions.mailOpenAddAccount(input),
-    mail_account_remove: (input) => actions.mailAccountRemove(input),
+    mail_account_remove: async (input) => {
+      const account = db.getAccount(input.accountId);
+      if (account?.vaultBindingId) {
+        await tcp.disconnectCalendar(account.vaultAccountLabel, account.vaultBindingId);
+      }
+      return actions.mailAccountRemove(input);
+    },
     mail_folders: (input) => actions.mailFolders(input),
     mail_sync: (input) => actions.mailSync(input),
     mail_search: (input) => actions.mailSearch(input),

@@ -46,6 +46,93 @@ fn valid_endpoint(ep: &AppAccountEndpoint, allowed_ports: &[u16]) -> bool {
 }
 
 impl KernelRuntimeState {
+    /// Mail's manual setup reuses an existing app password. The owner chooses
+    /// the DAV server, and the Vault must already authorize that destination.
+    pub(super) async fn mail_calendar_host(
+        &self,
+        owner: String,
+        installation: String,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use super::app_view_runtime::view_error;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Setup {
+            account: String,
+            host: String,
+        }
+        let Setup { account, host } = serde_json::from_value(input)
+            .map_err(|_| view_error("INVALID_INPUT", "Choose an account and CalDAV server."))?;
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty()
+            || host.len() > 253
+            || !host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Enter a CalDAV server name without a path.",
+            ));
+        }
+        let store = self.owned.durable_state_store.clone();
+        let vault = self
+            .home_runtime_secret_service()
+            .map_err(|_| view_error("ACCOUNT_UNAVAILABLE", "Unlock Vault and try again."))?;
+        let permit = self
+            .app_control()
+            .try_admit()
+            .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let denied = || {
+                view_error(
+                    "ACCOUNT_UNAVAILABLE",
+                    "Connect the app password in Mail and allow the CalDAV server in Vault.",
+                )
+            };
+            if !store
+                .app_installation_is_kernel_pinned(&owner, &installation)
+                .map_err(|_| denied())?
+                || store
+                    .get_app_installation(&owner, &installation)
+                    .map_err(|_| denied())?
+                    .app_id
+                    != crate::local::BUILTIN_MAIL_APP_ID
+            {
+                return Err(denied());
+            }
+            let grant = store
+                .app_account(&owner, &installation, &account)
+                .map_err(|_| denied())?
+                .ok_or_else(denied)?;
+            if grant.auth_kind != AccountAuthKind::Secret {
+                return Err(denied());
+            }
+            let allowed = vault
+                .validate_app_tcp_account(&grant.vault_credential_id, &[(host.clone(), 443)])
+                .map_err(|_| denied())?;
+            if allowed.allowed_hosts.is_empty() {
+                return Err(denied());
+            }
+            let revision = format!("vb-{:016x}", rand::random::<u64>());
+            store
+                .app_account_command(AccountCommand::Calendar {
+                    owner: owner.clone(),
+                    installation: installation.clone(),
+                    account: account.clone(),
+                    expected: grant.vault_binding_id,
+                    host: Some(host),
+                    revision: revision.clone(),
+                })
+                .map_err(|_| denied())?;
+            crate::runtime::app_tcp::fence_account_streams(&owner, &installation, &account);
+            Ok(serde_json::json!({"bindingId":revision}))
+        })
+        .await
+        .map_err(|_| view_error("BUSY", "Try connecting Calendar again."))?
+    }
+
     pub(super) async fn app_account_request(
         &self,
         owner: String,
@@ -162,7 +249,13 @@ impl KernelRuntimeState {
             _ => return Err(AppRequestErrorCode::InvalidRequest),
         };
         let fence_target = match &command {
-            Some(AccountCommand::Revoke {
+            Some(AccountCommand::Calendar {
+                owner,
+                installation,
+                account,
+                ..
+            })
+            | Some(AccountCommand::Revoke {
                 owner,
                 installation,
                 account,

@@ -716,6 +716,24 @@ impl KernelRuntimeState {
         if method == "chariox.panel" {
             return Ok(serde_json::json!({"placement": "none", "minimized": false}));
         }
+        if method == "chariox.calendar.caldav" {
+            if caller.agent().is_some() {
+                return Err(ClassifiedViewCallError {
+                    error: super::app_view_runtime::view_error(
+                        "OWNER_ONLY",
+                        "Only the account owner can connect Calendar.",
+                    ),
+                    disposition: ViewCallErrorDisposition::NotAdmitted,
+                });
+            }
+            return self
+                .mail_calendar_host(owner.to_owned(), binding.installation.clone(), input)
+                .await
+                .map_err(|error| ClassifiedViewCallError {
+                    error,
+                    disposition: ViewCallErrorDisposition::DomainRefusal,
+                });
+        }
         if method == "chariox.images.load" {
             // An agent reads the view as it is; only the person's view of a trusted App loads images.
             if caller.agent().is_some() {

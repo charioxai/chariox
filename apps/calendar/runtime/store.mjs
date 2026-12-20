@@ -1,0 +1,142 @@
+import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+
+export function key(...parts) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+export class Store {
+  constructor(file) {
+    this.db = new DatabaseSync(file);
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS calendars(id TEXT PRIMARY KEY, account TEXT, data TEXT, cursor TEXT);
+      CREATE TABLE IF NOT EXISTS events(
+        id TEXT PRIMARY KEY, calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,
+        data TEXT, start INTEGER, end INTEGER, series TEXT, travel INTEGER, due INTEGER, second INTEGER, notified INTEGER DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS span ON events(end,start);
+      CREATE INDEX IF NOT EXISTS pending ON events(due) WHERE notified=0;
+      CREATE TABLE IF NOT EXISTS state(seq INTEGER);
+      INSERT INTO state SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM state);
+      INSERT OR IGNORE INTO calendars VALUES('local',NULL,'{"id":"local","name":"Personal"}',NULL);
+    `);
+  }
+  get revision() {
+    return this.db.prepare('SELECT seq FROM state').get().seq;
+  }
+  commit(write) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      write();
+      this.db.exec('UPDATE state SET seq=seq+1; COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  calendars() {
+    return this.db
+      .prepare('SELECT data FROM calendars ORDER BY rowid')
+      .all()
+      .map((row) => JSON.parse(row.data));
+  }
+  event(id) {
+    const row = this.db.prepare('SELECT data FROM events WHERE id=?').get(id);
+    return row && JSON.parse(row.data);
+  }
+  range({ startMs, endMs, calendarId = null }, travel = false) {
+    return this.db
+      .prepare(
+        `SELECT data FROM events WHERE start-CASE WHEN ? THEN travel ELSE 0 END < ? AND end > ?
+      AND (? IS NULL OR calendar=?) ORDER BY start,end,id`,
+      )
+      .all(Number(travel), endMs, startMs, calendarId, calendarId)
+      .map((row) => JSON.parse(row.data));
+  }
+  removeSeries(id) {
+    this.db.prepare('DELETE FROM events WHERE id=? OR series=?').run(id, id);
+  }
+  remove(id) {
+    this.db.prepare('DELETE FROM events WHERE id=?').run(id);
+  }
+  put(event) {
+    const { id, calendarId, startMs, endMs, reminderMinutes, response } = event;
+    const travel = (event.travelMinutes || 0) * 60000;
+    const alert = (minutes) =>
+      minutes >= 0 && response !== 'declined' ? startMs - travel - minutes * 60000 : null;
+    const times = [...new Set([alert(reminderMinutes), alert(event.secondReminderMinutes)])]
+      .filter((v) => v != null)
+      .sort((a, b) => a - b);
+    this.db
+      .prepare(
+        `INSERT INTO events(id,calendar,data,start,end,series,travel,due,second) VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET data=excluded.data,start=excluded.start,end=excluded.end,
+      series=excluded.series,travel=excluded.travel,
+      notified=CASE WHEN due IS excluded.due AND second IS excluded.second THEN notified ELSE 0 END,
+      due=excluded.due,second=excluded.second`,
+      )
+      .run(
+        id,
+        calendarId,
+        JSON.stringify(event),
+        startMs,
+        endMs,
+        event.seriesId ?? null,
+        travel,
+        times[0] ?? null,
+        times[1] ?? null,
+      );
+  }
+  cursor(id) {
+    return JSON.parse(this.db.prepare('SELECT cursor FROM calendars WHERE id=?').get(id)?.cursor ?? 'null');
+  }
+  replace(calendar, { events, cursor, full }) {
+    this.commit(() => {
+      this.db
+        .prepare(
+          `INSERT INTO calendars VALUES(?,?,?,?) ON CONFLICT(id)
+        DO UPDATE SET data=excluded.data,cursor=excluded.cursor`,
+        )
+        .run(calendar.id, calendar.account, JSON.stringify(calendar), JSON.stringify(cursor));
+      if (full) {
+        const keep = new Set(events.map((e) => e.id));
+        for (const { id } of this.db.prepare('SELECT id FROM events WHERE calendar=?').all(calendar.id)) {
+          if (!keep.has(id)) this.remove(id);
+        }
+      }
+      for (const event of events) event.deleted ? this.remove(event.id) : this.put(event);
+    });
+  }
+  prune(predicate) {
+    const stale = this.calendars().filter((c) => c.account && predicate(c));
+    if (stale.length)
+      this.commit(() => {
+        for (const { id } of stale) this.db.prepare('DELETE FROM calendars WHERE id=?').run(id);
+      });
+  }
+  async remind(now, notifications, schedule) {
+    const pending =
+      'FROM (SELECT *, CASE notified WHEN 0 THEN due WHEN 1 THEN second END AS alarm FROM events) WHERE alarm IS NOT NULL AND end>?';
+    try {
+      for (const { id, data, due, second } of this.db
+        .prepare('SELECT id,data,due,second ' + pending + ' AND alarm<=? ORDER BY alarm')
+        .all(now, now)) {
+        const event = JSON.parse(data);
+        await notifications.raise({
+          itemId: id,
+          title: event.title.slice(0, 120),
+          body: [new Date(event.startMs).toISOString(), event.location].filter(Boolean).join(' · '),
+          itemData: { eventId: id, startMs: event.startMs },
+        });
+        this.db
+          .prepare('UPDATE events SET notified=? WHERE id=? AND due=?')
+          .run(second != null && second <= now ? 2 : 1, id, due);
+      }
+    } finally {
+      const { next } = this.db.prepare('SELECT min(alarm) AS next ' + pending).get(now);
+      if (next != null) await schedule.set({ id: 'reminders', dueAtMs: Math.max(next, now + 30000) });
+      else await schedule.cancel('reminders');
+    }
+  }
+}
