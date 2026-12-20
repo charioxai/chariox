@@ -773,8 +773,34 @@ export async function startDesktopHost(options: DesktopHostOptions, deps?: Deskt
       }
     }
 
+    const resolvedAllowedRelayHosts = (() => {
+      const hosts = new Set<string>()
+      if (savedState?.allowedRelayHosts) {
+        for (const host of savedState.allowedRelayHosts) hosts.add(host)
+      }
+      if (options.allowedRelayHosts) {
+        for (const host of options.allowedRelayHosts) hosts.add(host)
+      }
+      if (options.localKernel?.relayUrl) {
+        try {
+          const host = new URL(options.localKernel.relayUrl).hostname
+          if (host && host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+            hosts.add(host)
+          }
+        } catch {
+          // Invalid relayUrl is surfaced by the terminal when connecting.
+        }
+      }
+      return hosts.size > 0 ? [...hosts] : undefined
+    })()
+
+    // Only strict loopback-only Chromium launches (`MAP * ~NOTFOUND` with only loopback exclusions)
+    // may attest `"av1-restricted-chromium"` for untrusted App admission.
+    const containment = resolvedAllowedRelayHosts ? ("desktop-shell" as const) : ("av1-restricted-chromium" as const)
+
     const baseServerOptions = {
       webDistRoot: options.webDistRoot,
+      containment,
       ...(options.localKernel ? { localKernel: options.localKernel } : {}),
       ...(options.onRequest ? { onRequest: options.onRequest } : {}),
       onNonceConsumed,
@@ -797,27 +823,6 @@ export async function startDesktopHost(options: DesktopHostOptions, deps?: Deskt
       }
       throw error
     }
-
-    const resolvedAllowedRelayHosts = (() => {
-      const hosts = new Set<string>()
-      if (savedState?.allowedRelayHosts) {
-        for (const host of savedState.allowedRelayHosts) hosts.add(host)
-      }
-      if (options.allowedRelayHosts) {
-        for (const host of options.allowedRelayHosts) hosts.add(host)
-      }
-      if (options.localKernel?.relayUrl) {
-        try {
-          const host = new URL(options.localKernel.relayUrl).hostname
-          if (host && host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
-            hosts.add(host)
-          }
-        } catch {
-          // Invalid relayUrl is surfaced by the terminal when connecting.
-        }
-      }
-      return hosts.size > 0 ? [...hosts] : undefined
-    })()
 
     const persistState = deps?.writeState ?? writePersistedDesktopStateAtomic
     await persistState(statePath, {

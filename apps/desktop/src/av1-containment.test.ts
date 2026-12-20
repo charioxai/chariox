@@ -1061,9 +1061,13 @@ test("Chariox Desktop pairs through the unseeded UI, restores remembered Rooms o
   assert.equal(run1InitialAttestation.descriptor?.writable, false)
   assert.equal(run1InitialAttestation.descriptor?.configurable, false)
   assert.equal(
-    run1.host.browser.args.some(arg => arg.includes(run1.host.loopback.launchNonce) || arg.includes("nonce=") || arg.startsWith("--host-resolver-rules=")),
+    run1.host.browser.args.some(arg => arg.includes(run1.host.loopback.launchNonce) || arg.includes("nonce=")),
     false,
-    "unseeded Desktop launcher must not put nonces on argv or blackhole relay DNS",
+    "Desktop launcher must never put launch nonces on argv",
+  )
+  assert.ok(
+    run1.host.browser.args.includes("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]"),
+    "AV1-attested Desktop launcher must enforce strict loopback-only host-resolver rules",
   )
 
   // Drive real pairing through the unseeded Desktop Settings UI!

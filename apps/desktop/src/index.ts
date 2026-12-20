@@ -41,6 +41,7 @@ export {
   TRUSTED_APP_VIEW_HOST_PATH,
   VISUAL_HOST_PATH,
   type DesktopAttestation,
+  type DesktopContainmentMode,
   type DesktopLocalKernelConfig,
   type DesktopLoopbackRequestRecord,
   type DesktopLoopbackServer,

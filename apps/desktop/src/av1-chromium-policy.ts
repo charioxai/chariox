@@ -26,29 +26,22 @@ const safeResolverHostPattern = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9.
 
 /**
  * Chariox Desktop browser launch arguments & AV1 DNS boundary:
- * - Retains every AV1 hardening flag from OSS `CLIENT_VIEW_CHROMIUM_ARGS`.
- * - Chromium evaluates `--host-resolver-rules` once at process startup and cannot add a new
- *   `EXCLUDE <host>` dynamically when a person later pastes a pairing link to an arbitrary `wss://<relay>`.
- * - **Unseeded boundary (zero paired kernels):** No App View can mount before pairing, so unseeded
- *   launches omit the wildcard `MAP * ~NOTFOUND` rule to allow pairing any relay without restarting Chromium.
- *   Even if a view mounts in an unseeded profile, App View frames remain network- and prefetch-isolated via
- *   opaque `srcdoc` sandboxing, `HOST_CSP` (`default-src 'none'; connect-src 'none'`), `RTCPeerConnection`
- *   removal, `network_prediction_options: 2` (disabling DNS prefetch), and `dns_over_https: off`.
- * - **Configured/paired boundary (`allowedRelayHosts` in options or persisted `desktop-state.json`):**
- *   `buildDesktopShellChromiumArgs` restores strict `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost,
- *   EXCLUDE 127.0.0.1, EXCLUDE [::1], EXCLUDE <relay-host>` so resolver-level DNS outside configured hosts
- *   is also suppressed by Chromium's host resolver.
+ * - Default Desktop launches retain EVERY AV1 hardening flag from OSS `CLIENT_VIEW_CHROMIUM_ARGS`,
+ *   including `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]`,
+ *   so the browser resolver stays strictly loopback-only whenever untrusted-App AV1 containment is attested.
+ * - When explicit non-loopback `allowedRelayHosts` are provided, `buildDesktopShellChromiumArgs` keeps
+ *   `MAP * ~NOTFOUND` active while adding explicit `EXCLUDE <host>` entries, and `startDesktopHost`
+ *   downgrades host attestation from `"av1-restricted-chromium"` to `"desktop-shell"` so untrusted Apps
+ *   are never admitted inside a browser whose resolver permits non-loopback hosts.
  */
-export const DESKTOP_SHELL_CHROMIUM_ARGS: readonly string[] = Object.freeze(
-  CLIENT_VIEW_CHROMIUM_ARGS.filter(arg => !arg.startsWith("--host-resolver-rules=")),
-)
+export const DESKTOP_SHELL_CHROMIUM_ARGS: readonly string[] = CLIENT_VIEW_CHROMIUM_ARGS
 
 export function buildDesktopShellChromiumArgs(options?: {
   /** Known relay/control-plane hostnames to EXCLUDE under `--host-resolver-rules=MAP * ~NOTFOUND`. */
   readonly allowedRelayHosts?: readonly string[]
 }): readonly string[] {
   const hosts = options?.allowedRelayHosts
-  if (!hosts || hosts.length === 0) return DESKTOP_SHELL_CHROMIUM_ARGS
+  if (!hosts || hosts.length === 0) return CLIENT_VIEW_CHROMIUM_ARGS
   const uniqueExcludes = new Set<string>(["localhost", "127.0.0.1", "[::1]"])
   for (const rawHost of hosts) {
     const trimmed = rawHost.trim().toLowerCase()
@@ -58,11 +51,7 @@ export function buildDesktopShellChromiumArgs(options?: {
     uniqueExcludes.add(trimmed)
   }
   const resolverRule = `--host-resolver-rules=MAP * ~NOTFOUND, ${[...uniqueExcludes].map(h => `EXCLUDE ${h}`).join(", ")}`
-  return [
-    DESKTOP_SHELL_CHROMIUM_ARGS[0]!,
-    resolverRule,
-    ...DESKTOP_SHELL_CHROMIUM_ARGS.slice(1),
-  ]
+  return CLIENT_VIEW_CHROMIUM_ARGS.map(arg => (arg.startsWith("--host-resolver-rules=") ? resolverRule : arg))
 }
 
 export const CLIENT_VIEW_CHROMIUM_PREFERENCES = Object.freeze({
