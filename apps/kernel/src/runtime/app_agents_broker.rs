@@ -3,13 +3,16 @@
 //!
 //! - `host.notify_person {title, body?, tag?}` -> `{ok: true, noticeId}`
 //! - `agents.list {}` -> `{items: [{id, kind, name, roomId, roomName, machineName, status}]}`
-//! - `agents.prompt {targetId, kind?, roomId?, text}` -> `{ok: true, promptId}`
+//! - `agents.prompt {targetId, kind?, roomId?, text}` -> `{ok: true, promptId}`, or
+//!   `{ok: true, promptId: null, awaiting: "person"}` while the person's first-use card for this
+//!   App and agent is open (row 1473); `PERMISSION_DENIED` once the person denied it.
 //!
 //! `agents.*` requires signed manifest `capabilities.agents` (`read`/`select`/`activate`
 //! to list; `activate` to prompt). App identity (`displayName`, `appId`) always comes
 //! from the verified signed manifest, never from request fields.
 use super::app_event_routing_broker::RoutingHostSlot;
 use super::app_operation_budget::AppOperationBudget;
+use super::state::app_agent_prompt_card::{AppAgentPromptRequest, AppPromptGate};
 use crate::agent::AgentState;
 use crate::durable_state::{StoredNotice, APP_NOTIFY_NOTICE_PREFIX};
 use crate::local::PersonInboxPriority;
@@ -417,6 +420,47 @@ impl AppAgentsBroker {
         .with_prompt_origin(PromptOrigin::Notification)
         .with_hidden_system_context(hidden_context);
 
+        // Row 1473: the person decides, once per App and agent, whether this App may message it.
+        let gate = tokio::time::timeout_at(
+            deadline,
+            state.gate_app_agent_prompt(AppAgentPromptRequest {
+                owner: self.owner.clone(),
+                installation: self.installation.clone(),
+                app_display_name: self.app_display_name.clone(),
+                agent_id: target_id.to_owned(),
+                agent_label: state.app_prompt_agent_label(target_id),
+                session_id: session_id.clone(),
+                text: text.to_owned(),
+                prompt: prompt.clone(),
+            }),
+        )
+        .await
+        .map_err(|_| error("APP_OPERATION_STOPPED", "App operation timed out", false))?
+        .map_err(|code| match code {
+            "LIMIT_EXCEEDED" => error(
+                "LIMIT_EXCEEDED",
+                "Too many messages to this agent are waiting for the person's answer",
+                true,
+            ),
+            code => error(
+                code,
+                "The message could not be held for the person's answer",
+                true,
+            ),
+        })?;
+        match gate {
+            AppPromptGate::Send => {}
+            AppPromptGate::Denied => {
+                return Err(error(
+                    "PERMISSION_DENIED",
+                    "The person doesn't let this App message this agent; they can change it in Settings > Apps",
+                    false,
+                ))
+            }
+            AppPromptGate::Held => {
+                return Ok(json!({"ok": true, "promptId": null, "awaiting": "person"}))
+            }
+        }
         let submitted =
             tokio::time::timeout_at(deadline, state.submit_app_agent_prompt(session_id, prompt))
                 .await
@@ -606,19 +650,20 @@ mod tests {
         );
         let prompted = broker.dispatch(req2).await.unwrap();
         assert_eq!(prompted["ok"], true);
-        let prompt_id = prompted["promptId"].as_str().unwrap().to_owned();
-        assert!(!prompt_id.is_empty());
+        // Row 1473: the App's first message to this agent waits on the person's card.
+        assert_eq!(prompted["awaiting"], "person");
+        let cards = open_cards(&state, room.id()).await;
+        let [card] = cards.as_slice() else {
+            panic!("one first-use card");
+        };
+        state
+            .answer_app_agent_prompt_card(room.id(), &card, "allow_once", &owner)
+            .unwrap();
 
         // Verify the submitted prompt carries the kernel-stamped App origin label and Notification origin.
-        let snapshot = state.session_snapshot(room.id()).await.unwrap();
-        let active = snapshot.active_prompt_for_agent(agent.id());
-        let queued = snapshot
-            .queued_prompts_for_agent(agent.id())
-            .and_then(|q| q.front());
-        let item = active
-            .or(queued)
-            .expect("prompt must be admitted to agent prompt state");
-        assert_eq!(item.id(), prompt_id);
+        let item = sent_prompts(&state, room.id(), agent.id(), 1)
+            .await
+            .remove(0);
         assert_eq!(item.prompt_origin(), PromptOrigin::Notification);
         assert!(
             item.prompt()
@@ -820,17 +865,18 @@ mod tests {
         );
         let prompted = broker.dispatch(prompt_chief).await.unwrap();
         assert_eq!(prompted["ok"], true);
-        let prompt_id = prompted["promptId"].as_str().unwrap().to_owned();
-        let snapshot = state.session_snapshot(chief_room.id()).await.unwrap();
-        let admitted = snapshot
-            .active_prompt_for_agent(chief_agent.id())
-            .or_else(|| {
-                snapshot
-                    .queued_prompts_for_agent(chief_agent.id())
-                    .and_then(|q| q.front())
-            })
-            .expect("prompt must reach real Assistant's backing Room");
-        assert_eq!(admitted.id(), prompt_id);
+        // Row 1473: the person allows the App's first message to this Assistant on its card.
+        assert_eq!(prompted["awaiting"], "person");
+        let cards = open_cards(&state, chief_room.id()).await;
+        let [card] = cards.as_slice() else {
+            panic!("one first-use card in the Assistant's Room");
+        };
+        state
+            .answer_app_agent_prompt_card(chief_room.id(), card, "allow_once", &owner)
+            .unwrap();
+        let admitted = sent_prompts(&state, chief_room.id(), chief_agent.id(), 1)
+            .await
+            .remove(0);
         assert_eq!(admitted.prompt_origin(), PromptOrigin::Notification);
         assert!(admitted
             .prompt()
@@ -847,5 +893,224 @@ mod tests {
         );
         let hidden_err = broker.dispatch(prompt_hidden).await.unwrap_err();
         assert_eq!(hidden_err.code, "AGENT_NOT_FOUND");
+    }
+
+    /// The first-use cards open in the Room.
+    async fn open_cards(
+        state: &crate::runtime::state::KernelRuntimeState,
+        room: &str,
+    ) -> Vec<String> {
+        state
+            .session_snapshot(room)
+            .await
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| card.card_type() == "app_agent_prompt")
+            .map(|card| card.id().to_owned())
+            .collect()
+    }
+
+    /// The agent's prompts once `count` of them arrived (the answer is applied off the card's thread).
+    async fn sent_prompts(
+        state: &crate::runtime::state::KernelRuntimeState,
+        room: &str,
+        agent: &str,
+        count: usize,
+    ) -> Vec<PromptQueueItem> {
+        for _ in 0..200 {
+            let snapshot = state.session_snapshot(room).await.unwrap();
+            let mut items: Vec<PromptQueueItem> = snapshot
+                .active_prompt_for_agent(agent)
+                .into_iter()
+                .cloned()
+                .collect();
+            items.extend(
+                snapshot
+                    .queued_prompts_for_agent(agent)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            if items.len() >= count {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{count} prompts never reached the agent");
+    }
+
+    fn prompt_request(agent: &str, text: &str) -> (impl Drop, BrokerRequest) {
+        request("agents.prompt", json!({"targetId": agent, "text": text}))
+    }
+
+    #[tokio::test]
+    async fn an_apps_first_message_waits_on_one_person_only_card_and_allow_once_keeps_nothing() {
+        let (_dir, state, room, agent) = runtime_with_agent().await;
+        let owner = room.owner_user_id().to_owned();
+        let (broker, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+
+        let (_s1, first) = prompt_request(agent.id(), "Todo due now: \"Buy milk\"");
+        let held = broker.dispatch(first).await.unwrap();
+        assert_eq!(
+            held,
+            json!({"ok": true, "promptId": null, "awaiting": "person"})
+        );
+        let (_s2, second) = prompt_request(agent.id(), "Todo due now: \"Call Ana\"");
+        assert_eq!(broker.dispatch(second).await.unwrap()["awaiting"], "person");
+        let cards = open_cards(&state, room.id()).await;
+        assert_eq!(cards.len(), 1, "a later message waits on the open card");
+        let snapshot = state.session_snapshot(room.id()).await.unwrap();
+        assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
+        let card = snapshot
+            .active_interactions()
+            .iter()
+            .find(|card| card.id() == cards[0])
+            .unwrap();
+        assert!(
+            card.title()
+                .is_some_and(|title| title.starts_with("Let ToDo message todo-assistant")),
+            "{:?}",
+            card.title()
+        );
+        assert!(card.message().contains("Buy milk"), "{:?}", card.message());
+        let choices: Vec<_> = card.choices().iter().map(|choice| choice.id()).collect();
+        assert_eq!(choices, ["allow_once", "always", "deny"]);
+        // Only the person answers it: no agent, also not one reaching the Room.
+        let answer = crate::local::LocalDaemonRequest::RespondToInteraction(
+            crate::local::RespondToInteractionRequest {
+                session_id: room.id().to_owned(),
+                interaction_id: cards[0].clone(),
+                choice_id: "always".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            },
+        );
+        assert!(state.answers_a_person_only_card(&answer));
+
+        state
+            .answer_app_agent_prompt_card(room.id(), &cards[0], "allow_once", &owner)
+            .unwrap();
+        let sent = sent_prompts(&state, room.id(), agent.id(), 2).await;
+        assert!(sent[0].prompt().contains("Buy milk") && sent[1].prompt().contains("Call Ana"));
+        assert!(open_cards(&state, room.id()).await.is_empty());
+
+        // Allow once kept nothing: the next message asks again.
+        let (_s3, third) = prompt_request(agent.id(), "Todo due now: \"Water plants\"");
+        assert_eq!(broker.dispatch(third).await.unwrap()["awaiting"], "person");
+        assert_eq!(open_cards(&state, room.id()).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn always_and_deny_are_kept_per_app_and_agent_until_the_person_revokes_them() {
+        use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
+        let (_dir, state, room, agent) = runtime_with_agent().await;
+        let owner = room.owner_user_id().to_owned();
+        let (broker, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let list = |state: crate::runtime::state::KernelRuntimeState, owner: String| async move {
+            match state
+                .app_agent_permission_request(
+                    owner,
+                    "inst-todo-1".into(),
+                    LocalDaemonRequest::ListAppAgentPermissions(crate::local::AppWorkerRequest {
+                        installation_id: "inst-todo-1".into(),
+                    }),
+                )
+                .await
+                .unwrap()
+            {
+                LocalDaemonResponse::AppAgentPermissions { permissions, .. } => permissions,
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let (_s1, first) = prompt_request(agent.id(), "first");
+        broker.dispatch(first).await.unwrap();
+        let cards = open_cards(&state, room.id()).await;
+        let [card] = cards.as_slice() else {
+            panic!("one card");
+        };
+        state
+            .answer_app_agent_prompt_card(room.id(), &card, "always", &owner)
+            .unwrap();
+        sent_prompts(&state, room.id(), agent.id(), 1).await;
+        let kept = list(state.clone(), owner.clone()).await;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].agent_id, agent.id());
+        assert!(
+            kept[0].agent_name.starts_with("todo-assistant"),
+            "{}",
+            kept[0].agent_name
+        );
+        assert_eq!(
+            kept[0].decision,
+            crate::local::AppAgentPromptDecision::Always
+        );
+
+        // Always: later messages go straight through, with a prompt id and no card.
+        let (_s2, second) = prompt_request(agent.id(), "second");
+        let sent = broker.dispatch(second).await.unwrap();
+        assert!(
+            sent["promptId"].as_str().is_some_and(|id| !id.is_empty()),
+            "{sent}"
+        );
+        assert!(open_cards(&state, room.id()).await.is_empty());
+
+        // The person revokes it in Settings > Apps: the next message asks again, and Deny is kept.
+        state
+            .app_agent_permission_request(
+                owner.clone(),
+                "inst-todo-1".into(),
+                LocalDaemonRequest::RevokeAppAgentPermission(
+                    crate::local::RevokeAppAgentPermissionRequest {
+                        installation_id: "inst-todo-1".into(),
+                        agent_id: agent.id().to_owned(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(list(state.clone(), owner.clone()).await.is_empty());
+        let (_s3, third) = prompt_request(agent.id(), "third");
+        assert_eq!(broker.dispatch(third).await.unwrap()["awaiting"], "person");
+        let cards = open_cards(&state, room.id()).await;
+        let [card] = cards.as_slice() else {
+            panic!("the card is back");
+        };
+        state
+            .answer_app_agent_prompt_card(room.id(), &card, "deny", &owner)
+            .unwrap();
+        for _ in 0..200 {
+            if !list(state.clone(), owner.clone()).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            list(state.clone(), owner.clone()).await[0].decision,
+            crate::local::AppAgentPromptDecision::Deny
+        );
+        let (_s4, fourth) = prompt_request(agent.id(), "fourth");
+        let refused = broker.dispatch(fourth).await.unwrap_err();
+        assert_eq!(refused.code, "PERMISSION_DENIED");
+        let snapshot = state.session_snapshot(room.id()).await.unwrap();
+        let delivered: Vec<_> = snapshot
+            .active_prompt_for_agent(agent.id())
+            .into_iter()
+            .chain(
+                snapshot
+                    .queued_prompts_for_agent(agent.id())
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|item| item.prompt().to_owned())
+            .collect();
+        assert!(
+            !delivered
+                .iter()
+                .any(|text| text.contains("third") || text.contains("fourth")),
+            "{delivered:?}"
+        );
     }
 }

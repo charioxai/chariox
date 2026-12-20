@@ -150,6 +150,7 @@ pub enum LocalDaemonResponse {
     AppConnections { installation_id: String, connections: Vec<AppConnectionSummary>, },
     AppAccounts { installation_id: String, credentials: Vec<AppCredentialSummary>, accounts: Vec<AppAccountSummary>, },
     AppStanding { installation_id: String, standing: Vec<AppStandingSummary>, },
+    AppAgentPermissions { installation_id: String, permissions: Vec<AppAgentPermissionSummary>, },
     /// Protocol 361: the caller's active installations and their configuration.
     AppSet { schema: String, installations: Vec<AppSetInstallation>, },
     /// Protocol 367: a publication's App plan (`chariox.publication-apps.v1`,

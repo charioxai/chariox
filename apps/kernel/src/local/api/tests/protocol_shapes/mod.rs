@@ -16,6 +16,7 @@ mod agent_profile_turn_end;
 mod agent_workflow;
 mod aggregate_agent_model;
 mod app_accounts;
+mod app_agent_permissions;
 mod app_confirmation;
 mod app_dev_push;
 mod app_dev_register;
