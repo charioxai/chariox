@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Chariox Store client and owner-scoped request handler (`LocalDaemonRequest::Store`).
 //!
 //! Fetches the independent Store's signed `v1/catalog.json` + `v1/catalog.sig`,
@@ -533,19 +534,34 @@ fn store_error(code: &'static str, message: impl Into<String>) -> DaemonError {
     }
 }
 
-/// Trusted publisher keys for Store catalog & package verification:
-/// built-in Chariox pins shipped beside the kernel + any owner-configured `[store]` pin.
-pub(crate) fn trusted_store_publishers(store_config: &UserStoreConfig) -> Vec<TrustedPublisher> {
-    let mut keys = chariox_publisher_keys();
-    if let Some(pin) = store_config.configured_publisher_pin() {
-        if !keys
+struct StoreRegistry {
+    url: String,
+    trusted: Vec<TrustedPublisher>,
+}
+
+fn resolve_store(config: &UserStoreConfig) -> Result<Option<StoreRegistry>, DaemonError> {
+    let mut trusted = chariox_publisher_keys();
+    let Some(url) = config.configured_url()? else {
+        // The default registry has no independent trust root. A source build
+        // without the release pins can still use an explicitly configured store.
+        trusted.retain(|pin| pin.publisher_id == "com.chariox");
+        if trusted.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(StoreRegistry {
+            url: UserStoreConfig::public_url()?,
+            trusted,
+        }));
+    };
+    if let Some(pin) = config.configured_publisher_pin() {
+        if !trusted
             .iter()
             .any(|k| k.publisher_id == pin.publisher_id && k.key_id == pin.key_id)
         {
-            keys.push(pin);
+            trusted.push(pin);
         }
     }
-    keys
+    Ok(Some(StoreRegistry { url, trusted }))
 }
 
 /// Auto-enrolls a trusted Chariox/Store publisher pin for `owner` ONLY when not yet enrolled.
@@ -704,11 +720,12 @@ fn cached_key_is_trusted(entry: &CachedCatalog, trusted: &[TrustedPublisher]) ->
 }
 
 async fn fetch_verified_catalog(
-    store_url: &str,
-    store_config: &UserStoreConfig,
+    registry: StoreRegistry,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
-    let store_url = store_url.to_owned();
-    let trusted = trusted_store_publishers(store_config);
+    let StoreRegistry {
+        url: store_url,
+        trusted,
+    } = registry;
     let now_ms = crate::session::unix_epoch_ms();
 
     let cached = catalog_cache()
@@ -1053,15 +1070,14 @@ pub(crate) async fn execute(
         )
     })?;
     let store_config = &config.user_config.store;
-    let Some(configured_url) = store_config.configured_url()? else {
+    let Some(registry) = resolve_store(store_config)? else {
         return Ok(LocalDaemonResponse::Store {
             result: StoreResponse::NotConfigured {
                 message: STORE_NOT_CONFIGURED_MESSAGE.into(),
             },
         });
     };
-    let (store_url, catalog, verified_key) =
-        fetch_verified_catalog(&configured_url, store_config).await?;
+    let (store_url, catalog, verified_key) = fetch_verified_catalog(registry).await?;
     let installed = load_installed_map(runtime, &owner).await?;
 
     match request {
@@ -2210,6 +2226,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn public_store_uses_release_pins_and_preserves_url_and_pin_overrides() {
+        let _guard = crate::env_lock::lock();
+        let dir = crate::test_support::TestTempDir::new("store-release-pins");
+        // SAFETY: serialized and restored by env_lock.
+        unsafe {
+            std::env::set_var("CHARIOX_BUILTIN_APPS_DIR", dir.path());
+            for key in [
+                "CHARIOX_STORE_URL",
+                "CHARIOX_STORE_PUBLISHER_ID",
+                "CHARIOX_STORE_KEY_ID",
+                "CHARIOX_STORE_PUBLIC_KEY_BASE64",
+            ] {
+                std::env::remove_var(key);
+            }
+        }
+        let mut config = UserStoreConfig::default();
+        assert!(resolve_store(&config).unwrap().is_none());
+        let release = SigningKey::from_bytes(&[13; 32]).verifying_key();
+        let custom = SigningKey::from_bytes(&[14; 32]).verifying_key();
+        config.publisher_id = Some("com.example".into());
+        config.key_id = Some("custom".into());
+        config.public_key_base64 =
+            Some(base64::engine::general_purpose::STANDARD.encode(custom.as_bytes()));
+        // A custom pin alone is never a trust root for the public registry.
+        assert!(resolve_store(&config).unwrap().is_none());
+        std::fs::write(dir.path().join("mail.publisher.json"), serde_json::json!({
+            "publisher_id": "com.chariox",
+            "key_id": "release",
+            "public_key_base64": base64::engine::general_purpose::STANDARD.encode(release.as_bytes()),
+        }).to_string()).unwrap();
+        let public = resolve_store(&UserStoreConfig::default()).unwrap().unwrap();
+        assert_eq!(public.url, "https://chariox.com/store");
+        assert_eq!(public.trusted.len(), 1);
+        assert_eq!(public.trusted[0].public_key, release);
+        assert_eq!(resolve_store(&config).unwrap().unwrap().trusted.len(), 1);
+        config.url = Some("https://registry.example/custom/".into());
+        let configured = resolve_store(&config).unwrap().unwrap();
+        assert_eq!(configured.url, "https://registry.example/custom");
+        assert_eq!(configured.trusted.len(), 2);
+        assert_eq!(configured.trusted[1].public_key, custom);
+        // SAFETY: serialized and restored by env_lock.
+        unsafe { std::env::set_var("CHARIOX_STORE_URL", "http://127.0.0.1:8123/test/") };
+        assert_eq!(
+            resolve_store(&config).unwrap().unwrap().url,
+            "http://127.0.0.1:8123/test"
+        );
+        // SAFETY: serialized and restored by env_lock.
+        unsafe { std::env::set_var("CHARIOX_STORE_URL", "http://not-loopback.example") };
+        assert!(resolve_store(&config).is_err());
+    }
+
     #[tokio::test]
     async fn unconfigured_store_returns_plain_not_configured_without_error_text() {
         let _guard = crate::env_lock::lock();
@@ -2414,16 +2482,17 @@ mod tests {
         };
 
         // 1. With custom pin configured, catalog verifies and populates ETag cache.
-        let (_, catalog, verified_key) = fetch_verified_catalog(&store_url, &store_cfg)
-            .await
-            .expect("catalog should verify while custom pin is configured");
+        let (_, catalog, verified_key) =
+            fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
+                .await
+                .expect("catalog should verify while custom pin is configured");
         assert_eq!(catalog.publisher.id, "com.custom.revoked");
         assert_eq!(verified_key.key_id, "revoked-key-1");
 
         // 2. Unsetting the first pin field immediately revokes trust and must not reuse
         //    the cached ETag / 304 Not Modified response.
         store_cfg.publisher_id = None;
-        let err = fetch_verified_catalog(&store_url, &store_cfg)
+        let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
             .await
             .expect_err("revoking first custom pin field must reject cached catalog");
         assert!(
