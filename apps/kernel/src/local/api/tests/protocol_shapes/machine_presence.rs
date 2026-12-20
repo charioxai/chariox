@@ -129,3 +129,42 @@ fn local_daemon_protocol_machine_directory_shape_is_versioned() {
         serde_json::json!(directory)
     );
 }
+
+#[test]
+fn local_daemon_protocol_approve_remote_machine_forgotten_only_shape_is_versioned() {
+    let person_approve =
+        LocalDaemonRequest::ApproveRemoteMachine(crate::local::ApproveRemoteMachineRequest {
+            machine_ref: "machine-1".into(),
+            forgotten_only: false,
+        });
+    assert_eq!(
+        serde_json::to_value(&person_approve).unwrap(),
+        serde_json::json!({
+            "ApproveRemoteMachine": {
+                "machine_ref": "machine-1"
+            }
+        })
+    );
+    let parsed_legacy: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "ApproveRemoteMachine": {
+            "machine_ref": "machine-1"
+        }
+    }))
+    .unwrap();
+    assert_eq!(parsed_legacy, person_approve);
+
+    let undo_forget =
+        LocalDaemonRequest::ApproveRemoteMachine(crate::local::ApproveRemoteMachineRequest {
+            machine_ref: "offline-laptop-1".into(),
+            forgotten_only: true,
+        });
+    assert_eq!(
+        serde_json::to_value(&undo_forget).unwrap(),
+        serde_json::json!({
+            "ApproveRemoteMachine": {
+                "machine_ref": "offline-laptop-1",
+                "forgotten_only": true
+            }
+        })
+    );
+}

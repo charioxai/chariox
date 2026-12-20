@@ -65,7 +65,19 @@ pub(crate) async fn execute_approve_remote_machine_request(
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let config = config_projection.snapshot();
     let live = live_registry_machines(&config).await.unwrap_or_default();
-    if let Some(mut entry) = runtime_state.take_forgotten_remote_machine(&request.machine_ref) {
+    let forgotten = if request.forgotten_only {
+        Some(
+            runtime_state
+                .take_forgotten_remote_machine_strict(&request.machine_ref)
+                .map_err(|message| DaemonError::LocalTransport {
+                    operation: "machines",
+                    message,
+                })?,
+        )
+    } else {
+        runtime_state.take_forgotten_remote_machine(&request.machine_ref)
+    };
+    if let Some(mut entry) = forgotten {
         entry.approved = true;
         let display_name = entry
             .display_name

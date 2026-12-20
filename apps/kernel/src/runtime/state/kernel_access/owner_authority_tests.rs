@@ -73,6 +73,7 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
         }),
         LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
             machine_ref: "m".into(),
+            forgotten_only: false,
         }),
         // PA7: a rental is governed by the rentals toggle alone, never by the classifier.
         LocalDaemonRequest::ControlPlane(ControlPlaneRequest::AcquireJob {
