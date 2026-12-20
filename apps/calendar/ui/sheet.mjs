@@ -51,7 +51,7 @@ export function eventSheet(invoke, refresh) {
       };
       const result = await invoke(meeting ? methods[action] : action, { ...identity, ...fields });
       active.close();
-      await refresh(result.startMs);
+      await refresh(result);
     } catch (error) {
       active.querySelector('[role=alert]').textContent = error.message;
     } finally {
@@ -107,7 +107,7 @@ export function eventSheet(invoke, refresh) {
     for (const text of [
       event.title,
       event.location,
-      date(event.startMs) + ' – ' + date(event.endMs),
+      date(event.startMs) + ' – ' + date(event.endMs - (event.allDay ? 86400000 : 0)),
       calendar?.name,
       event.guests.join(', '),
       event.response,

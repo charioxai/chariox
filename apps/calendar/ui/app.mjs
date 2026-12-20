@@ -3,6 +3,14 @@ const el = (id) => document.getElementById(id);
 const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
 const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
 const plus = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+// A DATE value names a civil day, independent of the display zone.
+const dateBoundary = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+function displayDay({ startMs, allDay }) {
+  const instant = new Date(startMs);
+  return allDay
+    ? new Date(instant.getUTCFullYear(), instant.getUTCMonth(), instant.getUTCDate())
+    : day(instant);
+}
 const same = (d, v) => +day(v) === +day(d);
 const format = (d, options) => d.toLocaleDateString(undefined, options);
 const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -19,8 +27,8 @@ try {
 } catch {
   /* Opaque App frame. */
 }
-const sheet = eventSheet(invoke, async (ms) => {
-  if (ms) selected = day(new Date(ms));
+const sheet = eventSheet(invoke, async (event) => {
+  if (event.startMs != null) selected = displayDay(event);
   await render();
 });
 const visible = () => calendars.filter((c) => !hidden.has(c.id));
@@ -64,7 +72,12 @@ function eventRow(entry) {
   return row;
 }
 function onDay(d, events) {
-  return events.filter((e) => e.endMs > +d && e.startMs < +plus(d, 1));
+  const tomorrow = plus(d, 1);
+  return events.filter((e) =>
+    e.allDay
+      ? e.endMs > dateBoundary(d) && e.startMs < dateBoundary(tomorrow)
+      : e.endMs > +d && e.startMs < +tomorrow,
+  );
 }
 function agenda(container, days, events, showEmpty = false) {
   for (const d of days) {
@@ -127,11 +140,12 @@ async function render() {
   const begin = ['month', 'week'].includes(mode) ? plus(first, -((first.getDay() + 6) % 7)) : first;
   const count = { day: 1, week: 7, month: 42, year: 1, list: 31 }[mode];
   const days = Array.from({ length: count }, (_, i) => plus(begin, i));
+  const end = new Date(Math.max(+plus(begin, count), +plus(selected, 8)));
   const [list, result] = await Promise.all([
     invoke('list'),
     invoke('events', {
-      startMs: +begin,
-      endMs: Math.max(+plus(begin, count), +plus(selected, 8)),
+      startMs: Math.min(+begin, dateBoundary(begin)),
+      endMs: Math.max(+end, dateBoundary(end)),
     }),
   ]);
   if (current !== sequence) return;
@@ -274,7 +288,7 @@ dates.addEventListener('touchend', (e) => {
   touch = null;
 });
 window.chariox.onNavigate?.(({ params }) => {
-  if (params?.startMs) openDate(new Date(params.startMs), 'day');
+  if (params?.startMs) openDate(displayDay(params), 'day');
 });
 async function follow() {
   let revision = 0;

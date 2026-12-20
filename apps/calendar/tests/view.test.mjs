@@ -86,3 +86,50 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await app.lifecycle.shutdown();
     }
 });
+
+test('all-day dates stay on the selected day east and west of UTC', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  for (const timezoneId of ['America/Los_Angeles', 'Pacific/Auckland']) {
+    const page = await browser.newPage({ timezoneId, viewport: { width: 1280, height: 800 } });
+    await page.clock.setFixedTime(new Date('2030-01-01T10:00:00Z'));
+    const app = createCalendar({
+      file: ':memory:',
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    const ranges = [];
+    await page.exposeFunction('invoke', (name, input) => {
+      if (name === 'calendar_events') ranges.push(input);
+      return app.tools[name](input);
+    });
+    await page.setContent('<div id="' + source.rootId + '"></div>');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('.date[aria-current]').click();
+    await page.locator('#grid.day').waitFor();
+    assert.ok(ranges.at(-1).startMs <= Date.UTC(2030, 0, 1));
+    assert.ok(ranges.at(-1).endMs >= Date.UTC(2030, 0, 9));
+    await page.click('#add');
+    await page.fill('#title', 'Day off');
+    await page.check('#allDay');
+    await page.fill('#start', '2030-01-01');
+    await page.fill('#end', '2030-01-02');
+    await page.click('#save');
+    await page.locator('#undo').waitFor({ timeout: 2000 });
+    assert.match(await page.locator('#period').innerText(), /Jan 1$/);
+    await page.click('[data-mode=month]');
+    await page.locator('#grid.month').waitFor();
+    assert.deepEqual(await page.locator('.date:has-text("Day off") b').allTextContents(), ['1']);
+    await app.lifecycle.shutdown();
+    await page.close();
+  }
+});

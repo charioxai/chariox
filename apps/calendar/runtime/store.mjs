@@ -136,7 +136,7 @@ export class Store {
           itemId: id,
           title: event.title.slice(0, 120),
           body: [new Date(event.startMs).toISOString(), event.location].filter(Boolean).join(' · '),
-          itemData: { eventId: id, startMs: event.startMs },
+          itemData: { eventId: id, startMs: event.startMs, allDay: Boolean(event.allDay) },
         });
         this.db
           .prepare('UPDATE events SET notified=? WHERE id=? AND due=?')
