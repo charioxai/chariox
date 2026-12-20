@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { signalScreen } from "./browser-kernel-direct-signal.js"
 import { acceptDirectRenewal, renewDirect, type DirectRenewal } from "./browser-kernel-direct-renew.js"
 import type { BrowserLeaseCredentials } from "./local-lease.js"
 import { requestLocalBrowserAuthorization, LocalDirectSecurityError } from "./browser-kernel-local-relay-request.js"
@@ -9,7 +10,7 @@ import {
 } from "./browser-kernel-path-speed.js"
 import { LocalBrowserLeaseKeeper } from "./browser-kernel-local-lease.js"
 import { kernelReloadWindowMs } from "./browser-kernel-target-presence.js"
-import { createDataChannelOffer, dataChannelSupported, DataChannelSocket, directAttemptBudgetMs, resolveRelayIceServers, type DataChannelOffer } from "./browser-kernel-data-channel.js"
+import { createDataChannelOffer, dataChannelSupported, DataChannelSocket, resolveRelayIceServers, type DataChannelOffer } from "./browser-kernel-data-channel.js"
 import {
   attachConnectedBrowserKernelWebSocket,
   openBrowserKernelWebSocket,
@@ -401,18 +402,38 @@ export class BrowserKernelLocalDirect {
     if (state.blockedReason || state.cooldownUntilMs > this.nowMs()) return null
     state.opening++
     const startedAtMs = this.nowMs()
+    let headStart: ReturnType<typeof setTimeout> | undefined
     let offer: DataChannelOffer | undefined
     try {
       this.notify()
       input.signal?.throwIfAborted()
-      // Cold open must not wait on lease fetch, ICE/STUN, grant minting or
-      // data-channel setup before opening the relay socket: yield immediately
-      // and prove direct in parallel. Direct-only and active local epochs ignore this.
-      input.onDiscoveryPending?.()
+      // Give a known direct endpoint first use of the lane. A slow attempt
+      // can still stage a later upgrade through the lifecycle's epoch guard.
+      const canSignal = (input.localDaemonProtocolVersion ?? 0) >= 1045
+      let yielded = false
+      const release = () => {
+        if (yielded || input.signal?.aborted || this.directOnly(kernelRef)) return
+        yielded = true
+        input.onDiscoveryPending?.()
+      }
+      if (!canSignal) release()
+      else headStart = setTimeout(release, 400)
       const keypair = await this.deps.bindingKeypair(kernelRef)
-      const { relayToken, directLease } = await this.leaseCredentials(kernelRef, input.target)
-      offer = await (this.deps.createDataChannelOffer ?? createDataChannelOffer)(resolveRelayIceServers(input.relayUrls, input.iceServers))
-      const grant = await this.mintGrant({ ...input, relayToken }, keypair, offer.sdp)
+      const { relayToken, directLease, directSignal } = await this.leaseCredentials(kernelRef, input.target)
+      input.signal?.throwIfAborted()
+      const route = canSignal && directLease ? directSignal : undefined
+      if (!route) {
+        release()
+      } else if (route.network === "wan" && !yielded) {
+        clearTimeout(headStart)
+        headStart = setTimeout(release, Math.max(0, 800 - (this.nowMs() - startedAtMs)))
+      }
+      const ice = route ? [] : resolveRelayIceServers(input.relayUrls, input.iceServers)
+      offer = await (this.deps.createDataChannelOffer ?? createDataChannelOffer)(ice)
+      input.signal?.throwIfAborted()
+      const grant = route
+        ? this.readGrant(input, route.publicKey, await signalScreen(route, keypair, kernelRef, offer.sdp, input.signal))
+        : await this.mintGrant({ ...input, relayToken }, keypair, offer.sdp)
       input.signal?.throwIfAborted()
       if (!this.consented(kernelRef) || !this.wantsDirect(kernelRef)) { offer.peer.close(); return null }
       await offer.peer.setRemoteDescription({ type: "answer", sdp: grant.answer })
@@ -449,6 +470,7 @@ export class BrowserKernelLocalDirect {
       })
       return null
     } finally {
+      clearTimeout(headStart)
       state.opening--
       this.notify()
     }
@@ -459,7 +481,11 @@ export class BrowserKernelLocalDirect {
     const { daemonPublicKey, bodies: [body] } = await requestLocalBrowserAuthorization(input, keypair,
       () => [{ local_browser_connect: { offer } }], this.deps.openRelaySocket)
     if (!body) throw new Error("relay refused local authorization")
-    const grant = body.LocalBrowserConnectIssued as {
+    return this.readGrant(input, daemonPublicKey, body.LocalBrowserConnectIssued)
+  }
+
+  private readGrant(input: OpenLocalSocketInput, daemonPublicKey: string, issued: unknown): LocalDirectGrant {
+    const grant = issued as {
       answer?: unknown; grant?: unknown; kernel_id?: unknown; endpoint_epoch?: unknown; expires_at_ms?: unknown; expires_in_ms?: unknown
     } | undefined
     if (typeof grant?.answer !== "string" || grant.answer.length === 0 || typeof grant.grant !== "string" || typeof grant.kernel_id !== "string"
