@@ -3,6 +3,7 @@
 // Renders a flat dotted line when silent and neutral vertical level bars driven strictly by real mic audio.
 // No font-size declarations (TS1), no red/danger tokens, no opaque solid fills, registry tokens only.
 import { Icon } from "./icon.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import type { DictationPhase } from "./use-dictation.js"
 
 export const dictationWaveformStyles = `
@@ -19,6 +20,7 @@ export const dictationWaveformStyles = `
 @media (max-width: 700px) { .terminal-os .dictation-inline-cancel { width: var(--touch-target); height: var(--touch-target); } .terminal-os .dictation-inline-stop { min-height: var(--touch-target); padding: 0 calc(var(--px) * 16); } }
 @media (prefers-reduced-motion: reduce) { .terminal-os .dictation-waveform-bar { transition: none; } }
 `
+warmHeadStyle("dictation-waveform", dictationWaveformStyles)
 
 export function DictationWaveform({
   phase,
@@ -27,10 +29,10 @@ export function DictationWaveform({
   readonly phase: Exclude<DictationPhase, "idle">
   readonly levels: readonly number[]
 }) {
+  useHeadStyle("dictation-waveform", dictationWaveformStyles)
   const silent = phase === "transcribing" || levels.every(level => level <= 0.01)
   return (
     <>
-      <style>{dictationWaveformStyles}</style>
       <div
         className="dictation-waveform"
         role="status"

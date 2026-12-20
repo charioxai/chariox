@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ReactNode } from "react"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { pinKeypadTypeStyles } from "./phone-type-styles.js"
 
 // The owner of the input handles each key. The pad never holds the PIN.
@@ -11,6 +12,7 @@ export function PinKeypad({ disabled, press, left, right }: {
   readonly left: ReactNode
   readonly right: ReactNode
 }) {
+  useHeadStyle("pin-keypad", pinPadStyles)
   const key = (digit: string, label: string) => (
     <button key={digit} type="button" className="device-lock-key" aria-label={digit}
       data-lock-key={digit}
@@ -20,7 +22,6 @@ export function PinKeypad({ disabled, press, left, right }: {
     </button>
   )
   return <div className="device-lock-keypad" role="group" aria-label="PIN keypad">
-    <style>{pinPadStyles}</style>
     {letters.map((label, index) => key(String(index + 1), label))}
     {left}
     {key("0", "")}
@@ -74,3 +75,4 @@ export const pinPadStyles = pinKeypadTypeStyles + `
   font-weight: 600;
 }
 `
+warmHeadStyle("pin-keypad", pinPadStyles)

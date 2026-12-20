@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared inline dictation error banner (including one-tap Unmute when muted), lazy-loaded out of the initial bundle.
 // Active listening uses the neutral bottom-row DictationWaveform instead of a top status banner. No font-size declarations (TS1).
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
+
 export const dictationBannerStyles = `
 .terminal-os .dictation-error { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: calc(var(--px) * 6) calc(var(--px) * 10); border-radius: var(--density-radius); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: color-mix(in srgb, var(--panel) 64%, transparent); color: var(--ink); }
 .terminal-os .dictation-error-text { flex: 1 1 auto; min-width: 0; }
@@ -9,6 +11,7 @@ export const dictationBannerStyles = `
 .terminal-os .dictation-dismiss { display: inline-grid; place-items: center; min-width: calc(var(--px) * 28); min-height: calc(var(--px) * 28); border: 0; border-radius: calc(var(--px) * 999); background: transparent; color: var(--muted); font: inherit; cursor: var(--cursor-pointer); touch-action: manipulation; flex: 0 0 auto; }
 @media (max-width: 700px) { .terminal-os .dictation-action { min-height: var(--touch-target); padding: 0 calc(var(--px) * 16); } .terminal-os .dictation-dismiss { min-width: var(--touch-target); min-height: var(--touch-target); } }
 `
+warmHeadStyle("dictation-banner", dictationBannerStyles)
 
 export function DictationBanner({
   problem,
@@ -23,18 +26,16 @@ export function DictationBanner({
   readonly onAction?: (() => void) | undefined
   readonly onDismiss: () => void
 }) {
+  useHeadStyle("dictation-banner", dictationBannerStyles)
   if (!problem) return null
   return (
-    <>
-      <style>{dictationBannerStyles}</style>
-      <div className="dictation-error" role="alert" data-dictation-problem>
-        <span className="dictation-error-text">{problem}</span>
-        {actionLabel && onAction ? (
-          <button type="button" className="dictation-action" data-action="unmute-microphone" disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
-        ) : null}
-        <button type="button" className="dictation-dismiss" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</button>
-      </div>
-    </>
+    <div className="dictation-error" role="alert" data-dictation-problem>
+      <span className="dictation-error-text">{problem}</span>
+      {actionLabel && onAction ? (
+        <button type="button" className="dictation-action" data-action="unmute-microphone" disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
+      ) : null}
+      <button type="button" className="dictation-dismiss" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</button>
+    </div>
   )
 }
 

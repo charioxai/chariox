@@ -178,9 +178,27 @@ export function PhoneWindow({
 
   useEffect(() => {
     if (!activeCall || activeCall.state !== "active") return
+    let timer: ReturnType<typeof setInterval> | undefined
+    const start = () => {
+      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      timer = setInterval(() => setClockMs(now()), 1000)
+    }
+    const stop = () => {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { setClockMs(now()); start() }
+    }
     setClockMs(now())
-    const timer = setInterval(() => setClockMs(now()), 1000)
-    return () => clearInterval(timer)
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [activeCall?.call_id, activeCall?.state, now])
 
   // A failure belongs to the call it was about and to the status it was read against: it goes when the call ends or

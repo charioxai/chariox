@@ -77,7 +77,32 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
         .catch(error => { asked.current.delete(ask); console.warn("Health terminal names unavailable", error instanceof Error ? error.name : "Error") })
     }
   }, [navigator, signature, samples, titles])
-  useEffect(() => { const timer = setInterval(() => { for (const clock of clocks.current.values()) if (clock.now() === null) void clock.synchronize().catch(() => {}); tick(before => before + 1) }, 1000); return () => clearInterval(timer) }, [])
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined
+    const step = () => {
+      for (const clock of clocks.current.values()) if (clock.now() === null) void clock.synchronize().catch(() => {})
+      tick(before => before + 1)
+    }
+    const start = () => {
+      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      timer = setInterval(step, 1000)
+    }
+    const stop = () => {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { step(); start() }
+    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
+  }, [])
   useEffect(() => () => { for (const close of feeds.current.values()) close(); feeds.current.clear() }, [navigator])
   return { kernels, samples, disk, execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
 }

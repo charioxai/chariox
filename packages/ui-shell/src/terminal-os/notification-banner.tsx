@@ -8,7 +8,10 @@ import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { Icon } from "./icon.js"
 import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
+
+warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
@@ -232,6 +235,7 @@ export function NotificationBanner({
   readonly onClose: (key: string) => void
 }) {
   const [paused, setPaused] = useState(false)
+  useHeadStyle("notification-banner", notificationBannerStyles)
   const content = bannerContent(entry)
 
   useEffect(() => {
@@ -245,11 +249,9 @@ export function NotificationBanner({
   }, [entry.key, paused, autoHideMs, onClose])
 
   return (
-    <>
-      <style>{notificationBannerStyles}</style>
-      <div
-        key={entry.key}
-        className="notification-banner-layer"
+    <div
+      key={entry.key}
+      className="notification-banner-layer"
         data-notification-banner-layer
         data-compact={compact ? "true" : undefined}
       >
@@ -303,6 +305,5 @@ export function NotificationBanner({
           </button>
         </div>
       </div>
-    </>
   )
 }

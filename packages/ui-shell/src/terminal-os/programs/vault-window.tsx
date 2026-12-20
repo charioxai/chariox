@@ -26,9 +26,27 @@ function VaultLease({ expiresAt, singleUse, unlockAtStart }: { readonly expiresA
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     if (expiresAt === null) return
+    let timer: ReturnType<typeof setInterval> | undefined
+    const start = () => {
+      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      timer = setInterval(() => setNow(Date.now()), 15_000)
+    }
+    const stop = () => {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { setNow(Date.now()); start() }
+    }
     setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 15_000)
-    return () => clearInterval(timer)
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [expiresAt])
   return <span className="vault-lease">· {vaultLeaseLabel(expiresAt, now, singleUse, unlockAtStart)}</span>
 }

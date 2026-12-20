@@ -1,22 +1,59 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useSyncExternalStore } from "react"
 
-// One tick for the whole pane: every running line reads the same clock, which runs only while a line shows a live time.
+// One tick for the whole pane: every running line reads the same clock, which runs only while a line shows a live time and the document is visible.
 const listeners = new Set<() => void>()
 let now = Date.now()
 let timer: ReturnType<typeof setInterval> | undefined
+let listeningVisibility = false
+
+function notify() {
+  now = Date.now()
+  for (const each of listeners) each()
+}
+
+function startTimer() {
+  if (timer || !listeners.size || (typeof document !== "undefined" && document.hidden)) return
+  timer = setInterval(notify, 1000)
+}
+
+function stopTimer() {
+  if (!timer) return
+  clearInterval(timer)
+  timer = undefined
+}
+
+function onVisibilityChange() {
+  if (typeof document !== "undefined" && document.hidden) {
+    stopTimer()
+  } else if (listeners.size) {
+    notify()
+    startTimer()
+  }
+}
+
 function subscribe(listener: () => void): () => void {
-  const first = !timer
+  const first = listeners.size === 0
   listeners.add(listener)
   if (first) {
     const previous = now
     now = Date.now()
-    timer = setInterval(() => { now = Date.now(); for (const each of listeners) each() }, 1000)
+    if (typeof document !== "undefined" && !listeningVisibility) {
+      document.addEventListener("visibilitychange", onVisibilityChange)
+      listeningVisibility = true
+    }
+    startTimer()
     if (now !== previous) listener()
   }
   return () => {
     listeners.delete(listener)
-    if (!listeners.size && timer) { clearInterval(timer); timer = undefined }
+    if (!listeners.size) {
+      stopTimer()
+      if (listeningVisibility && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange)
+        listeningVisibility = false
+      }
+    }
   }
 }
 const still = () => () => {}

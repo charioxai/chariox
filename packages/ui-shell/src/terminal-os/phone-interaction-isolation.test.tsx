@@ -13,6 +13,8 @@ import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { PhoneKeypad } from "./programs/phone/phone-keypad.js"
+import { usePaneNow } from "./pane-tick.js"
+import { useMinuteNow } from "./minute-tick.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -334,4 +336,50 @@ test("PhoneKeypad hoists its stylesheet once to document.head instead of mountin
   await act(async () => root.render(<PhoneKeypad mode="dial" press={() => {}} />))
   assert.equal(host.querySelectorAll("style").length, 0)
   assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-keypad"]').length, 1)
+})
+
+test("usePaneNow and useMinuteNow pause their intervals while document.hidden is true", async t => {
+  const prevSetInterval = globalThis.setInterval
+  const prevClearInterval = globalThis.clearInterval
+  const activeIntervals = new Map<number, number>()
+  let nextId = 1
+  globalThis.setInterval = ((_fn: () => void, ms?: number) => {
+    const id = nextId++
+    activeIntervals.set(id, ms ?? 0)
+    return id as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    activeIntervals.delete(id as unknown as number)
+  }) as typeof clearInterval
+
+  let hidden = false
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    globalThis.setInterval = prevSetInterval
+    globalThis.clearInterval = prevClearInterval
+    Object.defineProperty(document, "hidden", { configurable: true, value: false })
+  })
+
+  function Harness() {
+    const paneNow = usePaneNow(true)
+    const minNow = useMinuteNow(true)
+    return <span data-pane={paneNow} data-min={minNow} />
+  }
+
+  await act(async () => root.render(<Harness />))
+  assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
+
+  hidden = true
+  await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
+  assert.equal(activeIntervals.size, 0, "hidden document must pause both 1s and 60s shared clock intervals")
+
+  hidden = false
+  await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
+  assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
 })
