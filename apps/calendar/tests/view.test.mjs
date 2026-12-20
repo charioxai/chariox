@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 import { readFileSync } from 'node:fs';
 import { createCalendar } from '../runtime/calendar.mjs';
+import { SANDBOX } from '../../../packages/app-view-host/document.mjs';
 import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
 
 const stage = process.env.CALENDAR_STAGE;
@@ -29,7 +30,15 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       page.on('pageerror', (err) => errors.push(err.message));
       page.setDefaultTimeout(2500);
       await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
-      await page.setContent('<div id="' + source.rootId + '"></div>');
+      // App windows allow scripts but do not grant native form submission.
+      await page.route('https://calendar.test/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+          body: '<!doctype html><div id="' + source.rootId + '"></div>',
+        }),
+      );
+      await page.goto('https://calendar.test/');
       await page.addStyleTag({
         content:
           ':root{--chariox-paper:white;--chariox-ink:black;--chariox-muted:dimgray;--chariox-line:lightgray;--chariox-action-fill:black;--chariox-action-label:white;--chariox-panel:whitesmoke;--chariox-surface-selected:lightgray;--chariox-status-unread:steelblue;--chariox-danger:firebrick;--chariox-button-curve:10px;--chariox-pane-curve:16px;--chariox-ui-font:system-ui}' +
@@ -52,13 +61,15 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await click('.date:not(.outside)');
       await click('#today');
       await click('#add');
+      await click('#save');
+      assert.ok(await page.locator('#title:invalid').isVisible());
       await page.fill('#title', 'Planning');
       await capture('sheet');
       await click('#save');
       await click('.event');
       await click('#edit');
       await page.fill('#title', 'Next steps');
-      await click('#save');
+      await page.press('#title', 'Enter');
       await click('[data-mode=week]');
       await click('[data-mode=list]');
       await page.getByText('Next steps', { exact: false }).first().waitFor();

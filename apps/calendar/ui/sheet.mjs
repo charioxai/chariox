@@ -130,8 +130,19 @@ export function eventSheet(invoke, refresh) {
     detail.querySelector('[role=alert]').textContent = '';
     detail.showModal();
   }
-  el('form').onsubmit = (event) => {
+  // Native submission is blocked in the App sandbox. Keep HTML field validation.
+  el('form').onkeydown = (event) => {
+    if (
+      event.key !== 'Enter' ||
+      event.isComposing ||
+      !event.target.matches('input:not([type]), input[type=email], input[type=url]')
+    )
+      return;
     event.preventDefault();
+    el('save').click();
+  };
+  el('save').onclick = () => {
+    if (!el('form').reportValidity()) return;
     const allDay = el('allDay').checked;
     const timeZone = el('zone').value;
     const read = (id) => (allDay ? Date.parse(el(id).value) : instant(el(id).value, timeZone));
