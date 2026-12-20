@@ -483,6 +483,7 @@ export class BrowserKernelLocalDirect {
       let admitted = false
       try {
         input.signal?.throwIfAborted()
+        if (!this.consented(kernelRef) || !this.wantsDirect(kernelRef)) return null
         const grant = route
           ? this.readGrant(input, route.publicKey, await signalScreen(route, keypair, kernelRef, offer.sdp, attempt.phase, input.signal))
           : await this.mintGrant({ ...input, relayToken }, keypair, offer.sdp)

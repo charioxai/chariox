@@ -1079,10 +1079,22 @@ test("hiding the page or revoking consent mid-handshake drops the direct socket 
   assert.equal(h.peers[0]?.closed, true)
 })
 
+test("hiding the page before grant minting creates no peer or relay request", async () => {
+  let visible = true
+  const h = await Harness.create({ pageVisible: () => visible })
+  const opening = h.open()
+  visible = false
+  assert.equal(await opening, null)
+  assert.equal(h.direct.retryDelayMs("daemon-1"), 0)
+  assert.equal(h.peers.length, 0)
+  assert.equal(h.relaySockets.length, 0)
+})
+
 test("hiding the page during grant minting drops the direct offer without cooling down", async () => {
   let visible = true
   const h = await Harness.create({ pageVisible: () => visible })
   const opening = h.open()
+  await waitFor(() => h.relaySockets[0]?.sent.length === 1)
   visible = false
   await h.answerGrant()
   assert.equal(await opening, null)
