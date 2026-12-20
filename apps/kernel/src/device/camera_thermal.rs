@@ -1,25 +1,34 @@
 //! Generic Linux thermal guard for the live camera viewfinder.
 //!
-//! Reads `/sys/class/thermal/thermal_zone*/temp` (millidegrees Celsius, injectable for tests):
-//! - Sustained `>= 60.0 C` for `20 s`: downshift live viewfinder preview to `640x360 @ 10 fps`
-//!   (clears once cooled below `55.0 C` or when the viewfinder closes).
-//! - Any thermal zone `>= 70.0 C`: stop the viewfinder cleanly and surface a plain-language reason
-//!   to the UI so the person knows why preview paused.
+//! Reads `/sys/class/thermal/thermal_zone*/temp` (millidegrees Celsius, injectable for tests) and
+//! smooths max-zone readings over a 5 s rolling window so brief single-sample CPU spikes (such as
+//! Chromium opening the Camera view) do not falsely trip protection:
+//! - 5 s rolling average `>= 60.0 C` sustained for `20 s`: downshift live viewfinder preview to
+//!   `640x360 @ 10 fps` (clears once the 5 s rolling average cools below `55.0 C` or on close).
+//! - 5 s rolling average `>= 70.0 C` (across a full 5 s observation window with at least 2 samples):
+//!   stop the viewfinder cleanly and surface a plain-language reason to the UI.
+//! - Raw instantaneous reading `>= 80.0 C`: stop immediately on sample 1 without waiting for the
+//!   5 s rolling average.
 use crate::error::DaemonError;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Sustained temperature threshold (Celsius) that triggers the viewfinder resolution/FPS downshift.
+/// Sustained 5 s rolling-average threshold (Celsius) that triggers viewfinder resolution/FPS downshift.
 pub(crate) const THERMAL_DOWNSHIFT_C: f64 = 60.0;
-/// Hysteresis temperature (Celsius) below which a downshifted viewfinder returns to normal settings.
+/// Hysteresis threshold (Celsius) below which a downshifted viewfinder returns to normal settings.
 pub(crate) const THERMAL_DOWNSHIFT_CLEAR_C: f64 = 55.0;
-/// Instantaneous temperature threshold (Celsius) that pauses the viewfinder cleanly.
+/// 5 s rolling-average temperature threshold (Celsius) that pauses the viewfinder cleanly.
 pub(crate) const THERMAL_STOP_C: f64 = 70.0;
-/// Duration `max_c >= THERMAL_DOWNSHIFT_C` must hold continuously before downshifting preview.
+/// Raw instantaneous temperature threshold (Celsius) that stops preview immediately on sample 1.
+pub(crate) const THERMAL_INSTANT_STOP_C: f64 = 80.0;
+/// Rolling-average window for smoothing transient max-zone thermal spikes.
+pub(crate) const THERMAL_AVG_WINDOW: Duration = Duration::from_secs(5);
+/// Duration the 5 s rolling average must hold `>= THERMAL_DOWNSHIFT_C` before downshifting preview.
 pub(crate) const THERMAL_DOWNSHIFT_SUSTAIN: Duration = Duration::from_secs(20);
 /// Minimum interval between sysfs thermal scans during active frame polling.
-pub(crate) const THERMAL_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const THERMAL_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Downshifted live viewfinder frame-rate cap (fps).
 pub(crate) const VIEWFINDER_THERMAL_DOWNSHIFT_FPS: u32 = 10;
 /// Downshifted live viewfinder maximum source envelope (16:9 `640x360`).
@@ -45,11 +54,14 @@ struct GuardState {
     warm_since: Option<Instant>,
     downshifted: bool,
     last_sample: Option<(Instant, Option<f64>)>,
+    samples: VecDeque<(Instant, f64)>,
+    window_started_at: Option<Instant>,
 }
 
 pub(crate) struct CameraThermalGuard {
     thermal_root: PathBuf,
     downshift_sustain: Duration,
+    avg_window: Duration,
     sample_interval: Duration,
     state: Mutex<GuardState>,
 }
@@ -59,6 +71,7 @@ impl CameraThermalGuard {
         Self {
             thermal_root: PathBuf::from(DEFAULT_THERMAL_ROOT),
             downshift_sustain: THERMAL_DOWNSHIFT_SUSTAIN,
+            avg_window: THERMAL_AVG_WINDOW,
             sample_interval: THERMAL_SAMPLE_INTERVAL,
             state: Mutex::new(GuardState::default()),
         }
@@ -68,11 +81,13 @@ impl CameraThermalGuard {
     pub(crate) fn with_config(
         thermal_root: PathBuf,
         downshift_sustain: Duration,
+        avg_window: Duration,
         sample_interval: Duration,
     ) -> Self {
         Self {
             thermal_root,
             downshift_sustain,
+            avg_window,
             sample_interval,
             state: Mutex::new(GuardState::default()),
         }
@@ -83,7 +98,9 @@ impl CameraThermalGuard {
         self.evaluate_at(Instant::now())
     }
 
-    /// Reset sustained warm-up timers and cached readings when the viewfinder closes.
+    /// Reset sustained downshift state and throttle cache when the viewfinder closes.
+    /// Recent rolling-window samples remain subject to their natural `avg_window` TTL so an
+    /// immediate retry after a sustained `>= 70 C` stop still refuses while the phone stays hot.
     pub(crate) fn reset(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.warm_since = None;
@@ -96,35 +113,68 @@ impl CameraThermalGuard {
         let Ok(mut guard) = self.state.lock() else {
             return ThermalAction::Normal;
         };
-        let temp = match guard.last_sample {
+        let (temp, fresh) = match guard.last_sample {
             Some((sampled_at, cached))
                 if !self.sample_interval.is_zero()
                     && now.saturating_duration_since(sampled_at) < self.sample_interval =>
             {
-                cached
+                (cached, false)
             }
             _ => {
                 let measured = read_max_thermal_celsius(&self.thermal_root);
                 guard.last_sample = Some((now, measured));
-                measured
+                (measured, true)
             }
         };
-        let Some(max_c) = temp else {
+        let Some(raw_c) = temp else {
             guard.warm_since = None;
             guard.downshifted = false;
+            guard.samples.clear();
+            guard.window_started_at = None;
             return ThermalAction::Normal;
         };
-        if max_c >= THERMAL_STOP_C {
+        if fresh {
+            while let Some(&(ts, _)) = guard.samples.front() {
+                if now.saturating_duration_since(ts) > self.avg_window {
+                    guard.samples.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if guard.samples.is_empty() {
+                guard.window_started_at = Some(now);
+            }
+            guard.samples.push_back((now, raw_c));
+        }
+        if raw_c >= THERMAL_INSTANT_STOP_C {
             return ThermalAction::Stop;
         }
-        if max_c >= THERMAL_DOWNSHIFT_C {
+        let avg_c = if guard.samples.is_empty() {
+            raw_c
+        } else {
+            let sum: f64 = guard.samples.iter().map(|&(_, c)| c).sum();
+            sum / (guard.samples.len() as f64)
+        };
+        let window_ready = match (guard.samples.front(), guard.samples.back()) {
+            (Some(&(oldest_ts, _)), Some(&(latest_ts, _))) if guard.samples.len() >= 2 => {
+                let observed = latest_ts
+                    .saturating_duration_since(guard.window_started_at.unwrap_or(oldest_ts));
+                let span = latest_ts.saturating_duration_since(oldest_ts);
+                observed >= self.avg_window && span >= self.avg_window / 2
+            }
+            _ => false,
+        };
+        if window_ready && avg_c >= THERMAL_STOP_C {
+            return ThermalAction::Stop;
+        }
+        if avg_c >= THERMAL_DOWNSHIFT_C {
             let since = *guard.warm_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= self.downshift_sustain {
                 guard.downshifted = true;
             }
         } else {
             guard.warm_since = None;
-            if max_c < THERMAL_DOWNSHIFT_CLEAR_C {
+            if avg_c < THERMAL_DOWNSHIFT_CLEAR_C {
                 guard.downshifted = false;
             }
         }
