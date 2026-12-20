@@ -52,6 +52,10 @@ test('apps/camera UI styles follow APP_THEME_CONTRACT (--chariox-* tokens and da
   for (const token of ['--chariox-paper', '--chariox-panel', '--chariox-ink', '--chariox-accent', '--chariox-line', '--chariox-edge', '--chariox-shine', '--chariox-frost', '--chariox-card-glass', '--chariox-action-fill']) {
     assert.ok(css.includes(token), `styles.css must reference ${token}`);
   }
+  const hardcodedBlur = [...css.matchAll(/backdrop-filter\s*:\s*([^;]+);/g)]
+    .map((m) => m[1].trim())
+    .filter((value) => value !== 'none' && !value.includes('var(--chariox-frost'));
+  assert.deepEqual(hardcodedBlur, [], 'styles.css must route backdrop-filter through --chariox-frost instead of hardcoding blur() over the live viewfinder');
 });
 
 test('scripts/pack-builtin-camera.mjs bundles a self-contained App view stage', () => {

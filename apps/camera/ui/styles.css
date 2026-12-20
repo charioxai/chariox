@@ -491,7 +491,7 @@ body,
   color: #f4f6fa;
   font-size: 11.5px;
   font-weight: 600;
-  backdrop-filter: blur(8px);
+  backdrop-filter: var(--chariox-frost, none);
 }
 
 /* Capture deck */
