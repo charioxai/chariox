@@ -4,14 +4,55 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { bootstrap } from '../bootstrap.mjs';
 
-function page() {
+function createFakeClock({ earlyMs = 0 } = {}) {
+  let nowMs = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const FakeDate = { now: () => nowMs };
+  const fakeSetTimeout = (fn, delayMs = 0) => {
+    const id = nextId++;
+    const due = nowMs + Math.max(0, Number(delayMs) || 0);
+    timers.set(id, { id, fn, due });
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
+  const flushTimers = async () => {
+    for (let guard = 0; guard < 100; guard += 1) {
+      // Let pending MessageChannel/microtask replies settle before advancing time.
+      for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve));
+      if (timers.size === 0) break;
+      let earliest = null;
+      for (const entry of timers.values()) {
+        if (!earliest || entry.due < earliest.due) earliest = entry;
+      }
+      timers.delete(earliest.id);
+      const fireAt = earlyMs > 0 && (earliest.due - nowMs) > earlyMs ? earliest.due - earlyMs : earliest.due;
+      nowMs = fireAt;
+      earliest.fn();
+    }
+  };
+  return { Date: FakeDate, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, now: () => nowMs, flushTimers };
+}
+
+function page(clock) {
   const listeners = [];
   const parent = {};
-  const sandbox = { parent, MessageChannel, setTimeout, addEventListener: (type, listener) => listeners.push([type, listener]) };
+  const sandbox = {
+    parent,
+    MessageChannel,
+    setTimeout: clock ? clock.setTimeout : setTimeout,
+    clearTimeout: clock ? clock.clearTimeout : clearTimeout,
+    ...(clock ? { Date: clock.Date } : {}),
+    addEventListener: (type, listener) => listeners.push([type, listener]),
+  };
   vm.createContext(sandbox);
   vm.runInContext('(' + bootstrap.toString() + ')();', sandbox);
   const deliver = (source, data, ports) => { for (const [, listener] of listeners) listener({ source, data, ports }); };
   return { sandbox, parent, deliver, chariox: sandbox.chariox };
+}
+function trackChannel(t, channel = new MessageChannel()) {
+  t?.after(() => { channel.port1.close(); channel.port2.close(); });
+  return channel;
 }
 const portMessage = { type: 'chariox.app-view.port' };
 const next = port => new Promise(resolve => { port.onmessage = event => resolve(event.data); });
@@ -29,9 +70,9 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').writable, false);
 });
 
-test('a call made before the host delivers the port waits, then travels and resolves with the typed result', async () => {
+test('a call made before the host delivers the port waits, then travels and resolves with the typed result', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   const seen = [];
   channel.port1.onmessage = event => seen.push(event.data);
   const first = chariox.call('add_note', { text: 'a' });
@@ -48,9 +89,9 @@ test('a call made before the host delivers the port waits, then travels and reso
   channel.port1.close(); channel.port2.close();
 });
 
-test('only the first port from the parent is taken; other windows and later ports are ignored', async () => {
+test('only the first port from the parent is taken; other windows and later ports are ignored', async t => {
   const { parent, deliver, chariox } = page();
-  const stranger = new MessageChannel(), first = new MessageChannel(), later = new MessageChannel();
+  const stranger = trackChannel(t), first = trackChannel(t), later = trackChannel(t);
   deliver({}, portMessage, [stranger.port2]);
   deliver(parent, { type: 'other' }, [stranger.port2]);
   deliver(parent, portMessage, []);
@@ -68,9 +109,9 @@ test('only the first port from the parent is taken; other windows and later port
   for (const channel of [stranger, first, later]) { channel.port1.close(); channel.port2.close(); }
 });
 
-test('an input that cannot be sent rejects the call and leaves nothing waiting', async () => {
+test('an input that cannot be sent rejects the call and leaves nothing waiting', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   deliver(parent, portMessage, [channel.port2]);
   await assert.rejects(chariox.call('add_note', { text: () => {} }), error => error.name === 'DataCloneError' || /clone/i.test(error.message));
   const answered = next(channel.port1);
@@ -79,9 +120,9 @@ test('an input that cannot be sent rejects the call and leaves nothing waiting',
   channel.port1.close(); channel.port2.close();
 });
 
-test('an answer that is not for a waiting call is ignored', async () => {
+test('an answer that is not for a waiting call is ignored', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   deliver(parent, portMessage, [channel.port2]);
   const sent = next(channel.port1);
   const call = chariox.call('list_notes', {});
@@ -94,64 +135,66 @@ test('an answer that is not for a waiting call is ignored', async () => {
 });
 
 // The change feed a page reads: `view_changes` through the same call, waiting up to `waitMs` for a change.
-function feedPage(answers) {
-  const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+function feedPage(answers, { t, clock } = {}) {
+  const { parent, deliver, chariox } = page(clock);
+  const channel = trackChannel(t);
   const seen = [];
+  const pollTimes = [];
   channel.port1.onmessage = event => {
     seen.push(event.data);
+    pollTimes.push(clock ? clock.now() : Date.now());
     const answer = answers.length > 1 ? answers.shift() : answers[0];
     channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: answer });
   };
   deliver(parent, portMessage, [channel.port2]);
-  return { chariox, seen, close: () => { channel.port1.close(); channel.port2.close(); } };
+  return { chariox, seen, pollTimes, close: () => { channel.port1.close(); channel.port2.close(); } };
 }
 const quiet = { latest: 4, dropped: false, changes: [] };
 
-test('changes reads the feed after a position and returns at once when there is something to apply', async () => {
+test('changes reads the feed after a position and returns at once when there is something to apply', async t => {
   const change = { latest: 5, dropped: false, changes: [{ seq: 5, delta: { x: 1 } }] };
-  const { chariox, seen, close } = feedPage([change]);
+  const { chariox, seen, close } = feedPage([change], { t });
   assert.deepEqual(await chariox.changes(4, 5000), change);
   assert.deepEqual(seen.map(({ method, input }) => [method, input]), [['view_changes', { since: 4 }]]);
   close();
 });
 
-test('changes without a wait asks once, and with a wait asks again until a change arrives or the time is up', async () => {
+test('changes without a wait asks once, and with a wait asks again until a change arrives or the time is up', async t => {
   const change = { latest: 5, dropped: false, changes: [{ seq: 5, delta: {} }] };
-  const once = feedPage([quiet]);
+  const once = feedPage([quiet], { t });
   assert.deepEqual(await once.chariox.changes(4), quiet);
   assert.equal(once.seen.length, 1);
   once.close();
-  const waiting = feedPage([quiet, quiet, change]);
+  const waiting = feedPage([quiet, quiet, change], { t });
   assert.deepEqual(await waiting.chariox.changes(4, 5000), change);
   assert.equal(waiting.seen.length, 3);
   waiting.close();
-  const expired = feedPage([quiet]);
+  const expired = feedPage([quiet], { t });
   const started = Date.now();
   assert.deepEqual(await expired.chariox.changes(4, 1200), quiet);
   assert.ok(Date.now() - started >= 1100 && expired.seen.length >= 2 && expired.seen.length <= 3);
   expired.close();
 });
 
-test('a reader that fell behind is told at once, whatever it waits', async () => {
+test('a reader that fell behind is told at once, whatever it waits', async t => {
   const behind = { latest: 300, dropped: true, changes: [{ seq: 173, delta: {} }] };
-  const { chariox, seen, close } = feedPage([behind]);
+  const { chariox, seen, close } = feedPage([behind], { t });
   assert.deepEqual(await chariox.changes(0, 5000), behind);
   assert.equal(seen.length, 1);
   close();
 });
 
-test('changes refuses a position and a wait that are not numbers', async () => {
-  const { chariox, seen, close } = feedPage([quiet]);
+test('changes refuses a position and a wait that are not numbers', async t => {
+  const { chariox, seen, close } = feedPage([quiet], { t });
   await assert.rejects(chariox.changes('4'), error => error.name === 'TypeError');
   await assert.rejects(chariox.changes(4, -1), error => error.name === 'TypeError');
   assert.deepEqual(seen, []);
   close();
 });
 
-test('chariox.call normalizes bounded snake_case and camelCase call options and rejects invalid options cleanly', async () => {
+test('chariox.call normalizes bounded snake_case and camelCase call options and rejects invalid options cleanly', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   const seen = [];
   channel.port1.onmessage = event => {
     seen.push(event.data);
@@ -250,9 +293,9 @@ test('chariox.call normalizes bounded snake_case and camelCase call options and 
   channel.port1.close(); channel.port2.close();
 });
 
-test('chariox.view.beforeClose reports dirty leave decision with zero writes when unsaved changes exist', async () => {
+test('chariox.view.beforeClose reports dirty leave decision with zero writes when unsaved changes exist', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   const seen = [];
   const nextDone = () => new Promise(resolve => {
     const prev = channel.port1.onmessage;
@@ -312,9 +355,9 @@ test('chariox.view.beforeClose reports dirty leave decision with zero writes whe
   channel.port1.close(); channel.port2.close();
 });
 
-test('chariox.view.beforeClose reports ok:false when a handler rejects or returns false, and setUnsavedChanges forwards boolean dirty state', async () => {
+test('chariox.view.beforeClose reports ok:false when a handler rejects or returns false, and setUnsavedChanges forwards boolean dirty state', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   const frames = [];
   channel.port1.onmessage = event => frames.push(event.data);
   deliver(parent, portMessage, [channel.port2]);
@@ -347,7 +390,7 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   let observedSignal = null;
   let releaseSlow;
   const { parent: p2, deliver: d2, chariox: c2 } = page();
-  const ch2 = new MessageChannel();
+  const ch2 = trackChannel(t);
   const f2 = [];
   ch2.port1.onmessage = event => f2.push(event.data);
   d2(p2, portMessage, [ch2.port2]);
@@ -387,9 +430,9 @@ test('chariox.view.beforeClose reports ok:false when a handler rejects or return
   channel.port1.close(); channel.port2.close();
 });
 
-test('changes pauses view_changes polling while host marks the view hidden and wakes immediately on resume', async () => {
+test('changes pauses view_changes polling while host marks the view hidden and wakes immediately on resume', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   const seen = [];
   const change = { latest: 5, dropped: false, changes: [{ seq: 5, delta: { kind: 'sync' } }] };
   channel.port1.onmessage = event => {
@@ -425,9 +468,9 @@ test('changes pauses view_changes polling while host marks the view hidden and w
   channel.port1.close(); channel.port2.close();
 });
 
-test('chariox.view.beforeClose rejects excess overlapping requests without evicting earlier Stay controllers', async () => {
+test('chariox.view.beforeClose rejects excess overlapping requests without evicting earlier Stay controllers', async t => {
   const { parent, deliver, chariox } = page();
-  const channel = new MessageChannel();
+  const channel = trackChannel(t);
   const frames = [];
   channel.port1.onmessage = event => frames.push(event.data);
   deliver(parent, portMessage, [channel.port2]);
@@ -553,13 +596,26 @@ test('row 1360: chariox.ui.dictation and onDictation round-trip actions and host
   }
 });
 
-test('changes backs off idle view_changes polling while visible instead of hammering at 1 Hz', async () => {
-  const { chariox, seen, close } = feedPage([quiet]);
-  const started = Date.now();
-  assert.deepEqual(await chariox.changes(4, 3400), quiet);
-  const elapsed = Date.now() - started;
-  assert.ok(elapsed >= 3300, `expected full wait window, got ${elapsed}ms`);
-  // With 1s -> 2s -> 4s backoff: t=0, t=1s, t=3s (3 polls instead of 4-5 at fixed 1 Hz).
-  assert.ok(seen.length <= 3, `expected <= 3 backed-off polls in 3.4s, got ${seen.length}`);
+test('changes backs off idle view_changes polling while visible instead of hammering at 1 Hz', async t => {
+  // Deterministic fake clock: with 1s -> 2s -> 4s backoff across a 3.4s window,
+  // polls happen at t=0, t=1000, t=3000 (3 polls instead of 4-5 at fixed 1 Hz).
+  const clock = createFakeClock();
+  const { chariox, seen, pollTimes, close } = feedPage([quiet], { t, clock });
+  const pending = chariox.changes(4, 3400);
+  await clock.flushTimers();
+  assert.deepEqual(await pending, quiet);
+  assert.equal(clock.now(), 3400);
+  assert.deepEqual(pollTimes, [0, 1000, 3000]);
+  assert.equal(seen.length, 3, `expected 3 backed-off polls in 3.4s, got ${seen.length}`);
   close();
+
+  // Regression: libuv/Node timers can fire 1ms early on the final deadline-capped sleep
+  // (t=3399 < until=3400). A deadline-capped timer completion must not fire an extra poll.
+  const earlyClock = createFakeClock({ earlyMs: 1 });
+  const early = feedPage([quiet], { t, clock: earlyClock });
+  const earlyPending = early.chariox.changes(4, 3400);
+  await earlyClock.flushTimers();
+  assert.deepEqual(await earlyPending, quiet);
+  assert.equal(early.seen.length, 3, `early 1ms timer wake must stay at 3 polls, got ${early.seen.length}`);
+  early.close();
 });

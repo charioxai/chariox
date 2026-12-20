@@ -225,7 +225,7 @@ jobs:
       - name: Verify source revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Add swap and ephemeral target dir for the kernel build
+      - name: Add swap for the kernel test build
         # MP-08/MP-10/L21: compiling chariox-kernel --lib --tests peaks near 33-36 GiB
         # resident (over 16 GiB RAM + 24 GiB swap headroom), and workspace+integration
         # writes ~17 GiB to target/ (near root / free space). Size /mnt swap up to 32 GiB

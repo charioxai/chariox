@@ -1054,15 +1054,16 @@ export function bootstrap() {
 
   const waitWithVisibilityWake = delayMs => new Promise(resolve => {
     let settled = false;
-    const done = () => {
+    const done = wokenByVisibility => {
       if (settled) return;
       settled = true;
       if (typeof clearTimeout === 'function') clearTimeout(timer);
-      visibilityWaiters.delete(done);
-      resolve();
+      visibilityWaiters.delete(onVisible);
+      resolve(wokenByVisibility);
     };
-    const timer = setTimeout(done, delayMs);
-    visibilityWaiters.add(done);
+    const onVisible = () => done(true);
+    const timer = setTimeout(() => done(false), delayMs);
+    visibilityWaiters.add(onVisible);
   });
 
   // The App backend's change feed (`view_changes`): the changes after `since`, asked again with bounded backoff
@@ -1091,9 +1092,10 @@ export function bootstrap() {
       const left = until - Date.now();
       if (left <= 0) return answer;
       const delay = Math.min(quietPollMs, left);
+      const cappedByDeadline = delay === left;
       quietPollMs = Math.min(quietPollMs * 2, CHANGE_POLL_MAX_MS);
-      await waitWithVisibilityWake(delay);
-      if (until - Date.now() <= 0) return answer;
+      const wokenByVisibility = await waitWithVisibilityWake(delay);
+      if (until - Date.now() <= 0 || (cappedByDeadline && !wokenByVisibility)) return answer;
     }
   };
 
