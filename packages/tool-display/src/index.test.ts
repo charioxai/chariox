@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test from "node:test"
@@ -8,6 +9,7 @@ import {
   normalizeProviderActivityLabel,
   buildApplyPatchNewPreview,
   formatToolDisplay,
+  mergeToolTranscriptUpdate,
   formatToolTranscriptUpdate,
   readApplyPatchFiles,
   shouldRenderProviderStatus,
@@ -154,7 +156,7 @@ test("formatToolDisplay unwraps live MCP envelopes for Chariox mutation output",
   assert.equal(patch?.kind, "patch")
   assert.deepEqual(patch?.files[0]?.previewLines, [
     { kind: "meta", text: "@@ -1,1 +1,1 @@" },
-    { kind: "added", text: "next()" },
+    { kind: "added", text: "next()", lineNumber: 1 },
   ])
 })
 
@@ -264,7 +266,7 @@ test("formatToolTranscriptUpdate keeps legacy markdown summaries stable", () => 
       },
     }),
     [
-      "**patch** · COMPLETED",
+      "**edit** · COMPLETED",
       "2 files · 1 updated, 1 deleted",
       "- Patched src/app.ts",
       "- Deleted src/old.ts",
@@ -310,4 +312,102 @@ test("a namespaced Chariox write shows the kernel's returned diff, removals incl
     assert.ok(patch.files[0]!.diff?.includes("-old()"), `${tool}: the returned diff, with its removal, is kept`)
     assert.equal(display.title, "Wrote src/app.ts (+1 −1)", tool)
   }
+})
+
+test("a Codex file creation with a typed kind is an all-additions diff", () => {
+  const raw = JSON.stringify([{ diff: "alpha\nbeta\n", kind: { type: "add" }, path: "/tmp/new.txt" }])
+  const [file] = readApplyPatchFiles({ id: "tool-add", tool: "apply_patch", status: "completed", raw })
+  assert.ok(file)
+  assert.equal(file.kind, "add")
+  assert.equal(file.title, "Created /tmp/new.txt")
+  const added = buildApplyPatchNewPreview(file!).filter((line) => line.kind === "added").map((line) => line.text)
+  assert.deepEqual(added, ["alpha", "beta"])
+  const display = formatToolDisplay({ id: "tool-add", tool: "apply_patch", status: "completed", raw })
+  assert.match(JSON.stringify(display), /\+2/)
+})
+
+test("a created file keeps every content line that starts with + or @@", () => {
+  for (const content of ["++counter;\nreturn counter;\n", "+ item one\n+ item two\n", "@@ not a hunk @@\nplain\n"]) {
+    const raw = JSON.stringify([{ diff: content, kind: { type: "add" }, path: "/tmp/new.txt" }])
+    const [file] = readApplyPatchFiles({ id: "tool-add-raw", tool: "apply_patch", status: "completed", raw })
+    const added = buildApplyPatchNewPreview(file!).filter((line) => line.kind === "added").map((line) => line.text)
+    assert.deepEqual(added, content.trimEnd().split("\n"), JSON.stringify(content))
+  }
+})
+
+test("a Codex typed update and move keep their kind and diff", () => {
+  const raw = JSON.stringify([
+    { diff: "@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n", kind: { type: "update", move_path: null }, path: "/tmp/a.txt" },
+    { diff: "", kind: { type: "update", move_path: "/tmp/c.txt" }, path: "/tmp/b.txt" },
+  ])
+  const files = readApplyPatchFiles({ id: "tool-upd", tool: "apply_patch", status: "completed", raw })
+  assert.deepEqual(files.map((file) => file.kind), ["update", "move"])
+  assert.equal(files[1]?.filePath, "/tmp/c.txt")
+})
+
+test("MCP result text is shown as plain text under the call's arguments, never the result envelope", () => {
+  const display = formatToolDisplay({
+    id: "m1", tool: "request_credential_secret", title: "chariox", status: "completed", input: { label: "Token" },
+    output: JSON.stringify({ _meta: null, content: [{ type: "text", text: "Secret stored." }], isError: false }),
+  })
+  assert.deepEqual(display.blocks, [
+    { kind: "text", text: "**Input**" },
+    { kind: "code", language: "json", text: JSON.stringify({ label: "Token" }, null, 2) },
+    { kind: "text", text: "**Output**" },
+    { kind: "code", language: "text", text: "Secret stored." },
+  ])
+})
+
+test("an MCP result with a text summary and an embedded resource shows both", () => {
+  const output = JSON.stringify({ content: [
+    { type: "text", text: "Log attached" },
+    { type: "resource", resource: { uri: "file:///log.txt", mimeType: "text/plain", text: "actual log" } },
+  ] })
+  const display = formatToolDisplay({ id: "m5", tool: "fetch_log", title: "chariox", status: "completed", input: {}, output })
+  assert.deepEqual(display.blocks, [{ kind: "code", language: "text", text: "Log attached\n\nfile:///log.txt\nactual log" }])
+})
+
+test("a running MCP call shows its arguments and no raw markdown or status badge", () => {
+  const display = formatToolDisplay({ id: "m2", tool: "request_credential_secret", title: "chariox", status: "running", input: { label: "Token" } })
+  assert.deepEqual(display.blocks, [{ kind: "code", language: "json", text: JSON.stringify({ label: "Token" }, null, 2) }])
+})
+
+test("an MCP transport failure is one plain sentence", () => {
+  const display = formatToolDisplay({
+    id: "m3", tool: "request_credential_secret", title: "chariox", status: "failed",
+    error: "Mcp error: -32000: local transport `runtime_tool_request_credential_secret` failed: invalid tool arguments: missing field `credential`",
+  })
+  assert.deepEqual(display.blocks, [{ kind: "text", text: "The tool could not run: its arguments were not valid." }])
+  const other = formatToolDisplay({ id: "m4", tool: "x", title: "chariox", status: "failed", error: "Mcp error: -32001: Request timed out" })
+  assert.deepEqual(other.blocks, [{ kind: "text", text: "The tool call failed." }])
+})
+
+test("a Claude result of text parts is shown as its text", () => {
+  const display = formatToolDisplay({ id: "c1", tool: "Bash", status: "completed", input: { command: "ls" }, output: JSON.stringify([{ type: "text", text: "a.txt\nb.txt" }]) })
+  assert.deepEqual(display.blocks, [{ kind: "code", language: "bash", text: "$ ls" }, { kind: "code", language: "text", text: "a.txt\nb.txt" }])
+})
+
+test("browser rows keep raster images and omission counts across status updates", () => {
+  const png = "data:image/png;base64,AAAA"
+  const update = mergeToolTranscriptUpdate({
+    id: "capture", tool: "mcp__chariox__chariox_kernel_browser",
+    input: { command: { op: "screenshot" } },
+    output: "[Image: source: /local/capture.png]\nImage ready",
+    images: ["https://example.org/a.png", "data:image/svg+xml;base64,AAAA", png],
+    images_omitted: 1,
+  }, { id: "capture", status: "completed" })
+  const display = formatToolDisplay(update)
+  assert.equal(display.title, "Took a browser screenshot")
+  assert.doesNotMatch(JSON.stringify(display), /local\/capture/)
+  assert.doesNotMatch(formatToolTranscriptUpdate(update), /local\/capture/)
+  assert.deepEqual(display.blocks.slice(-2), [{ kind: "image", src: png }, { kind: "text", text: "Image omitted (too large)" }])
+  assert.equal(display.blocks.filter(block => block.kind === "image").length, 1)
+  const many = formatToolDisplay({ ...update, images: Array(6).fill(png), images_omitted: 2 })
+  assert.equal(many.blocks.filter(block => block.kind === "image").length, 4)
+  assert.deepEqual(many.blocks.at(-1), { kind: "text", text: "2 images omitted (too large)" })
+})
+
+test("exec_command carries its command in cmd", () => {
+  const display = formatToolDisplay({ id: "cmd", tool: "exec_command", input: { cmd: "git status" } })
+  assert.equal(display.summary, "$ git status")
 })

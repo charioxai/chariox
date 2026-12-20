@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type {
   InlineCodeSpan,
   ToolTranscriptUpdate,
@@ -17,6 +18,8 @@ export function mergeToolTranscriptUpdate(
   const input = next.input ?? previous?.input
   const output = next.output ?? previous?.output
   const error = next.error ?? previous?.error
+  const images = next.images ?? previous?.images
+  const images_omitted = next.images_omitted ?? previous?.images_omitted
   const raw = next.raw ?? previous?.raw
   const placement = next.placement ?? previous?.placement
   const authority = next.authority ?? previous?.authority
@@ -30,6 +33,8 @@ export function mergeToolTranscriptUpdate(
   if (input !== undefined) merged.input = input
   if (output !== undefined) merged.output = output
   if (error !== undefined) merged.error = error
+  if (images !== undefined) merged.images = images
+  if (images_omitted !== undefined) merged.images_omitted = images_omitted
   if (raw !== undefined) merged.raw = raw
   if (placement !== undefined) merged.placement = placement
   if (authority !== undefined) merged.authority = authority
