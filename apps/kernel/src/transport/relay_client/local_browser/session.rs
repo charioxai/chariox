@@ -119,6 +119,18 @@ pub(super) async fn run<S, E>(
                     break "local browser authority revoked";
                 }
                 identity = lease.borrow().identity.clone();
+                let envelope = match serde_json::from_str::<RelayEnvelope>(&payload) {
+                    Ok(envelope) => envelope,
+                    Err(_) => {
+                        let Some(reply) = direct.renew_direct(&grant, &payload) else {
+                            break "local browser authority revoked";
+                        };
+                        if guarded_io(&lease, &mut authority, &mut shutdown, writer.send(reply)).await.is_none_or(|result| result.is_err()) {
+                            break "local browser connection closed";
+                        }
+                        continue;
+                    }
+                };
                 match guarded_io(&lease, &mut authority, &mut shutdown, handle_client_frame(
                     &direct,
                     FrameCaller {
@@ -130,7 +142,7 @@ pub(super) async fn run<S, E>(
                     &input_order,
                     &mut requests,
                     (gate_session, &grant.authority),
-                    &payload,
+                    envelope,
                 )).await
                 {
                     Some(Ok(())) => {},
@@ -224,14 +236,12 @@ async fn handle_client_frame(
     input_order: &super::super::browser_input_order::BrowserInputOrder,
     requests: &mut JoinSet<()>,
     (gate_session, admitted): (u64, &LocalBrowserAuthority),
-    payload: &str,
+    envelope: RelayEnvelope,
 ) -> Result<(), &'static str> {
     let FrameCaller {
         identity,
         same_computer,
     } = caller;
-    let envelope = serde_json::from_str::<RelayEnvelope>(payload)
-        .map_err(|_| "local browser sent an invalid frame")?;
     match envelope {
         RelayEnvelope::ClientRequest {
             request_id,

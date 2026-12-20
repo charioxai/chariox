@@ -1,9 +1,11 @@
-//! MP-08/MP-11: only relay-verified, key-bound callers can renew an active lease.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Only a verified key-bound identity can renew an active lease.
 use super::*;
 
 pub(super) struct LocalBrowserLease {
     grant: LocalBrowserGrant,
-    sequence: u64,
+    pub(super) sequence: u64,
     pub(super) expiry: watch::Sender<LocalBrowserLeaseState>,
 }
 

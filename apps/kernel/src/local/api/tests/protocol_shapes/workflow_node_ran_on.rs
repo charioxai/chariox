@@ -8,7 +8,7 @@ fn workflow_node_run_ran_on_is_bound_to_protocol1028() {
     let bytes = include_bytes!("workflow-node-ran-on-1028.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b0f28510d6c2ac602086e678c33b0c36f01950194b38e9e050ed4147cc4c2150"
+        "af22a845a99600fb152da658f46d17ed0d6a20278e722a2b49417f453b0ec6f3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

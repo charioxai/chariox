@@ -22,6 +22,7 @@ use super::request_errors::relay_error;
 use super::*;
 
 mod admission;
+mod direct_renew;
 mod leases;
 pub(super) mod port_mapping;
 pub(super) mod rtc;
@@ -541,6 +542,9 @@ struct StartGateRegistry {
 
 fn current_authority(config: &crate::config::DaemonConfig) -> Option<LocalBrowserAuthority> {
     let profile = config.cloud_relay.as_ref()?;
+    if profile.kernel_unlinked || profile.kernel_removal_pending {
+        return None;
+    }
     Some(LocalBrowserAuthority {
         realm_id: profile.realm_id.clone(),
         account_id: profile.account_id.clone(),

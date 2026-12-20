@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-11: direct loopback admission over real sockets and real dispatch.
 
 use super::super::daemon_requests::{handle_daemon_request, RelayRequestOutcome};
@@ -780,7 +782,7 @@ fn mp11_authority_tracks_pairing_origin_and_kernel_key() {
 }
 
 #[test]
-fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
+fn local_browser_wire_includes_direct_renewal() {
     use sha2::{Digest, Sha256};
     assert_eq!(
         crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
@@ -814,6 +816,7 @@ fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
     )
     .is_err());
     let wire = serde_json::json!({
+        "local_protocol": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
         "path": LOCAL_BROWSER_PATH,
         "default_port": configured_port(None),
         "request": {"local_browser_connect": {}},
@@ -821,6 +824,9 @@ fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
         "terminal_renew_request": {"local_terminal_renew": {"grant": "grant", "sequence": 1}},
         "terminal_response": ["LocalTerminalConnectIssued", "endpoint", "grant", "kernel_id", "endpoint_epoch", "expires_at_ms", "expires_in_ms", "paired_origin"],
         "terminal_renew_response": ["LocalTerminalLeaseRenewed", "expires_at_ms", "expires_in_ms", "next_sequence"],
+        "direct_renew_request": {"kind": "direct_renew", "sequence": 1, "proof": "signed"},
+        "direct_renew_response": ["direct_renewed", "next_sequence", "expires_at_ms", "expires_in_ms"],
+        "direct_lease_ms": 300_000,
         "renew_request": {"local_browser_renew": {"grant": "grant", "sequence": 1}},
         "renew_response": ["LocalBrowserLeaseRenewed", "expires_at_ms", "expires_in_ms", "next_sequence"],
         "lease_ms": GRANT_TTL_MS,
@@ -832,7 +838,7 @@ fn mp08_mp11_local_browser_wire_is_bound_to_protocol473() {
     });
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())),
-        "a7aa8101f39b0aa2f17c80e6e9a5c03692b206453bdf5460e13874ea6bb6fe7a"
+        "28eb6f2501f585a8374854c7f5f10a05f86250fb6ef618cdda92f25784500b0e"
     );
 }
 
@@ -2062,7 +2068,7 @@ fn mp08_local_browser_expires_in_1014_snapshot_and_hash() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "86aa9b5460fd9947c42b672232d1fa5d439850bd945ab2954cc01fc66ed83004"
+        "c22639e0c24bf423d1cd475308784390bf1bb2b087f1375b51dfe9eb71e9bf91"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
@@ -2816,6 +2822,93 @@ fn mp11_one_sessions_ending_does_not_cancel_the_mutations_another_session_queued
             relay_session_count(&kernel, &b).await,
             before + 1,
             "B's queued mutation was cancelled by A's session ending ({closed})"
+        );
+    });
+}
+
+#[test]
+fn direct_renew_uses_the_open_screen_and_rechecks_its_authority() {
+    crate::test_support::isolated_env_test!();
+    large_stack(async {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&rand::random());
+        let other = SigningKey::from_bytes(&rand::random());
+        // This test runs in its own process.
+        unsafe {
+            std::env::set_var(
+                "CHARIOX_DIRECT_LEASE_PUBLIC_KEY",
+                URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes()),
+            )
+        };
+        let kernel = Kernel::new();
+        let browser = Browser::new();
+        let identity = browser.identity();
+        let now = crate::session::unix_epoch_ms();
+        let scope = serde_json::json!({
+            "account_id": "account-1", "realm_id": identity.realm_id,
+            "user_id": identity.user_id, "subject": identity.subject,
+            "target_id": kernel.daemon_id, "public_key_thumbprint": identity.public_key_thumbprint,
+            "token_id": "renewal", "issued_at_ms": now, "expires_at_ms": now + 300_000,
+        });
+        let sign = |key: &SigningKey, scope: &serde_json::Value| {
+            let encoded = URL_SAFE_NO_PAD.encode(scope.to_string());
+            let signature = key.sign(format!("chariox-direct-lease-v1.{encoded}").as_bytes());
+            serde_json::json!({
+                "kind": "direct_renew", "sequence": 1,
+                "proof": format!("{encoded}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes())),
+            })
+        };
+        let grant = kernel.mint(&browser, identity.clone()).await.unwrap();
+        let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
+        assert_eq!(verdict["kind"], "local_connected");
+        let request = sign(&key, &scope);
+        send_json(&mut socket, request.clone()).await;
+        let reply = next_json(&mut socket).await;
+        assert_eq!(reply["kind"], "direct_renewed");
+        assert_eq!(reply["next_sequence"], 2);
+        assert_eq!(reply["expires_at_ms"], now + 300_000);
+        send_json(&mut socket, request.clone()).await;
+        assert_eq!(next_json(&mut socket).await["kind"], "close");
+
+        let mut refused = vec![sign(&other, &scope)];
+        for field in [
+            "account_id",
+            "realm_id",
+            "user_id",
+            "subject",
+            "target_id",
+            "public_key_thumbprint",
+        ] {
+            let mut foreign = scope.clone();
+            foreign[field] = "different".into();
+            refused.push(sign(&key, &foreign));
+        }
+        for issued in [now - 301_000, now + 60_000] {
+            let mut invalid = scope.clone();
+            invalid["issued_at_ms"] = issued.into();
+            invalid["expires_at_ms"] = (issued + 300_000).into();
+            refused.push(sign(&key, &invalid));
+        }
+        for invalid in refused {
+            let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
+            let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
+            assert_eq!(verdict["kind"], "local_connected");
+            send_json(&mut socket, invalid).await;
+            assert_eq!(next_json(&mut socket).await["kind"], "close");
+        }
+
+        let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
+        let (mut socket, _) = connect(&kernel, &browser, &grant).await;
+        send_json(&mut socket, request).await;
+        assert_eq!(next_json(&mut socket).await["kind"], "direct_renewed");
+        let mut revoked = kernel.projection.snapshot();
+        revoked.cloud_relay.as_mut().unwrap().kernel_removal_pending = true;
+        kernel.projection.update(revoked);
+        assert_eq!(
+            next_json(&mut socket).await["reason"],
+            "local browser authority revoked"
         );
     });
 }
