@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1041,
+  "local_protocol": 1047,
   "peer_protocol": 464,
   "remote_execution": {
     "worker_kernel_id": "worker-kernel",

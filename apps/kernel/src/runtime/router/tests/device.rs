@@ -50,6 +50,7 @@ fn device_areas_answer_every_area_in_order_without_reaching_the_test_machines_se
             (DeviceArea::Lock, no_system_bus),
             (DeviceArea::Airplane, no_system_bus),
             (DeviceArea::Camera, "No camera detected on this machine."),
+            (DeviceArea::Location, no_system_bus),
         ]
     );
 }
