@@ -142,6 +142,7 @@ const CREDIT_SLACK_MS = 3_000;
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NON_SELECTOR_ATTRS = new Set(['style', 'width', 'height', 'href', 'chariox-href', 'chariox-src', 'chariox-density', 'src', 'srcset', 'sizes', 'alt', 'title', 'd', 'viewBox', 'transform', 'x', 'y', 'cx', 'cy', 'r', 'x1', 'y1', 'x2', 'y2', 'points', 'stroke-dashoffset']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
@@ -829,7 +830,7 @@ export class Mirror2 {
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
         const known = new Set(stream.knownSheets ?? []);
         stream.deferredSheets = [];
-        for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full }); delete op.full; }
+        for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full, prunedFull: true }); delete op.full; }
         stream.deferredAt = Date.now(); stream.fullPending = snap.full_pending ?? 0;
         // T1: a reset (recovery, layout) can be the first to see a retitled page: it wakes a parked state read as a drain does.
         if (typeof snap.title === 'string' && stream.title !== undefined && snap.title !== stream.title) this.host.stateSignal?.notify();
@@ -859,9 +860,9 @@ export class Mirror2 {
         const scrolled = stream.pageScroll !== undefined;
         stream.pageScroll = scrollKey;
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
-        if (!(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+        if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
           stream.movedAt = Date.now();
-          if (stream.hasOpaque && scrolled) stream.scrollTilesPending = true;
+          if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
         }
       }
@@ -883,7 +884,7 @@ export class Mirror2 {
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
-    let resources = [];
+    let resources = [], prunedOnly = false;
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
       source = await read();
@@ -901,7 +902,8 @@ export class Mirror2 {
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
       if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.sheetsDue(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -961,7 +963,7 @@ export class Mirror2 {
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
-        if (this.sheetsDue(stream)) sheets.push(...await this.dueSheets(world, stream, replaced));
+        if (this.sheetsDue(stream) && !(prunedOnly && resources.length)) sheets.push(...await this.dueSheets(world, stream, replaced));
         sheets = this.sheetsWithinBudget(stream, sheets);
       }
     } catch (error) {
@@ -1050,7 +1052,7 @@ export class Mirror2 {
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.clickSequence?.clear(); stream.pageScroll = JSON.stringify(header.scroll); }
     stream.header = sent; stream.sentScroll = header.scroll;
     // A position the viewer did not set has reached it: echoes count again.
     if (sent.scroll !== stream.ownScrolls.get(null)) stream.ownScrolls.delete(null);
@@ -1236,6 +1238,22 @@ export class Mirror2 {
   packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
+  // Pruned first-paint full copies already have every active selector on the viewer; let ready
+  // fonts and in-viewport images complete handover before shipping unused full CSS rules.
+  prunedSheetsOnly(stream, source) {
+    if (!this.sheetsDue(stream)) return false;
+    if (source?.sheets?.length || source?.childSheets?.length) return false;
+    if (source?.ops?.some(op => {
+      if (op.op === 'fonts' || op.op === 'text' || op.op === 'res' || op.op === 'scroll') return false;
+      if (op.op === 'attr' && NON_SELECTOR_ATTRS.has(op.name)) return false;
+      return true;
+    })) return false;
+    if (this.frames.hasPendingSheets?.(stream)) return false;
+    if ((stream.deferredSheets ?? []).some(op => !op.prunedFull)) return false;
+    if ((stream.movedAt ?? 0) > (stream.deferredAt ?? 0)) return false;
+    if (Date.now() - (stream.deferredAt ?? 0) >= 1500) return false;
+    return true;
+  }
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
@@ -1303,7 +1321,7 @@ export class Mirror2 {
   // A URL a stylesheet merely mentions waits until the page loads it.
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
-  async materialize(main, stream, kind, drained) {
+  async materialize(main, stream, kind, drained, viewportOnly = false) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
     let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
@@ -1314,10 +1332,11 @@ export class Mirror2 {
     // when main-document images alone would consume the whole packet budget.
     for (const pass of kind ? [kind] : ['font', null]) {
      for (const [slot, world] of worlds) {
+      if (viewportOnly && slot && !pass) continue;
       const remaining = this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
       if (remaining <= 0) return out;
       const due = [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && (pass ? entry.kind === pass : entry.kind !== 'font') && (entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts));
-      if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream));
+      if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream, viewportOnly));
      }
     }
     return out;
@@ -1347,7 +1366,7 @@ export class Mirror2 {
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
-  async materializeWorld(world, due, slot, budget, stream) {
+  async materializeWorld(world, due, slot, budget, stream, viewportOnly = false) {
     // Top-document element images: near the view first; the rest wait.
     const fontsFirst = (a, b) => Number(b.kind === 'font') - Number(a.kind === 'font');
     due = [...due].sort(fontsFirst);
@@ -1355,11 +1374,12 @@ export class Mirror2 {
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
       // an idle long poll does not walk the page's images twice a second.
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
+      const margin = viewportOnly ? 0 : NEAR_PX;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${margin}`;
       if (stamp === stream.nearStamp) return [];
-      const view = await this.evaluate(world, `${world.ref}.nearImages(${NEAR_PX})`);
+      const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       near = new Map(view.near.map(([key, width, height]) => [key, [width, height]])); const elements = new Set(view.all);
-      due = due.filter(entry => !elements.has(entry.key) || near.has(entry.key)).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
+      due = due.filter(entry => viewportOnly ? entry.kind === 'font' || near.has(entry.key) : (!elements.has(entry.key) || near.has(entry.key))).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream.nearStamp = stamp; return []; }

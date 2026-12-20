@@ -4359,3 +4359,35 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: in-viewport hero image arrives before pruned first-paint full CSS backfill while off-screen near image follows', () => {
+  // Build a >40 KiB stylesheet (above FIRST_PAINT_SHEET = 32 KiB) with unused rules so reset prunes it and defers fullPending=1.
+  const unusedRules = Array.from({ length: 1200 }, (_, i) => `.unused-rule-${i} { padding: ${i % 16}px; color: #123456; }`).join('\n');
+  const css = `body { margin: 0; } #hero { position: absolute; left: 20px; top: 20px; width: 320px; height: 180px; } #below { position: absolute; left: 20px; top: 1100px; width: 320px; height: 180px; }\n${unusedRules}`;
+  const svg = (label, color) => `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="${color}"/><text x="20" y="60" fill="#fff">${label}</text></svg>`;
+  return mirrored(
+    `<link rel="stylesheet" href="/app.css"><img id="hero" src="/hero.svg"><img id="below" src="/below.svg">`,
+    async ({ next }) => {
+      await settle(400);
+      const p1 = await next();
+      assert.equal(p1.reset, true, 'first packet is reset');
+      const p2 = await next(1000);
+      const p2Imgs = (p2.resources ?? []).filter(r => r.mime_type === 'image/svg+xml' && r.data_base64).map(r => Buffer.from(r.data_base64, 'base64').toString('utf8'));
+      assert.equal(p2Imgs.some(t => t.includes('>HERO<')), true, `pkt 2 must deliver in-viewport HERO image ahead of unused full CSS (ops=${JSON.stringify((p2.ops ?? []).map(o => o.op))})`);
+      assert.equal(p2Imgs.some(t => t.includes('>BELOW<')), false, 'off-screen near image must not preempt full CSS backfill');
+      assert.equal((p2.ops ?? []).some(o => o.op === 'css'), false, 'pkt 2 must not bundle unused full CSS backfill with viewport image');
+
+      const p3 = await next(1000);
+      assert.equal((p3.ops ?? []).some(o => o.op === 'css'), true, 'pkt 3 delivers pruned full CSS backfill right after viewport image');
+
+      const p4 = await next(1000);
+      const p4Imgs = (p4.resources ?? []).filter(r => r.mime_type === 'image/svg+xml' && r.data_base64).map(r => Buffer.from(r.data_base64, 'base64').toString('utf8'));
+      assert.equal(p4Imgs.some(t => t.includes('>BELOW<')), true, 'pkt 4 delivers off-screen near image after full CSS');
+    },
+    {
+      '/app.css': { type: 'text/css', body: css },
+      '/hero.svg': { type: 'image/svg+xml', body: svg('HERO', '#c40') },
+      '/below.svg': { type: 'image/svg+xml', body: svg('BELOW', '#08c') },
+    },
+  );
+});

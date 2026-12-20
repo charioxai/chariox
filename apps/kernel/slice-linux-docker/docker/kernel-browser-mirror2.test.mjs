@@ -5075,3 +5075,191 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and in-viewport images while unseen sheets, DOM deltas, and scroll flush immediately', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { connection, sessionId: 'S', frame: { id: 'T', loaderId: 'D1', url: 'https://example.test/' }, ref: 'm' };
+  const pngA = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const makeStream = extra => ({
+    tab_id: 't', world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null,
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'image', url: 'https://example.test/vis.png', state: 'ok', sent: false, resource: { key: 'r1', resource_id: 'h1', mime_type: 'image/png', data_base64: pngA.toString('base64') } }],
+      ['r2', { key: 'r2', kind: 'image', url: 'https://example.test/off.png', state: 'ok', sent: false, resource: { key: 'r2', resource_id: 'h2', mime_type: 'image/png', data_base64: pngA.toString('base64') } }],
+    ]),
+    attrSequence: new Map(), identity: new Map(), introduced: new Map(), ownScrolls: new Map(),
+    frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '', hurry: 0, chain: Promise.resolve(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*full*/', prunedFull: true }],
+    deferredAt: Date.now(), fullPending: 0, movedAt: 0, inputAt: 0, wheelAt: Date.now(),
+    pageScroll: '[0,0]', sentScroll: [0, 0],
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    ...extra,
+  });
+  const baseDelta = { snapshot_complete: true, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 2 };
+  const makeMirror = (stream, deltaOverride = null) => {
+    const host = {
+      protection: policy, generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]),
+      displayTarget: async () => tab, mirrorTarget: async () => tab,
+      browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+    };
+    const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+    mirror.world = async () => world;
+    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source, hasPendingSheets: () => false };
+    mirror.encode = async (_s, packet) => packet;
+    mirror.askWheelBackground = () => {};
+    mirror.syncScriptFonts = async () => {};
+    mirror.refreshFonts = async () => false;
+    mirror.tiles = async () => [];
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes('.nearImages(0)')) return { near: [['r1', 600, 300]], all: ['r1', 'r2'] };
+      if (expr.includes('.nearImages(800)')) return { near: [['r1', 600, 300], ['r2', 300, 200]], all: ['r1', 'r2'] };
+      if (expr.includes('.fullSheet()')) return { id: 's-inline', css: 'main{display:grid}/*inline-full*/' };
+      if (expr.includes('.drain(') || expr.includes('.waitDrain(')) return deltaOverride ? deltaOverride() : baseDelta;
+      return [];
+    };
+    return mirror;
+  };
+
+  // 1. prunedFull deferred sheet yields to in-viewport image (r1) on pkt 2, ships on pkt 3 ahead of off-screen near image (r2) on pkt 4.
+  const s1 = makeStream();
+  const m1 = makeMirror(s1);
+  const p2 = await m1.next(s1, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((p2.resources ?? []).map(r => r.key), ['r1'], 'pkt 2 must ship in-viewport image r1 ahead of prunedFull CSS');
+  assert.equal((p2.ops ?? []).some(op => op.op === 'css'), false, 'pkt 2 must not bundle unused prunedFull CSS with viewport images');
+  assert.equal(s1.deferredSheets.length, 1, 'prunedFull sheet stays queued for next packet');
+
+  const p3 = await m1.next(s1, { subscription_id: 's', generation: 1, after_sequence: p2.sequence, wait_ms: 50 }, 'owner');
+  assert.equal((p3.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'pkt 3 delivers prunedFull CSS once viewport images finished');
+  assert.equal((p3.resources ?? []).length, 0, 'off-screen near image waits behind prunedFull CSS');
+
+  const p4 = await m1.next(s1, { subscription_id: 's', generation: 1, after_sequence: p3.sequence, wait_ms: 50 }, 'owner');
+  assert.deepEqual((p4.resources ?? []).map(r => r.key), ['r2'], 'pkt 4 delivers off-screen near image r2 without stale nearStamp collision');
+
+  // 2. Same-origin fullPending sheet also yields to ready in-viewport image, then ships on pkt 3.
+  const sInline = makeStream({ deferredSheets: [], fullPending: 1 });
+  const mInline = makeMirror(sInline);
+  const pi2 = await mInline.next(sInline, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((pi2.resources ?? []).map(r => r.key), ['r1'], 'in-viewport image ships ahead of fullPending inline sheet');
+  assert.equal(sInline.fullPending, 1);
+  const pi3 = await mInline.next(sInline, { subscription_id: 's', generation: 1, after_sequence: pi2.sequence, wait_ms: 50 }, 'owner');
+  assert.equal((pi3.ops ?? []).some(op => op.op === 'css' && op.id === 's-inline'), true, 'fullPending sheet ships on next packet');
+
+  // 3. Unseen stylesheet (prunedFull not set, e.g. sheetsWithinBudget overflow) still ships BEFORE images.
+  const sUnseen = makeStream({ deferredSheets: [{ op: 'css', id: 's-new', css: 'h1{margin:0}' }] });
+  const mUnseen = makeMirror(sUnseen);
+  const pu2 = await mUnseen.next(sUnseen, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pu2.ops ?? []).some(op => op.op === 'css' && op.id === 's-new'), true, 'unseen stylesheet must never wait behind images');
+  assert.equal((pu2.resources ?? []).length, 0);
+
+  // 4. Non-styling ops (e.g. font requirement updates or visited-link href rewrites) do not flush prunedFull ahead of viewport images,
+  // while styling DOM deltas or post-reset scroll flush prunedFull immediately.
+  const sFontsOp = makeStream();
+  const mFontsOp = makeMirror(sFontsOp, () => ({ ...baseDelta, ops: [{ op: 'fonts', id: 'n1', fonts: ['Inter'] }] }));
+  const pf2 = await mFontsOp.next(sFontsOp, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((pf2.resources ?? []).map(r => r.key), ['r1'], 'non-styling fonts op must not force prunedFull CSS ahead of in-viewport images');
+  assert.equal((pf2.ops ?? []).some(op => op.op === 'css'), false);
+
+  const sDom = makeStream();
+  const mDom = makeMirror(sDom, () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'open' }] }));
+  const pd2 = await mDom.next(sDom, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pd2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'styling DOM delta must flush prunedFull sheet immediately');
+
+  const now = Date.now();
+  const sScroll = makeStream({ deferredAt: now - 50, movedAt: now });
+  const mScroll = makeMirror(sScroll);
+  const ps2 = await mScroll.next(sScroll, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((ps2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'post-reset scroll must flush prunedFull sheet immediately');
+});
+
+test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does not re-queue unchanged external/lossy <link> stylesheets while reload/href change still does', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }),
+    };
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  const link = mkEl('link', { rel: 'stylesheet', href: 'https://cdn.example.test/app.css' });
+  link.rel = 'stylesheet';
+  // Cross-origin sheet throws on cssRules (same path as lossy var() linked sheet).
+  let currentHref = 'https://cdn.example.test/app.css';
+  const corsSheet = {
+    ownerNode: link,
+    get href() { return currentHref; },
+    disabled: false,
+    media: { mediaText: '' },
+    get cssRules() { throw new Error('SecurityError'); },
+  };
+  link.sheet = corsSheet;
+  let inlineRule = 'body { color: red; }';
+  const styleEl = mkEl('style');
+  styleEl.sheet = {
+    ownerNode: styleEl,
+    href: null, disabled: false, media: { mediaText: '' },
+    get cssRules() { return [{ type: 1, cssText: inlineRule }]; },
+  };
+  html.childNodes.push(head, body); head.parentNode = html; body.parentNode = html;
+  head.childNodes.push(link, styleEl); link.parentNode = head; styleEl.parentNode = head;
+  let loadHandler = null;
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [corsSheet, styleEl.sheet], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, head, link, styleEl, body],
+    addEventListener(type, fn) { if (type === 'load') loadHandler = fn; }, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, head, link, styleEl, body]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { replaceSync(t) { this.cssRules = t.trim() ? [{ type: 1, cssText: t }] : []; } },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  assert.equal(snap.sheets.length, 1, 'initial snapshot queues external <link> sheet once');
+
+  // CSS.enable initial flush calls sheetChanged(link) and sheetChanged("imports"): must NOT re-queue unchanged URL.
+  obs.sheetChanged(link);
+  obs.sheetChanged('imports');
+  const d1 = obs.drain();
+  assert.equal(d1.sheets.length, 0, 'sheetChanged on unchanged external <link> must not re-queue CDP sheet read');
+
+  // CSSOM edit on readable <style> notified via sheetChanged(styleEl) still mirrors immediately.
+  inlineRule = 'body { color: blue; }';
+  obs.sheetChanged(styleEl);
+  const d2 = obs.drain();
+  assert.equal(d2.ops.some(op => op.op === 'css' && op.css.includes('blue')), true, 'CSSOM edit on readable <style> still mirrors via sheetChanged');
+
+  // Real <link> load event still re-queues external sheet via dirty.sheets.
+  assert.equal(typeof loadHandler, 'function');
+  loadHandler({ target: link });
+  const d3 = obs.drain();
+  assert.equal(d3.sheets.length, 1, 'real <link> load event must still re-queue external sheet');
+
+  // New href on <link> also re-queues external sheet even if only sheetChanged fires.
+  currentHref = 'https://cdn.example.test/app-v2.css';
+  obs.sheetChanged(link);
+  const d4 = obs.drain();
+  assert.equal(d4.sheets.length, 1, 'changed href on <link> must re-queue external sheet');
+  assert.equal(d4.sheets[0].url, 'https://cdn.example.test/app-v2.css');
+  obs.dispose();
+});
