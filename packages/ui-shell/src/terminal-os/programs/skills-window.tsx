@@ -3,6 +3,7 @@ import { ServicePage } from "../service-inspector.js"
 // The Skills program: the skills of one Project on one kernel, in the scopes the kernel keeps them (Chariox, this Project) and the provider's own.
 // The kernel is the authority; every change is previewed by it, confirmed here and published at the catalog revision the person saw.
 import { useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { agentsOfRoom, roomsOf, type KernelId, type Navigator, type SkillProjection, type SkillScope, type SkillSelection } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
@@ -17,12 +18,16 @@ import { InheritedList, ProviderList, SkillList, type SkillRowActions } from "./
 import { ActionMenu } from "./skills-menu.js"
 import { DetailPanel, ReviewPanel } from "./skills-review.js"
 import { skillsStyles } from "./skills-styles.js"
+
+const skillsHeadStyles = `${vaultStyles}${skillsStyles}`
+warmHeadStyle("skills-window", skillsHeadStyles)
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
 type Tab = "chariox" | "project" | "providers"
 type Form = { readonly kind: "install" | "update"; readonly preset: InstallPreset } | { readonly kind: "repository" } | { readonly kind: "package" } | { readonly kind: "native"; readonly selection: Extract<SkillSelection, { source: "native" }> } | null
 
 export function SkillsWindow({ navigator, shell, kernelId, title, current, cachedKind = "skills" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is showing and focused: only then does it read. */ readonly current: boolean; readonly cachedKind?: "skills" | "settings" }) {
+  useHeadStyle("skills-window", skillsHeadStyles)
   const rooms = useStore(navigator.rooms)
   const agents = useStore(navigator.agents)
   const roomId = programRoom(shell, rooms, kernelId)
@@ -62,7 +67,6 @@ export function SkillsWindow({ navigator, shell, kernelId, title, current, cache
   const open = (next: Form) => { management.closeDetail(); setForm(next) }
   const detailSelection = management.detail?.kind === "provider" ? management.detail.details.entry.selection : null
   return <div className="vault-design skills-design" data-skills-window data-skills-ready={catalog !== null} data-skills-tab={tab} {...cachedViewMarks(cachedKind, catalog !== null || runtime === "missing")} aria-label={title}>
-    <style>{vaultStyles}{skillsStyles}</style>
     <div className="view-tabs">
       <div className="skills-tablist" role="tablist" aria-label="Skills">
         {tabs.map(([id, label]) => <button key={id} type="button" role="tab" className="view-tab" aria-selected={tab === id} onClick={() => { setTab(id); setForm(null); management.closeDetail() }}>{label}</button>)}

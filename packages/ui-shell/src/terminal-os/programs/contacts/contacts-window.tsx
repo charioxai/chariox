@@ -2,12 +2,15 @@
 // Standalone Contacts app window (row 1145): opens the shared iOS Contacts view on the kernel
 // Contacts service (`Device.Contacts`) — works on any machine with Contacts, even without a modem.
 import { useContext } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import type { KernelContactsClient, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useContactsData } from "../../data/use-contacts-client.js"
 import { OpenMessagesContext, OpenPhoneContext } from "../../pane-turn-info.js"
 import { PlaceholderView } from "../program-window.js"
 import { contactsProgramStyles } from "./contacts-styles.js"
 import { ContactsView } from "./contacts-view.js"
+
+warmHeadStyle("contacts-program", contactsProgramStyles)
 
 export interface ContactsWindowProps {
   readonly navigator?: Pick<Navigator, "openViewLink"> & Partial<Pick<Navigator, "watchKernelResource">>
@@ -26,6 +29,7 @@ export function ContactsWindow({
   initialImportPath,
   onInitialImportHandled,
 }: ContactsWindowProps) {
+  useHeadStyle("contacts-program", contactsProgramStyles)
   const data = useContactsData(navigator, initial, kernels, injectedClient)
   const openPhone = useContext(OpenPhoneContext)
   const openMessages = useContext(OpenMessagesContext)
@@ -33,7 +37,6 @@ export function ContactsWindow({
   if (!data.client && data.contacts.length === 0) {
     return (
       <div className="contacts-window" data-contacts-window>
-        <style>{contactsProgramStyles}</style>
         <PlaceholderView
           icon="people"
           title="Contacts"

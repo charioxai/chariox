@@ -28,7 +28,10 @@ import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
 import { ThreadActions } from "./thread-actions.js"
 import { DictationBanner } from "../../dictation-banner.js"
 import { DictationInlineControls } from "../../dictation-waveform.js"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { messagesProgramStyles } from "./messages-styles.js"
+
+warmHeadStyle("messages-program", messagesProgramStyles)
 
 export interface MessagesWindowProps {
   readonly navigator?: Pick<Navigator, "openViewLink" | "watchKernelResource"> & Partial<Pick<Navigator, "dictation">>
@@ -70,6 +73,7 @@ function threadLabel(thread: SmsThreadSummary): string {
 }
 
 export function MessagesWindow(props: MessagesWindowProps) {
+  useHeadStyle("messages-program", messagesProgramStyles)
   return <KernelMessagesWindow key={props.client?.kernelId ?? props.initial} {...props} />
 }
 
@@ -394,7 +398,6 @@ function KernelMessagesWindow({
   if (!client && !statusLoaded) {
     return (
       <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
-        <style>{messagesProgramStyles}</style>
         <PlaceholderView
           icon="messages"
           title="Messages"
@@ -408,7 +411,6 @@ function KernelMessagesWindow({
   if (statusLoaded && !isSmsCapableKernel(status)) {
     return (
       <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
-        <style>{messagesProgramStyles}</style>
         <PlaceholderView
           icon="messages"
           title="Messages"
@@ -426,7 +428,6 @@ function KernelMessagesWindow({
 
   return (
     <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
-      <style>{messagesProgramStyles}</style>
 
       {!client && <div role="status">Reconnecting…</div>}
       {showTopHeader ? (

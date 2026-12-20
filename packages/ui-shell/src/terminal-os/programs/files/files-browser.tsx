@@ -24,7 +24,11 @@ import { FileViewer, type PreviewTarget } from "./file-viewer.js"
 import { FilesIcons, FilesList } from "./files-list.js"
 import { nameOf, parentOf, pathChain } from "./files-paths.js"
 import { FilesConflictPopup, FilesContextMenu, FilesDragHint, FilesPanel, type MenuItem } from "./files-popups.js"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { filesStyles, phoneFilesStyles } from "./files-styles.js"
+
+const filesHeadStyles = `${inventoryTableStyles}${filesStyles}${phoneFilesStyles}`
+warmHeadStyle("files-browser", filesHeadStyles)
 import { sameRow, type FilesAction, type FilesState, type FilesView } from "./files-state.js"
 import { FilesLayouts, FilesToolbar } from "./files-toolbar.js"
 import { FilesPathBar } from "./files-path-bar.js"
@@ -74,6 +78,7 @@ function selectedInViewer(viewer: Element): string {
 const emptyFolderSyncs: readonly FolderSync[] = []
 
 export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [], resolvePeer, state, dispatch, device, start, request, detect = detectFormat, split, ownWindow = false }: FilesBrowserProps) {
+  useHeadStyle("files-browser", filesHeadStyles)
   const phone = useCompact()
   const [locations, setLocations] = useState(false)
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null)
@@ -309,7 +314,6 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
   const showSyncControl = currentSync !== null || folderSyncs.length > 0 || (folder !== null && peerMachines.length > 0)
 
   return <div ref={root} className="files-window" tabIndex={-1} data-files-window {...(ownWindow ? cachedViewMarks("files", drawn) : {})} data-files-view={state.view} data-files-finder-mode={state.mode} onKeyDown={onKeyDown}>
-    <style>{inventoryTableStyles}{filesStyles}{phoneFilesStyles}</style>
     <FilesToolbar phoneMenu={phone ? <button type="button" className="workflow-settings-button" data-phone-service-menu aria-label="Files navigation" onClick={() => setLocations(true)}><Icon name="folder" /></button> : null} picker={picker} view={state.view} mode={state.mode} setView={view => dispatch({ type: "view", kernel: kernel.id, view })} setMode={mode => dispatch({ type: "mode", mode })}
       canCopy={clipboardItems.length > 0} canPaste={clipboard !== null && folder !== null} canDownload={singleFile !== null}
       copy={copy} cut={cutSelection} paste={() => paste()} download={() => download()} upload={() => upload.current?.click()} pasteRef={setPasteButton}

@@ -57,7 +57,15 @@ import { useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
+import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
+
+const appViewPhoneStyles = `@media (max-width: 700px) {
+  .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,64px); min-width: 0; }
+  .terminal-os .workspace-app-view .app-view-frame { min-width: 0; overflow: hidden; }
+  .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
+}`
+warmHeadStyle("app-view", appViewStyles)
 import { CAMERA_APP_ID } from "./open-camera.js"
 import { PlaceholderView } from "./program-window.js"
 
@@ -159,6 +167,10 @@ export function AppViewWindow({
   const pendingFilePickerInteraction = resolvePendingFilePickerInteraction(inbox, kernelId, effectiveRoomId, installationId)
   const surface = useRef<HTMLElement>(null)
   const phone = useCompact()
+  useHeadStyle("app-view", appViewStyles)
+  useLayoutEffect(() => {
+    if (phone) ensureHeadStyle(surface.current?.ownerDocument ?? document, "app-view-phone", appViewPhoneStyles)
+  }, [phone])
   const screenLocked = useScreenLocked()
   const foreground = useRef(false)
   const viewVisible = !screenLocked && deskActive && !tab?.minimized && (!phone || focused)
@@ -973,13 +985,6 @@ export function AppViewWindow({
         void submitFileGesture(dropped, "drop")
       }}
     >
-      <style>{appViewStyles}</style>
-      {phone && <style>{`
-        @media (max-width: 700px) {
-          .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,64px); min-width: 0; }
-          .terminal-os .workspace-app-view .app-view-frame { min-width: 0; overflow: hidden; }
-          .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
-        }`}</style>}
       <AppConnectCard navigator={navigator} kernelId={kernelId} installationId={installationId} name={title} onConnected={() => sessionRef.current?.retry()} />
       {fileHandoff.error || hasFailedOpenWith ? (
         <div className="app-view-recovery" role="alert" data-app-file-handoff-error>

@@ -23,7 +23,10 @@ import { ContactAvatar } from "./contact-avatar.js"
 import { ContactDetailView } from "./contact-detail.js"
 import { ContactEditorView } from "./contact-editor.js"
 import { ContactImportPreviewView } from "./contact-import-preview.js"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { contactsProgramStyles } from "./contacts-styles.js"
+
+warmHeadStyle("contacts-program", contactsProgramStyles)
 
 type ActiveScreen =
   | { readonly kind: "list" }
@@ -76,6 +79,7 @@ export function ContactsView({
   externalBusy = false,
   onBack,
 }: ContactsViewProps) {
+  useHeadStyle("contacts-program", contactsProgramStyles)
   const [screen, setScreen] = useState<ActiveScreen>(initialDetailId
     ? { kind: "detail", contactId: initialDetailId }
     : { kind: "list" })
@@ -325,7 +329,6 @@ export function ContactsView({
     if (!activeContact) {
       return (
         <div className="contacts-root" data-contacts-view data-mode={mode}>
-          <style>{contactsProgramStyles}</style>
           <div className="contacts-empty-box">
             <p>This contact is no longer in the address book.</p>
             <button type="button" className="contacts-pill-btn" onClick={leaveDetail}>
@@ -338,7 +341,6 @@ export function ContactsView({
     const detailReady = !detailLoading && detailLoadedId === activeContact.id
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        <style>{contactsProgramStyles}</style>
         {detailError ? (
           <div className="contacts-notice" data-tone="danger" role="alert" data-contacts-detail-error>
             <span>{detailError}</span>
@@ -383,7 +385,6 @@ export function ContactsView({
   if (screen.kind === "create" || screen.kind === "edit") {
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        <style>{contactsProgramStyles}</style>
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
@@ -408,7 +409,6 @@ export function ContactsView({
   if (screen.kind === "import-preview") {
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        <style>{contactsProgramStyles}</style>
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
@@ -430,7 +430,6 @@ export function ContactsView({
 
   return (
     <div className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
-      <style>{contactsProgramStyles}</style>
 
       <input
         ref={fileInputRef}

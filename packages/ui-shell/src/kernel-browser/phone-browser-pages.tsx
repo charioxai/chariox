@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEve
 import { createPortal } from "react-dom"
 import { IconArrowLeft, IconArrowRight, IconPlus, IconReload, IconWorld, IconX } from "@tabler/icons-react"
 import { Overlay } from "../terminal-os/overlay.js"
+import { useHeadStyle, warmHeadStyle } from "../terminal-os/head-style.js"
 import { windowPreview } from "../terminal-os/window-preview.js"
 import type { KernelBrowserController } from "./controller.js"
 import type { BrowserAgentLine } from "./tab-text.js"
@@ -183,6 +184,7 @@ const phoneBrowserStyles = `
   .terminal-os .phone-browser-page-row { transition: none; }
 }
 `
+warmHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
 export function PhoneBrowserPages({
   addressRef,
@@ -233,6 +235,7 @@ export function PhoneBrowserPages({
   const swallowedSwipe = useRef(false)
   const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean } | null>(null)
   const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean }>({ target: null, active: false })
+  useHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
   useLayoutEffect(() => {
     const el = anchorRef.current
@@ -528,7 +531,6 @@ export function PhoneBrowserPages({
   )
 
   return <>
-    <style>{phoneBrowserStyles}</style>
     {portal.target
       ? (portal.active ? createPortal(<>{historyButtons}{urlBlob}{tabsButton}</>, portal.target) : null)
       : <div className="phone-browser-inline-header">{tabsButton}{historyButtons}{urlBlob}</div>}

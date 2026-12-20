@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // the API-backed subset of the whole-window Vault proposal.
 import { useEffect, useRef, useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
 import type { OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { filterVaultEntries, vaultLeaseLabel } from "@chariox/terminal-domain/vault"
@@ -13,6 +14,9 @@ import { VaultSecretTable, type VaultEntryAction } from "./vault-secret-table.js
 import { VaultEntryDetail } from "./vault-entry-detail.js"
 import { vaultStyles } from "./vault-styles.js"
 import { inventoryTableStyles } from "../table-styles.js"
+
+const vaultHeadStyles = `${inventoryTableStyles}${vaultStyles}`
+warmHeadStyle("vault-window", vaultHeadStyles)
 import { PlaceholderView } from "./program-window.js"
 import { LoadingMark } from "../loading-mark.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
@@ -36,6 +40,7 @@ export function VaultWindow({ vaults, kernel, kernels, directoryReady = true, de
 }
 
 function VaultKernelView({ vaults, kernel, kernels, deskActive, requestedUnlock }: { readonly requestedUnlock: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
+  useHeadStyle("vault-window", vaultHeadStyles)
   const title = "Vault"
   const phone = useCompact()
   const model = vaults.vaultForKernel(kernel.id)
@@ -84,7 +89,6 @@ function VaultKernelView({ vaults, kernel, kernels, deskActive, requestedUnlock 
   useEffect(() => { if (phone && locked) { setCreating(false); select(null) } }, [phone, locked])
   const open = locked === false
   return <div className="vault-window-body" {...cachedViewMarks("vault", locked !== null && !(open && !inventory.received))}>
-    <style>{inventoryTableStyles}{vaultStyles}</style>
     <div className="vault-window-toolbar" role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{open && lockable !== false && supportsUnlockAtStart ? <button type="button" className="button-secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={!connected || Boolean(inventory.busy) || locking !== null || togglingStart} onClick={() => void toggleUnlockAtStart()}>{unlockAtStart ? "Disable auto-unlock" : "Unlock at start"}</button> : null}{open && lockable !== false ? <button type="button" className="button-secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart} onClick={() => void lock()}>{locking === "sending" ? "Sending…" : "Lock"}</button> : null}</div>
     {copyUnlockRequests.map(request => <div key={request.interactionId} className="vault-window-toolbar" data-vault-copy-unlock>
       <strong>Vault unlock requested</strong>

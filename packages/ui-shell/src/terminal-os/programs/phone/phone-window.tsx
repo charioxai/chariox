@@ -3,6 +3,7 @@
 // + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
 import { useContext, useEffect, useMemo, useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   type CallSnapshot,
   type ContactSummary,
@@ -34,6 +35,8 @@ import { PhoneDialpad } from "./phone-dialpad.js"
 import { PhoneInCall } from "./phone-in-call.js"
 import { PhoneRecents, RecentNumberInfo, type RecentsFilter } from "./phone-recents.js"
 import { phoneProgramStyles } from "./phone-styles.js"
+
+warmHeadStyle("phone-program", phoneProgramStyles)
 
 export type PhoneTab = "keypad" | "recents" | "contacts"
 
@@ -90,6 +93,7 @@ export function PhoneWindow({
   onReleaseRemoteCall,
   now = Date.now,
 }: PhoneWindowProps) {
+  useHeadStyle("phone-program", phoneProgramStyles)
   const {
     client,
     status,
@@ -343,7 +347,6 @@ export function PhoneWindow({
   if (!client) {
     return (
       <div className="phone-window" data-phone-window>
-        <style>{phoneProgramStyles}</style>
         <PlaceholderView icon="phone" title="Phone" line="Connect a machine with a cellular modem to make calls." data-phone-disconnected />
       </div>
     )
@@ -354,7 +357,6 @@ export function PhoneWindow({
     const line = serviceNotice ?? error ?? (canReturn ? "Calls go through your phone" : "This machine has no voice-capable modem.")
     return (
       <div className="phone-window" data-phone-window>
-        <style>{phoneProgramStyles}</style>
         <PlaceholderView icon="phone" title="Phone" line={line} data-phone-unavailable>
           {canReturn && <button type="button" className="button-inverted" onClick={() => machine.select(handset)}>Use Mobile</button>}
         </PlaceholderView>
@@ -366,7 +368,6 @@ export function PhoneWindow({
 
   return (
     <div className="phone-window" data-phone-window>
-      <style>{phoneProgramStyles}</style>
 
       {sourceMicMuted && personCallOpen ? (
         <div className="phone-error" role="alert" data-phone-mic-muted>

@@ -39,7 +39,11 @@ import { NoticeRow } from "./notice-row.js"
 import { openInboxTarget } from "./open-inbox-target.js"
 import { OriginBadge, originIconName } from "./origin-badge.js"
 import { SourcesPane, type SourcesView } from "./sources-pane.js"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { sourcesStyles } from "./sources-styles.js"
+
+const notificationCenterHeadStyles = machinesStyles + notificationCenterStyles + sourcesStyles
+warmHeadStyle("notification-center", notificationCenterHeadStyles)
 import { SubscriptionsView } from "./subscriptions-view.js"
 
 /** "Snooze until tomorrow" ends at 8:00 the next morning, the person's own time. */
@@ -90,6 +94,7 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
   readonly principal?: string | null
 }) {
   const phone = useCompact()
+  useHeadStyle("notification-center", notificationCenterHeadStyles)
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [grouped, setGrouped] = useState(false)
   const [tab, setTab] = useState<"inbox" | "subscriptions" | "sources">("inbox")
@@ -342,7 +347,6 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
 
   return <div className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
     {Inbox ? <Inbox kernels={kernels} onChange={setExtraCards} /> : null}
-    <style>{machinesStyles + notificationCenterStyles + sourcesStyles}</style>
     <div className="view-tabs machines-tabs"><div className="machines-tablist" role="tablist" aria-label="Notification center">
       <button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{waitingCount(visibleEntries) ? <small className="nav-row-count">{waitingCount(visibleEntries)}</small> : null}</button>
       <button type="button" className="view-tab" role="tab" data-center-tab="subscriptions" aria-selected={tab === "subscriptions"} onClick={() => { setOpenFilter(null); setTab("subscriptions") }}><span>Subscriptions</span></button>

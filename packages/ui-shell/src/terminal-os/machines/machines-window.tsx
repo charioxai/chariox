@@ -11,7 +11,10 @@ import { reportUiError } from "../ui-error.js"
 import { useStore } from "../use-store.js"
 import { machineRows, RowOrder, type MachineRow, type RowAction } from "./machine-rows.js"
 import { MachineTree } from "./machine-tree.js"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { machinesStyles } from "./machines-styles.js"
+
+warmHeadStyle("machines-window", machinesStyles)
 import { offlineRows, type OfflineRow } from "./offline-machines.js"
 import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { RemovedKernels } from "./removed-kernels.js"
@@ -30,6 +33,7 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
   readonly outline: readonly OutlineKernel[]
   readonly notify: (message: string) => void
 }) {
+  useHeadStyle("machines-window", machinesStyles)
   const feed = useProcessSamples(navigator, outline)
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set())
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
@@ -81,7 +85,6 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
 
   return (
     <div className="machines-view workflow-settings" data-machines-view {...cachedViewMarks("machines", true)}>
-      <style>{machinesStyles}</style>
       <div className="view-tabs machines-tabs">
         <div className="machines-tablist" role="tablist" aria-label="Machines">
           <button type="button" className="view-tab" role="tab" data-machines-tab="machines" aria-selected="true">Machines</button>

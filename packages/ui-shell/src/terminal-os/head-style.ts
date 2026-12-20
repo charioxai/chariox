@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Installs a lazy surface's CSS into document.head once per document (never removed on unmount),
-// so reopening a phone sheet, floating assistant, or Settings never re-parses stylesheets or forces a full-shell style recalc.
+// so reopening a phone sheet, floating assistant, or app window never re-parses stylesheets or forces a full-shell style recalc.
+import { useLayoutEffect } from "react"
+
 const installed = new WeakMap<Document, Set<string>>()
 
 export function ensureHeadStyle(doc: Document | null | undefined, id: string, css: string): void {
@@ -21,4 +23,10 @@ export function ensureHeadStyle(doc: Document | null | undefined, id: string, cs
 
 export function warmHeadStyle(id: string, css: string): void {
   if (typeof document !== "undefined") ensureHeadStyle(document, id, css)
+}
+
+export function useHeadStyle(id: string, css: string, doc?: Document | null): void {
+  useLayoutEffect(() => {
+    ensureHeadStyle(doc ?? (typeof document !== "undefined" ? document : null), id, css)
+  }, [doc, id, css])
 }

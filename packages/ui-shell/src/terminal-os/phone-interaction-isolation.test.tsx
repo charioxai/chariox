@@ -12,6 +12,7 @@ import { useComposerSize } from "./use-composer-size.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
 import { useWindowPreviews } from "./use-window-previews.js"
+import { PhoneKeypad } from "./programs/phone/phone-keypad.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -313,4 +314,24 @@ test("useWindowPreviews hydrates secondary cards under prefers-reduced-motion: r
   const previews = [...host.querySelectorAll<HTMLElement>(".phone-card-preview")]
   assert.equal(previews[0]?.dataset.hasPreview, "true", "origin card must hydrate")
   assert.equal(previews[1]?.dataset.hasPreview, "true", "secondary card must hydrate under reduced motion")
+})
+
+test("PhoneKeypad hoists its stylesheet once to document.head instead of mounting inline style nodes", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => root.render(<PhoneKeypad mode="dial" press={() => {}} />))
+  assert.equal(host.querySelectorAll("style").length, 0)
+  assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-keypad"]').length, 1)
+
+  // Unmounting and remounting keeps the single shared head stylesheet without reinserting or duplicating.
+  await act(async () => root.render(null))
+  await act(async () => root.render(<PhoneKeypad mode="dial" press={() => {}} />))
+  assert.equal(host.querySelectorAll("style").length, 0)
+  assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-keypad"]').length, 1)
 })
