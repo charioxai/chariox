@@ -18,7 +18,10 @@ async function connected(t, invitation = false) {
     end: { dateTime: new Date(endMs).toISOString() },
     ...(invitation && {
       organizer: { email: 'host@example.org' },
-      attendees: [{ email: 'me@example.org', self: true, responseStatus: 'needsAction' }],
+      attendees: [
+        { email: 'me@example.org', self: true, responseStatus: 'needsAction' },
+        { email: 'another@example.org', responseStatus: 'accepted' },
+      ],
     }),
   };
   const remote = remoteCalendars(
@@ -27,7 +30,7 @@ async function connected(t, invitation = false) {
       if (url.endsWith('calendarList'))
         return { text: JSON.stringify({ items: [{ id: 'work', accessRole: 'owner' }] }) };
       if (options.method === 'GET') return { text: JSON.stringify({ items: [item], nextSyncToken: 'next' }) };
-      writes.push(options);
+      writes.push({ ...options, url });
       if (options.method === 'DELETE') return { text: '' };
       item = { ...item, ...JSON.parse(options.body), etag: String(writes.length) };
       return { text: JSON.stringify(item) };
@@ -101,7 +104,7 @@ test('meeting cards preview complete guest addresses before changes and cancella
   assert.equal(tools.view_state().undo, null);
 });
 
-test('reply preview names the organizer and response before sending', async (t) => {
+test('reply preview names the organizer, response and every attendee sent to Google', async (t) => {
   const { tools, writes, preview } = await connected(t, true);
   const [invite] = tools.calendar_inbox().events;
   const input = { ...identity(invite), response: 'declined' };
@@ -111,6 +114,16 @@ test('reply preview names the organizer and response before sending', async (t) 
   assert.equal(writes.length, 0);
   await tools.calendar_respond(input);
   assert.equal(writes.length, 1);
+  assert.equal(writes[0].method, 'PATCH');
+  assert.equal(new URL(writes[0].url).searchParams.get('sendUpdates'), 'all');
+  const { attendees } = JSON.parse(writes[0].body);
+  assert.equal(attendees[0].responseStatus, 'declined');
+  assert.equal(attendees[1].responseStatus, 'accepted');
+  const shown = rows.filter((r) => r.label === 'Guests').flatMap((r) => r.value.split(', '));
+  assert.deepEqual(
+    shown,
+    attendees.map((person) => person.email),
+  );
   assert.deepEqual(tools.calendar_inbox().events, []);
   assert.equal(tools.view_state().undo, null);
 });
@@ -146,6 +159,6 @@ test('a guest list too large to review cannot issue a partial confirmation', asy
     (_, i) => 'person' + i + '@' + 'department.'.repeat(18) + 'example.org',
   );
   const input = { calendarId: event.calendarId, title: 'Review', startMs, endMs, guests };
-  assert.throws(() => preview('calendar_invite', input), /review.*Calendar/i);
+  assert.throws(() => preview('calendar_invite', input), /smaller.*provider/i);
   assert.equal(writes.length, 0);
 });

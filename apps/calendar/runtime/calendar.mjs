@@ -26,7 +26,7 @@ function addRecipients(rows, label, addresses) {
     } else {
       if (rows.length >= 12 || address.length > 400)
         throw Error(
-          'Too many recipients for this confirmation. Review the full guest list and send in Calendar.',
+          'Too many recipients for this confirmation. Use a smaller guest list or review and send with your calendar provider.',
         );
       rows.push({ label, value: address });
     }
@@ -151,7 +151,6 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
         Event: e.title,
         When: new Date(e.startMs).toISOString() + ' – ' + new Date(e.endMs).toISOString(),
-        Organizer: action === 'respond' && e.organizer,
         Response: action === 'respond' && e.response,
       };
       const rows = [];
@@ -165,6 +164,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         }
       }
       addFields(fields);
+      if (action === 'respond' && e.organizer) addRecipients(rows, 'Organizer', [e.organizer]);
       if (action === 'edit') {
         addRecipients(
           rows,
@@ -181,7 +181,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
           'Guests',
           e.guests.filter((g) => old.guests.includes(g)),
         );
-      } else if (action !== 'respond' || !e.organizer) {
+      } else {
         addRecipients(rows, 'Guests', e.guests);
       }
       addFields({
