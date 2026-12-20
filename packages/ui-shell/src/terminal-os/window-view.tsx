@@ -85,11 +85,12 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
   const shownTabs = putAway ? allTabs : visibleTabsForFrame(frame, activeMachineId)
   const tabs = shownTabs.length ? shownTabs : allTabs
   const active = tabs.find(tab => tab.id === frame.activeTabId) ?? tabs[0] ?? activeTabForFrame(frame)
-  // Keep recently visited Room tabs mounted while hidden (like inactive Desks) so switching between open Rooms is instant and preserves scroll and transcripts.
-  const retainedRoomIds = visitedRoomTabs.current.filter(id => tabs.some(tab => tab.id === id && tab.kind === "room"))
-  if (!hidden && active.kind === "room") visitedRoomTabs.current = [active.id, ...retainedRoomIds.filter(id => id !== active.id)].slice(0, retainedRoomTabsLimit)
+  // Keep recently visited Room and App-view tabs mounted while hidden so switching tabs stays instant
+  // and App iframes (such as Sheets offline) keep non-zero layout instead of rebooting on resume.
+  const retainedRoomIds = visitedRoomTabs.current.filter(id => tabs.some(tab => tab.id === id && (tab.kind === "room" || tab.kind === "app-view")))
+  if (!hidden && (active.kind === "room" || active.kind === "app-view")) visitedRoomTabs.current = [active.id, ...retainedRoomIds.filter(id => id !== active.id)].slice(0, retainedRoomTabsLimit)
   else visitedRoomTabs.current = retainedRoomIds
-  const mountedTabs = allTabs.filter(tab => tab.id === active.id || (!putAway && isTabPutAway(tab, activeMachineId)) || (tab.kind === "room" && visitedRoomTabs.current.includes(tab.id)))
+  const mountedTabs = allTabs.filter(tab => tab.id === active.id || (!putAway && isTabPutAway(tab, activeMachineId)) || ((tab.kind === "room" || tab.kind === "app-view") && visitedRoomTabs.current.includes(tab.id)))
   const split = phone ? null : displayedTabArrangement(frame)
   const [arranging, setArranging] = useState(false)
   useEffect(() => { if (!deskActive) setArranging(false) }, [deskActive])
@@ -180,18 +181,21 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
           <div className="window-body tab-subwindow-layout" data-tab-cols={visibleCols}>
             {columns.map(({ side, placed, shownCount }) => {
               const colHidden = shownCount === 0
+              const colPreservesApp = placed.some(tab => tab.kind === "app-view")
               return (
-                <div key={side} className="tab-subwindow-column" hidden={colHidden} inert={colHidden} style={{ "--rows": Math.max(1, shownCount), ...(colHidden ? { display: "none" } : {}) } as CSSProperties}>
+                <div key={side} className="tab-subwindow-column" data-app-view-panel={colPreservesApp ? "" : undefined} hidden={colHidden} inert={colHidden} style={{ "--rows": Math.max(1, shownCount), ...(colHidden && !colPreservesApp ? { display: "none" } : {}) } as CSSProperties}>
                   {placed.map(tab => {
                     const tabHidden = !putAway && isTabPutAway(tab, activeMachineId)
-                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><div className="tab-subwindow-body">{renderTab(tab, frame.id, !tabHidden && focused && tab.id === active.id, !tabHidden)}</div></section>
+                    const preserveTabLayout = tab.kind === "app-view"
+                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden && !preserveTabLayout ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><div className="tab-subwindow-body">{renderTab(tab, frame.id, !tabHidden && focused && tab.id === active.id, !tabHidden)}</div></section>
                   })}
                 </div>
               )
             })}
-            {allTabs.filter(tab => !placedIds.has(tab.id) && !putAway && isTabPutAway(tab, activeMachineId)).map(tab => (
-              <div key={tab.id} hidden inert data-put-away-tab={tab.id} style={{ display: "none" }}>{renderTab(tab, frame.id, false, false)}</div>
-            ))}
+            {allTabs.filter(tab => !placedIds.has(tab.id) && !putAway && isTabPutAway(tab, activeMachineId)).map(tab => {
+              const preserveTabLayout = tab.kind === "app-view"
+              return <div key={tab.id} hidden inert data-put-away-tab={tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} style={!preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, false, false)}</div>
+            })}
           </div>
         )
       })() : mountedTabs.map(tab => {
