@@ -64,9 +64,11 @@ export interface DesktopLocalKernelConfig {
   readonly terminalId: string
 }
 
+export type DesktopContainmentMode = "av1-restricted-chromium" | "desktop-shell"
+
 export interface DesktopAttestation {
   readonly kind: "chariox-desktop"
-  readonly containment: "av1-restricted-chromium"
+  readonly containment: DesktopContainmentMode
   readonly loopbackPort: number
   readonly controlPlane: "local"
   readonly localKernel?: DesktopLocalKernelConfig
@@ -86,6 +88,8 @@ export interface DesktopLoopbackServerOptions {
   readonly port?: number
   /** Optional fixed nonce for deterministic tests; defaults to 256-bit CSPRNG token. */
   readonly launchNonce?: string
+  /** Containment level enforced by the launched browser; only strict loopback-only launches may attest `"av1-restricted-chromium"`. */
+  readonly containment?: DesktopContainmentMode
   /** Optional local/self-hosted kernel relay endpoint seeded into the Desktop terminal's local control plane. */
   readonly localKernel?: DesktopLocalKernelConfig
   /** Optional callback invoked immediately when the one-use launch nonce is consumed. */
@@ -800,10 +804,11 @@ export async function startDesktopLoopbackServer(options: DesktopLoopbackServerO
         const hasValidSession = desktopSessionToken !== null && cookieToken !== null && constantTimeEquals(cookieToken, desktopSessionToken)
         const rawHtml = bytes.toString("utf8")
         const isAttestedEntry = hasValidSession && pathname === terminalPath
+        const containment: DesktopContainmentMode = options.containment ?? "av1-restricted-chromium"
         const htmlText = isAttestedEntry
           ? injectDesktopAttestation(rawHtml, {
             kind: "chariox-desktop",
-            containment: "av1-restricted-chromium",
+            containment,
             loopbackPort: boundPort,
             controlPlane: "local",
             ...(options.localKernel ? { localKernel: options.localKernel } : {}),
@@ -842,9 +847,10 @@ export async function startDesktopLoopbackServer(options: DesktopLoopbackServerO
 
   const host = `127.0.0.1:${boundPort}`
   const origin = `http://${host}`
+  const containment: DesktopContainmentMode = options.containment ?? "av1-restricted-chromium"
   const attestation: DesktopAttestation = Object.freeze({
     kind: "chariox-desktop",
-    containment: "av1-restricted-chromium",
+    containment,
     loopbackPort: boundPort,
     controlPlane: "local",
     ...(options.localKernel ? { localKernel: options.localKernel } : {}),

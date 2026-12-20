@@ -246,13 +246,13 @@ test("AV1 Chromium policy matches OSS, Desktop shell allows named relays, and la
   assert.equal(bootstrapStat.mode & 0o777, 0o600, "launch bootstrap file must be owner-read-only 0o600")
   const desktopArgs = buildChromiumLaunchArgs({ profileDir, launchUrl: pathToFileURL(bootstrapFile).href })
   assert.ok(desktopArgs.includes("--no-proxy-server"))
-  assert.equal(desktopArgs.some(arg => arg.startsWith("--host-resolver-rules=")), false, "Desktop shell must not blackhole named relay DNS")
+  assert.ok(
+    desktopArgs.includes("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]"),
+    "default Desktop Chromium launch must enforce strict loopback-only AV1 host-resolver rules",
+  )
   assert.equal(desktopArgs.some(arg => arg.includes("secret-nonce-xyz") || arg.includes("nonce=")), false, "Chromium argv must contain zero launch credentials")
   assert.ok(desktopArgs.includes(`--user-data-dir=${profileDir}`))
-  assert.deepEqual(
-    [...DESKTOP_SHELL_CHROMIUM_ARGS],
-    CLIENT_VIEW_CHROMIUM_ARGS.filter(arg => !arg.startsWith("--host-resolver-rules=")),
-  )
+  assert.deepEqual([...DESKTOP_SHELL_CHROMIUM_ARGS], [...CLIENT_VIEW_CHROMIUM_ARGS])
 
   // Query parameters, foreign origins, and file:// targets outside the private dir are strictly rejected.
   assert.throws(() => buildChromiumLaunchArgs({ profileDir, launchUrl: "http://127.0.0.1:4321/desktop/launch?nonce=abc" }), /query or fragment/)
@@ -700,4 +700,30 @@ test("readOrCreateLockSalt persists a private 0o600 16-byte hex salt identically
   assert.equal(again, a)
   const fileStat = await stat(join(dataDir, DESKTOP_LOCK_SALT_FILE))
   assert.equal(fileStat.mode & 0o777, 0o600, "desktop-lock.salt must be mode 0o600")
+})
+
+test("loopback server does not attest av1-restricted-chromium when launched in desktop-shell mode for remote relays", async t => {
+  const loopback = await startDesktopLoopbackServer({ webDistRoot: builtWebDist, containment: "desktop-shell" })
+  t.after(async () => { await loopback.close() })
+
+  assert.equal(loopback.attestation.containment, "desktop-shell")
+  const launched = await rawHttp({
+    port: loopback.port,
+    method: "POST",
+    path: DESKTOP_LAUNCH_PATH,
+    headers: { Host: loopback.host, Origin: "null", "Content-Type": "application/x-www-form-urlencoded" },
+    body: `nonce=${encodeURIComponent(loopback.launchNonce)}`,
+  })
+  assert.equal(launched.status, 200)
+  const setCookie = launched.headers["set-cookie"]
+  const cookieHeader = String(Array.isArray(setCookie) ? setCookie[0] : (setCookie ?? "")).split(";")[0]!
+  const terminalDoc = await rawHttp({
+    port: loopback.port,
+    method: "GET",
+    path: loopback.terminalPath,
+    headers: { Host: loopback.host, Cookie: cookieHeader },
+  })
+  assert.equal(terminalDoc.status, 200)
+  assert.match(terminalDoc.body, /"containment":"desktop-shell"/)
+  assert.doesNotMatch(terminalDoc.body, /"containment":"av1-restricted-chromium"/)
 })
