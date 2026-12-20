@@ -107,14 +107,21 @@ export function busyRendererFailure(error:unknown):boolean {
  const message=typeof error==='string'?error:errorObjectMessage(error)
  return /browser_cdp_timeout|kernel request timed out|browser controller `?host(?:\.[a-z][a-z0-9_]{1,31}){1,3}`? timed out after \d{1,9}ms/.test(message)
 }
+/** Verbose per-frame browser diagnostic trace lines are off unless a developer opts in (`localStorage.setItem("chariox.debug.browser-diagnostic", "1")`); Mirror v2 otherwise emits hundreds of apply_* lines per second. */
+export const browserDiagnosticTraceStorageKey = "chariox.debug.browser-diagnostic"
+function browserDiagnosticTraceEnabled(view?: (Window & typeof globalThis) | null): boolean {
+  try {
+    return (view?.localStorage ?? globalThis.localStorage)?.getItem(browserDiagnosticTraceStorageKey) === "1"
+  } catch { return false }
+}
 export function emitBrowserDiagnostic(container:HTMLElement,event:BrowserPageDiagnostic):void {
+ const view=container.ownerDocument?.defaultView
  try {
-  const view=container.ownerDocument?.defaultView
   if(view&&typeof view.CustomEvent==='function'){
    container.dispatchEvent(new view.CustomEvent('chariox-browser-diagnostic',{detail:event,bubbles:true}))
   }
  }catch{/* Diagnostic event dispatch cannot break caller error handling. */}
- console.debug('browser-diagnostic',JSON.stringify(event))
+ if(browserDiagnosticTraceEnabled(view)) console.debug('browser-diagnostic',JSON.stringify(event))
 }
 
 /** Row 548: the kernel lost its browser and keeps starting it again (a launch that failed, a display that was not there yet, a pipe that closed):
