@@ -202,7 +202,7 @@ impl KernelRuntimeState {
         };
 
         let card_id = format!("app-oauth-consent-{}", spec.flow_id);
-        let Some(tab_id) = self
+        let Some(opened_tab) = self
             .open_oauth_browser_tab(&spec.owner, &spec.authorization_url)
             .await
         else {
@@ -212,25 +212,39 @@ impl KernelRuntimeState {
             );
             return;
         };
+        let tab_id = opened_tab.tab_id.clone();
 
-        let browser_fronted = self.bring_oauth_browser_to_front(&spec).await;
-
-        let (final_state, return_focus) = if browser_fronted {
-            let final_snapshot = wait_for_oauth_flow_end(&mut flow_rx).await;
-            let should_return = should_return_to_calling_app(&final_snapshot);
-            (final_snapshot.state, should_return)
+        let (final_state, return_focus) = if matches!(
+            flow_rx.borrow().state,
+            OAuthFlowState::Completed | OAuthFlowState::Failed
+        ) {
+            (flow_rx.borrow().state.clone(), false)
         } else {
-            let state = match self
-                .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
-                .await
-            {
-                Ok(region) => {
-                    self.present_oauth_consent_card(&spec, &card_id, &tab_id, region, &mut flow_rx)
+            let browser_fronted = self.bring_oauth_browser_to_front(&spec).await;
+
+            if browser_fronted {
+                let final_snapshot = wait_for_oauth_flow_end(&mut flow_rx).await;
+                let should_return = should_return_to_calling_app(&final_snapshot);
+                (final_snapshot.state, should_return)
+            } else {
+                let state = match self
+                    .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
+                    .await
+                {
+                    Ok(region) => {
+                        self.present_oauth_consent_card(
+                            &spec,
+                            &card_id,
+                            &tab_id,
+                            region,
+                            &mut flow_rx,
+                        )
                         .await
-                }
-                Err(state) => state,
-            };
-            (state, false)
+                    }
+                    Err(state) => state,
+                };
+                (state, false)
+            }
         };
 
         // Return focus to the calling App right before closing the OAuth tab so the user
@@ -238,7 +252,7 @@ impl KernelRuntimeState {
         if return_focus {
             let _ = self.return_to_calling_app(&spec).await;
         }
-        self.cleanup_oauth_browser_tab(&spec.owner, &card_id, &tab_id)
+        self.cleanup_oauth_browser_tab(&spec.owner, &card_id, &opened_tab)
             .await;
 
         if final_state == OAuthFlowState::Completed {
@@ -624,7 +638,11 @@ impl KernelRuntimeState {
             .await;
     }
 
-    async fn open_oauth_browser_tab(&self, owner: &str, url: &str) -> Option<String> {
+    async fn open_oauth_browser_tab(
+        &self,
+        owner: &str,
+        url: &str,
+    ) -> Option<OpenedOAuthBrowserTab> {
         let user = self.provider_account_authority_owner_user_id(owner);
         match self
             .kernel_browser_operation(
@@ -635,10 +653,15 @@ impl KernelRuntimeState {
             )
             .await
         {
-            Ok(value) => value
-                .get("tab_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
+            Ok(value) => {
+                value
+                    .get("tab_id")
+                    .and_then(|v| v.as_str())
+                    .map(|tab_id| OpenedOAuthBrowserTab {
+                        tab_id: tab_id.to_owned(),
+                        generation: value.get("generation").and_then(|v| v.as_u64()),
+                    })
+            }
             Err(error) => {
                 tracing::warn!(%error, "failed to open kernel browser tab for OAuth flow");
                 None
@@ -746,7 +769,12 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn cleanup_oauth_browser_tab(&self, owner: &str, card_id: &str, tab_id: &str) {
+    async fn cleanup_oauth_browser_tab(
+        &self,
+        owner: &str,
+        card_id: &str,
+        opened: &OpenedOAuthBrowserTab,
+    ) {
         let user = self.provider_account_authority_owner_user_id(owner);
         let _ = self
             .kernel_browser_operation(
@@ -756,23 +784,67 @@ impl KernelRuntimeState {
                 serde_json::json!({
                     "op": "popup_region",
                     "card_id": card_id,
-                    "tab_id": tab_id,
+                    "tab_id": opened.tab_id,
                     "release": true
                 }),
             )
             .await;
-        let _ = self
+        let close_with_generation = |generation: u64| {
+            serde_json::json!({
+                "op": "close",
+                "tab_id": opened.tab_id,
+                "generation": generation,
+            })
+        };
+        if let Some(generation) = opened.generation {
+            if self
+                .kernel_browser_operation(
+                    &user,
+                    None,
+                    "host.browser",
+                    close_with_generation(generation),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // Fallback: browser generation may be absent or may have advanced while the user interacted.
+        let fresh_generation = self
             .kernel_browser_operation(
                 &user,
                 None,
                 "host.browser",
-                serde_json::json!({
-                    "op": "close",
-                    "tab_id": tab_id
-                }),
+                serde_json::json!({ "op": "state" }),
             )
-            .await;
+            .await
+            .ok()
+            .and_then(|state| state.get("generation").and_then(|v| v.as_u64()));
+        let close_params = match fresh_generation {
+            Some(generation) => close_with_generation(generation),
+            None => serde_json::json!({
+                "op": "close",
+                "tab_id": opened.tab_id,
+            }),
+        };
+        if let Err(error) = self
+            .kernel_browser_operation(&user, None, "host.browser", close_params)
+            .await
+        {
+            tracing::warn!(
+                tab_id = %opened.tab_id,
+                %error,
+                "failed to close kernel browser tab after OAuth flow"
+            );
+        }
     }
+}
+
+#[derive(Debug, Clone)]
+struct OpenedOAuthBrowserTab {
+    tab_id: String,
+    generation: Option<u64>,
 }
 
 #[cfg(test)]
@@ -1027,5 +1099,96 @@ mod tests {
             OAuthFlowState::AwaitingCallback,
             None,
         )));
+    }
+
+    /// Row 1457: cancelling OAuth sign-in closes the opened Browser tab cleanly by supplying the
+    /// browser's generation on `host.browser` `close` (without generation, `kernel-browser-host`
+    /// rejects `close` with `stale_epoch` and leaves the Google OAuth tab open).
+    #[tokio::test]
+    async fn row_1457_oauth_cleanup_closes_browser_tab_with_generation() {
+        let worktree = crate::test_support::TestWorktree::new("oauth-r1457");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let app = crate::DaemonApp::bootstrap(config).unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            2,
+        );
+        let state = router.runtime_state().clone();
+        let log = worktree.path().join("browser-requests.ndjson");
+        let script = worktree.path().join("oauth-browser-fixture.sh");
+        let fixture = format!(
+            r#"#!/bin/sh
+LOG={log}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"open"'*)
+      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tab_id":"oauth-tab-1","tabs":[{{"tab_id":"oauth-tab-1","url":"https://accounts.google.com/o/oauth2/v2/auth"}}]}}}}\n' "$id"
+      ;;
+    *'"op":"close"'*'"generation":7'*)
+      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tabs":[]}}}}\n' "$id"
+      ;;
+    *'"op":"close"'*)
+      printf '{{"id":%s,"ok":false,"error":{{"code":"stale_epoch","message":"generation required"}}}}\n' "$id"
+      ;;
+    *'"op":"state"'*)
+      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tabs":[{{"tab_id":"oauth-tab-1"}}]}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true,"result":{{"released":true}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            log = serde_json::to_string(&log.display().to_string()).unwrap()
+        );
+        std::fs::write(&script, fixture).unwrap();
+        let user =
+            state.provider_account_authority_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID);
+        state
+            .owned
+            .kernel_browser_host
+            .install_fixture_backend(&user, &script, worktree.path());
+        state
+            .owned
+            .kernel_browser_host
+            .protected_request(
+                &user,
+                None,
+                "host.browser",
+                serde_json::json!({"op": "start"}),
+                serde_json::json!({"values": [], "targets": [], "unknown": false}),
+            )
+            .unwrap();
+
+        let opened = state
+            .open_oauth_browser_tab(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "https://accounts.google.com/o/oauth2/v2/auth",
+            )
+            .await
+            .expect("open_oauth_browser_tab returns opened tab");
+        state
+            .cleanup_oauth_browser_tab(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "app-oauth-consent-r1457",
+                &opened,
+            )
+            .await;
+
+        let raw = std::fs::read_to_string(&log).expect("fixture log written");
+        let close_reqs: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v["params"]["op"] == "close")
+            .collect();
+        assert!(
+            close_reqs.iter().any(|req| {
+                req["params"]["tab_id"] == "oauth-tab-1" && req["params"]["generation"] == 7
+            }),
+            "close request must carry browser generation 7 so kernel-browser-host closes the OAuth tab; saw: {close_reqs:?}"
+        );
     }
 }
