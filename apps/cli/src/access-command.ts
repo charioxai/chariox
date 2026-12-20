@@ -1,7 +1,7 @@
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"
 import type { KernelAccessCoveredResponse, KernelAccessGrantedResponse, KernelAccessGrantsListedResponse, KernelAccessJobCoveredResponse, KernelAccessRevokedResponse, KernelAccessStatus, KernelAccessStatusResponse } from "@chariox/kernel-client/kernel-types"
-import { CommandFailure, parseFlags, usageOf } from "./agent-command-table.js"
+import { CommandFailure, helpOf, parseFlags, usageOf, wantsHelp } from "./agent-command-table.js"
 import { reportFailure } from "./kernels-command.js"
 import { FOLLOWS_NOTHING_NOTE } from "./events-command.js"
 
@@ -148,17 +148,33 @@ async function accessStatus(argv: string[]): Promise<void> {
 
 const ACCESS_USAGE = [usageOf("access request"), usageOf("access reattach"), usageOf("access status"), usageOf("access cover"), "chariox access list", "chariox access revoke <id|--all>"].join(" | ")
 
+const ACCESS_SUBCOMMAND_HELP = new Map<string, () => string>([
+  ["request", () => helpOf("access request")],
+  ["reattach", () => helpOf("access reattach")],
+  ["status", () => helpOf("access status")],
+  ["cover", () => helpOf("access cover")],
+  ["list", () => "Usage: chariox access list\n  list active kernel access grants"],
+  ["revoke", () => "Usage: chariox access revoke <id|--all>\n  revoke one kernel access grant by id, or --all active grants"],
+])
+
 export async function runAccessCommand(argv: string[]): Promise<boolean> {
   if (argv[0] !== "access") return false
-  if (argv[1] === "--help") {
+  const sub = argv[1] ?? ""
+  if (sub === "--help" || sub === "-h") {
     console.log(ACCESS_USAGE)
+    return true
+  }
+  const rest = argv.slice(2)
+  const subHelp = ACCESS_SUBCOMMAND_HELP.get(sub)
+  if (subHelp && (wantsHelp(rest) || rest.includes("-h"))) {
+    console.log(subHelp())
     return true
   }
   const direct = new Map([
     ["request", requestAccess], ["reattach", reattachAccess], ["status", accessStatus], ["cover", coverProcess],
-  ]).get(argv[1] ?? "")
+  ]).get(sub)
   try {
-    if (direct) await direct(argv.slice(2))
+    if (direct) await direct(rest)
     else await listOrRevoke(argv)
   } catch (error) { reportFailure(error) }
   return true

@@ -134,6 +134,35 @@ test("access --help prints the usage and exits 0", async () => {
   } finally { console.log = log; process.exitCode = previous }
 })
 
+test("row 1461: access subcommands print subcommand help and exit 0 for --help", async () => {
+  const previous = { log: console.log, err: process.stderr.write, exit: process.exitCode }
+  const cases: Array<{ argv: string[]; match: RegExp }> = [
+    { argv: ["access", "cover", "--help"], match: /Usage: chariox access cover .*--pid PID/ },
+    { argv: ["access", "status", "--help"], match: /Usage: chariox access status .*--holder-pid/ },
+    { argv: ["access", "request", "--help"], match: /Usage: chariox access request .*--reason/ },
+    { argv: ["access", "reattach", "--help"], match: /Usage: chariox access reattach / },
+    { argv: ["access", "list", "--help"], match: /Usage: chariox access list/ },
+    { argv: ["access", "revoke", "--help"], match: /Usage: chariox access revoke <id\|--all>/ },
+  ]
+  try {
+    for (const entry of cases) {
+      const printed: string[] = []
+      let stderr = ""
+      process.exitCode = undefined
+      console.log = (line: string) => { printed.push(line) }
+      process.stderr.write = ((chunk: string) => { stderr += chunk; return true }) as typeof process.stderr.write
+      assert.equal(await runAccessCommand(entry.argv), true, entry.argv.join(" "))
+      assert.equal(process.exitCode, undefined, `${entry.argv.join(" ")} must not set failure exitCode (stderr: ${stderr})`)
+      assert.equal(stderr, "", `${entry.argv.join(" ")} must not write usage error to stderr`)
+      assert.match(printed.join("\n"), entry.match, entry.argv.join(" "))
+    }
+  } finally {
+    console.log = previous.log
+    process.stderr.write = previous.err
+    process.exitCode = previous.exit
+  }
+})
+
 test("an unknown access verb is a usage answer, not a crash", async () => {
 
   const previous = { err: process.stderr.write, exit: process.exitCode }
