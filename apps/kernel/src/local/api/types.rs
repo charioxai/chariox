@@ -898,5 +898,5 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-/// Local 1041 (row 1281): versioned read-only `CallServiceStatus.default_system_prompt` (`CallDefaultSystemPrompt`), per-agent `system_prompt_additions` / `agent_prompt_additions` on `CallPolicy`, and `CallAudit.system_prompt_version`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1050 (row 1281, relay peer unchanged): versioned read-only `CallServiceStatus.default_system_prompt` (`CallDefaultSystemPrompt`), per-agent `system_prompt_additions` / `agent_prompt_additions` on `CallPolicy`, and `CallAudit.system_prompt_version`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1050;

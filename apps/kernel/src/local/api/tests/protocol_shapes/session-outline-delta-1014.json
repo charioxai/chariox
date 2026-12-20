@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1041,
+  "local_protocol": 1050,
   "request": {
     "GetSessionHistoryOutline": {
       "session_id": "s",
