@@ -237,22 +237,12 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   done
   [ -n "$destination" ] || exit 97
   mkdir "$destination"
+  printf 'kernel\\n' > "$destination/chariox-kernel"
   case "$scenario" in
-    source-commit-empty)
-      printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then echo "error: this binary has no recorded source commit" >&2; exit 1; fi\n' > "$destination/chariox-kernel"
-      ;;
-    source-commit-mismatch)
-      printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then printf "%s\\n" "0000000000000000000000000000000000000000"; exit 0; fi\n' > "$destination/chariox-kernel"
-      ;;
-    *)
-      if [ -n "$source_commit_arg" ]; then
-        printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then printf "%s\\n" "%s"; exit 0; fi\n' "$source_commit_arg" > "$destination/chariox-kernel"
-      else
-        printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then echo "error: this binary has no recorded source commit" >&2; exit 1; fi\n' > "$destination/chariox-kernel"
-      fi
-      ;;
+    source-commit-missing) ;;
+    source-commit-mismatch) printf '0000000000000000000000000000000000000000\\n' > "$destination/chariox-kernel.source-commit" ;;
+    *) [ -z "$source_commit_arg" ] || printf '%s\\n' "$source_commit_arg" > "$destination/chariox-kernel.source-commit" ;;
   esac
-  chmod 0755 "$destination/chariox-kernel"
   printf 'bootstrap\\n' > "$destination/chariox-managed-bootstrap"
   printf 'relay\\n' > "$destination/chariox-relay"
   printf 'app package\\n' > "$destination/chariox-app-package"
@@ -1018,7 +1008,7 @@ test("managed release build withholds signing if its inspected builder changes d
   }
 })
 
-test("Row 1451: managed release build embeds CHARIOX_SOURCE_COMMIT and verifies --source-commit before signing", async (context) => {
+test("Row 1451: managed release build embeds CHARIOX_SOURCE_COMMIT and checks the in-build --source-commit record before signing", async (context) => {
   const dockerfile = await readFile(join(repositoryRoot, "apps/kernel/slice-linux-docker/docker/Dockerfile"), "utf8")
   assert.match(dockerfile, /^ARG CHARIOX_SOURCE_COMMIT=""$/m)
   const commitGuard = dockerfile.match(/if \[ -n "\$CHARIOX_SOURCE_COMMIT" \]; then[\s\S]*?unset CHARIOX_SOURCE_COMMIT;\s*\\?\n\s*fi/)?.[0]?.replace(/\\\n/g, "\n")
@@ -1040,9 +1030,14 @@ test("Row 1451: managed release build embeds CHARIOX_SOURCE_COMMIT and verifies 
   }
   assert.match(dockerfile, /"target\/\$profile_dir\/chariox-kernel" --source-commit/)
   assert.match(dockerfile, /\/opt\/chariox-prebuilt\/chariox-kernel --source-commit/)
+  assert.match(dockerfile, /printf '%s\\n' "\$actual_commit" > "target\/\$profile_dir\/chariox-kernel\.source-commit"/)
+  assert.match(
+    dockerfile,
+    /^COPY --from=rust-builder \/opt\/chariox-source\/target\/release\/chariox-kernel\.source-commit \/chariox-kernel\.source-commit$/m,
+  )
 
   for (const [scenario, pattern] of [
-    ["source-commit-empty", /failed --source-commit verification/],
+    ["source-commit-missing", /unexpected file set/],
     ["source-commit-mismatch", /does not match expected source commit/],
   ]) {
     const root = await mkdtemp(join(tmpdir(), `chariox-managed-build-${scenario}-`))

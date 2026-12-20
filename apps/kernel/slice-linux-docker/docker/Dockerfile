@@ -140,6 +140,7 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
         actual_commit="$("target/$profile_dir/chariox-kernel" --source-commit)" \
         && [ "$actual_commit" = "$CHARIOX_SOURCE_COMMIT" ] \
         || { echo "built chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
+        printf '%s\n' "$actual_commit" > "target/$profile_dir/chariox-kernel.source-commit"; \
       fi \
       && install -m 0755 "target/$profile_dir/chariox-kernel" /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
@@ -169,6 +170,8 @@ RUN --mount=type=bind,from=cli-source,target=/src \
 FROM scratch AS managed-release-artifacts
 COPY --from=cli-builder /out/chariox /chariox
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel /chariox-kernel
+# Recorded by running the kernel inside this Linux build, so the caller never executes the Linux binary.
+COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel.source-commit /chariox-kernel.source-commit
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-managed-bootstrap /chariox-managed-bootstrap
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package

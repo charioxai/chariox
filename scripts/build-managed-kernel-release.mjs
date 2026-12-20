@@ -66,28 +66,20 @@ const MAX_BUILDKIT_MEMORY_WITH_SWAP_BYTES = 32 * 1024 ** 3
 const MIN_BUILDKIT_MEMORY_BYTES = 4 * 1024 ** 3
 const BUILD_CANCELLATION_GRACE_MS = 15_000
 const BUILD_HISTORY_READ_TIMEOUT_MS = 15_000
-const KERNEL_SOURCE_COMMIT_CHECK_TIMEOUT_MS = 10_000
+// The Linux build records `chariox-kernel --source-commit` beside the kernel; the caller
+// (possibly macOS or ARM) compares that record and never executes the Linux binary.
+const KERNEL_SOURCE_COMMIT_RECORD = "chariox-kernel.source-commit"
+const EXPORTED_FILES = [...ARTIFACTS, KERNEL_SOURCE_COMMIT_RECORD].sort()
 
-async function verifyExportedKernelSourceCommit(kernelPath, expectedCommit) {
-  const result = await runCommand(kernelPath, ["--source-commit"], {
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-    timeoutMs: KERNEL_SOURCE_COMMIT_CHECK_TIMEOUT_MS,
-    captureOutput: true,
-  })
-  if (
-    result.timedOut
-    || result.spawnError
-    || result.interruptedSignal
-    || result.stdioStalled
-    || result.status !== 0
-  ) {
-    const detail = result.stderr.trim() || result.spawnError?.message || `status ${result.status ?? "unknown"}`
-    throw new Error(`exported chariox-kernel failed --source-commit verification (${detail})`)
+async function verifyExportedKernelSourceCommit(recordPath, expectedCommit) {
+  const metadata = await lstat(recordPath)
+  if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.size > 64) {
+    throw new Error(`build did not export a regular ${KERNEL_SOURCE_COMMIT_RECORD}`)
   }
-  const actualCommit = result.stdout.trim()
-  if (actualCommit !== expectedCommit) {
+  const recordedCommit = (await readFile(recordPath, "utf8")).trim()
+  if (recordedCommit !== expectedCommit) {
     throw new Error(
-      `exported chariox-kernel --source-commit (${actualCommit || "empty"}) does not match expected source commit (${expectedCommit})`,
+      `exported chariox-kernel --source-commit (${recordedCommit || "empty"}) does not match expected source commit (${expectedCommit})`,
     )
   }
 }
@@ -896,9 +888,10 @@ export async function runManagedKernelReleaseBuild(options, {
       throw new Error("managed release artifact export is not a directory")
     }
     const exportedNames = (await readdir(exported)).sort()
-    if (exportedNames.length !== ARTIFACTS.length || exportedNames.some((name, index) => name !== ARTIFACTS[index])) {
+    if (exportedNames.length !== EXPORTED_FILES.length || exportedNames.some((name, index) => name !== EXPORTED_FILES[index])) {
       throw new Error("managed release artifact export contains an unexpected file set")
     }
+    await verifyExportedKernelSourceCommit(join(exported, KERNEL_SOURCE_COMMIT_RECORD), commit)
     for (const name of ARTIFACTS) {
       const exportedBinary = join(exported, name)
       const metadata = await lstat(exportedBinary)
@@ -907,7 +900,6 @@ export async function runManagedKernelReleaseBuild(options, {
       await copyFile(exportedBinary, sourceBinary, constants.COPYFILE_EXCL)
       await chmod(sourceBinary, LIBRARY_ARTIFACTS.has(name) ? 0o644 : 0o755)
     }
-    await verifyExportedKernelSourceCommit(join(pending, "chariox-kernel"), commit)
     const builtinAppEntries = await validateBuiltinAppsDirectory(options["builtin-apps-dir"])
     const stagedBuiltinApps = join(pending, "builtin-apps")
     await mkdir(stagedBuiltinApps, { mode: 0o755 })
