@@ -3,7 +3,7 @@ import { loadPhoneSheetControls, PhoneSheet } from "./phone-sheet.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { lazy, Suspense, useEffect, Fragment, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
@@ -65,17 +65,6 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     returnToSwitcherButton.current = true
     setSwitcher(false)
   }
-  const openedSwitcherOnDown = useRef(false)
-  const onSwitcherPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (event.pointerType !== "touch") { openedSwitcherOnDown.current = false; return }
-    event.preventDefault()
-    openedSwitcherOnDown.current = true
-    setSwitcher(true)
-  }
-  const onSwitcherClick = () => {
-    if (openedSwitcherOnDown.current) { openedSwitcherOnDown.current = false; return }
-    setSwitcher(true)
-  }
   useHeadStyle("phone-shell", phoneShellStyles)
   useEffect(() => {
     // Pre-insert the phone sheet stylesheet and preload controls once at phone mount so the first + / sheet tap never
@@ -89,7 +78,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     returnToSwitcherButton.current = false
     switcherButton.current?.focus({ preventScroll: true })
   }, [switcher])
-  const allWindows = <button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onPointerDown={onSwitcherPointerDown} onClick={onSwitcherClick}><Icon name="cascade" /></button>
+  const allWindows = <button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button>
   return <>
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
@@ -98,7 +87,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     {frame ? <div className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {windowMenu && <button className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></button>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
-      <button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onPointerDown={onSwitcherPointerDown} onClick={onSwitcherClick}>
+      <button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
         <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame)}</strong>
       </button>
       {!folded && <div className="phone-status-group">
