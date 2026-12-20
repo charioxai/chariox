@@ -1122,7 +1122,8 @@ mod tests {
 LOG={log}
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  id=${{line#*:}}
+  id=${{id%%,*}}
   case "$line" in
     *'"method":"health"'*)
       printf '{{"id":%s,"ok":true,"result":{{"state":"ready","process_id":%s,"diagnostic_code":null}}}}\n' "$id" "$$"
@@ -1134,8 +1135,11 @@ while IFS= read -r line; do
     *'"method":"host.protect"'*|*'"method":"host.revoke_subscriptions"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.computer.retire"'*|*'"method":"host.browser.retire_input"'*)
       printf '{{"id":%s,"ok":true,"result":{{}}}}\n' "$id"
       ;;
+    *'"release":true'*)
+      printf '{{"id":%s,"ok":true,"result":{{"released":true}}}}\n' "$id"
+      ;;
     *'"op":"open"'*)
-      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tab_id":"oauth-tab-1","tabs":[{{"tab_id":"oauth-tab-1","url":"https://accounts.google.com/o/oauth2/v2/auth"}}]}}}}\n' "$id"
+      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tab_id":"oauth-tab-1","tabs":[{{"tab_id":"oauth-tab-1","document_id":"doc-oauth-1","url":"https://accounts.google.com/o/oauth2/v2/auth"}}]}}}}\n' "$id"
       ;;
     *'"op":"close"'*'"generation":7'*|*'"generation":7'*'"op":"close"'*)
       printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tabs":[]}}}}\n' "$id"
@@ -1144,7 +1148,7 @@ while IFS= read -r line; do
       printf '{{"id":%s,"ok":false,"error":{{"code":"stale_epoch","message":"generation required"}}}}\n' "$id"
       ;;
     *'"op":"state"'*)
-      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tabs":[{{"tab_id":"oauth-tab-1"}}]}}}}\n' "$id"
+      printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tabs":[{{"tab_id":"oauth-tab-1","document_id":"doc-oauth-1"}}]}}}}\n' "$id"
       ;;
     *)
       printf '{{"id":%s,"ok":true,"result":{{"generation":7,"tabs":[]}}}}\n' "$id"

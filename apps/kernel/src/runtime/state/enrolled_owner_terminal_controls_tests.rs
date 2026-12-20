@@ -249,6 +249,7 @@ fn uninstalling_an_app_of_the_enrolled_owner_invalidates_copies_of_a_pre_enrollm
 #[test]
 fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
     let room = enrolled_owner_room("row-1455-goal-parity");
+    let external_grant = room.state.insert_access_grant_for_test(&room.session_id);
     let dispatch_goal = |class: crate::local::KernelConnectionClass, user: &str, prompt: &str| {
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
             session_id: room.session_id.clone(),
@@ -257,9 +258,14 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
             prompt: prompt.into(),
             attachments: vec![],
         });
+        let caller_id = if class == crate::local::KernelConnectionClass::ExternalAgent {
+            external_grant.clone()
+        } else {
+            format!("test-{user}")
+        };
         let caller = crate::runtime::command::KernelCaller {
             caller_kind: crate::runtime::command::KernelCallerKind::LocalClient,
-            caller_id: format!("test-{user}"),
+            caller_id,
             user_id: Some(user.into()),
             client_id: None,
             machine_id: None,
