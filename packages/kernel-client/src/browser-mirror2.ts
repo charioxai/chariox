@@ -42,6 +42,7 @@ const CREDIT_WINDOW = 8 // credits in flight at most (attachBrowserMirror2)
 const CREDIT_FLOOR = 4 // ...and at least, once packets are big
 const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may hold
 const IMAGE_HOLD_MS = 3000 // resource-quiet time after which a missing visible image stops holding the handover
+const FONT_PAINT_HOLD_MS = 400 // max hold on an unheld mirror navigation while required native web fonts arrive
 const TEXT_LIMIT = 16384 // UTF-8 bytes per text action, matching the Rust boundary
 const DELETIONS: Record<string, string[]> = {
   deleteContentBackward: ['Backspace'], deleteContentForward: ['Delete'], deleteWordBackward: ['Ctrl+Backspace'], deleteWordForward: ['Ctrl+Delete'],
@@ -807,8 +808,8 @@ export class BrowserMirror2Renderer {
     this.interactive = enabled; this.frame.inert = !enabled
     if (enabled && focus) this.takeFocus(this.kernelFocus)
   }
-  holdForHandover(): void { this.navigation.hold(); this.setInteractive(false) }
-  handover(focus = false): void { this.navigation.release(); this.setInteractive(true, focus); this.navigationPaint() }
+  holdForHandover(): void { this.clearFontPaintHold(); this.navigation.hold(); this.setInteractive(false) }
+  handover(focus = false): void { this.clearFontPaintHold(); this.navigation.release(); this.setInteractive(true, focus); this.navigationPaint() }
   // MP-08/MP-10/MP-11: fixed reasons only, no node/resource identities.
   private handoverStage = ''
   private documentAt = 0
@@ -818,6 +819,60 @@ export class BrowserMirror2Renderer {
   private fontRequirements = new Map<string, string[] | null>()
   private fontRequirementsVersion = 0
   private fontRequirementsNegotiated = false
+  private fontPaintTimer: ReturnType<typeof setTimeout> | undefined
+  private fontPaintExpired = false
+  private fontPaintComplete = false
+  private clearFontPaintHold(): void {
+    clearTimeout(this.fontPaintTimer); this.fontPaintTimer = undefined
+    this.fontPaintExpired = false; this.fontPaintComplete = false
+  }
+  // An opted-in mirror reset omits font bytes from packet 1 so DOM/CSS prepare in parallel with font
+  // materialization (kernel-browser-mirror2.mjs). On an unheld mirror-to-mirror navigation, hold reveal
+  // briefly until those required native faces load (bounded by FONT_PAINT_HOLD_MS) to avoid visible FOUT CLS.
+  private presentAfterFonts(complete: boolean): void {
+    this.fontPaintComplete = this.fontPaintComplete || complete
+    if (this.navigation.holding || this.navigation.painted || this.fontPaintExpired) {
+      this.navigation.present(this.fontPaintComplete)
+      this.navigationPaint()
+      return
+    }
+    const rootId = this.doc ? this.ids.get(this.doc) : undefined
+    const required = rootId ? this.fontRequirements.get(rootId) : undefined
+    const isComplete = this.fontPaintComplete
+    if (required === undefined || Array.isArray(required) && required.length === 0) {
+      this.clearFontPaintHold()
+      this.navigation.present(isComplete)
+      this.navigationPaint()
+      return
+    }
+    const finishReveal = (): void => {
+      const revealComplete = this.fontPaintComplete
+      const wasPainted = this.navigation.painted
+      this.clearFontPaintHold()
+      this.navigation.present(revealComplete)
+      this.navigationPaint()
+      if (!wasPainted && this.navigation.painted) this.onEmptyPaint?.()
+    }
+    if (this.fontPaintTimer === undefined) {
+      const doc = this.doc, serial = this.resetSerial
+      this.fontPaintTimer = setTimeout(() => {
+        this.fontPaintTimer = undefined
+        if (this.disposed || this.doc !== doc || this.resetSerial !== serial || this.navigation.holding || this.navigation.painted) return
+        const revealComplete = this.fontPaintComplete
+        const wasPainted = this.navigation.painted
+        this.fontPaintExpired = true
+        this.navigation.present(revealComplete)
+        this.navigationPaint()
+        if (!wasPainted && this.navigation.painted) this.onEmptyPaint?.()
+      }, FONT_PAINT_HOLD_MS)
+    }
+    if (required === null || !this.doc) return
+    const doc = this.doc, serial = this.resetSerial, fontVersion = this.fontRequirementsVersion
+    void mirror2DocumentFontsReady(doc, required, this.nativeFontFailures).then(fonts => {
+      if (this.disposed || !fonts.ready || this.doc !== doc || this.resetSerial !== serial || this.fontRequirementsVersion !== fontVersion || this.navigation.holding || this.navigation.painted) return
+      finishReveal()
+    }).catch(() => {})
+  }
   requireNativeFonts(negotiated: boolean): void { this.fontRequirementsNegotiated = negotiated; this.fontRequirementsVersion++ }
   private handoverDiagnostic(reason: string): void {
     if (this.handoverStage === reason) return
@@ -881,6 +936,7 @@ export class BrowserMirror2Renderer {
     // reset restarts resources still in slices (the kernel sends them again).
     if (packet.reset && packet.document_id !== this.documentId) { for (const url of [...this.resources.values(), ...this.sprites.values()]) if (url.startsWith('blob:')) URL.revokeObjectURL(url); this.resources.clear(); this.sprites.clear(); this.clearPlaceholders() }
     if (packet.reset && this.documentId && packet.document_id !== this.documentId) {
+      this.clearFontPaintHold()
       this.wheel.cancel(); this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       this.navigationAt = performance.now()
@@ -892,7 +948,7 @@ export class BrowserMirror2Renderer {
       this.focusSent = null; this.pointerFocus = null; this.focusHold = null
       this.selectionDoc = null; this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false
     }
-    if (packet.reset) this.slices.clear()
+    if (packet.reset) { this.slices.clear(); if (!this.navigation.painted) this.clearFontPaintHold() }
     const complete: Mirror2Resource[] = []
     for (const slice of packet.resources) {
       if (slice.retained) { this.addRetained(slice); complete.push(slice); continue }
@@ -944,9 +1000,8 @@ export class BrowserMirror2Renderer {
       mark('apply_scroll')
       for (const entry of this.styled.values()) if (entry.kind === 'css') entry.fontStyle?.attach()
       mark('apply_fonts')
-      this.navigation.present(packet.snapshot_complete === true)
+      this.presentAfterFonts(packet.snapshot_complete === true)
       mark('apply_present')
-      this.navigationPaint()
       this.frame.inert = !this.interactive
       if (packet.document_id !== this.documentId) this.documentAt = performance.now()
       this.sequence = packet.sequence; this.documentId = packet.document_id
@@ -1100,7 +1155,7 @@ export class BrowserMirror2Renderer {
     style.setProperty('background-position', `${tile.x - left}px ${tile.y - top}px`, 'important'); style.setProperty('background-size', `${tile.width}px ${tile.height}px`, 'important')
   }
   close(options?:{preserveFrame?:boolean}): void {
-    this.disposed = true; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.wheel.close()
+    this.disposed = true; this.clearFontPaintHold(); this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.wheel.close()
     const owner = this.container.ownerDocument
     owner.removeEventListener('pointerup', this.releasePointer, true)
     owner.removeEventListener('pointercancel', this.releasePointer, true)
