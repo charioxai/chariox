@@ -5,10 +5,12 @@
 // code frames.
 export const freeformMarkdownStyles = `
 .freeform-markdown {display: block;min-width: 0;white-space: normal;line-height: 1.45;}
-.freeform-markdown > * {margin-top: 0;margin-bottom: 0;}
-.freeform-markdown > * + *,
-.freeform-markdown li > * + *,
-.freeform-markdown blockquote > * + * {margin-top: 0.55em;}
+.freeform-markdown > * {margin-top: 0.55em;margin-bottom: 0;}
+.freeform-markdown li > :where(blockquote, details, div, figure, h1, h2, h3, h4, h5, h6, hr, ol, p, pre, table, ul),
+.freeform-markdown blockquote > :where(blockquote, details, div, figure, h1, h2, h3, h4, h5, h6, hr, ol, p, pre, table, ul) {margin-top: 0.55em;}
+.freeform-markdown > :where(:first-child),
+.freeform-markdown li > :where(:first-child),
+.freeform-markdown blockquote > :where(:first-child) {margin-top: 0;}
 .freeform-markdown p {line-height: 1.45;}
 .freeform-markdown h1,
 .freeform-markdown h2,
@@ -22,7 +24,7 @@ export const freeformMarkdownStyles = `
 .freeform-markdown h4,
 .freeform-markdown h5,
 .freeform-markdown h6 { font-size: 1em; color: color-mix(in srgb, var(--text) 82%, var(--muted)); }
-.freeform-markdown > :is(h1, h2, h3, h4, h5, h6) + * {margin-top: 0.35em;}
+.freeform-markdown > :is(h1, h2, h3, h4, h5, h6) + :where(blockquote, details, div, figure, h1, h2, h3, h4, h5, h6, hr, ol, p, pre, table, ul) {margin-top: 0.35em;}
 .freeform-markdown ul,
 .freeform-markdown ol {margin: 0;padding-left: 1.5em;}
 .freeform-markdown li + li {margin-top: 0.15em;}

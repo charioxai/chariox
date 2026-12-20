@@ -61,7 +61,8 @@ export const paneStripStyles = `
 .terminal-os .room-agent-menu-trigger { position: absolute; top: 3px; right: var(--density-pad-inline); display: grid; width: 20px; height: 20px; padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); opacity: 0; pointer-events: none; cursor: pointer; }
 .terminal-os .room-agent-menu-trigger .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-menu-trigger { opacity: 1; pointer-events: auto; }
-.terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state > * { visibility: hidden; animation-play-state: paused; }
+.terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: hidden; }
+.terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state .agent-dot { animation-play-state: paused; }
 .terminal-os .room-agent-menu-trigger:hover, .terminal-os .room-agent-menu-trigger[aria-expanded="true"] { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .room-agent-item.menu-open > .room-agent-row { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .inner-panel-collapsed .room-agent-row { position: relative; width: 100%; min-height: 44px; height: 44px; grid-template-rows: auto auto; align-content: center; justify-items: center; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block) 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 58%, transparent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 65%, transparent); transition: background 120ms ease, border-color 120ms ease; }
@@ -72,7 +73,7 @@ export const paneStripStyles = `
 .terminal-os .inner-panel-collapsed .room-agent-primary > strong, .terminal-os .inner-panel-collapsed .room-agent-state time, .terminal-os .inner-panel-collapsed .room-agent-worktree, .terminal-os .inner-panel-collapsed .room-agent-route, .terminal-os .inner-panel-collapsed .room-agent-menu-trigger { display: none; }
 .terminal-os .inner-panel-collapsed .room-agent-state { position: absolute; top: var(--density-pad-block); right: var(--density-pad-block); width: auto; height: auto; display: grid; grid-template-columns: auto; place-items: center; }
 .terminal-os .inner-panel-collapsed .room-agent-state .agent-dot { grid-area: 1 / 1; outline: 2px solid var(--paper); }
-.terminal-os .inner-panel-collapsed .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state > * { visibility: visible; }
+.terminal-os .inner-panel-collapsed .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
 .terminal-os .inner-panel-collapsed .room-agent-secondary { display: grid; grid-template-columns: auto; justify-content: center; }
 .terminal-os .room-agent-menu .agent-option-row { grid-template-columns: minmax(0, 1fr) var(--nav-compact-icon-size); cursor: pointer; text-align: left; }
 .terminal-os .room-agent-menu .agent-option-row > span { color: var(--ink); }

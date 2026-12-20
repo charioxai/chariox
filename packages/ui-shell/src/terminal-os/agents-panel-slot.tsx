@@ -85,15 +85,18 @@ export function AgentsPanelSlot({ panel, start, compact, children }: {
     doc.addEventListener("pointerdown", outside, true); doc.addEventListener("keydown", escape)
     return () => { doc.removeEventListener("pointerdown", outside, true); doc.removeEventListener("keydown", escape) }
   }, [open, controls, start])
-  if (!open) return null
   return (
-    <>
-      {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
-      <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
-        {compact ? <PhoneAgentsBack onBack={controls.close} /> : null}
-        {children(controls)}
-      </aside>
-    </>
+    <div className="agents-panel-host" style={{ display: "contents" }}>
+      {open ? (
+        <>
+          {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
+          <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
+            {compact ? <PhoneAgentsBack onBack={controls.close} /> : null}
+            {children(controls)}
+          </aside>
+        </>
+      ) : null}
+    </div>
   )
 }
 

@@ -15,6 +15,14 @@ import { useWindowPreviews } from "./use-window-previews.js"
 import { PhoneKeypad } from "./programs/phone/phone-keypad.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useMinuteNow } from "./minute-tick.js"
+import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
+import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
+import { phonePromptStyles } from "./phone-prompt-styles.js"
+import { phoneShellStyles } from "./phone-shell-styles.js"
+import { phoneTypeStyles } from "./phone-type-styles.js"
+import { promptBarStyles } from "./prompt-bar-styles.js"
+import { terminalOsStyles } from "./styles.js"
+import { paneStripStyles } from "./pane-strip-styles.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -382,4 +390,86 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
   hidden = false
   await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
   assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
+})
+
+test("shell and phone stylesheets avoid global universal sibling, inert, and inherited-hide invalidation traps", () => {
+  // No universal adjacent-sibling `+ *` selectors that force whole-.shell recalcs on child insert/remove.
+  assert.doesNotMatch(freeformMarkdownStyles, /\+\s*\*/)
+  assert.doesNotMatch(freeformStylesPart002, /\+\s*\*/)
+
+  // Pause-animations rule keys on explicit data-shell-locked rather than generic [inert] attribute.
+  assert.doesNotMatch(terminalOsStyles, /\.shell\[inert\]/)
+  assert.match(terminalOsStyles, /\.shell\[data-shell-locked="true"\]/)
+
+  // Placeholder styling uses a dedicated attribute on .prompt-composer so toggling data-phone-expanded
+  // on .prompt-bar never invalidates the entire prompt-bar subtree.
+  assert.doesNotMatch(promptBarStyles, /data-phone-expanded[^\n{]*::placeholder/)
+  assert.doesNotMatch(phoneTypeStyles, /data-phone-expanded[^\n{]*::placeholder/)
+  assert.match(promptBarStyles, /\.prompt-composer\[data-composer-collapsed="true"\]::placeholder/)
+  assert.match(phoneTypeStyles, /\.prompt-composer\[data-composer-collapsed="true"\]::placeholder/)
+
+  // Hidden keyboard and off-screen dock avoid inherited pointer-events/visibility recalculations across descendants.
+  const kbdHiddenRule = phoneKeyboardStyles.match(/\.phone-inapp-kbd\[hidden\]\s*\{[^}]*\}/)?.[0] ?? ""
+  assert.ok(kbdHiddenRule.includes("clip-path:"), "hidden keyboard must clip hit-testing without inherited pointer-events")
+  assert.ok(!kbdHiddenRule.includes("pointer-events"), "hidden keyboard must not toggle inherited pointer-events")
+
+  assert.doesNotMatch(phonePromptStyles, /\.dock\[data-phone-typing="true"\][^}]*visibility\s*:\s*hidden/)
+  assert.doesNotMatch(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.dock[^}]*visibility\s*:\s*hidden/)
+  assert.doesNotMatch(phoneShellStyles, /\[data-phone-switcher="true"\][^}]*pointer-events\s*:\s*none/)
+
+  // Hover/focus-within rules on room-agent-item avoid universal `> *` descendant wildcards.
+  assert.doesNotMatch(paneStripStyles, /room-agent-state\s*>\s*\*/)
+})
+
+test("phone prompt expand from minHeight skips 0px height shrink thrash", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const heightWrites: string[] = []
+  let textareaEl: HTMLTextAreaElement | null = null
+
+  function Harness({ text, expanded }: { text: string; expanded: boolean }) {
+    const ref = useRef<HTMLTextAreaElement>(null)
+    useComposerSize(ref, text, false, true, expanded)
+    return (
+      <div className="shell">
+        <div className="prompt-bar" data-phone-expanded={String(expanded)}>
+          <div className="prompt-box">
+            <textarea
+              ref={el => {
+                ref.current = el
+                if (el && el !== textareaEl) {
+                  textareaEl = el
+                  Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => 44 })
+                  const styleProto = Object.getPrototypeOf(el.style)
+                  const desc = Object.getOwnPropertyDescriptor(styleProto, "height")
+                  Object.defineProperty(el.style, "height", {
+                    configurable: true,
+                    get() { return desc?.get ? desc.get.call(this) : "" },
+                    set(v: string) {
+                      heightWrites.push(v)
+                      if (desc?.set) desc.set.call(this, v)
+                    },
+                  })
+                }
+              }}
+              className="prompt-composer"
+              value={text}
+              onChange={() => {}}
+            />
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  await act(async () => root.render(<Harness text="hi" expanded={false} />))
+  heightWrites.length = 0
+  await act(async () => root.render(<Harness text="hi" expanded={true} />))
+  assert.ok(!heightWrites.includes("0px"), `expected no 0px height shrink thrash, saw: ${JSON.stringify(heightWrites)}`)
 })

@@ -202,9 +202,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .shell[inert]) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .shell[inert]) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .shell[inert]) *::after { animation-play-state: paused !important; }
+.terminal-os :is(.desktop[data-desk-active="false"], .shell[data-shell-locked="true"]) *,
+.terminal-os :is(.desktop[data-desk-active="false"], .shell[data-shell-locked="true"]) *::before,
+.terminal-os :is(.desktop[data-desk-active="false"], .shell[data-shell-locked="true"]) *::after { animation-play-state: paused !important; }
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }

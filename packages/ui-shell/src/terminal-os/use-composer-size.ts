@@ -81,7 +81,8 @@ export function useComposerSize(
           const maximum = Math.max(minHeight, viewportHeight * .28)
           const viewportChanged = viewportHeight !== cache.phoneViewportHeight
           const prevHeight = cache.phoneHeight
-          const canSkipShrink = !contextChanged && !viewportChanged && prevHeight >= minHeight && element.style.height === `${prevHeight}px` && (valueLen >= cache.phoneTextLen || prevHeight <= minHeight)
+          const atMinHeight = cache.element === element && cache.phone === phone && prevHeight <= minHeight && element.style.height === `${minHeight}px`
+          const canSkipShrink = atMinHeight || (!contextChanged && !viewportChanged && prevHeight >= minHeight && element.style.height === `${prevHeight}px` && (valueLen >= cache.phoneTextLen || prevHeight <= minHeight))
           if (canSkipShrink) {
             // Fast path while typing: read scrollHeight once without 0px height thrash.
             measuredScrollHeight = element.scrollHeight

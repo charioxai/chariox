@@ -116,7 +116,9 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
         scrim.dataset.phoneMenuScrim = "true"
         scrim.addEventListener("click", event => { event.stopPropagation(); backRef.current?.() })
       }
-      sheet.parentElement.insertBefore(scrim, sheet)
+      // Append rather than insertBefore so Blink does not invalidate following .shell siblings;
+      // sheet z-index is strictly level+1 above scrim, preserving identical stacking order.
+      sheet.parentElement.appendChild(scrim)
     }
     scrimRef.current = scrim
     viewport?.addEventListener("resize", resize)

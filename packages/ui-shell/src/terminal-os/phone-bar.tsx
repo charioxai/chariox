@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { loadPhoneSheetControls, PhoneSheet } from "./phone-sheet.js"
-import { ensureHeadStyle } from "./head-style.js"
+import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { lazy, Suspense, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
@@ -19,6 +19,7 @@ import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 
 const PhoneKeyboardHost = lazy(() => import("./phone-keyboard/keyboard-view.js"))
+warmHeadStyle("phone-shell", phoneShellStyles)
 
 export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, startOrigin, topBarRight, topBarSlotContext }: {
   desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
@@ -64,6 +65,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     returnToSwitcherButton.current = true
     setSwitcher(false)
   }
+  useHeadStyle("phone-shell", phoneShellStyles)
   useEffect(() => {
     // Pre-insert the phone sheet stylesheet and preload controls once at phone mount so the first + / sheet tap never
     // injects a <style> tag or waits for a cold chunk mid-click.
@@ -78,10 +80,10 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
   }, [switcher])
   const allWindows = <button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button>
   return <>
-    <style>{phoneShellStyles}</style>
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
+    <div className="phone-bar-host" style={{ display: "contents" }}>
     {frame ? <div className="phone-controls" data-folded={folded || undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {windowMenu && <button className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></button>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
@@ -107,6 +109,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
         ? topBarRight.map(item => <Fragment key={item.id}>{item.render(topBarSlotContext)}</Fragment>)
         : null}
     </header>}
+    </div>
     {roomMenu && frame && <PhoneRoomMenu closeTab={id => onCloseTab(frame.id, id)} visit={visit} choices={navigation.choices} close={() => setMenu(null)} />}
     {menu && !roomMenu && <div ref={panel} className="provider-menu phone-bar-menu" role="menu" aria-label={menu === "tabs" ? "Window menu" : "More"}>
       {menu === "tabs" && <PhoneSheet back={() => setMenu(null)} opener={trigger.current} />}
@@ -142,6 +145,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
 
 function WindowPageHistory({ button }: { button: HTMLButtonElement }) {
   usePhoneScreenBack(() => button.click())
+  useHeadStyle("phone-shell", phoneShellStyles)
   useEffect(() => {
     const doc = button.ownerDocument
     const escape = (event: KeyboardEvent) => {

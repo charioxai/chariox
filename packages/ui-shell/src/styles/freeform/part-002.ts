@@ -7,7 +7,6 @@ export const freeformStylesPart002 = `.freeform-agent-output header {display: no
 .freeform-tool-status {color: var(--muted);text-transform: uppercase;}
 .freeform-tool-body {display: block;}
 .freeform-tool-body > * {margin: 0;}
-.freeform-tool-body > * + * {margin-top: 0;}
 .freeform-tool-body p {margin: 0;white-space: pre-wrap;}
 .freeform-tool-code,
 .freeform-terminal-code,

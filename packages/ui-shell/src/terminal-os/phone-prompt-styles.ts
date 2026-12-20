@@ -10,7 +10,8 @@ export const phonePromptStyles = `
   .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer {
     --phone-prompt-reserve: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
-  .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translateY(110%); visibility: hidden; transition: none; }
+  /* Avoid inherited visibility:hidden across all ~98 dock nodes on every prompt focus/blur; opacity + clip-path + off-screen transform keep it hidden and unclickable. */
+  .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translate3d(0, 110%, 0); opacity: 0; clip-path: inset(100% 0 0 0); transition: none; }
   .terminal-os .shell > .prompt-bar {
     position: fixed; grid-area: auto; top: auto; bottom: 0;
     left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;

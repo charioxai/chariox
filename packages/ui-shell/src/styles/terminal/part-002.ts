@@ -1,19 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-export const terminalStylesPart002 = `.session-detail-config span,
-.session-detail-config em {min-width: 0;overflow: hidden;text-overflow: ellipsis;white-space: nowrap;}
-.session-detail-config span {color: var(--text);}
-.session-detail-config em {color: var(--muted);font-style: normal;}
-.session-detail-config-button:hover span,
-.session-detail-config-button:focus-visible span,
-.session-detail-config-button:hover em,
-.session-detail-config-button:focus-visible em {color: var(--accent);}
-.session-detail-config-button:disabled {cursor: not-allowed;opacity: 0.58;}
-.session-detail-config-button:disabled span,
-.session-detail-config-button:disabled em,
-.session-detail-config-button:disabled:hover span,
-.session-detail-config-button:disabled:hover em {color: var(--muted);}
-.session-detail-config-button:focus-visible {outline: none;}
-.sidebar-create-session-overlay {position: fixed;inset: 0;z-index: var(--z-modal);display: grid;place-items: center;padding: calc(var(--px)*24);background: color-mix(in srgb, black 58%, transparent);}
+export const terminalStylesPart002 = `.sidebar-create-session-overlay {position: fixed;inset: 0;z-index: var(--z-modal);display: grid;place-items: center;padding: calc(var(--px)*24);background: color-mix(in srgb, black 58%, transparent);}
 .sidebar-create-session-dialog,
 dialog.passkey-popup .ds-modal-inner {display: grid;width: min(calc(var(--px)*720), calc(100vw - calc(var(--px)*48)));max-height: calc(100vh - calc(var(--px)*48));grid-template-rows: auto minmax(0, 1fr) auto;gap: var(--ap-gap);border: var(--px) solid color-mix(in srgb, var(--accent) 62%, transparent);border-radius: var(--agent-pane-radius);padding: calc(var(--px)*14);background: var(--panel);box-shadow: var(--window-shadow);font-family: var(--ui-font);}
 .sidebar-create-session-dialog header,

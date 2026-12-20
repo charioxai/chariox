@@ -61,10 +61,11 @@ dialog.ds-modal:has(> .phone-inapp-kbd:popover-open) > .ds-modal-inner[data-phon
   will-change: transform, opacity;
   transform: translate3d(0, 0, 0);
 }
+/* Avoid toggling inherited pointer-events across all ~135 keyboard key nodes; transform + clip-path keep the hidden deck unclickable. */
 .phone-inapp-kbd[hidden] {
   display: flex;
   opacity: 0;
-  pointer-events: none;
+  clip-path: inset(100% 0 0 0);
   transform: translate3d(0, 100%, 0);
 }
 .phone-inapp-kbd-strip {
