@@ -654,6 +654,32 @@ impl CommandRouter {
                     name: non_empty(MACHINES, "name", name)?,
                 }),
             ),
+            MachinesCommand::Identity => {
+                let config = self.config_projection.snapshot();
+                let started_at_ms = self.app.lock().await.started_at_ms();
+                let machine_alias = config.machine_name();
+                let daemon_id = config.daemon_id;
+                let machine_id = config.host_machine_id;
+                let identity = tokio::task::spawn_blocking(move || {
+                    crate::runtime::kernel_process_identity::collect_runtime_identity(
+                        daemon_id,
+                        machine_id,
+                        machine_alias,
+                        started_at_ms,
+                    )
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: MACHINES,
+                    message: format!("machines identity task failed: {error}"),
+                })?;
+                return serde_json::to_value(identity).map_err(|error| {
+                    DaemonError::LocalTransport {
+                        operation: MACHINES,
+                        message: format!("encode kernel identity: {error}"),
+                    }
+                });
+            }
         };
         self.dispatch_owner_parity_request(
             reach,

@@ -329,6 +329,7 @@ pub(crate) enum MachinesCommand {
         #[serde(default)]
         machine: Option<String>,
     },
+    Identity,
 }
 
 #[derive(serde::Deserialize)]
