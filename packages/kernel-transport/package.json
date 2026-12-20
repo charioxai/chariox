@@ -1,0 +1,24 @@
+{
+  "name": "@chariox/kernel-transport",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "exports": {
+    ".": "./dist/browser-kernel-client.js",
+    "./*": "./dist/*.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test --test-concurrency=4 dist/*.test.js"
+  },
+  "dependencies": {
+    "@chariox/kernel-client": "workspace:*",
+    "@chariox/terminal-domain": "workspace:*",
+    "@chariox/time": "workspace:*"
+  },
+  "devDependencies": {
+    "ws": "^8.18.3"
+  }
+}
