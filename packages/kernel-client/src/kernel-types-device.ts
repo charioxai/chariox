@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import type { DeviceLockCommand } from "./kernel-types-lock.js"
 import type { WifiNetwork } from "./wifi-panel.js"
 
 // `Device`, the system controls of the machine a kernel runs on (a phone's Wi-Fi, Bluetooth, mobile data and SIM,
 // sound, screen brightness, battery and address book). Quick settings also watches the airplane and notifications areas.
 
-export type DeviceArea = "network" | "bluetooth" | "modem" | "sound" | "display" | "power" | "contacts" | "airplane" | "notifications" | "camera"
+export const deviceAreas = [
+  "network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera",
+] as const
+export type DeviceArea = typeof deviceAreas[number]
 /** `service` names what runs the area on this machine; `reason` says in plain words what is missing. */
 export type DeviceAvailability = { readonly state: "available"; readonly service: string } | { readonly state: "absent"; readonly reason: string }
 export interface DeviceAreaStatus { readonly area: DeviceArea; readonly availability: DeviceAvailability }
@@ -46,6 +50,7 @@ export interface DisplayState { readonly brightness_percent: number }
 
 export type BatteryState = "charging" | "discharging" | "full" | "not_charging" | "unknown"
 export type BatteryWarning = "none" | "low" | "critical" | "shutdown_imminent"
+export type NotChargingReason = "thermal" | "charge_limit" | "paused" | "weak_charger" | "full"
 export interface PowerState {
   readonly battery_percent: number
   readonly state: BatteryState
@@ -53,19 +58,75 @@ export interface PowerState {
   readonly seconds_to_full?: number
   readonly on_external_power: boolean
   readonly warning: BatteryWarning
+  readonly not_charging_reason?: NotChargingReason
 }
 
 export type ContactPhoneLabel = "mobile" | "home" | "work" | "other"
 export type ContactEmailLabel = "home" | "work" | "other"
 export interface ContactPhone { readonly number: string; readonly label?: ContactPhoneLabel }
 export interface ContactEmail { readonly address: string; readonly label?: ContactEmailLabel }
-/** `name` is empty for a contact saved with a number or an address only. */
-export interface ContactSummary { readonly id: string; readonly name: string; readonly phones: readonly ContactPhone[]; readonly emails: readonly ContactEmail[] }
-export interface Contact extends ContactSummary { readonly note?: string; readonly organization?: string }
-/** What `create` and `update` send. `update` replaces all of it: a phone, an email, the note or the organization left out is removed. */
-export interface ContactFields { readonly name: string; readonly phones: readonly ContactPhone[]; readonly emails: readonly ContactEmail[]; readonly note?: string; readonly organization?: string }
-/** `total` counts every match, so it is larger than the list when the limit cut it. */
-export interface ContactList { readonly contacts: readonly ContactSummary[]; readonly total: number }
+interface ContactInfo {
+  readonly name: string
+  readonly phones: readonly ContactPhone[]
+  readonly emails: readonly ContactEmail[]
+  readonly organization?: string
+}
+
+interface ContactFlags {
+  readonly favorite: boolean
+  readonly is_me: boolean
+}
+
+export interface ContactSummary extends ContactInfo, ContactFlags {
+  readonly id: string
+  readonly photo_data_url?: string
+}
+export interface Contact extends ContactSummary { readonly note?: string }
+export interface ContactFields extends ContactInfo, ContactFlags { readonly note?: string }
+export interface ContactList {
+  readonly contacts: readonly ContactSummary[]
+  readonly total: number
+  readonly next_offset?: number
+}
+
+export type ContactImportSource =
+  | { readonly vcard_text: string; readonly path?: never }
+  | { readonly path: string; readonly vcard_text?: never }
+
+export interface ContactImportPreviewItem {
+  readonly action: "create" | "merge" | "unchanged"
+  readonly name: string
+  readonly existing_id?: string
+  readonly existing_name?: string
+  readonly phones: readonly ContactPhone[]
+  readonly emails: readonly ContactEmail[]
+  readonly has_photo: boolean
+}
+
+export type ContactsResult =
+  | ({ readonly kind: "list" } & ContactList)
+  | { readonly kind: "contact"; readonly contact: Contact }
+  | { readonly kind: "deleted"; readonly id: string }
+  | {
+      readonly kind: "import_preview"
+      readonly total_in_file: number
+      readonly new_count: number
+      readonly merge_count: number
+      readonly unchanged_count: number
+      readonly skipped_count: number
+      readonly items: readonly ContactImportPreviewItem[]
+    }
+  | {
+      readonly kind: "imported"
+      readonly batch_id: string
+      readonly total_in_file: number
+      readonly created: number
+      readonly merged: number
+      readonly unchanged: number
+      readonly skipped: number
+    }
+  | { readonly kind: "import_undone"; readonly batch_id: string; readonly removed: number; readonly restored: number }
+  | { readonly kind: "exported"; readonly vcard_text: string; readonly count: number }
 
 export type WifiJoinChoice =
   | { readonly password_ref: string; readonly request_password?: true }
@@ -95,10 +156,23 @@ export type SoundCommand =
 export type DisplayCommand = { readonly action: "status" } | { readonly action: "set_brightness"; readonly percent: number }
 export type PowerCommand = { readonly action: "status" }
 export type ContactsCommand =
-  | { readonly action: "list"; readonly query?: string; readonly limit?: number }
+  | { readonly action: "list"; readonly query?: string; readonly limit?: number; readonly offset?: number }
   | { readonly action: "get" | "delete"; readonly id: string }
-  | ({ readonly action: "create" } & ContactFields)
+  | ({ readonly action: "create" } & Omit<ContactFields, keyof ContactFlags> & Partial<ContactFlags>)
   | ({ readonly action: "update"; readonly id: string } & ContactFields)
+  | ({ readonly action: "preview_import" | "import_vcard" } & ContactImportSource)
+  | { readonly action: "undo_import"; readonly batch_id: string }
+  | { readonly action: "export_vcard"; readonly ids?: readonly string[] }
+
+/** An update replaces the editable fields. Never forward a read-only photo or default a missing flag. */
+export function contactUpdateRequest(id: string, fields: ContactFields) {
+  const { name, phones, emails, organization, note, favorite, is_me } = fields
+  return { Device: { command: {
+    op: "contacts", action: "update", id, name, phones, emails, favorite, is_me,
+    ...(organization !== undefined ? { organization } : {}),
+    ...(note !== undefined ? { note } : {}),
+  } } } satisfies DeviceRequest
+}
 
 export interface AirplaneState { readonly enabled: boolean; readonly wifi: boolean; readonly mobile: boolean; readonly bluetooth: boolean }
 export interface DeviceNotificationsState { readonly do_not_disturb: boolean }
@@ -204,6 +278,7 @@ export type DeviceCommand =
   | ({ readonly op: "sound" } & SoundCommand)
   | ({ readonly op: "display" } & DisplayCommand)
   | ({ readonly op: "power" } & PowerCommand)
+  | ({ readonly op: "lock" } & DeviceLockCommand)
   | ({ readonly op: "contacts" } & ContactsCommand)
   | ({ readonly op: "camera" } & CameraCommand)
 /** A type alias, so it is a kernel request (`{ [method]: unknown }`) as it stands. */
