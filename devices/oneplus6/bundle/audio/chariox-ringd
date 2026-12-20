@@ -638,7 +638,13 @@ class CallVolumeController:
         self.speaker_state = 0
         self.card_route = None
         self.ringing = False
-        self.call_volumes, self.ringer_muted = self._load_state()
+        self.call_volumes = {
+            "earpiece": DEFAULT_CALL_VOLUME_PCT,
+            "speaker": DEFAULT_CALL_VOLUME_PCT,
+            "ringer": DEFAULT_RINGER_VOLUME_PCT,
+        }
+        self.ringer_muted = False
+        self._reload_state()
         self.pending_sync_at = None
         self._saved_media = None
         self._pending_media_restore = None
@@ -656,25 +662,21 @@ class CallVolumeController:
             raise ValueError("expected a volume object")
         return data
 
-    @staticmethod
-    def _volumes(data):
-        volumes = {
-            "earpiece": DEFAULT_CALL_VOLUME_PCT,
-            "speaker": DEFAULT_CALL_VOLUME_PCT,
-            "ringer": DEFAULT_RINGER_VOLUME_PCT,
-        }
+    def _volumes(self, data):
+        # Missing fields (including a temporarily absent file) cannot undo a mute.
+        volumes = self.call_volumes.copy()
         for key in volumes:
             val = data.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 volumes[key] = max(0, min(100, int(round(val))))
-        return volumes, data.get("ringer_muted") is True
+        muted = data.get("ringer_muted")
+        return volumes, muted if isinstance(muted, bool) else self.ringer_muted
 
-    def _load_state(self):
+    def _reload_state(self):
         try:
-            return self._volumes(self._read_state())
+            self.call_volumes, self.ringer_muted = self._volumes(self._read_state())
         except (OSError, ValueError) as exc:
             self._log(f"chariox-ringd: failed to load volume state: {exc}")
-            return self._volumes({})
 
     def _update_volume(self, route, *, step=None, percent=None):
         # Settings also replaces the JSON file. Lock a stable sibling through the
@@ -729,7 +731,7 @@ class CallVolumeController:
             if self.audio_mode == 1 or self.ringing:
                 return
             self.ringing = True
-            self.call_volumes, self.ringer_muted = self._load_state()
+            self._reload_state()
             if self._saved_media is None:
                 if self._pending_media_restore is not None:
                     self._saved_media = self._pending_media_restore

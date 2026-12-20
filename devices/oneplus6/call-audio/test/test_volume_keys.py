@@ -223,6 +223,34 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(self.hw_calls[-1], ("earpiece", 80))
         self.assertEqual(ctrl.call_volumes["earpiece"], 80)
 
+    def test_failed_reload_keeps_last_muted_ringer_and_quiet_routes(self):
+        for failure in ("malformed", "missing"):
+            with self.subTest(failure=failure):
+                with open(self.state_path, "w", encoding="utf-8") as f:
+                    json.dump({"earpiece": 30, "speaker": 80, "ringer": 10, "ringer_muted": True}, f)
+                ctrl = self.make_ctrl()
+                if failure == "malformed":
+                    with open(self.state_path, "w", encoding="utf-8") as f:
+                        f.write("{")
+                else:
+                    os.remove(self.state_path)
+                ctrl.on_ringing_changed(True)
+                self.assertTrue(self.wpctl_muted)
+                self.assertEqual(self.wpctl_pct, 10)
+                self.assertEqual(ctrl.call_volumes["speaker"], 80)
+                ctrl.on_audio_mode(1)
+                self.assertEqual(self.hw_calls[-1], ("earpiece", 30))
+
+                ctrl.on_audio_mode(0)
+                with open(self.state_path, "w", encoding="utf-8") as f:
+                    json.dump({"earpiece": 20, "speaker": 40, "ringer": 5, "ringer_muted": True}, f)
+                ctrl.on_ringing_changed(True)
+                self.assertTrue(self.wpctl_muted)
+                self.assertEqual(self.wpctl_pct, 5)
+                self.assertEqual(ctrl.call_volumes["speaker"], 40)
+                ctrl.on_audio_mode(1)
+                self.assertEqual(self.hw_calls[-1], ("earpiece", 20))
+
     def test_key_does_not_replace_unreadable_route_state(self):
         ctrl = self.make_ctrl()
         ctrl.on_ringing_changed(True)
