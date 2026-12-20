@@ -200,6 +200,35 @@ def _refresh_local_ui_url(current_url, *, home=None, runner=subprocess.run):
     return fresh
 
 
+def _local_ui_endpoint_path(env=None):
+    """Where the phone's kernel publishes its local-UI endpoint: the lookup `chariox-kernel --local-ui-ticket` uses."""
+    env = os.environ if env is None else env
+    override = (env.get("CHARIOX_KERNEL_UI_ENDPOINT_FILE") or "").strip()
+    if override:
+        return override
+    home = (env.get("CHARIOX_HOME") or "").strip() or os.path.join(env.get("HOME") or "/tmp", ".chariox")
+    return os.path.join(home, "private", "local-ui.json")
+
+
+def _endpoint_identity(path):
+    """One kernel run: it publishes this file once (atomic rename) and removes it at exit.
+    Only metadata is read, never the owner secret inside."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
+def _kernel_replaced(launched, current):
+    """Another kernel run serves the local UI, so the page's ticket, port and session are dead (row 1478).
+    A missing file means the kernel is down: keep waiting, a relaunch could not mint a ticket yet."""
+    return launched is not None and current is not None and current != launched
+
+
+_KERNEL_WATCH_SECS = 1
+
+
 def loaded(pid):
     # Inspect only the visible top-level document in this browser. The address bar can
     # retain the requested HTTPS URL even when the actual document is chrome-error://.
@@ -366,6 +395,9 @@ def start(command):
     offline_at = time.monotonic() + 30
     use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command
     url = command[1].removeprefix("--app=")
+    # kiosk-session minted this URL just before starting us; remember which kernel run it belongs to.
+    endpoint = _local_ui_endpoint_path() if _is_loopback_http_url(url) else None
+    launched_kernel = _endpoint_identity(endpoint) if endpoint else None
     browser = probe = listener = unwatch = watcher = None
     if use_atspi:
         _ensure_atspi()
@@ -377,13 +409,15 @@ def start(command):
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
     def refresh_url_if_needed():
-        nonlocal url, needs_ticket_refresh
+        nonlocal url, needs_ticket_refresh, launched_kernel
         if not needs_ticket_refresh:
             return
         needs_ticket_refresh = False
         if not _is_loopback_http_url(url):
             return
         fresh = _refresh_local_ui_url(url)
+        if endpoint:
+            launched_kernel = _endpoint_identity(endpoint)
         if fresh != url:
             url = fresh
             if len(command) > 1 and command[1].startswith("--app="):
@@ -459,6 +493,8 @@ def start(command):
                     if use_atspi:
                         listener = sign_in_control(browser.pid, url, covers)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
+                    if endpoint:
+                        GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)
                     return False
             else:
                 ready_since = 0
@@ -511,6 +547,17 @@ def start(command):
                 box.hide()
             offline_at = None
             recovery.destroy()  # Retry now serves the same purpose.
+        return True
+
+    def watch_kernel():
+        # A loaded page never reconnects to a restarted kernel: it holds the old port and ticket. kiosk-session
+        # relaunches us at once with a fresh ticket and port, so the screen is live again within seconds.
+        if browser is None or browser.poll() is not None:
+            return False
+        if _kernel_replaced(launched_kernel, _endpoint_identity(endpoint)):
+            stop(browser)
+            Gtk.main_quit()
+            return False
         return True
 
     def advance():

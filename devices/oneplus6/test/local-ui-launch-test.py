@@ -152,6 +152,49 @@ def test_kiosk_start_ticket_refresh_and_backoff():
         assert refresh(fresh2, home=str(home)) == fresh2
 
 
+def test_kiosk_start_follows_restarted_kernel():
+    """Row 1478: the real endpoint helpers tell a new kernel run from the one the page was opened on."""
+    import ast
+
+    tree = ast.parse(KIOSK_START.read_text())
+    ns = {"os": os}
+    wanted = {"_local_ui_endpoint_path", "_endpoint_identity", "_kernel_replaced"}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+            exec(compile(ast.Module([node], []), str(KIOSK_START), "exec"), ns)
+    path_of, identity, replaced = ns["_local_ui_endpoint_path"], ns["_endpoint_identity"], ns["_kernel_replaced"]
+
+    # Same lookup as `chariox-kernel --local-ui-ticket`: explicit file, then CHARIOX_HOME, then ~/.chariox.
+    assert path_of({"CHARIOX_KERNEL_UI_ENDPOINT_FILE": " /x/ep.json ", "CHARIOX_HOME": "/h", "HOME": "/u"}) == "/x/ep.json"
+    assert path_of({"CHARIOX_HOME": "/h", "HOME": "/u"}) == "/h/private/local-ui.json"
+    assert path_of({"CHARIOX_HOME": "  ", "HOME": "/u"}) == "/u/.chariox/private/local-ui.json"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ep = Path(tmp) / "local-ui.json"
+        assert identity(str(ep)) is None
+
+        def publish(port):
+            # chariox-kernel writes a temp file and renames it over the endpoint once per run.
+            part = Path(tmp) / "local-ui.json.tmp"
+            part.write_text('{"port": %d, "secret": "never-read"}' % port)
+            os.replace(part, ep)
+
+        publish(44677)
+        first = identity(str(ep))
+        assert first is not None
+        assert identity(str(ep)) == first
+        assert not replaced(first, identity(str(ep))), "the same run must never relaunch the browser"
+        ep.unlink()
+        assert not replaced(first, identity(str(ep))), "a stopped kernel cannot mint a ticket: keep waiting"
+        publish(43120)
+        assert replaced(first, identity(str(ep))), "a new kernel run must relaunch the browser"
+        assert not replaced(None, identity(str(ep))), "without a recorded run there is nothing to compare"
+
+    source = KIOSK_START.read_text()
+    assert "GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)" in source
+    assert "launched_kernel = _endpoint_identity(endpoint)" in source
+
+
 def test_lockdown_url_allowlist_has_no_invalid_port_wildcard():
     lockdown = (REPO / "devices/oneplus6/lockdown.sh").read_text()
     assert 'policy["URLAllowlist"] = [site, "http://127.0.0.1", "ws://127.0.0.1", *sign_in, *extra]' in lockdown
@@ -163,5 +206,6 @@ if __name__ == "__main__":
     test_local_ui_preferred_when_bundle_present()
     test_kiosk_start_loopback_probe_policy()
     test_kiosk_start_ticket_refresh_and_backoff()
+    test_kiosk_start_follows_restarted_kernel()
     test_lockdown_url_allowlist_has_no_invalid_port_wildcard()
-    print("PASS local-ui-launch-test.py (4/4)")
+    print("PASS local-ui-launch-test.py (5/5)")
