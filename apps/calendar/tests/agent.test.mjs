@@ -46,7 +46,7 @@ async function connected(t, invitation = false) {
   t.after(() => app.lifecycle.shutdown());
   const { tools } = app;
   await tools.calendar_sync();
-  const [event] = tools.calendar_events({ startMs, endMs }).events;
+  const [event] = (await tools.calendar_events({ startMs, endMs })).events;
   function preview(name, input) {
     const action = tools.view_actions().find((a) => a.name === name);
     assert.equal(action.effect, 'person_confirmed');
@@ -62,7 +62,7 @@ async function connected(t, invitation = false) {
 test('agent move and delete can each be undone without reusing a deleted version', async (t) => {
   const { tools, event, writes } = await connected(t);
   await tools.calendar_edit({ ...identity(event), startMs: endMs, endMs: endMs + 3600000 });
-  assert.equal(tools.calendar_events({ startMs, endMs }).events.length, 0);
+  assert.equal((await tools.calendar_events({ startMs, endMs })).events.length, 0);
   const restored = await tools.calendar_undo(tools.view_state().undo);
   assert.equal(restored.startMs, startMs);
   assert.equal(restored.endMs, endMs);

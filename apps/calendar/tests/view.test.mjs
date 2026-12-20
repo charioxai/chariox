@@ -470,3 +470,111 @@ test('lost response warns in packaged view and retries without duplicate', { ski
   assert.equal(await page.locator('#agenda .event', { hasText: 'Standup' }).count(), 1);
   await page.close();
 });
+
+test('navigating past one year loads remote events on demand and survives Sync', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 10);
+  const items = new Map([
+    [
+      'far1',
+      {
+        id: 'far1',
+        '@odata.etag': 'v1',
+        subject: 'Summer 2031 Summit',
+        start: { dateTime: '2031-07-15T14:00:00.000Z' },
+        end: { dateTime: '2031-07-15T15:00:00.000Z' },
+        isOrganizer: true,
+      },
+    ],
+  ]);
+  let epoch = 1;
+  const remote = remoteCalendars(
+    async () => [{ account: 'Work', bindingId: 'ms', authKind: 'oauth2', host: 'graph.microsoft.com' }],
+    async (_, url, { method = 'GET', body } = {}) => {
+      const u = new URL(url);
+      if (method === 'GET' && u.pathname.endsWith('/calendars')) {
+        return {
+          text: JSON.stringify({
+            value: [{ id: 'sec', name: 'Secondary', canEdit: true, isDefaultCalendar: false }],
+          }),
+        };
+      }
+      if (method === 'GET') {
+        const s = Date.parse(u.searchParams.get('startDateTime'));
+        const e = Date.parse(u.searchParams.get('endDateTime'));
+        const value = [...items.values()].filter(
+          (it) => Date.parse(it.start.dateTime) < e && Date.parse(it.end.dateTime) > s,
+        );
+        return { text: JSON.stringify({ value }) };
+      }
+      epoch++;
+      const data = JSON.parse(body);
+      const saved = { ...data, id: 'created-' + epoch, '@odata.etag': 'v' + epoch, isOrganizer: true };
+      items.set(saved.id, saved);
+      return { text: JSON.stringify(saved) };
+    },
+    () => fixedNow,
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  const secCal = app.tools.calendar_list().calendars.find((c) => c.account === 'Work');
+
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 800 },
+    timezoneId: 'UTC',
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+  // Navigate to Year -> 2031 -> July (18 months ahead)
+  await page.click('#back');
+  await page.locator('#grid.year').waitFor();
+  await page.click('#next');
+  await page.getByRole('heading', { name: '2031', exact: true }).waitFor();
+  await page.locator('.mini', { hasText: 'July' }).click();
+  await page.locator('#grid.month').waitFor();
+  await page.getByText('Summer 2031 Summit', { exact: false }).first().waitFor();
+  // Click July 15 and create another event on the secondary calendar, then Sync
+  await page.locator('.date:not(.outside)', { hasText: 'Summer 2031 Summit' }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.click('#add');
+  await page.selectOption('#calendar', secCal.id);
+  await page.fill('#title', 'Booked Far Ahead');
+  await page.click('#save');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  await page.getByText('Booked Far Ahead', { exact: false }).first().waitFor();
+  await page.click('#calendars');
+  await page.click('#sync');
+  await page.locator('#sync:enabled').waitFor();
+  await page.click('#done');
+  await page.getByText('Summer 2031 Summit', { exact: false }).first().waitFor();
+  await page.getByText('Booked Far Ahead', { exact: false }).first().waitFor();
+  await page.close();
+});

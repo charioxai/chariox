@@ -9,6 +9,7 @@ const ns = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"';
 const array = (value) => (value == null ? [] : [].concat(value));
 const email = (property) => String(property.getFirstValue()).replace(/^mailto:/i, '');
 const stamp = (ms) => ICAL.Time.fromJSDate(new Date(ms), true);
+const caldavTime = (ms) => new Date(ms).toISOString().replaceAll(/[-:]/g, '').slice(0, 15) + 'Z';
 const day = 86400000;
 function milliseconds(time, property) {
   if (time.isDate) return Date.UTC(time.year, time.month - 1, time.day);
@@ -19,7 +20,7 @@ function milliseconds(time, property) {
   return time.toJSDate().getTime();
 }
 
-function readResource(c, href, revision, source, now) {
+function readResource(c, href, revision, source, now, bounds = { startMs: now - 90 * day, endMs: now + 365 * day }) {
   const root = new ICAL.Component(ICAL.parse(source));
   const master = root.getAllSubcomponents('vevent').find((v) => !v.hasProperty('recurrence-id'));
   if (!master || !revision) throw Error('Incomplete calendar item.');
@@ -65,7 +66,7 @@ function readResource(c, href, revision, source, now) {
   let steps = 0;
   for (let next = iterator.next(); next; next = iterator.next()) {
     if (++steps > 50000) throw Error('Too many CalDAV occurrences to sync.');
-    if (next.toJSDate().getTime() > now + 366 * day) break;
+    if (next.toJSDate().getTime() > bounds.endMs + day) break;
     // A cancelled override may have only RECURRENCE-ID and STATUS, without DTSTART.
     const exception =
       series.exceptions[next.toString()] ??
@@ -73,7 +74,7 @@ function readResource(c, href, revision, source, now) {
       series.exceptions[series.findRangeException(next)];
     if (cancelled(exception?.component)) continue;
     const event = read(series.getOccurrenceDetails(next), next);
-    if (event.endMs > now - 90 * day && event.startMs < now + 365 * day) result.push(event);
+    if (event.endMs > bounds.startMs && event.startMs < bounds.endMs) result.push(event);
   }
   return result;
 }
@@ -222,12 +223,38 @@ export function davProvider(account, request, clock = Date.now) {
           ? [{ id: resources[i], deleted: true }]
           : readResource(c, url, prop.getetag, prop['calendar-data'], now),
       );
+      const expandedAt = token ? previous.expandedAt : now;
       return {
         events,
         resources,
         full: !token,
-        cursor: { token: response.token, expandedAt: token ? previous.expandedAt : now },
+        covered: { startMs: expandedAt - 90 * day, endMs: expandedAt + 365 * day },
+        cursor: { token: response.token, expandedAt },
       };
+    },
+    async readRange(c, { startMs, endMs }) {
+      const fields = '<d:prop><d:getetag/><c:calendar-data/></d:prop>';
+      const body =
+        '<c:calendar-query ' +
+        ns +
+        '>' +
+        fields +
+        '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="' +
+        caldavTime(Math.floor(startMs / 1000) * 1000) +
+        '" end="' +
+        caldavTime(Math.ceil(endMs / 1000) * 1000) +
+        '"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>';
+      const response = await report(c.remoteId, 'REPORT', body, 1);
+      const now = clock();
+      const bounds = { startMs, endMs };
+      const events = response.entries.flatMap(({ url, prop, deleted }) =>
+        deleted
+          ? []
+          : readResource(c, url, prop.getetag, prop['calendar-data'], now, bounds).filter(
+              (event) => event.endMs > startMs && event.startMs < endMs,
+            ),
+      );
+      return { events, window: bounds };
     },
     async mutate(c, action, e, operation = randomUUID()) {
       const create = action === 'create';

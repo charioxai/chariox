@@ -22,7 +22,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS undo(calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,data TEXT);
       CREATE TABLE IF NOT EXISTS pending_writes(
         signature TEXT PRIMARY KEY, calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,
-        operation TEXT UNIQUE, undoId TEXT, matched TEXT, target TEXT, revision TEXT, synced INTEGER DEFAULT 0);
+        operation TEXT UNIQUE, undoId TEXT, matched TEXT, target TEXT, revision TEXT,
+        start INTEGER, end INTEGER, synced INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS loaded_windows(
+        calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,
+        start INTEGER, end INTEGER);
+      CREATE INDEX IF NOT EXISTS by_window ON loaded_windows(calendar, start, end);
       CREATE TABLE IF NOT EXISTS state(seq INTEGER);
       INSERT INTO state SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM state);
       INSERT OR IGNORE INTO calendars VALUES('local',NULL,'{"id":"local","name":"Personal"}',NULL);
@@ -140,12 +145,28 @@ export class Store {
   pending(signature) {
     return this.db.prepare('SELECT * FROM pending_writes WHERE signature=?').get(signature);
   }
-  beginWrite(signature, calendarId, undoId, target) {
+  beginWrite(signature, calendarId, undoId, target, event = target) {
     const operation = randomUUID().replaceAll('-', '');
     this.db.prepare(
-      'INSERT INTO pending_writes(signature, calendar, operation, undoId, target, revision, synced) VALUES(?,?,?,?,?,?,0)',
-    ).run(signature, calendarId, operation, undoId, target?.id ?? null, target?.revision ?? null);
+      'INSERT INTO pending_writes(signature, calendar, operation, undoId, target, revision, start, end, synced) VALUES(?,?,?,?,?,?,?,?,0)',
+    ).run(
+      signature,
+      calendarId,
+      operation,
+      undoId,
+      target?.id ?? null,
+      target?.revision ?? null,
+      event?.startMs ?? null,
+      event?.endMs ?? null,
+    );
     return operation;
+  }
+  uncertainSpans(calendarId) {
+    return this.db
+      .prepare(
+        'SELECT start AS startMs, end AS endMs FROM pending_writes WHERE calendar=? AND matched IS NULL AND start IS NOT NULL AND end IS NOT NULL',
+      )
+      .all(calendarId);
   }
   markUncertain(signature) {
     this.db.prepare('UPDATE pending_writes SET synced=0 WHERE signature=?').run(signature);
@@ -153,17 +174,20 @@ export class Store {
   finishWrite(signature) {
     this.db.prepare('DELETE FROM pending_writes WHERE signature=?').run(signature);
   }
-  reconcile(calendar, events) {
+  reconcile(calendar, events, window = null) {
     const pending = this.db
       .prepare('SELECT * FROM pending_writes WHERE calendar=? AND matched IS NULL')
       .all(calendar.id);
+    const inWindow = (write) =>
+      !window ||
+      write.start == null ||
+      write.end == null ||
+      (window.startMs <= write.start && window.endMs >= write.end);
     for (const write of pending) {
       if (write.target) {
-        if (
-          write.undoId &&
-          this.event(write.target)?.revision !== write.revision &&
-          this.undo?.changeId === write.undoId
-        ) {
+        const changed = this.event(write.target)?.revision !== write.revision;
+        if (!changed && !inWindow(write)) continue;
+        if (write.undoId && changed && this.undo?.changeId === write.undoId) {
           this.undo = null;
         }
         this.finishWrite(write.signature);
@@ -171,7 +195,9 @@ export class Store {
       }
       const match = events.find((e) => !e.deleted && e.operationId === write.operation);
       if (!match) {
-        this.db.prepare('UPDATE pending_writes SET synced=1 WHERE signature=?').run(write.signature);
+        if (inWindow(write)) {
+          this.db.prepare('UPDATE pending_writes SET synced=1 WHERE signature=?').run(write.signature);
+        }
         continue;
       }
       if (write.undoId) {
@@ -187,7 +213,49 @@ export class Store {
   cursor(id) {
     return JSON.parse(this.db.prepare('SELECT cursor FROM calendars WHERE id=?').get(id)?.cursor ?? 'null');
   }
-  replace(calendar, { events, cursor, full, resources }) {
+  recordWindow(calendarId, startMs, endMs) {
+    const existing = this.db
+      .prepare('SELECT start, end FROM loaded_windows WHERE calendar=? AND end>=? AND start<=?')
+      .all(calendarId, startMs, endMs);
+    let start = startMs;
+    let end = endMs;
+    for (const row of existing) {
+      if (row.start < start) start = row.start;
+      if (row.end > end) end = row.end;
+    }
+    if (existing.length) {
+      this.db
+        .prepare('DELETE FROM loaded_windows WHERE calendar=? AND end>=? AND start<=?')
+        .run(calendarId, startMs, endMs);
+    }
+    this.db.prepare('INSERT INTO loaded_windows(calendar, start, end) VALUES(?,?,?)').run(calendarId, start, end);
+  }
+  covers(calendarId, startMs, endMs) {
+    return Boolean(
+      this.db
+        .prepare('SELECT 1 FROM loaded_windows WHERE calendar=? AND start<=? AND end>=? LIMIT 1')
+        .get(calendarId, startMs, endMs),
+    );
+  }
+  needsRange({ startMs, endMs, calendarId = null }) {
+    return this.calendars().some(
+      (c) => c.account && (!calendarId || c.id === calendarId) && !this.covers(c.id, startMs, endMs),
+    );
+  }
+  replaceRange(calendar, { events, window }) {
+    this.commit(() => {
+      const keep = new Set(events.filter((e) => !e.deleted).map((e) => e.id));
+      for (const { id } of this.db
+        .prepare('SELECT id FROM events WHERE calendar=? AND start<? AND end>?')
+        .all(calendar.id, window.endMs, window.startMs)) {
+        if (!keep.has(id)) this.remove(id);
+      }
+      for (const event of events) event.deleted ? this.remove(event.id) : this.put(event);
+      this.recordWindow(calendar.id, window.startMs, window.endMs);
+      this.reconcile(calendar, events, window);
+    });
+  }
+  replace(calendar, { events, cursor, full, window, covered, resources }) {
     this.commit(() => {
       this.db
         .prepare(
@@ -196,21 +264,32 @@ export class Store {
         )
         .run(calendar.id, calendar.account, JSON.stringify(calendar), JSON.stringify(cursor));
       if (full) {
-        const keep = new Set(events.map((e) => e.id));
-        for (const { id } of this.db.prepare('SELECT id FROM events WHERE calendar=?').all(calendar.id)) {
+        const keep = new Set(events.filter((e) => !e.deleted).map((e) => e.id));
+        const existing = window
+          ? this.db
+              .prepare('SELECT id FROM events WHERE calendar=? AND start<? AND end>?')
+              .all(calendar.id, window.endMs, window.startMs)
+          : this.db.prepare('SELECT id FROM events WHERE calendar=?').all(calendar.id);
+        for (const { id } of existing) {
           if (!keep.has(id)) this.remove(id);
         }
       } else if (resources?.length) {
         // Each changed DAV resource replaces its complete set of occurrences.
         // Leave unchanged ids in place so upsert preserves delivered alarms.
-        const keep = new Set(events.map((e) => e.id));
+        const keep = new Set(events.filter((e) => !e.deleted).map((e) => e.id));
         const rows = this.db.prepare('SELECT id FROM events WHERE id=? OR series=?');
         for (const resource of resources) {
           for (const { id } of rows.all(resource, resource)) if (!keep.has(id)) this.remove(id);
         }
       }
       for (const event of events) event.deleted ? this.remove(event.id) : this.put(event);
-      this.reconcile(calendar, events);
+      const syncedWindow = window ?? covered;
+      if (full || syncedWindow) {
+        this.db.prepare('DELETE FROM loaded_windows WHERE calendar=?').run(calendar.id);
+        if (syncedWindow) this.recordWindow(calendar.id, syncedWindow.startMs, syncedWindow.endMs);
+        else if (full) this.recordWindow(calendar.id, 0, 8640000000000000);
+      }
+      this.reconcile(calendar, events, window ?? null);
     });
   }
   prune(predicate) {

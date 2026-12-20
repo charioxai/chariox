@@ -45,7 +45,7 @@ function event(calendar, item, graph) {
   };
 }
 
-export function apiProvider(account, request) {
+export function apiProvider(account, request, clock = Date.now) {
   const graph = account.host === 'graph.microsoft.com';
   const base = 'https://' + account.host + (graph ? '/v1.0/me/calendars' : '/calendar/v3');
   const root = (c) => base + (graph ? '/' : '/calendars/') + esc(c.remoteId);
@@ -87,10 +87,11 @@ export function apiProvider(account, request) {
     },
     async read(c, previous) {
       const day = 86400000;
-      const anchor = Math.floor(Date.now() / day) * day;
+      const anchor = Math.floor(clock() / day) * day;
       const token = previous?.expires > anchor && previous.token;
+      const bounds = { startMs: anchor - 90 * day, endMs: anchor + 365 * day };
       // Graph v1.0 issues delta links for the default calendar only.
-      const window = '?startDateTime=' + iso(anchor - 90 * day) + '&endDateTime=' + iso(anchor + 365 * day);
+      const window = '?startDateTime=' + iso(bounds.startMs) + '&endDateTime=' + iso(bounds.endMs);
       const url = graph
         ? token ||
           (c.primary ? 'https://graph.microsoft.com/v1.0/me/calendarView/delta' : root(c) + '/calendarView') +
@@ -99,14 +100,27 @@ export function apiProvider(account, request) {
           '/events?singleEvents=true&showDeleted=true' +
           (token
             ? '&syncToken=' + esc(token)
-            : '&timeMin=' + iso(anchor - 90 * day) + '&timeMax=' + iso(anchor + 365 * day));
+            : '&timeMin=' + iso(bounds.startMs) + '&timeMax=' + iso(bounds.endMs));
       const { items, last } = await pages(url);
       const next = graph ? last['@odata.deltaLink'] : last.nextSyncToken;
       if (!next && (!graph || c.primary)) throw Error('Incomplete calendar sync.');
+      const covered = token ? (previous.window ?? bounds) : bounds;
       return {
         events: items.map((i) => event(c, i, graph)),
         full: !token,
-        cursor: { token: next, expires: token ? previous.expires : anchor + 30 * day },
+        window: token ? undefined : bounds,
+        covered,
+        cursor: { token: next, expires: token ? previous.expires : anchor + 30 * day, window: covered },
+      };
+    },
+    async readRange(c, { startMs, endMs }) {
+      const url = graph
+        ? root(c) + '/calendarView?startDateTime=' + iso(startMs) + '&endDateTime=' + iso(endMs)
+        : root(c) + '/events?singleEvents=true&timeMin=' + iso(startMs) + '&timeMax=' + iso(endMs);
+      const { items } = await pages(url);
+      return {
+        events: items.map((i) => event(c, i, graph)),
+        window: { startMs, endMs },
       };
     },
     async mutate(c, action, e, operation) {

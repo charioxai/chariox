@@ -57,6 +57,17 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
       .calendars()
       .map(({ id, name, account, readOnly, hidden }) => ({ id, name, account, readOnly, hidden })),
   });
+  function readWithRange(input, read) {
+    range(input);
+    if (!remote?.loadRange || !store.needsRange(input)) return read();
+    return serial(async () => {
+      if (store.needsRange(input)) {
+        await remote.loadRange(store, input);
+        await remind();
+      }
+      return read();
+    });
+  }
   const tools = {
     view_actions: () => uiActions,
     view_state: () => ({ ...list(), revision: store.revision }),
@@ -77,13 +88,9 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         .filter((e) => e.invited && !['accepted', 'tentative', 'declined'].includes(e.response))
         .map(visible),
     }),
-    calendar_events: (input) => {
-      range(input);
-      return { events: store.range(input).map(visible) };
-    },
-    calendar_availability: (input) => {
-      range(input);
-      return {
+    calendar_events: (input) => readWithRange(input, () => ({ events: store.range(input).map(visible) })),
+    calendar_availability: (input) =>
+      readWithRange(input, () => ({
         busy: store
           .range(input, true)
           .filter((e) => !e.free && e.response !== 'declined')
@@ -91,8 +98,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
             startMs: Math.max(input.startMs, startMs - travelMinutes * 60000),
             endMs: Math.min(input.endMs, endMs),
           })),
-      };
-    },
+      })),
     calendar_sync: () =>
       serial(async () => {
         try {

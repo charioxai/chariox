@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createCalendar } from '../runtime/calendar.mjs';
 import { remoteCalendars } from '../runtime/sync.mjs';
 import { Store } from '../runtime/store.mjs';
 
@@ -345,4 +346,290 @@ test('empty CalDAV report removes the last item, missing multistatus is still in
   assert.deepEqual(store.range({ startMs: 0, endMs: 10 }), []);
   text = '<d:error xmlns:d="DAV:"/>';
   await assert.rejects(api.read(cal), /multistatus/);
+});
+
+test('browsing outside the initial window loads remote events and preserves out-of-window writes across sync', async (t) => {
+  const day = 86400000;
+  const now = Date.UTC(2030, 0, 2, 12);
+  const pastStart = now - 140 * day;
+  const pastEnd = pastStart + 3600000;
+  const futureStart = now + 540 * day;
+  const futureEnd = futureStart + 3600000;
+  const iso = (ms) => new Date(ms).toISOString();
+
+  for (const graph of [false, true]) {
+    const account = {
+      account: 'Work',
+      bindingId: graph ? 'ms' : 'gg',
+      authKind: 'oauth2',
+      host: graph ? 'graph.microsoft.com' : 'www.googleapis.com',
+    };
+    const tag = graph ? '@odata.etag' : 'etag';
+    const makeItem = (id, title, s, e, rev) =>
+      graph
+        ? {
+            id,
+            [tag]: rev,
+            subject: title,
+            start: { dateTime: iso(s) },
+            end: { dateTime: iso(e) },
+            isOrganizer: true,
+          }
+        : {
+            id,
+            [tag]: rev,
+            summary: title,
+            start: { dateTime: iso(s) },
+            end: { dateTime: iso(e) },
+          };
+    const items = new Map([
+      ['past', makeItem('past', 'Four Months Ago', pastStart, pastEnd, 'v1')],
+      ['near', makeItem('near', 'Tomorrow', now + day, now + day + 3600000, 'v1')],
+      ['far', makeItem('far', 'Far Existing', futureStart + 3 * day, futureStart + 3 * day + 3600000, 'v1')],
+    ]);
+    let epoch = 1;
+    let offline = false;
+    let reads = 0;
+    const remote = remoteCalendars(
+      async () => [account],
+      async (_, url, { method = 'GET', body } = {}) => {
+        if (offline) throw Error('OFFLINE');
+        const u = new URL(url);
+        if (method === 'GET' && u.pathname.endsWith('/calendars')) {
+          return {
+            text: JSON.stringify({
+              value: [{ id: 'sec', name: 'Secondary', canEdit: true, isDefaultCalendar: false }],
+            }),
+          };
+        }
+        if (method === 'GET' && u.pathname.endsWith('/calendarList')) {
+          return {
+            text: JSON.stringify({
+              items: [{ id: 'primary', summary: 'Work', accessRole: 'owner' }],
+            }),
+          };
+        }
+        if (method === 'GET') {
+          reads++;
+          const syncToken = u.searchParams.get('syncToken');
+          if (syncToken) return { text: JSON.stringify({ items: [], nextSyncToken: String(epoch) }) };
+          const s = Date.parse(u.searchParams.get(graph ? 'startDateTime' : 'timeMin'));
+          const e = Date.parse(u.searchParams.get(graph ? 'endDateTime' : 'timeMax'));
+          const matched = [...items.values()].filter(
+            (it) => Date.parse(it.start.dateTime) < e && Date.parse(it.end.dateTime) > s,
+          );
+          return {
+            text: JSON.stringify(graph ? { value: matched } : { items: matched, nextSyncToken: String(epoch) }),
+          };
+        }
+        epoch++;
+        const data = JSON.parse(body);
+        const id = data.id || 'created-' + epoch;
+        const saved = { ...data, id, [tag]: 'v' + epoch, ...(graph ? { isOrganizer: true } : {}) };
+        items.set(id, saved);
+        return { text: JSON.stringify(saved) };
+      },
+      () => now,
+    );
+    const app = createCalendar({
+      file: ':memory:',
+      remote,
+      now: () => now,
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    t.after(() => app.lifecycle.shutdown());
+
+    await app.tools.calendar_sync();
+    const cal = app.tools.calendar_list().calendars[1];
+    assert.equal(reads, 1);
+
+    // Past range 4 months ago loads on demand and caches subsequent reads
+    const pastSpan = { startMs: pastStart - day, endMs: pastEnd + day };
+    const past = (await app.tools.calendar_events(pastSpan)).events;
+    assert.deepEqual(
+      past.map((e) => e.title),
+      ['Four Months Ago'],
+    );
+    assert.equal(reads, 2);
+    const pastAgain = app.tools.calendar_events(pastSpan).events;
+    assert.equal(pastAgain.length, 1);
+    assert.equal(reads, 2);
+
+    // Availability 18 months ahead fetches the remote range before reporting free/busy
+    const farSpan = { startMs: futureStart + 2 * day, endMs: futureStart + 4 * day };
+    const avail = await app.tools.calendar_availability(farSpan);
+    assert.equal(avail.busy.length, 1);
+    assert.equal(reads, 3);
+
+    // Create event 18 months ahead, then run full sync (no delta on Graph secondary) and go offline
+    const created = await app.tools.calendar_create({
+      calendarId: cal.id,
+      title: 'Eighteen Months Ahead',
+      startMs: futureStart,
+      endMs: futureEnd,
+    });
+    await app.tools.calendar_sync();
+    offline = true;
+    const futureSpan = { startMs: futureStart - day, endMs: futureEnd + day };
+    const cachedFuture = (await app.tools.calendar_events(futureSpan)).events;
+    assert.equal(cachedFuture.length, 1);
+    assert.equal(cachedFuture[0].id, created.id);
+    assert.equal(cachedFuture[0].title, 'Eighteen Months Ahead');
+
+    // Back online: remote deletion outside initial window is picked up on next view after sync
+    offline = false;
+    items.delete('far');
+    const afterDelete = (await app.tools.calendar_events(farSpan)).events;
+    assert.deepEqual(afterDelete, []);
+  }
+});
+
+test('CalDAV recurring series loads occurrences 18 months ahead on demand', async (t) => {
+  const day = 86400000;
+  const now = Date.parse('2030-01-01T12:00:00Z');
+  const futureStart = Date.parse('2031-07-01T00:00:00Z');
+  const futureEnd = Date.parse('2031-07-15T00:00:00Z');
+  const source = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:weekly-far',
+    'DTSTART:20300101T100000Z',
+    'DTEND:20300101T110000Z',
+    'RRULE:FREQ=WEEKLY',
+    'SUMMARY:Weekly Sync',
+    'END:VEVENT',
+    'END:VCALENDAR',
+    '',
+  ].join('\r\n');
+  let reports = 0;
+  const remote = remoteCalendars(
+    async () => [{ account: 'DAV', bindingId: 'dav', authKind: 'secret', host: 'dav.example.org' }],
+    async (_, url, { method = 'GET' } = {}) => {
+      const path = new URL(url).pathname;
+      if (method === 'PROPFIND') {
+        if (path === '/.well-known/caldav') {
+          return {
+            text: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/me/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+            username: 'me@example.org',
+          };
+        }
+        return {
+          text: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/me/work/</d:href><d:propstat><d:prop><d:displayname>Work</d:displayname><d:resourcetype><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+          username: 'me@example.org',
+        };
+      }
+      reports++;
+      return {
+        text:
+          '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/me/work/weekly.ics</d:href><d:propstat><d:prop><d:getetag>v1</d:getetag><c:calendar-data>' +
+          source +
+          '</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+        username: 'me@example.org',
+      };
+    },
+    () => now,
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    remote,
+    now: () => now,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  assert.equal(reports, 1);
+  const futureEvents = (await app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd })).events;
+  assert.equal(reports, 2);
+  assert.equal(futureEvents.length, 2);
+  assert.ok(futureEvents.every((e) => e.title === 'Weekly Sync' && e.startMs >= futureStart && e.startMs < futureEnd));
+  // Cached on repeat read
+  assert.equal(app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd }).events.length, 2);
+  assert.equal(reports, 2);
+  assert.ok(now + 365 * day < futureStart);
+});
+
+test('lost-response create 18 months ahead stays uncertain across unrelated range reads and reconciles without duplicate', async (t) => {
+  const day = 86400000;
+  const now = Date.parse('2030-01-01T12:00:00Z');
+  const pastSpan = { startMs: now - 130 * day, endMs: now - 110 * day };
+  const futureStart = now + 540 * day;
+  const futureEnd = futureStart + 3600000;
+  const futureSpan = { startMs: futureStart - day, endMs: futureEnd + day };
+  const items = new Map();
+  let posts = 0;
+  const remote = remoteCalendars(
+    async () => [{ account: 'Office', bindingId: 'ms', authKind: 'oauth2', host: 'graph.microsoft.com' }],
+    async (_, url, { method = 'GET', body } = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/v1.0/me/calendars') {
+        return {
+          text: JSON.stringify({
+            value: [{ id: 'team', name: 'Team', canEdit: true, isDefaultCalendar: false }],
+          }),
+        };
+      }
+      if (method === 'POST') {
+        posts++;
+        const payload = JSON.parse(body);
+        const saved = {
+          id: 'created-' + posts,
+          '@odata.etag': 'v1',
+          transactionId: payload.transactionId,
+          subject: payload.subject,
+          start: payload.start,
+          end: payload.end,
+          body: payload.body,
+        };
+        items.set(saved.id, saved);
+        throw Error('connection reset after commit');
+      }
+      const min = Date.parse(parsed.searchParams.get('startDateTime'));
+      const max = Date.parse(parsed.searchParams.get('endDateTime'));
+      const value = [...items.values()].filter((item) => {
+        const s = Date.parse(item.start.dateTime);
+        const e = Date.parse(item.end.dateTime);
+        return s < max && e > min;
+      });
+      return { text: JSON.stringify({ value }) };
+    },
+    () => now,
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    remote,
+    now: () => now,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  const team = app.tools.calendar_list().calendars.find((c) => c.name === 'Team');
+  const draft = {
+    calendarId: team.id,
+    title: 'Far Future Launch',
+    startMs: futureStart,
+    endMs: futureEnd,
+  };
+  await assert.rejects(app.tools.calendar_create(draft), /Sync Calendars before retrying/);
+  assert.equal(posts, 1);
+  assert.equal(app.tools.calendar_list().uncertain, true);
+
+  // Loading an unrelated range must not clear the pending write's uncertainty.
+  await app.tools.calendar_events(pastSpan);
+  assert.equal(app.tools.calendar_list().uncertain, true);
+
+  // Syncing fetches the uncovered pending write span and reconciles cleanly.
+  await app.tools.calendar_sync();
+  assert.equal(app.tools.calendar_list().uncertain, false);
+  const loaded = (await app.tools.calendar_events(futureSpan)).events;
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].title, 'Far Future Launch');
+
+  // Retrying the create recovers the matched item without issuing a duplicate POST.
+  const recovered = await app.tools.calendar_create(draft);
+  assert.equal(posts, 1);
+  assert.equal(recovered.id, loaded[0].id);
 });

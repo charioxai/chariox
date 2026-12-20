@@ -2,16 +2,26 @@ import { apiProvider } from './providers.mjs';
 import { davProvider } from './dav.mjs';
 import { key } from './store.mjs';
 
-export function remoteCalendars(accounts, request) {
-  const provider = (a) => (a.authKind === 'secret' ? davProvider(a, request) : apiProvider(a, request));
+export function remoteCalendars(accounts, request, clock = Date.now) {
+  const provider = (a) => (a.authKind === 'secret' ? davProvider(a, request, clock) : apiProvider(a, request, clock));
   const matches = (a, c) => a.bindingId === c.bindingId && a.host === c.host;
+  const day = 86400000;
   async function syncCalendar(store, api, c) {
     const cursor = store.cursor(c.id);
+    const pending = store.uncertainSpans(c.id);
     const page = await api.read(c, cursor).catch((error) => {
       if (cursor && error.status === 410) return api.read(c, null);
       throw error;
     });
     store.replace(c, page);
+    for (const span of pending) {
+      if (store.covers(c.id, span.startMs, span.endMs)) continue;
+      const extra = await api.readRange(c, {
+        startMs: Math.max(0, span.startMs - day),
+        endMs: Math.min(8640000000000000 - 1, span.endMs + day),
+      });
+      store.replaceRange(c, extra);
+    }
   }
   return {
     async sync(store, target) {
@@ -49,6 +59,33 @@ export function remoteCalendars(accounts, request) {
         }
       }
       if (failed) throw Error('Some calendars could not sync. Check your connection and account in Mail.');
+    },
+    async loadRange(store, { startMs, endMs, calendarId = null }) {
+      const targets = store
+        .calendars()
+        .filter((c) => c.account && (!calendarId || c.id === calendarId) && !store.covers(c.id, startMs, endMs));
+      if (!targets.length) return true;
+      let active;
+      try {
+        active = await accounts();
+      } catch {
+        // Keep cached events visible when Mail is unreachable; leave window unloaded so next read retries.
+        return false;
+      }
+      let failed = false;
+      for (const target of targets) {
+        const a = active.find((item) => matches(item, target));
+        if (!a) continue;
+        const { hidden, ...clean } = target;
+        try {
+          const page = await provider(a).readRange(clean, { startMs, endMs });
+          store.replaceRange(clean, page);
+        } catch {
+          // Keep cached events visible offline; leave window unloaded so next online read retries.
+          failed = true;
+        }
+      }
+      return !failed;
     },
     async mutate(c, action, event, operation) {
       const a = (await accounts()).find((a) => matches(a, c));

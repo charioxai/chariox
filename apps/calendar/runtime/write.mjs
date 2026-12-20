@@ -41,7 +41,8 @@ export async function writeRemote(store, remote, calendar, action, event, undoin
   }
   const reused = Boolean(current);
   const operation =
-    current?.operation ?? store.beginWrite(signature, calendar.id, undoId, action === 'create' ? null : event);
+    current?.operation ??
+    store.beginWrite(signature, calendar.id, undoId, action === 'create' ? null : event, event);
   try {
     const updated = await remote.mutate(calendar, action, event, operation);
     return { updated, signature };
