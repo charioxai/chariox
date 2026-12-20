@@ -235,11 +235,13 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     spaceDragOriginX: number | null
     didSpaceDrag: boolean
     didRepeatBackspace: boolean
+    committedOnDown: boolean
     accentShown: boolean
     longPressTimer: number | null
     repeatTimer: number | null
     repeatCount: number
   } | null>(null)
+  const dismissedOnDownRef = useRef<boolean>(false)
   const lastShiftTapRef = useRef<number>(0)
   const hardwareHiddenRef = useRef<boolean>(false)
   const visibleRef = useRef<boolean>(false)
@@ -906,7 +908,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       cancelPointerTimers()
       activePointerRef.current = null
       clearPressedVisual()
-      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace) {
+      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace && !prev.committedOnDown) {
         executeKeyAction(prev.key)
       } else {
         setAccentPopup(null)
@@ -928,12 +930,24 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       spaceDragOriginX: key.action === "space" ? event.clientX : null,
       didSpaceDrag: false,
       didRepeatBackspace: false,
+      committedOnDown: false,
       accentShown: false,
       longPressTimer: null as number | null,
       repeatTimer: null as number | null,
       repeatCount: 0,
     }
     activePointerRef.current = state
+
+    if (
+      key.action === "backspace"
+      || key.action === "shift"
+      || key.action === "mode-symbols"
+      || key.action === "mode-symbols2"
+      || key.action === "mode-alpha"
+    ) {
+      state.committedOnDown = true
+      executeKeyAction(key)
+    }
 
     if (key.action === "backspace" && view) {
       state.longPressTimer = view.setTimeout(() => {
@@ -1004,7 +1018,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     cancelPointerTimers()
     activePointerRef.current = null
     // Read release geometry before removing the pressed style to avoid a synchronous style update.
-    const releasedKey = p.accentShown || p.didSpaceDrag || p.didRepeatBackspace
+    const releasedKey = p.accentShown || p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown
       ? null
       : resolveCurrentTap(event.clientX, event.clientY, readGridRect()) ?? p.key
     clearPressedVisual()
@@ -1017,7 +1031,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       return
     }
 
-    if (p.didSpaceDrag || p.didRepeatBackspace) return
+    if (p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown) return
 
     // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
     executeKeyAction(releasedKey ?? p.key)
@@ -1080,8 +1094,22 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
           data-action="kbd-dismiss"
           aria-label="Hide keyboard"
           tabIndex={visible ? undefined : -1}
-          onPointerDown={event => event.preventDefault()}
-          onClick={() => closeKeyboard(true)}
+          onPointerDown={event => {
+            event.preventDefault()
+            if (event.pointerType === "touch") {
+              dismissedOnDownRef.current = true
+              closeKeyboard(true)
+            } else {
+              dismissedOnDownRef.current = false
+            }
+          }}
+          onClick={() => {
+            if (dismissedOnDownRef.current) {
+              dismissedOnDownRef.current = false
+              return
+            }
+            closeKeyboard(true)
+          }}
         >
           <Icon name="down" />
         </button>

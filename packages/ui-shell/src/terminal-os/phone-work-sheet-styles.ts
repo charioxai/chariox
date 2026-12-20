@@ -63,12 +63,12 @@ export const phoneWorkSheetStyles = `
       will-change: transform;
     }
     .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet]:not([data-sheet-dragging]) {
-      transition: transform calc(var(--desk-slide-duration) * 0.4) cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(0.22, 1, 0.36, 1);
       @starting-style { transform: translate3d(0, 100%, 0); }
     }
     .terminal-os .shell .phone-menu-scrim { will-change: opacity; }
     .terminal-os .shell .phone-menu-scrim:not([data-sheet-dragging]) {
-      transition: opacity calc(var(--desk-slide-duration) * 0.4) ease-out;
+      transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out;
       @starting-style { opacity: 0; }
     }
   }

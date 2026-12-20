@@ -20,7 +20,13 @@ export function useEdgeSwipe(ref: RefObject<HTMLElement | null>, zone: "top" | "
       const touch = event.touches[0]
       if (!start || !touch || event.touches.length !== 1) return cancel()
       const dx = Math.abs(touch.clientX - start.clientX)
-      if (dx > 12 && dx > Math.abs(touch.clientY - start.clientY)) cancel()
+      const dy = Math.abs(touch.clientY - start.clientY)
+      if (dx > 12 && dx > dy) return cancel()
+      const distance = (touch.clientY - start.clientY) * (zone === "top" ? 1 : -1)
+      if (distance >= 48 && distance > dx * 1.5) {
+        cancel()
+        run()
+      }
     }
     function end(event: TouchEvent) {
       const origin = start

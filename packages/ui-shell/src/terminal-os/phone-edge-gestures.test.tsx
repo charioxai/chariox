@@ -262,3 +262,30 @@ test("Quick settings keeps stable tile grid slots during hydration and transient
   assert.equal(grid().children.length, 0)
   assert.equal(doc.querySelectorAll("dialog[aria-label='Quick settings'] [role=switch], dialog[aria-label='Quick settings'] input").length, 0)
 })
+
+test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting for touchend", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const bar = doc.querySelector(".phone-status-bar")!
+  const panel = () => doc.querySelector("dialog[aria-label='Quick settings']")
+  const fire = (el: Element, type: string, clientX: number, clientY: number) => {
+    const event = new el.ownerDocument.defaultView!.Event(type, { bubbles: true, cancelable: true })
+    const changedTouches = [{ clientX, clientY, identifier: 1 }]
+    Object.assign(event, { touches: type === "touchend" ? [] : changedTouches, changedTouches })
+    el.dispatchEvent(event)
+  }
+  await act(async () => {
+    fire(bar, "touchstart", 120, 8)
+    fire(bar, "touchmove", 120, 32)
+  })
+  assert.equal(panel(), null, "below 48px threshold does not open early")
+  await act(async () => { fire(bar, "touchmove", 120, 70) })
+  assert.ok(panel(), "crossing 48px in touchmove opens Quick settings before touchend")
+  await act(async () => { fire(bar, "touchend", 120, 140) })
+  assert.ok(panel(), "subsequent touchend does not double-fire or close Quick settings")
+  await act(async () => {
+    fire(panel()!, "touchstart", 120, 190)
+    fire(panel()!, "touchmove", 120, 120)
+  })
+  assert.equal(panel(), null, "crossing 48px upward in touchmove closes Quick settings before touchend")
+})

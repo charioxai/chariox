@@ -114,7 +114,19 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       scrim.style.zIndex = `calc(var(--z-toast) * 7 + var(--z-sidebar) + ${level - 1})`
       if (backRef.current) {
         scrim.dataset.phoneMenuScrim = "true"
-        scrim.addEventListener("click", event => { event.stopPropagation(); backRef.current?.() })
+        let dismissedOnDown = false
+        scrim.addEventListener("pointerdown", event => {
+          if (event.pointerType !== "touch") { dismissedOnDown = false; return }
+          event.preventDefault()
+          event.stopPropagation()
+          dismissedOnDown = true
+          backRef.current?.()
+        })
+        scrim.addEventListener("click", event => {
+          event.stopPropagation()
+          if (dismissedOnDown) { dismissedOnDown = false; return }
+          backRef.current?.()
+        })
       }
       // Append rather than insertBefore so Blink does not invalidate following .shell siblings;
       // sheet z-index is strictly level+1 above scrim, preserving identical stacking order.
