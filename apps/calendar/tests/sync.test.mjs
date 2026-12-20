@@ -485,28 +485,34 @@ test('browsing outside the initial window loads remote events and preserves out-
   }
 });
 
-test('CalDAV recurring series loads occurrences 18 months ahead on demand', async (t) => {
+test('CalDAV recurring series loads occurrences 18 months ahead on demand and survives sync offline', async (t) => {
   const day = 86400000;
   const now = Date.parse('2030-01-01T12:00:00Z');
   const futureStart = Date.parse('2031-07-01T00:00:00Z');
   const futureEnd = Date.parse('2031-07-15T00:00:00Z');
-  const source = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'BEGIN:VEVENT',
-    'UID:weekly-far',
-    'DTSTART:20300101T100000Z',
-    'DTEND:20300101T110000Z',
-    'RRULE:FREQ=WEEKLY',
-    'SUMMARY:Weekly Sync',
-    'END:VEVENT',
-    'END:VCALENDAR',
-    '',
-  ].join('\r\n');
+  let title = 'Weekly Sync';
+  let deleted = false;
+  let offline = false;
+  const makeSource = () =>
+    [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:weekly-far',
+      'DTSTART:20300101T100000Z',
+      'DTEND:20300101T110000Z',
+      'RRULE:FREQ=WEEKLY',
+      'SUMMARY:' + title,
+      'END:VEVENT',
+      'END:VCALENDAR',
+      '',
+    ].join('\r\n');
   let reports = 0;
+  let version = 1;
   const remote = remoteCalendars(
     async () => [{ account: 'DAV', bindingId: 'dav', authKind: 'secret', host: 'dav.example.org' }],
     async (_, url, { method = 'GET' } = {}) => {
+      if (offline) throw Error('OFFLINE');
       const path = new URL(url).pathname;
       if (method === 'PROPFIND') {
         if (path === '/.well-known/caldav') {
@@ -522,10 +528,13 @@ test('CalDAV recurring series loads occurrences 18 months ahead on demand', asyn
       }
       reports++;
       return {
-        text:
-          '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/me/work/weekly.ics</d:href><d:propstat><d:prop><d:getetag>v1</d:getetag><c:calendar-data>' +
-          source +
-          '</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+        text: deleted
+          ? '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"/>'
+          : '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/me/work/weekly.ics</d:href><d:propstat><d:prop><d:getetag>v' +
+            version +
+            '</d:getetag><c:calendar-data>' +
+            makeSource() +
+            '</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
         username: 'me@example.org',
       };
     },
@@ -546,9 +555,35 @@ test('CalDAV recurring series loads occurrences 18 months ahead on demand', asyn
   assert.equal(futureEvents.length, 2);
   assert.ok(futureEvents.every((e) => e.title === 'Weekly Sync' && e.startMs >= futureStart && e.startMs < futureEnd));
   // Cached on repeat read
-  assert.equal(app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd }).events.length, 2);
+  assert.equal((await app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd })).events.length, 2);
   assert.equal(reports, 2);
   assert.ok(now + 365 * day < futureStart);
+
+  // Subsequent full sync (calendar without sync-token) must preserve future occurrences offline.
+  await app.tools.calendar_sync();
+  assert.equal(reports, 3);
+  offline = true;
+  const afterSyncOffline = (await app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd })).events;
+  assert.equal(afterSyncOffline.length, 2);
+  assert.ok(afterSyncOffline.every((e) => e.title === 'Weekly Sync'));
+  assert.equal(reports, 3);
+
+  // Remote edit and deletion also propagate to cached future occurrences on sync and persist offline.
+  offline = false;
+  title = 'Weekly Sync Updated';
+  version = 2;
+  await app.tools.calendar_sync();
+  offline = true;
+  const afterEditOffline = (await app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd })).events;
+  assert.equal(afterEditOffline.length, 2);
+  assert.ok(afterEditOffline.every((e) => e.title === 'Weekly Sync Updated'));
+
+  offline = false;
+  deleted = true;
+  await app.tools.calendar_sync();
+  offline = true;
+  const afterDeleteOffline = (await app.tools.calendar_events({ startMs: futureStart, endMs: futureEnd })).events;
+  assert.deepEqual(afterDeleteOffline, []);
 });
 
 test('lost-response create 18 months ahead stays uncertain across unrelated range reads and reconciles without duplicate', async (t) => {

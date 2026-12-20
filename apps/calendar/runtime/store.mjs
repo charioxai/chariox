@@ -178,11 +178,12 @@ export class Store {
     const pending = this.db
       .prepare('SELECT * FROM pending_writes WHERE calendar=? AND matched IS NULL')
       .all(calendar.id);
+    const spans = window ? [].concat(window) : null;
     const inWindow = (write) =>
-      !window ||
+      !spans ||
       write.start == null ||
       write.end == null ||
-      (window.startMs <= write.start && window.endMs >= write.end);
+      spans.some((w) => w.startMs <= write.start && w.endMs >= write.end);
     for (const write of pending) {
       if (write.target) {
         const changed = this.event(write.target)?.revision !== write.revision;
@@ -212,6 +213,11 @@ export class Store {
   }
   cursor(id) {
     return JSON.parse(this.db.prepare('SELECT cursor FROM calendars WHERE id=?').get(id)?.cursor ?? 'null');
+  }
+  windows(calendarId) {
+    return this.db
+      .prepare('SELECT start AS startMs, end AS endMs FROM loaded_windows WHERE calendar=? ORDER BY start')
+      .all(calendarId);
   }
   recordWindow(calendarId, startMs, endMs) {
     const existing = this.db
@@ -283,13 +289,16 @@ export class Store {
         }
       }
       for (const event of events) event.deleted ? this.remove(event.id) : this.put(event);
-      const syncedWindow = window ?? covered;
-      if (full || syncedWindow) {
+      const syncedWindows = window ? [window] : covered ? [].concat(covered) : [];
+      if (full || syncedWindows.length) {
         this.db.prepare('DELETE FROM loaded_windows WHERE calendar=?').run(calendar.id);
-        if (syncedWindow) this.recordWindow(calendar.id, syncedWindow.startMs, syncedWindow.endMs);
-        else if (full) this.recordWindow(calendar.id, 0, 8640000000000000);
+        if (syncedWindows.length) {
+          for (const w of syncedWindows) this.recordWindow(calendar.id, w.startMs, w.endMs);
+        } else if (full) {
+          this.recordWindow(calendar.id, 0, 8640000000000000);
+        }
       }
-      this.reconcile(calendar, events, syncedWindow ?? null);
+      this.reconcile(calendar, events, syncedWindows.length ? syncedWindows : null);
     });
   }
   prune(predicate) {

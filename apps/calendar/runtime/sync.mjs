@@ -9,8 +9,9 @@ export function remoteCalendars(accounts, request, clock = Date.now) {
   async function syncCalendar(store, api, c) {
     const cursor = store.cursor(c.id);
     const pending = store.uncertainSpans(c.id);
-    const page = await api.read(c, cursor).catch((error) => {
-      if (cursor && error.status === 410) return api.read(c, null);
+    const windows = store.windows(c.id);
+    const page = await api.read(c, cursor, windows).catch((error) => {
+      if (cursor && error.status === 410) return api.read(c, null, windows);
       throw error;
     });
     store.replace(c, page);

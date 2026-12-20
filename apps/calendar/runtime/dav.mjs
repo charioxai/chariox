@@ -61,12 +61,14 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
   }
   if (!series.isRecurring())
     return [read({ item: series, startDate: series.startDate, endDate: series.endDate })];
+  const windows = [].concat(bounds);
+  const maxEnd = Math.max(...windows.map((b) => b.endMs));
   const result = [];
   const iterator = series.iterator();
   let steps = 0;
   for (let next = iterator.next(); next; next = iterator.next()) {
     if (++steps > 50000) throw Error('Too many CalDAV occurrences to sync.');
-    if (next.toJSDate().getTime() > bounds.endMs + day) break;
+    if (next.toJSDate().getTime() > maxEnd + day) break;
     // A cancelled override may have only RECURRENCE-ID and STATUS, without DTSTART.
     const exception =
       series.exceptions[next.toString()] ??
@@ -74,7 +76,7 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
       series.exceptions[series.findRangeException(next)];
     if (cancelled(exception?.component)) continue;
     const event = read(series.getOccurrenceDetails(next), next);
-    if (event.endMs > bounds.startMs && event.startMs < bounds.endMs) result.push(event);
+    if (windows.some((b) => event.endMs > b.startMs && event.startMs < b.endMs)) result.push(event);
   }
   return result;
 }
@@ -191,11 +193,13 @@ export function davProvider(account, request, clock = Date.now) {
           supportsSync: Boolean(prop['sync-token']),
         }));
     },
-    async read(c, previous) {
+    async read(c, previous, cachedWindows = []) {
       const fields = '<d:prop><d:getetag/><c:calendar-data/></d:prop>';
       // Re-expand even unchanged resources as the rolling occurrence window advances.
       const now = clock();
       const token = c.supportsSync && previous?.expandedAt > now - 30 * day ? previous.token : undefined;
+      const expandedAt = token ? previous.expandedAt : now;
+      const windows = [{ startMs: expandedAt - 90 * day, endMs: expandedAt + 365 * day }, ...cachedWindows];
       const body = c.supportsSync
         ? '<d:sync-collection ' +
           ns +
@@ -221,14 +225,13 @@ export function davProvider(account, request, clock = Date.now) {
       const events = response.entries.flatMap(({ url, prop, deleted }, i) =>
         deleted
           ? [{ id: resources[i], deleted: true }]
-          : readResource(c, url, prop.getetag, prop['calendar-data'], now),
+          : readResource(c, url, prop.getetag, prop['calendar-data'], now, windows),
       );
-      const expandedAt = token ? previous.expandedAt : now;
       return {
         events,
         resources,
         full: !token,
-        covered: { startMs: expandedAt - 90 * day, endMs: expandedAt + 365 * day },
+        covered: windows,
         cursor: { token: response.token, expandedAt },
       };
     },
