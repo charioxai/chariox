@@ -44,6 +44,8 @@ mod card_parity_tests;
 #[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
+mod connectivity_guard_tests;
+#[cfg(test)]
 mod environment_secret_tests;
 #[cfg(test)]
 mod forgotten_machine_tests;

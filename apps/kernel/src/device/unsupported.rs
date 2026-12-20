@@ -26,6 +26,8 @@ impl DeviceEnvironment {
     }
 }
 
+#[path = "connectivity_guard.rs"]
+pub(crate) mod connectivity_guard;
 #[path = "lock.rs"]
 pub(crate) mod lock;
 #[path = "panel.rs"]
@@ -39,6 +41,7 @@ pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
 }
 
 pub struct DeviceServices {
+    connectivity_guard: connectivity_guard::ConnectivityGuard,
     lock: lock::LockController,
     panels: panel::Panels,
 }
@@ -56,9 +59,34 @@ impl DeviceServices {
     pub(crate) async fn save_shell_notification_ids(&self, _ids: &impl serde::Serialize) {}
     pub fn new(environment: DeviceEnvironment) -> Self {
         Self {
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock: lock::LockController::new(environment.lock_state_path),
             panels: panel::Panels::new(),
         }
+    }
+
+    pub(crate) fn connectivity_revert_wait(&self) -> std::time::Duration {
+        connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT
+    }
+
+    pub(crate) fn connectivity_guard(&self) -> &connectivity_guard::ConnectivityGuard {
+        &self.connectivity_guard
+    }
+
+    pub(crate) async fn save_pending_connectivity_revert(
+        &self,
+        _pending: Option<&connectivity_guard::PendingConnectivityRevert>,
+    ) -> Result<(), DaemonError> {
+        Ok(())
+    }
+
+    pub(crate) async fn recover_pending_connectivity_revert(&self) {}
+
+    pub(crate) async fn revert_connectivity(
+        &self,
+        _snapshot: connectivity_guard::PendingConnectivityRevert,
+    ) -> Result<(), DaemonError> {
+        Ok(())
     }
 
     pub(crate) fn is_locked(&self) -> bool {

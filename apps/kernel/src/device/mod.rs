@@ -29,6 +29,7 @@ mod camera_mock;
 #[cfg(test)]
 mod camera_tests;
 mod camera_viewfinder;
+pub(crate) mod connectivity_guard;
 mod contacts;
 #[cfg(test)]
 mod contacts_tests;
@@ -131,6 +132,11 @@ pub struct DeviceWaits {
     /// How long a change of the device (connectivity lost, a headset gone) must last before it
     /// is an event: what flaps back within it says nothing.
     pub event_hold: Duration,
+    /// How long a remote or agent connectivity disable waits for owner confirmation before
+    /// automatically turning connectivity back on.
+    pub connectivity_revert: Duration,
+    /// Backoff between retries when restoring connectivity during an auto-revert.
+    pub connectivity_revert_retry: Duration,
 }
 
 impl Default for DeviceWaits {
@@ -143,6 +149,8 @@ impl Default for DeviceWaits {
             bluetooth_scan: Duration::from_secs(120),
             shell_notify: Duration::from_secs(5),
             event_hold: Duration::from_secs(5),
+            connectivity_revert: connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT,
+            connectivity_revert_retry: connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_RETRY,
         }
     }
 }
@@ -204,6 +212,7 @@ pub struct DeviceServices {
     environment: DeviceEnvironment,
     bluetooth_scan: bluetooth::Scan,
     contacts_undo: contacts::ImportUndoStore,
+    connectivity_guard: connectivity_guard::ConnectivityGuard,
     lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
     panels: Panels,
@@ -236,6 +245,7 @@ impl DeviceServices {
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock,
             camera,
             environment,
@@ -257,6 +267,7 @@ impl DeviceServices {
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock,
             camera,
             environment,
@@ -281,6 +292,7 @@ impl DeviceServices {
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
+            connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock,
             camera,
             environment,
@@ -297,6 +309,159 @@ impl DeviceServices {
             .test_contacts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list);
+    }
+
+    pub(crate) fn device_environment_settings_dir(&self) -> &std::path::Path {
+        &self.environment.settings_dir
+    }
+
+    pub(crate) fn connectivity_revert_wait(&self) -> Duration {
+        self.environment.waits.connectivity_revert
+    }
+
+    pub(crate) fn connectivity_guard(&self) -> &connectivity_guard::ConnectivityGuard {
+        &self.connectivity_guard
+    }
+
+    pub(crate) async fn save_pending_connectivity_revert(
+        &self,
+        pending: Option<&connectivity_guard::PendingConnectivityRevert>,
+    ) -> Result<(), DaemonError> {
+        let path = self
+            .environment
+            .settings_dir
+            .join(connectivity_guard::CONNECTIVITY_REVERT_FILE);
+        match pending {
+            Some(entry) if !entry.is_empty() => {
+                self.save_setting(connectivity_guard::CONNECTIVITY_REVERT_FILE, entry)
+                    .await
+            }
+            _ => match tokio::fs::remove_file(path).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => {
+                    log_warn(
+                        "Could not remove pending connectivity revert file",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    pub(crate) async fn load_pending_connectivity_revert(
+        &self,
+    ) -> Result<Option<connectivity_guard::PendingConnectivityRevert>, DaemonError> {
+        let loaded: Option<connectivity_guard::PendingConnectivityRevert> = self
+            .setting(connectivity_guard::CONNECTIVITY_REVERT_FILE)
+            .await?;
+        Ok(loaded.filter(|entry| !entry.is_empty()))
+    }
+
+    /// Restores any connectivity cut that was still awaiting confirmation when the kernel
+    /// restarted, so a crash inside the revert window can never strand the machine unreachable.
+    pub(crate) async fn recover_pending_connectivity_revert(&self) {
+        match self.load_pending_connectivity_revert().await {
+            Ok(Some(pending)) => {
+                log_warn(
+                    "Recovering unconfirmed connectivity change after startup",
+                    serde_json::json!({
+                        "airplane": pending.airplane,
+                        "wifi": pending.wifi,
+                        "mobile": pending.mobile,
+                    }),
+                );
+                if let Err(error) = self.revert_connectivity(pending).await {
+                    log_warn(
+                        "Startup connectivity recovery could not restore every radio",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log_warn(
+                    "Could not inspect pending connectivity revert file at startup",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+            }
+        }
+    }
+
+    /// Restores saved connectivity switches in safe order (airplane off, then Wi-Fi on, then
+    /// mobile data on), retrying transient D-Bus errors and keeping any unrestored bits persisted.
+    pub(crate) async fn revert_connectivity(
+        &self,
+        mut snapshot: connectivity_guard::PendingConnectivityRevert,
+    ) -> Result<(), DaemonError> {
+        let retry_wait = self.environment.waits.connectivity_revert_retry;
+        let mut last_error: Option<DaemonError> = None;
+        let steps: [(bool, DeviceCommand, &str); 3] = [
+            (
+                snapshot.airplane,
+                DeviceCommand::Airplane(crate::local::AirplaneCommand::SetEnabled {
+                    enabled: false,
+                }),
+                "airplane",
+            ),
+            (
+                snapshot.wifi,
+                DeviceCommand::Wifi(crate::local::WifiCommand::SetEnabled { enabled: true }),
+                "wifi",
+            ),
+            (
+                snapshot.mobile,
+                DeviceCommand::Mobile(crate::local::MobileCommand::SetDataEnabled { on: true }),
+                "mobile",
+            ),
+        ];
+        for (needed, command, label) in steps {
+            if !needed {
+                continue;
+            }
+            let mut restored = false;
+            for attempt in 0..3 {
+                match self.handle(command.clone()).await {
+                    Ok(_) => {
+                        restored = true;
+                        break;
+                    }
+                    Err(error) => {
+                        log_warn(
+                            "Connectivity auto-revert step failed",
+                            serde_json::json!({
+                                "step": label,
+                                "attempt": attempt + 1,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        last_error = Some(error);
+                        if attempt < 2 && !retry_wait.is_zero() {
+                            tokio::time::sleep(retry_wait).await;
+                        }
+                    }
+                }
+            }
+            if restored {
+                match label {
+                    "airplane" => snapshot.airplane = false,
+                    "wifi" => snapshot.wifi = false,
+                    "mobile" => snapshot.mobile = false,
+                    _ => {}
+                }
+            }
+        }
+        if snapshot.is_empty() {
+            let _ = self.save_pending_connectivity_revert(None).await;
+            Ok(())
+        } else {
+            let _ = self.save_pending_connectivity_revert(Some(&snapshot)).await;
+            Err(last_error.unwrap_or_else(|| DaemonError::MachineRequest {
+                code: "connectivity_revert_failed".into(),
+                message: "Could not restore every connectivity switch automatically.".into(),
+            }))
+        }
     }
 
     pub(crate) fn warm_camera_discovery(&self) {

@@ -62,6 +62,9 @@ impl KernelRuntimeState {
     /// Runs for as long as the kernel does on a machine with a system bus, and ends at once on
     /// a machine without one.
     pub(crate) async fn run_device_events(&self) {
+        self.device_services()
+            .recover_pending_connectivity_revert()
+            .await;
         let (signals, mut reported) = mpsc::channel(SIGNALS_QUEUED);
         let watch = self.device_services().watch_events(signals);
         let take = async {

@@ -164,6 +164,20 @@ impl KernelRuntimeOwnedState {
                     terminal_credential_owner,
                 );
             }
+            if interaction.kernel_operation_id().is_some_and(|id| {
+                id.starts_with(
+                    crate::device::connectivity_guard::CONNECTIVITY_GUARD_OPERATION_PREFIX,
+                )
+            }) {
+                return self.register_kernel_wide_device_interaction(
+                    kind,
+                    interaction,
+                    responder,
+                    kernel_operation_owner,
+                    forwarding,
+                    terminal_credential_owner,
+                );
+            }
             if interaction
                 .kernel_operation_id()
                 .is_some_and(|id| id.starts_with(crate::runtime::state::VAULT_SECRET_OPERATION))
