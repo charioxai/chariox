@@ -1414,3 +1414,59 @@ fn row1335_alsa_sink_stop_does_not_wait_for_a_stderr_pipe_held_by_a_descendant()
         "stop_playback must not wait for the stderr reader of a reaped aplay: {elapsed:?}"
     );
 }
+
+#[test]
+fn row1335_alsa_sink_counts_underruns_of_an_aplay_restarted_after_barge_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestTempDir::new("chariox-r1335-alsa-restart");
+    let arecord = dir.path().join("fake-arecord");
+    let aplay = dir.path().join("fake-aplay");
+    let frame = speech_frame_20ms(4_000);
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    // Every aplay reports one xrun after its first frame: a real dropout at the start of playback.
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\n\
+             head -c {one} >/dev/null\n\
+             echo \"underrun!!! (at least 30.000 ms long)\" >&2\n\
+             cat >/dev/null\n",
+            one = frame.len(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "r1335-restart".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&frame).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    // Barge-in stops playback; the next reply starts a new aplay after more than the idle pause.
+    sink.stop_playback().unwrap();
+    sink.write_16khz_pcm(&frame).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.underrun_count() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    sink.stop_playback().unwrap();
+    assert_eq!(
+        sink.underrun_count(),
+        2,
+        "a restarted aplay has no pause behind it: its xrun is a dropout"
+    );
+}

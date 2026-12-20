@@ -303,6 +303,12 @@ impl PlaybackPauses {
         }
     }
 
+    /// Forgets earlier writes: a freshly started `aplay` has no pause behind it.
+    fn reset(&self) {
+        self.last_write_ms.store(0, Ordering::Relaxed);
+        self.resumed_after_pause_ms.store(0, Ordering::Relaxed);
+    }
+
     /// Consumes the pending pause, if `aplay` reported its underrun within the grace window.
     fn underrun_is_pause(&self, epoch: Instant) -> bool {
         let resumed = self.resumed_after_pause_ms.load(Ordering::Relaxed);
@@ -442,6 +448,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         }
         let mut guard = self.lock();
         if guard.is_none() {
+            self.pauses.reset();
             *guard = Some(self.spawn_aplay()?);
             self.spawns.fetch_add(1, Ordering::Relaxed);
         }
