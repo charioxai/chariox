@@ -4864,11 +4864,14 @@ pub(in crate::runtime::state) mod tests {
         let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
         let (session_id, agent_id, attachment_id) = {
             let mut app = app.lock().await;
-            let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
                 .create_session(CreateSessionRequest::new(
                     root.path().display().to_string(),
                     root.path().display().to_string(),
                 ))
+                .unwrap();
+            let agent = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(CreateAgentRequest::new(session.id(), "claude").with_model("sonnet"))
                 .unwrap();
             let attachment = crate::app::KernelSessionService::new(&mut app)
                 .attach(AttachRequest::new(
