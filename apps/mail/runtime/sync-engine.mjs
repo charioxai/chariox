@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createBrokerImapClient } from './broker-transport.mjs';
 import { computeOccurrenceId } from './canonical.mjs';
 import { parseMimeWithMailparser, resolveThreadId } from './html-sanitize.mjs';
+import { filterUserLabels } from './imap-keywords.mjs';
 import { classifyMailAuthError } from './oauth-setup.mjs';
 
 // Captured at module load outside any RPC call scope so coalesced follow-up syncs,
@@ -606,12 +607,10 @@ export class MailSyncEngine {
           const msgId = `msg-${digestTail.slice(0, 24)}`;
           const threadId = resolveThreadId(this.db, account.id, parsed);
           const flags = [...(item.flags ?? [])];
-          const labels = [
-            ...new Set([
-              ...[...(item.labels ?? [])].map((l) => String(l)),
-              ...flags.filter((f) => typeof f === 'string' && f && !f.startsWith('\\')),
-            ]),
-          ];
+          const labels = filterUserLabels([
+            ...[...(item.labels ?? [])].map((l) => String(l)),
+            ...flags,
+          ]);
 
           const upserted = this.db.upsertMessage(
             {
