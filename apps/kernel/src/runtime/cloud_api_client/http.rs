@@ -56,13 +56,19 @@ where
     })?
 }
 
-pub(crate) async fn post_cloud_acknowledged(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloudAcknowledgementOutcome {
+    Acknowledged,
+    Unreachable(String),
+}
+
+pub(crate) async fn post_cloud_acknowledged_outcome(
     api_url: String,
     path: &'static str,
     body: serde_json::Value,
-) -> Result<(), DaemonError> {
+) -> Result<CloudAcknowledgementOutcome, DaemonError> {
     tokio::task::spawn_blocking(move || {
-        post_cloud_acknowledged_blocking_with_timeout(
+        post_cloud_acknowledged_outcome_blocking_with_timeout(
             api_url,
             path,
             body,
@@ -74,6 +80,20 @@ pub(crate) async fn post_cloud_acknowledged(
         operation: "acknowledge cloud relay request",
         message: error.to_string(),
     })?
+}
+
+pub(crate) async fn post_cloud_acknowledged(
+    api_url: String,
+    path: &'static str,
+    body: serde_json::Value,
+) -> Result<(), DaemonError> {
+    match post_cloud_acknowledged_outcome(api_url, path, body).await? {
+        CloudAcknowledgementOutcome::Acknowledged => Ok(()),
+        CloudAcknowledgementOutcome::Unreachable(message) => Err(DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message,
+        }),
+    }
 }
 
 pub(crate) async fn get_cloud_kernel_directory(
@@ -132,26 +152,51 @@ where
 
 /// Streams a Cloud response body into `destination` (via a `.partial` file),
 /// refusing bodies larger than `max_bytes`.
+fn post_cloud_acknowledged_outcome_blocking_with_timeout(
+    api_url: String,
+    path: &str,
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<CloudAcknowledgementOutcome, DaemonError> {
+    let agent = crate::outbound_dial::agent_builder()
+        .timeout(timeout)
+        .redirects(0)
+        .build();
+    let response = match agent
+        .post(&format!("{api_url}{path}"))
+        .set("content-type", "application/json")
+        .send_string(&body.to_string())
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            return Err(cloud_status_error(status, body));
+        }
+        Err(ureq::Error::Transport(error)) => {
+            return Ok(CloudAcknowledgementOutcome::Unreachable(error.to_string()));
+        }
+    };
+    match response.status() {
+        200 | 204 => Ok(CloudAcknowledgementOutcome::Acknowledged),
+        status => Err(DaemonError::LocalTransport {
+            operation: "acknowledge cloud relay request",
+            message: format!("Cloud did not acknowledge completed logout (HTTP {status})"),
+        }),
+    }
+}
+
+#[cfg(test)]
 fn post_cloud_acknowledged_blocking_with_timeout(
     api_url: String,
     path: &str,
     body: serde_json::Value,
     timeout: std::time::Duration,
 ) -> Result<(), DaemonError> {
-    let agent = crate::outbound_dial::agent_builder()
-        .timeout(timeout)
-        .redirects(0)
-        .build();
-    let response = agent
-        .post(&format!("{api_url}{path}"))
-        .set("content-type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(cloud_transport_error)?;
-    match response.status() {
-        200 | 204 => Ok(()),
-        status => Err(DaemonError::LocalTransport {
-            operation: "acknowledge cloud relay request",
-            message: format!("Cloud did not acknowledge completed logout (HTTP {status})"),
+    match post_cloud_acknowledged_outcome_blocking_with_timeout(api_url, path, body, timeout)? {
+        CloudAcknowledgementOutcome::Acknowledged => Ok(()),
+        CloudAcknowledgementOutcome::Unreachable(message) => Err(DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message,
         }),
     }
 }
@@ -774,6 +819,28 @@ mod tests {
     #[test]
     fn cloud_acknowledgement_accepts_completed_200_without_requiring_json() {
         assert!(acknowledgement_fixture(200, "completed").is_ok());
+    }
+
+    #[test]
+    fn cloud_acknowledgement_outcome_distinguishes_unreachable_cloud_from_http_rejection() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral closed port");
+        let closed_address = listener.local_addr().expect("closed port address");
+        drop(listener);
+        let unreachable = post_cloud_acknowledged_outcome_blocking_with_timeout(
+            format!("https://{closed_address}"),
+            "/kernels/unlink",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(1),
+        )
+        .expect("transport failure must classify as unreachable, not rejection");
+        assert!(
+            matches!(unreachable, CloudAcknowledgementOutcome::Unreachable(ref reason) if !reason.is_empty()),
+            "expected Unreachable outcome, got {unreachable:?}"
+        );
+
+        let rejected = acknowledgement_fixture(503, r#"{"code":"dependency_unavailable"}"#);
+        assert!(rejected.is_err(), "HTTP 503 must remain an explicit error");
     }
 
     #[test]
