@@ -14,7 +14,7 @@ export type RoomBrowserHost = {
 
 /** Shares the page's relay identity and kernel link; the view brings its own browser controller. */
 export function roomBrowserHost(
-  links: ReturnType<typeof browserKernelLinks>,
+  links: Pick<ReturnType<typeof browserKernelLinks>, "open" | "display">,
   loadBoundHost: () => Promise<typeof import("./room-browser-bound-host.js")> = () => import("./room-browser-bound-host.js"),
 ): RoomBrowserHost {
   let bound: Promise<ReturnType<typeof import("./room-browser-bound-host.js")["boundRoomBrowserHost"]>> | undefined

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useRef, useState, type ReactNode } from "react"
+
+// The phone shell observes this button expanding and presents its own Wi-Fi
+// panel. Only the open gesture crosses the boundary, never network or Vault data.
+export function LocalWifiButton({ quick, children }: { quick?: boolean; children: ReactNode }) {
+  const button = useRef<HTMLButtonElement>(null)
+  const [state, setState] = useState<"closed" | "opening" | "failed">("closed")
+  useEffect(() => {
+    const view = button.current?.ownerDocument.defaultView
+    if (!view || state !== "opening") return
+    const opened = () => setState("closed")
+    view.addEventListener("blur", opened)
+    const timeout = view.setTimeout(() => setState("failed"), 3000)
+    return () => {
+      view.clearTimeout(timeout)
+      view.removeEventListener("blur", opened)
+    }
+  }, [state])
+  return <>
+    <button type="button" ref={button} id={quick ? "chariox-wifi-quick" : "chariox-wifi-settings"}
+      className={quick ? "quick-tile" : "nav-row nav-row-primary"} aria-label="Wi-Fi"
+      data-settings-section={quick ? undefined : "wifi"} data-device-settings-section={quick ? undefined : "wifi"}
+      data-phone-settings-section={quick ? undefined : "wifi"} aria-haspopup="dialog" aria-expanded={state === "opening"}
+      onClick={() => setState("opening")}>{children}</button>
+    {state === "failed" && <small role="alert">Wi-Fi settings didn’t open. Tap Wi-Fi to try again.</small>}
+  </>
+}

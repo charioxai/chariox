@@ -40,11 +40,13 @@ export interface MobileState {
   readonly data_roaming_allowed: boolean
 }
 
-export type SoundTarget = "output" | "input"
+export type SoundTarget = "output" | "input" | "ringer"
 /** `id` changes when the device is plugged in again; take it from a fresh state. */
 export interface SoundDevice { readonly id: number; readonly name: string; readonly default: boolean; readonly volume_percent: number; readonly muted: boolean }
+/** Persisted incoming-call ringer volume, independent of media output and call routes. */
+export interface RingerState { readonly volume_percent: number; readonly muted: boolean }
 /** Each list has its default device first. */
-export interface SoundState { readonly outputs: readonly SoundDevice[]; readonly inputs: readonly SoundDevice[] }
+export interface SoundState { readonly outputs: readonly SoundDevice[]; readonly inputs: readonly SoundDevice[]; readonly ringer?: RingerState }
 
 export interface DisplayState { readonly brightness_percent: number }
 

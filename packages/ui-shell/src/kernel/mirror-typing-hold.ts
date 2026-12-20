@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { BrowserNetworkError } from "@chariox/kernel-transport/errors"
+import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
+
+/** (BROWSER-OUTAGE-RECOVERY): typing the mirror could not deliver because the link was down waits here, in order,
+ * and goes out through the live mirror once the link is back. A kernel refusal is not an interrupted link: it is not held.
+ * Everything typed while something waits queues behind it, so keys never overtake one another. */
+export type TypingAction =
+  | { kind: "text"; text: string } | { kind: "key"; key: string; modifiers?: number }
+  // A range the next edit replaces: it is part of that edit and travels with it.
+  | { kind: "selection"; anchor_id: string; anchor_offset: number; focus_id: string; focus_offset: number }
+/** Moves the kernel's focus: never ahead of typing that waits, since replay resolves keys against the live focus. */
+export type FocusAction = { kind: "click"; node_id: string; x: number; y: number } | { kind: "focus"; node_id: string } | { kind: "blur"; node_id: string }
+export type HeldAction = TypingAction | FocusAction
+/** Node ids restart with every kernel snapshot: where a node sits in the replica, so the same node can be found in the replacement mirror. */
+export type NodeLocator = {
+  path: number[]; type: number; name: string; id?: string
+  /** What an element without an id of its own looks like (its identifying attributes, or a text node's start). */
+  sig?: string
+  /** How many siblings looked like it (identical signature): a shifted neighbour among fewer or more twins is not it. */
+  twins?: number
+  /** Its identifying attributes matched just one element in the original tree. */
+  unique?: boolean
+  /** The path starts in a shadow root or child document: where that root's host element sits in the outer tree. */
+  scope?: 'shadow' | 'frame'; root?: NodeLocator
+}
+/** Re-addresses a held action to the live mirror's ids; null when its nodes are gone. */
+export type Pin = (resolve: (locator: NodeLocator) => string | null, frame?: HTMLIFrameElement) => HeldAction | null | undefined
+const kindOf = (action: unknown) => (action as { kind?: unknown } | null)?.kind
+export const isTyping = (action: unknown): action is TypingAction => {
+  const k = kindOf(action)
+  return k === "text" || k === "key" || k === "selection"
+}
+export const isFocusChange = (action: unknown): action is FocusAction => {
+  const k = kindOf(action)
+  return k === "click" || k === "focus" || k === "blur"
+}
+export const isHeldAction = (action: unknown): action is HeldAction => isTyping(action) || isFocusChange(action)
+
+export type TypingSend<T=unknown> = (()=>Promise<T>) & {written?():boolean}
+
+/** How long input waits for its node to appear in the replacement mirror before it is dropped. */
+const PLACE_MS = 3000
+
+export class MirrorTypingHold {
+  private held: { action: HeldAction; at: number; ticket: number; retry?: TypingSend; pin?: Pin; unplacedAt?: number }[] = []
+  /** Typing is ordered by when it was typed, never by when it failed: tickets are taken in send order. */
+  private ticket = 0
+  private readonly inflight = new Set<number>()
+  private readonly awaited = new WeakSet<Promise<void>>()
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private flushing = false
+  private closed = false
+
+  constructor(private readonly options: {
+    now(): number
+    maxAgeMs: number
+    max: number
+    retryMs: number
+    /** Typing unanswered for this long counts as a stalled link: the view says so before the request times out. */
+    slowMs?: number
+    /** Drill/diagnostic marks: counts and ticket numbers only, never what was typed. */
+    trace?(event: string, detail: number): void
+    /** A live mirror and an answered link are needed before retrying. */
+    ready(): boolean
+    /** Bind an unattempted action once. Every uncertain retry uses this exact request and identity. */
+    prepare(action: HeldAction): TypingSend
+    /** Where an action's nodes sit in the mirror that is live now, taken before it is sent (ids die with that mirror). */
+    pin?(action: HeldAction): Pin | undefined
+    /** Finds a pinned node in the mirror that is live now. */
+    resolve?(locator: NodeLocator): string | null
+    /** Painted replacement for clicks made on the native window pixels. */
+    frame?(): HTMLIFrameElement | undefined
+    /** Called when typing starts or stops waiting (the view shows it is reconnecting). */
+    changed?(waiting: boolean): void
+    refused?(error: BrowserKernelRequestError): void
+  }) {}
+  private reported = false
+  private slow = 0
+  private report(): void {
+    if (!this.held.length) for (const waiter of this.waiters.splice(0)) waiter.settle()
+    const waiting = this.held.length > 0 || this.slow > 0
+    if (waiting === this.reported) return
+    this.reported = waiting
+    this.options.changed?.(waiting)
+  }
+
+  get waiting(): number { return this.held.length }
+
+  /** Retained input (a selection included) is not applied until it is replayed: a barrier on the selection waits for that. */
+  drained(ms: number): Promise<void> {
+    if (!this.held.length) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.waiters = this.waiters.filter(w => w !== waiter); reject(new Error('Browser selection unavailable while reconnecting')) }, ms)
+      const waiter = { settle: () => { clearTimeout(timer); resolve() }, fail: () => { clearTimeout(timer); reject(new Error('Browser selection unavailable while reconnecting')) } }
+      this.waiters.push(waiter)
+    })
+  }
+  private waiters: { settle(): void; fail(): void }[] = []
+
+  /** `held` is the reply the caller sees for typing that waits (it is delivered later, in order). */
+  /** `pin` is where the action's nodes sit in the mirror that issued it (ids die with that mirror); the live one is not asked. */
+  async send<T, H>(action: unknown, send: TypingSend<T>, held: H, issuedPin?: Pin): Promise<T | H> {
+    if (!isHeldAction(action) || this.closed) return send()
+    // Focus changes queue behind waiting input. Sent alone they go out at once; one the link failed to deliver is kept too.
+    if (isFocusChange(action) && !this.held.length) {
+      const pin = issuedPin ?? this.options.pin?.(action), ticket = ++this.ticket
+      this.inflight.add(ticket)
+      try { return await send() } catch (error) {
+        if (!isTypingLinkFailure(error) && !unappliedMirrorInput(error)) throw error
+        // One the link may have taken keeps its request: the replay reconciles that command's receipt and never clicks twice.
+        this.add(action, ticket, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+        return held
+      } finally { this.inflight.delete(ticket) }
+    }
+    const ticket = ++this.ticket, pin = issuedPin ?? this.options.pin?.(action)
+    if (this.held.length) { this.add(action, ticket, undefined, pin); return held }
+    this.inflight.add(ticket)
+    let slowTimer: ReturnType<typeof setTimeout> | null = this.options.slowMs ? setTimeout(() => { slowTimer = null; this.slow++; this.report() }, this.options.slowMs) : null
+    try { return await send() } catch (error) {
+      if (error instanceof BrowserKernelRequestError && !unappliedMirrorInput(error) && !isTypingLinkFailure(error)) throw error
+      this.add(action, ticket, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+      return held
+    } finally {
+      this.inflight.delete(ticket)
+      if (slowTimer) clearTimeout(slowTimer)
+      else if (this.options.slowMs) { this.slow--; this.report() }
+    }
+  }
+
+  /** Typing taken where no mirror was live to send it (the frame between two mirrors): it waits like the rest, in typed order. */
+  hold(action: HeldAction, pin?: Pin): void {
+    if (this.closed) return
+    this.options.trace?.('captured', this.held.length + 1)
+    this.add(action, ++this.ticket, undefined, pin)
+  }
+
+  /** A click, focus change or range the retiring mirror wrote whose outcome has not come back. The typing handed over after it
+   * waits for that outcome: released when it is accepted, discarded (up to the next focus change or selection) when it is
+   * refused, since sent alone it would land in the field or range that is still focused. It is never sent again.
+   * One outcome is registered once, at the queue position of its first handoff: handing the same outcome over again changes nothing. */
+  awaiting(outcome: Promise<void>): void {
+    if (this.closed || this.awaited.has(outcome)) return
+    this.awaited.add(outcome)
+    const ticket = ++this.ticket
+    this.inflight.add(ticket)
+    void outcome.then(() => undefined, (error: unknown) => error ?? new Error('refused')).then(refusal => {
+      this.inflight.delete(ticket)
+      if (refusal !== undefined) this.dropDependentsOf(ticket, refusal)
+      this.poke()
+    })
+  }
+
+  /** The view shows a live packet: the link works, try the waiting typing now. */
+  poke(): void { if (this.held.length) void this.flush() }
+
+  close(): void {
+    this.closed = true
+    this.held = []
+    this.report()
+    for (const waiter of this.waiters.splice(0)) waiter.fail()
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = null
+  }
+
+  private add(action: HeldAction, ticket: number, retry?: TypingSend, pin?: Pin): void {
+    if(this.closed)return
+    let at = this.held.length
+    while (at > 0 && this.held[at - 1]!.ticket > ticket) at--
+    this.held.splice(at, 0, { action, at: this.options.now(), ticket, retry, pin })
+    this.options.trace?.('held', this.held.length)
+    if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
+    this.report()
+    this.arm()
+  }
+
+  /** Drops the first entry that cannot go out (its node is gone, or the kernel refused it) and the typing that was made for it,
+   * up to the next focus change or selection: replayed alone that typing would land in whatever is focused or selected. */
+  private dropDependents(error: BrowserKernelRequestError): void {
+    let end = 1
+    while (end < this.held.length && isTyping(this.held[end]!.action) && this.held[end]!.action.kind !== 'selection') end++
+    this.held.splice(0, end)
+    this.options.trace?.('dropped', end)
+    this.report()
+    this.options.refused?.(error)
+  }
+
+  private dropDependentsOf(ticket: number, refusal: unknown): void {
+    let start = -1
+    for (let i = 0; i < this.held.length; i++) {
+      if (this.held[i]!.ticket > ticket) { start = i; break }
+    }
+    if (start < 0) return
+    let end = start
+    while (end < this.held.length && isTyping(this.held[end]!.action) && this.held[end]!.action.kind !== 'selection') end++
+    if (end === start) return
+    this.held.splice(start, end - start)
+    this.options.trace?.('dropped', end - start)
+    this.report()
+    this.options.refused?.(new BrowserKernelRequestError({ code: 'mirror_focus_refused', message: refusal instanceof Error ? refusal.message : 'The click or selection this input was typed for was refused' }))
+  }
+
+  /** Removes the oldest `count` entries. When they carried a focus change or a selection, the typing queued after it was made
+   * for that field or range and goes too (up to the next focus change or selection): replayed alone it would land in whatever
+   * is focused, or replace whatever the kernel's caret last covered. */
+  private evict(count: number): number {
+    if (count <= 0) return 0
+    const boundary = (entry: { action: HeldAction }) => isFocusChange(entry.action) || entry.action.kind === 'selection'
+    let end = count
+    const limit = count < this.held.length ? count : this.held.length
+    let hasBoundary = false
+    for (let i = 0; i < limit; i++) {
+      if (boundary(this.held[i]!)) { hasBoundary = true; break }
+    }
+    if (hasBoundary) {
+      while (end < this.held.length && !boundary(this.held[end]!)) end++
+    }
+    this.held.splice(0, end)
+    return end
+  }
+
+  private prune(): void {
+    const oldest = this.options.now() - this.options.maxAgeMs
+    let keep = -1
+    for (let i = 0; i < this.held.length; i++) {
+      if (this.held[i]!.at >= oldest) { keep = i; break }
+    }
+    const dropped = this.evict(keep < 0 ? this.held.length : keep)
+    if (dropped) this.options.trace?.('expired', dropped)
+    this.report()
+  }
+
+  private arm(): void {
+    if (this.timer || this.closed) return
+    this.timer = setTimeout(() => { this.timer = null; void this.flush() }, this.options.retryMs)
+  }
+
+  private async flush(): Promise<void> {
+    if (this.flushing || this.closed) return
+    this.flushing = true
+    try {
+      for (;;) {
+        this.prune()
+        const next = this.held[0]
+        if (!next) return
+        // A key typed before this one that has not been answered yet may still come back to be held: it goes first.
+        for (const ticket of this.inflight) if (ticket < next.ticket) return
+        if (!this.options.ready()) { this.options.trace?.('no_mirror', this.held.length); return }
+        if (!next.retry && next.pin) {
+          const bound = next.pin(locator => this.options.resolve?.(locator) ?? null, this.options.frame?.())
+          if (bound === undefined) return // layout has not painted yet; no missing-node timeout
+          // Its node is gone: the edits made for it must not be applied to whatever else has focus.
+          if (!bound) {
+            // The replacement may still be building the page: give its nodes a moment before dropping the input made for them.
+            next.unplacedAt ??= this.options.now()
+            if (this.options.now() - next.unplacedAt < PLACE_MS) { this.options.trace?.('unplaced', this.held.length); return }
+            this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_node_gone', message: 'The field this input was for is no longer on the page' })); continue
+          }
+          next.action = bound
+        }
+        next.retry ??= this.options.prepare(next.action)
+        try { await next.retry() } catch (error) {
+          // Only a definitive pre-dispatch refusal proves the old request did not apply.
+          // An uncertain timeout always reconciles the same kernel command receipt.
+          if (unappliedMirrorInput(error) || next.retry.written?.() === false) next.retry = undefined
+          else if (error instanceof BrowserKernelRequestError && !isTypingLinkFailure(error)) {
+            // A refused focus change or selection leaves the kernel where it was: the edits queued for it must not go there.
+            if (isTyping(next.action) && next.action.kind !== 'selection') { this.held.shift(); this.report(); this.options.refused?.(error) } else this.dropDependents(error)
+            continue
+          }
+          this.options.trace?.('replay_failed', next.ticket); return
+        }
+        this.options.trace?.('replayed', next.ticket)
+        if (next.action.kind === 'click') this.options.trace?.('replayed_click', next.ticket)
+        if (this.held[0] === next) this.held.shift()
+        this.report()
+      }
+    } finally {
+      this.flushing = false
+      if (this.held.length) this.arm()
+    }
+  }
+}
+
+/** These kernel checks precede all input effects. Do not infer non-delivery from a probe or a timeout. */
+function unappliedMirrorInput(error: unknown): boolean {
+  return error instanceof BrowserKernelRequestError && error.code === 'local_transport_error'
+    && (/stale (?:or foreign mirror|mirror input epoch|mirror input document|mirror subscription)\b/.test(error.message)
+      // The installed controller exports the same pre-input check as a safe label.
+      || /\bmirror_subscription_retired\b/.test(error.message)
+      // Focus inside a cross-origin frame whose mirror is being rebuilt: refused before any key is dispatched.
+      || /\binput_focus_unavailable\b|unavailable native text focus/.test(error.message)
+      // The stream is taking a new snapshot (its protection policy was replaced): the input waits for that snapshot.
+      || /\bmirror_policy_stale\b|stale mirror protection policy/.test(error.message))
+}
+
+/** A transport refusal does not establish whether the kernel applied an input. */
+export function isTypingLinkFailure(error: unknown): boolean {
+  if (error instanceof BrowserNetworkError) return true
+  if (error instanceof BrowserKernelRequestError) {
+    const code = error.code
+    return code === 'cloud_network_unavailable' || code === 'target_disconnected' || code === 'target_not_connected'
+  }
+  return error instanceof Error && /kernel request timed out|kernel client closed|control socket|websocket|connection.*closed|cloud network|input expired while waiting for the kernel/i.test(error.message)
+}

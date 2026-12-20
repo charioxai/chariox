@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The `$` picker's list (on a phone, its "Choose a skill" button and sheet): drawn once the person types `$`, so its code loads then (or with
+// the idle prefetch) and not with the Prompt bar's first paint (skill-picker.tsx).
+import { useState } from "react"
+
+import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
+import { Overlay } from "./overlay.js"
+import type { SkillPicker } from "./skill-picker.js"
+
+const phoneSkills = deferredChunk("phone-skill-picker", () => import("./phone-skill-picker.js"))
+
+/** The list under the `$`; the text field keeps focus, and the keys go through the picker's `key`. */
+export function SkillPickerMenu({ picker, phone }: { readonly picker: SkillPicker; readonly phone: boolean }) {
+  if (phone) return <PhoneSkillChoice picker={picker} />
+  if (picker.runtime === "missing") return <div className="skill-picker" data-skill-picker role="status">This machine has no Skills service.</div>
+  if (picker.rows.length === 0) return picker.loaded ? <div className="skill-picker" data-skill-picker role="status">No skill matches.</div> : null
+  return <div className="skill-picker" data-skill-picker role="listbox" aria-label="Skills">
+    {picker.rows.map((row, position) => <button key={row.id} type="button" role="option" className="nav-row nav-row-primary" aria-selected={position === picker.index} data-skill-row={row.id}
+      onMouseDown={event => { event.preventDefault(); picker.choose(row) }}><span>{row.label}</span><small>{row.description}</small></button>)}
+  </div>
+}
+
+function PhoneSkillChoice({ picker }: { picker: SkillPicker }) {
+  const [browsing, setBrowsing] = useState(false)
+  const close = () => setBrowsing(false)
+  return <>
+    <button className="skill-picker" data-action="choose-skill" type="button" aria-haspopup="dialog" aria-expanded={browsing}
+      onClick={event => { event.currentTarget.focus(); setBrowsing(true) }}>Choose a skill</button>
+    {browsing && <LoadedPhoneSkillPicker picker={picker} close={close} />}
+  </>
+}
+
+function LoadedPhoneSkillPicker({ picker, close }: { picker: SkillPicker; close: () => void }) {
+  const chunk = useDeferredChunk(phoneSkills)
+  if (chunk === "loading") return null
+  if (chunk === "failed") return <Overlay label="Skills" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={close}>
+    <ChunkLoadFailed message="Skills did not load." />
+  </Overlay>
+  return <chunk.default picker={picker} close={close} />
+}

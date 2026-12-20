@@ -8,7 +8,7 @@ import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import type { OutlineKernel } from "../navigator/outline.js"
 import { announcesMissedEvents, type KernelEventRecord, type KernelId, type KernelLink, type KernelRequest } from "../platform/kernel-link.js"
 import {
-  callAgentConfigOf, callHangupRequest, callRequest, callSetAudioRouteRequest, callSnapshotOf, callTakeOverRequest, callTranscriptLineOf, PhoneServiceError, phoneStatusOf,
+  callAgentConfigOf, callHandToAgentRequest, callHangupRequest, callRequest, callSetAudioRouteRequest, callSnapshotOf, callTakeOverRequest, callTranscriptLineOf, PhoneServiceError, phoneStatusOf,
   readCallEnvelope, readPhoneActionResponse,
   type CallHandlerChoice, type CallPolicy, type CallSnapshot, type PhoneActionOutcome, type PhoneContact, type PhoneContactNumber, type PhoneEvent,
   type PhoneStatus, type RemoteCallAudioAttached, type RemoteCallAudioFeedEvent,
@@ -20,6 +20,11 @@ const phoneLabel = oneOf<NonNullable<PhoneContactNumber["label"]>>("mobile", "ho
 export const contactsMinimumProtocolVersion = 1040
 
 export const remoteCallAudioMinimumProtocolVersion = 1040
+
+/** Minimum protocol version where mid-call `CallCommand::HandToAgent` (row 1425) is supported. */
+export const handToAgentMinimumProtocolVersion = 1042
+
+export const handToAgentUpdateNeededMessage = "Update this phone to hand a call to the assistant mid-call."
 
 export const remoteCallAudioFeedEventOf: Read<RemoteCallAudioFeedEvent> = value => {
   if (!isRecord(value) || !words(value.kind)) return undefined
@@ -182,6 +187,10 @@ export function kernelSupportsRemoteCallAudio(kernel: Partial<Pick<OutlineKernel
   return kernel?.connectivity?.state === "connected" && (kernel.connectivity.protocol ?? 0) >= remoteCallAudioMinimumProtocolVersion
 }
 
+export function kernelSupportsHandToAgent(kernel: Partial<Pick<OutlineKernel, "connectivity">> | null | undefined): boolean {
+  return kernel?.connectivity?.state === "connected" && (kernel.connectivity.protocol ?? 0) >= handToAgentMinimumProtocolVersion
+}
+
 // The Phone window's typed `Call` requests (ROW_1029_DESIGN.md) and `Device.Contacts` requests (o#2105).
 export const callStatusRequest = (): KernelRequest => callRequest({ op: "status" })
 // The phone chooses its own agent. Construct the wire value explicitly so a richer
@@ -335,6 +344,7 @@ export interface KernelPhoneClient {
   decline(callId: string): Promise<PhoneActionOutcome>
   hangup(callId: string): Promise<PhoneActionOutcome>
   takeOver(callId: string): Promise<PhoneActionOutcome>
+  handToAgent(callId: string, instruction?: string): Promise<PhoneActionOutcome>
   sendDtmf(callId: string, tones: string): Promise<PhoneActionOutcome>
   setAudioRoute(callId: string, muted: boolean, speaker: boolean): Promise<PhoneActionOutcome>
   readCall(callId: string, afterSeq?: number): Promise<PhoneActionOutcome>
@@ -441,13 +451,20 @@ export function createKernelPhoneClient(
   const wait = (delayMs: number) => new Promise<void>(resolve => { schedule(resolve, delayMs) })
 
   // `act` marks the person's actions on one call: a busy call (another action, such as the card's answer, still runs) is waited out.
-  const run = async <T>(request: KernelRequest, parse: (reply: unknown) => T, act = false): Promise<T> => {
+  const run = async <T>(
+    request: KernelRequest,
+    parse: (reply: unknown) => T,
+    act = false,
+    onError?: (error: unknown) => PhoneServiceError | null,
+  ): Promise<T> => {
     for (let attempt = 0; ; attempt++) {
       try {
         const reply = await link.send(request)
         return parse(reply)
       } catch (error) {
         if (error instanceof PhoneServiceError) throw error
+        const mapped = onError?.(error)
+        if (mapped) throw mapped
         const refusal = callRefusalOf(error)
         const delay = act && refusal?.code === "call_busy" ? busyRetryDelays[attempt] : undefined
         if (delay !== undefined) {
@@ -468,6 +485,29 @@ export function createKernelPhoneClient(
     decline: callId => run(callDeclineRequest(callId), readPhoneActionResponse, true),
     hangup: callId => run(callHangupRequest(callId), readPhoneActionResponse, true),
     takeOver: callId => run(callTakeOverRequest(callId), readPhoneActionResponse, true),
+    handToAgent: async (callId, instruction) => {
+      const linkStatus = link.status?.()
+      if (
+        linkStatus?.state === "ready"
+        && typeof linkStatus.protocol === "number"
+        && linkStatus.protocol < handToAgentMinimumProtocolVersion
+      ) {
+        throw new PhoneServiceError(handToAgentUpdateNeededMessage, "protocol_update_required")
+      }
+      return run(
+        callHandToAgentRequest(callId, instruction),
+        readPhoneActionResponse,
+        true,
+        error => {
+          const code = isRecord(error) && typeof error.code === "string" ? error.code : null
+          const message = error instanceof Error ? error.message : isRecord(error) && typeof error.message === "string" ? error.message : ""
+          if (code === "invalid_request" && /hand_to_agent|unknown variant/i.test(message)) {
+            return new PhoneServiceError(handToAgentUpdateNeededMessage, "protocol_update_required")
+          }
+          return null
+        },
+      )
+    },
     sendDtmf: (callId, tones) => run(callSendDtmfRequest(callId, tones), readPhoneActionResponse, true),
     setAudioRoute: (callId, muted, speaker) => run(callSetAudioRouteRequest(callId, muted, speaker), readPhoneActionResponse, true),
     readCall: (callId, afterSeq) => run(callReadRequest(callId, afterSeq), readPhoneActionResponse),

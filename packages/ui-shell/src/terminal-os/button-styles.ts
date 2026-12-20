@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { promptBarStyles } from "./prompt-bar-styles.js"
+
+// Light skins invert ink/panel; dark skins choose a palette fill and base label.
+// Canonical standalone button, form control, tab and status primitives shared across terminal-os.
+// Repeated class selectors raise specificity to beat scoped element resets (e.g. .workflow-inspector button, .ap-preview-actions button, .workflow-settings input).
+export const buttonStyles = `
+.terminal-os .button-inverted.button-inverted { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 6px; height: 28px; min-height: 28px; padding: 4px 10px; border: 1px solid transparent; border-radius: var(--density-radius); background: var(--action-fill); color: var(--action-label); font: inherit; font-weight: 500 !important; line-height: 1.43; text-decoration: none; white-space: nowrap; cursor: pointer; }
+.terminal-os .button-inverted.button-inverted:hover:not(:disabled) { background: color-mix(in srgb, var(--action-fill) 92%, var(--action-label)); }
+.terminal-os .button-inverted.button-inverted:active:not(:disabled) { background: color-mix(in srgb, var(--action-fill) 84%, var(--action-label)); }
+.terminal-os .button-inverted.button-inverted:focus-visible { outline: 2px solid var(--action-fill); outline-offset: 2px; }
+.terminal-os .button-inverted.button-inverted:disabled { opacity: .45; cursor: default; }
+.terminal-os .button-inverted .kernel-status-dot { margin: 0; color: inherit; }
+.terminal-os .button-secondary.button-secondary, .terminal-os .button-danger.button-danger, .terminal-os .button-ghost.button-ghost { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 6px; height: 28px; min-height: 28px; padding: 4px 10px; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; font-weight: 500; line-height: 1.43; text-decoration: none; white-space: nowrap; cursor: pointer; }
+.terminal-os .button-secondary.button-secondary:hover:not(:disabled) { background: var(--surface-hover); }
+.terminal-os .button-secondary.button-secondary[aria-pressed="true"] { background: var(--surface-selected); border-color: var(--ink); }
+.terminal-os .button-ghost.button-ghost { border-color: transparent; background: transparent; color: var(--muted); }
+.terminal-os .button-ghost.button-ghost:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .button-ghost.button-ghost[aria-pressed="true"] { background: var(--surface-selected); color: var(--ink); }
+.terminal-os .button-danger.button-danger { border-color: color-mix(in srgb, var(--danger) 42%, transparent); background: var(--panel); color: var(--danger); }
+.terminal-os .button-danger.button-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, var(--panel)); border-color: var(--danger); }
+.terminal-os .button-danger.button-danger[data-solid="true"] { border-color: transparent; background: var(--danger-fill); color: var(--danger-label); font-weight: 500 !important; }
+.terminal-os .button-danger.button-danger[data-solid="true"]:hover:not(:disabled) { border-color: transparent; background: color-mix(in srgb, var(--danger-fill) 86%, var(--danger-label)); }
+.terminal-os .button-success.button-success { border-color: color-mix(in srgb, var(--status-idle) 42%, transparent); background: var(--panel); color: var(--status-idle); }
+.terminal-os .button-success.button-success:hover:not(:disabled) { background: color-mix(in srgb, var(--status-idle) 10%, var(--panel)); border-color: var(--status-idle); }
+.terminal-os .button-success.button-success[data-solid="true"] { border-color: transparent; background: var(--status-idle); color: var(--action-label); font-weight: 500 !important; }
+.terminal-os .button-success.button-success[data-solid="true"]:hover:not(:disabled) { border-color: transparent; background: color-mix(in srgb, var(--status-idle) 88%, var(--ink)); }
+.terminal-os :is(.button-secondary.button-secondary, .button-danger.button-danger, .button-success.button-success, .button-ghost.button-ghost):focus-visible { outline: 2px solid var(--pane-focus-border); outline-offset: 2px; }
+.terminal-os :is(.button-secondary.button-secondary, .button-danger.button-danger, .button-success.button-success, .button-ghost.button-ghost):disabled { opacity: .45; cursor: default; }
+.terminal-os :is(.button-inverted, .button-secondary, .button-danger, .button-success, .button-ghost).button-compact.button-compact { height: calc(var(--density-row-compact) - var(--density-pad-block) / 2); min-height: calc(var(--density-row-compact) - var(--density-pad-block) / 2); padding: 0 var(--density-pad-inline); gap: var(--density-pad-block); }
+.terminal-os :is(.button-inverted, .button-secondary, .button-danger, .button-success, .button-ghost) .icon { width: 13px; height: 13px; flex: none; }
+.terminal-os .ap-preview-actions .window-action { padding: 0; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); }
+.terminal-os .ap-preview-actions .window-action:hover { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .dialog-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 8px; }
+.terminal-os .dialog-actions-lead { margin-right: auto; }
+.terminal-os [data-interaction-detail] .dialog-actions { position: sticky; bottom: 0; z-index: 2; background: var(--paper); }
+.terminal-os .ui-input, .terminal-os .ui-select, .terminal-os .ui-textarea { width: 100%; min-width: 0; }
+.terminal-os .ui-input.ui-input.ui-input, .terminal-os .ui-select.ui-select, .terminal-os .ui-textarea.ui-textarea { min-height: 28px; padding: 4px 8px; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; line-height: 1.43; }
+.terminal-os :is(.ui-input, .ui-textarea)::placeholder { color: var(--muted); }
+.terminal-os .ui-input.ui-input.ui-input.ui-input-compact, .terminal-os .ui-select.ui-select.ui-select-compact { min-height: 24px; padding: 2px 7px; }
+.terminal-os .ui-textarea.ui-textarea { min-height: 68px; resize: vertical; }
+.terminal-os :is(.ui-input.ui-input.ui-input, .ui-select.ui-select, .ui-textarea.ui-textarea):focus-visible { outline: 2px solid var(--pane-focus-border); outline-offset: 1px; }
+.terminal-os :is(.ui-input.ui-input.ui-input, .ui-select.ui-select, .ui-textarea.ui-textarea):disabled { opacity: .5; cursor: default; }
+.terminal-os .view-tabs { display: flex; flex: none; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-gap) + var(--density-pad-block)); border-bottom: var(--rule); }
+.terminal-os .view-tab { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--density-radius); background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.terminal-os .view-tab:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .view-tab[aria-selected="true"] { background: var(--surface-selected); border-color: color-mix(in srgb, var(--line) 68%, transparent); color: var(--ink); font-weight: 500; }
+.terminal-os .view-tab:focus-visible { outline: 2px solid var(--pane-focus-border); outline-offset: 1px; }
+.terminal-os .status-row { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row-compact); padding: var(--density-pad-block) var(--density-pad-inline); border-radius: var(--density-radius); color: var(--ink); }
+.terminal-os .status-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: none; color: var(--muted); }
+.terminal-os .status-row-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
+.terminal-os .command-search .icon { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.terminal-os .nav-row-primary > .choice-row-check { margin-left: auto; flex: none; }
+.terminal-os .settings-inline-add { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--density-gap); }
+.terminal-os .settings-inline-add .work-editor-field { margin: 0; min-width: 0; }
+.terminal-os .settings-inline-add :is(input,button) { min-height: var(--touch-target); }
+.terminal-os .choice-row-chevron { width: 12px; height: 12px; flex: none; color: var(--muted); }
+.terminal-os .nav-row:disabled { opacity: .45; cursor: default; }
+.terminal-os .menu-status-note { margin: 0; padding: 6px 8px; color: var(--muted); }
+.terminal-os .mini-avatar { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; border-radius: 50%; background: var(--accent-soft); color: var(--accent); }
+.terminal-os .room-setup-row-actions { grid-column: 3 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.terminal-os [data-room-invite] { display: flex; flex-direction: column; gap: 12px; }
+.terminal-os [data-room-invite] .room-setup-list { margin: 0; }
+.terminal-os [data-room-invite] .room-setup-row { padding-inline: 8px; }
+.terminal-os [data-room-invite] .room-setup-row input:not([type="checkbox"]) { grid-column: 3 / -1; }
+.terminal-os [data-room-invite] .room-invite-access { align-items: start; cursor: default; }
+.terminal-os [data-room-invite] .room-invite-access > .icon { margin-top: 9px; }
+.terminal-os [data-room-invite] .room-invite-access .room-setup-label { padding-top: 9px; }
+.terminal-os [data-room-invite] .agent-option-choices { grid-column: 3 / -1; padding: 4px 0; gap: 2px; }
+.terminal-os [data-room-invite] .agent-option-choice { display: grid; line-height: 1.45; grid-template-columns: 96px 1fr; gap: 12px; align-items: start; color: var(--ink); }
+.terminal-os [data-room-invite] .agent-option-choice:disabled { color: var(--muted); cursor: default; }
+.terminal-os [data-room-invite] .agent-option-choice > span { display: block; }
+.terminal-os .room-history-view { overflow-y: auto; padding: 12px; display: grid; gap: 10px; align-content: start; }
+.terminal-os .room-history-list { display: grid; gap: 8px; }
+.terminal-os .room-history-card { display: grid; gap: var(--density-pad-block); padding: calc(var(--density-pad-inline) + var(--density-pad-block) / 2) calc(var(--density-gap) + var(--density-pad-block)); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); }
+.terminal-os .room-history-card > header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--density-gap); }
+.terminal-os .room-history-card > header > span { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.terminal-os .room-history-card strong { font-weight: 600; color: var(--ink); }
+.terminal-os .room-history-card small { font-weight: 400; }
+.terminal-os .room-history-card small, .terminal-os .room-history-card time { color: var(--muted); }
+.terminal-os .room-history-card time { flex: none; font-variant-numeric: tabular-nums; }
+.terminal-os .room-history-card p { margin: 4px 0 0; }
+.terminal-os .pane-operation-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
+.terminal-os .pane-operation-status form { display: flex; align-items: center; gap: 6px; flex: 1 1 180px; min-width: 0; }
+.terminal-os .apply-to-all-machines-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); justify-content: flex-end; padding: var(--density-pad-block) 0; }
+.terminal-os .machine-settings-rows > .nav-row { padding-inline-start: calc(3 * var(--px)); }
+.terminal-os .machine-rename-row { position: relative; }
+.terminal-os .machine-rename-row > .room-name-form { position: absolute; inset: 0; display: flex; }
+.terminal-os .machine-rename-row > .room-name-form > input { flex: 1 1 auto; height: 100%; min-width: 0; }
+.terminal-os .machine-rename-row > button[aria-hidden="true"] { visibility: hidden; }
+.terminal-os .settings-kernel:is(.selected, :hover) { border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: var(--surface-hover); }
+.terminal-os .settings-kernel.selected { background: var(--surface-selected); }
+.terminal-os .settings-kernel > .agent-option-choice:is(.selected, :hover) { background: transparent; }
+.terminal-os .settings-kernel > .agent-option-choice.selected::after { content: none; }
+.terminal-os .settings-kernel > .machine-row-edit { position: static; flex: 0 0 auto; width: var(--density-row-compact); height: var(--density-row-compact); color: var(--ink); opacity: 1; pointer-events: auto; transform: none; }
+.terminal-os :is(.machine-row-edit, .machine-chip-warning) > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
+` + promptBarStyles

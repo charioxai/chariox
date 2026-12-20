@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// One Assistants window: left list of assistants, right single thread reusing Room's AgentPane directly.
+// Clicking any assistant switches the entire window to that assistant's thread (no multiple panels).
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import {
+  assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed,
+  type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type RoomSession,
+} from "@chariox/terminal-domain"
+import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-domain/assistants/assistant-filters"
+import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
+import { AgentDot } from "../agent-pane.js"
+import { Icon } from "../icon.js"
+import { KernelStatusOf } from "../kernel-status.js"
+import { OptionChooser } from "../option-chooser.js"
+import { ProviderIcon } from "../provider-icon.js"
+import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
+import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { useStore } from "../use-store.js"
+import { AssistantThread } from "./assistant-thread.js"
+import { ensureAssistantsStyles } from "./assistants-styles.js"
+
+export interface AssistantsWindowProps {
+  readonly tab: WindowTab
+  readonly navigator: Navigator
+  readonly kernels: readonly OutlineKernel[]
+  readonly assistants: readonly PersonAssistantRow[]
+  readonly selectedKey: string | null
+  readonly focused: boolean
+  readonly deskActive?: boolean
+  readonly sidePanelOpen?: boolean
+  readonly onSelect: (key: string) => void
+  readonly onCreate: (machineId: KernelId | null) => void
+  readonly onSetDefault: (key: string) => void
+  readonly onRename?: (key: string, name: string) => void
+  readonly onDelete?: (key: string) => void
+  /** Optional session lookup for drills/tests before Row 1134 connects live assistant sessions. */
+  readonly sessionFor?: (assistant: PersonAssistantRow) => RoomSession | null
+  readonly roomBrowser?: RoomBrowserHost
+  readonly onOpenBrowserTab?: (kernelId: KernelId, tabId: string) => void
+}
+
+const defaultPanelWidth = 224
+const minPanelWidth = 156
+
+export function AssistantsWindow({
+  tab, navigator, kernels, assistants, selectedKey, focused, deskActive = true, sidePanelOpen = false,
+  onSelect, onCreate, onSetDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
+}: AssistantsWindowProps) {
+  const shellRef = useRef<HTMLElement | null>(null)
+  const filterTrigger = useRef<HTMLButtonElement | null>(null)
+  const [panelWidth, setPanelWidth] = useState(defaultPanelWidth)
+  const [panelOverride, setPanelOverride] = useState<{ readonly forSidePanel: boolean; readonly open: boolean } | null>(null)
+  const panelVisible = panelOverride && panelOverride.forSidePanel === sidePanelOpen ? panelOverride.open : !sidePanelOpen
+  const togglePanel = () => setPanelOverride({ forSidePanel: sidePanelOpen, open: !panelVisible })
+  const [machineFilter, setMachineFilter] = useState<string | null>(null)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [renamingKey, setRenamingKey] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState("")
+  const resizePanel = usePanelResize()
+  const kernelStates = useStore(navigator.kernels)
+
+  useLayoutEffect(() => {
+    ensureAssistantsStyles(shellRef.current?.ownerDocument)
+  }, [])
+
+  const knownMachines = useMemo(
+    () => kernels.map(kernel => ({ id: kernel.id, name: kernel.name })),
+    [kernels],
+  )
+  const machineChoices = useMemo(
+    () => offeredAssistantMachines(assistants, knownMachines),
+    [assistants, knownMachines],
+  )
+  const activeMachineFilter = machineFilter && machineChoices.some(choice => choice.value === machineFilter)
+    ? machineFilter
+    : null
+  const activeMachineLabel = activeMachineFilter
+    ? machineChoices.find(choice => choice.value === activeMachineFilter)?.label ?? activeMachineFilter
+    : null
+
+  const visibleAssistants = useMemo(
+    () => filterAssistants(assistants, { machineId: activeMachineFilter, query: "" }),
+    [assistants, activeMachineFilter],
+  )
+
+  // Row 1135: the window shows the assistant the person chose. A chosen one that its machine no longer lists is removed (the
+  // Prompt bar says so too); nothing takes its place. Opened without a choice, it shows the default and records that choice.
+  const selectedAssistant = useMemo(() => {
+    if (selectedKey) return assistants.find(row => assistantKey(row) === selectedKey) ?? null
+    return defaultAssistantOf(visibleAssistants) ?? visibleAssistants[0] ?? defaultAssistantOf(assistants) ?? assistants[0] ?? null
+  }, [assistants, visibleAssistants, selectedKey])
+  // Removed: listed here before and gone now. A new assistant not listed yet, or a key from before a reload, is not.
+  const listedKeys = useRef(new Set<string>())
+  for (const row of assistants) listedKeys.current.add(assistantKey(row))
+  const selectedRemoved = selectedKey !== null && selectedAssistant === null && listedKeys.current.has(selectedKey)
+  const shownKey = selectedAssistant ? assistantKey(selectedAssistant) : null
+  useEffect(() => { if (selectedKey === null && shownKey !== null) onSelect(shownKey) }, [selectedKey, shownKey])
+
+  const selectedKernel = selectedAssistant
+    ? kernels.find(kernel => kernel.id === selectedAssistant.kernel_id) ?? null
+    : null
+
+  return (
+    <section
+      ref={shellRef}
+      className={`room-shell assistants-window${panelVisible ? "" : " assistants-panel-hidden"}`}
+      style={panelVisible ? {
+        gridTemplateColumns: `min(${panelWidth}px, calc(100% - 180px)) minmax(0, 1fr)`,
+        "--inner-panel-width": `${panelWidth}px`,
+      } as CSSProperties : undefined}
+      data-assistants-window
+      data-assistants-panel-open={panelVisible ? "true" : "false"}
+      data-selected-assistant={selectedAssistant ? assistantKey(selectedAssistant) : ""}
+      aria-label="Assistants"
+    >
+      {panelVisible ? (
+        <>
+          <div
+            className="inner-panel-width-splitter"
+            role="separator"
+            tabIndex={0}
+            aria-label="Resize Assistants panel width"
+            aria-orientation="vertical"
+            aria-valuemin={minPanelWidth}
+            aria-valuenow={Math.round(panelWidth)}
+            onPointerDown={event => {
+              const startPointer = event.clientX
+              const maximum = Math.max(minPanelWidth, (shellRef.current?.getBoundingClientRect().width ?? 640) - 220)
+              resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: minPanelWidth, maximum })))
+            }}
+            onKeyDown={event => {
+              const maximum = Math.max(minPanelWidth, (shellRef.current?.getBoundingClientRect().width ?? 640) - 220)
+              setPanelWidth(panelResizeKey(event, panelWidth, minPanelWidth, maximum, 10))
+            }}
+          />
+
+          <aside className="inner-panel assistants-panel" aria-label="Assistants list">
+            <div className="inner-panel-head assistants-panel-head">
+              {machineChoices.length > 1 ? (
+                <button
+                  ref={filterTrigger}
+                  type="button"
+                  className={`prompt-setting assistants-machine-chip${activeMachineFilter ? " set" : ""}`}
+                  data-assistants-window-machine-filter
+                  aria-haspopup="menu"
+                  aria-expanded={filterOpen}
+                  aria-label={activeMachineLabel ? `Filter assistants by machine: ${activeMachineLabel}` : "Filter assistants by machine"}
+                  onClick={() => setFilterOpen(open => !open)}
+                >
+                  <span className="assistants-machine-chip-value">{activeMachineLabel ?? "All machines"}</span>
+                  <Icon name="chevron" />
+                </button>
+              ) : null}
+              {filterOpen && filterTrigger.current ? (
+                <OptionChooser
+                  anchor={filterTrigger.current}
+                  label="Assistant machine"
+                  choices={[{ value: "", label: "All machines" }, ...machineChoices]}
+                  selected={activeMachineFilter ?? ""}
+                  onChoose={value => {
+                    setMachineFilter(value || null)
+                    setFilterOpen(false)
+                  }}
+                  onClose={() => setFilterOpen(false)}
+                />
+              ) : null}
+              <span className="inner-panel-head-actions">
+                <button
+                  type="button"
+                  data-action="create-assistant"
+                  aria-label="New assistant"
+                  data-tooltip="New assistant"
+                  onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? selectedAssistant?.kernel_id ?? kernels[0]?.id ?? null)}
+                >
+                  <Icon name="plus" />
+                </button>
+                <button
+                  type="button"
+                  data-action="toggle-assistants-panel"
+                  aria-label="Hide assistants list"
+                  aria-pressed="true"
+                  data-tooltip="Hide assistants list"
+                  onClick={togglePanel}
+                >
+                  <Icon name="panel" />
+                </button>
+              </span>
+            </div>
+
+            <div className="assistants-panel-list" role="group" aria-label="Assistants">
+              {visibleAssistants.length === 0 ? (
+                <p className="assistants-panel-empty">
+                  {activeMachineLabel ? `No assistants on ${activeMachineLabel}.` : "No assistants yet."}
+                </p>
+              ) : (
+                visibleAssistants.map(row => {
+                  const key = assistantKey(row)
+                  const active = selectedAssistant !== null && assistantKey(selectedAssistant) === key
+                  const dot = assistantStatusDot(row)
+                  const settled = row.last_active_ms
+                  const reach = row.unreachable ? "unreachable" : "reachable"
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`assistant-window-row${active ? " selected" : ""}`}
+                      data-assistant-item={key}
+                      aria-current={active ? "true" : undefined}
+                      aria-label={`${row.name}, ${row.machine}${row.is_default ? ", default" : ""}`}
+                      onClick={() => onSelect(key)}
+                    >
+                      <span className="assistant-window-row-body">
+                        <span className="assistant-window-row-top">
+                          <span className="assistant-window-row-name">{row.name}</span>
+                          {row.is_default ? <small className="assistant-window-row-default">Default</small> : null}
+                          <span className="assistant-window-row-state">
+                            {dot !== "idle" || settled === null || Date.now() - settled < 60_000
+                              ? null
+                              : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}
+                            <AgentDot status={dot} />
+                          </span>
+                        </span>
+                        <span className="assistant-window-row-bottom">
+                          <small className="assistant-window-row-machine">
+                            <span className={`kernel-status-dot ${reach}`} role="img" aria-label={`Machine ${row.machine} ${reach}`} />
+                            <span className="assistant-window-row-machine-name">{row.machine}</span>
+                          </small>
+                          <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
+                        </span>
+                      </span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          </aside>
+        </>
+      ) : null}
+
+      <div className="room-workspace assistants-workspace">
+        {selectedAssistant ? (
+          <AssistantThread
+            key={assistantKey(selectedAssistant)}
+            assistant={selectedAssistant}
+            navigator={navigator}
+            tab={tab}
+            focused={focused}
+            deskActive={deskActive}
+            session={sessionFor?.(selectedAssistant) ?? null}
+            roomBrowser={roomBrowser}
+            onOpenBrowserTab={onOpenBrowserTab}
+          />
+        ) : (
+          <div className="assistants-empty-canvas" data-assistants-empty data-assistant-removed={selectedRemoved || undefined}>
+            <h2>{selectedRemoved ? "This assistant was removed" : "No assistant selected"}</h2>
+            <p>{selectedRemoved ? "Choose another assistant in the list, or create one." : "Create an assistant to orchestrate Rooms, machines, and agents from one conversation."}</p>
+            <button
+              type="button"
+              className="button-primary"
+              data-action="create-first-assistant"
+              onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? kernels[0]?.id ?? null)}
+            >
+              <Icon name="plus" />
+              <span>New assistant</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      <footer className="app-kernel-footer room-window-footer" data-assistants-footer aria-label="Assistant status">
+        {selectedAssistant ? (
+          <>
+            <div className="room-footer-context">
+              {!panelVisible ? (
+                <button
+                  type="button"
+                  className="assistants-footer-icon-button"
+                  data-action="toggle-assistants-panel"
+                  aria-label="Show assistants list"
+                  aria-pressed="false"
+                  data-tooltip="Show assistants list"
+                  onClick={togglePanel}
+                >
+                  <Icon name="panel" />
+                </button>
+              ) : null}
+              <span className="room-footer-field" data-assistant-footer-name>
+                <Icon name="agent" />
+                {renamingKey === assistantKey(selectedAssistant) && onRename ? (
+                  <form
+                    className="assistants-rename-form"
+                    onSubmit={event => {
+                      event.preventDefault()
+                      const trimmed = renameDraft.trim()
+                      if (trimmed && trimmed !== selectedAssistant.name) onRename(assistantKey(selectedAssistant), trimmed)
+                      setRenamingKey(null)
+                    }}
+                  >
+                    <input
+                      type="text"
+                      className="assistants-rename-input"
+                      data-assistant-rename-input
+                      aria-label="Assistant name"
+                      maxLength={80}
+                      autoFocus
+                      value={renameDraft}
+                      onChange={event => setRenameDraft(event.currentTarget.value)}
+                      onBlur={() => setRenamingKey(null)}
+                      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setRenamingKey(null) } }}
+                    />
+                  </form>
+                ) : (
+                  <span className="room-footer-value">{selectedAssistant.name}</span>
+                )}
+              </span>
+              <span className="room-footer-field" data-assistant-footer-machine={selectedAssistant.kernel_id}>
+                <KernelStatusOf
+                  kernels={kernelStates}
+                  id={selectedAssistant.kernel_id}
+                  name={selectedKernel?.name ?? selectedAssistant.machine}
+                />
+                <span className="room-footer-value">{selectedKernel?.name ?? selectedAssistant.machine}</span>
+              </span>
+            </div>
+            <div className="assistants-footer-meta">
+              {selectedAssistant.is_default ? (
+                <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
+              ) : (
+                <button
+                  type="button"
+                  className="button-secondary button-compact"
+                  data-action="set-default-assistant"
+                  onClick={() => onSetDefault(assistantKey(selectedAssistant))}
+                >
+                  Set as default
+                </button>
+              )}
+              {onRename ? (
+                <button
+                  type="button"
+                  className="assistants-footer-icon-button"
+                  data-action="rename-assistant"
+                  aria-label="Rename assistant"
+                  data-tooltip="Rename assistant"
+                  onClick={() => {
+                    setRenamingKey(assistantKey(selectedAssistant))
+                    setRenameDraft(selectedAssistant.name)
+                  }}
+                >
+                  <Icon name="edit" />
+                </button>
+              ) : null}
+              {onDelete ? (
+                <button
+                  type="button"
+                  className="assistants-footer-icon-button"
+                  data-action="delete-assistant"
+                  aria-label="Delete assistant"
+                  data-tooltip="Delete assistant"
+                  onClick={() => onDelete(assistantKey(selectedAssistant))}
+                >
+                  <Icon name="trash" />
+                </button>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <div className="room-footer-context">
+            {!panelVisible ? (
+              <button
+                type="button"
+                className="assistants-footer-icon-button"
+                data-action="toggle-assistants-panel"
+                aria-label="Show assistants list"
+                aria-pressed="false"
+                data-tooltip="Show assistants list"
+                onClick={togglePanel}
+              >
+                <Icon name="panel" />
+              </button>
+            ) : null}
+            <span className="room-footer-field">
+              <Icon name="agent" />
+              <span className="room-footer-value">Assistants</span>
+            </span>
+          </div>
+        )}
+      </footer>
+    </section>
+  )
+}

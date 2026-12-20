@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// A modal panel over the shell. It takes keyboard focus when it opens, keeps
+// Tab inside, closes on Escape, and gives focus back to what had it.
+import { PhoneSheet } from "./phone-sheet.js"
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
+import { createPortal } from "react-dom"
+
+export const focusable = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"
+
+/** A window frame and the Prompt bar contain their fixed children, so an overlay lives on the shell itself. */
+const shellHost = () => document.querySelector<HTMLElement>(".terminal-os .shell") ?? document.body
+
+/** Where focus came from outside each open overlay: the fallback when one overlay hands straight off to another (Rooms list -> New Room) and its own opener is gone. */
+const overlayOutsideOpeners = new WeakMap<Element, HTMLElement | null>()
+
+function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
+  const parentOverlay = active?.closest("[aria-modal='true']")
+  return parentOverlay && overlayOutsideOpeners.has(parentOverlay) ? (overlayOutsideOpeners.get(parentOverlay) ?? null) : null
+}
+
+export function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly Sheet?: typeof PhoneSheet; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+  const panel = useRef<HTMLDivElement | null>(null)
+  const opener = useRef(document.activeElement as HTMLElement | null)
+  const outsideOpener = useRef(outsideOpenerOf(opener.current))
+  const originStack = useRef(opener.current?.closest<HTMLElement>("[data-agent-work-stack]"))
+  const previousOpen = useRef(open)
+  if (open && !previousOpen.current) { opener.current = document.activeElement as HTMLElement | null; outsideOpener.current = outsideOpenerOf(opener.current) }
+  previousOpen.current = open
+  const close = useRef(onClose)
+  close.current = onClose
+  // A provider can replace a focused startup control. Dismissal still belongs to its modal.
+  const key = (event: KeyboardEvent | ReactKeyboardEvent) => {
+    if (event.defaultPrevented || !open || !panel.current || panel.current.closest("[inert]")) return
+    if (scoped) {
+      if (!panel.current.contains(document.activeElement)) return
+    } else {
+      const focusedSheet = document.activeElement?.closest("[data-phone-sheet]")
+      // A revisited inspector can precede its opener in DOM order while it is the active sheet.
+      const top = focusedSheet ?? [...document.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(node => !node.closest("[inert]")).at(-1)
+      if (top !== panel.current) return
+    }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close.current(); return }
+    if (event.key !== "Tab") return
+    const items = [...panel.current.querySelectorAll<HTMLElement>(focusable)].filter(item => !item.hasAttribute("disabled"))
+    const first = items[0], last = items.at(-1)
+    if (!panel.current.contains(document.activeElement) || items.length === 0) { event.preventDefault(); (event.shiftKey ? last : first)?.focus(); if (!items.length) panel.current.focus() }
+    else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+  }
+  useEffect(() => {
+    if (!open) return
+    const before = opener.current
+    const outside = outsideOpener.current
+    const dialog = panel.current
+    if (dialog) overlayOutsideOpeners.set(dialog, outside ?? before)
+    const first = panel.current?.querySelector<HTMLElement>("[data-autofocus]") ?? panel.current?.querySelector<HTMLElement>(focusable)
+    if (!panel.current?.closest("[inert]") && !panel.current?.contains(document.activeElement)) (first ?? panel.current)?.focus({ preventScroll: true })
+    if (!scoped) document.addEventListener("keydown", key)
+    return () => {
+      if (!scoped) document.removeEventListener("keydown", key)
+      // A chosen window may already have taken focus during the same commit.
+      const active = document.activeElement
+      if (active && active !== document.body && !dialog?.contains(active)) return
+      // A nested overlay returns to the control that opened it; one that replaced its opener's overlay returns to where that came from.
+      const target = before?.isConnected ? before : outside?.isConnected ? outside : originStack.current
+      if (!target?.closest("[inert]")) target?.focus({ preventScroll: true })
+    }
+  }, [open, scoped])
+  return createPortal(
+    <div hidden={!open} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
+      <div ref={panel} tabIndex={-1} className={className} role="dialog" aria-modal={scoped ? undefined : (open || undefined)} aria-label={label} onKeyDown={key}>
+        {open && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} />}
+        {children}
+      </div>
+    </div>,
+    host ?? shellHost(),
+  )
+}

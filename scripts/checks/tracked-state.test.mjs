@@ -36,3 +36,9 @@ test('a screenshot over 200 KB is red', () => {
   assert.match(planted(r, 'png'), /docs\/shot\.png:0: tracked image over 200 KB \(210 KB\)/)
   r.dispose()
 })
+
+test('built-in UI theme landscape wallpapers pass', () => {
+  const r = makeRepo({ 'packages/ui-shell/src/assets/landscapes/neutral-desktop.webp': 'x'.repeat(250 * 1024) })
+  assert.equal(r.run(check.name).status, 0)
+  r.dispose()
+})

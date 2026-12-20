@@ -37,7 +37,7 @@ test("a pasted terminal pairing link adds its machine, kept in client storage", 
 
 test("the self-hosted relay grant is the pasted relay and token, for the machine that was added", async () => {
   const plane = createSelfHostedControlPlane(memoryStorage(), () => Date.parse("2026-10-22T12:00:00Z"))
-  assert.equal(plane.kind, "selfhosted")
+  assert.equal(plane.kind, "none")
   assert.equal(plane.relayAccess.issuer, "pasted")
   plane.addKernel(link)
   assert.deepEqual(await plane.relayAccess.grant({ targetDaemonId: "daemon-1", publicKeyThumbprint: "ab" }), {

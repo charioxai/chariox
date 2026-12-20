@@ -69,7 +69,7 @@ function sourceFiles(dir) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === script) {
-  const errors = sourceFiles("src").flatMap(file => violations(file, readFileSync(file, "utf8")))
+  const errors = sourceFiles(process.argv[2] ?? "src").flatMap(file => violations(file, readFileSync(file, "utf8")))
   if (errors.length) {
     console.error(errors.join("\n"))
     process.exitCode = 1

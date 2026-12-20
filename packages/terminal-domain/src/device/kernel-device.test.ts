@@ -13,6 +13,7 @@ import {
   isDefaultInputMuted,
   kernelSupportsDevice,
   readDefaultInputMuted,
+  soundStateOf,
   startKernelDevice,
   unmuteDefaultInput,
 } from "./kernel-device.js"
@@ -196,6 +197,10 @@ test("wire contract matches OSS Device and SIM PUK fixtures at protocol 1040", {
   await check("sound_set_volume_request", "sound_state", () => device.sound.setVolume(kernelId, "output", 40))
   await check("sound_set_muted_request", "sound_state", () => device.sound.setMuted(kernelId, "input", true))
   await check("sound_set_default_request", "sound_state", () => device.sound.setDefault(kernelId, "output", 46))
+  if (fixture.sound_set_ringer_volume_request && fixture.sound_set_ringer_muted_request && fixture.sound_state_with_ringer) {
+    await check("sound_set_ringer_volume_request", "sound_state_with_ringer", () => device.sound.setVolume(kernelId, "ringer", 35))
+    await check("sound_set_ringer_muted_request", "sound_state_with_ringer", () => device.sound.setMuted(kernelId, "ringer", true))
+  }
   await check("display_status_request", "display_state", () => device.display.status(kernelId))
   await check("display_set_brightness_request", "display_state", () => device.display.setBrightness(kernelId, 50))
   await check("power_status_request", "power_state", () => device.power.status(kernelId))
@@ -325,4 +330,45 @@ test("power reports why charging paused and rejects an unknown reason", () => {
   const power = { battery_percent: 74, on_external_power: true, warning: "none", state: "not_charging", not_charging_reason: "thermal" }
   assert.deepEqual(devicePowerResource.sanitize({ result: { op: "power", power } }), power)
   assert.equal(devicePowerResource.sanitize({ ...power, not_charging_reason: "invalid" }), undefined)
+})
+
+test("soundStateOf decodes optional ringer state strictly and startKernelDevice.sound targets ringer", async () => {
+  const baseSound = {
+    outputs: [{ id: 10, name: "Phone Speaker", default: true, volume_percent: 42, muted: false }],
+    inputs: [{ id: 20, name: "Internal Mic", default: true, volume_percent: 75, muted: false }],
+  }
+  const withoutRinger = soundStateOf(baseSound)
+  assert.deepEqual(withoutRinger, baseSound)
+  assert.equal("ringer" in withoutRinger!, false)
+
+  const withRinger = { ...baseSound, ringer: { volume_percent: 35, muted: false } }
+  assert.deepEqual(soundStateOf(withRinger), withRinger)
+  assert.deepEqual(deviceSoundResource.sanitize({ result: { op: "sound", sound: withRinger } }), withRinger)
+  assert.deepEqual(deviceSoundResource.sanitize({ result: { op: "sound", sound: baseSound } }), baseSound)
+
+  assert.equal(soundStateOf({ ...baseSound, ringer: { volume_percent: 101, muted: false } }), undefined)
+  assert.equal(soundStateOf({ ...baseSound, ringer: { volume_percent: 35, muted: "no" } }), undefined)
+  assert.equal(soundStateOf({ ...baseSound, ringer: null }), undefined)
+
+  const commands: unknown[] = []
+  let ringer = { volume_percent: 35, muted: false }
+  const device = startKernelDevice(async (_id, request) => {
+    const cmd = (request as { Device?: { command?: { op?: string; action?: string; target?: string; percent?: number; muted?: boolean } } }).Device?.command
+    commands.push(cmd)
+    if (cmd?.op === "sound" && cmd.action === "set_volume" && cmd.target === "ringer" && typeof cmd.percent === "number") {
+      ringer = { ...ringer, volume_percent: cmd.percent }
+    } else if (cmd?.op === "sound" && cmd.action === "set_muted" && cmd.target === "ringer" && typeof cmd.muted === "boolean") {
+      ringer = { ...ringer, muted: cmd.muted }
+    }
+    return { Device: { result: { op: "sound", sound: { ...baseSound, ringer } } } }
+  })
+
+  const afterVol = await device.sound.setVolume(kernelId, "ringer", 45)
+  assert.deepEqual(afterVol.ringer, { volume_percent: 45, muted: false })
+  const afterMute = await device.sound.setMuted(kernelId, "ringer", true)
+  assert.deepEqual(afterMute.ringer, { volume_percent: 45, muted: true })
+  assert.deepEqual(commands, [
+    { op: "sound", action: "set_volume", target: "ringer", percent: 45 },
+    { op: "sound", action: "set_muted", target: "ringer", muted: true },
+  ])
 })

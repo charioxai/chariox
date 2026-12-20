@@ -6,7 +6,9 @@ import { phoneHistoryResource } from "../data/window-resources.js"
 import type { KernelEventRecord, KernelId, KernelLink, KernelLinkStatus, KernelRequest } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import {
+  CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS,
   callAudioOwnerOf,
+  callHandToAgentRequest,
   callHangupRequest,
   callInstructRequest,
   callAgentConfigOf,
@@ -14,6 +16,7 @@ import {
   phoneStatusOf,
   phoneStatusResource,
   readPhoneActionResponse,
+  validateCallAgentPromptAdditions,
   type CallSnapshot,
   type PhoneContact,
   type PhoneEvent,
@@ -27,6 +30,9 @@ import {
   remoteCallAudioFeedEventOf,
   kernelSupportsRemoteCallAudio,
   remoteCallAudioMinimumProtocolVersion,
+  kernelSupportsHandToAgent,
+  handToAgentMinimumProtocolVersion,
+  handToAgentUpdateNeededMessage,
   callAnswerRequest,
   callPlaceRequest,
   callSendDtmfRequest,
@@ -480,7 +486,7 @@ test("Phone keeps the call agent and rejects malformed policy fields", () => {
   }
 })
 
-test("row 1038 designated call agent status, set_policy, and instruct requests match phone2 protocol", () => {
+test("designated call agent status, set_policy, and instruct requests match the phone protocol", () => {
   assert.deepEqual(callInstructRequest("call-7", "  say I'm not available  "), {
     Call: { command: { op: "instruct", call_id: "call-7", text: "say I'm not available" } },
   })
@@ -774,4 +780,141 @@ test("row 1241: phoneHistoryResource keeps kernel newest-first order when new ca
   assert.equal(updated[0]?.call_id, "new-missed-1", "new call must be at position 1 in All, not appended to the bottom")
   assert.equal(updated.filter(c => c.missed)[0]?.call_id, "new-missed-1", "new missed call must be at position 1 in Missed")
   assert.equal(updated.length, 50)
+})
+
+test("row 1281: phoneStatusOf parses versioned default_system_prompt, prompt additions, and audit system_prompt_version", () => {
+  const defaultPrompt = {
+    version: "call-agent-default-v1",
+    prompt: "You are Chariox's phone call assistant.",
+  }
+  const parsed = phoneStatusOf({
+    result: {
+      event: "status",
+      status: {
+        modem: { state: "watching", modem_id: "0" },
+        default_system_prompt: defaultPrompt,
+        policy: {
+          inbound_mode: "ask_owner",
+          call_agent: {
+            provider: "codex",
+            model: "gpt-0-demo",
+            account_id: "personal",
+            system_prompt_additions: "Prefer Spanish when spoken to in Spanish.",
+          },
+          agent_prompt_additions: {
+            "agent-1": "Always ask for an invoice number.",
+          },
+        },
+        open_calls: [
+          {
+            call: {
+              call_id: "call-1281",
+              direction: "incoming",
+              number: "+491701234567",
+              state: { phase: "active" },
+              handler: { kind: "agent", instruction: "Take a message" },
+              audit: { voice_mode: "duplex", system_prompt_version: "call-agent-default-v1" },
+              started_at_ms: 1000,
+            },
+            lines: [],
+          },
+        ],
+      },
+    },
+  })
+  assert.deepEqual(parsed?.default_system_prompt, defaultPrompt)
+  assert.equal(parsed?.policy?.call_agent?.system_prompt_additions, "Prefer Spanish when spoken to in Spanish.")
+  assert.deepEqual(parsed?.policy?.agent_prompt_additions, { "agent-1": "Always ask for an invoice number." })
+  assert.equal(parsed?.open_calls[0]?.system_prompt_version, "call-agent-default-v1")
+
+  // Validate additions helper matches kernel Rust bounds (4,000 Unicode scalar values, \n/\t allowed, other control chars rejected).
+  assert.deepEqual(validateCallAgentPromptAdditions("   \r\n\t  "), { ok: true, value: null, chars: 0, maxChars: 4_000 })
+  assert.deepEqual(validateCallAgentPromptAdditions("  Line 1\r\nLine 2\t!  "), { ok: true, value: "Line 1\nLine 2\t!", chars: 15, maxChars: 4_000 })
+  assert.equal(validateCallAgentPromptAdditions("bad\u0007bell").ok, false)
+  const atLimit = "😀".repeat(CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS)
+  assert.equal(validateCallAgentPromptAdditions(atLimit).ok, true)
+  const overLimit = "a".repeat(CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS + 1)
+  assert.equal(validateCallAgentPromptAdditions(overLimit).ok, false)
+})
+
+test("row 1425: callHandToAgentRequest and KernelPhoneClient.handToAgent encode hand_to_agent and decode CallSnapshot", async () => {
+  assert.deepEqual(callHandToAgentRequest("call-42"), {
+    Call: { command: { op: "hand_to_agent", call_id: "call-42" } },
+  })
+  assert.deepEqual(callHandToAgentRequest("call-42", "  Take a message. "), {
+    Call: { command: { op: "hand_to_agent", call_id: "call-42", instruction: "Take a message." } },
+  })
+  const sent: KernelRequest[] = []
+  const client = createKernelPhoneClient("k1" as KernelId, {
+    send: async <T,>(request: KernelRequest): Promise<T> => {
+      sent.push(request)
+      return {
+        Call: {
+          result: {
+            event: "call",
+            call: {
+              call_id: "call-42",
+              direction: "incoming",
+              number: "+491705550101",
+              state: { phase: "active" },
+              handler: { kind: "agent", instruction: "Take a message." },
+              audio: { muted: false, speaker: false },
+              audio_owner: { kind: "agent" },
+              voice_mode: "duplex",
+              started_at_ms: 1_700_000_000_000,
+              answered_at_ms: 1_700_000_002_000,
+              ended_at_ms: null,
+            },
+            lines: [],
+            next_seq: 0,
+          },
+        },
+      } as T
+    },
+  })
+  const outcome = await client.handToAgent("call-42")
+  assert.deepEqual(sent[0], { Call: { command: { op: "hand_to_agent", call_id: "call-42" } } })
+  assert.equal(outcome.detail.call.handler.kind, "agent")
+  assert.equal(outcome.detail.call.audio_owner?.kind, "agent")
+
+  assert.equal(
+    kernelSupportsHandToAgent({ connectivity: { state: "connected", protocol: handToAgentMinimumProtocolVersion } }),
+    true,
+  )
+  assert.equal(
+    kernelSupportsHandToAgent({ connectivity: { state: "connected", protocol: handToAgentMinimumProtocolVersion - 1 } }),
+    false,
+  )
+
+  // Older kernel (< 1042) refuses cleanly with an update-needed notice without sending an unsupported wire command.
+  const sentOlder: KernelRequest[] = []
+  const olderClient = createKernelPhoneClient("k-old" as KernelId, {
+    status: () => ({ state: "ready", protocol: handToAgentMinimumProtocolVersion - 1 }),
+    send: async <T,>(request: KernelRequest): Promise<T> => {
+      sentOlder.push(request)
+      return {} as T
+    },
+  })
+  await assert.rejects(
+    () => olderClient.handToAgent("call-42"),
+    (error: unknown) =>
+      error instanceof PhoneServiceError
+      && error.code === "protocol_update_required"
+      && error.message === handToAgentUpdateNeededMessage,
+  )
+  assert.equal(sentOlder.length, 0, "must not send hand_to_agent to a kernel reporting protocol < 1042")
+
+  // Fallback when link omits protocol and an older kernel rejects unknown variant `hand_to_agent`.
+  const unknownVariantClient = createKernelPhoneClient("k-old-wire" as KernelId, {
+    send: async () => {
+      throw Object.assign(new Error("unknown variant `hand_to_agent`"), { code: "invalid_request" })
+    },
+  })
+  await assert.rejects(
+    () => unknownVariantClient.handToAgent("call-42"),
+    (error: unknown) =>
+      error instanceof PhoneServiceError
+      && error.code === "protocol_update_required"
+      && error.message === handToAgentUpdateNeededMessage,
+  )
 })

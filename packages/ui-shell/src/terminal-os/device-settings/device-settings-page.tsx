@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Lazy-loaded Phone Settings detail dispatcher (row 1041).
+// Implements Debian / GNOME Mobile's 9 settings sections in Chariox patterns without adding bytes to the initial bundle.
+// Wi-Fi pages (including join/password/details/forget) are owned by row 1040 (c#1051) and plugged in via `renderWifi`.
+import type { ReactNode } from "react"
+import type { DeviceArea, DeviceAvailability } from "@chariox/kernel-client/device"
+import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import type { DeviceSettingsSection } from "@chariox/terminal-os-model"
+
+import { areaStatusOf, type DeviceSettingsHost } from "../data/use-device-settings.js"
+import { AboutPanel } from "./about-panel.js"
+import { BluetoothPanel } from "./bluetooth-panel.js"
+import { DisplayPanel } from "./display-panel.js"
+import { MobilePanel } from "./mobile-panel.js"
+import { PowerPanel } from "./power-panel.js"
+import { SoundPanel } from "./sound-panel.js"
+
+const panelTitles: Readonly<Record<DeviceSettingsSection, string>> = {
+  wifi: "Wi-Fi",
+  mobile: "Mobile",
+  bluetooth: "Bluetooth",
+  sound: "Sound",
+  display: "Display",
+  power: "Power",
+  about: "About",
+}
+
+const sectionHardwareArea: Readonly<Partial<Record<DeviceSettingsSection, Exclude<DeviceArea, "contacts">>>> = {
+  wifi: "network",
+  mobile: "modem",
+  bluetooth: "bluetooth",
+  sound: "sound",
+  display: "display",
+  power: "power",
+}
+
+export type WifiPageSlotContext = {
+  readonly navigator: Navigator
+  readonly kernelId: KernelId
+  readonly kernelName: string
+  readonly availability: DeviceAvailability | null
+  readonly refreshAreas: () => Promise<void>
+}
+
+function AreaUnavailable({ title, reason, onRetry }: { readonly title: string; readonly reason: string; readonly onRetry: () => void }) {
+  return (
+    <div className="settings-window" data-device-area-unavailable>
+      <h2 className="settings-window-title" data-owner-view-row>{title}</h2>
+      <div className="status-row settings-kernel">
+        <span className="settings-kernel-name">{reason}</span>
+        <button type="button" className="button-secondary" data-action="device-area-retry" onClick={onRetry}>Try again</button>
+      </div>
+    </div>
+  )
+}
+
+function WifiServiceFallback({ availability, onRetry }: { readonly availability: DeviceAvailability | null; readonly onRetry: () => void }) {
+  return (
+    <div className="settings-window" data-device-panel="wifi" data-wifi-slot="row-1040">
+      <h2 className="settings-window-title" data-owner-view-row>Wi-Fi</h2>
+      <div className="status-row settings-kernel">
+        <span className="kernel-choice-name">
+          <span>{availability?.state === "available" ? `Wi-Fi (${availability.service})` : "Wi-Fi"}</span>
+          <small>Wi-Fi pages are provided by the Wi-Fi settings module (row 1040).</small>
+        </span>
+        <button type="button" className="button-secondary" data-action="device-area-retry" onClick={onRetry}>Refresh</button>
+      </div>
+    </div>
+  )
+}
+
+export function DeviceSettingsPage({
+  section,
+  navigator,
+  host,
+  renderWifi,
+}: {
+  readonly section: DeviceSettingsSection
+  readonly navigator: Navigator
+  readonly host: DeviceSettingsHost
+  readonly renderWifi?: ((context: WifiPageSlotContext) => ReactNode) | undefined
+}) {
+  const selected = host.selected
+  if (!selected) return null
+
+  const hardwareArea = sectionHardwareArea[section]
+  const availability = hardwareArea ? areaStatusOf(host.areas, hardwareArea) : null
+  const unavailableReason = hardwareArea && availability?.state === "absent" ? availability.reason : null
+
+  return (
+    <div data-device-settings-root data-device-kernel={selected.id}>
+      {section === "wifi" ? (
+        renderWifi
+          ? renderWifi({ navigator, kernelId: selected.id, kernelName: selected.name, availability, refreshAreas: host.refreshAreas })
+          : unavailableReason !== null
+            ? <AreaUnavailable title={panelTitles.wifi} reason={unavailableReason} onRetry={() => { void host.refreshAreas() }} />
+            : <WifiServiceFallback availability={availability} onRetry={() => { void host.refreshAreas() }} />
+      ) : unavailableReason !== null ? (
+        <AreaUnavailable title={panelTitles[section]} reason={unavailableReason} onRetry={() => { void host.refreshAreas() }} />
+      ) : section === "mobile" ? (
+        <MobilePanel key={selected.id} navigator={navigator} kernelId={selected.id} host={host} />
+      ) : section === "bluetooth" ? (
+        <BluetoothPanel key={selected.id} navigator={navigator} kernelId={selected.id} host={host} />
+      ) : section === "sound" ? (
+        <SoundPanel key={selected.id} navigator={navigator} kernelId={selected.id} host={host} />
+      ) : section === "display" ? (
+        <DisplayPanel key={selected.id} navigator={navigator} kernelId={selected.id} host={host} />
+      ) : section === "power" ? (
+        <PowerPanel key={selected.id} navigator={navigator} kernelId={selected.id} />
+      ) : (
+        <AboutPanel kernel={selected} />
+      )}
+    </div>
+  )
+}

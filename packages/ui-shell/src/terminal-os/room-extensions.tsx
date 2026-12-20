@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Room's Extensions view: pick one of the Room's agents and tick the MCPs, Scripts and
+// Connectors it may use, in the prototype's Node-extensions panel. Skills are not here:
+// they are used through `$` in the prompt.
+import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { reportUiError } from "./ui-error.js"
+
+import { heldViewLink, type KernelId, type Navigator } from "@chariox/terminal-domain"
+
+import { Icon } from "./icon.js"
+import { extensionGroups, extensionsChanged, startRoomExtensions, type RoomExtensionsSession } from "./room-extensions-session.js"
+import { useStore } from "./use-store.js"
+
+export function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; /** The kernel accepted a grant or revoke: the agents' audit has a new entry. */ readonly onChanged: () => void }) {
+  const [session, setSession] = useState<RoomExtensionsSession | null>(null)
+  // The agent the person had in the prompt when the view opened; choosing another is the view's own business.
+  const opening = useRef(agentId)
+  const fixedId = fixedAgent ? agentId : null
+  const onChangedRef = useRef(onChanged)
+  onChangedRef.current = onChanged
+  useEffect(() => {
+    const link = heldViewLink(navigator, kernelId)
+    const started = startRoomExtensions(link, roomId, fixedAgent ? fixedId : opening.current, () => onChangedRef.current(), fixedAgent)
+    setSession(started)
+    return () => { started.close(); void link.close() }
+  }, [navigator, kernelId, roomId, fixedAgent, fixedId])
+  return session ? <Panel session={session} fixedAgent={fixedAgent} /> : null
+}
+
+function Panel({ session, fixedAgent }: { readonly session: RoomExtensionsSession; readonly fixedAgent: boolean }) {
+  const state = useStore(session.state)
+  useEffect(() => { if (state.phase === "failed") reportUiError("room-extensions", state.reason) }, [state.phase, state.reason])
+  useEffect(() => { if (state.notice?.phase === "failed") reportUiError("room-extensions.apply", state.notice.message) }, [state.notice])
+  const needle = state.search.trim().toLowerCase()
+  const visible = (row: { readonly name: string; readonly detail: string }) => needle === "" || `${row.name} ${row.detail}`.toLowerCase().includes(needle)
+  const rowsByKind = useMemo(() => {
+    const grouped = new Map<string, (typeof state.rows)[number][]>()
+    for (const row of state.rows) {
+      let bucket = grouped.get(row.kind)
+      if (!bucket) { bucket = []; grouped.set(row.kind, bucket) }
+      bucket.push(row)
+    }
+    return grouped
+  }, [state.rows])
+  const draftSet = useMemo(() => new Set(state.draft), [state.draft])
+  return (
+    <div className="workflow-settings workflow-extensions-settings" data-room-extensions data-phase={state.phase}>
+      {fixedAgent ? <dl className="workflow-node-parameters" aria-label="Extension agent details">{[["Alias", state.agents.find(agent => agent.id === state.agentId)?.label ?? ""], ["ID", state.agentId ?? ""]].map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd data-tooltip={value} data-tooltip-overflow="">{value}</dd></Fragment>)}</dl> : <div className="room-setup-list">
+        <label className="room-setup-row"><Icon name="agent" /><span className="room-setup-label">Agent</span>
+          <select className="ui-select" data-extension-agent value={state.agentId ?? ""} disabled={state.agents.length === 0 || state.applying} onChange={event => session.chooseAgent(event.target.value)}>
+            {state.agents.length === 0 ? <option value="">No agents</option> : null}
+            {state.agents.map(agent => <option key={agent.id} value={agent.id}>{agent.label}</option>)}
+          </select></label>
+      </div>}
+      <label className="workflow-inspector-text"><span>Search extensions</span>
+        <input data-extension-search value={state.search} placeholder="Name, description, adapter" onChange={event => session.search(event.target.value)} />
+      </label>
+      {state.phase === "loading" ? <div className="workflow-extensions-loading"><span className="agent-dot working" aria-hidden="true" />Loading extensions</div> : null}
+      {state.phase === "ready" ? (
+        <div className="workflow-extensions-sections">
+          {extensionGroups.map(group => {
+            const rows = rowsByKind.get(group.kind) ?? []
+            return (
+              <section key={group.kind} className="workflow-extensions-section" data-extension-section={group.kind}>
+                <header>{group.title}</header>
+                {rows.map(row => (
+                  <label key={row.key} className="workflow-inspector-check workflow-extension-toggle" data-extension-row hidden={!visible(row)}>
+                    <input type="checkbox" data-extension-toggle={row.key} checked={draftSet.has(row.key)} disabled={state.applying} onChange={() => session.toggle(row.key)} />
+                    <span className="workflow-extension-copy"><span data-extension-label>{row.name}</span>{row.detail ? <span data-extension-detail>{row.detail}</span> : null}</span>
+                  </label>
+                ))}
+                {rows.length === 0 ? <p className="workflow-settings-muted" data-extension-empty>{group.empty}</p> : null}
+              </section>
+            )
+          })}
+        </div>
+      ) : null}
+      <div className="workflow-node-field-actions">
+        <button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button>
+      </div>
+      {state.notice?.phase === "ready" ? <p className="workflow-settings-notice" role="status">{state.notice.message}</p> : null}
+    </div>
+  )
+}

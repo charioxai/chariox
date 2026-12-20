@@ -1,0 +1,906 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
+import {
+  accessModeChoices,
+  accessModeConfig,
+  accessModeLabel,
+  accessModeOf,
+  agentMoveChoices,
+  cancelMoveChoice,
+  executionRouteView,
+  formatServiceTierLabel,
+  kernelEntrySupportsServiceTier,
+  launchOf,
+  normalizeBackendProviderId,
+  profileChoices,
+  providerModelChoices,
+  resolveNewRoom,
+  retryMoveChoice,
+  serviceTierChoices,
+  type AccessMode,
+  type AgentRef,
+  type AgentUsageSnapshot,
+  type BackendProviderId,
+  type KernelId,
+  type KernelLaunch,
+  type Navigator,
+  type NewRoomPicks,
+  type ProviderModelChoice,
+} from "@chariox/terminal-domain"
+import { accessModeIcon, hasNamedProvider, type AgentSettings } from "./agent-settings.js"
+import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
+import { Icon } from "./icon.js"
+import { KernelStatusOf } from "./kernel-status.js"
+import { pickNewRoomOption } from "./new-room-selection.js"
+import { createSheetDrag } from "./phone-sheet-drag.js"
+import { ProviderIcon } from "./provider-icon.js"
+import { reportUiError } from "./ui-error.js"
+import { useProviderRegistry } from "./use-provider-registry.js"
+import { useStore } from "./use-store.js"
+import { useWorkspaceDirectories } from "./use-workspace-directories.js"
+
+const createDirectory = "create-directory"
+const baseName = (path: string) => path.replace(/\/+$/, "").split("/").filter(Boolean).at(-1) ?? path
+
+interface PhoneSheetChoice {
+  readonly value: string
+  readonly label: string
+  readonly caption?: string
+  readonly selected: boolean
+  readonly disabled?: boolean
+  readonly icon?: string
+  readonly kernelId?: string
+}
+
+interface PhoneSheetWorkspaceEditor {
+  readonly navigator: Navigator
+  readonly kernelId: KernelId
+  readonly currentPath: string
+  readonly onSelect: (path: string, create: boolean) => void
+}
+
+interface PhoneSheetSettingRow {
+  readonly key: "effort" | "serviceTier" | "access" | "machine" | "workspace" | "worktree" | "account"
+  readonly group: "primary" | "context"
+  readonly label: string
+  readonly value: string
+  readonly disabled?: boolean
+  readonly choices?: readonly PhoneSheetChoice[]
+  readonly onChoose?: (value: string) => void
+  readonly onAction?: () => void
+  readonly onOpen?: () => void
+  readonly footerAction?: {
+    readonly action: string
+    readonly icon?: string
+    readonly label: string
+    readonly caption?: string
+    readonly onClick: () => void
+  }
+  readonly workspaceEditor?: PhoneSheetWorkspaceEditor
+}
+
+export type PhoneModelSheetProps =
+  | {
+      readonly mode: "room"
+      readonly host: HTMLElement | null
+      readonly navigator: Navigator
+      readonly agent: AgentRef
+      readonly settings: AgentSettings
+      readonly kernelName: string
+      readonly route?: AgentUsageSnapshot["route"]
+      readonly workspaceLocation?: { readonly kind: "branch" | "directory"; readonly label: string }
+      readonly working: boolean
+      readonly assistantMode?: boolean
+      readonly onClose: () => void
+    }
+  | {
+      readonly mode: "newRoom"
+      readonly host: HTMLElement | null
+      readonly navigator: Navigator
+      readonly kernel: KernelId | null
+      readonly selection: { readonly kernel: KernelId | null; readonly picks: NewRoomPicks }
+      readonly change: (selection: { readonly kernel: KernelId | null; readonly picks: NewRoomPicks }) => void
+      readonly picked: (kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void
+      readonly openNewRoom: () => void
+      readonly assistantMode?: boolean
+      readonly onClose: () => void
+    }
+
+const phoneModelSheetStyles = `
+.terminal-os .phone-model-sheet-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 270;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: transparent;
+  isolation: isolate;
+}
+.terminal-os .phone-model-sheet-scrim:not([style*="height"]),
+.terminal-os .shell[data-inapp-keyboard="true"] > .phone-model-sheet-scrim {
+  box-sizing: border-box;
+  padding-bottom: var(--phone-keyboard-inset, 0px);
+}
+.terminal-os .phone-model-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--sheet-shade);
+  transform: translateZ(0);
+  contain: strict;
+}
+.terminal-os .phone-model-sheet {
+  position: relative;
+  width: 100%;
+  max-width: 540px;
+  max-height: min(84dvh, 92%);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 16px max(18px, env(safe-area-inset-bottom));
+  border-top: var(--rule);
+  border-radius: 24px 24px 0 0;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--window-shadow);
+  outline: 0;
+  transform: translateZ(0);
+  contain: layout style paint;
+}
+.terminal-os .phone-model-sheet-grabber {
+  width: 36px;
+  height: 4px;
+  margin: 0 auto 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 42%, transparent);
+  flex: 0 0 auto;
+  touch-action: none;
+}
+.terminal-os .phone-model-sheet-header {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 36px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  flex: 0 0 auto;
+  touch-action: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .terminal-os .phone-model-sheet { will-change: transform; }
+  .terminal-os .phone-model-sheet:not([data-sheet-dragging]) {
+    transition: transform var(--desk-slide-duration) cubic-bezier(0.22, 1, 0.36, 1);
+    @starting-style { transform: translate3d(0, 100%, 0); }
+  }
+  .terminal-os .phone-model-sheet-backdrop { will-change: opacity; }
+  .terminal-os .phone-model-sheet-backdrop:not([data-sheet-dragging]) {
+    transition: opacity var(--desk-slide-duration) ease-out;
+    @starting-style { opacity: 0; }
+  }
+}
+.terminal-os .phone-model-sheet-close {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  place-items: center;
+  border: var(--rule);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--ink);
+  cursor: pointer;
+}
+.terminal-os .phone-model-sheet-close:hover,
+.terminal-os .phone-model-sheet-close:focus-visible { background: var(--surface-hover); }
+.terminal-os .phone-model-sheet-close .icon { width: 16px; height: 16px; }
+.terminal-os .phone-model-sheet-back .icon { transform: rotate(180deg); }
+.terminal-os .phone-model-sheet-title {
+  margin: 0;
+  text-align: center;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-os .phone-model-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.terminal-os .phone-model-sheet-card {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  border: var(--rule);
+  border-radius: 16px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.terminal-os .phone-model-sheet-row {
+  display: flex;
+  flex: 0 0 auto;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 50px;
+  padding: 11px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.terminal-os .phone-model-sheet-row + .phone-model-sheet-row { border-top: var(--rule); }
+.terminal-os .phone-model-sheet-group + .phone-model-sheet-group { border-top: var(--rule); }
+.terminal-os .phone-model-sheet-section-label { padding: var(--density-pad-inline) calc(var(--density-pad-inline) * 2) var(--density-pad-block); color: var(--muted); font-weight: 600; letter-spacing: 0.02em; background: var(--panel); }
+.terminal-os .phone-model-sheet-row:hover:not(:disabled),
+.terminal-os .phone-model-sheet-row:focus-visible:not(:disabled) { background: var(--surface-hover); }
+.terminal-os .phone-model-sheet-row:is(.selected, [aria-checked="true"]) { font-weight: 600 !important; background: var(--surface-selected); color: var(--ink); }
+.terminal-os .phone-model-sheet-row:disabled { color: var(--muted); opacity: 0.5; cursor: default; }
+.terminal-os .phone-model-sheet-row-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.terminal-os .phone-model-sheet-model-name { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.terminal-os .phone-model-sheet-model-name strong { font-weight: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .phone-model-sheet-model-name .provider-icon,
+.terminal-os .phone-model-sheet-model-name .icon { width: 15px; height: 15px; flex: 0 0 auto; }
+.terminal-os .phone-model-sheet-caption { font-weight: 400; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .phone-model-sheet-setting-right { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 58%; color: var(--muted); }
+.terminal-os .phone-model-sheet-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .phone-model-sheet-setting-right .icon { width: 14px; height: 14px; flex: 0 0 auto; }
+.terminal-os .phone-model-sheet-empty { padding: 14px 16px; color: var(--muted); }
+.terminal-os .phone-model-sheet-input-wrap { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: var(--rule); }
+.terminal-os .phone-model-sheet-input-wrap input { flex: 1 1 auto; min-width: 0; border: var(--rule); border-radius: 8px; padding: 8px 10px; background: var(--paper); color: var(--ink); font: inherit; }
+.terminal-os .phone-model-sheet-input-wrap button { flex: 0 0 auto; height: 34px; padding: 0 12px; border: 0; border-radius: 8px; background: var(--pink); color: var(--on-accent); font: inherit; font-weight: 500; cursor: pointer; }
+.terminal-os .phone-model-sheet-input-wrap button:disabled { opacity: 0.45; cursor: default; }
+`
+
+function modelCaption(choice: ProviderModelChoice): string {
+  const source = choice.groupLabel || choice.providerLabel
+  return choice.model && choice.model.toLowerCase() !== choice.label.toLowerCase()
+    ? `${source} · ${choice.model}`
+    : source
+}
+
+function WorkspaceSubView({ editor, onDone }: { readonly editor: PhoneSheetWorkspaceEditor; readonly onDone: () => void }) {
+  const [typed, setTyped] = useState(editor.currentPath)
+  const { directories, status } = useWorkspaceDirectories(editor.navigator, editor.kernelId, typed, true, "phone-sheet.workspace")
+  const path = typed.trim()
+  const checked = status?.kernel === editor.kernelId && status.path === typed
+  const options = [...new Set(directories.filter(Boolean))]
+  const canCreate = Boolean(checked && !status.exists && path)
+  const canApply = Boolean(path && checked && status.exists)
+  const apply = (nextPath: string, create: boolean) => {
+    editor.onSelect(nextPath, create)
+    onDone()
+  }
+  return (
+    <div className="phone-model-sheet-card">
+      <div className="phone-model-sheet-input-wrap">
+        <input
+          type="text"
+          aria-label="Workspace path"
+          value={typed}
+          onChange={event => setTyped(event.currentTarget.value)}
+          onKeyDown={event => {
+            if (event.key === "Enter" && canApply) {
+              event.preventDefault()
+              apply(path, false)
+            }
+          }}
+        />
+        <button type="button" disabled={!canApply && !canCreate} onClick={() => apply(path, canCreate && !canApply)}>
+          {canCreate && !canApply ? "Create" : "Use"}
+        </button>
+      </div>
+      {canCreate || options.length > 0 ? (
+        <div role="menu" aria-label="Workspace directories">
+          {canCreate ? (
+            <button type="button" role="menuitem" className="phone-model-sheet-row" data-sheet-choice={createDirectory} onClick={() => apply(path, true)}>
+              <span className="phone-model-sheet-row-copy">
+                <span className="phone-model-sheet-model-name"><Icon name="folder" /><strong>{`Create directory: ${path}`}</strong></span>
+              </span>
+            </button>
+          ) : null}
+          {options.map(option => (
+            <button key={option} type="button" role="menuitemradio" className={`phone-model-sheet-row${option === editor.currentPath ? " selected" : ""}`} data-sheet-choice={option} aria-checked={option === editor.currentPath} onClick={() => apply(option, false)}>
+              <span className="phone-model-sheet-row-copy">
+                <span className="phone-model-sheet-model-name"><Icon name="folder" /><strong>{option}</strong></span>
+              </span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function SheetBody({
+  host,
+  navigator,
+  launch,
+  selectedProvider,
+  selectedAccount,
+  selectedModel,
+  workerKernelId,
+  settings,
+  onChooseModel,
+  onClose,
+}: {
+  readonly host: HTMLElement | null
+  readonly navigator: Navigator
+  readonly launch: KernelLaunch
+  readonly selectedProvider: string
+  readonly selectedAccount?: string
+  readonly selectedModel: string
+  readonly workerKernelId?: string
+  readonly settings: readonly PhoneSheetSettingRow[]
+  readonly onChooseModel: (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => void
+  readonly onClose: () => void
+}) {
+  const kernels = useStore(navigator.kernels)
+  const providerRegistry = useProviderRegistry()
+  const [subKey, setSubKey] = useState<PhoneSheetSettingRow["key"] | null>(null)
+  const scrimRef = useRef<HTMLDivElement>(null)
+  const backdropRef = useRef<HTMLDivElement>(null)
+  const sheetRef = useRef<HTMLDivElement>(null)
+  const choices = useMemo(
+    () => providerModelChoices(launch, { provider: selectedProvider, accountProfile: selectedAccount, model: selectedModel, workerKernelId }),
+    [launch, selectedProvider, selectedAccount, selectedModel, workerKernelId, providerRegistry],
+  )
+  const modelGroups = useMemo(() => {
+    const grouped: { readonly key: string; readonly label: string; readonly serviceLabel?: string; readonly items: ProviderModelChoice[] }[] = []
+    for (const item of choices) {
+      const existing = grouped.find(group => group.key === item.groupKey)
+      if (existing) existing.items.push(item)
+      else grouped.push({ key: item.groupKey, label: item.groupLabel, ...(item.serviceLabel ? { serviceLabel: item.serviceLabel } : {}), items: [item] })
+    }
+    return grouped
+  }, [choices])
+  const showModelGroups = modelGroups.length > 1 || modelGroups.some(group => Boolean(group.serviceLabel))
+  const selectedBackend = normalizeBackendProviderId(selectedProvider)
+  const activeSetting = subKey ? settings.find(item => item.key === subKey) ?? null : null
+  const primarySettings = settings.filter(item => item.group === "primary")
+  const contextSettings = settings.filter(item => item.group === "context")
+
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const dragRef = useRef<ReturnType<typeof createSheetDrag> | null>(null)
+  if (!dragRef.current) {
+    dragRef.current = createSheetDrag(
+      () => ({ sheet: sheetRef.current, scrim: backdropRef.current }),
+      () => onCloseRef.current(),
+    )
+  }
+  useEffect(() => () => dragRef.current?.cancel(), [])
+
+  useEffect(() => {
+    const sheet = sheetRef.current
+    if (!sheet) return
+    const active = sheet.ownerDocument.activeElement
+    // Keep a focused prompt textarea alive on initial open so Wayland/mobile OSKs stay open instead of collapsing and resizing the viewport.
+    // Hide its blinking caret behind the modal so caret ticks do not trigger extra GPU frames while the sheet is open.
+    if (subKey === null && active?.matches?.("[data-prompt-input]")) {
+      const prompt = active as HTMLElement
+      const prevCaret = prompt.style.caretColor
+      prompt.style.caretColor = "transparent"
+      return () => { prompt.style.caretColor = prevCaret }
+    }
+    sheet.focus({ preventScroll: true })
+  }, [subKey])
+
+  const hasSub = Boolean(activeSetting)
+  useEffect(() => {
+    const doc = sheetRef.current?.ownerDocument
+    if (!doc) return
+    const blocksPrompt = (target: EventTarget | null) =>
+      target instanceof doc.defaultView!.Element && !sheetRef.current?.contains(target) && target.matches("[data-prompt-input]")
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        if (hasSub) setSubKey(null)
+        else onCloseRef.current()
+        return
+      }
+      if (blocksPrompt(event.target)) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+      }
+    }
+    const onBeforeInput = (event: Event) => {
+      if (blocksPrompt(event.target)) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+      }
+    }
+    doc.addEventListener("keydown", onKeyDown, true)
+    doc.addEventListener("beforeinput", onBeforeInput, true)
+    return () => {
+      doc.removeEventListener("keydown", onKeyDown, true)
+      doc.removeEventListener("beforeinput", onBeforeInput, true)
+    }
+  }, [hasSub])
+
+  const openSetting = (row: PhoneSheetSettingRow) => {
+    if (row.disabled) return
+    if (row.onAction) {
+      onClose()
+      row.onAction()
+      return
+    }
+    row.onOpen?.()
+    setSubKey(row.key)
+  }
+
+  const target = host ?? (typeof document !== "undefined" ? document.body : null)
+  useLayoutEffect(() => {
+    ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)
+  }, [target])
+
+  // Size the fixed scrim directly to the visual viewport so the bottom-aligned sheet (and its workspace path input) stays above
+  // the on-screen keyboard under both resizes-visual and kiosk resizes-content (where .shell has contain: layout and .terminal-os
+  // stays locked at its pre-keyboard height).
+  useLayoutEffect(() => {
+    const scrim = scrimRef.current
+    const view = scrim?.ownerDocument.defaultView, viewport = view?.visualViewport
+    if (!scrim || !view || !viewport) return
+    const fit = () => {
+      const host = scrim.closest<HTMLElement>(".terminal-os")
+      const inlineStatus = host?.style.getPropertyValue("--phone-status-height")
+      const status = parseFloat(inlineStatus || (host ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
+      const top = scrim.closest(".shell") ? Math.max(0, viewport.offsetTop - status) : Math.max(status, viewport.offsetTop)
+      const height = Math.max(0, viewport.height - Math.max(0, status - viewport.offsetTop))
+      scrim.style.top = top + "px"
+      scrim.style.bottom = "auto"
+      scrim.style.height = height + "px"
+    }
+    fit()
+    viewport.addEventListener("resize", fit)
+    viewport.addEventListener("scroll", fit)
+    view.addEventListener("resize", fit)
+    return () => {
+      viewport.removeEventListener("resize", fit)
+      viewport.removeEventListener("scroll", fit)
+      view.removeEventListener("resize", fit)
+      scrim.style.removeProperty("top")
+      scrim.style.removeProperty("bottom")
+      scrim.style.removeProperty("height")
+    }
+  }, [target])
+
+  if (!target) return null
+
+  return createPortal(
+    <div
+      ref={scrimRef}
+      className="phone-model-sheet-scrim"
+      data-phone-model-sheet-scrim
+      onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
+    >
+        <div ref={backdropRef} className="phone-model-sheet-backdrop" aria-hidden="true" />
+        <div
+          ref={sheetRef}
+          className="phone-model-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeSetting ? activeSetting.label : "Select model"}
+          tabIndex={-1}
+        >
+          <div
+            className="phone-model-sheet-grabber"
+            aria-hidden="true"
+            onPointerDown={dragRef.current.onPointerDown}
+            onPointerMove={dragRef.current.onPointerMove}
+            onPointerUp={dragRef.current.onPointerUp}
+            onPointerCancel={dragRef.current.onPointerCancel}
+            onLostPointerCapture={dragRef.current.onLostPointerCapture}
+          />
+          <div
+            className="phone-model-sheet-header"
+            onPointerDown={dragRef.current.onPointerDown}
+            onPointerMove={dragRef.current.onPointerMove}
+            onPointerUp={dragRef.current.onPointerUp}
+            onPointerCancel={dragRef.current.onPointerCancel}
+            onLostPointerCapture={dragRef.current.onLostPointerCapture}
+          >
+            {activeSetting ? (
+              <button type="button" className="phone-model-sheet-close phone-model-sheet-back" data-action="back-phone-model-sheet" aria-label="Back" onClick={() => setSubKey(null)}>
+                <Icon name="chevron" />
+              </button>
+            ) : (
+              <button type="button" className="phone-model-sheet-close" data-action="close-phone-model-sheet" aria-label="Close" onClick={onClose}>
+                <Icon name="close" />
+              </button>
+            )}
+            <span className="phone-model-sheet-title">{activeSetting ? activeSetting.label : "Select model"}</span>
+            <span aria-hidden="true" />
+          </div>
+
+          <div className="phone-model-sheet-body">
+            {activeSetting ? (
+              activeSetting.workspaceEditor ? (
+                <WorkspaceSubView editor={activeSetting.workspaceEditor} onDone={() => setSubKey(null)} />
+              ) : (
+                <div className="phone-model-sheet-card" role="menu" aria-label={activeSetting.label}>
+                  {!activeSetting.choices?.length && !activeSetting.footerAction ? (
+                    <span className="phone-model-sheet-empty">No options available</span>
+                  ) : (
+                    <>
+                      {activeSetting.choices?.map(option => (
+                        <button
+                          key={option.value}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={option.selected}
+                          data-sheet-choice={option.value}
+                          className={`phone-model-sheet-row${option.selected ? " selected" : ""}`}
+                          disabled={option.disabled}
+                          onClick={() => { activeSetting.onChoose?.(option.value); setSubKey(null) }}
+                        >
+                          <span className="phone-model-sheet-row-copy">
+                            <span className="phone-model-sheet-model-name">
+                              {option.kernelId ? <KernelStatusOf kernels={kernels} id={option.kernelId} /> : null}
+                              {option.icon ? <Icon name={option.icon} /> : null}
+                              <strong>{option.label}</strong>
+                            </span>
+                            {option.caption ? <small className="phone-model-sheet-caption">{option.caption}</small> : null}
+                          </span>
+                        </button>
+                      ))}
+                      {activeSetting.footerAction ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-action={activeSetting.footerAction.action}
+                          className="phone-model-sheet-row"
+                          onClick={activeSetting.footerAction.onClick}
+                        >
+                          <span className="phone-model-sheet-row-copy">
+                            <span className="phone-model-sheet-model-name">
+                              {activeSetting.footerAction.icon ? <Icon name={activeSetting.footerAction.icon} /> : null}
+                              <strong>{activeSetting.footerAction.label}</strong>
+                            </span>
+                            {activeSetting.footerAction.caption ? <small className="phone-model-sheet-caption">{activeSetting.footerAction.caption}</small> : null}
+                          </span>
+                        </button>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              )
+            ) : (
+              <>
+                <div className="phone-model-sheet-card" role="menu" aria-label="Models">
+                  {choices.length === 0 ? (
+                    <span className="phone-model-sheet-empty">No models available</span>
+                  ) : modelGroups.map(group => (
+                    <div key={group.key} className="phone-model-sheet-group" role="group" aria-label={group.label}>
+                      {showModelGroups ? <div className="phone-model-sheet-section-label">{group.label}</div> : null}
+                      {group.items.map(choice => {
+                        const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
+                        return (
+                          <button
+                            key={choice.key}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            data-sheet-model={choice.model}
+                            data-provider={choice.provider}
+                            data-service={choice.serviceId}
+                            data-catalog-id={choice.catalogId}
+                            className={`phone-model-sheet-row${isSelected ? " selected" : ""}`}
+                            onMouseDown={event => event.preventDefault()}
+                            onClick={() => { onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId }); onClose() }}
+                          >
+                            <span className="phone-model-sheet-row-copy">
+                              <span className="phone-model-sheet-model-name">
+                                <ProviderIcon provider={choice.provider} />
+                                <strong>{choice.label}</strong>
+                              </span>
+                              <small className="phone-model-sheet-caption">{modelCaption(choice)}</small>
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ))}
+                </div>
+                {primarySettings.length > 0 ? (
+                  <div className="phone-model-sheet-card">
+                    {primarySettings.map(row => (
+                      <button key={row.key} type="button" className="phone-model-sheet-row" data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
+                        <span>{row.label}</span>
+                        <span className="phone-model-sheet-setting-right"><span className="phone-model-sheet-value">{row.value}</span><Icon name="chevron" /></span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {contextSettings.length > 0 ? (
+                  <div className="phone-model-sheet-card">
+                    {contextSettings.map(row => (
+                      <button key={row.key} type="button" className="phone-model-sheet-row" data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
+                        <span>{row.label}</span>
+                        <span className="phone-model-sheet-setting-right"><span className="phone-model-sheet-value">{row.value}</span><Icon name="chevron" /></span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+        </div>
+      </div>,
+    target,
+  )
+}
+
+function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
+  const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props
+  const kernels = useStore(navigator.kernels)
+  const launches = useStore(navigator.launch)
+  const config = settings.config
+  if (!config) return null
+  const executesOn = config.workerKernelId ?? null
+  const executionRoute = route ?? (executesOn ? { target: kernels.byId[executesOn]?.name ?? executesOn, target_kernel_id: executesOn, via: kernelName, via_kernel_id: agent.kernelId } : undefined)
+  const routeView = executionRouteView(kernels, executionRoute, kernelName, agent.kernelId)
+  const move = config.move ?? null
+  const kChoices = agentMoveChoices({ kernels, homeKernelId: agent.kernelId, homeName: kernelName, executesOn, provider: config.provider, move })
+  const chooseKernel = (value: string) => {
+    if (value === cancelMoveChoice) { void navigator.prompts.cancelMove(agent).catch(error => reportUiError("agent-move.cancel", error)); return }
+    if (value === kChoices.selected) return
+    const destination = value === retryMoveChoice ? move?.destination ?? null : value === agent.kernelId ? null : value as KernelId
+    void navigator.prompts.moveAgent(agent, destination).catch(error => reportUiError("agent-move", error))
+  }
+  const launch = launchOf(launches, agent.kernelId)
+  const workspace = config.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
+  const trees = workspace ? launch.workspaceWorktrees?.[workspace] : undefined
+  const currentTree = trees?.list.find(tree => tree.path === config.worktree)
+  const repository = trees ? trees.list.length > 0 : workspaceLocation?.kind === "branch"
+  const branch = !repository ? null : workspaceLocation?.kind === "branch" ? workspaceLocation.label : currentTree?.branch || currentTree?.label || null
+  const access = accessModeOf(config.mode, config.permission)
+
+  const rows: PhoneSheetSettingRow[] = []
+  if (hasNamedProvider(config.provider)) {
+    const effortChoices = profileChoices(settings.launch, config, "effort")
+    if (effortChoices.length > 0 || config.effort) {
+      rows.push({
+        key: "effort",
+        group: "primary",
+        label: "Effort",
+        value: config.effort || "Default",
+        choices: effortChoices.map(choice => ({ value: choice.value, label: choice.label, selected: choice.value === config.effort || choice.label === config.effort })),
+        onChoose: value => { void settings.chooseField("effort", value) },
+      })
+    }
+    const activeCustomTier = config.serviceTier && config.serviceTier !== "standard" ? config.serviceTier : ""
+    const advertisedTiers = settings.supportsServiceTier && config.model
+      ? serviceTierChoices(settings.launch, { provider: config.provider, accountProfile: config.accountProfile, model: config.model, workerKernelId: config.workerKernelId })
+      : []
+    const tiers = activeCustomTier && !advertisedTiers.some(tier => tier.id === activeCustomTier)
+      ? [...advertisedTiers, { id: activeCustomTier, name: formatServiceTierLabel(advertisedTiers, activeCustomTier), description: settings.supportsServiceTier ? "" : "This machine needs an update before speed tiers can be set" }]
+      : advertisedTiers
+    if (tiers.length > 0 || activeCustomTier) {
+      rows.push({
+        key: "serviceTier",
+        group: "primary",
+        label: "Speed",
+        value: activeCustomTier ? formatServiceTierLabel(tiers, activeCustomTier) : "Standard",
+        choices: [
+          { value: "standard", label: "Standard", caption: "Standard speed", selected: !activeCustomTier },
+          ...tiers.map(tier => ({ value: tier.id, label: tier.name, caption: tier.description || undefined, icon: "bolt", selected: config.serviceTier === tier.id, disabled: !settings.supportsServiceTier })),
+        ],
+        onChoose: tierId => { void settings.chooseServiceTier(tierId) },
+      })
+    }
+  }
+  rows.push({
+    key: "access",
+    group: "primary",
+    label: "Access",
+    value: accessModeLabel(access),
+    choices: accessModeChoices.map(choice => ({ value: choice.value, label: choice.label, icon: accessModeIcon(choice.value as AccessMode), selected: choice.value === access })),
+    onChoose: value => { void settings.chooseField("access", value) },
+  })
+  rows.push({
+    key: "machine",
+    group: "context",
+    label: "Machine",
+    value: routeView.target,
+    choices: kChoices.choices.map(choice => ({
+      value: choice.value,
+      label: choice.label,
+      caption: choice.unavailable,
+      selected: choice.value === kChoices.selected,
+      disabled: Boolean(choice.unavailable),
+      kernelId: kernels.byId[choice.value] ? choice.value : undefined,
+    })),
+    onChoose: chooseKernel,
+  })
+  if (workspace) {
+    rows.push({
+      key: "workspace",
+      group: "context",
+      label: "Workspace",
+      value: baseName(workspace),
+      disabled: working,
+      workspaceEditor: {
+        navigator,
+        kernelId: agent.kernelId,
+        currentPath: workspace,
+        onSelect: (to, create) => {
+          if (to === workspace && !create) return
+          void navigator.prompts.setWorkspace(agent, to, create).catch(error => reportUiError("prompt-workspace.move", error))
+        },
+      },
+    })
+  }
+  if (branch) {
+    const worktreeChoices = profileChoices(settings.launch, config, "worktree")
+    rows.push({
+      key: "worktree",
+      group: "context",
+      label: "Worktree",
+      value: branch,
+      disabled: working || !config.worktree,
+      onOpen: () => settings.warm("worktree"),
+      choices: worktreeChoices.map(choice => ({ value: choice.value, label: choice.label, selected: choice.value === config.worktree || choice.label === branch })),
+      onChoose: value => { void settings.chooseField("worktree", value) },
+    })
+  }
+  if (hasNamedProvider(config.provider)) {
+    const accountChoices = profileChoices(settings.launch, config, "account")
+    rows.push({
+      key: "account",
+      group: "context",
+      label: "Account",
+      value: settings.label("account") ?? config.accountProfile,
+      choices: accountChoices.map(choice => ({ value: choice.value, label: choice.label, selected: choice.value === config.accountProfile || choice.label === settings.label("account") })),
+      onChoose: value => { void settings.chooseField("account", value) },
+    })
+  }
+
+  return (
+    <SheetBody
+      host={host}
+      navigator={navigator}
+      launch={settings.launch}
+      selectedProvider={config.provider}
+      selectedAccount={config.accountProfile}
+      selectedModel={config.model}
+      workerKernelId={config.workerKernelId}
+      settings={props.assistantMode ? rows.filter(row => row.key === "account") : rows}
+      onChooseModel={choice => { void settings.chooseModel(choice) }}
+      onClose={onClose}
+    />
+  )
+}
+
+function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "newRoom" }>) {
+  const { navigator, kernel, selection, change, picked, openNewRoom, host, onClose } = props
+  const kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), providerRegistry = useProviderRegistry()
+  const present = kernel ? kernels.byId[kernel] : undefined
+  const launch = launchOf(launches, (kernel ?? "") as KernelId)
+  const form = useMemo(() => resolveNewRoom({ kernelId: (kernel ?? "") as KernelId, kernelName: present?.name ?? "", launch, alias: "", picks: selection.picks, now: Date.now() }), [kernel, present?.name, present?.machineName, launch, selection.picks, providerRegistry])
+  const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
+  const account = form.rows.find(row => row.key === "account")?.value ?? ""
+  const modelRow = form.rows.find(row => row.key === "model")!
+  const variantRow = form.rows.find(row => row.key === "variant")!
+  const modeRow = form.rows.find(row => row.key === "mode")!
+  const permissionRow = form.rows.find(row => row.key === "permission")!
+  const access = accessModeOf((modeRow.value || "build") as "build" | "plan", (permissionRow.value || "yolo") as "required" | "yolo")
+  const supportsServiceTier = kernelEntrySupportsServiceTier(present)
+  const activeServiceTier = form.create.ready ? form.create.options.serviceTier ?? "" : selection.picks.serviceTier ?? ""
+  const variantOptions = variantRow.options.filter(option => option.value !== "")
+
+  const applyPicks = (picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => {
+    change({ kernel, picks })
+    if (kernel) picked(kernel, picks, field)
+  }
+  const chooseModel = (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => {
+    const sameProvider = choice.provider === provider
+    if (sameProvider && (choice.catalogId === modelRow.value || choice.model === modelRow.value)) return
+    applyPicks({ ...selection.picks, provider: choice.provider, account: sameProvider ? selection.picks.account : undefined, model: choice.catalogId, variant: undefined, serviceTier: undefined })
+  }
+  const chooseServiceTier = (tierId: string) => {
+    const nextTier = !supportsServiceTier && tierId === "standard" ? undefined : tierId || undefined
+    applyPicks({ ...selection.picks, serviceTier: nextTier }, "serviceTier")
+  }
+
+  const rows: PhoneSheetSettingRow[] = []
+  if (variantOptions.length > 0 || variantRow.value) {
+    rows.push({
+      key: "effort",
+      group: "primary",
+      label: "Effort",
+      value: variantRow.value || variantRow.display || "Default",
+      choices: variantOptions.map(option => ({ value: option.value, label: option.label, selected: option.value === variantRow.value })),
+      onChoose: value => applyPicks(pickNewRoomOption(selection.picks, "variant", value, variantRow.value)),
+    })
+  }
+  const activeCustomTier = activeServiceTier && activeServiceTier !== "standard" ? activeServiceTier : ""
+  const advertisedTiers = supportsServiceTier && modelRow.value
+    ? serviceTierChoices(launch, { provider, accountProfile: account, model: modelRow.value })
+    : []
+  const tiers = activeCustomTier && !advertisedTiers.some(tier => tier.id === activeCustomTier)
+    ? [...advertisedTiers, { id: activeCustomTier, name: formatServiceTierLabel(advertisedTiers, activeCustomTier), description: supportsServiceTier ? "" : "This machine needs an update before speed tiers can be set" }]
+    : advertisedTiers
+  const hasServiceTiers = (supportsServiceTier && (tiers.length > 0 || Boolean(activeCustomTier) || Boolean(modelRow.value))) || (!supportsServiceTier && Boolean(activeServiceTier))
+  if (hasServiceTiers) {
+    rows.push({
+      key: "serviceTier",
+      group: "primary",
+      label: "Speed",
+      value: activeServiceTier ? (activeServiceTier === "standard" ? "Standard" : formatServiceTierLabel(tiers, activeServiceTier)) : "Provider default",
+      choices: [
+        ...(supportsServiceTier ? [{ value: "", label: "Provider default", caption: "Inherit provider default speed", selected: !activeServiceTier }] : []),
+        { value: "standard", label: "Standard", caption: "Standard speed", selected: supportsServiceTier ? activeServiceTier === "standard" : !activeCustomTier },
+        ...tiers.map(tier => ({ value: tier.id, label: tier.name, caption: tier.description || undefined, icon: "bolt", selected: activeServiceTier === tier.id, disabled: !supportsServiceTier })),
+      ],
+      onChoose: chooseServiceTier,
+    })
+  }
+  rows.push({
+    key: "access",
+    group: "primary",
+    label: "Access",
+    value: accessModeLabel(access),
+    choices: accessModeChoices.map(choice => ({ value: choice.value, label: choice.label, icon: accessModeIcon(choice.value as AccessMode), selected: choice.value === access })),
+    onChoose: value => { const next = accessModeConfig(value as AccessMode); applyPicks({ ...selection.picks, mode: next.mode, permission: next.permission }) },
+  })
+  const workspaceRow = form.rows.find(row => row.key === "workspace")!
+  rows.push({
+    key: "workspace",
+    group: "context",
+    label: "Workspace",
+    value: workspaceRow.display === null ? workspaceRow.label : baseName(workspaceRow.display),
+    onAction: openNewRoom,
+  })
+  const worktreeRow = form.rows.find(row => row.key === "worktree")!
+  if (worktreeRow.display === null || worktreeRow.options.length > 0) {
+    rows.push({
+      key: "worktree",
+      group: "context",
+      label: "Worktree",
+      value: worktreeRow.display === null ? worktreeRow.label : worktreeRow.display,
+      disabled: !worktreeRow.options.length,
+      choices: worktreeRow.options.map(option => ({ value: option.value, label: option.label, selected: option.value === worktreeRow.value })),
+      onChoose: value => applyPicks(pickNewRoomOption(selection.picks, "worktree", value, worktreeRow.value)),
+    })
+  }
+  const accountRow = form.rows.find(row => row.key === "account")!
+  if (accountRow.display === null || accountRow.options.length > 0) {
+    rows.push({
+      key: "account",
+      group: "context",
+      label: "Account",
+      value: accountRow.display === null ? accountRow.label : accountRow.display,
+      disabled: !accountRow.options.length,
+      choices: accountRow.options.map(option => ({ value: option.value, label: option.label, selected: option.value === accountRow.value })),
+      onChoose: value => applyPicks(pickNewRoomOption(selection.picks, "account", value, accountRow.value)),
+    })
+  }
+
+  return (
+    <SheetBody
+      host={host}
+      navigator={navigator}
+      launch={launch}
+      selectedProvider={provider}
+      selectedAccount={account}
+      selectedModel={modelRow.value}
+      settings={props.assistantMode ? rows.filter(row => row.key === "account") : rows}
+      onChooseModel={chooseModel}
+      onClose={onClose}
+    />
+  )
+}
+
+export default function PhoneModelSheet(props: PhoneModelSheetProps) {
+  return props.mode === "room" ? <RoomSheet {...props} /> : <NewRoomSheet {...props} />
+}
+
+warmHeadStyle("phone-model-sheet", phoneModelSheetStyles)

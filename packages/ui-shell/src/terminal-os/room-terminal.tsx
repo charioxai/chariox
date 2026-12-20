@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { PhoneTerminalKeys } from "./phone-terminal-keys.js"
+import { phoneTerminalStyles } from "./phone-terminal-styles.js"
+import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
+import { useServiceHistory } from "./programs/use-service-history.js"
+import { claimFocus } from "./claim-focus.js"
+import { kernelTerminalsResource, listedKernels, type KernelId, type KernelLinkStatus, type Navigator, type OutlineKernel, type RoomAgent } from "@chariox/terminal-domain"
+import { terminalLinkLine } from "./room-terminal-link-line.js"
+import { useStore } from "./use-store.js"
+import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
+import type { RoomTerminalTarget } from "@chariox/kernel-client/room-terminal"
+import { TabText } from "../kernel-browser/tab-text.js"
+import {
+  isPhoneKeyboardActive,
+  notifyBrowserKeyboardTap,
+  registerBrowserKeyboardTarget,
+  subscribePhoneKeyboardActive,
+  type BrowserKeyboardTarget,
+} from "../kernel-browser/phone-keyboard-sink.js"
+import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { Icon } from "./icon.js"
+import { roomAgentLine } from "./room-agent-line.js"
+import { RoomRoute, type RoomMachine } from "./room-machine.js"
+import { holdRoomBrowserLink } from "./room-browser-link.js"
+import { loadRoomTerminalEmulator, type RoomTerminalEmulator } from "./room-terminal-emulator.js"
+import { RoomTerminalList, refusalText } from "./room-terminal-list.js"
+import { RoomTerminalSession } from "./room-terminal-session.js"
+import { useMenuKeys } from "./use-choice-menu.js"
+
+/** The terminals a view shows: a Room's, or with no Room the kernel's own. */
+const terminalTarget = (roomId: string | null): RoomTerminalTarget => roomId === null ? { kernelTerminal: true } : { sessionId: roomId }
+
+/** Until the screen has a size, a terminal opens at what fits the view's box with the screen's glyph cell. */
+const guessedSize = (box: HTMLElement | null) => ({ cols: Math.max(20, Math.floor(((box?.clientWidth ?? 0) - 16) / 7.2) || 80), rows: Math.max(5, Math.floor(((box?.clientHeight ?? 0) - 16) / 14.4) || 24) })
+
+/** The most terminals the kernel keeps for one Room; it refuses a seventeenth. */
+const maxTerminals = 16
+
+/** A failure goes to the log; a refusal also goes to the pane, in the kernel's own words (see `refusalText`). */
+const logFailure = (what: string) => (error: unknown) => console.warn(`The kernel did not ${what}`, error instanceof Error ? error.message : String(error))
+
+/** Why a terminal ended, in one or two words. */
+const endedWord = (status: RoomTerminalSummary["status"]) => {
+  if (status.state !== "ended") return ""
+  switch (status.outcome.reason) {
+    case "kernel_restarted": return "Machine restarted"
+    case "program_exited": return "Program exited"
+    case "memory_limit": return "Memory limit reached"
+    case "outside_end": return "Stopped"
+  }
+}
+
+/** The agent whose program runs in the terminal, in the shape a Browser tab uses for its agent. */
+const drivingAgent = (terminal: RoomTerminalSummary, agents: readonly RoomAgent[]) => {
+  if (terminal.driver.state !== "busy" || terminal.driver.driven_by.kind !== "agent") return undefined
+  const id = terminal.driver.driven_by.agent_id
+  return { actor_id: `agent:${id}`, display_label: agents.find(agent => agent.id === id)?.name ?? id }
+}
+
+const hideCursor = new TextEncoder().encode("\x1b[?25l")
+
+type Link = { readonly client: RoomBrowserClient | null }
+
+/** The Room's Terminal view: the Room's terminals as tabs, the active one drawn by a terminal emulator. */
+export default function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null }) {
+  const clientRef = useRef<RoomBrowserClient | null>(null)
+  const [list, setList] = useState<RoomTerminalList | null>(null)
+  useEffect(() => {
+    const created = new RoomTerminalList({ client: () => clientRef.current, target: terminalTarget(roomId) })
+    const held = holdRoomBrowserLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client) void created.refresh() })
+    setList(created)
+    created.start()
+    return () => { held.close(); created.stop(); clientRef.current = null; setList(null) }
+  }, [host, kernelId, roomId])
+  if (!list) return null
+  return <TerminalTabs offlineLine={offlineLine} visible={visible} list={list} clientRef={clientRef} roomId={roomId} agents={agents} selectedAgent={selectedAgent} machineOf={machineOf} />
+}
+
+function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
+  const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
+  const [chosen, setChosen] = useState<string | null>(null)
+  const phone = useCompact()
+  const [choosing, setChoosing] = useState(false)
+  const screens = useRef<HTMLDivElement>(null)
+  const agentLine = useMemo(() => roomAgentLine(agents), [agents])
+  const terminals = state.terminals
+  const canOpen = terminals.length < maxTerminals
+  // The view opens on a shell that runs: an ended terminal first in the list must not take the keys while others run. Once picked, the pick stays until the person chooses another.
+  const firstShown = terminals.find(terminal => terminal.status.state === "running") ?? terminals[0]
+  const active = terminals.find(terminal => terminal.terminal_id === chosen) ?? firstShown
+  const { back, forward } = useServiceHistory(active?.terminal_id ?? null, (a, b) => a === b, setChosen, id => terminals.some(terminal => terminal.terminal_id === id))
+  useEffect(() => { if (chosen === null && state.loaded && firstShown) setChosen(firstShown.terminal_id) }, [chosen, state.loaded, firstShown?.terminal_id])
+  const opening = useRef(false)
+  // What the kernel said to the last New terminal it refused; the next one that opens clears it.
+  const [openRefusal, setOpenRefusal] = useState<string | null>(null)
+  const refusals = [openRefusal ?? state.refusal, ...state.notices].filter((text): text is string => text !== null)
+  // A list the kernel refused says nothing of the agents' machines: the way on is the Room's own kernel, whatever agent is selected.
+  const recovering = state.refusal !== null
+  // A terminal whose program still runs is closed only after the user says so; the question is the Desk delete confirmation.
+  const [asking, setAsking] = useState<string | null>(null)
+  const confirmation = useRef<HTMLDivElement>(null)
+  const tabStrip = useRef<HTMLDivElement>(null)
+  // Many tabs scroll in the strip, as the Browser's do; the shown one is kept in view.
+  useEffect(() => { tabStrip.current?.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [active?.terminal_id, terminals.length])
+  const dismiss = useCallback(() => setAsking(null), [])
+  useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
+  const closeTerminal = async (id: string) => {
+    // The list is up to three seconds old; a program started since then still counts.
+    await list.refresh()
+    const current = list.state.terminals.find(terminal => terminal.terminal_id === id)
+    if (current?.status.state === "running" && current.driver.state === "busy") setAsking(id)
+    else await list.close(id)
+  }
+  const asked = terminals.find(terminal => terminal.terminal_id === asking)
+  // A new terminal opens on the machine of the agent selected in the Room; an agent without a machine of its own leaves it on the Room's kernel.
+  const hostMachine = selectedAgent ? machineOf(selectedAgent) : null
+  const canOpenHere = state.loaded && canOpen && (recovering || hostMachine?.reachable !== false)
+  const openTerminal = () => {
+    if (opening.current) return
+    opening.current = true
+    void list.open(guessedSize(screens.current), !recovering && hostMachine && selectedAgent ? selectedAgent : undefined).then(opened => { if (opened) { setOpenRefusal(null); setChosen(opened.terminal_id); setChoosing(false) } }, error => { setOpenRefusal(refusalText(error)); logFailure("open a Room terminal")(error) }).finally(() => { opening.current = false })
+  }
+  // A Room whose view is opened for the first time starts with one shell, in the project folder.
+  const started = useRef(false)
+  useEffect(() => {
+    // A list the kernel refused, or one that could not ask a machine, may hide terminals that exist: the person chooses + instead of a second shell opening by itself.
+    if (!state.loaded || started.current || state.refusal !== null || state.notices.length > 0) return
+    started.current = true
+    if (terminals.length === 0) openTerminal()
+    // No ended shell is left alone on screen: the first view opens a new one when every one the kernel kept has ended (a restart ends them all), and the ended ones stay as tabs.
+    else if (terminals.every(terminal => terminal.status.state === "ended")) openTerminal()
+  })
+  const sessions = <header className="workspace-related-header room-view-header">
+      <div ref={tabStrip} className="room-view-tabs" role="tablist" aria-label="Terminals">
+        {terminals.map(terminal => {
+          const id = terminal.terminal_id
+          const machine = terminal.host_agent ? machineOf(terminal.host_agent) : null
+          return <div key={id} className={`window-tab${id === active?.terminal_id ? " active" : ""}`} role="presentation">
+            <button type="button" className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
+              <Icon name="code" /><TabText label={terminal.title} agent={drivingAgent(terminal, agents)} agentLine={agentLine} />{machine ? <RoomRoute machine={machine} /> : null}
+            </button>
+            {terminals.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id).catch(logFailure("close a Room terminal")) }}><Icon name="close" /></button> : null}
+          </div>
+        })}
+      </div>
+      <span className="room-view-header-actions">{canOpen ? <button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button> : null}</span>
+    </header>
+  const confirm = asked ? <div ref={confirmation} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm closing ${asked.title}`}>
+        <span><strong>Close {asked.title}?</strong><small>A program is still running.</small></span>
+        <span className="dialog-actions">
+          <button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button>
+          <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void list.close(asked.terminal_id).catch(logFailure("close a Room terminal")) }}>Close</button>
+        </span>
+      </div> : null
+  return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
+    {phone ? <>
+      <style>{phoneTerminalStyles}</style>
+      <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button>
+      <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
+      <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
+      {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
+    </> : sessions}
+    <div ref={screens} className="room-terminal-screens">
+      {terminals.map(terminal => <TerminalScreen key={terminal.terminal_id} terminal={terminal} roomId={roomId} clientRef={clientRef} tabs={list} phone={phone} shown={visible && terminal.terminal_id === active?.terminal_id} />)}
+      {phone && asked && visible ? <Overlay label={`Close ${asked.title}`} className="phone-terminal-confirm" onClose={dismiss}>{confirm}</Overlay> : confirm}
+    </div>
+    {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
+      <span className="work-kind">Refused</span><span className="work-copy" data-terminal-refusal data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
+    </article>)}</section> : null}
+    {offlineLine && terminals.length === 0 ? <section className="agent-work-stack" aria-label="Machine offline"><article className="agent-work-item">
+      <span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
+    </article></section> : state.loadFailed ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
+      <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
+      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></button></span>
+    </article></section> : null}
+    {active && active.status.state === "ended" ? <section className="agent-work-stack" aria-label="Terminal state"><article className="agent-work-item">
+      <span className="work-kind">Ended</span><span className="work-copy" data-tooltip={active.status.description || undefined} data-tooltip-overflow={active.status.description === endedWord(active.status) ? "span" : undefined}><span>{endedWord(active.status)}</span></span>
+      <span className="work-actions">{canOpen ? <button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button> : null}</span>
+    </article></section> : null}
+  </section>
+}
+
+/** One terminal's screen. It stays mounted, laid out at the view's size but not painted, while another tab shows: switching back never redraws from nothing, and rows drawn while it was away are never cut off by a later fit. */
+function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
+  // The emulator measures the box it opens in, so that box carries no padding of its own: the screen's inset is the surface's offset.
+  const surface = useRef<HTMLDivElement>(null)
+  const emulator = useRef<RoomTerminalEmulator | null>(null)
+  const session = useRef<RoomTerminalSession | null>(null)
+  const [ctrl, setCtrl] = useState(false)
+  const control = useRef(false)
+  const arm = (value: boolean) => { control.current = value; setCtrl(value) }
+  const input = (data: Uint8Array) => {
+    if (!latest.current.shown || latest.current.terminal.status.state === "ended") return
+    if (control.current) {
+      arm(false)
+      const key = data[0] ?? 0
+      if (data.length === 1) {
+        if (key === 32) data = Uint8Array.of(0)
+        else if (key === 63) data = Uint8Array.of(127)
+        else if (key >= 64 && key < 127) data = Uint8Array.of(key & 31)
+      }
+    }
+    session.current?.input(data)
+  }
+  useEffect(() => { if (!shown || !phone) arm(false) }, [shown, phone])
+  const stopClaiming = useRef(() => {})
+  const latest = useRef({ shown, terminal })
+  latest.current = { shown, terminal }
+  // Showing a screen says its size to the kernel again, even when it is the size sent last: another client may have changed it since.
+  const fit = (force = false) => {
+    const size = emulator.current?.fit()
+    // The kernel refuses a size, like keys, for a terminal that has ended: the pane keeps what it drew.
+    if (size && latest.current.terminal.status.state !== "ended") session.current?.resize(size.cols, size.rows, force)
+  }
+  useEffect(() => {
+    let disposed = false
+    let stopObserving = () => {}
+    void loadRoomTerminalEmulator().then(create => {
+      if (disposed || !surface.current) return
+      const element = surface.current
+      const made = create(element, { onInput: input, onResize: (cols, rows) => { if (latest.current.terminal.status.state !== "ended") session.current?.resize(cols, rows) } })
+      emulator.current = made
+      const encoder = new TextEncoder()
+      const textarea = element.querySelector<HTMLTextAreaElement>("textarea")
+      let unregisterKeyboard = () => {}
+      if (textarea) {
+        const syncInputMode = () => {
+          if (isPhoneKeyboardActive()) textarea.setAttribute("inputmode", "none")
+          else textarea.removeAttribute("inputmode")
+        }
+        syncInputMode()
+        const stopActive = subscribePhoneKeyboardActive(syncInputMode)
+        const target: BrowserKeyboardTarget = {
+          element: textarea,
+          sendText: text => { input(encoder.encode(text)) },
+          sendKey: key => {
+            if (key === "Backspace") input(Uint8Array.of(0x7f))
+            else if (key === "Enter") input(Uint8Array.of(0x0d))
+            else if (key === "Escape") input(Uint8Array.of(0x1b))
+            else if (key === "Tab") input(Uint8Array.of(0x09))
+          },
+          isConnected: () => textarea.isConnected,
+        }
+        const unregisterTarget = registerBrowserKeyboardTarget(textarea, target)
+        const onPointerDown = () => { if (isPhoneKeyboardActive()) notifyBrowserKeyboardTap(target) }
+        element.addEventListener("pointerdown", onPointerDown, true)
+        unregisterKeyboard = () => {
+          element.removeEventListener("pointerdown", onPointerDown, true)
+          stopActive()
+          unregisterTarget()
+          textarea.removeAttribute("inputmode")
+        }
+      }
+      session.current = new RoomTerminalSession({
+        client: async () => { const client = clientRef.current; if (!client) throw new Error("No machine link."); return client },
+        target: roomId !== null && terminal.host_agent ? { sessionId: roomId, hostAgent: terminal.host_agent } : terminalTarget(roomId),
+        terminalId: terminal.terminal_id, screen: made.screen,
+        // An ended terminal shows what it last drew, without a cursor waiting for keys.
+        onSummary: summary => { if (summary.status.state === "ended") void made.screen.write(hideCursor) },
+        tabs,
+      })
+      const syncVisibility = () => session.current?.setVisible(latest.current.shown && element.ownerDocument.visibilityState !== "hidden")
+      syncVisibility()
+      element.ownerDocument.addEventListener("visibilitychange", syncVisibility)
+      session.current.start()
+      const view = element.ownerDocument.defaultView!
+      const sized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => fit()) : null
+      sized?.observe(element)
+      const themed = new view.MutationObserver(() => made.applyTheme())
+      const shell = element.closest(".terminal-os") ?? document.documentElement
+      for (const target of new Set([shell, document.documentElement])) themed.observe(target, { attributes: true })
+      stopObserving = () => { unregisterKeyboard(); sized?.disconnect(); themed.disconnect(); element.ownerDocument.removeEventListener("visibilitychange", syncVisibility) }
+      fit(latest.current.shown)
+      if (latest.current.shown) stopClaiming.current = claimFocus(() => made.focus(), element)
+    }, () => {})
+    return () => { disposed = true; stopClaiming.current(); stopObserving(); session.current?.stop(); emulator.current?.dispose(); session.current = null; emulator.current = null }
+  }, [terminal.terminal_id, roomId])
+  useEffect(() => {
+    session.current?.setVisible(shown && surface.current?.ownerDocument.visibilityState !== "hidden")
+    if (!shown || !emulator.current) return
+    emulator.current.applyTheme()
+    fit(true)
+    stopClaiming.current()
+    stopClaiming.current = claimFocus(() => emulator.current?.focus(), surface.current!)
+  }, [shown])
+  return <div className="agent-terminal terminal-screen" data-room-terminal-screen={terminal.terminal_id} role="log" aria-label={`${terminal.title} terminal`} hidden={!shown}><div ref={surface} className="room-terminal-surface" />
+    {phone && shown && terminal.status.state === "running" && <PhoneTerminalKeys ctrl={ctrl} toggle={() => { arm(!control.current); emulator.current?.focus() }} pressKey={text => { arm(false); input(new TextEncoder().encode(text)); emulator.current?.focus() }} />}
+  </div>
+}
+
+interface KernelTerminalPool {
+  readonly kernelId: KernelId
+  readonly list: RoomTerminalList
+  readonly clientRef: { current: RoomBrowserClient | null }
+  readonly close: () => void
+}
+
+const terminalMinProtocol = 1012
+const needsTerminalUpdate = (link: KernelLinkStatus | null | undefined) => link?.state === "ready" && typeof link.protocol === "number" && link.protocol < terminalMinProtocol
+
+/**
+ * The Terminal program: the terminals of the selected machine. The terminals of every other machine stay
+ * listed in the background, so choosing that machine in the top bar shows them at once; they keep running on their machines either way.
+ */
+export function MachineTerminal({ navigator, host, selected, kernels: inventory, visible = true }: { readonly navigator: Navigator; readonly host: RoomBrowserHost; readonly selected: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly visible?: boolean }) {
+  const kernelState = useStore(navigator.kernels)
+  // Only the machines a person can choose hold terminals: an offline, stopped or stale kernel is not asked, defaulted to or counted.
+  const kernels = useMemo(() => listedKernels(inventory).filter(kernel => kernel.availability.listed), [inventory])
+  const pools = useRef(new Map<KernelId, KernelTerminalPool>())
+  const [, bump] = useState(0)
+  const [chosen, setChosen] = useState<string | null>(null)
+  const [openRefusal, setOpenRefusal] = useState<string | null>(null)
+  const [asking, setAsking] = useState<string | null>(null)
+  const phone = useCompact()
+  const [choosing, setChoosing] = useState(false)
+  const screens = useRef<HTMLDivElement>(null)
+  const tabStrip = useRef<HTMLDivElement>(null)
+  const confirmation = useRef<HTMLDivElement>(null)
+  const opening = useRef(false)
+  const started = useRef(new Set<KernelId>())
+
+  const rememberedOf = (kernelId: KernelId): readonly RoomTerminalSummary[] => {
+    const view = navigator.data?.view(kernelTerminalsResource, kernelId, undefined)
+    return view?.state === "data" ? view.data : []
+  }
+
+  const kernelIds = kernels.map(k => k.id).join("\n")
+  const outdatedKey = inventory.map(k => `${k.id}:${needsTerminalUpdate(kernelState.byId[k.id]?.link) ? 1 : 0}`).join("\n")
+  useEffect(() => {
+    const usable = (kernel: OutlineKernel) => !needsTerminalUpdate(kernelState.byId[kernel.id]?.link)
+    // A machine whose terminals the window holds keeps them while it cannot be chosen (asleep, unreachable): its tabs, screens and
+    // footer stay with what they last showed (UI rule 6). They go only when it leaves the person's machines or needs an update.
+    // A machine dropped before it showed any terminal has nothing to keep: it goes like one never reached.
+    const listed = new Set(kernels.map(k => k.id))
+    const kept = new Set(inventory.filter(usable).map(k => k.id))
+    for (const [id, pool] of [...pools.current.entries()]) {
+      if (!kept.has(id) || !listed.has(id) && pool.list.state.terminals.length === 0) { pool.close(); pools.current.delete(id) }
+    }
+    for (const id of kernels.filter(usable).map(k => k.id)) {
+      if (pools.current.has(id)) continue
+      const clientRef: { current: RoomBrowserClient | null } = { current: null }
+      const list = new RoomTerminalList({
+        client: () => clientRef.current,
+        target: terminalTarget(null),
+        initial: rememberedOf(id),
+        onTerminals: terminals => { navigator.data?.put(kernelTerminalsResource, id, undefined, terminals) },
+      })
+      const unsub = list.subscribe(() => bump(v => v + 1))
+      const held = holdRoomBrowserLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client) void list.refresh() })
+      list.start()
+      pools.current.set(id, { kernelId: id, list, clientRef, close: () => { unsub(); held.close(); list.stop(); clientRef.current = null } })
+    }
+    bump(v => v + 1)
+  }, [host, navigator, kernelIds, outdatedKey])
+  useEffect(() => {
+    const store = navigator.data
+    if (!store) return
+    return store.subscribe(() => {
+      for (const [id, pool] of pools.current.entries()) pool.list.seed(rememberedOf(id))
+      bump(v => v + 1)
+    })
+  }, [navigator])
+  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(); pools.current.clear() }, [])
+
+  // Only the selected machine's terminals are shown, falling back to remembered terminals before its pool attaches.
+  const pool = selected ? pools.current.get(selected.id) : undefined
+  const selectedTerminals = selected ? (pool ? pool.list.state.terminals : rememberedOf(selected.id)) : []
+  const entries = selected ? selectedTerminals.map(terminal => ({ key: `${selected.id}:${terminal.terminal_id}`, kernel: selected, terminal, pool: pool ?? null })) : []
+  const firstShown = entries.find(entry => entry.terminal.status.state === "running") ?? entries[0]
+  const active = entries.find(entry => entry.key === chosen) ?? firstShown
+  const { back, forward } = useServiceHistory(active?.key ?? null, (a, b) => a === b, setChosen, key => entries.some(entry => entry.key === key))
+  useEffect(() => { if (chosen === null && firstShown) setChosen(firstShown.key) }, [chosen, firstShown?.key])
+  useEffect(() => { tabStrip.current?.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [active?.key, entries.length])
+
+  const footerLink = selected ? kernelState.byId[selected.id]?.link : undefined
+  const footerOutdated = needsTerminalUpdate(footerLink)
+  const offlineLine = footerOutdated ? "Update Chariox on this machine to use its terminals." : terminalLinkLine(footerLink)
+
+  const openOnKernel = (kernelId: KernelId) => {
+    const pool = pools.current.get(kernelId)
+    if (!pool || opening.current) return
+    if (pool.list.state.terminals.length >= maxTerminals) { setOpenRefusal(`This machine already has ${maxTerminals} terminals; close one first.`); return }
+    opening.current = true
+    void pool.list.open(guessedSize(screens.current)).then(opened => {
+      if (opened) { setOpenRefusal(null); setChosen(`${kernelId}:${opened.terminal_id}`); setChoosing(false) }
+    }, error => {
+      setOpenRefusal(refusalText(error)); logFailure("open a kernel terminal")(error)
+    }).finally(() => { opening.current = false })
+  }
+
+  useEffect(() => {
+    if (!selected || started.current.has(selected.id)) return
+    if (!pool || !pool.list.state.loaded || pool.list.state.refusal !== null || pool.list.state.notices.length > 0) return
+    // A machine gets its first shell once, the first time its list has answered and holds no running terminal.
+    started.current.add(selected.id)
+    if (entries.length === 0 || entries.every(entry => entry.terminal.status.state === "ended")) openOnKernel(selected.id)
+  })
+
+  const dismiss = useCallback(() => setAsking(null), [])
+  useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
+  const closeEntry = async (entry: (typeof entries)[number]) => {
+    if (!entry.pool) return
+    await entry.pool.list.refresh()
+    const current = entry.pool.list.state.terminals.find(t => t.terminal_id === entry.terminal.terminal_id)
+    if (current?.status.state === "running" && current.driver.state === "busy") setAsking(entry.key)
+    else await entry.pool.list.close(entry.terminal.terminal_id)
+  }
+  const asked = entries.find(entry => entry.key === asking)
+  const refusals = [openRefusal, ...kernels.flatMap(k => { const st = pools.current.get(k.id)?.list.state; return st ? [st.refusal, ...st.notices] : [] })].filter((text): text is string => text !== null)
+  const canOpen = !!pool && pool.list.state.loaded && pool.list.state.terminals.length < maxTerminals
+
+  const sessions = <header className="workspace-related-header room-view-header">
+    <div ref={tabStrip} className="room-view-tabs" role="tablist" aria-label="Terminals">
+      {entries.map(entry => {
+        const id = entry.terminal.terminal_id
+        return <div key={entry.key} className={`window-tab${entry.key === active?.key ? " active" : ""}`} role="presentation">
+          <button type="button" className="window-tab-main" role="tab" aria-selected={entry.key === active?.key} data-terminal-tab={id} data-terminal-kernel={entry.kernel.id}
+            data-tooltip={entry.terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span"
+            onClick={() => { setChosen(entry.key); setChoosing(false) }}>
+            <Icon name="code" /><TabText label={entry.terminal.title} agent={undefined} agentLine={undefined} />
+          </button>
+          {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry).catch(logFailure("close a kernel terminal")) }}><Icon name="close" /></button> : null}
+        </div>
+      })}
+    </div>
+    <span className="room-view-header-actions">
+      <button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpen} onClick={() => { if (selected) openOnKernel(selected.id) }}><Icon name="plus" /></button>
+    </span>
+  </header>
+
+  const confirm = asked ? <div ref={confirmation} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm closing ${asked.terminal.title}`}>
+    <span><strong>Close {asked.terminal.title}?</strong><small>A program is still running.</small></span>
+    <span className="dialog-actions">
+      <button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button>
+      <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void asked.pool?.list.close(asked.terminal.terminal_id).catch(logFailure("close a kernel terminal")) }}>Close</button>
+    </span>
+  </div> : null
+
+  return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Terminal">
+    {phone ? <>
+      <style>{phoneTerminalStyles}</style>
+      <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.terminal.title ?? "Terminals"}</span></button>
+      <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
+      <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
+      {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
+    </> : sessions}
+    <div ref={screens} className="room-terminal-screens">
+      {entries.map(entry => entry.pool ? <TerminalScreen key={entry.key} terminal={entry.terminal} roomId={null} clientRef={entry.pool.clientRef} tabs={entry.pool.list} phone={phone} shown={visible && entry.key === active?.key} /> : null)}
+      {phone && asked && visible ? <Overlay label={`Close ${asked.terminal.title}`} className="phone-terminal-confirm" onClose={dismiss}>{confirm}</Overlay> : confirm}
+    </div>
+    {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
+      <span className="work-kind">Refused</span><span className="work-copy" data-terminal-refusal data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
+    </article>)}</section> : null}
+    {offlineLine && entries.length === 0 ? <section className="agent-work-stack" aria-label="Machine offline"><article className="agent-work-item">
+      <span className="work-kind">{footerOutdated ? "Update" : "Offline"}</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
+    </article></section> : pool?.list.state.loadFailed && entries.length === 0 ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
+      <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
+      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void pool?.list.refresh()}><Icon name="return" /></button></span>
+    </article></section> : null}
+    {active && active.terminal.status.state === "ended" ? <section className="agent-work-stack" aria-label="Terminal state"><article className="agent-work-item">
+      <span className="work-kind">Ended</span><span className="work-copy" data-tooltip={active.terminal.status.description || undefined} data-tooltip-overflow={active.terminal.status.description === endedWord(active.terminal.status) ? "span" : undefined}><span>{endedWord(active.terminal.status)}</span></span>
+      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" onClick={() => openOnKernel(active.kernel.id)}><Icon name="plus" /></button></span>
+    </article></section> : null}
+  </section>
+}

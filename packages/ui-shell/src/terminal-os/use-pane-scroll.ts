@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { paneScrollState, paneScrollUpdate, promptAbove, reservedTurnSpace, type PaneScrollState } from "@chariox/terminal-os-model"
+
+/** Dispatched on the pane by a control inside the transcript that scrolls it for the person (Alt+Arrow between prompts, Find): their navigation, as much as a wheel turn. */
+export const PANE_NAVIGATE = "pane-navigate"
+
+/** Dispatched from a row a person opens or closes in the transcript, before it changes: their navigation, which keeps that row where it is on screen. */
+export const PANE_DISCLOSE = "pane-disclose"
+
+/** Tells the pane holding `row` that the person opens or closes it; called before the row changes. */
+export function disclose(row: HTMLElement) {
+  const view = row.ownerDocument.defaultView
+  if (view) row.dispatchEvent(new view.CustomEvent(PANE_DISCLOSE, { bubbles: true, detail: row }))
+}
+
+/**
+ * Dispatched on a pane, or inside it, to draw its whole transcript now. A newly opened pane draws its newest turn's tail first and the
+ * rest over the next frames; find, keyboard navigation and copy need every turn in the DOM. `detail.sync === false` (from inside a React
+ * effect, where React cannot flush) draws it with the next commit instead of at once.
+ */
+export const PANE_COMPLETE = "pane-complete"
+export function completePane(element: Element | null | undefined, sync = true) {
+  const view = element?.ownerDocument.defaultView
+  if (element && view) element.dispatchEvent(new view.CustomEvent(PANE_COMPLETE, { bubbles: true, detail: { sync } }))
+}
+
+/** Within this many pixels of the content's end the reader counts as being at the end. */
+export const END_GAP = 24
+
+/** Whether the pane has a box to scroll: hidden (display: none, under a fullscreen view, a Room kept mounted behind another), squeezed to nothing, or in a page that is in the background, it has none. */
+export const hasLayout = (pane: HTMLElement) => pane.clientHeight > 0 && pane.clientWidth > 0 && pane.ownerDocument.visibilityState !== "hidden"
+
+const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "])
+
+/**
+ * A pane keeps the reader's place; only their own scroll can opt back into following.
+ * `onlyTurn`: the conversation is this one turn and nothing older. Only that first prompt is scrolled to the top of the pane; later prompts leave the scroll as it is.
+ */
+export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: string, turnId: string | undefined, live: boolean, outputRevision = revision, onlyTurn = false, atTop?: () => void, trackLayout = true) {
+  const state = useRef(paneScrollState())
+  const [display, setDisplay] = useState<PaneScrollState & { away: boolean; scrolled: boolean; awayStart: boolean; laidOut: boolean }>({ ...state.current, away: false, scrolled: false, awayStart: false, laidOut: false })
+  const previous = useRef({ outputRevision, turnId, live })
+  const mounted = useRef(false)
+  const intent = useRef(-Infinity)
+  const scrollingUntil = useRef(-Infinity)
+  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
+  const anchorUntil = useRef(-Infinity)
+  const sentPrompt = useRef<{ element: HTMLElement; top: number; stay?: boolean } | null>(null)
+  // The send scroll unfollowed the first turn and the person has not scrolled away from its end since: the chat follows again once the end is in view after it settled.
+  const resumeAtEnd = useRef(false)
+  // Whether the reader was at the end when the pane last settled: output that arrives in one burst moves the end before the next check.
+  const wasAtEnd = useRef(false)
+  // The person has scrolled this pane since it mounted: a place saved by an earlier visit no longer applies.
+  const touched = useRef(false)
+  const held = useRef<{ where: () => number | null; until: number } | null>(null)
+  // Called whenever the reader navigates the pane (scroll gestures, keys, the jump buttons): what the pane saved of their place no longer applies.
+  const moved = useRef<(() => void) | null>(null)
+  const topTurn = useRef<string | undefined>(undefined)
+  const stayed = useRef(false)
+  const reserveHeight = useRef("")
+  // Where the reader last scrolled up from; while set, being near the end is not being at the end.
+  const upFrom = useRef<number | null>(null)
+  const reduced = () => area.current?.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+  const remember = () => {
+    if (Date.now() < anchorUntil.current && anchor.current?.element.isConnected) return
+    const pane = area.current
+    if (!pane) return
+    const top = pane.getBoundingClientRect().top
+    // A turn wholly above the pane holds no anchor, and reading a box inside a turn the browser skips (content-visibility) would lay it out.
+    const above = (item: HTMLElement) => (item.closest<HTMLElement>(".ap-turn")?.getBoundingClientRect().bottom ?? Infinity) <= top + 32
+    const element = [...pane.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")].find(item => !above(item) && item.getBoundingClientRect().bottom > top + 32 && item.getBoundingClientRect().top >= top)
+    anchor.current = element ? { element, top: element.getBoundingClientRect().top } : null
+  }
+  const publish = () => {
+    const pane = area.current
+    if (!pane) return
+    // The send scroll passes through the history on its way to the new prompt; that is not the reader leaving the latest turn.
+    wasAtEnd.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight <= END_GAP
+    // A pane following its end is about to be there; the jump button is for a reader who has left it.
+    const away = !sentPrompt.current && !wasAtEnd.current && !state.current.following
+    const unread = state.current.unread
+    // Nothing is above the viewport once the first prompt starts at its top (the send scroll leaves it a few pixels past it).
+    // At the end of the chat neither jump button shows: they are for a reader who has left the latest output.
+    const first = away ? pane.querySelector<HTMLElement>("[data-turn-prompt]") : null
+    const awayStart = first !== null && (first.closest<HTMLElement>(".ap-turn") ?? first).getBoundingClientRect().top - pane.getBoundingClientRect().top < -16
+    const scrolled = pane.scrollTop > 0
+    const laidOut = trackLayout ? hasLayout(pane) : false
+    setDisplay(old => old.following === state.current.following && old.unread === unread && old.away === away && old.scrolled === scrolled && old.awayStart === awayStart && old.laidOut === laidOut ? old : { ...state.current, unread, away, scrolled, awayStart, laidOut })
+  }
+  // Whether the new prompt's turn is already near the top of the pane, decided once per send: it then stays where it is, and
+  // no space is reserved under it, since nothing has to scroll it up.
+  const stays = () => {
+    const pane = area.current, target = sentPrompt.current
+    if (!pane || !target?.element.isConnected) return stayed.current
+    if (target.stay === undefined) {
+      const turn = target.element.closest<HTMLElement>(".ap-turn") ?? target.element
+      const offset = turn.getBoundingClientRect().top - pane.getBoundingClientRect().top
+      target.stay = stayed.current = offset >= 0 && offset < pane.clientHeight / 3
+    }
+    return target.stay
+  }
+  // The send scroll heads for the new prompt's turn; the Room may re-read the turns above it meanwhile, so it follows the turn.
+  // It measures the turn, so the prompt lands whole under the pane's top edge.
+  // A turn already near the top of the pane stays where it is, its prompt whole.
+  const aim = () => {
+    const pane = area.current, target = sentPrompt.current
+    if (!pane || !target?.element.isConnected) return
+    if (stays()) return
+    const turn = target.element.closest<HTMLElement>(".ap-turn") ?? target.element
+    const top = pane.scrollTop + turn.getBoundingClientRect().top - pane.getBoundingClientRect().top
+    if (Math.abs(top - target.top) <= 1) return
+    target.top = top
+    pane.scrollTo?.({ top, behavior: reduced() ? "instant" : "smooth" })
+  }
+  // While the reply streams too: once it fills the space under the prompt, the pane follows its end until the person scrolls away.
+  const resumeIfAtEnd = () => {
+    const pane = area.current
+    if (!resumeAtEnd.current || !pane || (!wasAtEnd.current && pane.scrollHeight - pane.scrollTop - pane.clientHeight > END_GAP)) return
+    resumeAtEnd.current = false
+    state.current = paneScrollUpdate(state.current, { kind: "latest" })
+  }
+  const resize = () => {
+    const pane = area.current
+    if (!pane) return
+    const reserved = live && topTurn.current === turnId && !stays()
+      ? reservedTurnSpace(pane.clientHeight, pane.querySelector<HTMLElement>(".ap-turn:last-of-type")?.offsetHeight ?? 0, true)
+      : 0
+    // No reserve is no height: writing "0px" over "" changes a style the browser must recompute before the next pane's read, once
+    // per pane in the frame that opens a Room (A6: 28 panes, 1 s).
+    const height = reserved > 0 ? `${reserved}px` : ""
+    if (height !== reserveHeight.current) {
+      const reserve = pane.querySelector<HTMLElement>(".ap-reserve")
+      if (reserve) {
+        if (reserve.style.height !== height) reserve.style.height = height
+        reserveHeight.current = height
+      }
+    }
+    // Once the first reply fills the space under its prompt (or its turn has settled), a reader who has not scrolled since
+    // sending follows it, even while the send scroll is still under way: a reply that arrives in one burst is never left below the fold.
+    if (topTurn.current === turnId && reserved === 0 && (resumeAtEnd.current || (state.current.following && Date.now() < scrollingUntil.current))) {
+      resumeAtEnd.current = false
+      scrollingUntil.current = -Infinity
+      sentPrompt.current = null
+      state.current = paneScrollUpdate(state.current, { kind: "latest" })
+    }
+    resumeIfAtEnd()
+    if (Date.now() < scrollingUntil.current) { aim(); publish(); return }
+    if (state.current.following) pane.scrollTop = pane.scrollHeight
+    else if (held.current && !touched.current && Date.now() < held.current.until) {
+      const top = held.current.where()
+      if (top !== null && Math.abs(top - pane.scrollTop) > 0.5) pane.scrollTop = top
+    } else if (anchor.current?.element.isConnected) {
+      const drift = anchor.current.element.getBoundingClientRect().top - anchor.current.top
+      if (Math.abs(drift) > 0.1) pane.scrollTop += drift
+    }
+    // A pane following the end tracks its scroll height. It needs an anchor only when the reader leaves it.
+    if (!state.current.following) remember()
+    publish()
+  }
+  const currentResize = useRef(resize)
+  currentResize.current = resize
+  const inFrame = useRef<(() => void) | null>(null)
+  const measure = () => { if (inFrame.current) inFrame.current(); else currentResize.current() }
+  // FORCED LAYOUT: in a browser the layout is read in the frame, not in the React commit, so opening a pane or drawing new output does
+  // not lay the pane out inside the click or message task. The frame's ResizeObserver step (after layout, before paint, also for a
+  // commit made inside an animation frame) or its animation frame keeps the end, so the first painted frame is still at the end.
+  // The observers are set up in a layout effect before the one below, so a pane's first commit already finds them.
+  useLayoutEffect(() => {
+    const pane = area.current, view = pane?.ownerDocument.defaultView
+    if (!pane || !view) return
+    let frame = 0
+    const cancelFrame = () => {
+      if (!frame) return
+      view.cancelAnimationFrame(frame)
+      frame = 0
+    }
+    const schedule = () => {
+      if (frame) return
+      frame = view.requestAnimationFrame(() => {
+        frame = 0
+        currentResize.current()
+      })
+    }
+    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => {
+      cancelFrame()
+      currentResize.current()
+    }) : null
+    observer?.observe(pane)
+    const observedTurns = new Set<Element>()
+    const liveTurns = observer ? pane.getElementsByClassName("ap-turn") : null
+    const observeTurn = (element: Element): boolean => {
+      if (!observer || observedTurns.has(element)) return false
+      observedTurns.add(element)
+      observer.observe(element)
+      return true
+    }
+    const unobserveTurn = (element: Element): void => {
+      if (!observer || !observedTurns.delete(element)) return
+      observer.unobserve(element)
+    }
+    const walkTurns = (node: Node, visit: (turn: Element) => unknown): boolean => {
+      if (node.nodeType !== 1) return false
+      const element = node as Element
+      if (element.classList.contains("ap-turn")) return Boolean(visit(element))
+      let matched = false
+      if (element.childElementCount > 0) for (const turn of element.getElementsByClassName("ap-turn")) if (visit(turn)) matched = true
+      return matched
+    }
+    if (liveTurns) for (const element of liveTurns) observeTurn(element)
+    // Without a ResizeObserver (a test DOM) the commit reads the layout itself, as before.
+    inFrame.current = observer ? () => {
+      let added = false
+      if (liveTurns && liveTurns.length > observedTurns.size) {
+        for (const element of liveTurns) if (observeTurn(element)) added = true
+      }
+      // Observing a newly mounted .ap-turn guarantees a post-layout ResizeObserver tick before paint;
+      // skip scheduling a redundant pre-layout rAF that forces synchronous scrollHeight layout.
+      if (!added) schedule()
+    } : null
+    // A streamed reply mutates the pane many times a frame; its layout is read and the scroll kept once per frame, before paint.
+    const mutation = new view.MutationObserver(records => {
+      if (!observer) { schedule(); return }
+      let needsFallback = false
+      for (const record of records) {
+        if (record.type === "childList") {
+          let observedAdded = false
+          for (const node of record.addedNodes) if (walkTurns(node, observeTurn)) observedAdded = true
+          if (observedTurns.size > 0) for (const node of record.removedNodes) walkTurns(node, unobserveTurn)
+          if (!observedAdded) {
+            if (record.removedNodes.length > 0) {
+              needsFallback = true
+            } else {
+              const target = record.target.nodeType === 1 ? (record.target as Element) : record.target.parentElement
+              const turn = target?.closest(".ap-turn")
+              if (!turn || !observedTurns.has(turn)) needsFallback = true
+            }
+          }
+        } else {
+          const target = record.target.nodeType === 1 ? (record.target as Element) : record.target.parentElement
+          const turn = target?.closest(".ap-turn")
+          if (!turn || !observedTurns.has(turn)) needsFallback = true
+        }
+      }
+      if (needsFallback) schedule()
+    })
+    mutation.observe(pane, { childList: true, subtree: true, characterData: true })
+    const keep = (event: Event) => {
+      const row = (event as CustomEvent<HTMLElement>).detail
+      if (pane.contains(row)) disclosing(row)
+    }
+    pane.addEventListener(PANE_DISCLOSE, keep)
+    const navigate = (event: Event) => navigating((event as CustomEvent<number>).detail)
+    pane.addEventListener(PANE_NAVIGATE, navigate)
+    const scrolled = () => { scrollingUntil.current = -Infinity; sentPrompt.current = null; if (!state.current.following) remember(); publish() }
+    pane.addEventListener("scrollend", scrolled)
+    // A page in the background draws nothing and runs no observers; coming to the front measures the pane again.
+    const shown = () => currentResize.current()
+    pane.ownerDocument.addEventListener("visibilitychange", shown)
+    // ResizeObserver already measures after the first layout before paint; only schedule a rAF fallback when ResizeObserver is unavailable.
+    if (!observer) schedule()
+    return () => { inFrame.current = null; reserveHeight.current = ""; pane.ownerDocument.removeEventListener("visibilitychange", shown); pane.removeEventListener("scrollend", scrolled); pane.removeEventListener(PANE_DISCLOSE, keep); pane.removeEventListener(PANE_NAVIGATE, navigate); cancelFrame(); observedTurns.clear(); observer?.disconnect(); mutation.disconnect() }
+  }, [area])
+  useLayoutEffect(() => {
+    const pane = area.current
+    if (!pane) return
+    const firstMount = !mounted.current
+    mounted.current = true
+    const sent = previous.current.turnId === undefined && turnId !== undefined && onlyTurn && live
+    if (sent) {
+      topTurn.current = turnId
+      stayed.current = false
+      state.current = paneScrollUpdate(state.current, { kind: "sent" })
+      resumeAtEnd.current = true
+      anchor.current = null
+      const prompt = [...pane.querySelectorAll<HTMLElement>("[data-turn-prompt]")].at(-1)
+      scrollingUntil.current = Date.now() + 2000
+      sentPrompt.current = prompt ? { element: prompt, top: Number.NaN } : null
+      measure()
+    } else {
+      if (previous.current.turnId !== turnId && turnId !== undefined && live) {
+        sentPrompt.current = null
+        scrollingUntil.current = -Infinity
+        resumeAtEnd.current = false
+      }
+      if (previous.current.outputRevision !== outputRevision) state.current = paneScrollUpdate(state.current, { kind: "output" })
+      // On initial mount with ResizeObserver active, let ResizeObserver fire after natural layout before paint instead of scheduling a pre-layout rAF that forces synchronous scrollHeight layout.
+      if (!firstMount || !inFrame.current) measure()
+    }
+    // The first prompt's send scroll left the pane unfollowed; once the end is in view the chat follows it like any chat.
+    // A long turn's end can still be out of view when it settles and come into view when its work folds, so resize() keeps asking until the person scrolls.
+    // In a browser the frame's resize() asks it, as it does after every check.
+    if (previous.current.live && !live && !inFrame.current) { resumeIfAtEnd(); publish() }
+    previous.current = { outputRevision, turnId, live }
+  }, [revision, turnId, live, outputRevision, onlyTurn])
+  // A scroll gesture; clicks and text selection in the transcript are not one and leave the pending follow alone.
+  // The reader's own gesture ends a newly opened pane's progressive draw: what they scroll, and the place saved of it, is the whole transcript.
+  const person = () => { completePane(area.current); moved.current?.(); touched.current = true; intent.current = Date.now(); anchorUntil.current = -Infinity; scrollingUntil.current = -Infinity; sentPrompt.current = null; remember() }
+  // A gesture upward leaves the end on purpose, even one too small to leave the end gap: the reply then grows below the reader.
+  const up = () => {
+    person()
+    upFrom.current = area.current?.scrollTop ?? null
+    resumeAtEnd.current = false
+    state.current = paneScrollUpdate(state.current, { kind: "scroll", user: true, atEnd: false })
+    publish()
+    // An upward gesture at the boundary cannot move the pane or fire a scroll event.
+    if (upFrom.current !== null && upFrom.current <= 0) atTop?.()
+  }
+  // A scroll to a prompt: when it will really leave the end, the reader has left now, not when the smooth scroll's first scroll event arrives; until then streamed output would scroll the pane back and cancel it.
+  // The browser clamps the destination to the scrollable range; a navigation that cannot move the pane fires no scroll event and leaves the reader where they were.
+  const navigating = (top: number) => {
+    person()
+    const pane = area.current
+    if (!pane) return
+    const last = Math.max(0, pane.scrollHeight - pane.clientHeight)
+    const destination = Math.min(Math.max(top, 0), last)
+    if (Math.abs(destination - pane.scrollTop) <= END_GAP) return
+    const atEnd = last - destination <= END_GAP
+    state.current = paneScrollUpdate(state.current, { kind: "scroll", user: true, atEnd })
+    if (!atEnd) resumeAtEnd.current = false
+    scrollingUntil.current = Date.now() + 2000
+  }
+  // Opening or closing a row: the reader stops following the end, and the row stays where it is on screen until they scroll, also while
+  // what it opens is read and drawn later.
+  const disclosing = (row: HTMLElement) => {
+    person()
+    resumeAtEnd.current = false
+    state.current = paneScrollUpdate(state.current, { kind: "scroll", user: true, atEnd: false })
+    anchor.current = { element: row, top: row.getBoundingClientRect().top }
+    anchorUntil.current = Infinity
+    publish()
+  }
+  // Puts the reader back where an earlier visit left them: not at the end, so the pane no longer follows it. A turn's long reply is read
+  // after the turn is shown, so the pane keeps the place for `holdMs` as that content arrives, instead of holding the element below it,
+  // which would carry the reader down by everything that loads above it.
+  const place = (where: () => number | null, holdMs: number) => {
+    const pane = area.current
+    if (!pane || touched.current) return false
+    upFrom.current = null
+    resumeAtEnd.current = false
+    scrollingUntil.current = -Infinity
+    sentPrompt.current = null
+    state.current = paneScrollUpdate(state.current, { kind: "scroll", user: true, atEnd: false })
+    held.current = { where, until: Date.now() + holdMs }
+    resize()
+    return true
+  }
+  const latest = () => {
+    moved.current?.()
+    upFrom.current = null
+    anchorUntil.current = -Infinity
+    const pane = area.current
+    state.current = paneScrollUpdate(state.current, { kind: "latest" })
+    resumeAtEnd.current = false
+    scrollingUntil.current = Date.now() + 2000
+    pane?.scrollTo?.({ top: pane.scrollHeight, behavior: reduced() ? "instant" : "smooth" })
+    publish()
+  }
+  // The nearest prompt above the viewport that is not fully on screen; a reader inside the first turn goes to the start of the chat.
+  const previousPrompt = () => {
+    const pane = area.current
+    if (!pane) return
+    const top = pane.getBoundingClientRect().top
+    const prompts = [...pane.querySelectorAll<HTMLElement>("[data-turn-prompt]")]
+    const index = promptAbove(prompts.map(prompt => (prompt.closest<HTMLElement>(".ap-turn") ?? prompt).getBoundingClientRect().top - top))
+    const target = index === undefined ? undefined : prompts[index]
+    const to = target ? pane.scrollTop + (target.closest<HTMLElement>(".ap-turn") ?? target).getBoundingClientRect().top - top : 0
+    navigating(to)
+    pane.scrollTo?.({ top: to, behavior: reduced() ? "instant" : "smooth" })
+    target?.focus({ preventScroll: true })
+  }
+  return {
+    away: display.away, awayStart: display.awayStart, unread: display.unread, laidOut: display.laidOut, latest, previousPrompt, place, moved,
+    events: {
+      "data-scrolled": display.scrolled || undefined,
+      onWheel: (event: React.WheelEvent) => { if (event.deltaY < 0) up(); else person() }, onTouchMove: person,
+      // Only a press on the pane itself can be the scrollbar.
+      onPointerDown: (event: React.PointerEvent) => { if (event.target === event.currentTarget) person() },
+      onKeyDown: (event: React.KeyboardEvent) => {
+        const target = event.target as Element
+        // Portaled popups keep the pane's React ancestry. Their controls and
+        // editable transcript content own these keys, including native End.
+        if (event.defaultPrevented || !event.currentTarget.contains(target) || target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) return
+        // Reading up, or moving between prompts, reaches turns a newly opened pane may not have drawn yet.
+        if (["ArrowUp", "PageUp", "Home"].includes(event.key) || event.altKey && event.key === "ArrowDown") completePane(event.currentTarget)
+        if (SCROLL_KEYS.has(event.key)) { if (!event.altKey && ["ArrowUp", "PageUp", "Home"].includes(event.key)) up(); else person() }
+        if (event.key === "End" && !event.altKey) { event.preventDefault(); latest() }
+        if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+          const pane = area.current
+          if (!pane) return
+          event.preventDefault()
+          const prompts = [...pane.querySelectorAll<HTMLElement>("[data-turn-prompt]")]
+          const top = pane.getBoundingClientRect().top
+          let index = -1
+          for (let i = prompts.length - 1; i >= 0; i--) if (prompts[i]!.getBoundingClientRect().top <= top + 10) { index = i; break }
+          if (index < 0) index = 0
+          const target = prompts[index + (event.key === "ArrowUp" ? -1 : 1)]
+          if (target) {
+            const to = pane.scrollTop + target.getBoundingClientRect().top - top
+            navigating(to)
+            pane.scrollTo?.({ top: to, behavior: reduced() ? "instant" : "smooth" })
+            target.focus({ preventScroll: true })
+          }
+        }
+      },
+      onScroll: () => {
+        const pane = area.current
+        if (!pane) return
+        const user = Date.now() - intent.current < 800
+        // Programmatic scroll while already following the tail cannot leave the tail; only sync data-scrolled without forcing scrollHeight/clientHeight layout.
+        if (!user && upFrom.current === null && state.current.following) {
+          const scrolled = pane.scrollTop > 0
+          setDisplay(old => old.scrolled === scrolled ? old : { ...old, scrolled })
+          return
+        }
+        // After an upward gesture the end gap no longer counts as the end: the reader is back only once they scroll down past where they turned, or to the very end.
+        if (upFrom.current !== null && (pane.scrollTop > upFrom.current || pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 1)) upFrom.current = null
+        const atEnd = upFrom.current === null && pane.scrollHeight - pane.scrollTop - pane.clientHeight <= END_GAP
+        state.current = paneScrollUpdate(state.current, { kind: "scroll", user, atEnd })
+        if (user && !atEnd) resumeAtEnd.current = false
+        if (!state.current.following) remember()
+        publish()
+      },
+    },
+  }
+}

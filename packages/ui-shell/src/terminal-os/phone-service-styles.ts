@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Loaded with the phone's glass controls. Each program keeps its desktop layout at tablet width.
+export const phoneServiceStyles = `
+@media (max-width: 700px) {
+  .terminal-os .shell :is(.shell-overlay,.workflow-canvas-shell,.inventory-table-scroll)[hidden] { display: none; }
+  .terminal-os .shell .phone-service-row { min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
+  .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }
+  .terminal-os .shell .skills-design :is(.skills-button,.skills-state,.skills-row-main,.window-action,.skills-tab) { min-height: var(--touch-target); }
+  .terminal-os .shell .skills-design .skills-row-main { flex-direction: column; align-items: start; gap: var(--density-pad-block); }
+  .terminal-os .shell .skills-design .skills-row-main > * { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+  .terminal-os .shell .workflow-react-flow :is(.react-flow__controls-button,.wf-canvas-panel button) { min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .shell .phone-service-section .workflow-console-body { height: auto; max-height: none; }
+  .terminal-os .shell .phone-service-section .workflow-console-row { grid-template-columns: auto minmax(0,1fr); overflow-wrap: anywhere; }
+  .terminal-os .shell .workflow-code-page pre { overflow-x: auto; max-width: 100%; }
+  .terminal-os .shell .workflow-surface-page :is(.workflow-code-facts,.workflow-run-card dl) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .terminal-os .phone-service-section pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .terminal-os .shell [data-room-window]:has(.view-focused :is(.workflow-workbench,[data-room-terminal],[data-room-browser],[data-room-browser-pages],[data-files-window])) {
+    grid-template-columns: minmax(0,1fr) !important;
+  }
+  .terminal-os .shell [data-room-window]:has(.view-focused :is(.workflow-workbench,[data-room-terminal],[data-room-browser],[data-room-browser-pages],[data-files-window])) > :is(.room-panel,.inner-panel-width-splitter) { display: none; }
+  .terminal-os .shell [data-room-window] > .room-workspace:has(.view-focused :is(.workflow-workbench,[data-room-terminal],[data-room-browser],[data-room-browser-pages],[data-files-window])) { grid-column: 1; }
+  .terminal-os .shell .room-views-layout:has(.view-focused :is(.workflow-workbench,[data-phone-service-menu])) {
+    display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr);
+  }
+  .terminal-os .shell .room-views-layout:has(.view-focused :is(.workflow-workbench,[data-phone-service-menu])) :is(.room-secondary-views,.room-secondary-tiles,.room-secondary-column) { display: contents; }
+  .terminal-os .shell .room-views-layout:has(.view-focused :is(.workflow-workbench,[data-phone-service-menu])) :is(.room-view-separator,.room-view-header,.room-view-surface:not(.view-focused),.room-view-surface[hidden]) { display: none; }
+  .terminal-os .shell .room-views-layout .room-view-surface.view-focused:has([data-phone-service-menu]) { grid-template-rows: minmax(0,1fr); grid-area: 1 / 1; }
+  .terminal-os .shell .settings-shell { grid-template: minmax(0,1fr) / minmax(0,1fr); }
+  .terminal-os .shell .settings-shell > [hidden] { display: none; }
+  .terminal-os .shell .settings-shell > :is(.inner-panel,.room-workspace):not([hidden]) {
+    display: flex; flex-direction: column; min-width: 0; width: 100%; height: 100%; box-sizing: border-box;
+    grid-area: 1 / 1;
+  }
+  .terminal-os .shell .settings-shell > .inner-panel { border-right: 0; }
+  .terminal-os .shell .settings-shell .status-row.software-update-row { min-height: calc(var(--px) * 44); }
+  .terminal-os .shell .settings-shell .inner-panel-head { flex: none; }
+  .terminal-os .settings-shell .inner-panel-tabs { flex: 1; min-height: 0; align-content: start; grid-auto-rows: max-content; overflow: auto; padding-bottom: var(--phone-prompt-reserve,4rem); }
+  .terminal-os .settings-shell [data-phone-page-back] { display: inline-flex; width: auto; align-self: flex-start; align-items: center; gap: var(--density-gap); flex: none; padding: 0 calc(var(--density-gap) * 2); margin: var(--density-pad-block) 0 0; background: transparent; color: var(--muted); font-weight: 500; }
+  .terminal-os .settings-shell [data-phone-page-back] .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
+  .terminal-os [data-phone-page-back] .icon { transform: rotate(180deg); }
+  .terminal-os .shell .settings-shell :is(.nav-row,.nav-row-trailing-action,.theme-card,summary,.settings-accounts-kernel,button:not(.settings-app-action),.button-compact.button-compact,input:not([type=checkbox]),select,.device-switch-row) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .shell .settings-shell .settings-kernel-management-row { flex-wrap: wrap; }
+  .terminal-os .shell .settings-shell .theme-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .terminal-os .shell .settings-shell .appearance-row { flex-wrap: wrap; }
+  .terminal-os .shell .settings-shell .appearance-value { flex: 1 1 auto; }
+  .terminal-os .shell .settings-shell .appearance-trail { flex: 0 0 auto; }
+  .terminal-os .shell .settings-shell .settings-view { width: 100%; min-width: 0; flex: 1; overflow: auto; }
+  .terminal-os .settings-shell .nav-row-compact[aria-haspopup=menu] > .settings-kernel-name { min-width: min-content; overflow-wrap: normal; }
+  .terminal-os .settings-shell .nav-row-compact[aria-haspopup=menu] > .nav-row-count { min-width: 0; flex-shrink: 1; text-align: end; }
+  .terminal-os .shell .settings-shell .settings-window { min-width: 0; max-width: 100%; box-sizing: border-box; padding-inline: calc(var(--density-gap) * 2); }
+  .terminal-os .shell .settings-shell .settings-window > .nav-row:not(.settings-phone-action), .terminal-os .shell .settings-shell .settings-window .nav-row-primary { padding-inline: 0; }
+  .terminal-os .shell .settings-shell .settings-window > .settings-phone-action { display: flex; align-items: center; justify-content: space-between; padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); }
+  .terminal-os .shell .settings-shell .settings-phone-action > span { flex: 1 1 auto; min-width: 0; text-align: left; }
+  .terminal-os .shell .settings-shell .settings-window > .settings-phone-action > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
+  .terminal-os .shell .settings-shell .settings-kernel-management-row { flex-wrap: wrap; padding: var(--density-gap) 0; }
+  .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name { flex: 1 1 calc(var(--density-row) * 5); }
+  .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name > small { white-space: normal; overflow: visible; text-overflow: clip; }
+  .terminal-os .shell .settings-shell .settings-kernel-management-row.settings-app-row { flex-wrap: nowrap; }
+  .terminal-os .shell .settings-shell .settings-kernel-management-row > button:not(:where(.settings-app-action)) { min-height: var(--density-row); padding-inline: calc(var(--density-pad-inline) + var(--density-pad-block)); }
+  .terminal-os .settings-shell :is(.settings-account-text,.nav-row span,.settings-window-section) { white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .shell .settings-shell .settings-account-top-agents { padding-left: var(--density-pad-inline); }
+  .terminal-os .shell .settings-shell .settings-account-top-agent-name { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .shell .settings-shell .settings-account-top-agent-detail { margin-left: 0; text-align: left; }
+  .terminal-os .shell .view-tab { height: auto; min-height: var(--touch-target); }
+  .terminal-os .shell .machines-view { padding: 0 var(--density-gap) var(--phone-prompt-reserve,4rem); }
+  .terminal-os .shell .machines-view :is(.window-action,.room-setup-row,.center-row-open,.window-tab,.nav-row,.machines-removed-row button) { min-height: var(--touch-target); }
+  .terminal-os .shell .machines-view .window-action { min-width: var(--touch-target); }
+  .terminal-os .phone-machine-detail dl > div { display: flex; justify-content: space-between; padding: var(--density-radius) 0; border-bottom: var(--rule); }
+  .terminal-os .phone-machine-detail :is(.nav-row,.window-action), .terminal-os .phone-workflow-picker .nav-row { min-height: var(--touch-target); }
+  .terminal-os .phone-machine-detail :is(.nav-row,strong,p), .terminal-os .phone-workflow-picker .nav-row { overflow-wrap: anywhere; white-space: normal; }
+  .terminal-os .shell .workflow-workbench { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,4rem); }
+  .terminal-os .shell .workflow-command-bar :is(.workflow-view-tabs,.workflow-view-overflow) { display: none; }
+  .terminal-os .shell .workflow-command-bar { flex-wrap: wrap; }
+  .terminal-os .shell .workflow-command-bar :is(.workflow-settings-button,.workflow-run-controls button), .terminal-os .workflow-console-toggle { min-height: var(--touch-target); }
+  .terminal-os .shell .workflow-run-controls button { min-width: var(--touch-target); }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] > .workflow-inspector-head button { display: none; }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body { overflow: visible; height: auto; max-height: none; }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(input,textarea,pre) { min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(pre,p,dd) { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .terminal-os .shell .center-build { display: flex; flex-direction: column; }
+  .terminal-os .shell .center-build .center-talk { min-height: 0; flex: 1; }
+  .terminal-os .shell .center-card .center-origin { white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .shell .center-examples { grid-template-columns: minmax(0,1fr); }
+  .terminal-os .shell .settings-shell [data-wifi-settings] :is(button,input) { height: auto; min-height: calc(var(--px) * 44); }
+  .terminal-os .shell .settings-shell [data-wifi-settings] .settings-kernel-management-row { flex-wrap: wrap; }
+  .terminal-os .app-popup :is([data-wifi-password-sheet],[data-wifi-detail-sheet],[data-wifi-forget-sheet]) :is(button,input.ui-input,select.ui-select) { height: auto; min-height: calc(var(--px) * 44); }
+  .terminal-os .app-popup :is([data-wifi-password-sheet],[data-wifi-forget-sheet]) { padding-top: calc(var(--density-gap) * 2); }
+  .terminal-os .shell [data-lock-settings] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input:not([type=checkbox])), .terminal-os .shell [data-lock-pin-sheet] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input.ui-input) { height: auto; min-height: calc(var(--px) * 44); }
+}
+`

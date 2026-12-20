@@ -29,7 +29,9 @@ export interface CallPolicy {
     readonly provider: string
     readonly model: string
     readonly account_id?: string | null
+    readonly system_prompt_additions?: string | null
   }
+  readonly agent_prompt_additions?: Readonly<Record<string, string>>
   readonly allowlist: readonly string[]
   readonly blocklist: readonly string[]
   readonly outbound_allowed_numbers?: readonly string[]
@@ -273,13 +275,27 @@ function parseCallAgent(value: unknown): CallPolicy["call_agent"] {
   if (value === undefined) return undefined
   const agent = asRecord(value)
   if (!agent) invalidStatus()
-  const { provider, model, account_id } = agent
+  const { provider, model, account_id, system_prompt_additions } = agent
   if (typeof provider !== "string" || !provider.trim() || typeof model !== "string" || !model.trim()
-    || (account_id !== undefined && account_id !== null && typeof account_id !== "string")) invalidStatus()
+    || (account_id !== undefined && account_id !== null && typeof account_id !== "string")
+    || (system_prompt_additions !== undefined && system_prompt_additions !== null && typeof system_prompt_additions !== "string")) invalidStatus()
   return {
     provider, model,
     ...(account_id !== undefined && { account_id }),
+    ...(system_prompt_additions !== undefined && system_prompt_additions !== null && { system_prompt_additions }),
   }
+}
+
+function parseAgentPromptAdditions(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) return undefined
+  const map = asRecord(value)
+  if (!map) invalidStatus()
+  const out: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(map)) {
+    if (!key.trim() || typeof entry !== "string") invalidStatus()
+    out[key] = entry
+  }
+  return out
 }
 
 function parsePolicy(value: unknown): CallPolicy {
@@ -300,6 +316,7 @@ function parsePolicy(value: unknown): CallPolicy {
     quiet_hours: parseQuietHours(policy.quiet_hours),
     default_country_code: country,
     call_agent: parseCallAgent(policy.call_agent),
+    ...(policy.agent_prompt_additions !== undefined ? { agent_prompt_additions: parseAgentPromptAdditions(policy.agent_prompt_additions) } : {}),
   })
   if (!parsed.ok) invalidStatus()
   return parsed.value
@@ -346,6 +363,7 @@ function serializePolicyForWire(policy: CallPolicy): Record<string, unknown> {
   return {
     inbound_mode: policy.inbound_rule === "allowlist_auto_answer" ? "auto_answer_allowed" : policy.inbound_rule,
     ...(policy.call_agent && { call_agent: policy.call_agent }),
+    ...(policy.agent_prompt_additions && Object.keys(policy.agent_prompt_additions).length > 0 && { agent_prompt_additions: policy.agent_prompt_additions }),
     ...(policy.default_country_code && { default_country_code: policy.default_country_code }),
     allowed_numbers: [...policy.allowlist],
     blocked_numbers: [...policy.blocklist],

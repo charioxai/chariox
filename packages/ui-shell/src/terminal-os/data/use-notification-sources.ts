@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useMemo, useRef, useState } from "react"
+import { kernelSourcesResource, type KernelId, type KernelSources, type KernelWatcherSources, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { kernelRunsWatchers, startKernelWatcherSources } from "@chariox/terminal-domain/watcher-sources"
+import type { WatcherSummary, WorkflowNotificationSubscription } from "@chariox/kernel-client/notifications"
+import { reportBackgroundReadError } from "../ui-error.js"
+import { pollWhileVisible } from "../visible-poll.js"
+import { useDataStore } from "./data-context.js"
+import { useHolders } from "./use-resource.js"
+import { useAction, useOptimisticMultiResourceAction } from "./use-action.js"
+
+export interface KernelWatcher { readonly kernelId: KernelId; readonly watcher: WatcherSummary }
+export interface SourcesInventory { readonly watchers: readonly KernelWatcher[]; readonly subscriptions: readonly WorkflowNotificationSubscription[] }
+
+/** The kernels a source can run on: connected ones whose protocol runs watchers. */
+export const sourceKernels = (outline: readonly OutlineKernel[]): readonly OutlineKernel[] => outline.filter(kernelRunsWatchers)
+
+/**
+ * The sources of every kernel that runs watchers, read while the Notification center is visible and after each change.
+ * `inventory` is null until the first read of every kernel ended, so an empty table means there are none.
+ */
+export function useNotificationSources(navigator: Navigator, outline: readonly OutlineKernel[]) {
+  const store = useDataStore()
+  const service = useMemo(() => startKernelWatcherSources((kernelId, request) => navigator.requestKernel(kernelId, request)), [navigator])
+  const holders = useHolders(kernelSourcesResource)
+  const [read, setRead] = useState(false)
+  const latest = useRef(outline)
+  latest.current = outline
+  const refresh = useRef(async () => {})
+  const ids = sourceKernels(outline).map(kernel => kernel.id).join()
+  const pause = useOptimisticMultiResourceAction<KernelSources, undefined, [KernelId, string, boolean]>("notification-sources.pause", {
+    resource: kernelSourcesResource,
+    target: kernelId => ({ kernel: kernelId, params: undefined }),
+    itemKey: (_kernelId, watcherId) => `source:${watcherId}:pause`,
+    predict: (previous, _kernelId, watcherId, paused) => previous ? {
+      ...previous,
+      watchers: previous.watchers.map(watcher => watcher.watcher_id === watcherId ? { ...watcher, state: paused ? "paused" : "active" } : watcher),
+    } : undefined,
+    send: async (kernelId, watcherId, paused) => {
+      await service.pause(kernelId, watcherId, paused)
+      return service.read(kernelId)
+    },
+    failureMessage: (_kernelId, _watcherId, paused) => paused ? "Couldn’t pause source" : "Couldn’t resume source",
+  })
+  const remove = useOptimisticMultiResourceAction<KernelSources, undefined, [KernelId, string]>("notification-sources.remove", {
+    resource: kernelSourcesResource,
+    target: kernelId => ({ kernel: kernelId, params: undefined }),
+    itemKey: (_kernelId, watcherId) => `source:${watcherId}:remove`,
+    predict: (previous, _kernelId, watcherId) => previous ? {
+      ...previous,
+      watchers: previous.watchers.filter(watcher => watcher.watcher_id !== watcherId),
+    } : undefined,
+    send: async (kernelId, watcherId) => {
+      await service.remove(kernelId, watcherId)
+      return service.read(kernelId)
+    },
+    failureMessage: "Couldn’t remove source",
+  })
+  useEffect(() => {
+    let live = true
+    refresh.current = async () => {
+      const updates: { readonly kernelId: KernelId; readonly sources: KernelSources; readonly fresh: () => boolean }[] = []
+      await Promise.all(sourceKernels(latest.current).map(async kernel => {
+        const fresh = pause.fence(kernel.id, undefined)
+        try { const sources = await service.read(kernel.id); updates.push({ kernelId: kernel.id, sources, fresh }) }
+        catch (error) { reportBackgroundReadError("notification-sources.read", error) }
+      }))
+      if (!live) return
+      for (const { kernelId, sources, fresh } of updates) if (fresh()) store.put(kernelSourcesResource, kernelId, undefined, sources)
+      setRead(true)
+    }
+    const stop = pollWhileVisible(() => refresh.current(), { intervalMs: 5000 })
+    return () => { live = false; stop() }
+  }, [service, store, ids])
+  // Sources stay listed while their kernel reconnects: only a kernel gone from the outline drops its rows.
+  const shown = new Set(outline.map(kernel => kernel.id as string))
+  const current = holders.filter(holder => shown.has(holder.kernel ?? ""))
+  const inventory: SourcesInventory | null = read || current.length > 0 ? {
+    watchers: current.flatMap(holder => (holder.data as KernelSources).watchers.map(watcher => ({ kernelId: holder.kernel as KernelId, watcher }))),
+    subscriptions: current.flatMap(holder => (holder.data as KernelSources).subscriptions),
+  } : null
+  const change = useAction("notification-sources.change", async (work: (sources: KernelWatcherSources) => Promise<void>) => {
+    await work(service)
+    await refresh.current()
+  })
+  return { inventory, change, pause, remove }
+}

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// while a navigation holds the previous page on screen it is inert (its node ids die with
+// its document), so a click on it reaches nothing. Keep that click as a fingerprint of what the user aimed at
+// and replay it into the new document at handover through the normal mirror click path (node-addressed, kernel
+// revalidated). It is delivered only to an element that matches the fingerprint; a page that changed drops it.
+const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
+const MAX_AGE_MS = 15_000
+export const WINDOW_CLICK_MAX_AGE_MS = 60_000
+const text = (element: Element): string => (element.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)
+export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true }
+const aimed = (hit: Element | null): Element | null => !hit || hit.localName === 'html' || hit.localName === 'body' ? null : hit.closest(INTERACTIVE) ?? hit
+const same = (element: Element, held: HeldClick): boolean => element.localName === held.tag
+  && element.getAttribute('id') === held.id && element.getAttribute('href') === held.href && element.getAttribute('aria-label') === held.label && text(element) === held.text
+
+// `container` holds the visible, inert previous frame; null when there is no such page or the click was not a plain primary click.
+export function captureHeldClick(container: HTMLElement, event: MouseEvent, now: number): HeldClick | null {
+  if (!plainClick(event)) return null
+  for (const candidate of container.querySelectorAll('iframe')) {
+    if (candidate.inert && candidate.style.visibility === 'visible') return captureClickOn(candidate, event, now)
+  }
+  return null
+}
+
+const plainClick = (event: MouseEvent): boolean => event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+function captureClickOn(frame: HTMLIFrameElement | undefined, event: MouseEvent, now: number): HeldClick | null {
+  if (!plainClick(event)) return null
+  const rect = frame?.getBoundingClientRect()
+  if (!frame?.contentDocument || !rect?.width || !rect.height) return null
+  const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
+  const element = aimed(frame.contentDocument.elementFromPoint(x, y))
+  if (!element) return null
+  return { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now }
+}
+
+// native window pixels can show a new page while every mirror below is still old.
+// Keep the visible point; only the painted replacement can resolve what was clicked.
+export function captureWindowClick(layers: HTMLElement, event: MouseEvent, now: number): HeldClick | null {
+  if (!plainClick(event)) return null
+  const box = layers.getBoundingClientRect()
+  return box.width > 0 && box.height > 0 && event.clientX >= box.left && event.clientX < box.right && event.clientY >= box.top && event.clientY < box.bottom
+    ? { x: event.clientX, y: event.clientY, at: now, tag: '', text: '', href: null, label: null, id: null, point: true } : null
+}
+
+// Why a held click cannot be delivered (counts only, no page text): where it was aimed and what the live page offers.
+export function heldClickState(frame: HTMLIFrameElement | undefined, held: HeldClick): string {
+  const doc = frame?.contentDocument
+  if (!doc) return `src=${held.src};page=none`
+  if (held.point) return 'src=window;point=pending'
+  const under = aimed(doc.elementFromPoint(held.x, held.y))
+  let sameCount = 0
+  for (const element of doc.querySelectorAll(held.tag)) {
+    if (same(element, held)) sameCount += 1
+  }
+  return `src=${held.src};under=${under ? (same(under, held) ? 'same' : 'other') : 'none'};same=${sameCount}`
+}
+
+// The page that takes input now: visible, not inert itself or through its layer, not a background or incoming layer.
+export function liveFrame(layers: HTMLElement): HTMLIFrameElement | undefined {
+  for (const frame of layers.querySelectorAll('iframe')) {
+    if (frame.style.visibility === 'visible' && !frame.closest('[inert],[data-incoming],[data-background]')) return frame
+  }
+  return undefined
+}
+
+// True when the click reached an element of the new document that matches what the user aimed at.
+export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: HeldClick, now: number): boolean {
+  const doc = frame?.contentDocument, view = doc?.defaultView
+  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS)) return false
+  if (held.point) {
+    const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
+    return !!aimed && replayHeldClick(frame, aimed, now)
+  }
+  const under = aimed(doc.elementFromPoint(held.x, held.y))
+  // The page may have shifted: a unique element with the same fingerprint is still what the user aimed at.
+  let target: Element | undefined
+  if (under && same(under, held)) {
+    target = under
+  } else {
+    for (const element of doc.querySelectorAll(held.tag)) {
+      if (!same(element, held)) continue
+      if (target) return false
+      target = element
+    }
+  }
+  if (!target) return false
+  const box = target.getBoundingClientRect()
+  if (!box.width || !box.height || box.bottom <= 0 || box.top >= view.innerHeight || box.right <= 0 || box.left >= view.innerWidth) return false
+  const clientX = target === under ? held.x : box.left + box.width / 2, clientY = target === under ? held.y : box.top + box.height / 2
+  const init = { bubbles: true, cancelable: true, composed: true, button: 0, clientX, clientY, view }
+  const Pointer = (view as unknown as { PointerEvent?: typeof PointerEvent }).PointerEvent ?? view.MouseEvent
+  target.dispatchEvent(new Pointer('pointerdown', { ...init, buttons: 1 }))
+  target.dispatchEvent(new Pointer('pointerup', init))
+  target.dispatchEvent(new view.MouseEvent('click', init))
+  return true
+}
+
+const RETRY_MS = 50, MAX_RETRIES = 40
+// Keeps the latest click on the held previous page until the next document can take it. `enabled` says whether a
+// navigation is holding the page; `report` gets the fixed states queued | replayed | stale | discarded. `released` runs
+// once the click is replayed or dropped: the keys typed after it were waiting for it.
+export class HeldClickKeeper {
+  private held: HeldClick | undefined
+  private timer: ReturnType<typeof setTimeout> | undefined
+  constructor(private container: HTMLElement, private enabled: () => boolean, private report: (state: string) => void, private released: () => void = () => {}) {
+    container.addEventListener('click', this.capture, true)
+  }
+  get pending(): boolean { return !!this.held }
+  private capture = (event: Event) => {
+    if (!this.enabled()) return
+    const held = captureHeldClick(this.container, event as MouseEvent, performance.now())
+    if (held) { this.held = held; this.report('queued') }
+  }
+  // The user clicked the page that is now live: the held click is obsolete.
+  clear(): void { const held = this.held; this.held = undefined; clearTimeout(this.timer); this.timer = undefined; if (held) this.released() }
+  // `ready` is false while the new document is applying a packet (it drops input then): retry for up to two seconds.
+  replay(frame: () => HTMLIFrameElement | undefined, ready: () => boolean = () => true, tries = 0): void {
+    clearTimeout(this.timer); this.timer = undefined
+    const held = this.held
+    if (!held) return
+    if (!ready() && tries < MAX_RETRIES) { this.timer = setTimeout(() => this.replay(frame, ready, tries + 1), RETRY_MS); return }
+    this.held = undefined
+    this.report(ready() && replayHeldClick(frame(), held, performance.now()) ? 'replayed' : 'stale')
+    this.released()
+  }
+  close(): void {
+    this.container.removeEventListener('click', this.capture, true)
+    if (this.held) this.report('discarded')
+    this.clear()
+  }
+}

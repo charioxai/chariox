@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useState, type ReactNode } from "react"
+import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
+
+/** A phone detail keeps its mounted fields when the person goes back to the list. */
+export function ServiceSection({label, children, initiallyOpen = false}: {label: string; children: ReactNode; initiallyOpen?: boolean}) {
+  const phone = useCompact()
+  const [visit, setVisit] = useState<"new" | "open" | "closed">(initiallyOpen ? "open" : "new")
+  if (!phone) return <>{children}</>
+  return <>
+    <button type="button" className="nav-row phone-service-row" aria-haspopup="dialog" aria-expanded={visit === "open"} onClick={event => {
+      event.currentTarget.focus({preventScroll: true})
+      setVisit("open")
+    }}>{label}</button>
+    {visit !== "new" && <Overlay className="phone-service-section workflow-settings" label={label} open={visit === "open"} onClose={() => setVisit("closed")}>{children}</Overlay>}
+  </>
+}

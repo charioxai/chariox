@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { createContext, useContext, useEffect, useRef, useState, type MutableRefObject } from "react"
+import type {
+  DictationCapture,
+  DictationFailure,
+  DictationRecorder,
+  KernelId,
+  LiveDictationRecording,
+  Navigator,
+} from "@chariox/terminal-domain"
+import { useScreenLocked } from "./screen-lock-context.js"
+
+export interface DictationFinishResult {
+  readonly words: string
+  readonly cancelled: boolean
+}
+
+type Capture = {
+  source: DictationCapture
+  stopping: boolean
+  words: string
+  done: Promise<DictationFinishResult>
+  settle: (result: DictationFinishResult) => void
+}
+
+/** `transcribing` is the time between Stop and the words: the microphone is off, and a new recording waits for them. */
+export type DictationPhase = "idle" | "listening" | "transcribing"
+
+export interface VoicePlaybackBridge {
+  isSpeaking(): boolean
+  stopNow(): void
+  isBargeInEnabled(): boolean
+}
+
+export interface BargeInHandoff {
+  /** Buffered 16 kHz mono s16le PCM frames captured during speech onset. */
+  readonly initialPcm?: Uint8Array
+  /** Optional already-open live recording to adopt seamlessly without reopening the mic. */
+  readonly takeLiveRecording?: (onPcm: (pcm: Uint8Array) => void) => LiveDictationRecording | null
+}
+
+/** Kernel running on this browser's own hardware (phone kiosk / local machine), or null for remote browsers. */
+export const LocalDeviceKernelContext = createContext<KernelId | null>(null)
+
+export interface StreamingDictationOptions {
+  readonly recorder: DictationRecorder | undefined
+  readonly navigator: Pick<Navigator, "dictation" | "openViewLink"> & { readonly requestKernel?: Navigator["requestKernel"] }
+  readonly kernelId: KernelId | null
+  /** Explicit kernel owning this browser's capture hardware; defaults to LocalDeviceKernelContext. */
+  readonly captureKernelId?: KernelId | null | undefined
+  readonly context?: { readonly sessionId: string; readonly agentId: string }
+  readonly speakerBridgeRef?: MutableRefObject<VoicePlaybackBridge | null>
+  readonly screenLocked?: boolean | undefined
+}
+
+const loadRunner = () => import("./streaming-dictation-runner.js")
+const fallbackNotice = "Dictation could not start."
+const waveformBars = 36
+const silentLevels: readonly number[] = Array.from({ length: waveformBars }, () => 0)
+const abortHandoff = (handoff?: BargeInHandoff) => {
+  try { handoff?.takeLiveRecording?.(() => {})?.abort() } catch { /* Handoff may already be aborted. */ }
+}
+
+export function useDictation(
+  streaming: StreamingDictationOptions,
+  onWords: (words: string) => void,
+  notify: (message: string | null) => void,
+  target: string,
+  onModelNeeded: () => void,
+): {
+  readonly phase: DictationPhase
+  readonly partialText: string
+  readonly levels: readonly number[]
+  readonly micMuted: boolean
+  readonly canUnmuteMic: boolean
+  readonly unmuting: boolean
+  readonly toggle: () => void
+  readonly finish: () => Promise<DictationFinishResult>
+  readonly startFromBargeIn: (handoff?: BargeInHandoff) => void
+  readonly unmuteAndRetry: () => Promise<void>
+  readonly cancel: () => void
+} {
+  const [phase, setPhase] = useState<DictationPhase>("idle")
+  const [partialText, setPartialText] = useState("")
+  const [levels, setLevels] = useState<readonly number[]>(silentLevels)
+  const [micMuted, setMicMuted] = useState(false)
+  const [unmuting, setUnmuting] = useState(false)
+  const unmutingRef = useRef(false)
+  const recognition = useRef<Capture | null>(null)
+  const contextLocked = useScreenLocked()
+  const screenLocked = Boolean(streaming.screenLocked) || contextLocked
+  const screenLockedRef = useRef(screenLocked)
+  screenLockedRef.current = screenLocked
+  const contextCaptureKernel = useContext(LocalDeviceKernelContext)
+  const captureKernelId = streaming.captureKernelId !== undefined ? streaming.captureKernelId : contextCaptureKernel
+  const callbacks = useRef({ onWords, notify, onModelNeeded, streaming, captureKernelId })
+  callbacks.current = { onWords, notify, onModelNeeded, streaming, captureKernelId }
+
+  const discard = () => {
+    const session = recognition.current
+    recognition.current = null
+    setPartialText("")
+    setLevels(silentLevels)
+    session?.settle({ words: session.words, cancelled: true })
+    try { session?.source.abort() } catch { /* Capture may already be released. */ }
+  }
+  const reportNotice = (code: Exclude<DictationFailure, "aborted" | "modelNeeded"> | "unsupported" | "startFailed" | "stopFailed") => {
+    void loadRunner()
+      .then(({ messageFor }) => callbacks.current.notify(messageFor(code)))
+      .catch(() => callbacks.current.notify(fallbackNotice))
+  }
+  const stop = () => {
+    const session = recognition.current
+    if (!session || session.stopping) return
+    session.stopping = true
+    setLevels(silentLevels)
+    setPhase("transcribing")
+    try { session.source.stop() } catch { discard(); reportNotice("stopFailed") }
+  }
+  const finish = (): Promise<DictationFinishResult> => {
+    const session = recognition.current
+    if (!session) return Promise.resolve({ words: "", cancelled: false })
+    const done = session.done
+    if (!session.stopping) stop()
+    return done
+  }
+  useEffect(() => { setPhase("idle"); setPartialText(""); setLevels(silentLevels); setMicMuted(false); return discard }, [target])
+  useEffect(() => {
+    if (!screenLocked) return
+    discard()
+    setPhase("idle")
+    callbacks.current.notify(null)
+  }, [screenLocked])
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      const session = recognition.current
+      if (!session || session.stopping) return
+      event.preventDefault()
+      event.stopPropagation()
+      stop()
+    }
+    document.addEventListener("keydown", escape, true)
+    return () => document.removeEventListener("keydown", escape, true)
+  }, [])
+
+  const begin = (handoff?: BargeInHandoff) => {
+    if (screenLockedRef.current) {
+      abortHandoff(handoff)
+      return
+    }
+    setMicMuted(false)
+    callbacks.current.notify(null)
+    const options = callbacks.current.streaming
+    const effectiveKernelId = options.kernelId ?? callbacks.current.captureKernelId
+    if (!options.recorder || (handoff && (!options.recorder.beginLive || !effectiveKernelId))) {
+      abortHandoff(handoff)
+      if (!handoff) reportNotice("unsupported")
+      return
+    }
+    let resolveDone!: (result: DictationFinishResult) => void
+    let settled = false
+    const done = new Promise<DictationFinishResult>(resolve => { resolveDone = resolve })
+    const settle = (result: DictationFinishResult) => { if (!settled) { settled = true; resolveDone(result) } }
+    const session: Capture = { stopping: false, words: "", done, settle, source: { start() {}, stop() {}, abort() {} } }
+    recognition.current = session; setPartialText(""); setLevels(silentLevels); setPhase("listening")
+    const onError = (error: DictationFailure | "unsupported", message?: string) => {
+      if (recognition.current !== session) return
+      session.settle({ words: session.words, cancelled: error === "aborted" })
+      discard(); setPhase("idle")
+      setMicMuted(error === "micMuted")
+      if (error === "modelNeeded") callbacks.current.onModelNeeded()
+      else if (error !== "aborted") {
+        if (message) callbacks.current.notify(message)
+        else reportNotice(error)
+      }
+    }
+    void loadRunner().then(({ createDictationCapture, messageFor }) => {
+      if (recognition.current !== session || screenLockedRef.current) {
+        abortHandoff(handoff)
+        if (recognition.current === session) { discard(); setPhase("idle") }
+        return
+      }
+      const inner = createDictationCapture({
+        options: { ...options, captureKernelId: callbacks.current.captureKernelId },
+        ...(handoff ? { handoff } : {}),
+        onPartial: text => { if (recognition.current === session) setPartialText(text) },
+        onLevel: level => {
+          if (recognition.current !== session || session.stopping) return
+          const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0
+          setLevels(current => [...current.slice(1), clamped])
+        },
+        onWords: words => { if (recognition.current === session) { session.words = words; setPartialText(""); callbacks.current.onWords(words) } },
+        onError: error => onError(error, error === "aborted" || error === "modelNeeded" ? undefined : messageFor(error)),
+        onEnd: () => { if (recognition.current === session) { recognition.current = null; setPartialText(""); setLevels(silentLevels); setPhase("idle"); session.settle({ words: session.words, cancelled: false }) } },
+      })
+      if (!inner) { abortHandoff(handoff); onError("unsupported", messageFor("unsupported")); return }
+      session.source = inner
+      inner.start()
+      if (session.stopping) inner.stop()
+    }).catch(() => { abortHandoff(handoff); onError("stopped", fallbackNotice) })
+  }
+
+  const unmuteAndRetry = async () => {
+    const { streaming: options, captureKernelId: deviceKernelId } = callbacks.current
+    if (unmutingRef.current || !deviceKernelId || !options.navigator.requestKernel) return
+    unmutingRef.current = true
+    setUnmuting(true)
+    try {
+      const { unmuteMicrophone } = await loadRunner()
+      const ok = await unmuteMicrophone(options.navigator, deviceKernelId)
+      if (!ok) {
+        callbacks.current.notify("Could not unmute microphone. Check Sound settings and try again.")
+        return
+      }
+      setMicMuted(false)
+      callbacks.current.notify(null)
+      begin()
+    } catch {
+      callbacks.current.notify("Could not unmute microphone. Check Sound settings and try again.")
+    } finally {
+      unmutingRef.current = false
+      setUnmuting(false)
+    }
+  }
+
+  return {
+    phase,
+    partialText,
+    levels,
+    micMuted,
+    canUnmuteMic: micMuted && Boolean(captureKernelId && streaming.navigator.requestKernel),
+    unmuting,
+    toggle: () => { if (recognition.current) stop(); else try { begin() } catch { discard(); setPhase("idle"); reportNotice("startFailed") } },
+    finish,
+    startFromBargeIn: handoff => { if (recognition.current) abortHandoff(handoff); else try { begin(handoff) } catch { abortHandoff(handoff); discard(); setPhase("idle") } },
+    unmuteAndRetry,
+    cancel: () => { setMicMuted(false); discard(); setPhase("idle") },
+  }
+}

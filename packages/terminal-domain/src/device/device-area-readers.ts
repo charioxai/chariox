@@ -3,7 +3,7 @@
 // their decoders as window resources (data/window-resources.ts): the device client and the decoders' chunk share them, and neither is in
 // the first-paint bundle.
 import type {
-  AirplaneState, BluetoothDevice, BluetoothState, DeviceNotificationsState, DisplayState, MobileState, NotChargingReason, PowerState, SimState, SoundDevice,
+  AirplaneState, BluetoothDevice, BluetoothState, DeviceNotificationsState, DisplayState, MobileState, NotChargingReason, PowerState, RingerState, SimState, SoundDevice,
   SoundState, WifiNetwork, WifiState,
 } from "@chariox/kernel-client/device"
 import { mergeValue } from "../data/merge.js"
@@ -64,10 +64,17 @@ const soundDeviceOf: Read<SoundDevice> = value =>
   isRecord(value) && whole(value.id) && words(value.name) && flag(value.default) && percent(value.volume_percent) && flag(value.muted)
     ? { id: value.id, name: value.name, default: value.default, volume_percent: value.volume_percent, muted: value.muted }
     : undefined
+const ringerStateOf: Read<RingerState> = value =>
+  isRecord(value) && percent(value.volume_percent) && flag(value.muted)
+    ? { volume_percent: value.volume_percent, muted: value.muted }
+    : undefined
 export const soundStateOf: Read<SoundState> = value => {
   if (!isRecord(value)) return undefined
   const outputs = listOf(value.outputs, soundDeviceOf), inputs = listOf(value.inputs, soundDeviceOf)
-  return outputs && inputs ? { outputs, inputs } : undefined
+  if (!outputs || !inputs) return undefined
+  const ringer = value.ringer === undefined ? undefined : ringerStateOf(value.ringer)
+  if (value.ringer !== undefined && !ringer) return undefined
+  return { outputs, inputs, ...given("ringer", ringer) }
 }
 
 export const airplaneStateOf: Read<AirplaneState> = value =>
