@@ -269,15 +269,21 @@ export function mountNotesOverlay(deps: {
   document.addEventListener("load", wakeOnStructure, true)
   const observer = new MutationObserver(wakeOnStructure); observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] })
   const disposeSelection = selectionLayer.mount(() => controller.composing)
+  let polling = false
+  const ensurePoll = () => {
+    if (!active || document.hidden || polling || timer !== undefined || !needsTracking()) return
+    timer = setTimeout(() => void poll(), 1000)
+  }
   const poll = async () => {
     timer = undefined
-    if (!active || document.hidden || !needsTracking()) return
-    await controller.refresh()
-    if (active && !document.hidden && needsTracking()) timer = setTimeout(() => void poll(), 1000)
-  }
-  const ensurePoll = () => {
-    if (!active || document.hidden || timer !== undefined || !needsTracking()) return
-    timer = setTimeout(() => void poll(), 1000)
+    if (!active || document.hidden || polling || !needsTracking()) return
+    polling = true
+    try {
+      await controller.refresh()
+    } finally {
+      polling = false
+    }
+    ensurePoll()
   }
   const onVisibility = () => {
     if (document.hidden) {
