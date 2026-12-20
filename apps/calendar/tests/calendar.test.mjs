@@ -12,6 +12,7 @@ function open(t) {
   const app = createCalendar({
     file: ':memory:',
     now: () => now,
+    remote: { async sync() {} },
     schedule: { set: (w) => wakes.push(w), cancel() {} },
     notifications: { raise: (item) => notices.push(item), clear() {} },
   });
@@ -203,4 +204,17 @@ test('removing guests from an existing meeting still requires a confirmed action
   assert.ok(rows.length <= 12);
   await tools.calendar_update_meeting(edit);
   assert.equal(tools.calendar_list().undo, null);
+});
+
+test('startup, sync and reminder wakes carry distinct broker revisions', async (t) => {
+  const { lifecycle, wake, wakes, tools } = open(t);
+  await lifecycle.startup();
+  await wake(wakes[0]);
+  await tools.calendar_create(input);
+  assert.deepEqual(
+    wakes.map((w) => w.id),
+    ['sync', 'sync', 'reminders'],
+  );
+  for (const w of wakes) assert.ok(typeof w.revision === 'string' && w.revision.length);
+  assert.equal(new Set(wakes.map((w) => w.revision)).size, wakes.length);
 });

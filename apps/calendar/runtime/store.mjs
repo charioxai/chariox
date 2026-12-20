@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export function key(...parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -153,7 +153,8 @@ export class Store {
       }
     } finally {
       const { next } = this.db.prepare('SELECT min(alarm) AS next ' + pending).get(now);
-      if (next != null) await schedule.set({ id: 'reminders', dueAtMs: Math.max(next, now + 30000) });
+      if (next != null)
+        await schedule.set({ id: 'reminders', revision: randomUUID(), dueAtMs: Math.max(next, now + 30000) });
       else await schedule.cancel('reminders');
     }
   }

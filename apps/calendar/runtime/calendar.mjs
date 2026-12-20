@@ -195,7 +195,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     try {
       await tools.calendar_sync();
     } finally {
-      await schedule.set({ id: 'sync', dueAtMs: now() + 300000 });
+      await schedule.set({ id: 'sync', revision: randomUUID(), dueAtMs: now() + 300000 });
     }
   }
   return {
@@ -204,7 +204,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     lifecycle: {
       async startup() {
         await remind();
-        await schedule.set({ id: 'sync', dueAtMs: now() + 5000 });
+        await schedule.set({ id: 'sync', revision: randomUUID(), dueAtMs: now() + 5000 });
         return { started: true };
       },
       health_check: () => ({ status: 'ok' }),
