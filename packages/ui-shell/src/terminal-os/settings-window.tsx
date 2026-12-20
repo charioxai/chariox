@@ -47,6 +47,7 @@ export type SettingsRequest = { readonly section: "accounts" | "dictation" | "up
 type SettingsPage = SettingsSection | PhoneMode | string
 export type SettingsServices = {
   readonly phoneKernel?: KernelId | null
+  readonly localKernelId?: KernelId | null
   readonly storage: ClientStorage
   /** Whose remembered kernel Settings starts on; null before sign-in. */
   readonly principal: string | null

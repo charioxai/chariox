@@ -171,6 +171,8 @@ export interface Navigator {
   relayPublicKey(kernelId: KernelId): Promise<string>
   /** `preferredAgentId`: the agent the Room is opened on; a new session asks the kernel to attach with that agent's history group. */
   openRoom(kernelId: KernelId, roomId: string, preferredAgentId?: string): RoomSession
+  /** True when the underlying directory supports unlinking/forgetting machines (false for direct same-machine local UI). */
+  readonly canForgetKernels?: boolean
   forgetKernel(kernelId: KernelId): Promise<KernelChangeResult>
   watchKernelRemovals?(): () => void
   undoKernelRemoval?(removal: PendingKernelRemoval): Promise<void>
@@ -1521,6 +1523,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       } catch (error) { return { changed: false, reason: errorReason(error) } }
       return { changed: true }
     },
+    canForgetKernels: Boolean(deps.directory.forget),
     forgetKernel(kernelId) {
       const pending = removals.get(kernelId)
       if (pending) return pending

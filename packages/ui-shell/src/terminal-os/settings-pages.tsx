@@ -136,7 +136,7 @@ function Machines({ services, phone, updateKernelId }: { readonly services: Sett
       </Overlay>}
       {!hasContributedEmptyState ? (
         <div className="settings-kernels" aria-label="Machines">
-          {kernelSetup ? <SetupRows kernels={ordered} all={linked} setup={kernelSetup} restart={services.restartKernel} /> : <SettingsKernelInventory kernels={linked} remove={services.forgetKernel} watchRemovals={services.watchKernelRemovals} undo={services.undoKernelRemoval} restart={services.restartKernel} />}
+          {kernelSetup ? <SetupRows kernels={ordered} all={linked} setup={kernelSetup} restart={services.restartKernel} /> : <SettingsKernelInventory kernels={linked} localKernelId={services.localKernelId} remove={services.forgetKernel} watchRemovals={services.watchKernelRemovals} undo={services.undoKernelRemoval} restart={services.restartKernel} />}
         </div>
       ) : null}
       {services.agentAccess ? <ServiceSection label="External agent access"><SettingsAgentAccess kernels={linked} access={services.agentAccess} /></ServiceSection> : null}
