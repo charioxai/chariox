@@ -1710,13 +1710,29 @@ export class BrowserMirror2Renderer {
   private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
   // While the viewer owns root scroll, capture topmost in-flow viewport anchors before applying DOM/CSS deltas
   // so above-the-fold insertions or resizes (e.g. ads) keep visible content stationary like native scroll anchoring.
-  private pickScrollAnchors(doc: Document): Array<{ el: Element; top: number }> {
+  private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): Array<{ el: Element; top: number }> {
     const view = doc.defaultView, html = doc.documentElement, body = doc.body
     if (!view || !html || !body || view.scrollY <= 0) return []
     const htmlId = this.ids.get(html), htmlAuthored = htmlId ? this.styled.get(`${htmlId}#style`) : undefined
     if (htmlAuthored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(htmlAuthored.raw)) return []
     const vw = view.innerWidth, vh = view.innerHeight
     if (!(vw > 0 && vh > 0) || typeof doc.elementsFromPoint !== 'function') return []
+    const packetScrollTargets = new Set<Element>()
+    for (const op of packetOps ?? []) {
+      if (op.op === 'scroll') {
+        const node = this.dom.get(op.id)
+        if (node?.nodeType === 1) packetScrollTargets.add(node as Element)
+      }
+    }
+    const isNestedScroller = (node: Element, st: CSSStyleDeclaration): boolean => {
+      if (node === html || node === body) return false
+      if (this.deferred.has(node) || packetScrollTargets.has(node)) return true
+      const oy = st.overflowY
+      if (oy === 'scroll') return true
+      if ((oy === 'auto' || oy === 'overlay') && (node.scrollTop !== 0 || node.scrollHeight > node.clientHeight + 1)) return true
+      if (oy === 'hidden' && node.scrollTop !== 0) return true
+      return false
+    }
     const anchors: Array<{ el: Element; top: number }> = [], seen = new Set<Element>()
     html.style.removeProperty('overflow-anchor')
     try {
@@ -1729,17 +1745,24 @@ export class BrowserMirror2Renderer {
           if (anchors.length >= 3) break
           const px = Math.min(vw - 1, Math.max(1, Math.round(vw * xr)))
           for (const el of doc.elementsFromPoint(px, py)) {
-            if (el === html || el === body || seen.has(el)) continue
+            if (el === html || el === body) continue
+            // Keep root anchors outside independently scrolling descendants by stepping up to the
+            // outermost nested scroller box so inner feed scrolls do not look like root layout shifts.
+            let candidate = el
+            for (let up = el.parentElement, depth = 0; up && up !== html && up !== body && depth < 64; up = up.parentElement, depth++) {
+              if (isNestedScroller(up, view.getComputedStyle(up))) candidate = up
+            }
+            if (seen.has(candidate)) break
             let excluded = false
-            for (let cur: Element | null = el, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
+            for (let cur: Element | null = candidate, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
               const st = view.getComputedStyle(cur)
               if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute') { excluded = true; break }
             }
             if (excluded) continue
-            const rect = el.getBoundingClientRect()
+            const rect = candidate.getBoundingClientRect()
             if (!(rect.width > 0 && rect.height > 0) || rect.bottom <= 0 || rect.top >= vh) continue
-            seen.add(el)
-            anchors.push({ el, top: rect.top })
+            seen.add(candidate)
+            anchors.push({ el: candidate, top: rect.top })
             break
           }
         }
@@ -1747,7 +1770,7 @@ export class BrowserMirror2Renderer {
     } finally {
       html.style.setProperty('overflow-anchor', 'none', 'important')
     }
-    anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || a.top - b.top)
+    anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || (a.top >= 0 ? a.top - b.top : b.top - a.top))
     return anchors
   }
   private clearDeferredScrollFlush(): void {
@@ -3223,7 +3246,7 @@ export class BrowserMirror2Renderer {
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
       const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
-      const scrollAnchors = !this.navigation.holding && (this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc) : []
+      const scrollAnchors = !this.navigation.holding && (this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) { this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true }

@@ -136,8 +136,65 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
     await r.apply({ ...base('d6', [0, 1200]), base_sequence: 1, sequence: 2, reset: false, snapshot_complete: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
     const continuationY = Math.round(win6.scrollY)
 
+    // 7. Nested scroll container: appending feed rows + scrolling the nested feed must NOT shift the outer root
+    //    (at rest or in root-scroll cooldown), while an outer ad expanding above the feed still anchors the root.
+    const mkNestedNodes = () => {
+      const nodes = [
+        { id: 'n1', parent: null, kind: 'document' },
+        { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+        { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+        { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css: 'body{margin:0;width:800px}#ad{height:0;background:#faa}#sp{height:1200px}#feed{height:600px;overflow-y:auto;background:#eef}.row{height:80px;margin:0;padding:8px;box-sizing:border-box}#tail{height:1600px}' },
+        { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' },
+        { id: 'n6', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'ad' } },
+        { id: 'n7', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'sp' } },
+        { id: 'n8', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'feed' } },
+        { id: 'n9', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'tail' } },
+      ]
+      for (let i = 0; i < 20; i++) {
+        nodes.push({ id: `n${100 + i}`, parent: 'n8', kind: 'element', tag: 'div', attrs: { class: 'row', id: `row${i}` } })
+        nodes.push({ id: `n${200 + i}`, parent: `n${100 + i}`, kind: 'text', text: `Feed row ${i}` })
+      }
+      return nodes
+    }
+    const baseFeedChildren = Array.from({ length: 20 }, (_, i) => `n${100 + i}`)
+    await r.apply({ ...base('d7', [0, 1250]), base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: mkNestedNodes() })
+    await waitPainted()
+    const win7 = r.frame.contentWindow, doc7 = r.frame.contentDocument
+    const sentBeforeNestedRest = sent.length
+    await r.apply({
+      ...base('d7', [0, 1250]),
+      base_sequence: 1,
+      sequence: 2,
+      reset: false,
+      ops: [
+        { op: 'children', id: 'n8', children: [...baseFeedChildren, 'n120'], nodes: [{ id: 'n120', parent: 'n8', kind: 'element', tag: 'div', attrs: { class: 'row', id: 'row20' } }, { id: 'n220', parent: 'n120', kind: 'text', text: 'Feed row 20' }] },
+        { op: 'scroll', id: 'n8', scroll: [0, 100] },
+      ],
+    })
+    const nestedRest = { rootY: Math.round(win7.scrollY), feedTop: Math.round(doc7.getElementById('feed').scrollTop), extraInputs: sent.length - sentBeforeNestedRest }
+
+    // Now enter root-scroll cooldown (scroll root to 1320), then append + scroll nested feed to 200.
+    await scrollAndWait(doc7, win7, 0, 1320)
+    const sentBeforeNestedCool = sent.length
+    const feedOuterBefore = Math.round(doc7.getElementById('feed').getBoundingClientRect().top)
+    await r.apply({
+      ...base('d7', [0, 1320]),
+      base_sequence: 2,
+      sequence: 3,
+      reset: false,
+      ops: [
+        { op: 'children', id: 'n8', children: [...baseFeedChildren, 'n120', 'n121'], nodes: [{ id: 'n121', parent: 'n8', kind: 'element', tag: 'div', attrs: { class: 'row', id: 'row21' } }, { id: 'n221', parent: 'n121', kind: 'text', text: 'Feed row 21' }] },
+        { op: 'scroll', id: 'n8', scroll: [0, 200] },
+      ],
+    })
+    const nestedCooldown = { rootY: Math.round(win7.scrollY), feedTop: Math.round(doc7.getElementById('feed').scrollTop), extraInputs: sent.length - sentBeforeNestedCool }
+
+    // Outer ad above the nested feed expands by +250px while in cooldown -> root anchors to 1570 using feed's outer box.
+    await r.apply({ ...base('d7', [0, 1570]), base_sequence: 3, sequence: 4, reset: false, ops: [{ op: 'attr', id: 'n6', name: 'style', value: 'height:250px' }] })
+    const nestedOuterExpand = { rootY: Math.round(win7.scrollY), feedOuterTop: Math.round(doc7.getElementById('feed').getBoundingClientRect().top), feedOuterBefore }
+
     r.close()
-    return { beforeTop, afterExpand, afterCollapse, afterAcc, optAfter, atTopAfter, restAfter, unconfirmedImmediateY, unconfirmedReconciledY, continuationY }
+    return { beforeTop, afterExpand, afterCollapse, afterAcc, optAfter, atTopAfter, restAfter, unconfirmedImmediateY, unconfirmedReconciledY, continuationY, nestedRest, nestedCooldown, nestedOuterExpand }
   })
 
   assert.equal(out.afterExpand.y, 1570, 'viewer anchors scrollY by +250px during cooldown')
@@ -161,4 +218,12 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
   assert.equal(out.unconfirmedImmediateY, 1450, 'speculative at-rest anchor initially holds 1450')
   assert.equal(out.unconfirmedReconciledY, 1200, 'unconfirmed speculative at-rest anchor reconciles back to kernel scroll after bounded timeout')
   assert.equal(out.continuationY, 1200, 'progressive continuation chunks at rest do not trigger speculative anchoring')
+  assert.equal(out.nestedRest.feedTop, 100, 'nested feed scrolled to 100 at rest')
+  assert.equal(out.nestedRest.rootY, 1250, 'nested feed scroll at rest must not shift outer root scrollY')
+  assert.equal(out.nestedRest.extraInputs, 0, 'nested feed scroll at rest must not emit root scroll_to')
+  assert.equal(out.nestedCooldown.feedTop, 200, 'nested feed scrolled to 200 during root cooldown')
+  assert.equal(out.nestedCooldown.rootY, 1320, 'nested feed scroll during root cooldown must not shift outer root scrollY')
+  assert.equal(out.nestedCooldown.extraInputs, 0, 'nested feed scroll during root cooldown must not echo bogus root scroll_to')
+  assert.equal(out.nestedOuterExpand.rootY, 1570, 'outer ad expansion above nested feed still anchors root using feed outer box')
+  assert.equal(out.nestedOuterExpand.feedOuterTop, out.nestedOuterExpand.feedOuterBefore, 'nested feed outer box stays stationary when outer ad expands')
 })
