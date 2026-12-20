@@ -579,3 +579,16 @@ test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserSt
     window.requestAnimationFrame = prevRaf
   }
 })
+
+test("1365 Wave 11: phone chrome transitions stay at or under 0.18x --desk-slide-duration", () => {
+  for (const [name, css] of [
+    ["phoneShellStyles", phoneShellStyles],
+    ["phonePromptStyles", phonePromptStyles],
+  ] as const) {
+    const multipliers = [...css.matchAll(/var\(--desk-slide-duration\)\s*\*\s*([0-9.]+)/g)].map(m => Number(m[1]))
+    assert.ok(multipliers.length > 0, `${name} should define phone chrome transitions`)
+    for (const mult of multipliers) {
+      assert.ok(mult <= 0.18, `${name} transition multiplier ${mult} exceeds 0.18`)
+    }
+  }
+})

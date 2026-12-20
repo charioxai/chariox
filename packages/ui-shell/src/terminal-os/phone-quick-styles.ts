@@ -54,8 +54,8 @@ export const phoneQuickStyles = `
   .terminal-os .quick-grip::after { width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
-  .terminal-os dialog.phone-quick::backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.4) ease-out; }
-  .terminal-os .quick-panel { transition: transform calc(var(--desk-slide-duration) * 0.4) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os dialog.phone-quick::backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
+  .terminal-os .quick-panel { transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
   @starting-style {
     .terminal-os dialog.phone-quick::backdrop { opacity: 0; }
     .terminal-os .quick-panel { transform: translate3d(0, -100%, 0); }
