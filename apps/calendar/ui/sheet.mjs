@@ -161,7 +161,7 @@ export function eventSheet(invoke, refresh) {
     summary.replaceChildren();
     const date = (ms) =>
       event.allDay ? new Date(ms).toISOString().slice(0, 10) : new Date(ms).toLocaleString();
-    const laterSeries = Boolean(event.seriesId && event.seriesId !== event.id);
+    const laterSeries = Boolean(!event.readOnly && event.seriesId && event.seriesId !== event.id);
     const alerts = [alertLabel(event.reminderMinutes), alertLabel(event.secondReminderMinutes)].filter(Boolean);
     for (const text of [
       event.title,

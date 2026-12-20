@@ -806,13 +806,43 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   const html = readFileSync(stage + '/ui/index.html', 'utf8');
   const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
   const fixedNow = Date.UTC(2030, 0, 2, 8, 0);
+  const remote = {
+    async sync(store) {
+      store.replace(
+        { id: 'dav', account: 'DAV', name: 'DAV', readOnly: false },
+        {
+          full: true,
+          cursor: 'c1',
+          events: [
+            {
+              id: 'dav-series#20300103',
+              calendarId: 'dav',
+              remoteId: 'dav-series',
+              seriesId: 'dav-series',
+              revision: 'v1',
+              title: 'Remote Recurring',
+              startMs: Date.UTC(2030, 0, 3, 10, 0),
+              endMs: Date.UTC(2030, 0, 3, 11, 0),
+              location: '',
+              notes: '',
+              guests: [],
+              readOnly: true,
+              reminderMinutes: -1,
+            },
+          ],
+        },
+      );
+    },
+  };
   const app = createCalendar({
     file: ':memory:',
     now: () => fixedNow,
+    remote,
     schedule: { set() {}, cancel() {} },
     notifications: { clear() {}, raise() {} },
   });
   t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
 
   // 1. Event with travel time, two alerts, free status, and https URL
   await app.tools.calendar_create({
@@ -905,6 +935,19 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   assert.equal(await page.locator('#edit').isHidden(), true);
   assert.match(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
   assert.equal(await page.locator('#summary a').count(), 0);
+  await page.click('#close');
+
+  // Remote read-only recurring occurrence shows ONLY source-calendar guidance (not local-series guidance)
+  await page.click('#back');
+  await page.locator('#grid.month').waitFor();
+  await page.getByRole('button', { name: 'Thursday, Jan 3', exact: true }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid .event', { hasText: 'Remote Recurring' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  const remoteSummary = await page.locator('#summary').innerText();
+  assert.equal(await page.locator('#edit').isHidden(), true);
+  assert.match(remoteSummary, /Change this recurring event in its source calendar/);
+  assert.doesNotMatch(remoteSummary, /Edit the first event to change this series/);
   await page.click('#close');
   await page.close();
 });
