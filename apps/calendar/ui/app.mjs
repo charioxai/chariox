@@ -1,4 +1,5 @@
 import { timeline } from './timeline.mjs';
+import { settled } from './drag.mjs';
 import { eventSheet } from './sheet.mjs';
 const el = (id) => document.getElementById(id);
 const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
@@ -163,9 +164,8 @@ async function reschedule(entry, { startMs, endMs }) {
   } catch (error) {
     failure = error;
   }
-  // Redraw first: a declined or stale move snaps back, and the reason stays visible.
-  await render().catch(showError);
-  if (failure) showError(failure);
+  // The redraw runs once the drop has settled; a declined or stale move snaps back, and the reason stays visible.
+  render().then(() => failure && showError(failure), showError);
 }
 function schedule(days, events, scroll) {
   const strip = element('div', '', 'strip');
@@ -196,6 +196,7 @@ function schedule(days, events, scroll) {
   hours.scrollTop = scroll ?? Math.max(0, focus.offsetTop - 80);
 }
 async function render() {
+  await settled();
   const current = ++sequence;
   const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
   const timed = mode === 'day' || mode === 'week';

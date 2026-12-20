@@ -89,7 +89,12 @@ async function open(browser, app, calls, viewport, options = {}) {
   await page.goto('https://calendar.test/');
   await page.addStyleTag({ content: source.style });
   await page.evaluate(() => {
-    window.chariox = { call: (name, input) => window.invoke(name, input) };
+    // The change feed answers when the test says another device changed something.
+    let revision = 0;
+    window.chariox = {
+      call: (name, input) => window.invoke(name, input),
+      changes: () => new Promise((resolve) => (window.changed = () => resolve({ latest: ++revision }))),
+    };
   });
   await page.addScriptTag({ content: source.script });
   await page.locator('#grid.month').waitFor();
@@ -293,4 +298,45 @@ test('phone long press drags an event; a quick swipe still scrolls', { skip: !st
     await context.close();
     await app.lifecycle.shutdown();
   }
+});
+
+test('a refresh from the change feed during a drag waits for the drop', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => at(9),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Focus Block',
+    startMs: at(10),
+    endMs: at(11),
+  });
+  const { context, page } = await open(browser, app, [], { width: 1280, height: 800 });
+  t.after(() => context.close());
+  await page.click('[data-mode=day]');
+  await page.locator('#grid.day').waitFor();
+  const hour = (await page.locator('.axis > div').first().boundingBox()).height;
+  await row(page, 'Focus Block').evaluate((r) => r.scrollIntoView({ block: 'center' }));
+  const box = await row(page, 'Focus Block').boundingBox();
+  const x = box.x + box.width / 2,
+    y = box.y + 10;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + hour / 2);
+  // Another device changes something mid-drag: the view must not swap the row out from under the pointer.
+  await page.evaluate(() => window.changed());
+  await page.waitForTimeout(300);
+  await page.mouse.move(x, y + hour);
+  await page.mouse.up();
+  await page.locator('#undo:not([hidden])').waitFor();
+  const [focus] = await events(app, 'Focus Block');
+  assert.deepEqual([focus.startMs, focus.endMs], [at(11), at(12)]);
 });

@@ -29,6 +29,18 @@ export function dropTimes({ startMs, endMs }, { minutes, days, resize }) {
   return { startMs: start, endMs: start + (endMs - startMs) };
 }
 
+// A refresh replaces the rows: one that arrives during a drag waits until the drop is saved, or the
+// pointer would be left holding a row that is gone.
+let held = 0;
+let waiting = [];
+export function settled() {
+  return held ? new Promise((resolve) => waiting.push(resolve)) : Promise.resolve();
+}
+function release() {
+  held -= 1;
+  if (!held) for (const resolve of waiting.splice(0)) resolve();
+}
+
 // The day scrolls inside its grid on desktop and with the page on a phone.
 function scroller(from) {
   for (let node = from; node; node = node.parentElement) {
@@ -95,13 +107,17 @@ export function dragEvents(hours, { label, commit }) {
       row.style.transform = '';
       row.style.height = gesture?.styleHeight ?? row.style.height;
       if (detail) detail.textContent = text;
-      clearTimeout(gesture?.timer);
+      if (gesture) {
+        clearTimeout(gesture.timer);
+        release();
+      }
       gesture = null;
     }
     row.addEventListener('pointerdown', (e) => {
       if (gesture || (e.pointerType === 'mouse' && e.button !== 0)) return;
       const slots = row.closest('.slots');
       const view = scroller(hours);
+      held += 1;
       gesture = {
         id: e.pointerId,
         touch: e.pointerType !== 'mouse',
@@ -142,9 +158,10 @@ export function dragEvents(hours, { label, commit }) {
       row.classList.remove('dragging');
       clearTimeout(gesture.timer);
       gesture = null;
-      commit(event, times);
+      Promise.resolve(commit(event, times)).finally(release);
     });
     row.addEventListener('pointercancel', () => gesture && reset());
+    row.addEventListener('lostpointercapture', () => gesture && reset());
     row.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && gesture) {
         e.stopPropagation();
