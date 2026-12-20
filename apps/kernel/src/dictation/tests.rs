@@ -16,6 +16,7 @@ const MODEL_BYTES: &[u8] = b"pretend this is a speech model, long enough to resu
 
 struct ScriptedEngine {
     heard: Mutex<Vec<(usize, Option<String>)>>,
+    choices: Mutex<Vec<crate::dictation::languages::RecognitionLanguages>>,
     text: String,
     fail: bool,
     released: AtomicUsize,
@@ -34,6 +35,7 @@ impl SpeechEngine for ScriptedEngine {
             .lock()
             .unwrap()
             .push((samples.len(), language.map(str::to_string)));
+        self.choices.lock().unwrap().push(languages.clone());
         if self.fail {
             return Err("cannot start the speech model".to_string());
         }
@@ -119,6 +121,7 @@ fn service(
 ) -> (Arc<DictationService>, Arc<ScriptedEngine>) {
     let engine = Arc::new(ScriptedEngine {
         heard: Mutex::new(Vec::new()),
+        choices: Mutex::new(Vec::new()),
         text: text.to_string(),
         fail: text == FAILING,
         released: AtomicUsize::new(0),
@@ -724,9 +727,10 @@ async fn phone_stt_checks_the_model_and_the_persons_languages() {
 }
 
 #[tokio::test]
-async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conversation() {
+async fn phone_stt_detects_among_chosen_languages_on_each_whisper_turn() {
     use crate::calls::{CallTranscriber, LocalCallTranscriber};
-    let dir = crate::test_temp_dir::TestTempDir::new("one-caller-language");
+    use crate::dictation::languages::RecognitionLanguages;
+    let dir = crate::test_temp_dir::TestTempDir::new("whisper-per-turn-languages");
     let spec = spec_for(String::new(), MODEL_BYTES);
     std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
     let (service, engine) = service(dir.path(), spec, "hello");
@@ -739,6 +743,17 @@ async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conver
     for caller in [&first, &first, &second, &second] {
         caller.transcribe_16khz_pcm(&[1; 32000]).await.unwrap();
     }
+    let choices = engine.choices.lock().unwrap().clone();
+    let chosen = RecognitionLanguages::Only(vec!["es".into(), "en".into()]);
+    assert_eq!(
+        choices,
+        [
+            chosen.clone(),
+            chosen,
+            RecognitionLanguages::Auto,
+            RecognitionLanguages::Auto,
+        ]
+    );
     let hints: Vec<_> = engine
         .heard
         .lock()
@@ -746,15 +761,7 @@ async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conver
         .iter()
         .map(|(_, code)| code.clone())
         .collect();
-    assert_eq!(
-        hints,
-        [
-            Some("es".into()),
-            Some("es".into()),
-            None,
-            Some("en".into())
-        ]
-    );
+    assert_eq!(hints, [None, None, None, None]);
 }
 
 fn create_sparse_parakeet_model(dir: &Path) {
