@@ -1732,7 +1732,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
       if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
-      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
+      const skipScrollLayout = urgent && !scrolled && !(styleDirtied && (cachedScroll[0] > 0 || cachedScroll[1] > 0));
+      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(skipScrollLayout, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
     };
     const topBox = node => {
       let [x, y, width, height] = hostBox(node);

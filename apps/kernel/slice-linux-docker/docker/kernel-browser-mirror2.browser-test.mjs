@@ -4414,3 +4414,25 @@ test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken o
     { device_scale_factor: 2 },
   );
 });
+
+test('MP-08/MP-10/MP-11: above-the-fold layout mutation while scrolled carries anchored scroll in the same delta packet', () => mirrored(
+  `<style>*{margin:0}#ad{height:0;overflow:hidden}.p{height:100px}</style><div class="p">Top</div><div id="ad"></div>${Array.from({ length: 30 }, (_, i) => `<div id="p${i}" class="p">P${i}</div>`).join('')}`,
+  async ({ next, evaluate }) => {
+    await next();
+    await evaluate('window.scrollTo(0, 1200); true');
+    for (let i = 0; i < 6; i++) {
+      const p = await next(250);
+      if (p.scroll?.[1] === 1200) break;
+    }
+    // Park a credit before the in-page timer mutates #ad so drain() runs immediately on the mutation.
+    const parked = next(1500);
+    await evaluate("setTimeout(() => { document.getElementById('ad').style.height = '250px'; }, 40); true");
+    let adPacket = await parked;
+    for (let i = 0; i < 5 && !(adPacket.ops ?? []).some(op => op.op === 'attr' && op.name === 'style'); i++) {
+      adPacket = await next(500);
+    }
+    assert.ok((adPacket.ops ?? []).some(op => op.op === 'attr' && op.name === 'style'), 'ad expansion style op received');
+    assert.equal(adPacket.scroll?.[1], 1450, 'anchored scrollY must travel in the same packet as the above-the-fold DOM expansion');
+  },
+  {},
+));

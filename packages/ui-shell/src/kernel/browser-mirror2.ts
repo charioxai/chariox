@@ -1707,6 +1707,48 @@ export class BrowserMirror2Renderer {
   }
   private targetScrolling(target: Node): boolean { return this.targetScrollRemainingMs(target) > 0 }
   private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
+  // While the viewer owns root scroll, capture topmost in-flow viewport anchors before applying DOM/CSS deltas
+  // so above-the-fold insertions or resizes (e.g. ads) keep visible content stationary like native scroll anchoring.
+  private pickScrollAnchors(doc: Document): Array<{ el: Element; top: number }> {
+    const view = doc.defaultView, html = doc.documentElement, body = doc.body
+    if (!view || !html || !body || view.scrollY <= 0) return []
+    const htmlId = this.ids.get(html), htmlAuthored = htmlId ? this.styled.get(`${htmlId}#style`) : undefined
+    if (htmlAuthored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(htmlAuthored.raw)) return []
+    const vw = view.innerWidth, vh = view.innerHeight
+    if (!(vw > 0 && vh > 0) || typeof doc.elementsFromPoint !== 'function') return []
+    const anchors: Array<{ el: Element; top: number }> = [], seen = new Set<Element>()
+    html.style.removeProperty('overflow-anchor')
+    try {
+      if (view.getComputedStyle(html).overflowAnchor === 'none') return []
+      const yRatios = [0.1, 0.22, 0.36, 0.52], xRatios = [0.5, 0.25, 0.75]
+      for (const yr of yRatios) {
+        if (anchors.length >= 3) break
+        const py = Math.min(vh - 1, Math.max(1, Math.round(vh * yr)))
+        for (const xr of xRatios) {
+          if (anchors.length >= 3) break
+          const px = Math.min(vw - 1, Math.max(1, Math.round(vw * xr)))
+          for (const el of doc.elementsFromPoint(px, py)) {
+            if (el === html || el === body || seen.has(el)) continue
+            let excluded = false
+            for (let cur: Element | null = el, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
+              const st = view.getComputedStyle(cur)
+              if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || (cur === el && st.position === 'absolute')) { excluded = true; break }
+            }
+            if (excluded) continue
+            const rect = el.getBoundingClientRect()
+            if (!(rect.width > 0 && rect.height > 0) || rect.bottom <= 0 || rect.top >= vh) continue
+            seen.add(el)
+            anchors.push({ el, top: rect.top })
+            break
+          }
+        }
+      }
+    } finally {
+      html.style.setProperty('overflow-anchor', 'none', 'important')
+    }
+    anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || a.top - b.top)
+    return anchors
+  }
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
   }
@@ -3131,7 +3173,7 @@ export class BrowserMirror2Renderer {
       this.releasePointer()
     }
     const savedRange = packet.reset && packet.document_id === this.documentId && (this.pointerDown || this.selectionHold) ? rememberMirror2Range(this.doc, node => this.ids.has(node)) : null
-    let rangeRestored = false
+    let rangeRestored = false, anchoredRoot: [number, number] | null = null
     this.regionSlots?.restoreLayout(packet)
     // When a warm BFCache history preview iframe is already on screen, wait two animation frames (bounded by 50ms for
     // backgrounded tabs) so Chromium commits and paints it before synchronous reset DOM construction occupies the main thread.
@@ -3157,6 +3199,8 @@ export class BrowserMirror2Renderer {
       if (viewport !== this.gutterViewport) { this.gutterViewport = viewport; this.gutterStale = true }
       if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
+      const hasLayoutOps = !packet.reset && (complete.length > 0 || (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text'))
+      const scrollAnchors = hasLayoutOps && !this.navigation.holding && this.targetScrolling(this.doc) ? this.pickScrollAnchors(this.doc) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) { this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true }
@@ -3197,8 +3241,29 @@ export class BrowserMirror2Renderer {
           if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
-        } else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
-          this.deferredRoot = [position[0]!, position[1]!]
+        } else {
+          let anchored = false
+          if (scrollAnchors.length) {
+            const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
+            const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
+            if (Math.abs(dy) >= 1) {
+              const beforeY = view.scrollY
+              scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
+              const actualDy = view.scrollY - beforeY
+              if (Math.abs(actualDy) >= 0.5) {
+                anchored = true
+                this.wheel.shift(this.doc, 0, actualDy)
+                this.applied.set(this.doc, [view.scrollX, view.scrollY])
+                if (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1) {
+                  anchoredRoot = [view.scrollX, view.scrollY]
+                }
+              }
+            }
+          }
+          if (anchored) this.deferredRoot = null
+          else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
+            this.deferredRoot = [position[0]!, position[1]!]
+          }
         }
         this.scheduleDeferredScrollFlush()
       }
@@ -3247,6 +3312,7 @@ export class BrowserMirror2Renderer {
     if (this.typeAhead.length) this.flushTypeAhead()
     if (rangeRestored) this.syncSelection(this.doc)
     if (rootScroll && (rootScroll[0] !== packet.scroll[0] || rootScroll[1] !== packet.scroll[1])) this.enqueue({kind:'scroll_to',node_id:null,x:rootScroll[0]!,y:rootScroll[1]!})
+    else if (anchoredRoot && this.acceptsInput) this.enqueue({kind:'scroll_to',node_id:null,x:anchoredRoot[0],y:anchoredRoot[1]})
     Object.assign(this.frame.dataset, { mirrorSequence: String(packet.sequence), mirrorDocument: packet.document_id, mirrorRegions: String(this.counts.tile), mirrorMasks: String(this.counts.mask), mirrorCssWidth: String(packet.css_width), mirrorCssHeight: String(packet.css_height) })
     this.regionSlots?.apply(packet)
     this.timed(packet.reset ? 'apply_reset' : 'apply_delta', started)

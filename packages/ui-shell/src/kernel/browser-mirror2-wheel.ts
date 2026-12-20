@@ -218,6 +218,18 @@ export class Mirror2Wheel {
   }
   // A position the kernel set (or a reset) ends that scroller's glide.
   cancel(el?: Element): void { if (el) this.glides.delete(el); else this.glides.clear() }
+  // Shift active root glides along with a scroll-anchor adjustment without cancelling or altering remaining travel.
+  shift(doc: Document, dx: number, dy: number): void {
+    if (!dx && !dy) return
+    for (const glide of this.glides.values()) {
+      if (glide.el.ownerDocument !== doc || !root(glide.el)) continue
+      const [mx, my] = limit(glide.el)
+      glide.x = Math.min(mx, Math.max(0, glide.x + dx))
+      glide.y = Math.min(my, Math.max(0, glide.y + dy))
+      glide.rx = Math.min(mx, Math.max(0, glide.x + glide.rx)) - glide.x
+      glide.ry = Math.min(my, Math.max(0, glide.y + glide.ry)) - glide.y
+    }
+  }
   // Stops active glides in place without jumping to their unelapsed target; returns the stopped scrollers.
   stop(): Element[] { const els = [...this.glides.keys()]; this.glides.clear(); if (this.frame) { this.cancelFrame(this.frame); this.frame = 0 } return els }
   close(): void { this.glides.clear(); if (this.frame) this.cancelFrame(this.frame); this.frame = 0 }
