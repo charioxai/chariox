@@ -15,6 +15,7 @@ export const deviceSettingsSections = [
   "sound",
   "display",
   "power",
+  "location",
   "about",
 ] as const
 export type DeviceSettingsSection = typeof deviceSettingsSections[number]
@@ -36,6 +37,7 @@ export function deviceSectionsForAreas(
   if (available.has("sound")) list.push("sound")
   if (available.has("display")) list.push("display")
   if (available.has("power")) list.push("power")
+  if (available.has("location")) list.push("location")
   list.push("about")
   return list
 }

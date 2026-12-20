@@ -4,7 +4,7 @@
 import { deviceAreas } from "@chariox/kernel-client/device"
 import type {
   CameraActivity, CameraAgentPolicy, CameraCaptureMode, CameraDevice, CameraFacing, CameraFlashMode,
-  CameraMediaItem, CameraMediaKind, CameraResolution, CameraSettings, CameraState, DeviceArea, DeviceAreaStatus,
+  CameraMediaItem, CameraMediaKind, CameraResolution, CameraSettings, CameraState, LocationState, DeviceArea, DeviceAreaStatus,
 } from "@chariox/kernel-client/device"
 import { mergeValue } from "../data/merge.js"
 import { defineResource, noParams } from "../data/resource.js"
@@ -115,4 +115,19 @@ export const deviceCameraResource = defineResource<CameraState, undefined>({
   name: "device.camera", scope: "kernel", params: noParams, cache: "memory", maxBytes: 64 * 1024, schema: 1,
   revision: "kernel-feed", feed: "device_area", owners: ["settings", "app-view"],
   sanitize: fromFeedOrStored("camera", "camera", cameraStateOf), merge: mergeValue,
+})
+
+// Keep the shared status feed free of coordinates, even if a point response is passed in.
+export const locationStateOf: Read<LocationState> = value => {
+  if (!isRecord(value)) return undefined
+  const { enabled, allow_agents, in_use, tracking, actor, interval_s, issue } = value
+  if (!flag(enabled) || !flag(allow_agents) || !flag(in_use) || !flag(tracking)) return undefined
+  if (actor !== null && !words(actor) || issue !== null && !words(issue) || interval_s !== null && !whole(interval_s)) return undefined
+  return { enabled, allow_agents, in_use, tracking, actor, interval_s, issue }
+}
+
+export const deviceLocationResource = defineResource<LocationState, undefined>({
+  name: "device.location", scope: "kernel", params: noParams, cache: "memory", maxBytes: 4 * 1024, schema: 1,
+  revision: "kernel-feed", feed: "device_area", owners: ["settings"],
+  sanitize: fromFeedOrStored("location", "location", locationStateOf), merge: mergeValue,
 })

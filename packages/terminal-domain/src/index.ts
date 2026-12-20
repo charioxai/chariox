@@ -303,7 +303,7 @@ export { defaultDockPosition } from "./person-doc/person-dock-position.js"
 // The window-only modules behind the window resources (data/window-resources.ts) are not re-exported at runtime: a module the barrel
 // re-exports stays in the first-paint bundle. Windows import them through their own entry points (package.json `exports`).
 export type * from "./device/kernel-device.js"
-export { cameraStateOf, deviceAreasOf, deviceAreasResource, deviceCameraResource } from "./device/device-feeds.js"
+export { cameraStateOf, deviceAreasOf, deviceAreasResource, deviceLocationResource, deviceCameraResource } from "./device/device-feeds.js"
 export {
   deviceLockFeedOf,
   deviceLockMinimumProtocolVersion,

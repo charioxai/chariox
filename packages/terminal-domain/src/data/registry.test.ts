@@ -92,6 +92,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "device.sound": { outputs: [{ id: 46, name: "Speaker", default: true, volume_percent: 45, muted: false, token: secret }], inputs: [{ id: 52, name: "Microphone", default: true, volume_percent: 80, muted: false, token: secret }], password: secret },
   "device.display": { brightness_percent: 60, token: secret },
   "device.power": { battery_percent: 78, state: "charging", seconds_to_full: 1800, on_external_power: true, warning: "none", token: secret },
+  "device.location": { enabled: true, allow_agents: false, in_use: false, tracking: false, actor: null, interval_s: null, issue: null, points: [secret] },
   "device.camera": {
     revision: 2,
     cameras: [{ id: "back-main", name: "Back Camera", facing: "back", resolutions: [{ width: 1280, height: 720 }], has_flash: true, min_zoom_tenths: 10, max_zoom_tenths: 40, rotation_degrees: 90, token: secret }],

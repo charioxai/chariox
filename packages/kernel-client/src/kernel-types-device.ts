@@ -6,7 +6,7 @@ import type { WifiNetwork } from "./wifi-panel.js"
 // sound, screen brightness, battery and address book). Quick settings also watches the airplane and notifications areas.
 
 export const deviceAreas = [
-  "network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera",
+  "network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera", "location",
 ] as const
 export type DeviceArea = typeof deviceAreas[number]
 /** `service` names what runs the area on this machine; `reason` says in plain words what is missing. */
@@ -269,7 +269,20 @@ export type CameraCommand =
   | { readonly action: "read_media" | "delete_media"; readonly path: string }
   | { readonly action: "set_policy"; readonly allow_agents: CameraAgentPolicy }
 
+export interface LocationState {
+  readonly enabled: boolean
+  readonly allow_agents: boolean
+  readonly in_use: boolean
+  readonly tracking: boolean
+  readonly actor: string | null
+  readonly interval_s: number | null
+  readonly issue: string | null
+}
+
 export type DeviceCommand =
+  | { readonly op: "location"; readonly action: "status" | "stop" }
+  | { readonly op: "location"; readonly action: "set_enabled"; readonly enabled: boolean }
+  | { readonly op: "location"; readonly action: "set_agents"; readonly allowed: boolean }
   | { readonly op: "airplane" | "notifications"; readonly action: "status" }
   | { readonly op: "airplane"; readonly action: "set_enabled"; readonly enabled: boolean }
   | { readonly op: "notifications"; readonly action: "set_do_not_disturb"; readonly enabled: boolean }
