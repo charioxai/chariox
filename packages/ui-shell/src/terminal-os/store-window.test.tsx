@@ -3,7 +3,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 
-import { mount } from "./shell-test-support.js"
+import { FakeKernel, mount } from "./shell-test-support.js"
+import { plainStoreErrorMessage } from "./data/use-app-store.js"
+import type { KernelId } from "@chariox/terminal-domain"
 
 const connected = { state: "ready", protocol: 1040 } as const
 const svg = (fill: string) =>
@@ -782,4 +784,160 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   assert.ok(!shell.doc.querySelector("[data-store-progress]"), "waiting banner clears once cancelled")
   assert.equal(shell.doc.querySelector(getBtn)?.textContent?.trim(), "Get", "button returns to Get after cancel")
   assert.ok(!shell.doc.querySelector("[data-store-action-error]"), "owner cancellation does not show a red error alert")
+})
+
+test("Row 1464: Store listing surfaces untrusted publisher pin cleanly instead of claiming the Store is unreachable", async t => {
+  const errMsg = plainStoreErrorMessage(
+    new Error("local transport `store_publisher_untrusted` failed: Store catalog signer com.chariox (prod-1) is not a trusted publisher pin (code=local_transport_error retryable=false)"),
+    "read",
+  )
+  assert.match(errMsg, /trusted publisher pin/i, "surfaces untrusted publisher pin cause")
+  assert.doesNotMatch(errMsg, /isn't reachable/i, "must not claim Store isn't reachable")
+  assert.doesNotMatch(errMsg, /code=|local transport|retryable=/i, "must not leak raw transport wrappers")
+
+  const sigMsg = plainStoreErrorMessage(
+    new Error("local transport `store_signature_invalid` failed: Store catalog Ed25519 signature verification failed (code=local_transport_error retryable=false)"),
+    "read",
+  )
+  assert.match(sigMsg, /couldn't be verified/i)
+
+  const k1 = new FakeKernel("pinok" as KernelId)
+  const k2 = new FakeKernel("pinbad" as KernelId)
+  const orig1 = k1.send.bind(k1)
+  k1.send = async <T,>(request: Parameters<typeof orig1>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "list") {
+      return {
+        Store: {
+          result: {
+            kind: "listed",
+            store_url: "https://store.example",
+            generated_at_ms: 1_800_000_000_000,
+            expires_at_ms: 1_802_592_000_000,
+            publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+            apps: [],
+          },
+        },
+      } as T
+    }
+    return orig1<T>(request)
+  }
+  const orig2 = k2.send.bind(k2)
+  k2.send = async <T,>(request: Parameters<typeof orig2>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "list") {
+      throw new Error("local transport `store_publisher_untrusted` failed: Store catalog signer com.chariox (prod-1) is not a trusted publisher pin (code=local_transport_error retryable=false)")
+    }
+    return orig2<T>(request)
+  }
+  const shell = await mount(t, {
+    kernels: [k1, k2],
+    entries: [
+      { kernelId: "pinok" as KernelId, displayName: "pinok", issuer: "cloud", presence: "online" },
+      { kernelId: "pinbad" as KernelId, displayName: "pinbad", issuer: "cloud", presence: "online" },
+    ],
+  })
+  await act(async () => {
+    k1.setStatus(connected)
+    k2.setStatus(connected)
+  })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-desktop-builtin='store']"); i++) await settle()
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-machine-picker]"); i++) await settle()
+  await shell.click("[data-store-machine-picker]")
+  await settle()
+  const pinBadOption = [...shell.doc.querySelectorAll<HTMLButtonElement>("[role='menuitemradio']")]
+    .find(btn => btn.textContent?.trim() === "pinbad")
+  assert.ok(pinBadOption, "pinbad machine appears in Store machine picker")
+  await act(async () => { pinBadOption!.click() })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-error]"); i++) await settle()
+  const shownErr = shell.doc.querySelector("[data-store-error]")?.textContent ?? ""
+  assert.match(shownErr, /trusted publisher pin/i, "StoreWindow shows publisher-pin cause to the user")
+  assert.doesNotMatch(shownErr, /isn't reachable/i, "StoreWindow does not hide store_publisher_untrusted behind reachability copy")
+})
+
+async function runRow1463CrossMachineStoreOpen(t: test.TestContext, compact: boolean) {
+  const k1 = new FakeKernel("apps1" as KernelId)
+  const k2 = new FakeKernel("apps2" as KernelId)
+  const excalidrawCatalog = (installed: boolean) => ({
+    Store: {
+      result: {
+        kind: "listed",
+        store_url: "https://store.example",
+        generated_at_ms: 1_800_000_000_000,
+        expires_at_ms: 1_802_592_000_000,
+        publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+        apps: [
+          {
+            app_id: "com.chariox.excalidraw",
+            display_name: "Excalidraw",
+            summary: "Whiteboard",
+            category: "Drawing",
+            version: "1.0.0",
+            icon_data_url: svg("#2563eb"),
+            package_bytes: 12000,
+            status: installed ? "installed" : "not_installed",
+            installed_version: installed ? "1.0.0" : null,
+            installation_id: installed ? "inst-excalidraw-apps2" : null,
+            generation: installed ? 1 : null,
+          },
+        ],
+      },
+    },
+  })
+  const orig1 = k1.send.bind(k1)
+  k1.send = async <T,>(request: Parameters<typeof orig1>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "list") return excalidrawCatalog(false) as T
+    return orig1<T>(request)
+  }
+  const orig2 = k2.send.bind(k2)
+  k2.send = async <T,>(request: Parameters<typeof orig2>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "list") return excalidrawCatalog(true) as T
+    return orig2<T>(request)
+  }
+
+  const shell = await mount(t, {
+    compact,
+    kernels: [k1, k2],
+    entries: [
+      { kernelId: "apps1" as KernelId, displayName: "apps1", issuer: "cloud", presence: "online" },
+      { kernelId: "apps2" as KernelId, displayName: "apps2", issuer: "cloud", presence: "online" },
+    ],
+  })
+  await act(async () => {
+    k1.setStatus(connected)
+    k2.setStatus(connected)
+  })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-desktop-builtin='store']"); i++) await settle()
+
+  // Open Store while apps1 is the active machine.
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-machine-picker]"); i++) await settle()
+
+  // Switch Store's machine picker to apps2, then click Open on Excalidraw.
+  await shell.click("[data-store-machine-picker]")
+  await settle()
+  const apps2Option = [...shell.doc.querySelectorAll<HTMLButtonElement>("[role='menuitemradio']")]
+    .find(btn => btn.textContent?.trim() === "apps2")
+  assert.ok(apps2Option, `${compact ? "phone" : "desktop"}: apps2 choice appears in Store machine picker`)
+  await act(async () => { apps2Option!.click() })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-card='com.chariox.excalidraw'] [data-store-card-action='open']"); i++) await settle()
+
+  const openBtn = shell.doc.querySelector<HTMLButtonElement>("[data-store-card='com.chariox.excalidraw'] [data-store-card-action='open']")
+  assert.ok(openBtn, `${compact ? "phone" : "desktop"}: Open button renders for installed Excalidraw on apps2`)
+  await act(async () => { openBtn!.click() })
+  await settle()
+  await settle()
+
+  const appFrame = [...shell.doc.querySelectorAll<HTMLElement>("[data-window-id]")].find(el => el.textContent?.includes("Excalidraw") && !el.querySelector("[data-store-window]"))
+  assert.ok(appFrame, `${compact ? "phone" : "desktop"}: Excalidraw window is rendered visibly after clicking Open from Store on another machine`)
+  const rectHidden = appFrame!.hasAttribute("hidden") || appFrame!.style.display === "none"
+  assert.equal(rectHidden, false, `${compact ? "phone" : "desktop"}: Excalidraw window is not hidden/put-away`)
+  assert.equal(appFrame!.getAttribute("data-put-away"), null, `${compact ? "phone" : "desktop"}: Excalidraw window is not marked put-away`)
+}
+
+test("Row 1463 (desktop): Store Open for an App installed on another machine switches active machine and shows the App window", async t => {
+  await runRow1463CrossMachineStoreOpen(t, false)
+})
+
+test("Row 1463 (phone): Store Open for an App installed on another machine switches active machine and shows the App window", async t => {
+  await runRow1463CrossMachineStoreOpen(t, true)
 })

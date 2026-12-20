@@ -40,11 +40,15 @@ export function plainStoreErrorMessage(err: unknown, mode: "read" | "install"): 
   if (lower.includes("store_install_conflict") || lower.includes("already belongs to a different")) {
     return "An install is already in progress. Wait a moment and try again."
   }
+  if (lower.includes("store_publisher_untrusted") || lower.includes("not a trusted publisher pin")) {
+    return "This machine doesn't have a trusted publisher pin for this Store. Restore its built-in publisher pin, then try again."
+  }
   if (
     lower.includes("store_digest_mismatch")
     || lower.includes("store_catalog_invalid")
     || lower.includes("store_catalog_expired")
     || lower.includes("store_catalog_untrusted")
+    || lower.includes("store_signature_invalid")
   ) {
     return "The Store couldn't be verified right now. Try again later."
   }

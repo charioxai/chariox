@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { readAppWindowMode, type AppWindowMode, type KernelId } from "@chariox/terminal-domain"
-import { bringTabForward, latestWindowTab, openWindow, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
+import { bringTabForward, latestWindowTab, openWindow, switchShellMachine, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
 
 import type { AppNavigationRequest } from "./app-deep-links.js"
 
@@ -34,13 +34,14 @@ export function openAppViewWindow(
   navigation?: AppNavigationRequest,
   roomId?: string,
 ): ShellState {
+  const base = switchShellMachine(state, kernel)
   const extra = navFieldsOf(navigation, roomId)
   if ((readAppWindowMode(windowMode) ?? "single") === "multiple") {
-    return openWindow(state, { id: "", kind: "app-view", kernel, installationId, title: name, windowMode: "multiple", ...extra })
+    return openWindow(base, { id: "", kind: "app-view", kernel, installationId, title: name, windowMode: "multiple", ...extra })
   }
-  const shown = latestWindowTab(state, tab => tab.kind === "app-view" && tab.kernel === kernel && tab.installationId === installationId)
-  if (!shown) return openWindow(state, { id: "", kind: "app-view", kernel, installationId, title: name, ...extra })
-  const focused = bringTabForward(state, shown.frame.id, shown.tab.id)
+  const shown = latestWindowTab(base, tab => tab.kind === "app-view" && tab.kernel === kernel && tab.installationId === installationId)
+  if (!shown) return openWindow(base, { id: "", kind: "app-view", kernel, installationId, title: name, ...extra })
+  const focused = bringTabForward(base, shown.frame.id, shown.tab.id)
   if (!navigation && !roomId) return focused
   const patchTab = (tab: WindowTab) => tab.id === shown.tab.id ? { ...tab, ...extra } : tab
   const patchDesk = (desk: ShellState["desks"][number]) => ({
