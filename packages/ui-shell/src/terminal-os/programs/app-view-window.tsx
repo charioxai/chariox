@@ -53,7 +53,7 @@ import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
 import { InstalledAppIcon } from "../dock.js"
-import { useScreenLocked } from "../screen-lock-context.js"
+import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
@@ -172,8 +172,9 @@ export function AppViewWindow({
     if (phone) ensureHeadStyle(surface.current?.ownerDocument ?? document, "app-view-phone", appViewPhoneStyles)
   }, [phone])
   const screenLocked = useScreenLocked()
+  const screenBlanked = useScreenBlanked()
   const foreground = useRef(false)
-  const viewVisible = !screenLocked && deskActive && !tab?.minimized && (!phone || focused)
+  const viewVisible = !screenLocked && !screenBlanked && deskActive && !tab?.minimized && (!phone || focused)
   const viewVisibleRef = useRef(viewVisible)
   viewVisibleRef.current = viewVisible
   const slot0Ref = useRef<HTMLDivElement>(null)

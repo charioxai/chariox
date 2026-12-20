@@ -60,6 +60,21 @@ export function useEnforcedDeviceLock(
 }
 
 /**
+ * Row 1484: true when this client's own enforced device screen is physically blanked (DPMS Off),
+ * independent of whether a PIN lock is active. Remote viewers always have `enforced_for_client === false`.
+ */
+export function useEnforcedScreenBlanked(outline: readonly OutlineKernel[]): boolean {
+  const holders = useHolders(deviceLockResource)
+  return useMemo(() => {
+    for (const kernel of outline) {
+      const lock = holders.find(entry => entry.kernel === kernel.id)?.data
+      if (lock && lock.enforced_for_client && lock.screen_blanked) return true
+    }
+    return false
+  }, [outline, holders])
+}
+
+/**
  * Engages the kernel-owned device lock (row 1156) when either:
  * 1. The hardware Power key reaches the shell (`KeyboardEvent.key === "Power"`), or
  * 2. The user is idle on this device screen for `auto_lock_secs` (with or without a PIN configured).

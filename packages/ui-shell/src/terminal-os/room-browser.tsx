@@ -18,7 +18,7 @@ import { RoomBoundBrowser } from "./room-bound-browser.js"
 import type { BoundRoomBrowserContext } from "@chariox/ui-web-platform/room-browser-bound-host"
 import { LoadingMark } from "./loading-mark.js"
 import { PERSON_BROWSER_KEY, registerRoomBrowserAudio } from "./browser-audio.js"
-import { useScreenLocked } from "./screen-lock-context.js"
+import { useScreenBlanked, useScreenLocked } from "./screen-lock-context.js"
 import { useCompact } from "./use-compact.js"
 
 // Stable, so the view reports a failure once, not on every render.
@@ -46,6 +46,7 @@ export default function RoomBrowser(props: Parameters<typeof KernelRoomBrowser>[
 function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: Pick<Navigator, "watchKernelFeed"> | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean }) {
   const compact = useCompact()
   const screenLocked = useScreenLocked()
+  const screenBlanked = useScreenBlanked()
   const [pageVisible, setPageVisible] = useState(() => typeof document === "undefined" ? true : document.visibilityState !== "hidden")
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") return
@@ -60,7 +61,7 @@ function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, n
       window.removeEventListener("pageshow", sync)
     }
   }, [])
-  const suspended = Boolean((suspendWhenHidden ?? compact) && (!visible || !pageVisible || screenLocked))
+  const suspended = Boolean((suspendWhenHidden ?? compact) && (!visible || !pageVisible || screenLocked || screenBlanked))
   const effectiveFocused = focused && !suspended
   const section = useRef<HTMLElement>(null)
   // A Browser that was just opened has the keys, like a new Terminal: the view itself until its mirror is there, then the mirror.

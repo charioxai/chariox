@@ -112,7 +112,7 @@ import { usePhoneKeyboard } from "./use-phone-keyboard.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
 import { dockApp } from "./dock-apps.js"
-import { useDeviceAutoLock, useEnforcedDeviceLock } from "./data/use-lock-enforcement.js"
+import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
@@ -138,7 +138,7 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
-import { ScreenLockedContext } from "./screen-lock-context.js"
+import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { awaitsWorkflowRoom, openWorkflowWindow, placeNewWorkflow, selectedWorkflowRoom } from "./workflows/workflow-window-state.js"
 import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/new-workflow.js"
 import { useStartupTarget } from "./use-startup-target.js"
@@ -643,6 +643,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const enforcedLock = useEnforcedDeviceLock(navigator, outline)
   useDeviceAutoLock(navigator, outline)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
+  const screenBlanked = useEnforcedScreenBlanked(outline) && !popouts.child
   const desktopCalendar = !compact && !enforcedLock && !popouts.child && session.status === "ready"
     ? calendarFor(selectedMachine.kernel?.id ?? null) : undefined
   const [lockEmergencyCall, setLockEmergencyCall] = useState<{ readonly callId: string | null; readonly placing: boolean }>({ callId: null, placing: false })
@@ -900,6 +901,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     <LocalDeviceKernelContext.Provider value={localKernelId}>
     <KioskLinkContext.Provider value={kioskLink}>
     <ScreenLockedContext.Provider value={screenLocked}>
+    <ScreenBlankedContext.Provider value={screenBlanked}>
     <ActionNoticeProvider notify={announce}>
     <KeyPlatformContext.Provider value={keyPlatform}>
     <SelectedMachineContext.Provider value={selectedMachine}>
@@ -1075,6 +1077,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     </SelectedMachineContext.Provider>
     </KeyPlatformContext.Provider>
     </ActionNoticeProvider>
+    </ScreenBlankedContext.Provider>
     </ScreenLockedContext.Provider>
     </KioskLinkContext.Provider>
     </LocalDeviceKernelContext.Provider>
