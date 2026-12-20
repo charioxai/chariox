@@ -367,6 +367,18 @@ impl Wireless {
     }
 }
 
+struct ActiveConnection {
+    connection: OwnedObjectPath,
+}
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl ActiveConnection {
+    #[zbus(property)]
+    fn connection(&self) -> OwnedObjectPath {
+        self.connection.clone()
+    }
+}
+
 struct AccessPoint {
     ssid: &'static str,
     strength: u8,
@@ -488,6 +500,9 @@ struct Setup {
     /// The phone roamed to another access point of its network that NetworkManager does not list
     /// among the scanned ones (row 1483).
     roamed: bool,
+    /// After a roam NetworkManager keeps the device activated on the Home profile but names no
+    /// access point ("/"), as on the phone on 2026-12-20 (row 1483).
+    lost_access_point: bool,
     joins: Joins,
     deny: Option<Deny>,
     /// Shortens the wait a test is about.
@@ -502,6 +517,7 @@ impl Default for Setup {
             joining: false,
             vanishing: false,
             roamed: false,
+            lost_access_point: false,
             joins: Joins::Work,
             deny: None,
             shorten: |_| {},
@@ -589,6 +605,8 @@ async fn phone(setup: Setup) -> Phone {
         active_connection: path("/org/freedesktop/NetworkManager/ActiveConnection/1"),
         active_ap: if setup.roamed {
             roamed_ap
+        } else if setup.lost_access_point {
+            path("/")
         } else {
             ap_path(if setup.joining { 2 } else { 0 })
         },
@@ -617,6 +635,16 @@ async fn phone(setup: Setup) -> Phone {
         };
         server.at(settings_path(index), saved).await.unwrap();
     }
+    // The active connection of the Wi-Fi device: the Home profile it was joined with.
+    server
+        .at(
+            "/org/freedesktop/NetworkManager/ActiveConnection/1",
+            ActiveConnection {
+                connection: settings_path(4),
+            },
+        )
+        .await
+        .unwrap();
     let mut devices = vec![path("/org/freedesktop/NetworkManager/Devices/1")];
     let ethernet = Device {
         kind: 1,
@@ -867,6 +895,30 @@ async fn a_network_stays_joined_after_a_roam_to_an_access_point_network_manager_
         wifi.networks[0],
         network("Home", 80, WifiSecurity::Password, true, true),
         "the phone is still on Home after roaming between its access points"
+    );
+    assert_eq!(
+        wifi.networks
+            .iter()
+            .filter(|network| network.connected)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_stays_joined_when_network_manager_names_no_access_point_after_a_roam() {
+    let phone = phone(Setup {
+        lost_access_point: true,
+        ..Setup::default()
+    })
+    .await;
+
+    let wifi = phone.wifi(WifiCommand::Status {}).await.unwrap();
+
+    assert_eq!(
+        wifi.networks[0],
+        network("Home", 80, WifiSecurity::Password, true, true),
+        "the device is activated on the Home profile, so Home is joined"
     );
     assert_eq!(
         wifi.networks
