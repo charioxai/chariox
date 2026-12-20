@@ -578,3 +578,103 @@ test('navigating past one year loads remote events on demand and survives Sync',
   await page.getByText('Booked Far Ahead', { exact: false }).first().waitFor();
   await page.close();
 });
+
+test('packaged view supports Search navigation, Day/Week current-time line, and Inbox count badge', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 10, 30);
+  const remote = {
+    async sync(store) {
+      store.replace(
+        { id: 'work', account: 'Work', name: 'Work', readOnly: false },
+        {
+          full: true,
+          cursor: 'c1',
+          events: [
+            {
+              id: 'inv-1',
+              calendarId: 'work',
+              remoteId: 'inv-1',
+              revision: 'v1',
+              title: 'Design Review Invite',
+              startMs: Date.UTC(2030, 0, 15, 14, 0),
+              endMs: Date.UTC(2030, 0, 15, 15, 0),
+              location: 'Room 4B',
+              notes: '',
+              guests: ['lead@example.org'],
+              organizer: 'lead@example.org',
+              invited: true,
+              response: 'needsAction',
+              reminderMinutes: -1,
+            },
+          ],
+        },
+      );
+    },
+  };
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Annual Eye Exam',
+    location: 'Optometry Center',
+    startMs: Date.UTC(2030, 2, 18, 9, 0),
+    endMs: Date.UTC(2030, 2, 18, 10, 0),
+  });
+
+  const page = await browser.newPage({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 360, height: 760 },
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // Inbox badge shows 1 pending invitation
+  assert.equal(await page.locator('#inboxCount').innerText(), '1');
+  assert.equal(await page.locator('#inboxCount').isVisible(), true);
+
+  // Day view on Today renders current-time indicator line and fits 360px with Undo visible
+  await page.locator('.date[aria-current]').click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid.day .now-line').waitFor();
+  await page.locator('#undo').waitFor({ state: 'visible' });
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  assert.equal(overflow, 0);
+
+  // Search finds March event by location and jumps to its day + opens detail sheet
+  await page.click('#search');
+  await page.fill('#searchInput', 'Optometry');
+  await page.locator('#searchResults .event', { hasText: 'Annual Eye Exam' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#summary').innerText(), /Annual Eye Exam/);
+  assert.match(await page.locator('#period').innerText(), /Mar 18/);
+  await page.close();
+});

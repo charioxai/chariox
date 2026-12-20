@@ -131,9 +131,10 @@ function schedule(days, events, scroll) {
     date,
     entries: onDay(date, events),
   }));
-  const hours = timeline(grid, columns, { element, dateLabel, eventRow, add });
-  const first = hours.querySelector('.event') ?? hours.querySelector('.axis').children[8];
-  hours.scrollTop = scroll ?? Math.max(0, first.offsetTop - 80);
+  const hours = timeline(grid, columns, { element, dateLabel, eventRow, add, now: new Date() });
+  const focus =
+    hours.querySelector('.now-line') ?? hours.querySelector('.event') ?? hours.querySelector('.axis').children[8];
+  hours.scrollTop = scroll ?? Math.max(0, focus.offsetTop - 80);
 }
 async function render() {
   const current = ++sequence;
@@ -154,6 +155,9 @@ async function render() {
   calendars = list.calendars;
   if (showingCalendars() && !visibilityPending) renderChoices();
   el('undo').hidden = !list.undo;
+  const inboxCount = el('inboxCount');
+  inboxCount.textContent = list.pendingInvitations ? String(list.pendingInvitations) : '';
+  inboxCount.hidden = !list.pendingInvitations;
   if (list.undo) {
     const { changeId, title, action } = list.undo;
     el('undo').title = 'Undo ' + action + ' · ' + title;
@@ -287,6 +291,50 @@ el('sync').onclick = async () => {
   }
 };
 el('add').onclick = () => add();
+const searchDialog = el('searchDialog');
+const searchInput = el('searchInput');
+const searchResults = el('searchResults');
+const searchStatus = el('searchStatus');
+let searchSeq = 0;
+async function runSearch() {
+  const token = ++searchSeq;
+  const query = searchInput.value.trim();
+  searchResults.replaceChildren();
+  if (!query) {
+    searchStatus.textContent = '';
+    return;
+  }
+  try {
+    const { events } = await invoke('search', { query, includeHidden: false });
+    if (token !== searchSeq) return;
+    searchStatus.textContent = events.length ? '' : 'No matching events';
+    for (const entry of events) {
+      const row = eventRow(entry);
+      const dayText = dateLabel(displayDay(entry));
+      const detail = row.querySelector('small');
+      if (detail) detail.textContent = [dayText, detail.textContent].filter(Boolean).join(' · ');
+      row.onclick = () => {
+        searchDialog.close();
+        openDate(displayDay(entry), 'day');
+        sheet.show(entry, calendars);
+      };
+      searchResults.append(row);
+    }
+  } catch (error) {
+    if (token === searchSeq) searchStatus.textContent = error.message || 'Unable to search Calendar.';
+  }
+}
+el('search').onclick = () => {
+  searchInput.value = '';
+  searchResults.replaceChildren();
+  searchStatus.textContent = '';
+  searchDialog.showModal();
+  searchInput.focus();
+};
+el('searchClose').onclick = () => searchDialog.close();
+searchInput.oninput = () => {
+  runSearch();
+};
 el('previous').onclick = () => move(-1);
 el('next').onclick = () => move(1);
 el('back').onclick = () => openDate(selected, mode === 'month' ? 'year' : 'month');

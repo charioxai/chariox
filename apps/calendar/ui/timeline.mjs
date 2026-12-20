@@ -68,7 +68,7 @@ function zone(date) {
   return zoneLabel.formatToParts(date).find((part) => part.type === 'timeZoneName').value;
 }
 
-export function timeline(grid, days, { element, dateLabel, eventRow, add }) {
+export function timeline(grid, days, { element, dateLabel, eventRow, add, now = null }) {
   const allDay = element('div', '', 'all-day');
   const hours = element('div', '', 'hours');
   const axis = element('div', '', 'axis');
@@ -112,6 +112,16 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add }) {
         row.style.left = (column / columns) * 100 + '%';
         row.style.width = 100 / columns + '%';
         slots.append(row);
+      }
+    }
+    if (now && now >= date && now < nextDay(date)) {
+      const elapsed = (now - date) / minute;
+      const [line] = segments(keys, plan, elapsed, elapsed + 1);
+      if (line) {
+        const marker = element('div', '', 'now-line');
+        marker.setAttribute('aria-hidden', 'true');
+        marker.style.top = (line.top / (keys.length * 60)) * 100 + '%';
+        slots.append(marker);
       }
     }
     hours.append(slots);

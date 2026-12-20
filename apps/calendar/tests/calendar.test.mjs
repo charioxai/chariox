@@ -287,3 +287,63 @@ test('first occurrence of a repeating meeting retains its chosen fall-back offse
   const span = { startMs: startMs - 3600000, endMs };
   assert.equal(tools.calendar_events(span).events[0].startMs, startMs);
 });
+
+test('calendar_search finds events by title, location, notes and guests with bounds and limit, and calendar_list reports pending invitations', async (t) => {
+  const { tools } = open(t);
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Dentist Checkup',
+    location: 'Downtown Clinic',
+    notes: 'Bring 100% insurance_card',
+    startMs,
+    endMs,
+  });
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Flight to Lisbon',
+    location: 'Terminal 2',
+    notes: 'Gate B4',
+    startMs: startMs + 86400000 * 10,
+    endMs: startMs + 86400000 * 10 + 7200000,
+  });
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Dentist Follow-up',
+    startMs: startMs + 86400000 * 30,
+    endMs: startMs + 86400000 * 30 + 3600000,
+  });
+
+  // Title, location, literal %/_ in notes (case-insensitive)
+  assert.deepEqual(
+    tools.calendar_search({ query: 'dentist' }).events.map((e) => e.title),
+    ['Dentist Checkup', 'Dentist Follow-up'],
+  );
+  assert.deepEqual(
+    tools.calendar_search({ query: 'terminal 2' }).events.map((e) => e.title),
+    ['Flight to Lisbon'],
+  );
+  assert.deepEqual(
+    tools.calendar_search({ query: '100% insurance_card' }).events.map((e) => e.title),
+    ['Dentist Checkup'],
+  );
+  // Limit and date bounds
+  assert.equal(tools.calendar_search({ query: 'dentist', limit: 1 }).events.length, 1);
+  assert.deepEqual(
+    tools
+      .calendar_search({
+        query: 'dentist',
+        startMs: startMs + 86400000,
+        endMs: startMs + 86400000 * 40,
+      })
+      .events.map((e) => e.title),
+    ['Dentist Follow-up'],
+  );
+  // Rejects empty/whitespace query
+  assert.throws(() => tools.calendar_search({ query: '   ' }), /Enter a search term/);
+  // Hidden calendars are included by default for agents, excluded when includeHidden is false
+  await tools.calendar_set_visibility({ calendarIds: ['local'], visible: false });
+  assert.equal(tools.calendar_search({ query: 'dentist' }).events.length, 2);
+  assert.equal(tools.calendar_search({ query: 'dentist', includeHidden: false }).events.length, 0);
+  // Pending invitation count reported in calendar_list
+  assert.equal(tools.calendar_list().pendingInvitations, 0);
+});

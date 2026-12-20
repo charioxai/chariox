@@ -50,9 +50,14 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     if ((store.event(id)?.revision ?? null) !== revision) return null;
     return { changeId, title, action };
   }
+  const pendingInbox = () =>
+    store
+      .range({ startMs: now(), endMs: 8640000000000000 })
+      .filter((e) => e.invited && !['accepted', 'tentative', 'declined'].includes(e.response));
   const list = () => ({
     undo: undoSummary(),
     uncertain: store.uncertain,
+    pendingInvitations: pendingInbox().length,
     calendars: store
       .calendars()
       .map(({ id, name, account, readOnly, hidden }) => ({ id, name, account, readOnly, hidden })),
@@ -83,12 +88,28 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         return list();
       }),
     calendar_inbox: () => ({
-      events: store
-        .range({ startMs: now(), endMs: 8640000000000000 })
-        .filter((e) => e.invited && !['accepted', 'tentative', 'declined'].includes(e.response))
-        .map(visible),
+      events: pendingInbox().map(visible),
     }),
     calendar_events: (input) => readWithRange(input, () => ({ events: store.range(input).map(visible) })),
+    calendar_search: (input = {}) => {
+      const query = typeof input.query === 'string' ? input.query.trim() : '';
+      if (!query || query.length > 160) throw Error('Enter a search term.');
+      const limit = input.limit == null ? 50 : input.limit;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw Error('Check the search limit.');
+      const { startMs = null, endMs = null, calendarId = null, includeHidden = true } = input;
+      const run = () => ({
+        events: store.search({ query, startMs, endMs, calendarId, limit, includeHidden }).map(visible),
+      });
+      if (startMs != null && endMs != null) {
+        return readWithRange({ startMs, endMs, calendarId }, run);
+      }
+      for (const bound of [startMs, endMs]) {
+        if (bound != null && (!Number.isInteger(bound) || bound < 0 || bound > 8640000000000000)) {
+          throw Error('Check the start and end time.');
+        }
+      }
+      return run();
+    },
     calendar_availability: (input) =>
       readWithRange(input, () => ({
         busy: store

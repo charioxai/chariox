@@ -96,10 +96,38 @@ nav [aria-pressed='true'] {
   color: var(--chariox-action-label);
 }
 #add,
+#search,
 .period button {
   font-size: 26px;
   width: 44px;
   padding: 0;
+}
+#search {
+  font-size: 20px;
+}
+.badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  margin-left: 6px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: var(--chariox-danger);
+  color: var(--chariox-action-label);
+  font-variant-numeric: tabular-nums;
+}
+#searchDialog header {
+  gap: 8px;
+  margin-bottom: 8px;
+}
+#searchInput {
+  flex: 1;
+}
+#searchResults {
+  max-height: 60dvh;
+  overflow: auto;
 }
 .dates {
   padding: 16px 24px;
@@ -361,6 +389,25 @@ form label > * {
 .slots .event {
   position: absolute;
   min-height: 24px;
+}
+.now-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--chariox-danger);
+  pointer-events: none;
+  z-index: 2;
+}
+.now-line::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--chariox-danger);
 }
 .week .event {
   white-space: normal;

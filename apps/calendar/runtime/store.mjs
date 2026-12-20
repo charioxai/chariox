@@ -91,6 +91,38 @@ export class Store {
       .all(Number(travel), endMs, startMs, calendarId, calendarId)
       .map((row) => JSON.parse(row.data));
   }
+  search({ query, startMs = null, endMs = null, calendarId = null, limit = 50, includeHidden = true }) {
+    const needle = query.toLowerCase();
+    const rows = this.db
+      .prepare(
+        `SELECT e.data FROM events e
+      LEFT JOIN hidden_calendars h ON h.id=e.calendar
+      WHERE (? IS NULL OR e.end > ?) AND (? IS NULL OR e.start < ?)
+      AND (? IS NULL OR e.calendar=?)
+      AND (? OR h.id IS NULL)
+      ORDER BY e.start,e.end,e.id`,
+      )
+      .all(startMs, startMs, endMs, endMs, calendarId, calendarId, Number(includeHidden));
+    const matches = [];
+    for (const row of rows) {
+      const event = JSON.parse(row.data);
+      const haystack = [
+        event.title,
+        event.location,
+        event.notes,
+        event.organizer,
+        ...(event.guests ?? []),
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .toLowerCase();
+      if (haystack.includes(needle)) {
+        matches.push(event);
+        if (matches.length >= limit) break;
+      }
+    }
+    return matches;
+  }
   removeSeries(id) {
     this.db
       .prepare('DELETE FROM pending_writes WHERE matched=? OR matched IN (SELECT id FROM events WHERE series=?)')
