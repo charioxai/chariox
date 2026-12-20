@@ -142,7 +142,6 @@ const CREDIT_SLACK_MS = 3_000;
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
-const NON_SELECTOR_ATTRS = new Set(['style', 'width', 'height', 'href', 'chariox-href', 'chariox-src', 'chariox-density', 'src', 'srcset', 'sizes', 'alt', 'title', 'd', 'viewBox', 'transform', 'x', 'y', 'cx', 'cy', 'r', 'x1', 'y1', 'x2', 'y2', 'points', 'stroke-dashoffset']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
@@ -1240,12 +1239,14 @@ export class Mirror2 {
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
+  // Any author-visible attribute or structural DOM op flushes prunedFull immediately so newly
+  // matching attribute/class/state selectors (e.g. a[href^="https:"]) apply in the same packet.
   prunedSheetsOnly(stream, source) {
     if (!this.sheetsDue(stream)) return false;
     if (source?.sheets?.length || source?.childSheets?.length) return false;
     if (source?.ops?.some(op => {
       if (op.op === 'fonts' || op.op === 'text' || op.op === 'res' || op.op === 'scroll') return false;
-      if (op.op === 'attr' && NON_SELECTOR_ATTRS.has(op.name)) return false;
+      if (op.op === 'attr' && op.name === 'chariox-density') return false;
       return true;
     })) return false;
     if (this.frames.hasPendingSheets?.(stream)) return false;

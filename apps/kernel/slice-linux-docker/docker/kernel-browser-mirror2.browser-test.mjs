@@ -4391,3 +4391,28 @@ test('Row 1449: in-viewport hero image arrives before pruned first-paint full CS
     },
   );
 });
+
+test('Row 1449: author attribute mutation activating an initially pruned selector (a[href^="https:"]) flushes full CSS immediately', () => {
+  const unusedRules = Array.from({ length: 1200 }, (_, i) => `.unused-attr-rule-${i} { padding: ${i % 16}px; color: #123456; }`).join('\n');
+  const css = `body { margin: 0; } #hero { width: 320px; height: 180px; } a[href^="https:"] { display: none; }\n${unusedRules}`;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#c40"/></svg>';
+  return mirrored(
+    `<link rel="stylesheet" href="/app.css"><a id="ext" href="/rel">link</a><img id="hero" src="/hero.svg">`,
+    async ({ next, evaluate }) => {
+      await settle(400);
+      const p1 = await next();
+      assert.equal(p1.reset, true);
+      // Mutate href to activate the initially pruned a[href^="https:"] rule while #hero image is still pending.
+      await evaluate(`document.getElementById('ext').setAttribute('href', 'https://example.test/ext'); true`);
+      const p2 = await next(1000);
+      const cssOps = (p2.ops ?? []).filter(o => o.op === 'css');
+      assert.equal(cssOps.length > 0, true, 'pkt 2 must flush pruned full CSS immediately with the href mutation');
+      const fullCss = cssOps.map(o => o.css ?? p2.sheets?.[o.css_ref] ?? '').join('\n');
+      assert.match(fullCss, /chariox-href\^=\\?"https:/, 'flushed full CSS contains the newly matching a[href^="https:"] rule');
+    },
+    {
+      '/app.css': { type: 'text/css', body: css },
+      '/hero.svg': { type: 'image/svg+xml', body: svg },
+    },
+  );
+});

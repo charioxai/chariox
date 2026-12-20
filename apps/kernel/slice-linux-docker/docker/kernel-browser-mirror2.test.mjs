@@ -5152,13 +5152,18 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
   assert.equal((pu2.ops ?? []).some(op => op.op === 'css' && op.id === 's-new'), true, 'unseen stylesheet must never wait behind images');
   assert.equal((pu2.resources ?? []).length, 0);
 
-  // 4. Non-styling ops (e.g. font requirement updates or visited-link href rewrites) do not flush prunedFull ahead of viewport images,
-  // while styling DOM deltas or post-reset scroll flush prunedFull immediately.
+  // 4. Non-styling ops (fonts requirement updates, internal chariox-density) do not flush prunedFull ahead of viewport images,
+  // while ANY author-visible attribute change (including href/src/style/class) or post-reset scroll flushes prunedFull immediately.
   const sFontsOp = makeStream();
-  const mFontsOp = makeMirror(sFontsOp, () => ({ ...baseDelta, ops: [{ op: 'fonts', id: 'n1', fonts: ['Inter'] }] }));
+  const mFontsOp = makeMirror(sFontsOp, () => ({ ...baseDelta, ops: [{ op: 'fonts', id: 'n1', fonts: ['Inter'] }, { op: 'attr', id: 'n2', name: 'chariox-density', value: '2' }] }));
   const pf2 = await mFontsOp.next(sFontsOp, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
-  assert.deepEqual((pf2.resources ?? []).map(r => r.key), ['r1'], 'non-styling fonts op must not force prunedFull CSS ahead of in-viewport images');
+  assert.deepEqual((pf2.resources ?? []).map(r => r.key), ['r1'], 'non-styling fonts/chariox-density ops must not force prunedFull CSS ahead of in-viewport images');
   assert.equal((pf2.ops ?? []).some(op => op.op === 'css'), false);
+
+  const sHref = makeStream({ deferredSheets: [{ op: 'css', id: 's1', css: 'a[chariox-href^="https:"]{display:none}', prunedFull: true }] });
+  const mHref = makeMirror(sHref, () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n7', name: 'chariox-href', value: 'https://example.test/ext' }] }));
+  const ph2 = await mHref.next(sHref, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((ph2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'author attribute change (href/chariox-href activating pruned selector) must flush prunedFull sheet immediately');
 
   const sDom = makeStream();
   const mDom = makeMirror(sDom, () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'open' }] }));
