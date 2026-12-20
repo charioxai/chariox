@@ -275,6 +275,23 @@ impl CommandRouter {
                 });
                 self.files_sync_request(reach, machine, request).await
             }
+            FilesCommand::PathInUse { path } => {
+                let raw = non_empty(FILES, "path", path)?;
+                let report = tokio::task::spawn_blocking(move || {
+                    crate::runtime::path_in_use::check_path_in_use(&raw)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: FILES,
+                    message: format!("path_in_use task failed: {error}"),
+                })??;
+                let payload =
+                    serde_json::to_value(report).map_err(|error| DaemonError::LocalTransport {
+                        operation: FILES,
+                        message: format!("encode path_in_use report: {error}"),
+                    })?;
+                Ok(RuntimeToolResult { ok: true, payload })
+            }
         }
     }
 

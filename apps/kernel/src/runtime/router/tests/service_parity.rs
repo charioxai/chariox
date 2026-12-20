@@ -1130,3 +1130,97 @@ async fn row_1172_files_sync_on_demand_command_and_zero_budget_impact() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row242_files_path_in_use_lists_holder_names_and_pids_only_and_reports_idle() {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let f = fixture("row242-path-in-use");
+    let busy_dir = f.workspace.join("busy-folder");
+    let idle_dir = f.workspace.join("idle-folder");
+    std::fs::create_dir_all(&busy_dir).unwrap();
+    std::fs::create_dir_all(&idle_dir).unwrap();
+
+    // Command discovery finds `files path_in_use`.
+    let search = f
+        .call_tool(
+            "chariox.commands.search",
+            serde_json::json!({ "query": "path in use" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        search.payload.to_string().contains("files"),
+        "expected files command in search result: {}",
+        search.payload
+    );
+
+    // Idle folder reports "not in use".
+    let idle = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "path_in_use", "path": idle_dir.to_str().unwrap() }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(idle["in_use"], false);
+    assert_eq!(idle["status"], "not in use");
+    assert_eq!(idle["processes"].as_array().unwrap().len(), 0);
+
+    // Unrelated process with an open file inside busy_dir is reported with pid and name only.
+    let busy_file = busy_dir.join("held.txt");
+    let open_handle = std::fs::File::create(&busy_file).unwrap();
+    let child = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::from(open_handle))
+            .spawn()
+            .expect("spawn process holding open file"),
+    );
+    let child_pid = child.0.id();
+
+    let active = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "path_in_use", "path": busy_dir.to_str().unwrap() }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(active["in_use"], true);
+    assert_eq!(active["status"], "in use");
+    let procs = active["processes"].as_array().unwrap();
+    let matched = procs
+        .iter()
+        .find(|entry| entry["pid"].as_u64() == Some(u64::from(child_pid)))
+        .expect("holder pid must be reported");
+    let keys: Vec<&str> = matched
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys.len(), 2, "must expose pid and name only: {matched}");
+    assert!(matched["name"].as_str().is_some_and(|n| !n.is_empty()));
+
+    drop(child);
+
+    let cleared = f
+        .run(
+            "files",
+            serde_json::json!({ "action": "path_in_use", "path": busy_dir.to_str().unwrap() }),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(cleared["in_use"], false);
+    assert_eq!(cleared["status"], "not in use");
+}
