@@ -243,9 +243,13 @@ export function davProvider(account, request, clock = Date.now) {
         headers: { ...headers, 'Content-Type': 'text/calendar; charset=utf-8' },
         body,
       });
-      if (result.headers.etag) return readResource(c, url, result.headers.etag, body, clock())[0];
-      const fresh = await request(account, url);
-      return readResource(c, url, fresh.headers.etag, fresh.text, clock())[0];
+      try {
+        if (result.headers?.etag) return readResource(c, url, result.headers.etag, body, clock())[0];
+        const fresh = await request(account, url);
+        return readResource(c, url, fresh.headers?.etag, fresh.text, clock())[0];
+      } catch (error) {
+        throw Object.assign(error, { committed: true });
+      }
     },
   };
 }

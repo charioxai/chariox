@@ -31,7 +31,11 @@ const prop = (path, data) =>
   '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>';
 const asJson = (body) => ({ text: JSON.stringify(body) });
 
-async function connect(t, kind, { invited = false, rewriteHref = false, extraAccount = null } = {}) {
+async function connect(
+  t,
+  kind,
+  { invited = false, rewriteHref = false, omitPutEtag = false, extraAccount = null } = {},
+) {
   const graph = kind === 'Graph';
   const dav = kind === 'CalDAV';
   const account = {
@@ -108,10 +112,15 @@ async function connect(t, kind, { invited = false, rewriteHref = false, extraAcc
 
   const remote = remoteCalendars(
     async () => accounts,
-    async (acc, url, { method, headers, body }) => {
+    async (acc, url, { method = 'GET', headers = {}, body } = {}) => {
       if (extraAccount && acc.bindingId === extraAccount.bindingId) throw Error('OTHER_OFFLINE');
       if (offline) throw Error('OFFLINE');
       const path = new URL(url).pathname;
+      if (dav && method === 'GET') {
+        const entry = db.get(path);
+        if (!entry) throw Object.assign(Error('Calendar request failed (404).'), { status: 404 });
+        return { text: entry.data, headers: { etag: entry.etag } };
+      }
       if (dav && method === 'PROPFIND') {
         if (path === '/.well-known/caldav')
           return multi(prop('/', '<c:calendar-home-set><d:href>/me/</d:href></c:calendar-home-set>'));
@@ -203,7 +212,7 @@ async function connect(t, kind, { invited = false, rewriteHref = false, extraAcc
         loss = false;
         throw Error('RESPONSE_LOST');
       }
-      return dav ? { headers: { etag: rev } } : reply ? { text: '' } : asJson(value);
+      return dav ? { headers: omitPutEtag ? {} : { etag: rev } } : reply ? { text: '' } : asJson(value);
     },
   );
 
@@ -247,6 +256,18 @@ async function connect(t, kind, { invited = false, rewriteHref = false, extraAcc
     },
     offline(value) {
       offline = value;
+    },
+    remoteRename(fromTitle, toTitle) {
+      epoch++;
+      const rev = 'v' + epoch;
+      for (const [k, v] of db.entries()) {
+        if ((graph ? v.subject : v.summary) !== fromTitle) continue;
+        const updated = { ...v, [graph ? 'subject' : 'summary']: toTitle, [tag]: rev };
+        db.set(k, updated);
+        history.push({ n: epoch, value: updated });
+        return;
+      }
+      throw Error('missing remote event ' + fromTitle);
     },
     assertThird() {
       const value = db.get(seed);
@@ -409,6 +430,173 @@ test('CalDAV server rewriting href still reconciles by VEVENT UID', async (t) =>
   assert.equal(result.title, f.draft.title);
   assert.equal(f.writes.length, 1);
   assert.equal(f.db.size, 2);
+});
+
+test('lost create followed by sync then edit/move or delete allows creating at the same slot', async (t) => {
+  const f = await connect(t, 'Google');
+  const lunch = { ...f.draft, title: 'Lunch' };
+  const wideSpan = { startMs: startMs - day, endMs: endMs + 2 * day };
+
+  // Lost create -> sync -> local edit/move -> create new Lunch at original slot
+  f.lose();
+  await assert.rejects(f.tools().calendar_create(lunch), /RESPONSE_LOST/);
+  await f.tools().calendar_sync();
+  const synced = f.rows().find((e) => e.title === 'Lunch');
+  assert.ok(synced);
+  const moved = await f.tools().calendar_edit({
+    ...identity(synced),
+    title: 'Moved Meeting',
+    startMs: startMs + day,
+    endMs: endMs + day,
+  });
+  const replacement = await f.tools().calendar_create(lunch);
+  assert.equal(replacement.title, 'Lunch');
+  assert.equal(replacement.startMs, startMs);
+  assert.notEqual(replacement.id, moved.id);
+  const all = f.tools().calendar_events(wideSpan).events;
+  assert.equal(all.filter((e) => e.title === 'Lunch').length, 1);
+  assert.equal(all.filter((e) => e.title === 'Moved Meeting').length, 1);
+
+  // Lost create -> sync -> delete -> recreate Lunch cleanly
+  const dinner = { ...f.draft, title: 'Dinner' };
+  f.lose();
+  await assert.rejects(f.tools().calendar_create(dinner), /RESPONSE_LOST/);
+  await f.tools().calendar_sync();
+  const syncedDinner = f.rows().find((e) => e.title === 'Dinner');
+  await f.tools().calendar_delete(identity(syncedDinner));
+  const recreated = await f.tools().calendar_create(dinner);
+  assert.equal(recreated.title, 'Dinner');
+  assert.notEqual(recreated.id, syncedDinner.id);
+  assert.equal(f.rows().filter((e) => e.title === 'Dinner').length, 1);
+
+  // Lost create -> sync -> remote edit on another device + sync -> create at original slot
+  const tea = { ...f.draft, title: 'Tea' };
+  f.lose();
+  await assert.rejects(f.tools().calendar_create(tea), /RESPONSE_LOST/);
+  await f.tools().calendar_sync();
+  const syncedTea = f.rows().find((e) => e.title === 'Tea');
+  f.remoteRename('Tea', 'Remote Renamed');
+  await f.tools().calendar_sync();
+  assert.equal(f.rows().find((e) => e.id === syncedTea.id).title, 'Remote Renamed');
+  const freshTea = await f.tools().calendar_create(tea);
+  assert.equal(freshTea.title, 'Tea');
+  assert.notEqual(freshTea.id, syncedTea.id);
+  assert.equal(f.rows().filter((e) => e.title === 'Tea').length, 1);
+  assert.equal(f.rows().filter((e) => e.title === 'Remote Renamed').length, 1);
+});
+
+test('CalDAV 201 PUT without ETag and rewritten-href readback 404 stays uncertain and reconciles without duplicates', async (t) => {
+  const f = await connect(t, 'CalDAV', { rewriteHref: true, omitPutEtag: true });
+  await assert.rejects(f.tools().calendar_create(f.draft), /404.*Sync Calendars/);
+  assert.equal(f.uncertain(), true);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.db.size, 2);
+  const recovered = await f.tools().calendar_create(f.draft);
+  assert.equal(recovered.title, f.draft.title);
+  assert.equal(f.uncertain(), false);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.db.size, 2);
+});
+
+test('CalDAV edit and respond PUT without ETag followed by readback 404 stay uncertain and refuse blind resend', async (t) => {
+  const multiLocal = (entries) => ({
+    text: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' + entries + '</d:multistatus>',
+    username: me,
+  });
+  const propLocal = (p, d) =>
+    '<d:response><d:href>' +
+    p +
+    '</d:href><d:propstat><d:prop>' +
+    d +
+    '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>';
+  for (const invited of [false, true]) {
+    const db = new Map();
+    db.set('/me/work/seed.ics', {
+      etag: 'v1',
+      data: [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'BEGIN:VEVENT',
+        'UID:seed',
+        'SUMMARY:Original',
+        'DTSTART:' + davStamp(startMs),
+        'DTEND:' + davStamp(endMs),
+        ...(invited
+          ? [
+              'ORGANIZER:mailto:' + host,
+              'ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:' + me,
+              'ATTENDEE;PARTSTAT=ACCEPTED:mailto:' + guest,
+            ]
+          : []),
+        'END:VEVENT',
+        'END:VCALENDAR',
+        '',
+      ].join('\r\n'),
+    });
+    let epoch = 1;
+    let puts = 0;
+    const remote = remoteCalendars(
+      async () => [{ account: 'DAV', bindingId: 'dav', authKind: 'secret', host: 'dav.example.invalid' }],
+      async (_, url, { method = 'GET', body } = {}) => {
+        const path = new URL(url).pathname;
+        if (method === 'PROPFIND') {
+          if (path === '/.well-known/caldav')
+            return multiLocal(propLocal('/', '<c:calendar-home-set><d:href>/me/</d:href></c:calendar-home-set>'));
+          return multiLocal(
+            propLocal('/me/work/', '<d:displayname>Work</d:displayname><d:resourcetype><c:calendar/></d:resourcetype>'),
+          );
+        }
+        if (method === 'REPORT') {
+          return multiLocal(
+            [...db.entries()]
+              .map(([h, e]) =>
+                propLocal(
+                  h,
+                  '<d:getetag>' + e.etag + '</d:getetag><c:calendar-data><![CDATA[' + e.data + ']]></c:calendar-data>',
+                ),
+              )
+              .join(''),
+          );
+        }
+        if (method === 'PUT') {
+          puts++;
+          epoch++;
+          db.set(path, { etag: 'v' + epoch, data: body });
+          return { text: '', headers: {} };
+        }
+        if (method === 'GET') throw Object.assign(Error('Calendar request failed (404).'), { status: 404 });
+      },
+    );
+    const app = createCalendar({
+      file: ':memory:',
+      remote,
+      now: () => startMs - day,
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    t.after(() => app.lifecycle.shutdown());
+    await app.tools.calendar_sync();
+    const ev = app.tools.calendar_events(span).events[0];
+    if (!invited) {
+      const input = { ...identity(ev), title: 'Updated' };
+      await assert.rejects(app.tools.calendar_edit(input), /404.*Sync Calendars/);
+      assert.equal(app.tools.view_state().uncertain, true);
+      assert.equal(puts, 1);
+      await assert.rejects(app.tools.calendar_edit(input), /Event changed/);
+      assert.equal(puts, 1);
+      assert.equal(app.tools.view_state().uncertain, false);
+      assert.equal(app.tools.calendar_events(span).events[0].title, 'Updated');
+    } else {
+      const input = { ...identity(ev), response: 'accepted' };
+      await assert.rejects(app.tools.calendar_respond(input), /404.*Sync Calendars/);
+      assert.equal(app.tools.view_state().uncertain, true);
+      assert.equal(puts, 1);
+      await assert.rejects(app.tools.calendar_respond(input), /Event changed/);
+      assert.equal(puts, 1);
+      assert.equal(app.tools.view_state().uncertain, false);
+      assert.equal(app.tools.calendar_events(span).events[0].response, 'accepted');
+    }
+  }
 });
 
 test('transport marks pre-dispatch connection failure as notSent so local state stays certain', async () => {

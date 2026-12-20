@@ -33,11 +33,11 @@ export async function writeRemote(store, remote, calendar, action, event, undoin
       }
       if (current?.matched) {
         const updated = store.event(current.matched);
-        if (!updated) {
-          store.finishWrite(signature);
-          throw Error('Event changed. Refresh and check your calendar.');
+        if (updated && signatureFor(updated, 'create', null) === signature) {
+          return { updated, signature, recovered: true };
         }
-        return { updated, signature, recovered: true };
+        store.finishWrite(signature);
+        current = null;
       }
     }
   }
@@ -48,7 +48,11 @@ export async function writeRemote(store, remote, calendar, action, event, undoin
     const updated = await remote.mutate(calendar, action, event, operation);
     return { updated, signature };
   } catch (error) {
-    if (!reused && (error.notSent || (error.status >= 400 && error.status < 500 && error.status !== 408))) {
+    if (
+      !reused &&
+      !error.committed &&
+      (error.notSent || (error.status >= 400 && error.status < 500 && error.status !== 408))
+    ) {
       store.finishWrite(signature);
       throw error;
     }

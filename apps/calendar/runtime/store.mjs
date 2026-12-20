@@ -87,12 +87,20 @@ export class Store {
       .map((row) => JSON.parse(row.data));
   }
   removeSeries(id) {
+    this.db
+      .prepare('DELETE FROM pending_writes WHERE matched=? OR matched IN (SELECT id FROM events WHERE series=?)')
+      .run(id, id);
     this.db.prepare('DELETE FROM events WHERE id=? OR series=?').run(id, id);
   }
   remove(id) {
+    this.db.prepare('DELETE FROM pending_writes WHERE matched=?').run(id);
     this.db.prepare('DELETE FROM events WHERE id=?').run(id);
   }
   put(event) {
+    const existing = this.event(event.id);
+    if (existing && existing.revision !== event.revision) {
+      this.db.prepare('DELETE FROM pending_writes WHERE matched=?').run(event.id);
+    }
     const { id, calendarId, startMs, endMs, reminderMinutes, response } = event;
     const travel = (event.travelMinutes || 0) * 60000;
     const alert = (minutes) =>
