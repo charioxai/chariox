@@ -1130,3 +1130,32 @@ async fn row_1172_files_sync_on_demand_command_and_zero_budget_impact() {
         );
     }
 }
+
+/// Row 1459: `notifications` command docs and phone-settings guide show JSON object syntax
+/// (`{"card_ids":[...]}`) rather than positional `mark_read <card_id>` so agents following docs
+/// never hit `arguments must be one JSON object`.
+#[tokio::test]
+async fn row_1459_notifications_docs_use_json_object_syntax() {
+    let f = fixture("row-1459-notifications-docs");
+    let docs = f
+        .call_tool(
+            "chariox.commands.docs",
+            serde_json::json!({ "command": "notifications" }),
+        )
+        .await
+        .expect("notifications docs available");
+    let text = serde_json::to_string(&docs.payload).unwrap();
+    assert!(
+        text.contains(r#"notifications mark_read '{"card_ids":"#),
+        "notifications docs must show JSON object syntax for mark_read: {text}"
+    );
+    assert!(
+        !text.contains("notifications mark_read <card_id>"),
+        "notifications docs must not show positional mark_read <card_id>: {text}"
+    );
+    let guide = include_str!("../../metaagent_guides/device/phone-settings.md");
+    assert!(
+        !guide.contains("notifications mark_read <id>"),
+        "phone-settings guide must not show positional mark_read <id>"
+    );
+}

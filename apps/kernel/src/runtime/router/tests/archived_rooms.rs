@@ -466,3 +466,91 @@ async fn row_1144_non_owner_cannot_list_or_restore_owners_archived_room() {
         "expected OwnershipAccessDenied, got: {other_restore:?}"
     );
 }
+
+/// Row 1460: `archived-rooms list` paginates by default and honors `limit` / `offset` so busy
+/// machines never exceed the 64 KiB MCP response limit.
+#[tokio::test]
+async fn row_1460_archived_rooms_list_paginates_within_mcp_budget() {
+    let f = fixture("row-1460-pagination");
+    let mut created_ids = Vec::new();
+    for i in 0..60 {
+        let room_id = match f
+            .person_request(LocalDaemonRequest::CreateSession(
+                CreateSessionRequest::new(
+                    f.workspace.to_string_lossy(),
+                    f.workspace.to_string_lossy(),
+                )
+                .with_alias(format!("archived-room-{i:03}")),
+            ))
+            .await
+            .unwrap()
+        {
+            LocalDaemonResponse::SessionCreated { session, .. } => session.id().to_string(),
+            other => panic!("unexpected create response: {other:?}"),
+        };
+        f.person_request(LocalDaemonRequest::EndSession(EndSessionRequest {
+            session_id: room_id.clone(),
+        }))
+        .await
+        .unwrap();
+        created_ids.push(room_id);
+    }
+
+    // 1. Default page bounds count and stays well below the 64 KiB MCP ceiling.
+    let first = f
+        .run(serde_json::json!({ "action": "list" }))
+        .await
+        .expect("default archived-rooms list succeeds");
+    assert_eq!(first.payload["total"], 60);
+    assert_eq!(first.payload["offset"], 0);
+    assert_eq!(first.payload["has_more"], true);
+    let first_rooms = first.payload["rooms"].as_array().unwrap();
+    assert!(!first_rooms.is_empty() && first_rooms.len() <= 50);
+    let next_offset = first.payload["next_offset"]
+        .as_u64()
+        .expect("next_offset present when has_more is true");
+    assert_eq!(next_offset as usize, first_rooms.len());
+    assert!(
+        serde_json::to_string(&first.payload).unwrap().len() < 60_000,
+        "default page must stay under the 64 KiB MCP ceiling"
+    );
+
+    // 2. Walking explicit limit/offset pages recovers every archived room exactly once.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut offset = 0usize;
+    loop {
+        let page = f
+            .run(serde_json::json!({ "action": "list", "limit": 20, "offset": offset }))
+            .await
+            .expect("paginated archived-rooms list succeeds");
+        assert_eq!(page.payload["total"], 60);
+        assert_eq!(page.payload["offset"], offset);
+        let rooms = page.payload["rooms"].as_array().unwrap();
+        assert!(rooms.len() <= 20);
+        for room in rooms {
+            assert!(
+                seen.insert(room["id"].as_str().unwrap().to_owned()),
+                "duplicate room across pages"
+            );
+        }
+        if page.payload["has_more"] == false {
+            assert!(page.payload["next_offset"].is_null());
+            break;
+        }
+        offset = page.payload["next_offset"].as_u64().unwrap() as usize;
+    }
+    assert_eq!(seen.len(), 60);
+    for id in &created_ids {
+        assert!(seen.contains(id), "missing archived room {id}");
+    }
+
+    // 3. Invalid limit=0 is refused clearly.
+    let zero_err = f
+        .run(serde_json::json!({ "action": "list", "limit": 0 }))
+        .await
+        .unwrap_err();
+    assert!(
+        zero_err.contains("limit"),
+        "limit=0 error should name limit: {zero_err}"
+    );
+}
