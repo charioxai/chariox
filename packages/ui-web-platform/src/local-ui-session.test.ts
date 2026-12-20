@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import test from "node:test"
+import assert from "node:assert/strict"
+import {
+  bootstrapLocalUiSession,
+  connectLocalUi,
+  createLocalUiSocketOpener,
+  extractAndStripLocalUiTicket,
+  isLocalUiBootCandidate,
+  type LocalUiHistoryLike,
+  type LocalUiLocationLike,
+} from "./local-ui-session.js"
+import {
+  createRelayKeypair,
+  decryptRelayPayload,
+  encryptRelayPayloadWithKeypair,
+  type EncryptedRelayPayload,
+} from "@chariox/kernel-transport/relay-crypto"
+
+function makeLocation(rawUrl: string): LocalUiLocationLike {
+  const url = new URL(rawUrl)
+  return {
+    protocol: url.protocol,
+    hostname: url.hostname,
+    port: url.port,
+    pathname: url.pathname,
+    search: url.search,
+    hash: url.hash,
+    origin: url.origin,
+  }
+}
+
+test("isLocalUiBootCandidate admits literal 127.0.0.1 local-ui URLs and refuses Cloud or non-local dev URLs", () => {
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=abc")), true)
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://127.0.0.1:44123/terminal?local_ui=1")), true)
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://127.0.0.1:44123/terminal?local_ui_ticket=abc")), true)
+  // Ordinary local dev server without local_ui marker is unaffected.
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://127.0.0.1:4173/terminal")), false)
+  // Stamped data-chariox-local-ui="1" admits bare /terminal and / on literal 127.0.0.1 (after replaceState strips query).
+  const stamped = { dataset: { charioxLocalUi: "1" } }
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://127.0.0.1:44123/terminal"), stamped), true)
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://127.0.0.1:44123/"), stamped), true)
+  // Non-literal host or HTTPS Cloud origin is never local-UI mode, even with the HTML marker.
+  assert.equal(isLocalUiBootCandidate(makeLocation("http://localhost:44123/terminal?local_ui=1"), stamped), false)
+  assert.equal(isLocalUiBootCandidate(makeLocation("https://app.example.test/terminal?local_ui=1#local_ui_ticket=abc"), stamped), false)
+})
+
+test("extractAndStripLocalUiTicket strips ticket from hash and query immediately via history.replaceState", () => {
+  const replaced: string[] = []
+  const history: LocalUiHistoryLike = {
+    replaceState(_data, _unused, url) {
+      replaced.push(String(url))
+    },
+  }
+  const ticketFromHash = extractAndStripLocalUiTicket(
+    makeLocation("http://127.0.0.1:44123/terminal?kiosk=1&machine=k1#local_ui_ticket=tok-hash&foo=bar"),
+    history,
+  )
+  assert.equal(ticketFromHash, "tok-hash")
+  assert.equal(replaced.length, 1)
+  assert.ok(!replaced[0]!.includes("tok-hash"))
+  assert.ok(replaced[0]!.includes("local_ui=1"))
+  assert.ok(replaced[0]!.includes("kiosk=1"))
+  assert.ok(replaced[0]!.includes("#foo=bar"))
+
+  const ticketFromQuery = extractAndStripLocalUiTicket(
+    makeLocation("http://127.0.0.1:44123/terminal?local_ui_ticket=tok-query&kiosk=1"),
+    history,
+  )
+  assert.equal(ticketFromQuery, "tok-query")
+  assert.equal(replaced.length, 2)
+  assert.ok(!replaced[1]!.includes("tok-query"))
+  assert.ok(replaced[1]!.includes("local_ui=1"))
+})
+
+test("bootstrapLocalUiSession redeems ticket via POST /local-ui/v1/session and restores reloads via GET", async () => {
+  const calls: Array<{ url: string; method: string; body?: string }> = []
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input)
+    const method = init?.method ?? "GET"
+    const body = typeof init?.body === "string" ? init.body : undefined
+    calls.push({ url, method, ...(body ? { body } : {}) })
+    return new Response(JSON.stringify({
+      kernel_id: "kernel-phone-1",
+      daemon_public_key: "pub-key-1",
+      endpoint_epoch: "epoch-1",
+      ws_url: "ws://127.0.0.1:44123/v1/browser",
+      ...(method === "POST" ? { ws_nonce: "nonce-1" } : {}),
+      cloud_origin: null,
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+
+  const replaced: string[] = []
+  const boot = await bootstrapLocalUiSession(
+    makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-123"),
+    { replaceState: (_d, _u, url) => { replaced.push(String(url)) } },
+    fakeFetch,
+  )
+  assert.equal(boot.kernelId, "kernel-phone-1")
+  assert.equal(boot.wsUrl, "ws://127.0.0.1:44123/v1/browser")
+  assert.equal(boot.wsNonce, "nonce-1")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.method, "POST")
+  assert.equal(calls[0]!.url, "http://127.0.0.1:44123/local-ui/v1/session")
+  assert.equal(calls[0]!.body, JSON.stringify({ ticket: "boot-123" }))
+  assert.equal(replaced.length, 1)
+  assert.ok(!replaced[0]!.includes("boot-123"))
+
+  // Reload without ticket uses GET /local-ui/v1/session (cookie-backed, zero Cloud calls).
+  const reloaded = await bootstrapLocalUiSession(
+    makeLocation("http://127.0.0.1:44123/terminal?local_ui=1"),
+    null,
+    fakeFetch,
+  )
+  assert.equal(reloaded.kernelId, "kernel-phone-1")
+  assert.equal(reloaded.wsNonce, undefined)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1]!.method, "GET")
+  assert.equal(calls[1]!.url, "http://127.0.0.1:44123/local-ui/v1/session")
+})
+
+class FakeLocalSocket extends EventTarget {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSING = 2
+  static readonly CLOSED = 3
+  readyState = FakeLocalSocket.OPEN
+  readonly sent: string[] = []
+  closed = false
+
+  constructor(readonly url: string) {
+    super()
+  }
+
+  send(data: string): void {
+    this.sent.push(data)
+    this.dispatchEvent(new CustomEvent("test:sent", { detail: data }))
+  }
+
+  close(): void {
+    this.closed = true
+    this.readyState = FakeLocalSocket.CLOSED
+  }
+
+  emitMessage(data: unknown): void {
+    this.dispatchEvent(new MessageEvent("message", { data }))
+  }
+}
+
+test("createLocalUiSocketOpener completes mutual key-proof handshake over /v1/browser and rejects impostor proofs", async () => {
+  const browserKeys = await createRelayKeypair()
+  const kernelKeys = await createRelayKeypair()
+  const sockets: FakeLocalSocket[] = []
+  const nonceRequests: string[] = []
+
+  class StubWebSocket extends FakeLocalSocket {
+    constructor(url: string) {
+      super(url)
+      sockets.push(this)
+      queueMicrotask(() => {
+        this.emitMessage(JSON.stringify({
+          kind: "local_challenge",
+          kernel_id: "kernel-phone-1",
+          endpoint_epoch: "epoch-1",
+          challenge: "chal-1",
+        }))
+      })
+      this.addEventListener("test:sent", (event) => {
+        const raw = (event as CustomEvent<string>).detail
+        const parsed = JSON.parse(raw) as { kind: string; proof: EncryptedRelayPayload }
+        if (parsed.kind !== "local_connect") return
+        void (async () => {
+          const decrypted = JSON.parse(await decryptRelayPayload(kernelKeys.privateKey, parsed.proof)) as {
+            grant: string
+            challenge: string
+            origin: string
+            kernel_id: string
+            endpoint_epoch: string
+          }
+          assert.equal(decrypted.origin, "http://127.0.0.1:44123")
+          assert.equal(decrypted.kernel_id, "kernel-phone-1")
+          assert.equal(decrypted.endpoint_epoch, "epoch-1")
+          const replyProof = await encryptRelayPayloadWithKeypair(
+            parsed.proof.sender_public_key,
+            kernelKeys,
+            JSON.stringify({ grant: decrypted.grant, challenge: decrypted.challenge }),
+          )
+          this.emitMessage(JSON.stringify({
+            kind: "local_connected",
+            daemon_public_key: kernelKeys.publicKeyBase64,
+            proof: replyProof,
+          }))
+        })()
+      })
+    }
+  }
+
+  const fakeFetch: typeof fetch = async (input) => {
+    nonceRequests.push(String(input))
+    return new Response(JSON.stringify({
+      kernel_id: "kernel-phone-1",
+      daemon_public_key: kernelKeys.publicKeyBase64,
+      endpoint_epoch: "epoch-1",
+      ws_url: "ws://127.0.0.1:44123/v1/browser",
+      ws_nonce: `nonce-fresh-${nonceRequests.length}`,
+      cloud_origin: null,
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+
+  const openSocket = createLocalUiSocketOpener({
+    origin: "http://127.0.0.1:44123",
+    initialSession: {
+      kernelId: "kernel-phone-1" as never,
+      daemonPublicKey: kernelKeys.publicKeyBase64,
+      endpointEpoch: "epoch-1",
+      wsUrl: "ws://127.0.0.1:44123/v1/browser",
+      wsNonce: "nonce-initial",
+      cloudOrigin: null,
+    },
+    keypair: async () => browserKeys,
+    fetchImpl: fakeFetch,
+    WebSocketCtor: StubWebSocket as unknown as typeof WebSocket,
+  })
+
+  // First lane consumes initial ws_nonce without an extra HTTP round-trip.
+  let connectedPubKey: string | null = null
+  const sock1 = await openSocket({
+    lane: "control",
+    relayUrl: "ws://127.0.0.1:44123/v1/browser",
+    relayToken: "local-ui",
+    target: { daemon_id: "kernel-phone-1" },
+    attempt: 1,
+    targetForLogs: { daemon_id: "kernel-phone-1" },
+    logTransport: () => {},
+    onSettled: () => {},
+    onConnected: (_s, pub) => { connectedPubKey = pub },
+    onMessage: () => {},
+    onClosed: () => {},
+  })
+  assert.ok(sock1)
+  assert.equal(connectedPubKey, kernelKeys.publicKeyBase64)
+  assert.equal(nonceRequests.length, 0)
+
+  // Second lane mints a fresh single-use ws_nonce via POST /local-ui/v1/ws-nonce.
+  const sock2 = await openSocket({
+    lane: "event",
+    relayUrl: "ws://127.0.0.1:44123/v1/browser",
+    relayToken: "local-ui",
+    target: { daemon_id: "kernel-phone-1" },
+    attempt: 1,
+    targetForLogs: { daemon_id: "kernel-phone-1" },
+    logTransport: () => {},
+    onSettled: () => {},
+    onConnected: () => {},
+    onMessage: () => {},
+    onClosed: () => {},
+  })
+  assert.ok(sock2)
+  assert.equal(nonceRequests.length, 1)
+  assert.equal(nonceRequests[0], "http://127.0.0.1:44123/local-ui/v1/ws-nonce")
+
+  // Impostor kernel sending wrong kernel_id is refused.
+  class ImpostorSocket extends FakeLocalSocket {
+    constructor(url: string) {
+      super(url)
+      queueMicrotask(() => {
+        this.emitMessage(JSON.stringify({
+          kind: "local_challenge",
+          kernel_id: "wrong-kernel",
+          endpoint_epoch: "epoch-1",
+          challenge: "chal-bad",
+        }))
+      })
+    }
+  }
+  const openImpostor = createLocalUiSocketOpener({
+    origin: "http://127.0.0.1:44123",
+    initialSession: {
+      kernelId: "kernel-phone-1" as never,
+      daemonPublicKey: kernelKeys.publicKeyBase64,
+      endpointEpoch: "epoch-1",
+      wsUrl: "ws://127.0.0.1:44123/v1/browser",
+      wsNonce: "nonce-impostor",
+      cloudOrigin: null,
+    },
+    keypair: async () => browserKeys,
+    fetchImpl: fakeFetch,
+    WebSocketCtor: ImpostorSocket as unknown as typeof WebSocket,
+  })
+  await assert.rejects(
+    openImpostor({
+      lane: "control",
+      relayUrl: "ws://127.0.0.1:44123/v1/browser",
+      relayToken: "local-ui",
+      target: { daemon_id: "kernel-phone-1" },
+      attempt: 1,
+      targetForLogs: { daemon_id: "kernel-phone-1" },
+      logTransport: () => {},
+      onSettled: () => {},
+      onConnected: () => {},
+      onMessage: () => {},
+      onClosed: () => {},
+    }),
+    /does not match the bootstrapped kernel/,
+  )
+})
+
+test("the local connection supplies one direct machine and no hosted identity", async t => {
+  const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1")
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    requests.push(input)
+    return Response.json({
+      kernel_id: "local-machine",
+      daemon_public_key: "test-public-key",
+      endpoint_epoch: "first",
+      ws_url: "ws://127.0.0.1:44123/v1/browser",
+      cloud_origin: null,
+    })
+  })
+  const connection = await connectLocalUi({ defaultView: { location } } as unknown as Document)
+  const display = await connection.display.binding(connection.localKernelId)
+  assert.equal(display.viewerPublicKey, (await connection.display.runtimeRelayKeypair()).publicKeyBase64)
+  assert.equal(connection.identity.userId(), null)
+  assert.equal(await connection.identity.principal(), "local-ui:local-machine")
+  assert.equal(connection.localKernelId, "local-machine")
+  assert.deepEqual(await connection.directory.list(), [
+    { kernelId: "local-machine", displayName: "This device", issuer: "kernel", presence: "online" },
+  ])
+  assert.equal(connection.linkCarriers.snapshot()[0]?.carrier, "direct")
+  assert.deepEqual(requests, [location.origin + "/local-ui/v1/session"])
+})

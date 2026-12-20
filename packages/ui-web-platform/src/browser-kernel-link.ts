@@ -45,7 +45,7 @@ const browserNetwork: DeviceNetwork = {
 const readsBeforeStatus = new Set(["RelayStatus", "GetUserConfig", "GetProviderUsageSnapshot", "ListRemoteMachines", "GetRoomListSnapshot", "GetClientCatalogSnapshot", "ListWorkspaceWorktrees", "GetAgentUsageSnapshot", "ListHomeExtensionAudit", "ListKernelAccessGrants", "GetDaemonHealth", "GetSessionState", "GetSessionHistoryOutline", "GetRemoteJobPolicy"])
 const readBeforeStatus = (request: KernelRequest) => { const names = Object.keys(request ?? {}); return names.length === 1 && readsBeforeStatus.has(names[0]!) }
 /**
- * The Room's attach (session.view.attach) is what the first transcript waits for, so it goes out with the status too (orch13, option A).
+ * The Room's attach (session.view.attach) is what the first transcript waits for, so it goes out with the status too.
  * It makes a view attachment: whenever its answer will not be used (another protocol, a kernel too old, the page leaving or the link
  * closing before the status answers) that attachment is detached at once, so nothing reaches the screen and nothing stays behind.
  */

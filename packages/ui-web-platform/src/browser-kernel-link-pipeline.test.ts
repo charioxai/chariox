@@ -123,7 +123,7 @@ test("RELAY-RTT a kernel too old for this web: an early request fails as Needs u
   } finally { await link.close() }
 })
 
-// orch13 A: the Room's attach is the request the first transcript waits for. It is written with the status request too; it makes a view
+// the Room's attach is the request the first transcript waits for. It is written with the status request too; it makes a view
 // attachment, so whenever its answer will not be used (another protocol, a kernel too old, the page leaving first) that attachment is
 // detached at once: nothing reaches the screen and nothing stays behind in the kernel.
 test("RELAY-RTT the Room's attach goes out with the status request and its answer is used once the status confirms the protocol", async () => {

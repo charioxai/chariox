@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Unified same-machine local UI client (Mode A over `ws://127.0.0.1:<port>/v1/browser`).
+// Loaded dynamically ONLY when the page is served from the kernel's loopback UI origin
+// (`http://127.0.0.1:<port>` with `local_ui=1` or `#local_ui_ticket=` / `?local_ui_ticket=`).
+// Requires zero Cloud HTTP requests, zero relay connection, and zero 30 s Cloud leases.
+import type {
+  Identity,
+  KernelDirectory,
+  KernelId,
+  RelayAccess,
+  RelayGrant,
+} from "@chariox/terminal-domain"
+import { BrowserRoomDisplayClient } from "@chariox/kernel-transport/browser-room-display-client"
+import { BrowserKernelClient } from "@chariox/kernel-transport/browser-kernel-client"
+import {
+  attachConnectedBrowserKernelWebSocket,
+  type OpenBrowserKernelWebSocketInput,
+} from "@chariox/kernel-transport/browser-kernel-socket-connector"
+import { parseFrame } from "@chariox/kernel-transport/browser-kernel-transport"
+import {
+  decryptRelayPayload,
+  encryptRelayPayloadWithKeypair,
+  type EncryptedRelayPayload,
+  type RelayKeypair,
+} from "@chariox/kernel-transport/relay-crypto"
+import { openBrowserKernelLink } from "./browser-kernel-link.js"
+import type { LinkCarriers } from "./link-carriers.js"
+
+const LOCAL_UI_SESSION_PATH = "/local-ui/v1/session"
+const LOCAL_UI_WS_NONCE_PATH = "/local-ui/v1/ws-nonce"
+const HANDSHAKE_TIMEOUT_MS = 5_000
+
+export interface LocalUiBootstrap {
+  readonly kernelId: KernelId
+  readonly daemonPublicKey: string
+  readonly endpointEpoch: string
+  readonly wsUrl: string
+  readonly wsNonce?: string
+  readonly cloudOrigin: string | null
+}
+
+type LocalHandshakeFrame =
+  | { readonly kind: "local_challenge"; readonly kernel_id: string; readonly endpoint_epoch: string; readonly challenge: string }
+  | { readonly kind: "local_connected"; readonly daemon_public_key: string; readonly proof: EncryptedRelayPayload }
+  | { readonly kind: "close"; readonly reason: string }
+
+export interface LocalUiLocationLike {
+  readonly protocol: string
+  readonly hostname: string
+  readonly port: string
+  readonly pathname: string
+  readonly search: string
+  readonly hash: string
+  readonly origin: string
+}
+
+export interface LocalUiHistoryLike {
+  replaceState(data: unknown, unused: string, url?: string | URL | null): void
+}
+
+/** True only when served from literal `http://127.0.0.1:<port>` in local-UI mode. */
+export function isLocalUiBootCandidate(
+  location: Pick<LocalUiLocationLike, "protocol" | "hostname" | "port" | "search" | "hash">,
+  documentElement?: { readonly dataset?: { readonly charioxLocalUi?: string } } | null,
+): boolean {
+  if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" || !location.port) {
+    return false
+  }
+  if (documentElement?.dataset?.charioxLocalUi === "1") {
+    return true
+  }
+  const hash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash
+  if (new URLSearchParams(hash).has("local_ui_ticket")) {
+    return true
+  }
+  const query = new URLSearchParams(location.search)
+  return query.get("local_ui") === "1" || query.has("local_ui_ticket")
+}
+
+/**
+ * Extracts a single-use `local_ui_ticket` from the URL hash or query and strips it
+ * immediately via `history.replaceState` before any external content or scripts inspect the URL.
+ */
+export function extractAndStripLocalUiTicket(
+  location: LocalUiLocationLike,
+  history?: LocalUiHistoryLike | null,
+): string | null {
+  const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash
+  const hashParams = new URLSearchParams(rawHash)
+  const queryParams = new URLSearchParams(location.search)
+  const fromHash = hashParams.get("local_ui_ticket")
+  const fromQuery = queryParams.get("local_ui_ticket")
+  const ticket = (fromHash ?? fromQuery)?.trim() || null
+  let changed = false
+  if (hashParams.has("local_ui_ticket")) {
+    hashParams.delete("local_ui_ticket")
+    changed = true
+  }
+  if (queryParams.has("local_ui_ticket")) {
+    queryParams.delete("local_ui_ticket")
+    changed = true
+  }
+  if (changed && history) {
+    if (!queryParams.has("local_ui")) {
+      queryParams.set("local_ui", "1")
+    }
+    const nextSearch = queryParams.toString()
+    const nextHash = hashParams.toString()
+    const nextUrl = `${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${nextHash ? `#${nextHash}` : ""}`
+    history.replaceState(null, "", nextUrl)
+  }
+  return ticket
+}
+
+function parseLocalUiBootstrap(raw: unknown): LocalUiBootstrap {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("local UI bootstrap payload is invalid")
+  }
+  const record = raw as Record<string, unknown>
+  const kernelId = typeof record.kernel_id === "string" && record.kernel_id.length > 0 ? record.kernel_id : null
+  const daemonPublicKey = typeof record.daemon_public_key === "string" && record.daemon_public_key.length > 0
+    ? record.daemon_public_key
+    : null
+  const endpointEpoch = typeof record.endpoint_epoch === "string" && record.endpoint_epoch.length > 0
+    ? record.endpoint_epoch
+    : null
+  const wsUrl = typeof record.ws_url === "string" && record.ws_url.startsWith("ws://127.0.0.1:")
+    ? record.ws_url
+    : null
+  if (!kernelId || !daemonPublicKey || !endpointEpoch || !wsUrl) {
+    throw new Error("local UI bootstrap payload is missing required fields")
+  }
+  const wsNonce = typeof record.ws_nonce === "string" && record.ws_nonce.length > 0 ? record.ws_nonce : undefined
+  const cloudOrigin = typeof record.cloud_origin === "string" && record.cloud_origin.length > 0 ? record.cloud_origin : null
+  return {
+    kernelId: kernelId as KernelId,
+    daemonPublicKey,
+    endpointEpoch,
+    wsUrl,
+    ...(wsNonce ? { wsNonce } : {}),
+    cloudOrigin,
+  }
+}
+
+/**
+ * Redeems a single-use launch ticket (`POST /local-ui/v1/session`) to establish the
+ * `HttpOnly; SameSite=Strict` cookie, or restores an existing cookie session on reload
+ * (`GET /local-ui/v1/session`).
+ */
+export async function bootstrapLocalUiSession(
+  location: LocalUiLocationLike,
+  history?: LocalUiHistoryLike | null,
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+): Promise<LocalUiBootstrap> {
+  const ticket = extractAndStripLocalUiTicket(location, history)
+  const response = ticket
+    ? await fetchImpl(`${location.origin}${LOCAL_UI_SESSION_PATH}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ticket }),
+      })
+    : await fetchImpl(`${location.origin}${LOCAL_UI_SESSION_PATH}`, {
+        method: "GET",
+        credentials: "same-origin",
+      })
+  if (!response.ok) {
+    throw new Error(`local UI session bootstrap failed (${response.status})`)
+  }
+  return parseLocalUiBootstrap(await response.json())
+}
+
+export async function mintLocalUiWsNonce(
+  origin: string,
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+): Promise<LocalUiBootstrap & { readonly wsNonce: string }> {
+  const response = await fetchImpl(`${origin}${LOCAL_UI_WS_NONCE_PATH}`, {
+    method: "POST",
+    credentials: "same-origin",
+  })
+  if (!response.ok) {
+    throw new Error(`local UI websocket nonce request failed (${response.status})`)
+  }
+  const parsed = parseLocalUiBootstrap(await response.json())
+  if (!parsed.wsNonce) {
+    throw new Error("local UI websocket nonce response did not include ws_nonce")
+  }
+  return parsed as LocalUiBootstrap & { readonly wsNonce: string }
+}
+
+/**
+ * Opens one Mode A WebSocket (`ws://127.0.0.1:<port>/v1/browser`) and completes the
+ * mutual `LocalChallenge` / `LocalConnect` / `LocalConnected` key-proof handshake.
+ */
+export function createLocalUiSocketOpener(deps: {
+  readonly origin: string
+  readonly initialSession: LocalUiBootstrap
+  readonly keypair: () => Promise<RelayKeypair>
+  readonly fetchImpl?: typeof fetch
+  readonly WebSocketCtor?: typeof WebSocket
+}): (input: OpenBrowserKernelWebSocketInput) => Promise<WebSocket> {
+  let pendingInitialNonce: string | null = deps.initialSession.wsNonce ?? null
+  let currentSession: LocalUiBootstrap = deps.initialSession
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch.bind(globalThis)
+  const WebSocketCtor = deps.WebSocketCtor ?? globalThis.WebSocket
+
+  return async (input: OpenBrowserKernelWebSocketInput): Promise<WebSocket> => {
+    let wsNonce: string
+    if (pendingInitialNonce) {
+      wsNonce = pendingInitialNonce
+      pendingInitialNonce = null
+    } else {
+      const refreshed = await mintLocalUiWsNonce(deps.origin, fetchImpl)
+      currentSession = refreshed
+      wsNonce = refreshed.wsNonce
+    }
+    const keypair = await deps.keypair()
+    const session = currentSession
+
+    return await new Promise<WebSocket>((resolve, reject) => {
+      const socket = new WebSocketCtor(session.wsUrl)
+      let settled = false
+      let challenge: string | null = null
+      let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        fail(new Error("local UI websocket handshake timed out"))
+      }, input.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS)
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        socket.removeEventListener("message", onMessage)
+        socket.removeEventListener("error", onError)
+        socket.removeEventListener("close", onClose)
+      }
+
+      const fail = (error: Error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (socket.readyState === WebSocketCtor.CONNECTING || socket.readyState === WebSocketCtor.OPEN) {
+          socket.close()
+        }
+        input.onSettled()
+        reject(error)
+      }
+
+      const onMessage = (event: MessageEvent) => {
+        if (settled) return
+        void Promise.resolve().then(async () => {
+          const frame = parseFrame<LocalHandshakeFrame>(event.data)
+          if (!frame) {
+            throw new Error("local UI handshake returned invalid JSON")
+          }
+          if (frame.kind === "close") {
+            throw new Error(`local kernel refused connection: ${frame.reason}`)
+          }
+          if (frame.kind === "local_challenge" && challenge === null) {
+            if (frame.kernel_id !== session.kernelId || frame.endpoint_epoch !== session.endpointEpoch) {
+              throw new Error("local endpoint does not match the bootstrapped kernel")
+            }
+            challenge = frame.challenge
+            const proof = await encryptRelayPayloadWithKeypair(
+              session.daemonPublicKey,
+              keypair,
+              JSON.stringify({
+                grant: wsNonce,
+                challenge: frame.challenge,
+                origin: deps.origin,
+                kernel_id: session.kernelId,
+                endpoint_epoch: session.endpointEpoch,
+              }),
+            )
+            socket.send(JSON.stringify({ kind: "local_connect", proof }))
+            input.onAdmissionSent?.(socket)
+            return
+          }
+          if (frame.kind === "local_connected" && challenge !== null) {
+            if (
+              frame.daemon_public_key !== session.daemonPublicKey
+              || frame.proof?.sender_public_key !== session.daemonPublicKey
+            ) {
+              throw new Error("local endpoint did not prove the pinned kernel key")
+            }
+            const confirmed = JSON.parse(await decryptRelayPayload(keypair.privateKey, frame.proof)) as {
+              readonly grant?: unknown
+              readonly challenge?: unknown
+            }
+            if (confirmed.grant !== wsNonce || confirmed.challenge !== challenge) {
+              throw new Error("local endpoint proof does not match this connection")
+            }
+            settled = true
+            cleanup()
+            attachConnectedBrowserKernelWebSocket(socket, session.daemonPublicKey, input)
+            resolve(socket)
+            return
+          }
+          throw new Error("local kernel sent an unexpected handshake frame")
+        }).catch((error: unknown) => {
+          fail(error instanceof Error ? error : new Error(String(error)))
+        })
+      }
+
+      const onError = () => fail(new Error("local kernel websocket is unreachable"))
+      const onClose = (event: CloseEvent) => fail(new Error(event.reason || `local kernel websocket closed (${event.code})`))
+
+      socket.addEventListener("message", onMessage)
+      socket.addEventListener("error", onError, { once: true })
+      socket.addEventListener("close", onClose, { once: true })
+    })
+  }
+}
+
+/** Open the local machine without a hosted account, lease or relay connection. */
+export async function connectLocalUi(document: Document) {
+  const win = document.defaultView ?? window
+  const session = await bootstrapLocalUiSession(win.location, win.history)
+  const principal = `local-ui:${session.kernelId}`
+  // The direct socket and Room display must prove the same page identity.
+  const display = new BrowserRoomDisplayClient()
+  const getKeypair = () => display.runtimeRelayKeypair(session.kernelId)
+  const publicKeyThumbprint = async () => (await display.binding(session.kernelId)).publicKeyThumbprint
+
+  const openLocalSocket = createLocalUiSocketOpener({
+    origin: win.location.origin,
+    initialSession: session,
+    keypair: getKeypair,
+  })
+
+  const farFutureIso = new Date(Date.now() + 365 * 86_400_000).toISOString()
+  const relayAccess: RelayAccess<RelayGrant> = {
+    issuer: "kernel",
+    grant: async ({ targetDaemonId }) => {
+      const daemonId = targetDaemonId ?? session.kernelId
+      return {
+        relayUrl: session.wsUrl,
+        relayToken: "local-ui",
+        relayTokenExpiresAt: farFutureIso,
+        target: {
+          kernelRef: daemonId,
+          daemonId,
+          status: "online",
+        },
+      }
+    },
+    localLease: async () => ({ relayToken: "local-ui" }),
+  }
+
+  let displayName = "This device"
+  const listeners = new Set<() => void>()
+  const directory: KernelDirectory = {
+    list: async () => [{
+      kernelId: session.kernelId,
+      displayName,
+      issuer: "kernel",
+      presence: "online",
+    }],
+    onChanged: listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+
+  const identity: Identity = {
+    ensureSession: async () => {},
+    principal: async () => principal,
+    lastPrincipal: () => principal,
+    generation: () => 1,
+    userId: () => null,
+  }
+
+  const linkCarriers: LinkCarriers = {
+    snapshot: () => [{
+      kernelId: session.kernelId,
+      carrier: "direct",
+      mode: "direct",
+      detail: null,
+    }],
+    subscribe: () => () => {},
+    setMode: async () => {},
+  }
+
+  const openKernelLink = (kernelId: KernelId) => openBrowserKernelLink(kernelId, {
+    relayAccess,
+    publicKeyThumbprint,
+    // Loopback 127.0.0.1 stays reachable even when Wi-Fi/cellular is off (navigator.onLine === false).
+    network: { online: () => true, onChange: () => () => {} },
+    createClient: (bootstrap) => new BrowserKernelClient(bootstrap, {
+      relayKeypair: getKeypair,
+      openSocket: openLocalSocket,
+      onMachineName: name => {
+        if (displayName === name) return
+        displayName = name
+        for (const listener of listeners) listener()
+      },
+    }),
+  })
+
+  return { principal, identity, directory, openKernelLink, display, linkCarriers, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+}
