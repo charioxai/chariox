@@ -1,5 +1,7 @@
 Cargo.toml
 Cargo.lock
+docs/runtime-card-types.json
+docs/card-decisions.json
 fixtures
 patches/ureq
 adapters/rust
@@ -12,6 +14,7 @@ examples/workflow-code
 packages/aegs-sdk
 packages/event-protocol
 packages/kernel-release-tests
+packages/kernel-client/src/default-control-plane.ts
 packages/app-package
 packages/app-runtime
 packages/app-wit
