@@ -254,6 +254,7 @@ impl CallService {
                 }
             });
         });
+        conversation.set_muted(tracked.snapshot.audio.muted);
         start_voice(
             Arc::clone(conversation),
             parts,
@@ -679,7 +680,20 @@ impl CallService {
             .map(|(call_id, call)| (call_id.clone(), call.conversation.clone()))
     }
 
-    fn prune_ended_agent_calls_for(&self, session_id: &str, agent_id: &str) {
+    /// Updates mute state on an active agent call so Mute silences agent speech immediately and
+    /// Unmute resumes it.
+    pub(super) fn set_agent_audio_muted(&self, call_id: &str, muted: bool) {
+        if let Some(conversation) = self
+            .lock()
+            .agent_calls
+            .get(call_id)
+            .map(|call| Arc::clone(&call.conversation))
+        {
+            conversation.set_muted(muted);
+        }
+    }
+
+    pub(super) fn prune_ended_agent_calls_for(&self, session_id: &str, agent_id: &str) {
         let open: std::collections::BTreeSet<String> = self.lock().calls.keys().cloned().collect();
         self.agent_calls
             .lock()

@@ -49,10 +49,13 @@ pub const CALL_ROUTES: [CallRoute; 3] = [
         front_end: 5,
     },
     CallRoute {
-        control: "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4",
+        control: PLAYBACK_MIXER,
         front_end: 4,
     },
 ];
+
+/// The mixer switch that feeds agent playback (`MultiMedia4`) into the cellular uplink.
+pub const PLAYBACK_MIXER: &str = "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4";
 
 /// The codec channel of the bottom microphone, the one the UCM "Voice Call" verb sends to the modem.
 pub const MIC_MUX: &str = "CDC_IF TX7 MUX";
@@ -246,6 +249,11 @@ impl DspCallBridge {
             };
         }
         let kernel_voice = current.audio_use == CallAudioUse::KernelVoice;
+        if kernel_voice {
+            let _ = self
+                .mixer
+                .set(PLAYBACK_MIXER, if previous.muted { OFF } else { ON });
+        }
         if !kernel_voice && !previous.muted && !attempt.muted && path_ok && cut {
             let _ = self.set_microphone(current, false);
         }
@@ -568,6 +576,8 @@ impl CallAudioBridge for DspCallBridge {
         if current.saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT) {
             self.mixer.set(MIC_MUX, MIC_CUT)?;
         }
+        self.mixer
+            .set(PLAYBACK_MIXER, if current.route.muted { OFF } else { ON })?;
         current.audio_use = CallAudioUse::KernelVoice;
         Ok(())
     }
@@ -636,8 +646,12 @@ impl CallAudioBridge for DspCallBridge {
             }
             if kernel_voice {
                 // Agent / remote-audio calls keep the handset microphone cut at the codec so
-                // loudspeaker playback cannot feed back into the cellular uplink.
-                self.set_microphone(current, true)
+                // loudspeaker playback cannot feed back into the cellular uplink, and Mute
+                // silences agent uplink playback at the DSP while pre-arming handset mute for
+                // Take Over.
+                self.set_microphone(current, true)?;
+                self.mixer
+                    .set(PLAYBACK_MIXER, if muted { OFF } else { ON })
             } else {
                 // If the shell did mute, both paths must be open before we report an unmute.
                 if !muted && previous.muted && daemon_muted {

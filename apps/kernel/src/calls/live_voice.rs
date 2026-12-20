@@ -546,7 +546,12 @@ pub async fn run_live_voice(
                 let caller_speaking =
                     caller_turn_open || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
-                if response_active || !outbound.is_empty() || caller_speaking {
+                let muted = conversation.is_muted();
+                if muted {
+                    outbound.clear();
+                    response_active = false;
+                }
+                if muted || response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
                 } else if line_quiet_since.elapsed() >= pause {
                     if let Some(text) = held.take() {
@@ -558,7 +563,7 @@ pub async fn run_live_voice(
                         response_active = true;
                     }
                 }
-                if !outbound.is_empty() {
+                if !muted && !outbound.is_empty() {
                     if !write_due_playback(
                         &mut outbound,
                         &mut pacer,
@@ -583,6 +588,10 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    if conversation.is_muted() {
+                        outbound.clear();
+                        continue;
+                    }
                     conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
                     let resampler = match downlink_resampler.as_mut() {
                         Some(existing) if existing.from_hz() == sample_rate_hz => existing,
