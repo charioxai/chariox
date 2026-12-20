@@ -250,10 +250,20 @@ jobs:
             -czf "$BUNDLE.tar.gz" -C "$out" "$BUNDLE"
           cp "$out/$BUNDLE/manifest.json" "$BUNDLE.manifest.json"
           cp "$out/$BUNDLE/manifest.sig" "$BUNDLE.manifest.sig"
+          cp "$out/$BUNDLE/bin/chariox-setup" "chariox-setup-$VERSION-linux-x64"
+          node -e '
+            const fs = require("node:fs"), crypto = require("node:crypto");
+            const key = crypto.createPrivateKey(fs.readFileSync(process.argv[1]));
+            const sig = crypto.sign(null, fs.readFileSync(process.argv[2]), key).toString("hex");
+            fs.writeFileSync(process.argv[3], sig);
+          ' "$RUNNER_TEMP/release.pem" "chariox-setup-$VERSION-linux-x64" "chariox-setup-$VERSION-linux-x64.sig"
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-linux-x64
-          path: chariox-*-linux-x64.*
+          path: |
+            chariox-*-linux-x64.*
+            chariox-setup-*-linux-x64
+            chariox-setup-*-linux-x64.sig
           if-no-files-found: error
           retention-days: 30
 
@@ -336,10 +346,20 @@ jobs:
             -czf "$BUNDLE.tar.gz" -C "$out" "$BUNDLE"
           cp "$out/$BUNDLE/manifest.json" "$BUNDLE.manifest.json"
           cp "$out/$BUNDLE/manifest.sig" "$BUNDLE.manifest.sig"
+          cp "$out/$BUNDLE/bin/chariox-setup" "chariox-setup-$VERSION-linux-arm64"
+          node -e '
+            const fs = require("node:fs"), crypto = require("node:crypto");
+            const key = crypto.createPrivateKey(fs.readFileSync(process.argv[1]));
+            const sig = crypto.sign(null, fs.readFileSync(process.argv[2]), key).toString("hex");
+            fs.writeFileSync(process.argv[3], sig);
+          ' "$RUNNER_TEMP/release.pem" "chariox-setup-$VERSION-linux-arm64" "chariox-setup-$VERSION-linux-arm64.sig"
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-linux-arm64
-          path: chariox-*-linux-arm64.*
+          path: |
+            chariox-*-linux-arm64.*
+            chariox-setup-*-linux-arm64
+            chariox-setup-*-linux-arm64.sig
           if-no-files-found: error
           retention-days: 30
 
@@ -446,6 +466,13 @@ jobs:
           tar --uid 0 --gid 0 -czf "$BUNDLE.tar.gz" -C "$out" "$BUNDLE"
           cp "$out/$BUNDLE/manifest.json" "$BUNDLE.manifest.json"
           cp "$out/$BUNDLE/manifest.sig" "$BUNDLE.manifest.sig"
+          cp "$out/$BUNDLE/bin/chariox-setup" "chariox-setup-$VERSION-darwin-arm64"
+          node -e '
+            const fs = require("node:fs"), crypto = require("node:crypto");
+            const key = crypto.createPrivateKey(fs.readFileSync(process.argv[1]));
+            const sig = crypto.sign(null, fs.readFileSync(process.argv[2]), key).toString("hex");
+            fs.writeFileSync(process.argv[3], sig);
+          ' "$RUNNER_TEMP/release.pem" "chariox-setup-$VERSION-darwin-arm64" "chariox-setup-$VERSION-darwin-arm64.sig"
       - name: Remove the temporary keychain
         if: always()
         run: |
@@ -453,7 +480,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-darwin-arm64
-          path: chariox-*-darwin-arm64.*
+          path: |
+            chariox-*-darwin-arm64.*
+            chariox-setup-*-darwin-arm64
+            chariox-setup-*-darwin-arm64.sig
           if-no-files-found: error
           retention-days: 30
 
@@ -465,16 +495,42 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
       - uses: actions/download-artifact@v4
         with:
           pattern: bundle-*
           merge-multiple: true
+      - name: Render multi-platform install.sh (Linux x64, Linux arm64, signed macOS arm64)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_PUBLIC_KEY: ${{ vars.CHARIOX_RELEASE_PUBLIC_KEY }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            import("./scripts/build-chariox-setup.mjs").then(({ renderInstallScript }) => {
+              const template = fs.readFileSync("deploy/setup/install.sh", "utf8");
+              const rendered = renderInstallScript(template, {
+                version: process.env.VERSION,
+                publicKeyHex: process.env.RELEASE_PUBLIC_KEY,
+                releaseBase: "https://github.com/charioxai/chariox/releases/download",
+                platforms: ["linux-x64", "linux-arm64", "darwin-arm64"],
+                digestSigning: false,
+              });
+              fs.writeFileSync("install.sh", rendered, { mode: 0o755 });
+            });
+          '
       - name: Draft the GitHub release; the owner reviews and publishes it
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          sha256sum chariox-"$VERSION"-* > SHA256SUMS
+          sha256sum install.sh chariox-"$VERSION"-* chariox-setup-"$VERSION"-* > SHA256SUMS
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chariox $VERSION" \
-            --notes "Signed release bundles for linux-x64, linux-arm64 and darwin-arm64. Check a bundle with its install.sh --check or scripts/release-bundle.mjs verify and the published release key." \
-            chariox-"$VERSION"-* SHA256SUMS
+            --notes "Signed release bundles and Chariox Setup for linux-x64, linux-arm64 and darwin-arm64. Check a bundle with its install.sh --check or scripts/release-bundle.mjs verify and the published release key." \
+            install.sh chariox-"$VERSION"-* chariox-setup-"$VERSION"-* SHA256SUMS

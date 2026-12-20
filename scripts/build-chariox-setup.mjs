@@ -7,22 +7,37 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defaultControlPlaneUrl } from "./lib/default-control-plane-url.mjs"
 const LINUX_SETUP_PLATFORMS = { "linux-x64": "Linux x86_64", "linux-arm64": "Linux arm64" }
+const ALL_SETUP_PLATFORMS = { ...LINUX_SETUP_PLATFORMS, "darwin-arm64": "Signed macOS" }
 
 // The installer sends a machine only to a Setup its release contains (row 1213: staging.13 sent Linux arm64
-// machines to a Setup it never published). Any other platform is told plainly that this release has none for it.
-export function renderInstallScript(source, { version, publicKeyHex, releaseBase, linuxOnly = false, linuxPlatforms = Object.keys(LINUX_SETUP_PLATFORMS) }) {
+// machines to a Setup it never published; row 1476 adds signed darwin-arm64). Any other platform is told
+// plainly that this release has none for it.
+export function renderInstallScript(source, {
+  version,
+  publicKeyHex,
+  releaseBase,
+  linuxOnly = false,
+  linuxPlatforms = Object.keys(LINUX_SETUP_PLATFORMS),
+  platforms,
+  digestSigning = linuxOnly,
+}) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) || !/^[a-f0-9]{64}$/.test(publicKeyHex) || !/^https:\/\/[A-Za-z0-9./_-]+$/.test(releaseBase)) throw new Error("invalid public Setup build inputs")
-  if (!linuxPlatforms.length || linuxPlatforms.some(platform => !LINUX_SETUP_PLATFORMS[platform]) || new Set(linuxPlatforms).size !== linuxPlatforms.length) {
-    throw new Error("a release names one or both Linux Setup platforms: linux-x64, linux-arm64")
+  const selected = platforms ?? (linuxOnly ? linuxPlatforms : [...linuxPlatforms, "darwin-arm64"])
+  if (!selected.length || selected.some(platform => !ALL_SETUP_PLATFORMS[platform]) || new Set(selected).size !== selected.length) {
+    throw new Error("a release names one or more Setup platforms: linux-x64, linux-arm64, darwin-arm64")
   }
-  const provided = linuxPlatforms.map(platform => LINUX_SETUP_PLATFORMS[platform]).join(" and ")
+  const provided = selected.map(platform => ALL_SETUP_PLATFORMS[platform]).join(" and ")
   const absent = what => `printf '%s\\n' 'This release provides Setup for ${provided}. ${what} Setup is not available for this version.' >&2; exit 1`
-  const linux = platform => linuxPlatforms.includes(platform) ? `platform=${platform}` : absent(LINUX_SETUP_PLATFORMS[platform])
-  const darwin = linuxOnly ? absent("Signed macOS") : "platform=darwin-arm64"
+  const route = platform => selected.includes(platform) ? `platform=${platform}` : absent(ALL_SETUP_PLATFORMS[platform])
   return source.replaceAll("@VERSION@", version).replaceAll("@RELEASE_PUBLIC_KEY@", publicKeyHex)
-    .replaceAll("@RELEASE_BASE@", releaseBase).replaceAll("@DARWIN_SETUP@", darwin)
-    .replaceAll("@LINUX_X64_SETUP@", linux("linux-x64")).replaceAll("@LINUX_ARM64_SETUP@", linux("linux-arm64"))
-    .replaceAll("@SETUP_SIGNATURE_INPUT@", linuxOnly ? "setup.digest" : "chariox-setup")
+    .replaceAll("@RELEASE_BASE@", releaseBase).replaceAll("@DARWIN_SETUP@", route("darwin-arm64"))
+    .replaceAll("@LINUX_X64_SETUP@", route("linux-x64")).replaceAll("@LINUX_ARM64_SETUP@", route("linux-arm64"))
+    .replaceAll("@SETUP_SIGNATURE_INPUT@", digestSigning ? "setup.digest" : "chariox-setup")
+}
+
+/** The Setup platforms an installer sends machines to: its `<OS>:<arch>) platform=<target> ;;` lines. */
+export function routedSetupPlatforms(script) {
+  return [...script.matchAll(/^\s*(?:Linux|Darwin):[A-Za-z0-9_]+\) platform=((?:linux|darwin)-[a-z0-9]+) ;;$/gm)].map(match => match[1])
 }
 
 /** The Linux Setup platforms an installer sends machines to: its `Linux:<arch>) platform=<target> ;;` lines. */
