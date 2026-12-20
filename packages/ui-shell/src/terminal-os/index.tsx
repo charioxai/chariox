@@ -277,7 +277,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     return view && kioskWindow(view, href) ? view : null
   }, [host, href])
   const compact = useCompact()
-  const phone = useKioskPhone(kiosk, href)
+  const phone = useKioskPhone(kiosk, href, local)
   const topInset = phone?.height
   const localKernelId = local ?? (phone?.machine as KernelId | undefined) ?? null
   const handset = compact && topInset ? localKernelId : null
@@ -453,7 +453,25 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const openMachineUpdate = (kernelId: KernelId) => openSettingsSection("updates", kernelId)
   const bannerOpenAppRef = useRef<((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean) | null>(null)
   // A person with no kernel yet starts in Settings, at the section that adds one: Add this machine on Chariox Cloud, the pairing form without it.
-  const { inviteUnavailable, dismissInvite } = useStartupTarget({ href, ready: session.status === "ready", navigator, outline, directoryLoading: directory.state === "loading", invites, openRoom, openWorkflow: workflow => change?.(state => openWorkflowWindow(state, { id: "", title: workflow.title, kernel: workflow.kernelId, roomId: workflow.sessionId, workflowId: workflow.workflowId })), announce, openSettings, leaveAddress: () => host.ownerDocument.defaultView?.history.replaceState(null, "", "/terminal") })
+  const { inviteUnavailable, dismissInvite } = useStartupTarget({
+    href, ready: session.status === "ready", navigator, outline, directoryLoading: directory.state === "loading", invites, openRoom,
+    openWorkflow: workflow => change?.(state => openWorkflowWindow(state, { id: "", title: workflow.title, kernel: workflow.kernelId, roomId: workflow.sessionId, workflowId: workflow.workflowId })),
+    announce, openSettings,
+    leaveAddress: () => {
+      const view = host.ownerDocument.defaultView
+      if (!view) return
+      const preserved = new URLSearchParams()
+      try {
+        const current = new URL(view.location.href).searchParams
+        for (const key of ["local_ui", "kiosk", "top_inset", "local_wifi", "machine"]) {
+          const value = current.get(key)
+          if (value !== null) preserved.set(key, value)
+        }
+      } catch { /* fallback to bare /terminal */ }
+      const query = preserved.toString()
+      view.history.replaceState(null, "", query ? `/terminal?${query}` : "/terminal")
+    },
+  })
   const firstScreen = useRef(false)
   const noKernels = directory.state === "ready" && outline.length === 0
   const listing = useMemo(() => ({ directory: directory.state === "loading", kernels: new Set(outline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directory.state, outline])
@@ -482,7 +500,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const { reading: providerUsage, setMenuOpen: setUsageViewerOpen, setPanelOpen: setPanelUsageOpen, refreshKernel: refreshProviderUsageKernel, refreshStaleKernel: refreshStaleProviderUsageKernel } = useOptionalProviderUsage(navigator, storage, session.status === "ready" ? session.principal : null)
   const phoneKernel = handset && !popouts.child ? kernels.byId[handset]?.id ?? null : null
   const agentAccess = useMemo(() => agentAccessThrough(navigator), [navigator])
-  const settingsBase = { phoneKernel, storage, principal: noticePrincipal, look, device, kernels: outline, onUninstallApp: requestAppUninstall, forgetKernel: async (id: KernelId) => { const result = await navigator.forgetKernel(id); if (!result.changed) throw new Error(result.reason) }, restartKernel: restartKernelThrough(navigator), agentAccess, ...(navigator.watchKernelRemovals && navigator.undoKernelRemoval ? { watchKernelRemovals: navigator.watchKernelRemovals, undoKernelRemoval: navigator.undoKernelRemoval } : {}), onShortcuts: () => setOverlay("shortcuts"), dictation: navigator.dictation, voiceNavigator: navigator, callNavigator: navigator, dictationKernel, ...(roomBrowser ? { roomBrowser } : {}), ...(extensions?.settings ? { extensions: extensions.settings } : {}), request: settingsRequest, acknowledgeRequest: acknowledgeSettingsRequest, updates: componentUpdates }
+  const settingsBase = { phoneKernel, localKernelId, storage, principal: noticePrincipal, look, device, kernels: outline, onUninstallApp: requestAppUninstall, ...(navigator.canForgetKernels !== false ? { forgetKernel: async (id: KernelId) => { const result = await navigator.forgetKernel(id); if (!result.changed) throw new Error(result.reason) } } : {}), restartKernel: restartKernelThrough(navigator), agentAccess, ...(navigator.watchKernelRemovals && navigator.undoKernelRemoval ? { watchKernelRemovals: navigator.watchKernelRemovals, undoKernelRemoval: navigator.undoKernelRemoval } : {}), onShortcuts: () => setOverlay("shortcuts"), dictation: navigator.dictation, voiceNavigator: navigator, callNavigator: navigator, dictationKernel, ...(roomBrowser ? { roomBrowser } : {}), ...(extensions?.settings ? { extensions: extensions.settings } : {}), request: settingsRequest, acknowledgeRequest: acknowledgeSettingsRequest, updates: componentUpdates }
   const settingsFor = useCallback((accountRegistry: ProviderAccountsRegistry): SettingsServices => ({
     ...settingsBase,
     ...(machineEnrollment ? { machineEnrollment } : {}),
