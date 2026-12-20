@@ -4359,3 +4359,56 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10/MP-11: DOM hydration delta carries pending pruned stylesheets in the same packet instead of leaving new classes unstyled behind large deferred sheets', () => {
+  const pad = (prefix, count) => Array.from({ length: count }, (_, i) => `.${prefix}-${i}{margin:${i % 7}px;padding:1px;border-color:#123456}`).join('\n');
+  const bigCss1 = `/* big1 */\n${pad('b1', 4200)}\n`;
+  const bigCss2 = `/* big2 */\n${pad('b2', 4200)}\n`;
+  const tableCss = `/* table */\n${pad('tb', 800)}\n.commit-msg{display:block;height:20px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}\n`;
+  return mirrored(
+    `<link rel="stylesheet" href="http://localhost:PORT/big1.css">
+    <link rel="stylesheet" href="http://localhost:PORT/big2.css">
+    <link rel="stylesheet" href="http://localhost:PORT/table.css">
+    <table><tbody><tr id="row-1"><td>adapters/rust</td><td id="cell-1"></td></tr></tbody></table>`,
+    async ({ next, evaluate }) => {
+      const snap = await next();
+      assert.equal(snap.reset, true);
+      // Confirm table.css was pruned on first paint (the .commit-msg rule had no matching element yet).
+      const snapCssText = [...(snap.nodes ?? []), ...(snap.ops ?? [])].map(x => x.css || '').join('\n')
+        + Object.values(snap.sheets ?? {}).join('\n');
+      assert.equal(snapCssText.includes('.commit-msg'), false, 'pruned first-paint snapshot omits unused .commit-msg rule');
+
+      // Hydrate the commit message cell (exact GitHub TR#folder-row-1 hydration pattern).
+      await evaluate(`(() => {
+        const span = document.createElement('span');
+        span.className = 'commit-msg';
+        span.textContent = 'Landing: UI feedback, Browser, accounts, security and layout fidelity fixes across views';
+        document.getElementById('cell-1').appendChild(span);
+        return true;
+      })()`);
+
+      // Wait for the packet carrying the hydrated .commit-msg node.
+      let hydratedPkt = null;
+      const seenCss = new Set();
+      const collectCss = pkt => {
+        for (const op of pkt.ops ?? []) if (op.op === 'css') seenCss.add(op.css ?? pkt.sheets?.[op.css_ref] ?? '');
+        for (const v of Object.values(pkt.sheets ?? {})) seenCss.add(v);
+      };
+      collectCss(snap);
+      for (let i = 0; i < 6 && !hydratedPkt; i++) {
+        const pkt = await next(400);
+        collectCss(pkt);
+        const hasCommitMsg = (pkt.ops ?? []).some(op => op.op === 'children' && JSON.stringify(op.nodes).includes('commit-msg'));
+        if (hasCommitMsg) hydratedPkt = pkt;
+      }
+      assert.ok(hydratedPkt, 'hydration delta must arrive');
+      const allDeliveredCss = [...seenCss].join('\n');
+      assert.equal(allDeliveredCss.includes('.commit-msg'), true, 'hydrated .commit-msg node must not arrive ahead of its pruned stylesheet');
+    },
+    {
+      '/big1.css': { type: 'text/css', body: bigCss1 },
+      '/big2.css': { type: 'text/css', body: bigCss2 },
+      '/table.css': { type: 'text/css', body: tableCss },
+    },
+  );
+});

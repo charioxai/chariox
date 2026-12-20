@@ -830,6 +830,8 @@ export class Mirror2 {
         const known = new Set(stream.knownSheets ?? []);
         stream.deferredSheets = [];
         for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full }); delete op.full; }
+        // Deliver smaller pruned component stylesheets ahead of huge bundles so hydrated subtrees are styled first.
+        stream.deferredSheets.sort((a, b) => a.css.length - b.css.length);
         stream.deferredAt = Date.now(); stream.fullPending = snap.full_pending ?? 0;
         // T1: a reset (recovery, layout) can be the first to see a retitled page: it wakes a parked state read as a drain does.
         if (typeof snap.title === 'string' && stream.title !== undefined && snap.title !== stream.title) this.host.stateSignal?.notify();
@@ -961,8 +963,13 @@ export class Mirror2 {
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
-        if (this.sheetsDue(stream)) sheets.push(...await this.dueSheets(world, stream, replaced));
-        sheets = this.sheetsWithinBudget(stream, sheets);
+        const stylingDelta = this.hasStylingDomOps(source.ops);
+        const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
+        const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
+        if (this.sheetsDue(stream) || (stylingDelta && prunedPending)) {
+          sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
+        }
+        sheets = this.sheetsWithinBudget(stream, sheets, stylingDelta ? sheetBudget : undefined, stylingDelta);
       }
     } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
@@ -1204,32 +1211,52 @@ export class Mirror2 {
   resourcesRide(stream, source) {
     return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
+  // DOM mutations that can introduce elements or selector states whose rules were pruned from first-paint CSS.
+  hasStylingDomOps(ops = []) {
+    return ops.some(op => op.op === 'children' || (op.op === 'attr' && (
+      op.name === 'class' || op.name === 'id' || op.name === 'style' || op.name === 'hidden' || op.name === 'open'
+      || op.name === 'disabled' || op.name === 'checked' || op.name === 'selected' || op.name === 'type' || op.name === 'role'
+      || op.name.startsWith('data-') || op.name.startsWith('aria-')
+    )));
+  }
+  sheetWireCost(text, seen) {
+    if (typeof text !== 'string') return 0;
+    if (!seen || text.length < 2048) return text.length;
+    const digest = sheetDigest(text);
+    if (seen.has(digest)) return 0;
+    seen.add(digest);
+    return text.length;
+  }
   // P9: every due full sheet rides one packet up to the packet budget; each used to cost a credit round trip.
-  async dueSheets(world, stream, replaced) {
-    const sheets = []; let budget = this.packetBytes(stream);
+  async dueSheets(world, stream, replaced, maxBudget = this.packetBytes(stream), dedupeCost = false) {
+    const sheets = []; let budget = maxBudget;
+    const seen = dedupeCost ? new Set(stream.sheetRefs ?? []) : null;
+    const more = () => stream.deferredSheets?.length > 0 || stream.fullPending > 0 || (this.sheetsDue(stream) && Boolean(this.frames.hasPendingSheets?.(stream)));
     do {
       let full = stream.deferredSheets?.shift();
       if (!full && stream.fullPending > 0) { stream.fullPending--; full = await this.evaluate(world, `${world.ref}.fullSheet()`); }
       if (full) {
-        if (!replaced.has(full.id)) { sheets.push({ op: 'css', id: full.id, css: full.css }); budget -= full.css.length; }
+        if (!replaced.has(full.id)) { sheets.push({ op: 'css', id: full.id, css: full.css }); budget -= this.sheetWireCost(full.css, seen); }
         continue;
       }
-      if (this.frames.hasPendingSheets?.(stream)) {
+      if (this.sheetsDue(stream) && this.frames.hasPendingSheets?.(stream)) {
         const childOps = await this.frames.dueSheets(stream, budget);
-        for (const op of childOps) if (!replaced.has(op.id)) { sheets.push(op); budget -= op.css.length; }
+        for (const op of childOps) if (!replaced.has(op.id)) { sheets.push(op); budget -= this.sheetWireCost(op.css, seen); }
         continue;
       }
       break;
-    } while (budget > 0 && this.sheetsDue(stream));
+    } while (budget > 0 && (dedupeCost ? more() : this.sheetsDue(stream)));
     return sheets;
   }
   // The CSS watch reports every cross-origin sheet of a document at once (2.5 MB of text on a large site's first delta): a packet carries
   // them up to its byte budget (the first always), the rest waits for the quiet credits that follow, so the viewer applies them in steps.
-  sheetsWithinBudget(stream, sheets) {
-    let budget = this.packetBytes(stream); const now = [];
+  sheetsWithinBudget(stream, sheets, maxBudget = this.packetBytes(stream), dedupeCost = false) {
+    let budget = maxBudget; const now = [];
+    const seen = dedupeCost ? new Set(stream.sheetRefs ?? []) : null;
     for (const op of sheets) {
-      if (now.length && budget <= 0) (stream.deferredSheets ??= []).push({ op: 'css', id: op.id, css: op.css });
-      else { now.push(op); budget -= op.css.length; }
+      const cost = this.sheetWireCost(op.css, seen);
+      if (now.length && budget <= 0 && cost > 0) (stream.deferredSheets ??= []).push({ op: 'css', id: op.id, css: op.css });
+      else { now.push(op); budget -= cost; }
     }
     return now;
   }

@@ -1774,6 +1774,36 @@ test('P9: without recent input every due full sheet rides one packet within the 
   assert.deepEqual((await mirror.dueSheets({ ref: 'm' }, large, new Set())).map(op => op.id), ['a', 'b'], 'the 256 KB budget bounds the packet');
   assert.equal(large.deferredSheets.length, 1);
 });
+test('MP-08/MP-10/MP-11: styling DOM delta deduplicates repeated deferred sheets and flushes pruned CSS even while bulk ack is pending', async () => {
+  const mirror = new Mirror2({ host: {} });
+  assert.equal(mirror.hasStylingDomOps([{ op: 'text', id: 'n1', text: 'hi' }]), false);
+  assert.equal(mirror.hasStylingDomOps([{ op: 'attr', id: 'n1', name: 'title', value: 'x' }]), false);
+  assert.equal(mirror.hasStylingDomOps([{ op: 'attr', id: 'n1', name: 'class', value: 'commit-msg' }]), true);
+  assert.equal(mirror.hasStylingDomOps([{ op: 'children', id: 'n1', children: ['n2'], nodes: [] }]), true);
+
+  const dupCss = '/* dup */' + 'a'.repeat(200_000);
+  const tailCss = '/* tail */.commit-msg{height:20px}' + 'b'.repeat(40_000);
+  const stream = {
+    deferredSheets: [
+      { op: 'css', id: 's1', css: dupCss },
+      { op: 'css', id: 's2', css: dupCss },
+      { op: 'css', id: 's3', css: dupCss },
+      { op: 'css', id: 's4', css: tailCss },
+    ],
+    fullPending: 0,
+    inputAt: 0,
+    bulkSeq: 5,
+    acked: 1,
+    sheetRefs: new Set(),
+    resources: new Map(),
+  };
+  const out = await mirror.dueSheets({ ref: 'm' }, stream, new Set(), 256 * 1024, true);
+  assert.deepEqual(out.map(op => op.id), ['s1', 's2', 's3', 's4'], 'repeated sheets cost 0 wire budget after first digest and flush despite unacked bulkSeq');
+  assert.equal(stream.deferredSheets.length, 0);
+  const kept = mirror.sheetsWithinBudget(stream, out, 256 * 1024, true);
+  assert.deepEqual(kept.map(op => op.id), ['s1', 's2', 's3', 's4']);
+  assert.equal(stream.deferredSheets.length, 0);
+});
 test('P9: resource bytes ride DOM changes only without recent input', () => {
   const mirror = new Mirror2({ host: {} });
   const stream = { resources: new Map(), header: {}, ownScrolls: new Map(), inputAt: 0 }, source = { ops: [{ op: 'text' }] };
