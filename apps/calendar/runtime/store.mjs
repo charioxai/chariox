@@ -289,7 +289,7 @@ export class Store {
         if (syncedWindow) this.recordWindow(calendar.id, syncedWindow.startMs, syncedWindow.endMs);
         else if (full) this.recordWindow(calendar.id, 0, 8640000000000000);
       }
-      this.reconcile(calendar, events, window ?? null);
+      this.reconcile(calendar, events, syncedWindow ?? null);
     });
   }
   prune(predicate) {

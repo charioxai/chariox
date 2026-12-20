@@ -633,3 +633,133 @@ test('lost-response create 18 months ahead stays uncertain across unrelated rang
   assert.equal(posts, 1);
   assert.equal(recovered.id, loaded[0].id);
 });
+
+test('delta sync with transient readRange failure keeps out-of-window pending create and edit uncertain until reconciled', async (t) => {
+  const day = 86400000;
+  const now = Date.parse('2030-01-01T12:00:00Z');
+  const futureStart = now + 540 * day;
+  const futureEnd = futureStart + 3600000;
+  const futureSpan = { startMs: futureStart - day, endMs: futureEnd + day };
+  const items = new Map([
+    [
+      'far-existing',
+      {
+        id: 'far-existing',
+        etag: '"e1"',
+        summary: 'Old title',
+        start: { dateTime: new Date(futureStart).toISOString() },
+        end: { dateTime: new Date(futureEnd).toISOString() },
+      },
+    ],
+  ]);
+  let failRange = false;
+  let loseWrite = false;
+  let rangeCalls = 0;
+  let posts = 0;
+  let patches = 0;
+  const remote = remoteCalendars(
+    async () => [{ account: 'Work', bindingId: 'g', authKind: 'oauth2', host: 'www.googleapis.com' }],
+    async (_, url, { method = 'GET', body } = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/calendarList')) {
+        return { text: JSON.stringify({ items: [{ id: 'primary', summary: 'Work', accessRole: 'owner' }] }) };
+      }
+      if (method === 'POST') {
+        posts++;
+        const payload = JSON.parse(body);
+        const saved = { ...payload, etag: '"c1"' };
+        items.set(saved.id, saved);
+        if (loseWrite) throw Error('connection reset after commit');
+        return { text: JSON.stringify(saved) };
+      }
+      if (method === 'PATCH') {
+        patches++;
+        const id = decodeURIComponent(parsed.pathname.split('/').pop());
+        const payload = JSON.parse(body);
+        const saved = { ...items.get(id), ...payload, etag: '"e2"' };
+        items.set(id, saved);
+        if (loseWrite) throw Error('connection reset after commit');
+        return { text: JSON.stringify(saved) };
+      }
+      if (parsed.searchParams.has('syncToken')) {
+        // Delta sync only tracks the initial [-90d, +365d] window; out-of-window items are absent here.
+        return { text: JSON.stringify({ items: [], nextSyncToken: 'tok-2' }) };
+      }
+      const min = Date.parse(parsed.searchParams.get('timeMin'));
+      const max = Date.parse(parsed.searchParams.get('timeMax'));
+      const isInitial = min <= now && max >= now;
+      if (!isInitial) {
+        rangeCalls++;
+        if (failRange) throw Object.assign(Error('Service unavailable'), { status: 503 });
+      }
+      const list = [...items.values()].filter((item) => {
+        const s = Date.parse(item.start.dateTime);
+        const e = Date.parse(item.end.dateTime);
+        return s < max && e > min;
+      });
+      return {
+        text: JSON.stringify(isInitial ? { items: list, nextSyncToken: 'tok-1' } : { items: list }),
+      };
+    },
+    () => now,
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    remote,
+    now: () => now,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  const [existing] = (await app.tools.calendar_events(futureSpan)).events;
+  assert.equal(existing.title, 'Old title');
+  assert.equal(existing.revision, '"e1"');
+
+  // 1. Out-of-window EDIT with lost response, followed by delta sync + transient 503 readRange
+  loseWrite = true;
+  await assert.rejects(
+    app.tools.calendar_edit({ id: existing.id, revision: existing.revision, title: 'New title' }),
+    /Sync Calendars before retrying/,
+  );
+  assert.equal(patches, 1);
+  assert.equal(app.tools.view_state().uncertain, true);
+
+  failRange = true;
+  await assert.rejects(app.tools.calendar_sync(), /could not sync/);
+  assert.equal(app.tools.view_state().uncertain, true);
+
+  // Next healthy Sync must still read +540d and reconcile the updated title & revision.
+  failRange = false;
+  const callsBeforeEditRecovery = rangeCalls;
+  await app.tools.calendar_sync();
+  assert.ok(rangeCalls > callsBeforeEditRecovery);
+  assert.equal(app.tools.view_state().uncertain, false);
+  const [afterEdit] = (await app.tools.calendar_events(futureSpan)).events;
+  assert.equal(afterEdit.title, 'New title');
+  assert.equal(afterEdit.revision, '"e2"');
+
+  // 2. Out-of-window CREATE with lost response, followed by delta sync + transient 503 readRange
+  const work = app.tools.calendar_list().calendars.find((c) => c.name === 'Work');
+  const draft = {
+    calendarId: work.id,
+    title: 'Far Delta Create',
+    startMs: futureStart + 7200000,
+    endMs: futureEnd + 7200000,
+  };
+  await assert.rejects(app.tools.calendar_create(draft), /Sync Calendars before retrying/);
+  assert.equal(posts, 1);
+  assert.equal(app.tools.view_state().uncertain, true);
+
+  failRange = true;
+  await assert.rejects(app.tools.calendar_sync(), /could not sync/);
+  assert.equal(app.tools.view_state().uncertain, true);
+
+  // Next healthy Sync reconciles the create and retrying returns it without a duplicate POST.
+  failRange = false;
+  await app.tools.calendar_sync();
+  assert.equal(app.tools.view_state().uncertain, false);
+  const recovered = await app.tools.calendar_create(draft);
+  assert.equal(posts, 1);
+  assert.equal(recovered.title, 'Far Delta Create');
+});
