@@ -187,8 +187,9 @@ impl LinuxCameraBackend {
                 }
                 self.forget_node_list();
                 // PipeWire is running, so its cameras are libcamera sensors that raw v4l2 cannot read (the VFE
-                // nodes fail with "Failed to allocate required memory"): say the service is busy instead.
-                if self.pipewire_running() {
+                // nodes fail with "Failed to allocate required memory"): say the service is busy instead. A machine
+                // without `pw-dump` can never list PipeWire cameras, so it uses its raw v4l2 devices.
+                if self.pipewire_running() && self.pw_dump_installed() {
                     return Err(DaemonError::MachineRequest {
                         code: "camera_unavailable".into(),
                         message: "The camera service is busy. Try again in a moment.".into(),
@@ -453,6 +454,20 @@ impl LinuxCameraBackend {
                 Err(capture_failure("preview", node, &detail, stalled))
             }
         }
+    }
+
+    /// Whether `pw-dump` is an executable on the `PATH` the camera tools run with.
+    fn pw_dump_installed(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self
+            .tool_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        std::env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join("pw-dump"))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
     }
 
     fn pipewire_running(&self) -> bool {
@@ -1041,7 +1056,7 @@ fn build_source_args(
 ) -> Result<Vec<String>, DaemonError> {
     if let (true, Some(name)) = (libcamerasrc, &node.libcamera_name) {
         // `libcamerasrc` has no `num-buffers`; `identity eos-after` ends the stream. The first pictures after a
-        // start are black until auto exposure has settled (OnePlus 6: 4 were black, 8 matched 40; 12 keeps margin).
+        // start are black until auto exposure has settled (`LIBCAMERA_SETTLE_FRAMES`).
         let mut args = vec!["libcamerasrc".into(), format!("camera-name={name}")];
         args.extend(colour.source_properties().iter().cloned());
         args.extend([
