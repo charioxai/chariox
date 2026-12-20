@@ -1,0 +1,134 @@
+{
+  "name": "@chariox/terminal-domain",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./dictation/streaming-dictation": {
+      "types": "./dist/dictation/streaming-dictation.d.ts",
+      "import": "./dist/dictation/streaming-dictation.js"
+    },
+    "./dictation": {
+      "types": "./dist/dictation/index.d.ts",
+      "import": "./dist/dictation/index.js"
+    },
+    "./phone": {
+      "types": "./dist/phone/phone-client.d.ts",
+      "import": "./dist/phone/phone-client.js"
+    },
+    "./messages": {
+      "types": "./dist/messages/messages-client.d.ts",
+      "import": "./dist/messages/messages-client.js"
+    },
+    "./phone/call-audio-pcm": {
+      "types": "./dist/phone/call-audio-pcm.d.ts",
+      "import": "./dist/phone/call-audio-pcm.js"
+    },
+    "./passkeys/app-connect": {
+      "types": "./dist/passkeys/app-connect.d.ts",
+      "import": "./dist/passkeys/app-connect.js"
+    },
+    "./passkeys/app-install": {
+      "types": "./dist/passkeys/app-install.d.ts",
+      "import": "./dist/passkeys/app-install.js"
+    },
+    "./passkeys/app-install-follow": {
+      "types": "./dist/passkeys/app-install-follow.d.ts",
+      "import": "./dist/passkeys/app-install-follow.js"
+    },
+    "./passkeys/app-install-voice": {
+      "types": "./dist/passkeys/app-install-voice.d.ts",
+      "import": "./dist/passkeys/app-install-voice.js"
+    },
+    "./contacts": {
+      "types": "./dist/contacts/kernel-contacts.d.ts",
+      "import": "./dist/contacts/kernel-contacts.js"
+    },
+    "./passkeys/passkey-prompt-registry": {
+      "types": "./dist/passkeys/passkey-prompt-registry.d.ts",
+      "import": "./dist/passkeys/passkey-prompt-registry.js"
+    },
+    "./passkeys/passkey-prompts": {
+      "types": "./dist/passkeys/passkey-prompts.d.ts",
+      "import": "./dist/passkeys/passkey-prompts.js"
+    },
+    "./voice": {
+      "types": "./dist/voice/index.d.ts",
+      "import": "./dist/voice/index.js"
+    },
+    "./device": {
+      "types": "./dist/device/kernel-device.d.ts",
+      "import": "./dist/device/kernel-device.js"
+    },
+    "./device-lock": {
+      "types": "./dist/device/kernel-lock.d.ts",
+      "import": "./dist/device/kernel-lock.js"
+    },
+    "./app-store": {
+      "types": "./dist/app-store.d.ts",
+      "import": "./dist/app-store.js"
+    },
+    "./app-notification-rules": {
+      "types": "./dist/notification-center/app-notification-rules.d.ts",
+      "import": "./dist/notification-center/app-notification-rules.js"
+    },
+    "./notification-subscriptions": {
+      "types": "./dist/notification-center/notification-subscriptions.d.ts",
+      "import": "./dist/notification-center/notification-subscriptions.js"
+    },
+    "./watcher-sources": {
+      "types": "./dist/watcher-sources.d.ts",
+      "import": "./dist/watcher-sources.js"
+    },
+    "./device-lock-cards": {
+      "types": "./dist/device/lock-screen-cards.d.ts",
+      "import": "./dist/device/lock-screen-cards.js"
+    },
+    "./assistants/assistant-filters": {
+      "types": "./dist/assistants/assistant-filters.d.ts",
+      "import": "./dist/assistants/assistant-filters.js"
+    },
+    "./voice/kernel-calls": {
+      "types": "./dist/voice/kernel-calls.d.ts",
+      "import": "./dist/voice/kernel-calls.js"
+    },
+    "./files": {
+      "types": "./dist/files/index.d.ts",
+      "import": "./dist/files/index.js"
+    },
+    "./provider-accounts": {
+      "types": "./dist/provider-accounts/index.d.ts",
+      "import": "./dist/provider-accounts/index.js"
+    },
+    "./vault": {
+      "types": "./dist/vault/index.d.ts",
+      "import": "./dist/vault/index.js"
+    },
+    "./room-environment": {
+      "types": "./dist/requests/room-environment-requests.d.ts",
+      "import": "./dist/requests/room-environment-requests.js"
+    },
+    "./environment": {
+      "types": "./dist/environment/index.d.ts",
+      "import": "./dist/environment/index.js"
+    },
+    "./dist/*": "./dist/*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.json --noEmit && node ../../scripts/lint-terminal-boundaries.mjs",
+    "test": "CHARIOX_OSS_ROOT=../.. node --test --test-concurrency=4 \"dist/**/*.test.js\""
+  },
+  "dependencies": {
+    "@chariox/tool-display": "workspace:*",
+    "@chariox/kernel-client": "workspace:*"
+  },
+  "license": "AGPL-3.0-only"
+}
