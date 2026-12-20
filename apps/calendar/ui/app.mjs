@@ -392,6 +392,7 @@ document.addEventListener('keydown', (event) => {
 el('previous').onclick = () => move(-1);
 el('next').onclick = () => move(1);
 el('back').onclick = () => openDate(selected, mode === 'month' ? 'year' : 'month');
+el('period').onclick = () => openDate(selected, mode === 'year' ? 'month' : 'year');
 el('today').onclick = () => openDate(new Date(), mode === 'year' ? 'month' : mode);
 for (const button of document.querySelectorAll('[data-mode]'))
   button.onclick = () => openDate(selected, button.dataset.mode);

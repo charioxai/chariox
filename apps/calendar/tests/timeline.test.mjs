@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { positions } from '../ui/timeline.mjs';
+import { positions, allDaySpans } from '../ui/timeline.mjs';
 
 const day = new Date(2030, 0, 2);
 const ms = (hour, minute = 0) => +new Date(2030, 0, 2, hour, minute);
@@ -53,4 +53,27 @@ test('fall-back overlaps use elapsed minutes and spring-forward leaves no phanto
     entry('2026-03-08T01:45-05:00', '2026-03-08T03:15-04:00'),
   ]);
   assert.deepEqual([spring.start, spring.end], [105, 135]);
+});
+
+test('multi-day all-day events span contiguous week columns in minimal non-overlapping lanes', () => {
+  const conf = { id: 'conf', title: 'Conference', allDay: true };
+  const offsite = { id: 'offsite', title: 'Offsite', allDay: true };
+  const sprint = { id: 'sprint', title: 'Sprint', allDay: true };
+  const days = [
+    { entries: [conf] },
+    { entries: [conf, offsite] },
+    { entries: [conf, offsite] },
+    { entries: [offsite, sprint] },
+    { entries: [sprint] },
+    { entries: [] },
+    { entries: [] },
+  ];
+  assert.deepEqual(
+    allDaySpans(days).map(({ event, startCol, endCol, lane }) => [event.id, startCol, endCol, lane]),
+    [
+      ['conf', 0, 2, 0],
+      ['offsite', 1, 3, 1],
+      ['sprint', 3, 4, 0],
+    ],
+  );
 });

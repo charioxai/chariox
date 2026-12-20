@@ -30,6 +30,33 @@ export function positions(day, entries) {
   return items;
 }
 
+export function allDaySpans(days) {
+  const seen = new Map();
+  for (const [col, day] of days.entries()) {
+    for (const event of day.entries) {
+      if (!event.allDay) continue;
+      const existing = seen.get(event.id);
+      if (existing) existing.endCol = col;
+      else seen.set(event.id, { event, startCol: col, endCol: col });
+    }
+  }
+  const spans = [...seen.values()].sort(
+    (a, b) =>
+      a.startCol - b.startCol ||
+      b.endCol - b.startCol - (a.endCol - a.startCol) ||
+      (a.event.startMs ?? 0) - (b.event.startMs ?? 0) ||
+      String(a.event.id).localeCompare(String(b.event.id)),
+  );
+  const laneEnds = [];
+  for (const span of spans) {
+    let lane = laneEnds.findIndex((end) => end < span.startCol);
+    if (lane < 0) lane = laneEnds.length;
+    laneEnds[lane] = span.endCol;
+    span.lane = lane;
+  }
+  return spans;
+}
+
 // A week shares wall-clock rows. Leave gaps on days without that hour.
 function dayHours(day) {
   const hours = new Map();
@@ -84,11 +111,22 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
     axis.append(label);
   }
   hours.append(axis);
-  allDay.append(element('small', 'All day'));
+  const spans = allDaySpans(columns);
+  if (spans.length) {
+    const laneCount = spans.reduce((max, s) => Math.max(max, s.lane + 1), 0);
+    const label = element('small', 'All day');
+    label.style.gridColumn = '1';
+    label.style.gridRow = '1 / span ' + laneCount;
+    allDay.append(label);
+    for (const { event, startCol, endCol, lane } of spans) {
+      const row = eventRow(event);
+      row.style.gridColumn = startCol + 2 + ' / span ' + (endCol - startCol + 1);
+      row.style.gridRow = String(lane + 1);
+      row.dataset.span = String(endCol - startCol + 1);
+      allDay.append(row);
+    }
+  }
   for (const { date, entries, hours: plan } of columns) {
-    const banner = element('div', '');
-    for (const entry of entries.filter((e) => e.allDay)) banner.append(eventRow(entry));
-    allDay.append(banner);
     const slots = element('div', '', 'slots');
     const dayLabel = dateLabel(date);
     for (const key of keys) {
@@ -110,7 +148,7 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
         row.style.top = (top / (keys.length * 60)) * 100 + '%';
         row.style.height = ((bottom - top) / (keys.length * 60)) * 100 + '%';
         row.style.left = (column / columns) * 100 + '%';
-        row.style.width = 100 / columns + '%';
+        row.style.width = columns > 1 ? 'calc(' + 100 / columns + '% - 2px)' : '100%';
         slots.append(row);
       }
     }

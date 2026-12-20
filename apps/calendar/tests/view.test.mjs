@@ -951,3 +951,116 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   await page.click('#close');
   await page.close();
 });
+
+test('Week view renders multi-day all-day span bars, side-by-side timed overlaps with gutters, and quick Month/Year toggle at 360x780 and 1280x800 DPR 1/2', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  // 2030-01-02 is Wednesday; week is Mon Dec 31 2029 .. Sun Jan 6 2030
+  const fixedNow = Date.UTC(2030, 0, 2, 9, 0);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  // Multi-day all-day events: 3-day Conference (Mon-Wed) + overlapping 2-day Offsite (Tue-Wed) + Thu-Fri Sprint
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Winter Conference',
+    allDay: true,
+    startMs: Date.UTC(2029, 11, 31),
+    endMs: Date.UTC(2030, 0, 3),
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Design Offsite',
+    allDay: true,
+    startMs: Date.UTC(2030, 0, 1),
+    endMs: Date.UTC(2030, 0, 3),
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Release Sprint',
+    allDay: true,
+    startMs: Date.UTC(2030, 0, 3),
+    endMs: Date.UTC(2030, 0, 5),
+  });
+  // Overlapping timed events on Wednesday Jan 2 (10:00-11:30 & 10:30-12:00)
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Overlap Alpha',
+    startMs: Date.UTC(2030, 0, 2, 10, 0),
+    endMs: Date.UTC(2030, 0, 2, 11, 30),
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Overlap Beta',
+    startMs: Date.UTC(2030, 0, 2, 10, 30),
+    endMs: Date.UTC(2030, 0, 2, 12, 0),
+  });
+
+  for (const [width, height, deviceScaleFactor] of [
+    [360, 780, 1],
+    [360, 780, 2],
+    [1280, 800, 1],
+    [1280, 800, 2],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+      deviceScaleFactor,
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(2500);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    // Quick Month <-> Year toggle via clicking #period
+    await page.click('#period');
+    await page.locator('#grid.year').waitFor();
+    await page.click('#period');
+    await page.locator('#grid.month').waitFor();
+
+    // Switch to Week view: each multi-day all-day event renders once as a span bar
+    await page.click('[data-mode=week]');
+    await page.locator('#grid.week').waitFor();
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Winter Conference' }).count(), 1);
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Winter Conference' }).getAttribute('data-span'), '3');
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Design Offsite' }).count(), 1);
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Design Offsite' }).getAttribute('data-span'), '2');
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Release Sprint' }).count(), 1);
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Release Sprint' }).getAttribute('data-span'), '2');
+
+    // Overlapping timed events render side-by-side without horizontal collision
+    const alphaBox = await page.locator('.slots .event', { hasText: 'Overlap Alpha' }).boundingBox();
+    const betaBox = await page.locator('.slots .event', { hasText: 'Overlap Beta' }).boundingBox();
+    assert.ok(alphaBox && betaBox);
+    assert.ok(alphaBox.x + alphaBox.width <= betaBox.x + 1, 'overlapping columns must not overlap horizontally');
+    // Zero horizontal document overflow
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.equal(overflow, 0);
+    await context.close();
+  }
+});
