@@ -53,12 +53,12 @@ pub(crate) struct AppAgentPromptRequest {
 }
 
 type CardKey = (String, String, String);
+/// A held prompt and the Room it goes to.
+type HeldPrompt = (String, PromptQueueItem);
 
 /// The prompts waiting on an open card, by owner, installation and agent.
 #[derive(Clone, Default)]
-pub(crate) struct HeldAppPrompts(
-    Arc<std::sync::Mutex<BTreeMap<CardKey, Vec<(String, PromptQueueItem)>>>>,
-);
+pub(crate) struct HeldAppPrompts(Arc<std::sync::Mutex<BTreeMap<CardKey, Vec<HeldPrompt>>>>);
 
 impl KernelRuntimeState {
     /// Decides an App's prompt to an agent: sent, refused, or held on the person's card.
@@ -171,7 +171,7 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    fn take_held(&self, key: &CardKey) -> Vec<(String, PromptQueueItem)> {
+    fn take_held(&self, key: &CardKey) -> Vec<HeldPrompt> {
         self.app_agent_prompts
             .0
             .lock()

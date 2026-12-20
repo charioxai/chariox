@@ -657,7 +657,7 @@ mod tests {
             panic!("one first-use card");
         };
         state
-            .answer_app_agent_prompt_card(room.id(), &card, "allow_once", &owner)
+            .answer_app_agent_prompt_card(room.id(), &card, "allow_once", owner)
             .unwrap();
 
         // Verify the submitted prompt carries the kernel-stamped App origin label and Notification origin.
@@ -1032,7 +1032,7 @@ mod tests {
             panic!("one card");
         };
         state
-            .answer_app_agent_prompt_card(room.id(), &card, "always", &owner)
+            .answer_app_agent_prompt_card(room.id(), &card, "always", owner)
             .unwrap();
         sent_prompts(&state, room.id(), agent.id(), 1).await;
         let kept = list(state.clone(), owner.clone()).await;
@@ -1079,7 +1079,7 @@ mod tests {
             panic!("the card is back");
         };
         state
-            .answer_app_agent_prompt_card(room.id(), &card, "deny", &owner)
+            .answer_app_agent_prompt_card(room.id(), &card, "deny", owner)
             .unwrap();
         for _ in 0..200 {
             if !list(state.clone(), owner.clone()).await.is_empty() {
