@@ -119,6 +119,7 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
         scheduleQueue()
       }
       const beginHydration = () => {
+        buildFrame = 0
         if (cancelled) return
         const first = surfaces[0]
         if (first) buildOne(first)

@@ -11,6 +11,7 @@ import { codexConfigured, id, mount } from "./shell-test-support.js"
 import { useComposerSize } from "./use-composer-size.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
+import { useWindowPreviews } from "./use-window-previews.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -249,4 +250,67 @@ test("windowPreview keeps live frame sync enabled for canvas and video", () => {
   preview.close()
   source.remove()
   surface.remove()
+})
+
+test("useWindowPreviews hydrates secondary cards under prefers-reduced-motion: reduce", async t => {
+  const prevMatchMedia = window.matchMedia
+  const prevIO = (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  const rafQueue: FrameRequestCallback[] = []
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: reduce"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent() { return false },
+  })) as typeof window.matchMedia
+  delete (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+  delete (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  window.requestAnimationFrame = cb => { rafQueue.push(cb); return rafQueue.length }
+  window.cancelAnimationFrame = () => {}
+
+  const desktop = document.createElement("div")
+  desktop.className = "desktop"
+  desktop.innerHTML = `<div data-window-id="w1"><div class="window-body"><p>Win 1</p></div></div><div data-window-id="w2"><div class="window-body"><p>Win 2</p></div></div>`
+  const host = document.createElement("div")
+  document.body.append(desktop, host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    desktop.remove()
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    if (prevIO !== undefined) (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver = prevIO
+    if (prevRic !== undefined) (window as { requestIdleCallback?: unknown }).requestIdleCallback = prevRic
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  function Harness() {
+    const track = useRef<HTMLDivElement>(null)
+    useWindowPreviews(track, "s1", { defer: true })
+    return (
+      <div className="phone-switcher-layer">
+        <div ref={track}>
+          <article data-phone-card="w1" data-origin><div className="phone-card-preview"><div data-preview-window="w1" /></div></article>
+          <article data-phone-card="w2"><div className="phone-card-preview"><div data-preview-window="w2" /></div></article>
+        </div>
+      </div>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  // Flush queued rAF frames (transition detection -> beginHydration -> secondary card drain).
+  for (let i = 0; i < 6 && rafQueue.length > 0; i++) {
+    const cb = rafQueue.shift()!
+    await act(async () => cb(i * 16))
+  }
+  const previews = [...host.querySelectorAll<HTMLElement>(".phone-card-preview")]
+  assert.equal(previews[0]?.dataset.hasPreview, "true", "origin card must hydrate")
+  assert.equal(previews[1]?.dataset.hasPreview, "true", "secondary card must hydrate under reduced motion")
 })
