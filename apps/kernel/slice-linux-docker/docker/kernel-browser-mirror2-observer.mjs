@@ -1053,10 +1053,75 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Adopted sheets have no mutation records: identity + rule count + disabled state + media each
     // drain, and their rule text when CDP reports a constructed sheet changed (replaceSync, rule edits).
     // A disabled sheet keeps its ordered slot as an empty sheet; a sheet's media list is its @media condition.
-    const sheetIds = new WeakMap(), adoptedTexts = new WeakMap(); let sheetSerial = 0;
-    const adopted = root => { const sheets = []; for (const sheet of root.adoptedStyleSheets ?? []) { try { const base = root.baseURI ?? document.baseURI, text = sheetText(sheet, base), media = sheet.media.mediaText; adoptedTexts.set(sheet, text); sheets.push(sheet.disabled ? '' : sheetCss(media ? `@media ${media}{${text}}` : text, base, root.ownerDocument ?? root)); } catch { sheets.push(''); } }
+    // Row 1449: cache sanitized adopted sheet text per snapshot/drain pass so shadow-heavy pages
+    // (e.g. 166 Carbon web components sharing 47 unique sheets on ibm.com) sanitize each sheet once
+    // and pack repeated large sheets into sheet_table before crossing the 16 MiB CDP pipe limit.
+    const sheetIds = new WeakMap(), adoptedTexts = new WeakMap(); let sheetSerial = 0, adoptedPass = null;
+    const withAdoptedPass = fn => {
+      const prev = adoptedPass;
+      adoptedPass = { bySheet: new Map(), byRaw: new Map() };
+      try { return fn(); } finally { adoptedPass = prev; }
+    };
+    const packRepeatedSheets = payload => {
+      const counts = new Map();
+      const count = text => { if (typeof text === 'string' && text.length >= 2048) counts.set(text, (counts.get(text) ?? 0) + 1); };
+      const countRecord = r => { count(r.css); if (r.adopted) for (const t of r.adopted) count(t); };
+      for (const r of payload.nodes ?? []) countRecord(r);
+      for (const op of payload.ops ?? []) {
+        if (op.op === 'children') for (const r of op.nodes) countRecord(r);
+        else if (op.op === 'css') count(op.css);
+        else if (op.op === 'adopted') for (const t of op.sheets) count(t);
+      }
+      const table = [], index = new Map();
+      const intern = text => {
+        if (typeof text !== 'string' || text.length < 2048 || (counts.get(text) ?? 0) < 2) return -1;
+        let idx = index.get(text);
+        if (idx === undefined) { idx = table.length; index.set(text, idx); table.push(text); }
+        return idx;
+      };
+      const packRecord = r => {
+        const i = intern(r.css); if (i >= 0) { delete r.css; r.sheet_idx = i; }
+        if (r.adopted) r.adopted = r.adopted.map(t => { const j = intern(t); return j >= 0 ? { sheet_idx: j } : t; });
+      };
+      for (const r of payload.nodes ?? []) packRecord(r);
+      for (const op of payload.ops ?? []) {
+        if (op.op === 'children') for (const r of op.nodes) packRecord(r);
+        else if (op.op === 'css') { const i = intern(op.css); if (i >= 0) { delete op.css; op.sheet_idx = i; } }
+        else if (op.op === 'adopted') op.sheets = op.sheets.map(t => { const j = intern(t); return j >= 0 ? { sheet_idx: j } : t; });
+      }
+      if (table.length) payload.sheet_table = table;
+      return payload;
+    };
+    const adopted = root => {
+      const sheets = [];
+      for (const sheet of root.adoptedStyleSheets ?? []) {
+        try {
+          const base = root.baseURI ?? document.baseURI, media = sheet.media.mediaText;
+          if (sheet.disabled) { adoptedTexts.set(sheet, sheetText(sheet, base)); sheets.push(''); continue; }
+          const doc = root.ownerDocument ?? root;
+          const sheetKey = `${doc === document ? '0' : idOf(doc)}\0${base}\0${media}`;
+          let cssOut = adoptedPass?.bySheet.get(sheet)?.get(sheetKey);
+          if (cssOut === undefined) {
+            const text = sheetText(sheet, base);
+            adoptedTexts.set(sheet, text);
+            const rawKey = `${sheetKey}\0${text}`;
+            cssOut = adoptedPass?.byRaw.get(rawKey);
+            if (cssOut === undefined) {
+              cssOut = sheetCss(media ? `@media ${media}{${text}}` : text, base, doc);
+              adoptedPass?.byRaw.set(rawKey, cssOut);
+            }
+            if (adoptedPass) {
+              let byKey = adoptedPass.bySheet.get(sheet);
+              if (!byKey) { byKey = new Map(); adoptedPass.bySheet.set(sheet, byKey); }
+              byKey.set(sheetKey, cssOut);
+            }
+          }
+          sheets.push(cssOut);
+        } catch { sheets.push(''); }
+      }
       if (root === document && scriptFonts.css) sheets.push(sheetCss(scriptFonts.css, document.baseURI, document));
-      return sheets; };
+      return sheets;
+    };
     const adoptedSignature = root => (root.adoptedStyleSheets ?? []).map(sheet => { let id = sheetIds.get(sheet); if (!id) sheetIds.set(sheet, id = ++sheetSerial); return `${id}:${sheetSignature(sheet)}`; }).join(',') + (root === document && scriptFonts.css ? `,fonts:${scriptFonts.serial}` : '');
     const adoptedEdited = () => {
       const edited = new Map(), out = new Set();
@@ -1470,9 +1535,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // A slow task must not publish only half a detailed viewport header.
       // The first prefix has a fixed 1024-visit ceiling; later credits yield
       // by time after 256 visits, with the same byte/document bounds.
-      const root = idOf(document), out = chunk(1024, 1024);
+      const root = idOf(document), out = withAdoptedPass(() => chunk(1024, 1024));
       adoptedDirty = false;
-      return { root, nodes: out, ops: fontOps([], true, false), ...take(), ...header(), document_mode: documentMode() };
+      return packRepeatedSheets({ root, nodes: out, ops: fontOps([], true, false), ...take(), ...header(), document_mode: documentMode() });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
@@ -1575,6 +1640,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (target.parentNode?.localName === 'style') dirty.sheets.add(target.parentNode); else dirty.text.add(target);
         }
       }
+      return withAdoptedPass(() => {
       const ops = [], out = []; rebound = [];
       for (const node of targets) {
         verify(node);
@@ -1715,7 +1781,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
       if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
-      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
+      return packRepeatedSheets({ ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() });
+      });
     };
     const topBox = node => {
       let [x, y, width, height] = hostBox(node);

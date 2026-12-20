@@ -259,14 +259,38 @@ export function encodeMirrorRecords(records, contextParent) {
   return out;
 }
 
+// Row 1449: expand repeated large stylesheet references packed by the observer to stay under the
+// private CDP reply limit. V8 stores each expanded slot as a pointer to the same string (zero copy).
+export function unpackObserverSheets(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.sheet_table) || !payload.sheet_table.length) return payload;
+  const table = payload.sheet_table;
+  const resolveIdx = idx => {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= table.length || typeof table[idx] !== 'string') throw new Error('MP-11: invalid observer sheet reference');
+    return table[idx];
+  };
+  const unpackRecord = r => {
+    if (r.sheet_idx !== undefined) { r.css = resolveIdx(r.sheet_idx); delete r.sheet_idx; }
+    if (Array.isArray(r.adopted)) r.adopted = r.adopted.map(item => item && typeof item === 'object' && item.sheet_idx !== undefined ? resolveIdx(item.sheet_idx) : item);
+  };
+  for (const r of payload.nodes ?? []) unpackRecord(r);
+  for (const op of payload.ops ?? []) {
+    if (op.op === 'children') for (const r of op.nodes) unpackRecord(r);
+    else if (op.op === 'css' && op.sheet_idx !== undefined) { op.css = resolveIdx(op.sheet_idx); delete op.sheet_idx; }
+    else if (op.op === 'adopted' && Array.isArray(op.sheets)) op.sheets = op.sheets.map(item => item && typeof item === 'object' && item.sheet_idx !== undefined ? resolveIdx(item.sheet_idx) : item);
+  }
+  delete payload.sheet_table;
+  return payload;
+}
+
 // A large stylesheet text travels once per snapshot epoch (pages repeat the same
 // sheet across shadow roots/links); records and ops reference it by digest.
 export const sheetDigest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
 export function dedupeMirrorSheets(packet, sent) {
-  const sheets = {};
+  const sheets = {}, digests = new Map();
   const ref = text => {
     if (typeof text !== 'string' || text.length < 2048) return null;
-    const digest = sheetDigest(text);
+    let digest = digests.get(text);
+    if (digest === undefined) { digest = sheetDigest(text); digests.set(text, digest); }
     if (!sent.has(digest)) { sent.add(digest); sheets[digest] = text; }
     return digest;
   };
@@ -452,7 +476,7 @@ export class Mirror2 {
       const error = new Error('MP-11: mirror observation unavailable'); error.mirrorReason = label ?? mirrorExceptionReason(reply.exceptionDetails.exception?.description); throw error;
     }
     if (!Object.hasOwn(reply.result ?? {}, 'value')) throw new Error('MP-11: mirror observation unavailable');
-    return json ? JSON.parse(reply.result.value) : reply.result.value;
+    return unpackObserverSheets(json ? JSON.parse(reply.result.value) : reply.result.value);
   }
   // A closed subscription's observers stop (best effort: a gone world has none).
   // MP-11: nothing built under the old protection (early packet, cached replies, resend history) reaches the viewer.

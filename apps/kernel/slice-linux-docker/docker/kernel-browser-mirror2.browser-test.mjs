@@ -4359,3 +4359,38 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test("Row 1449: repeated shadow-root adoptedStyleSheets over 16 MB raw stay under CDP reply limit without observer_unavailable fallback", () => mirrored(
+  `<div id="hosts"></div><script>` +
+  `const css = '.ibm-marker{color:rgb(225,29,72)}' + Array.from({length: 2500}, (_, i) => \`.c4d-rule-\${i}{padding:\${i%16}px;margin:\${i%8}px;border-width:1px;background-color:#fafafa}\`).join('');` +
+  `const shared = new CSSStyleSheet(); shared.replaceSync(css);` +
+  `const hosts = document.getElementById('hosts');` +
+  `for (let i = 0; i < 120; i++) { const el = document.createElement('div'); const sr = el.attachShadow({ mode: 'open' }); sr.adoptedStyleSheets = [shared]; sr.innerHTML = '<span class="ibm-marker">ok</span>'; hosts.appendChild(el); }` +
+  `window.__updateSheet = () => shared.replaceSync('.ibm-marker{color:rgb(16,185,129)}' + css.slice(32));` +
+  `</script>`,
+  async ({ next, evaluate }) => {
+    const first = await next(5000);
+    assert.equal(first.fallback, undefined, `must not fall back to video (${first.fallback})`);
+    assert.equal(first.reset, true);
+    const shadows = (first.nodes ?? []).filter(row => row[2] === 2);
+    assert.equal(shadows.length, 120, 'all 120 shadow roots must mirror');
+    const refs = new Set(shadows.map(row => row[4]?.adopted?.[0]?.ref).filter(Boolean));
+    assert.equal(refs.size, 1, 'all 120 shadow roots must share one deduplicated sheet ref');
+    const [digest] = [...refs];
+    assert.ok(first.sheets?.[digest]?.includes('rgb(225, 29, 72)'), 'deduplicated sheet text must carry the rule');
+
+    // Mutate the shared adopted sheet via replaceSync -> drain() must pick up the updated CSS without stale cache or CDP overflow.
+    await evaluate('window.__updateSheet(); true');
+    let updated = null;
+    for (let i = 0; i < 6 && !updated; i++) {
+      const p = await next(1000);
+      assert.equal(p.fallback, undefined, `drain must not fall back (${p.fallback})`);
+      const op = (p.ops ?? []).find(o => o.op === 'adopted' && o.sheets?.[0]?.ref && p.sheets?.[o.sheets[0].ref]?.includes('rgb(16, 185, 129)'));
+      if (op) updated = p;
+    }
+    assert.ok(updated, 'updated adoptedStyleSheet via replaceSync must arrive on drain without stale cache');
+  },
+  {},
+  {},
+  { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" },
+));

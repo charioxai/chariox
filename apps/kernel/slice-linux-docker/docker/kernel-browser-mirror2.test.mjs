@@ -5075,3 +5075,42 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: unpackObserverSheets expands sheet_table refs across records and ops and fails closed on invalid indices', async () => {
+  const { unpackObserverSheets, dedupeMirrorSheets } = await import('./kernel-browser-mirror2.mjs');
+  const bigA = '.a{color:red}' + 'x'.repeat(2200);
+  const bigB = '.b{color:blue}' + 'y'.repeat(2200);
+  const payload = {
+    sheet_table: [bigA, bigB],
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element', tag: 'style', sheet_idx: 0 },
+      { id: 'n3', parent: 'n1', kind: 'shadow', adopted: [{ sheet_idx: 0 }, 'p{margin:0}', { sheet_idx: 1 }] },
+    ],
+    ops: [
+      { op: 'children', id: 'n1', children: ['n4'], nodes: [{ id: 'n4', parent: 'n1', kind: 'shadow', adopted: [{ sheet_idx: 0 }] }] },
+      { op: 'css', id: 'n2', sheet_idx: 1 },
+      { op: 'adopted', id: 'n3', sheets: [{ sheet_idx: 1 }, { sheet_idx: 0 }] },
+    ],
+  };
+  const unpacked = unpackObserverSheets(payload);
+  assert.equal(unpacked.sheet_table, undefined, 'sheet_table must be removed after unpacking');
+  assert.equal(unpacked.nodes[1].css, bigA);
+  assert.equal(unpacked.nodes[1].sheet_idx, undefined);
+  assert.deepEqual(unpacked.nodes[2].adopted, [bigA, 'p{margin:0}', bigB]);
+  assert.deepEqual(unpacked.ops[0].nodes[0].adopted, [bigA]);
+  assert.equal(unpacked.ops[1].css, bigB);
+  assert.equal(unpacked.ops[1].sheet_idx, undefined);
+  assert.deepEqual(unpacked.ops[2].sheets, [bigB, bigA]);
+
+  // dedupeMirrorSheets collapses repeated expanded strings into single packet.sheets entries.
+  const sent = new Set();
+  dedupeMirrorSheets(unpacked, sent);
+  assert.equal(Object.keys(unpacked.sheets).length, 2);
+  assert.equal(unpacked.nodes[1].css_ref, unpacked.nodes[2].adopted[0].ref);
+  assert.equal(unpacked.nodes[2].adopted[0].ref, unpacked.ops[0].nodes[0].adopted[0].ref);
+
+  // Invalid indices fail closed.
+  assert.throws(() => unpackObserverSheets({ sheet_table: [bigA], nodes: [{ id: 'n2', kind: 'element', sheet_idx: 1 }] }), /invalid observer sheet reference/);
+  assert.throws(() => unpackObserverSheets({ sheet_table: [bigA], ops: [{ op: 'adopted', id: 'n3', sheets: [{ sheet_idx: -1 }] }] }), /invalid observer sheet reference/);
+});
