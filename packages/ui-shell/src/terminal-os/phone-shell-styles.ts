@@ -137,6 +137,22 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-switcher-totals .zero .room-card-state.working { animation: none; }
   .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: room-card-spin calc(var(--ms) * 960) steps(8, end) infinite; will-change: transform; }
   .terminal-os .room-agent-summary-item.zero .room-card-state.working, .terminal-os .phone-switcher-totals .zero .room-card-state.working { animation: none; will-change: auto; }
+  /* Row 1433: step all remaining infinite indicators on phone to avoid 60fps software-compositing CPU burn. */
+  .terminal-os .ap-step.live > .ap-step-row .ap-what,
+  .terminal-os .freeform-blob-title[data-running="true"] { display: inline-block; animation-timing-function: steps(4, end); }
+  .terminal-os .carry-token.working::before,
+  .terminal-os .shell .files-transfer-spinner,
+  .terminal-os .shell .store-progress-ring[data-indeterminate="true"],
+  .terminal-os .workspace-panel-button-spinner,
+  .terminal-os .extension-row[aria-busy="true"] .extension-row-main strong::after,
+  .terminal-os .kernel-browser-tab-loading-spinner { animation-timing-function: steps(8, end); will-change: transform; }
+  .terminal-os .ap-skeleton,
+  .terminal-os .ap-image-loading,
+  .terminal-os .loading-mark-icon,
+  .terminal-os .shell .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar,
+  .terminal-os .kernel-browser-tab-loading-bar,
+  .terminal-os .ds-badge[data-animated="true"][data-tone="working"]::before,
+  .terminal-os .session-working-meter::before { animation-timing-function: steps(4, end); }
   .terminal-os .phone-switch-desk .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); transform: rotate(180deg); }
   .terminal-os .phone-switch-desk { position: absolute; top: max(calc(8 * var(--px)), env(safe-area-inset-top)); left: max(calc(8 * var(--px)), env(safe-area-inset-left)); }
   .terminal-os .phone-agents-backdrop { position: fixed; inset: 0; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar) - 1); background: color-mix(in srgb, var(--desktop) 38%, var(--ink) 26%); backdrop-filter: none; contain: strict; will-change: opacity; }

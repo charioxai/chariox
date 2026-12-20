@@ -36,10 +36,10 @@ var(--panel);}
 .freeform-blob-icon {display: inline-grid;width: calc(var(--px)*14);height: calc(var(--px)*14);align-self: center;place-items: center;color: var(--muted);}
 .freeform-blob-icon svg {width: calc(var(--px)*14);height: calc(var(--px)*14);}
 .freeform-tool-chip .freeform-blob-icon {margin-right: var(--density-radius);vertical-align: calc(var(--px)*-2);}
-.freeform-blob-title[data-running="true"] {background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 35%, var(--text) 50%, var(--muted) 65%, var(--muted) 100%);background-size: 250% 100%;-webkit-background-clip: text;background-clip: text;color: transparent;animation: freeform-title-shimmer calc(var(--ms)*1800) linear infinite;}
-@keyframes freeform-title-shimmer {from {background-position: 100% 0;}
-to {background-position: -150% 0;}}
-@media (prefers-reduced-motion: reduce) {.freeform-blob-title[data-running="true"] {animation: none;background: none;color: var(--muted);}}
+.freeform-blob-title[data-running="true"] {display: inline-block;color: var(--text);will-change: opacity;animation: freeform-title-shimmer calc(var(--ms)*1800) ease-in-out infinite;}
+@keyframes freeform-title-shimmer {0%, 100% {opacity: 1;}
+50% {opacity: .48;}}
+@media (prefers-reduced-motion: reduce) {.freeform-blob-title[data-running="true"] {animation: none;will-change: auto;opacity: .75;color: var(--muted);}}
 .freeform-blob-action {min-width: 0;overflow: hidden;color: var(--muted);text-overflow: ellipsis;white-space: nowrap;}
 .freeform-blob-chevron {display: inline-grid;width: calc(var(--px)*16);height: calc(var(--px)*16);place-items: center;color: var(--text);}
 .freeform-blob-chevron svg {width: var(--ap-gap);height: var(--ap-gap);transition: transform calc(var(--ms)*130) ease;}

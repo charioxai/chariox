@@ -202,9 +202,10 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert]) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert]) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert]) *::after { animation-play-state: paused !important; }
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }
@@ -423,7 +424,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .signed-out-status .placeholder-view { min-height: 0; pointer-events: auto; }
 .terminal-os .signed-out-status .placeholder-view p:empty { display: none; }
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
-.terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: 11px; height: 11px; flex: 0 0 11px; border: 1.5px solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; animation: kernel-dot-spin 720ms linear infinite; }
+.terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
 @keyframes kernel-dot-spin { to { transform: rotate(360deg); } }
 .terminal-os .kernel-status-dot svg { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) steps(8, end) infinite; }
 .terminal-os .kernel-status-dot line { stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; opacity: .25; }

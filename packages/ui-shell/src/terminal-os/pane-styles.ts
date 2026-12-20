@@ -127,7 +127,7 @@ button.ap-step-row[aria-expanded="true"] > .icon-chevron { transform: rotate(90d
 .ap-step-row .ap-what code, .ap-mono { color: var(--ink); font-family: var(--ap-mono); font-size: var(--ap-code-size); }
 .ap-step.failed > .ap-step-row .ap-what { color: var(--danger); }
 .ap-step.live .ap-what { color: var(--ink); }
-.ap-step.live > .ap-step-row .ap-what { animation: ap-shimmer var(--ap-shimmer-duration) ease-in-out infinite; will-change: opacity; }
+.ap-step.live > .ap-step-row .ap-what { display: inline-block; animation: ap-shimmer var(--ap-shimmer-duration) ease-in-out infinite; will-change: opacity; }
 .ap-step.ap-wait.live > .ap-step-row .ap-what { animation: none; will-change: auto; color: var(--muted); }
 .ap-step-row > .ap-wait-stop { flex: 0 0 auto; margin-left: auto; }
 button.ap-wait-what { min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
