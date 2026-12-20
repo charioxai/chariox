@@ -1356,6 +1356,7 @@ fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoke
         incoming: false,
         instruction: raw_instruction,
         context: &context,
+        system_prompt_additions: None,
     };
     let instructions = super::live_voice::live_voice_instructions(&brief);
     let lower = instructions.to_ascii_lowercase();
@@ -1513,6 +1514,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         incoming: false,
         instruction: "Take Alex's message.",
         context: &named_context,
+        system_prompt_additions: None,
     };
     let named = super::live_voice::live_voice_instructions(&named_brief);
     assert!(
@@ -1542,6 +1544,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
             incoming: false,
             instruction: "Take a message.",
             context: &ctx,
+            system_prompt_additions: None,
         };
         let instructions = super::live_voice::live_voice_instructions(&brief);
         assert!(
