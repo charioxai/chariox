@@ -5075,3 +5075,89 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('row 1449: continuous DOM animations without recent input must not starve tilesPending, 1 Hz tilesDue, or settled scrollTilesDue stills while interactive echoes still stay tile-free', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const protection = { unknown: false, targets: [], values: [] };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' };
+  const service = new MirrorService({
+    generation: 1,
+    protection,
+    pageSize: () => ({ width: 768, height: 842 }),
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 768, css_height: 842 }),
+    tabs: new Map([['t1', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const v2 = service.v2;
+  v2.askWheel = async () => false;
+  v2.askWheelBackground = () => {};
+  v2.syncScriptFonts = async () => {};
+  v2.refreshFonts = async () => false;
+  const world = { ref: 'obs', connection, sessionId: 's1', contextId: 1, frame: { id: 'T', loaderId: 'D', url: tab.url }, patience: () => 5000 };
+  const stream = v2.stream({ id: 'm-anim', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60_000, policy: protection, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  service.streams.set('m-anim', stream);
+  stream.world = world;
+  stream.document_id = 'D';
+  stream.policy = protection;
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.layoutKey = v2.layoutKey('t1');
+  stream.pageScroll = '[0,0]';
+  stream.sentScroll = [0, 0];
+  stream.movedAt = 0;
+  stream.inputAt = 0;
+  stream.tileKeys = 'n9';
+  stream.tilesAt = 0;
+  stream.tilesPending = true;
+  stream.hasOpaque = true;
+  stream.scrollTilesPending = false;
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  let frame = 0;
+  v2.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) {
+      frame++;
+      return {
+        ops: [{ op: 'attr', id: 'n594', name: 'style', value: `transform: translateX(-${frame}px);` }],
+        sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true,
+        focused: null, focus_visible: false, selection: null, fragment: null, loaded: 1, opaque: true,
+      };
+    }
+    return null;
+  };
+  const tileCalls = [];
+  v2.tiles = async (_w, _t, s, reset, still, _noOpaque, force) => {
+    tileCalls.push({ reset, still, force });
+    if (still) { s.tilesAt = Date.now(); s.tilesPending = false; s.scrollTilesPending = false; }
+    return [];
+  };
+  try {
+    // 1) Idle page with continuous 60 Hz marquee animation and deferred tilesPending: must capture still.
+    await v2.build(stream, { subscription_id: 'm-anim', generation: 1, after_sequence: 1, wait_ms: 200 }, 'owner', undefined, Date.now() + 200, stream.hurry);
+    assert.equal(tileCalls.at(-1)?.still, true, 'continuous DOM animation without recent input must not starve due/pending tile capture');
+    assert.equal(tileCalls.at(-1)?.force, false);
+
+    // 2) Immediately next animation frame (< TILE_REFRESH_MS, not scroll-settled): must NOT recapture.
+    await v2.build(stream, { subscription_id: 'm-anim', generation: 1, after_sequence: 2, wait_ms: 200 }, 'owner', undefined, Date.now() + 200, stream.hurry);
+    assert.equal(tileCalls.at(-1)?.still, false, 'fresh tilesAt must not re-capture on every animation frame');
+
+    // 3) Scroll settled (scrollTilesPending + movedAt > SETTLE_MS) during continuous animation: must capture with force=true.
+    stream.scrollTilesPending = true;
+    stream.movedAt = Date.now() - 300;
+    await v2.build(stream, { subscription_id: 'm-anim', generation: 1, after_sequence: 3, wait_ms: 200 }, 'owner', undefined, Date.now() + 200, stream.hurry);
+    assert.equal(tileCalls.at(-1)?.still, true, 'settled scrollTilesPending must capture despite continuous DOM animation');
+    assert.equal(tileCalls.at(-1)?.force, true, 'scrollTilesDue must pass force=true when tilesAt is recent');
+
+    // 4) Interactive click/key echo (recentInput true + DOM change): must NOT capture tile on the echo packet.
+    stream.inputAt = Date.now();
+    stream.tilesAt = 0;
+    stream.tilesPending = true;
+    await v2.build(stream, { subscription_id: 'm-anim', generation: 1, after_sequence: 4, wait_ms: 200 }, 'owner', undefined, Date.now() + 200, stream.hurry);
+    assert.equal(tileCalls.at(-1)?.still, false, 'interactive DOM echo during recentInput must stay tile-free');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

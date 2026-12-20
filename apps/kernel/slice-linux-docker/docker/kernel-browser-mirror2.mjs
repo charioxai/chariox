@@ -976,16 +976,20 @@ export class Mirror2 {
     const follows = !reset && !fallback && this.followsLayout(stream);
     const capturedKey = follows ? this.layoutKey(tab.tab_id) : layoutKey, capturedSize = follows ? this.host.pageSize(tab.tab_id) : null;
     const sized = follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
-    // Stills, like image bytes, never ride on a DOM change or follow viewer input
-    // within QUIET_MS: an echo must not queue behind a lossless region.
+    // Stills, like image bytes, never ride on a DOM change during recent viewer input:
+    // an interactive echo must not queue behind a lossless region. When no viewer input
+    // is recent, overdue tile refreshes (tilesDue / settled scrollTilesDue) still capture
+    // so continuous background DOM animations (e.g. 60 Hz marquees/tickers) cannot starve stills.
+    const quietDom = !reset && !sized && !fallback && this.emptyDom(stream, source);
     // Row 1100: when no DOM changed and an opaque canvas has no active region video display,
     // refresh it promptly after input once Chrome paints the frame instead of waiting out QUIET_MS.
-    const inputStill = !reset && !sized && this.emptyDom(stream, source) && this.inputTilesDue(stream);
+    const inputStill = quietDom && this.inputTilesDue(stream);
     // Row 1106: once scrolling settles on a document with opaque regions, capture newly
     // revealed below-the-fold tiles immediately even if tileKeys was empty.
     if (!fallback) stream.hasOpaque = source?.opaque !== false || stream.frames.size > 0;
-    const scrollStill = !reset && !sized && this.emptyDom(stream, source) && this.scrollTilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || (this.emptyDom(stream, source) && !this.recentInput(stream));
+    const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
+    const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
+    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream));
     if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
