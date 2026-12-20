@@ -985,7 +985,7 @@ export class Mirror2 {
     // revealed below-the-fold tiles immediately even if tileKeys was empty.
     if (!fallback) stream.hasOpaque = source?.opaque !== false || stream.frames.size > 0;
     const scrollStill = !reset && !sized && this.emptyDom(stream, source) && this.scrollTilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || (this.emptyDom(stream, source) && !this.recentInput(stream));
+    const still = reset || sized || inputStill || scrollStill || (this.emptyDom(stream, source) && !this.recentInput(stream) && !this.scrollingTiles(stream));
     if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
@@ -1273,8 +1273,9 @@ export class Mirror2 {
     }
     return due;
   }
+  scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
-  tilesDue(stream) { return this.scrollTilesDue(stream) || (stream.tileKeys !== '' || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream); }
+  tilesDue(stream) { return this.scrollTilesDue(stream) || (stream.tileKeys !== '' || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
     for (const id of stream.tileKeys.split(',')) if (id && !this.regions?.hasActiveDisplay?.(stream, id)) return true;
@@ -1764,7 +1765,12 @@ export class Mirror2 {
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    if (action.kind !== 'move' && action.kind !== 'leave') {
+    // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
+    // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
+    // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.
+    const tileInput = action.kind !== 'move' && action.kind !== 'leave' && action.kind !== 'scroll_to'
+      && (action.kind !== 'scroll' || stream.regionRecords?.get(action.node_id)?.kind === 'tile');
+    if (tileInput) {
       if ((stream.tilesDirtyAt ?? 0) <= (stream.tilesInputAt ?? 0)) stream.tilesDirtyAt = inputNow;
       this.scheduleInputTileWake(stream);
     }
@@ -1902,7 +1908,7 @@ export class Mirror2 {
       const entry = frameOf(action.node_id);
       return { fenced: true, visible: true, resumeFocus: false, perform: async () => {
         // Row 1106: below-the-fold opaque tiles are captured once this scroll settles; wake the long poll for them.
-        if (stream.hasOpaque) stream.scrollTilesPending = true;
+        if (stream.hasOpaque) { stream.movedAt = Math.max(stream.movedAt ?? 0, Date.now()); stream.scrollTilesPending = true; }
         const wakeTiles = () => { if (stream.hasOpaque && stream.world) void this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); };
         if (entry) {
           stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, action.node_id ?? null);

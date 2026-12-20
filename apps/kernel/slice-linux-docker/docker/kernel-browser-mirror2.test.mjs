@@ -4770,6 +4770,64 @@ test('scroll_to arms scroll-settled opaque tile capture for below-the-fold canva
   assert.equal(mirror.tilesDue(stream), false);
 });
 
+test('Row 1449: scroll_to and non-tile scroll do not trigger 24 ms inputTilesDue PNG storms during active scrolling while tile wheel and click still do', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const world = { ref: 'W', sessionId: 'S', documentId: 'D1', connection: { isOpen: () => true } };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 2]]),
+    tabs: new Map([['t', tab]]), layoutRevisions: new Map(),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T', 'D1']]) },
+    mirrorTarget: async () => tab,
+  };
+  const stream = {
+    id: 's', scope: 'scope', tab_id: 't', issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null,
+    header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    regionRecords: new Map([['n4', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }], ['n5', { parent: 'n1', kind: 'element', foreign: false, children: new Set() }]]),
+    tileKeys: 'n4', tilesAt: Date.now() - 2000, tilesPending: false, hasOpaque: true, scrollTilesPending: false,
+    movedAt: 0, inputAt: 0, tilesDirtyAt: 0, tilesInputAt: 0, chain: Promise.resolve(), world,
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.scrollTo(')) return [0, 300];
+    if (expr.includes('.point(')) return { x: 40, y: 40, visible: true };
+    if (expr.includes('.wake()')) return true;
+    return null;
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  // 1. Continuous scroll_to on a page with an unbacked <video>/<canvas> tile must NOT stamp tilesDirtyAt
+  // or wake 24 ms inputTilesDue, and must defer periodic 1 Hz stills while scroll is actively moving (< SETTLE_MS).
+  const scrollTo = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 300 } }, 'scope');
+  await scrollTo.perform();
+  assert.equal(stream.tilesDirtyAt, 0, 'scroll_to must not stamp tilesDirtyAt');
+  assert.equal(mirror.inputTilesDue(stream), false, 'scroll_to must not trigger 24 ms inputTilesDue storm');
+  assert.equal(stream.inputTileWakeTimer ?? null, null, 'scroll_to must not arm 24 ms inputTileWakeTimer');
+  assert.equal(mirror.tilesDue(stream), false, 'active scroll (< SETTLE_MS) defers periodic 1 Hz still until scroll settles');
+
+  // Once SETTLE_MS elapses after scrolling stops, scrollTilesDue wakes cleanly once.
+  stream.movedAt = Date.now() - 200;
+  assert.equal(mirror.scrollTilesDue(stream), true, 'scrollTilesDue wakes once SETTLE_MS elapses');
+  assert.equal(mirror.tilesDue(stream), true, 'tilesDue wakes after scroll settles');
+  stream.scrollTilesPending = false;
+
+  // 2. Wheel scroll on a normal DOM container (non-tile) also does not stamp tilesDirtyAt.
+  await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll', node_id: 'n5', x: 10, y: 10, delta_x: 0, delta_y: 120 } }, 'scope');
+  assert.equal(stream.tilesDirtyAt, 0, 'DOM container scroll must not stamp tilesDirtyAt');
+
+  // 3. Wheel scroll directly targeting an opaque tile (e.g. map/chart zoom) DOES stamp tilesDirtyAt.
+  await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll', node_id: 'n4', x: 10, y: 10, delta_x: 0, delta_y: 120 } }, 'scope');
+  assert.ok(stream.tilesDirtyAt > 0, 'wheel on an opaque tile still stamps tilesDirtyAt for prompt repaint');
+  if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+
+  // 4. Interactive click still stamps tilesDirtyAt as before (Row 1100).
+  stream.tilesDirtyAt = 0;
+  await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'click', node_id: 'n4', x: 10, y: 10 } }, 'scope');
+  assert.ok(stream.tilesDirtyAt > 0, 'click still stamps tilesDirtyAt');
+  if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+});
+
 test('observer reports defaultView scrollX/scrollY for quirks-mode child iframe documents on snapshot and drain', async () => {
   const vm = await import('node:vm');
   const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
