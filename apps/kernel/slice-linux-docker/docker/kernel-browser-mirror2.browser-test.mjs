@@ -3030,6 +3030,38 @@ test("GATE-bytes: a first paint keeps a large cross-origin sheet's rules on href
     assert(first.includes("rgb(23, 24, 25)"), "the :target rule stays");
   }, { "/h.css": { type: "text/css", body: 'a[href$=".pdf"]{color:rgb(20, 21, 22)}p:target{color:rgb(23, 24, 25)}' + bulkCss("h") } }));
 
+// Row 1449: Tailwind v3/v4 and utility sheets escape brackets, parens, `#`, `:hover`/`:before` variants,
+// and leading-digit hex escapes (`\32 ` for `2xl:*`). First-paint pruning must keep every matching rule.
+test("Row 1449: first-paint CSS pruning keeps escaped Tailwind brackets, parens, hex colors, dynamic-named variants, 2xl hex escapes, and non-ASCII classes", () => mirrored(
+  '<link rel="stylesheet" href="/tw.css"><p class="used">text</p><div class="grid-cols-[24px_1fr_24px] -left-(--gutter-width) bg-[#1a73e8] hover:bg-sky-500 before:absolute 2xl:flex café">tw</div>', async ({ next }) => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const first = JSON.stringify(await next(0, true));
+    assert(first.includes("rgb(1, 2, 3)") && !first.includes("tw-unused-1999"), "the sheet is pruned for the first paint");
+    assert(first.includes("rgb(31, 32, 33)"), "escaped [...] class rule must stay on first paint");
+    assert(first.includes("rgb(34, 35, 36)"), "escaped (...) variable class rule must stay on first paint");
+    assert(first.includes("rgb(37, 38, 39)"), "escaped # hex color class rule must stay on first paint");
+    assert(first.includes("rgb(40, 41, 42)"), "escaped :hover variant class rule must stay on first paint");
+    assert(first.includes("rgb(43, 44, 45)"), "escaped :before variant class rule must stay on first paint");
+    assert(first.includes("rgb(46, 47, 48)"), "CSS hex-escaped leading-digit class rule (2xl:flex) must stay on first paint");
+    assert(first.includes("rgb(49, 50, 51)"), "non-ASCII class rule must stay on first paint");
+    assert(!first.includes("rgb(52, 53, 54)"), "unused escaped arbitrary class must still be pruned on first paint");
+  }, {
+    "/tw.css": {
+      type: "text/css",
+      body: [
+        '.grid-cols-\\[24px_1fr_24px\\]{color:rgb(31, 32, 33)}',
+        '.-left-\\(--gutter-width\\){color:rgb(34, 35, 36)}',
+        '.bg-\\[\\#1a73e8\\]{color:rgb(37, 38, 39)}',
+        '.hover\\:bg-sky-500:hover{color:rgb(40, 41, 42)}',
+        '.before\\:absolute::before{color:rgb(43, 44, 45)}',
+        '.\\32 xl\\:flex{color:rgb(46, 47, 48)}',
+        '.café{color:rgb(49, 50, 51)}',
+        '.w-\\[999px\\]{color:rgb(52, 53, 54)}',
+        bulkCss("tw"),
+      ].join(""),
+    },
+  }));
+
 // browserperf r6 (CPU): pruning a large sheet checks a selector against the few elements its rightmost compound names,
 // not with a whole-document query per selector (most of the in-page sheet cost of every navigation's first paint).
 const narrowCss = "p.used{color:rgb(1, 2, 3)}" + Array.from({ length: 1500 }, (_, i) => `.absent-${i % 7} .c${i % 300}{padding:${i}px}`).join("");
