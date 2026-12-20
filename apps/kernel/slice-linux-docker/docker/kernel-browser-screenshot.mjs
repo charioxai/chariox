@@ -34,7 +34,18 @@ export async function capturePageScreenshot(host,tab,clip=null,protectedCapture=
           if(clip)compositor?.pause();
           try{return await host.browser.inputCapture.run(connection,sessionId,async()=>{
             if (owner) owner.assertCurrent();
-            const shoot=()=>connection.send("Page.captureScreenshot", { format, ...(format === "jpeg" ? {quality:95} : {}), captureBeyondViewport: false, optimizeForSpeed, ...(clip ? { clip } : {}) }, sessionId);
+            let cdpClip = clip;
+            if (clip) {
+              // CDP Page.captureScreenshot clip coordinates are document-relative CSS pixels, while callers pass
+              // viewport-relative boxes (matching captureProtectedPage/maskPixels).
+              const metrics = await connection.send("Page.getLayoutMetrics", {}, sessionId);
+              if (owner) owner.assertCurrent();
+              const vp = metrics?.cssVisualViewport ?? metrics?.visualViewport;
+              const ox = Number.isFinite(vp?.pageX) ? vp.pageX : 0;
+              const oy = Number.isFinite(vp?.pageY) ? vp.pageY : 0;
+              if (ox || oy) cdpClip = { ...clip, x: clip.x + ox, y: clip.y + oy };
+            }
+            const shoot=()=>connection.send("Page.captureScreenshot", { format, ...(format === "jpeg" ? {quality:95} : {}), captureBeyondViewport: false, optimizeForSpeed, ...(cdpClip ? { clip: cdpClip } : {}) }, sessionId);
             const first=await shoot();
             // A page that navigated to another renderer after the layout was applied can keep the old viewport: apply it again.
             if(clip||!staleSurface(first.data,width,height))return first;
