@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 import { readFileSync } from 'node:fs';
 import { createCalendar } from '../runtime/calendar.mjs';
+import { remoteCalendars } from '../runtime/sync.mjs';
 import { SANDBOX } from '../../../packages/app-view-host/document.mjs';
 import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
 
@@ -381,3 +382,91 @@ test(
     }
   },
 );
+
+test('lost response warns in packaged view and retries without duplicate', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const items = new Map();
+  const writes = [];
+  let loss = false;
+  const remote = remoteCalendars(
+    async () => [{ account: 'Work', bindingId: 'work', authKind: 'oauth2', host: 'www.googleapis.com' }],
+    async (_, url, { method, body }) => {
+      const json = (value) => ({ text: JSON.stringify(value) });
+      if (url.endsWith('calendarList'))
+        return json({ items: [{ id: 'one', summary: 'Work', accessRole: 'owner' }] });
+      if (method === 'GET') return json({ items: [...items.values()], nextSyncToken: 'cursor' });
+      const data = JSON.parse(body);
+      const id = data.id || String(writes.length);
+      writes.push(method);
+      items.set(id, { ...data, id, etag: 'v' + writes.length });
+      if (loss) {
+        loss = false;
+        throw Error('Response lost');
+      }
+      return json(items.get(id));
+    },
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.UTC(2030, 0, 2, 10),
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  const remoteCal = app.tools.calendar_list().calendars.find((c) => c.account === 'Work');
+  const page = await browser.newPage({
+    viewport: { width: 360, height: 760 },
+    deviceScaleFactor: 2,
+    timezoneId: 'UTC',
+  });
+  await page.clock.setFixedTime(new Date('2030-01-02T10:00:00Z'));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = {
+      call: window.invoke,
+      changes: () =>
+        new Promise((resolve) => {
+          window.notifyChange = resolve;
+        }),
+    };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.waitForFunction(() => Boolean(window.notifyChange));
+  await page.click('#add');
+  await page.selectOption('#calendar', remoteCal.id);
+  await page.fill('#title', 'Standup');
+  loss = true;
+  await page.click('#save');
+  await page.locator('#editor [role=alert]').getByText('Sync Calendars', { exact: false }).waitFor();
+  await page.evaluate((feed) => {
+    const notify = window.notifyChange;
+    window.notifyChange = null;
+    notify(feed);
+  }, app.tools.view_changes());
+  await page.locator('#status').getByText('A change is unconfirmed. Sync Calendars before retrying.').waitFor();
+  await page.click('#save');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  assert.equal(writes.length, 1);
+  assert.equal(items.size, 1);
+  assert.equal(await page.locator('#status').innerText(), '');
+  assert.equal(await page.locator('#agenda .event', { hasText: 'Standup' }).count(), 1);
+  await page.close();
+});

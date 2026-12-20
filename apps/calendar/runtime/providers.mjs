@@ -23,6 +23,7 @@ function event(calendar, item, graph) {
     id,
     calendarId: calendar.id,
     remoteId: item.id,
+    operationId: graph ? item.transactionId : item.id,
     revision,
     title: (graph ? item.subject : item.summary) || 'Untitled',
     startMs,
@@ -108,7 +109,7 @@ export function apiProvider(account, request) {
         cursor: { token: next, expires: token ? previous.expires : anchor + 30 * day },
       };
     },
-    async mutate(c, action, e) {
+    async mutate(c, action, e, operation) {
       const create = action === 'create';
       const path = root(c) + '/events' + (create ? '' : '/' + esc(e.remoteId));
       const url = path + (graph ? '' : '?sendUpdates=all');
@@ -151,6 +152,10 @@ export function apiProvider(account, request) {
             },
             attendees: e.guests.map((email) => e.source?.find((a) => a.email === email) ?? { email }),
           };
+      if (create && operation) {
+        if (graph) body.transactionId = operation;
+        else body.id = operation;
+      }
       if (graph) {
         body.isAllDay = Boolean(e.allDay);
         body.showAs = e.free ? 'free' : 'busy';

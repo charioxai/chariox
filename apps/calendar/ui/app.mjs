@@ -203,7 +203,7 @@ async function render() {
     Array.from({ length: 7 }, (_, i) => plus(selected, i + 1)),
     events,
   );
-  el('status').textContent = '';
+  el('status').textContent = list.uncertain ? 'A change is unconfirmed. Sync Calendars before retrying.' : '';
 }
 const showingCalendars = () => panel.open && !el('sync').hidden;
 let visibilityPending = false;

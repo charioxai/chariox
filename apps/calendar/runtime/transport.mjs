@@ -5,12 +5,13 @@ import { once } from 'node:events';
 // proxy, DNS resolution or credentials outside the account's endpoint grant.
 export function calendarRequest(tcp) {
   return async (account, raw, { method = 'GET', headers = {}, body = '' } = {}) => {
-    const url = new URL(raw);
-    if (url.origin !== 'https://' + account.host || url.username || url.password) {
-      throw Error('Calendar address is outside the approved account.');
-    }
-    const socket = tcp.createConnection({ host: url.hostname, port: 443, tls: true, timeoutMs: 10000 });
+    let socket, submitted = false;
     try {
+      const url = new URL(raw);
+      if (url.origin !== 'https://' + account.host || url.username || url.password) {
+        throw Error('Calendar address is outside the approved account.');
+      }
+      socket = tcp.createConnection({ host: url.hostname, port: 443, tls: true, timeoutMs: 10000 });
       await once(socket, 'secureConnect');
       const { username, placeholder } = await tcp.bindAccount({
         streamId: socket.streamId,
@@ -39,6 +40,7 @@ export function calendarRequest(tcp) {
         },
       });
       const response = once(req, 'response');
+      submitted = true;
       req.end(body);
       const [res] = await response;
       const chunks = [];
@@ -60,8 +62,11 @@ export function calendarRequest(tcp) {
         );
       }
       return { text: Buffer.concat(chunks).toString('utf8'), headers: res.headers, username };
+    } catch (error) {
+      if (!submitted && method !== 'GET') error.notSent = true;
+      throw error;
     } finally {
-      socket.destroy();
+      socket?.destroy();
     }
   };
 }

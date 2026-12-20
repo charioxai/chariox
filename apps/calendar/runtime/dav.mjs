@@ -42,6 +42,7 @@ function readResource(c, href, revision, source, now) {
         : { id: resource, source }),
       calendarId: c.id,
       remoteId: href,
+      operationId: series.uid || decodeURIComponent(new URL(href).pathname.split('/').pop()).replace(/\.ics$/i, ''),
       revision,
       title: item.summary || series.summary || 'Untitled',
       startMs: milliseconds(startDate, field('dtstart')),
@@ -77,14 +78,14 @@ function readResource(c, href, revision, source, now) {
   return result;
 }
 
-function encodeEvent(e, action, username) {
+function encodeEvent(e, action, username, operation = randomUUID()) {
   const root = e.source ? new ICAL.Component(ICAL.parse(e.source)) : new ICAL.Component('vcalendar');
   let component = root.getFirstSubcomponent('vevent');
   if (!component) {
     root.addPropertyWithValue('version', '2.0');
     root.addPropertyWithValue('prodid', '-//Chariox//Calendar//EN');
     component = new ICAL.Component('vevent');
-    component.addPropertyWithValue('uid', randomUUID());
+    component.addPropertyWithValue('uid', operation);
     root.addSubcomponent(component);
   }
   component.updatePropertyWithValue('dtstamp', stamp(Date.now()));
@@ -228,15 +229,15 @@ export function davProvider(account, request, clock = Date.now) {
         cursor: { token: response.token, expandedAt: token ? previous.expandedAt : now },
       };
     },
-    async mutate(c, action, e) {
+    async mutate(c, action, e, operation = randomUUID()) {
       const create = action === 'create';
-      const url = create ? new URL(randomUUID() + '.ics', c.remoteId).href : e.remoteId;
+      const url = create ? new URL(operation + '.ics', c.remoteId).href : e.remoteId;
       const headers = create ? { 'If-None-Match': '*' } : { 'If-Match': e.revision };
       if (action === 'delete') {
         await request(account, url, { method: 'DELETE', headers });
         return;
       }
-      const body = encodeEvent(e, action, c.username);
+      const body = encodeEvent(e, action, c.username, operation);
       const result = await request(account, url, {
         method: 'PUT',
         headers: { ...headers, 'Content-Type': 'text/calendar; charset=utf-8' },

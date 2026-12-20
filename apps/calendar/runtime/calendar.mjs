@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { occurrences } from './series.mjs';
 import { Store } from './store.mjs';
+import { writeRemote } from './write.mjs';
 
 const { uiActions } = JSON.parse(readFileSync(new URL('../schemas/ui-actions.json', import.meta.url)));
 
@@ -13,7 +14,7 @@ function range({ startMs, endMs }) {
     throw Error('End must be after start.');
   }
 }
-function visible({ remoteId, source, ...event }) {
+function visible({ remoteId, source, operationId, ...event }) {
   return event;
 }
 
@@ -51,6 +52,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
   }
   const list = () => ({
     undo: undoSummary(),
+    uncertain: store.uncertain,
     calendars: store
       .calendars()
       .map(({ id, name, account, readOnly, hidden }) => ({ id, name, account, readOnly, hidden })),
@@ -200,11 +202,20 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
   }
   async function apply(action, input, confirmed, undoing = false) {
     const { calendar, event, old } = prepare(action, input, confirmed);
-    const updated = calendar.account
-      ? await remote.mutate(calendar, action, event)
-      : { ...event, id: event.id ?? randomUUID(), revision: randomUUID() };
+    const { updated, signature, recovered } = calendar.account
+      ? await writeRemote(store, remote, calendar, action, event, undoing)
+      : { updated: { ...event, id: event.id ?? randomUUID(), revision: randomUUID() } };
+    if (recovered) {
+      store.commit(() => {
+        store.finishWrite(signature);
+        store.undo = null;
+      });
+      await remind().catch(warn);
+      return visible(updated);
+    }
     const series = action === 'delete' ? [] : occurrences(updated);
     store.commit(() => {
+      if (signature) store.finishWrite(signature);
       if (action !== 'create') store.removeSeries(event.id);
       for (const entry of series) store.put(entry);
       store.undo =

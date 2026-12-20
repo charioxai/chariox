@@ -20,6 +20,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS span ON events(end,start);
       CREATE INDEX IF NOT EXISTS pending ON events(due) WHERE notified=0;
       CREATE TABLE IF NOT EXISTS undo(calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,data TEXT);
+      CREATE TABLE IF NOT EXISTS pending_writes(
+        signature TEXT PRIMARY KEY, calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,
+        operation TEXT UNIQUE, undoId TEXT, matched TEXT, target TEXT, revision TEXT, synced INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS state(seq INTEGER);
       INSERT INTO state SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM state);
       INSERT OR IGNORE INTO calendars VALUES('local',NULL,'{"id":"local","name":"Personal"}',NULL);
@@ -45,6 +48,9 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+  changed() {
+    this.db.exec('UPDATE state SET seq=seq+1');
   }
   calendars() {
     return this.db
@@ -114,6 +120,62 @@ export class Store {
         times[1] ?? null,
       );
   }
+  get uncertain() {
+    return Boolean(this.db.prepare('SELECT 1 FROM pending_writes WHERE synced=0 LIMIT 1').get());
+  }
+  byOperation(calendarId, operation) {
+    const row = this.db
+      .prepare("SELECT data FROM events WHERE calendar=? AND json_extract(data,'$.operationId')=? LIMIT 1")
+      .get(calendarId, operation);
+    return row && JSON.parse(row.data);
+  }
+  pending(signature) {
+    return this.db.prepare('SELECT * FROM pending_writes WHERE signature=?').get(signature);
+  }
+  beginWrite(signature, calendarId, undoId, target) {
+    const operation = randomUUID().replaceAll('-', '');
+    this.db.prepare(
+      'INSERT INTO pending_writes(signature, calendar, operation, undoId, target, revision, synced) VALUES(?,?,?,?,?,?,0)',
+    ).run(signature, calendarId, operation, undoId, target?.id ?? null, target?.revision ?? null);
+    return operation;
+  }
+  markUncertain(signature) {
+    this.db.prepare('UPDATE pending_writes SET synced=0 WHERE signature=?').run(signature);
+  }
+  finishWrite(signature) {
+    this.db.prepare('DELETE FROM pending_writes WHERE signature=?').run(signature);
+  }
+  reconcile(calendar, events) {
+    const pending = this.db
+      .prepare('SELECT * FROM pending_writes WHERE calendar=? AND matched IS NULL')
+      .all(calendar.id);
+    for (const write of pending) {
+      if (write.target) {
+        if (
+          write.undoId &&
+          this.event(write.target)?.revision !== write.revision &&
+          this.undo?.changeId === write.undoId
+        ) {
+          this.undo = null;
+        }
+        this.finishWrite(write.signature);
+        continue;
+      }
+      const match = events.find((e) => !e.deleted && e.operationId === write.operation);
+      if (!match) {
+        this.db.prepare('UPDATE pending_writes SET synced=1 WHERE signature=?').run(write.signature);
+        continue;
+      }
+      if (write.undoId) {
+        if (this.undo?.changeId === write.undoId) this.undo = null;
+        this.finishWrite(write.signature);
+      } else {
+        this.db
+          .prepare('UPDATE pending_writes SET matched=?, synced=1 WHERE signature=?')
+          .run(match.id, write.signature);
+      }
+    }
+  }
   cursor(id) {
     return JSON.parse(this.db.prepare('SELECT cursor FROM calendars WHERE id=?').get(id)?.cursor ?? 'null');
   }
@@ -140,6 +202,7 @@ export class Store {
         }
       }
       for (const event of events) event.deleted ? this.remove(event.id) : this.put(event);
+      this.reconcile(calendar, events);
     });
   }
   prune(predicate) {
