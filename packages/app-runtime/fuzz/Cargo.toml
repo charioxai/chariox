@@ -1,4 +1,8 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 [package]
+license = "AGPL-3.0-only"
 name = "chariox-app-runtime-fuzz"
 version = "0.0.0"
 edition = "2021"
